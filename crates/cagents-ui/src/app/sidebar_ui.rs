@@ -667,7 +667,7 @@ impl Cagents {
                 if self.reviews_pull_request(project_id, number) {
                     self.review_pull_request(project_id, number, false)
                 } else {
-                    self.open_pull_request_on_github(url)
+                    self.open_clicked_link(url)
                 }
             }
             SidebarAction::NewWorktree {

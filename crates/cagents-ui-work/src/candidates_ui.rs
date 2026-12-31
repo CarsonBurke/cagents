@@ -43,9 +43,7 @@ use crate::{
     agent::{ActivityState, Provider},
     candidates::{
         Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
-        State as CandidateState, UnsentFeedback,
-        items::{ItemRef, Look},
-        steward,
+        State as CandidateState, UnsentFeedback, items::ItemRef, steward,
     },
     chat::unfinished::{CUT_OFF, Fact},
     design,
@@ -89,26 +87,6 @@ pub struct Session {
     pub state: ActivityState,
     pub worktree: Option<PathBuf>,
     pub channel: Option<ChannelId>,
-}
-
-/// Whether the user has seen a candidate as it is now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Seen {
-    /// Never opened.
-    New,
-    /// Changed since the user last opened it.
-    Updated,
-    Current,
-}
-
-impl Seen {
-    pub fn of(candidate: &Candidate) -> Self {
-        match candidate.last_viewed_ms {
-            None => Self::New,
-            Some(viewed) if candidate.updated_ms > viewed => Self::Updated,
-            Some(_) => Self::Current,
-        }
-    }
 }
 
 /// What keeps an agent from finishing its work, other than a question for the
@@ -241,21 +219,6 @@ pub struct Listed {
     /// The daemon's revision of the candidates, read before the pages, or
     /// `None` from a daemon that keeps none.
     revision: Option<Revision>,
-    looks: Option<Looks>,
-}
-
-/// The person's last look at each branch and pull request asked about, or
-/// `None` for one they never looked at.
-pub type Looks = HashMap<ItemRef, Option<Look>>;
-
-/// Work the person has seen as it is now.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Read {
-    /// Branches and pull requests, each with the look that saw all the list
-    /// knew of it: its commit, and when that was last read.
-    pub items: Vec<(ItemRef, Look)>,
-    /// What was filed, each with when it last changed.
-    pub filed: Vec<(CandidateId, u64)>,
 }
 
 impl Listed {
@@ -271,39 +234,8 @@ impl Listed {
             candidates,
             sessions,
             revision,
-            looks: None,
         }
     }
-
-    /// Adds the person's last looks at [`State::items`], or `None` where the
-    /// daemon can't say.
-    pub fn with_looks(self, looks: Option<Looks>) -> Self {
-        Self { looks, ..self }
-    }
-}
-
-/// What a row's last look is kept under. A pull request's is named by itself:
-/// a look at the worktree it came from didn't show its page.
-fn look_name(row: &Row, item: &crate::work::Item) -> ItemRef {
-    let mut name = ItemRef::of(item);
-    if row.pull_request && name.pull_request.is_some() {
-        name.project = PathBuf::new();
-    }
-    name
-}
-
-/// The commit that opening a row shows: the one pushed to its open pull
-/// request, or else the one its branch is at.
-fn shown_commit<'a>(row: &Row, item: &'a crate::work::Item) -> Option<&'a str> {
-    match &item.pull_request {
-        Some(pull_request) if row.pull_request => Some(&pull_request.head_oid),
-        _ => item.head.as_ref().map(|head| head.oid.as_str()),
-    }
-}
-
-/// When the newest change to an uncommitted file of `item` was made.
-fn last_edited(item: &crate::work::Item) -> Option<u64> {
-    item.dirty.as_ref()?.newest_modified_at_unix_ms
 }
 
 /// What a filed candidate's description says first.
@@ -411,17 +343,10 @@ pub enum Action {
     OpenChat(TerminalId),
     /// The person says the selected rows' stopped agents left nothing to do.
     SettleSelected,
-    /// The person says they need not open the selected rows.
-    ReadSelected,
-    /// The daemon's answer to that for these rows: those it refused, each
-    /// with the reason, or why it took none of them.
-    MarkedRead(Vec<CardRef>, Result<Vec<(CardRef, String)>, String>),
     /// Copies a comment that didn't surely arrive on work no longer listed.
     CopyComment(uuid::Uuid),
     /// Drops it.
     DiscardComment(uuid::Uuid),
-    /// Whether the daemon remembered a look at work the person opened.
-    LookKept(Result<(), String>),
     /// Puts the selected rows in the steward queue.
     StewardSelected(steward::Mode),
     /// Puts the row under the keyboard, or the selected ones, in the steward
@@ -468,11 +393,7 @@ impl Action {
     pub fn is_reply(&self) -> bool {
         matches!(
             self,
-            Self::Listed(..)
-                | Self::Answer(..)
-                | Self::Dismissed { .. }
-                | Self::MarkedRead(..)
-                | Self::LookKept(..)
+            Self::Listed(..) | Self::Answer(..) | Self::Dismissed { .. }
         ) || matches!(self, Self::Page(action) if action.is_reply())
     }
 }
@@ -561,8 +482,8 @@ pub enum Effect {
     /// Remember the pull request filter.
     SavePullRequestFilter(PullRequestFilter),
     /// Read the daemon's revision of the candidates and, unless it is the
-    /// one given, every candidate, a page at a time, the live sessions and
-    /// the last looks at [`State::items`], then answer [`Action::Listed`] with this ticket.
+    /// one given, every candidate, a page at a time, and the live sessions,
+    /// then answer [`Action::Listed`] with this ticket.
     List(Ticket, Option<Revision>),
     /// What only a candidate's page asks for.
     Page(page::Effect),
@@ -577,11 +498,6 @@ pub enum Effect {
     Copy(String),
     /// Tell the daemon the person is done with what these chats left.
     Settle(Vec<TerminalId>),
-    /// Remember that the person opened this work. Nothing answers it.
-    Opened(Read),
-    /// Mark the work of each of these rows as read, whatever becomes of the
-    /// others, answering [`Action::MarkedRead`].
-    MarkRead(Vec<(CardRef, Read)>),
     /// Change the steward queue, or open the agent that works on it. Once the
     /// queue changed, [`State::steward_answered`] is told of these rows.
     Steward(steward_ui::Command, Vec<CardRef>),
@@ -679,15 +595,6 @@ pub struct State {
     /// each row's work is.
     steward: steward_ui::Shared,
     stewarded: HashMap<CardRef, usize>,
-    /// The person's last looks, where the daemon keeps them.
-    looks: Option<Looks>,
-    /// The rows that changed since the person last opened them.
-    unread: HashSet<CardRef>,
-    /// Whether the board has work whose last look is yet to be read.
-    unasked: bool,
-    /// The daemon refused to keep a look shown as taken, so its own account
-    /// stands.
-    look_refused: bool,
     facts: Facts,
     /// The agents a new chat can't be started on until the person installs
     /// them, signs in or turns them on.
@@ -1051,226 +958,11 @@ impl State {
         };
     }
 
-    /// The branches and pull requests there are to go through, whose last
-    /// looks a read of the list brings along.
-    pub fn items(&self) -> Vec<ItemRef> {
-        self.rows
-            .iter()
-            .filter(|row| row.is_work())
-            .filter_map(|row| Some(look_name(row, self.item(row)?)))
-            .collect()
-    }
-
-    /// Finds the rows that changed since the person last opened them, and
-    /// owes a read where the board has work not yet asked about.
-    fn find_unread(&mut self) {
-        let mut unread = HashSet::new();
-        let mut unasked = false;
-        for row in self.rows.iter().filter(|row| row.is_work()) {
-            let item = self.item(row).map(|item| (item, look_name(row, item)));
-            if let (Some(looks), Some((_, item))) = (&self.looks, &item) {
-                unasked |= !looks.contains_key(item);
-            }
-            // Until it has a pull request, what was filed is read on a page
-            // of its own.
-            let filed = self.filed_page(row);
-            let is_unread = match (filed, item) {
-                (Some(candidate), _) => Seen::of(candidate) != Seen::Current,
-                (None, Some((item, name))) => self.looked(row, item, &name) == Some(false),
-                (None, None) => false,
-            };
-            if is_unread {
-                unread.insert(row.card.clone());
-            }
-        }
-        self.unread = unread;
-        self.settle_comments();
-        // Once is enough: where that read fails, the next is on schedule.
-        if unasked && !self.unasked {
-            self.list.owe(Instant::now());
-        }
-        self.unasked = unasked;
-    }
-
     /// What was filed from a row's work, while opening the row opens its page.
     fn filed_page(&self, row: &Row) -> Option<&Candidate> {
         self.candidates
             .get(row.filed?)
             .filter(|candidate| !row.pull_request && rows::is_open(&candidate.state))
-    }
-
-    /// Whether the person's last look at `item` showed what opening its row
-    /// would now, or `None` while that isn't known. A pull request's page
-    /// shows what was pushed, and a worktree its uncommitted changes too.
-    fn looked(&self, row: &Row, item: &crate::work::Item, name: &ItemRef) -> Option<bool> {
-        let Some(look) = self.looks.as_ref()?.get(name)? else {
-            return Some(false);
-        };
-        // The page of a pull request can show a commit the board has not
-        // heard of yet.
-        if row.pull_request
-            && let Some(read) = item.pull_request.as_ref().and_then(|shown| shown.read)
-            && read.at_unix_ms <= look.at_unix_ms
-        {
-            return Some(true);
-        }
-        let same_commit = look
-            .head
-            .as_deref()
-            .zip(shown_commit(row, item))
-            .is_none_or(|(seen, now)| seen == now);
-        let changed_since =
-            !row.pull_request && last_edited(item).is_some_and(|at| at > look.at_unix_ms);
-        Some(same_commit && !changed_since)
-    }
-
-    /// The selected rows that are unread.
-    fn selected_unread(&self) -> impl Iterator<Item = &Row> {
-        self.selected_rows()
-            .into_iter()
-            .filter(move |row| self.unread.contains(&row.card))
-    }
-
-    /// The look that sees all the list knows of a row's work. What changed
-    /// after the list last heard of it stays unseen.
-    fn as_listed(&self, row: &Row, item: &crate::work::Item) -> (ItemRef, Look) {
-        let read_at = if row.pull_request {
-            item.pull_request
-                .as_ref()
-                .and_then(|shown| shown.read)
-                .map(|read| read.at_unix_ms)
-        } else {
-            let projects = self.board.iter().flat_map(|board| &board.projects);
-            projects
-                .filter(|project| project.repository == item.project)
-                .find_map(|project| project.scanned_at_unix_ms)
-                // A file can be dated later than the scan that found it.
-                .max(last_edited(item))
-        };
-        let name = look_name(row, item);
-        // The daemon keeps the later of two looks. The list can hear of a
-        // commit in a scan that began before the last one.
-        let after = (self.looks.as_ref())
-            .and_then(|looks| looks.get(&name)?.as_ref())
-            .map_or(0, |known| known.at_unix_ms.saturating_add(1));
-        let look = Look {
-            at_unix_ms: read_at.unwrap_or(self.now_ms).max(after),
-            head: shown_commit(row, item).map(str::to_owned),
-        };
-        (name, look)
-    }
-
-    /// Takes the daemon's account of the person's looks, or keeps the last
-    /// one where it couldn't be read. A look the daemon was only just told of
-    /// may not be in it yet, unless it refused one.
-    fn take_looks(&mut self, listed: Option<Looks>) {
-        let Some(mut listed) = listed else {
-            return;
-        };
-        self.unasked = false;
-        if !std::mem::take(&mut self.look_refused)
-            && let Some(known) = &mut self.looks
-        {
-            for (item, look) in &mut listed {
-                if let Some(Some(known)) = known.remove(item)
-                    && look
-                        .as_ref()
-                        .is_none_or(|look| look.at_unix_ms < known.at_unix_ms)
-                {
-                    *look = Some(known);
-                }
-            }
-        }
-        self.looks = Some(listed);
-    }
-
-    /// Shows `read` as read at once. The daemon's own account of it follows.
-    pub fn take_read(&mut self, read: &Read) {
-        self.take_look(read);
-        self.find_unread();
-    }
-
-    fn take_look(&mut self, read: &Read) {
-        if let Some(looks) = &mut self.looks {
-            // As the daemon does, it keeps the later of two looks: a pull
-            // request can open on an older one than was marked as read.
-            for (item, look) in &read.items {
-                let known = looks.entry(item.clone()).or_default();
-                if (known.as_ref()).is_none_or(|known| known.at_unix_ms <= look.at_unix_ms) {
-                    *known = Some(look.clone());
-                }
-            }
-        }
-        for (id, through_ms) in &read.filed {
-            if let Some(candidate) = self.candidates.iter_mut().find(|filed| filed.id == *id) {
-                candidate.last_viewed_ms = candidate.last_viewed_ms.max(Some(*through_ms));
-            }
-        }
-    }
-
-    /// Lets go of the rows that were marked as read. Those that weren't stay
-    /// selected, so that the same button tries them again.
-    fn marked_read(
-        &mut self,
-        rows: &[CardRef],
-        result: Result<Vec<(CardRef, String)>, String>,
-    ) -> Vec<Effect> {
-        let refused = result.unwrap_or_else(|error| {
-            let all = rows.iter().cloned();
-            all.map(|row| (row, error.clone())).collect()
-        });
-        let kept: HashSet<_> = refused.iter().map(|(row, _)| row).collect();
-        for row in rows.iter().filter(|row| !kept.contains(row)) {
-            self.selection.remove(row);
-        }
-        let Some((first, _)) = refused.first() else {
-            return Vec::new();
-        };
-        let title = self.rows.iter().find(|row| row.card == *first);
-        let text = match (refused.len(), title) {
-            (1, Some(row)) => format!("“{}” couldn’t be marked as read.", row.title),
-            (some, _) if some < rows.len() => format!(
-                "{some} of the {} selected couldn’t be marked as read.",
-                rows.len()
-            ),
-            _ => "The selected work couldn’t be marked as read.".to_owned(),
-        };
-        let mut reasons: Vec<&str> = Vec::new();
-        for (_, reason) in &refused {
-            let reason = design::failure_cause(reason);
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
-            }
-        }
-        let details = Some(reasons.join("\n"));
-        self.look_refused = true;
-        let mut effects = self.update(Action::Refresh);
-        effects.push(Effect::Notice {
-            text,
-            details,
-            warning: true,
-        });
-        effects
-    }
-
-    /// Shows the pull request at this address as read, as it opens on GitHub,
-    /// where nothing tells which commit the person saw.
-    pub fn opened_on_github(&mut self, url: &str) -> Option<Read> {
-        let (row, item) = self.rows.iter().find_map(|row| {
-            let item = self.item(row)?;
-            let shown = item.pull_request.as_ref()?;
-            (row.pull_request && shown.url == url).then_some((row, item))
-        })?;
-        // Read here already, perhaps at a commit the list has yet to hear of.
-        if self.looks.is_some() && !self.unread.contains(&row.card) {
-            return None;
-        }
-        let read = Read {
-            items: vec![self.as_listed(row, item)],
-            filed: Vec::new(),
-        };
-        self.take_read(&read);
-        Some(read)
     }
 
     /// The branch or pull request a row is, while the board has it.
@@ -1675,10 +1367,7 @@ impl State {
     /// A read of what was filed, unless one is in flight.
     fn read(&mut self) -> Option<Effect> {
         let ticket = self.list.start()?;
-        // New work on the board moves no revision of what was filed, nor does
-        // a look the daemon refused.
         let known = self.list.revision(Instant::now()).copied();
-        let known = known.filter(|_| !self.unasked && !self.look_refused);
         Some(Effect::List(ticket, known))
     }
 
@@ -1873,14 +1562,10 @@ impl State {
                 // Unchanged since it was read, or failed, it leaves the list
                 // as it is; the view says when it failed.
                 if let Some(Some(listed)) = self.list.finish(ticket, now, result) {
-                    // Without the looks it is asked for whole again.
-                    if listed.looks.is_some() || self.looks.is_none() {
-                        self.list.set_revision(listed.revision, now);
-                    }
+                    self.list.set_revision(listed.revision, now);
                     self.candidates = listed.candidates;
                     self.summaries = listed.summaries;
                     self.sessions = listed.sessions;
-                    self.take_looks(listed.looks);
                     if let Some(page) = &mut self.page {
                         page.set_sessions(self.sessions.clone());
                     }
@@ -2002,38 +1687,6 @@ impl State {
                 effects.extend(self.left_on());
                 self.let_go(&rows);
                 effects
-            }
-            Action::ReadSelected => {
-                let rows: Vec<_> = self
-                    .selected_unread()
-                    .filter_map(|row| {
-                        let mut read = Read::default();
-                        match (self.filed_page(row), self.item(row)) {
-                            (Some(filed), _) => read.filed.push((filed.id, filed.updated_ms)),
-                            (None, Some(item)) => read.items.push(self.as_listed(row, item)),
-                            (None, None) => return None,
-                        }
-                        Some((row.card.clone(), read))
-                    })
-                    .collect();
-                if rows.is_empty() {
-                    return Vec::new();
-                }
-                for (_, read) in &rows {
-                    self.take_look(read);
-                }
-                self.find_unread();
-                // Its button goes, and the keyboard with it.
-                let mut effects = vec![Effect::MarkRead(rows)];
-                effects.extend(self.left_on());
-                effects
-            }
-            Action::MarkedRead(rows, result) => self.marked_read(&rows, result),
-            Action::LookKept(Ok(())) => Vec::new(),
-            // The work opened all the same. Its title goes back to bold.
-            Action::LookKept(Err(_)) => {
-                self.look_refused = true;
-                self.update(Action::Refresh)
             }
             Action::StewardSelected(mode) => {
                 let (rows, items) = self.selected_to_steward();
@@ -2455,7 +2108,7 @@ impl State {
         self.listed = self.ready();
         self.arrange(standing);
         self.find_stewarded();
-        self.find_unread();
+        self.settle_comments();
         // The keyboard stays where it was when its row leaves the board: on
         // what took its place, or on the last row.
         if self.cursor.is_some() && self.cursor_line().is_none() {
@@ -2670,10 +2323,8 @@ impl State {
         }
     }
 
-    /// Opens a row's work, leaving the keyboard on the row. A pull request's
-    /// page and that of filed work say themselves what they showed, once they
-    /// have. Where an agent has changed nothing yet, its chat is all there is
-    /// to show.
+    /// Opens a row's work, leaving the keyboard on the row. Where an agent has
+    /// changed nothing yet, its chat is all there is to show.
     fn open(&mut self, card: CardRef) -> Vec<Effect> {
         self.menu = None;
         self.selection.anchor_at(&card);
@@ -2686,31 +2337,7 @@ impl State {
         if let Some(agent) = agent {
             return vec![Effect::OpenChat(agent.id)];
         }
-        let opened = self.opened(&card);
-        let mut effects = vec![Effect::Show(card)];
-        effects.extend(opened.map(Effect::Opened));
-        effects
-    }
-
-    /// Shows a branch as read, as its changes or its worktree open. Nothing
-    /// opens where it has neither.
-    pub fn opened(&mut self, card: &CardRef) -> Option<Read> {
-        let row = (self.rows.iter()).find(|row| row.card == *card && !row.pull_request)?;
-        let item = self.item(row)?;
-        if self.filed_page(row).is_some()
-            || (item.worktree.is_none() && self.branch_of(row).is_none())
-        {
-            return None;
-        }
-        let (name, mut look) = self.as_listed(row, item);
-        // It opens as it is now, not as it was listed.
-        look.at_unix_ms = look.at_unix_ms.max(self.now_ms);
-        let read = Read {
-            items: vec![(name, look)],
-            filed: Vec::new(),
-        };
-        self.take_read(&read);
-        Some(read)
+        vec![Effect::Show(card)]
     }
 
     /// The branch a row opens on what it changes, and what that is compared
