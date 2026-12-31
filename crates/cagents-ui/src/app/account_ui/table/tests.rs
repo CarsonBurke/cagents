@@ -3256,7 +3256,6 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         now,
         forecast::ChartRange::ThreeDays,
     ));
-    let unavailable = "Usage history isn't available from this device.".to_owned();
     let texts = |app: &Cagents, width: f32| {
         let (_, layout) = table_layout(&app.account_ui, width);
         rendered_texts(
@@ -3268,10 +3267,21 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
-    // With no history to show, it takes no room until asked for.
-    let shown = texts(&app, 1_400.0);
-    assert!(!shown.contains(&unavailable), "{shown:?}");
-    assert!(shown.contains(&account_name(&app)), "{shown:?}");
+    // With no history to show, it takes no room, and its control offers none.
+    for width in [1_400.0, 560.0] {
+        let shown = texts(&app, width);
+        assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        assert!(
+            !shown.iter().any(|text| text.contains("istory")
+                || text.contains("Nothing")
+                || text.contains("No pace yet")
+                || text == "7 days"),
+            "width {width}: {shown:?}"
+        );
+    }
+    app.settings
+        .set_usage_history_shown(Provider::Claude, Some(true));
+    assert!(!app.shows_usage_history(Provider::Claude));
     // The heading's controls, its history toggle among them, all fit in
     // the heading, apart.
     let size = iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0);
@@ -3300,22 +3310,6 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         (menu.x + menu.width - (account_actions.x + account_actions.width)).abs() < 1.0,
         "{menu:?} {account_actions:?}"
     );
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    for width in [1_400.0, 560.0] {
-        let shown = texts(&app, width);
-        assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
-        assert!(
-            !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("No pace yet")
-                || text.contains("too soon to tell")
-                || text.contains("Weekly forecast")),
-            "width {width}: {shown:?}"
-        );
-    }
-    assert_eq!(
-        app.settings.usage_history_shown(Provider::Claude),
-        Some(true)
-    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -3324,13 +3318,8 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         "{folded:?}"
     );
     assert!(!folded.contains(&account_name(&app)), "{folded:?}");
-    assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
-    // Putting an empty history away is no choice to hide what comes later.
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    assert!(!texts(&app, 1_400.0).contains(&unavailable));
-    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
 }
 
 /// A summary of several accounts leads with what they have left together. One
@@ -3460,7 +3449,7 @@ fn usage_history_shows_by_default_until_hidden() {
     );
     for forecast in forecasts.providers.values_mut() {
         forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
@@ -3473,7 +3462,7 @@ fn usage_history_shows_by_default_until_hidden() {
         );
         texts
             .iter()
-            .any(|text| text.contains("Nothing to chart from the last"))
+            .any(|text| text == "Nothing from the last 3 days")
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
