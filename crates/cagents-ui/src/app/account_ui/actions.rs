@@ -2160,9 +2160,11 @@ impl Cagents {
                 if !self.finish_login_preparation(&id, owner) {
                     return Task::none();
                 }
-                self.open_saying_code_instead(code_instead, |app| {
-                    app.open_login_prepared(&id, provider, device, program)
-                })
+                let opened = self.open_login_prepared(&id, provider, device, program);
+                if code_instead && self.status.is_none() {
+                    self.status = Some(code_instead_notice());
+                }
+                opened
             }
             Action::RegistryLoaded(result) => {
                 if let Ok(mut registry) = result {
@@ -2435,9 +2437,11 @@ impl Cagents {
                 if code_instead {
                     self.account_ui.browser_preparing = false;
                 }
-                let task = self.open_saying_code_instead(code_instead, |app| {
-                    app.open_account_login(provider, device || code_instead, recovery, result)
-                });
+                let task =
+                    self.open_account_login(provider, device || code_instead, recovery, result);
+                if code_instead && self.status.is_none() {
+                    self.status = Some(code_instead_notice());
+                }
                 if let Some(key) = key {
                     self.tell_left_out(key, &left_out);
                 }
@@ -4142,22 +4146,6 @@ impl Cagents {
                 matches!(&card.kind, CardKind::Terminal(session)
                     if account::login::is_codex_browser(&session.launch))
             })
-    }
-
-    /// Opens a sign-in and, where it uses a code though the browser was asked
-    /// for, says why in place of an older notice. A failure to open says more.
-    fn open_saying_code_instead(
-        &mut self,
-        code_instead: bool,
-        open: impl FnOnce(&mut Self) -> Task<Message>,
-    ) -> Task<Message> {
-        if !code_instead {
-            return open(self);
-        }
-        self.status = None;
-        let task = open(self);
-        self.status.get_or_insert_with(code_instead_notice);
-        task
     }
 
     /// Gives up a new account's browser sign-in for one with a code. The code
