@@ -675,3 +675,58 @@ fn a_row_counts_the_tabs_its_channel_shows() {
     app.refresh_sidebar_channels();
     assert_eq!(row(&app), (Provider::Claude, 1, 1));
 }
+
+/// A channel with one tab shows it where it belongs on every visit. A closed
+/// tab whose chat works on, on either side of it, makes no difference.
+#[test]
+fn a_channel_with_one_tab_is_at_rest_on_every_visit() {
+    enum Closed {
+        None,
+        Before,
+        After,
+    }
+    for closed in [Closed::None, Closed::Before, Closed::After] {
+        let mut app = context_inspector_test_app(false);
+        app.workspace.resize_viewport(1_000.0);
+        let (kept, cards) = match closed {
+            Closed::None => {
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![kept])
+            }
+            Closed::Before => {
+                let working = working_chat(&mut app, "working");
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![working, kept])
+            }
+            Closed::After => {
+                let kept = live_chat(&mut app, Some("kept"));
+                (kept, vec![kept, working_chat(&mut app, "working")])
+            }
+        };
+        let beside = live_chat(&mut app, Some("beside"));
+        let [tokens, orders] = in_channels(&mut app, &cards, &[beside]);
+        drop(app.focus_workspace_card(kept));
+        for card in cards.iter().copied().filter(|card| *card != kept) {
+            drop(app.update(Message::CloseCard(card)));
+            assert!(!has_tab(&app, card) && app.workspace.is_hidden(card));
+        }
+
+        for visit in ["first", "second", "third"] {
+            press_row(&mut app, orders);
+            assert_eq!(app.workspace.focused(), Some(beside));
+            assert!(!app.workspace.is_animating(), "{visit}");
+            if visit == "first" {
+                app.channel_offsets.clear();
+            }
+            press_row(&mut app, tokens);
+            assert_eq!(app.workspace.focused(), Some(kept));
+            assert!(!app.workspace.is_animating(), "{visit}");
+            assert_eq!(app.workspace.camera().offset(), 0.0);
+            assert_eq!(
+                app.workspace.presentation_geometry(),
+                app.workspace.geometry(),
+                "{visit}"
+            );
+        }
+    }
+}
