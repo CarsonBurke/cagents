@@ -71,6 +71,12 @@ pub(in crate::app) struct Table {
     pub(in crate::app) confirm_chats: SavedChats,
     /// The account they are copied to first, rather than staying with it.
     pub(in crate::app) confirm_copy_to: Option<AccountId>,
+    /// Whether the Codex account whose menu is open has settings of its own,
+    /// once that is read, or `None` in place of it from a device that can't
+    /// say.
+    pub(in crate::app) own_settings: Option<(AccountId, Option<account::home::OwnSettings>)>,
+    /// The row whose menu asks whether to give those up.
+    pub(in crate::app) confirm_shared: Option<AccountId>,
     /// The account beside the one being removed, whose row takes the keyboard
     /// as that one's goes.
     pub(in crate::app) neighbour: Option<AccountId>,
@@ -93,6 +99,7 @@ impl Table {
         self.menu = None;
         self.provider_menu = None;
         self.confirm_remove = None;
+        self.confirm_shared = None;
         self.add_menu = false;
         self.neighbour = None;
     }
@@ -112,6 +119,9 @@ impl Table {
         }
         if self.confirm_remove.as_ref().is_some_and(|id| !exists(id)) {
             self.confirm_remove = None;
+        }
+        if self.confirm_shared.as_ref().is_some_and(|id| !exists(id)) {
+            self.confirm_shared = None;
         }
         if self.rename.as_ref().is_some_and(|(id, _)| !exists(id)) {
             self.rename = None;
@@ -1285,7 +1295,10 @@ fn choice_of(starts: &StartsNewWork, account: &AccountState) -> crate::ui_contro
 
 mod rows;
 use rows::*;
-pub(in crate::app) use rows::{forget_cancel_id, forget_confirm_id, forget_item_id};
+pub(in crate::app) use rows::{
+    forget_cancel_id, forget_confirm_id, forget_item_id, own_settings_cancel_id,
+    own_settings_confirm_id, own_settings_item_id, own_settings_key,
+};
 
 #[cfg(test)]
 pub(in crate::app) mod tests;

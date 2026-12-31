@@ -201,6 +201,15 @@ pub(super) fn resumes_ended(handle: &Handle) -> bool {
         && handle.confirmed_session_id().is_some()
 }
 
+/// Whether `handle` is a helper that kept a chat after its agent ended. It
+/// answers for the chat's final state, and no longer for a live attachment.
+pub(super) fn keeps_ended(handle: &Handle) -> bool {
+    handle.actor_identity().is_some()
+        && handle.is_completed()
+        && !handle.is_close_only()
+        && !handle.lost_helper()
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,

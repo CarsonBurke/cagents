@@ -686,10 +686,20 @@ impl Cagents {
         }
     }
 
-    /// Whether an account's menu asks whether to forget its home.
-    pub(in crate::app) fn account_forget_asked(&self) -> bool {
+    /// The question the open account menu asks, with what dismisses it.
+    pub(in crate::app) fn account_menu_asks(&self) -> Option<(dialog_ui::Question, Action)> {
         let table = &self.account_ui.table;
-        table.confirm_remove.is_some() && table.menu == table.confirm_remove
+        let asks = |about: &Option<AccountId>| about.is_some() && table.menu == *about;
+        if asks(&table.confirm_remove) {
+            Some((dialog_ui::Question::ForgetHome, Action::RemoveCancel))
+        } else if asks(&table.confirm_shared) {
+            Some((
+                dialog_ui::Question::DeleteOwnSettings,
+                Action::OwnSettingsCancel,
+            ))
+        } else {
+            None
+        }
     }
 
     /// The account asked whether to spend one of its usage resets.
@@ -804,8 +814,8 @@ impl Cagents {
             if let Some(id) = self.usage_reset_asked(true) {
                 return self.update_account_ui(Action::ResetCancel(id));
             }
-        } else if self.account_forget_asked() {
-            return self.update_account_ui(Action::RemoveCancel);
+        } else if let Some((_, dismiss)) = self.account_menu_asks() {
+            return self.update_account_ui(dismiss);
         }
         self.update_account_ui(Action::Dismiss(opener))
     }
@@ -2957,12 +2967,71 @@ impl Cagents {
             }
             Action::Menu(id) => {
                 let id = id.filter(|id| self.account_ui.table.menu.as_ref() != Some(id));
-                self.account_ui.table.menu = id;
+                self.account_ui.table.menu = id.clone();
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
+                self.account_ui.table.confirm_shared = None;
+                self.account_ui.table.own_settings = None;
                 self.account_ui.table.add_menu = false;
                 self.account_ui.table.neighbour = None;
-                self.account_menu_focus()
+                let read = id.map_or_else(Task::none, |id| {
+                    self.ask_own_settings(id.clone(), None, false, move |result| {
+                        Action::OwnSettingsRead { id, result }
+                    })
+                });
+                Task::batch([self.account_menu_focus(), read])
+            }
+            Action::OwnSettingsRead { id, result } => {
+                let settings = result.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "couldn't read whether an account has its own settings");
+                    None
+                });
+                if self.account_ui.table.menu.as_ref() == Some(&id) {
+                    self.account_ui.table.own_settings = Some((id, settings));
+                }
+                Task::none()
+            }
+            Action::OwnSettings(id, own) => self.change_own_settings(id, own, false),
+            Action::OwnSettingsDiscard(id) => self.change_own_settings(id, false, true),
+            Action::OwnSettingsCancel => match self.account_ui.table.confirm_shared.take() {
+                // Back in the menu, on the item that asked.
+                Some(id) => iced::widget::operation::focus(table::own_settings_item_id(&id))
+                    .map(cosmic::Action::App),
+                None => Task::none(),
+            },
+            Action::OwnSettingsChanged { id, own, result } => {
+                let table = &mut self.account_ui.table;
+                match result {
+                    // The menu was closed meanwhile.
+                    Ok(Some(_)) if table.menu.as_ref() != Some(&id) => {}
+                    Ok(Some(settings)) => {
+                        table.own_settings = Some((id.clone(), Some(settings)));
+                        // It kept its own where going back would lose changes.
+                        if settings.own && !own {
+                            let focus = dialog_ui::Question::DeleteOwnSettings.focus(
+                                table::own_settings_cancel_id(&id),
+                                table::own_settings_confirm_id(&id),
+                            );
+                            table.confirm_shared = Some(id);
+                            return focus;
+                        }
+                        if table.confirm_shared.take().is_some() {
+                            return iced::widget::operation::focus(table::own_settings_item_id(
+                                &id,
+                            ))
+                            .map(cosmic::Action::App);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't change the account's settings.",
+                            error,
+                        ));
+                    }
+                }
+                Task::none()
             }
             Action::AddMenu(open) => {
                 self.account_ui.table.add_menu = open;
@@ -3017,6 +3086,44 @@ impl Cagents {
             )
             .map(cosmic::Action::App),
         ])
+    }
+
+    /// Asks the device whether the Codex account `id` has settings of its own,
+    /// after making it so where `own` says. Only a home that cagents made can
+    /// be changed.
+    fn ask_own_settings(
+        &self,
+        id: AccountId,
+        own: Option<bool>,
+        discard: bool,
+        reply: impl FnOnce(Result<Option<account::home::OwnSettings>, String>) -> Action
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        let Some(key) = self
+            .account_ui
+            .account(&id)
+            .and_then(|state| table::own_settings_key(&state.account))
+        else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::device_service::account_own_settings(
+                    crate::terminal_ipc::named::AccountOwnSettings { key, own, discard },
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::AccountUi(reply(result))
+        })
+    }
+
+    fn change_own_settings(&mut self, id: AccountId, own: bool, discard: bool) -> Task<Message> {
+        self.ask_own_settings(id.clone(), Some(own), discard, move |result| {
+            Action::OwnSettingsChanged { id, own, result }
+        })
     }
 
     /// Puts the keyboard in the pane's open menu, when one was opened with it.

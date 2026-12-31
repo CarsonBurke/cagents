@@ -642,6 +642,7 @@ impl Claude {
                 async_input,
                 side_questions,
                 spares_background,
+                moves_commands,
                 send_now_advertised,
                 // What waits goes to the new process, or for the reader.
                 held,
@@ -801,6 +802,7 @@ impl Claude {
                 command_tasks,
                 subagent_tasks,
                 foreground_tasks,
+                moved_commands,
                 launches,
                 waiting_agents,
                 background_level,

@@ -1654,16 +1654,27 @@ fn holding_process_in_boot(
 /// provider or tool of it runs on (see [`crate::daemon::lost_processes`]).
 #[cfg(feature = "host")]
 fn ended_with_holder(record: &Record) -> bool {
-    if record.kind != Kind::Native {
-        return true;
+    each_ended_with_holder(record.kind, [record].into_iter()) == [true]
+}
+
+/// [`ended_with_holder`] for `records` of one kind, with one look at the
+/// machine's processes for all of them.
+#[cfg(feature = "host")]
+fn each_ended_with_holder<'a>(
+    kind: Kind,
+    records: impl ExactSizeIterator<Item = &'a Record>,
+) -> Vec<bool> {
+    if kind != Kind::Native {
+        return vec![true; records.len()];
     }
     #[cfg(target_os = "linux")]
-    return crate::daemon::lost_processes::census(&record.holder, &record.root)
-        .is_ok_and(|left| left.iter().all(|survivor| survivor.zombie));
+    return crate::daemon::lost_processes::each_ended(
+        records.map(|record| (&record.holder, &record.root)),
+    );
     // Darwin reparents escaped work to launchd. Keep the recorded
     // boundaries for a later inspection, even when both are empty.
     #[cfg(target_os = "macos")]
-    return false;
+    return vec![false; records.len()];
 }
 
 #[cfg(feature = "host")]
@@ -1689,6 +1700,69 @@ fn discover_inner(
     inspect: impl Fn(i32) -> io::Result<Process>,
 ) -> Result<Vec<Record>, String> {
     crate::secure_file::prepare_private_directory(directory).map_err(|error| error.to_string())?;
+    let mut gone = Vec::new();
+    let found = read_holders(directory, boot, kind, recovery, inspect, &mut gone);
+    // Also when there were too many, which leaves fewer for the next time.
+    clear_gone(directory, kind, &gone);
+    let records = found?;
+    if kind == Kind::Terminal && !recovery {
+        remove_orphaned_ledgers(directory);
+    }
+    Ok(records)
+}
+
+/// A record whose holder is gone, and what its PID said instead.
+#[cfg(feature = "host")]
+struct Gone {
+    record: Record,
+    path: PathBuf,
+    found_start: Option<u64>,
+    error: Option<String>,
+}
+
+/// Removes the records of holders that are gone, except where something of one
+/// still runs.
+#[cfg(feature = "host")]
+fn clear_gone(directory: &Path, kind: Kind, gone: &[Gone]) {
+    let ended = each_ended_with_holder(kind, gone.iter().map(|gone| &gone.record));
+    for (gone, ended) in gone.iter().zip(ended) {
+        let Gone {
+            record,
+            path,
+            found_start,
+            error,
+        } = gone;
+        // Candidate intake grants no mutation authority over the other
+        // package's evidence, including an unresolved orphan root.
+        if record.application == crate::instance::APPLICATION_ID && ended {
+            record.remove(directory);
+        }
+        // A holder that finishes removes its own record.
+        tracing::warn!(
+            name: "holder_process_gone",
+            terminal = %record.terminal,
+            ?kind,
+            pid = record.holder.pid,
+            recorded_start = record.holder.start,
+            ?found_start,
+            ?error,
+            record_left = path.exists(),
+            "a holder's process is gone, so nothing can be taken up from it"
+        );
+    }
+}
+
+/// The records of holders that may still run. Those of holders that don't are
+/// added to `gone`.
+#[cfg(feature = "host")]
+fn read_holders(
+    directory: &Path,
+    boot: &BootId,
+    kind: Kind,
+    recovery: bool,
+    inspect: impl Fn(i32) -> io::Result<Process>,
+    gone: &mut Vec<Gone>,
+) -> Result<Vec<Record>, String> {
     let entries = fs::read_dir(directory).map_err(|error| error.to_string())?;
     let mut records = Vec::new();
     for (index, path) in discovery_paths(entries).enumerate() {
@@ -1719,32 +1793,18 @@ fn discover_inner(
         let found_start = found.as_ref().ok().map(|process| process.start);
         let error = found.as_ref().err().map(ToString::to_string);
         if record.holder_absent_from(found) {
-            // Candidate intake grants no mutation authority over the other
-            // package's evidence, including an unresolved orphan root.
-            if record.application == crate::instance::APPLICATION_ID && ended_with_holder(&record) {
-                record.remove(directory);
-            }
-            // A holder that finishes removes its own record.
-            tracing::warn!(
-                name: "holder_process_gone",
-                terminal = %record.terminal,
-                ?kind,
-                pid = record.holder.pid,
-                recorded_start = record.holder.start,
-                ?found_start,
-                ?error,
-                record_left = path.exists(),
-                "a holder's process is gone, so nothing can be taken up from it"
-            );
+            gone.push(Gone {
+                record,
+                path,
+                found_start,
+                error,
+            });
             continue;
         }
         records.push(record);
         if records.len() > 4096 {
             return Err("holder inventory exceeds session limit".into());
         }
-    }
-    if kind == Kind::Terminal && !recovery {
-        remove_orphaned_ledgers(directory);
     }
     Ok(records)
 }
@@ -2622,6 +2682,46 @@ mod tests {
         });
         assert!(left.unwrap().is_empty());
         assert!(!path.exists(), "a holder that is gone leaves no record");
+    }
+
+    #[cfg(all(feature = "host", target_os = "linux"))]
+    #[test]
+    fn records_of_dead_helpers_go_unless_something_of_one_still_runs() {
+        use std::os::unix::process::CommandExt;
+
+        let directory = crate::test_fixture::tempdir_with_prefix("holder-lost-").unwrap();
+        let directory = directory.path();
+        let gone = |back| Process {
+            pid: i32::MAX - back,
+            start: 1,
+        };
+        let lost = |root| Record {
+            kind: Kind::Native,
+            build: Some(BuildIdentity::current(Kind::Native)),
+            holder: gone(1),
+            root,
+            ..record()
+        };
+        let mut provider = std::process::Command::new("/bin/sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let ended = [lost(gone(2)), lost(gone(3))];
+        let running = lost(Process::read(provider.id() as i32).unwrap());
+        for record in ended.iter().chain([&running]) {
+            record.create(directory).unwrap();
+        }
+        let discovered = || discover(directory, &running.boot, Kind::Native).unwrap();
+        assert!(discovered().is_empty());
+        for record in &ended {
+            assert!(!record.path(directory).exists());
+        }
+        assert!(running.path(directory).exists());
+        provider.kill().unwrap();
+        provider.wait().unwrap();
+        assert!(discovered().is_empty());
+        assert!(!running.path(directory).exists());
     }
 
     /// Another user's process on a dead holder's pid would otherwise keep the

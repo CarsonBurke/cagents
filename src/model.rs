@@ -2486,9 +2486,10 @@ pub struct WorkspaceState {
     pub schema_version: u32,
     pub id: WorkspaceId,
     pub generation: u64,
-    /// How many of the changes this window carries beside its database were
-    /// made before this was captured, which has them all. `None` in a window
-    /// that carries none. Storage notes it with the save.
+    /// The last change this window carries beside its database, places on
+    /// screen aside, that was made before this was captured, which has them
+    /// all. `None` in a window that carries none. Storage notes it with the
+    /// save.
     #[serde(skip)]
     pub carried: Option<u64>,
     pub existence: Existence,

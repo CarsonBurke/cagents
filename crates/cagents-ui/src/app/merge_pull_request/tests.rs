@@ -1338,3 +1338,19 @@ fn aside_merge_edit_is_offered_as_earlier_edit_without_clobbering_newer_edit() {
     send(&mut app, Action::UseEarlier);
     assert_eq!(shows(&mut app), message("Newer (#1)", "One."));
 }
+
+/// The description's editor stands in the question's dialog, as the one a pull
+/// request is written in does.
+#[test]
+fn the_commit_description_fades_into_the_dialog() {
+    use crate::ui_controls::accessibility_probe::assert_editors_fade_into_their_surface;
+
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    drop(app.open_merge_question(asking()));
+    answer_with(&mut app, saying("A title", &"a line\n".repeat(60)));
+    let faded = assert_editors_fade_into_their_surface(
+        || app.merge_pull_request_dialog().unwrap(),
+        iced::Size::new(1000, 900),
+    );
+    assert_eq!(faded, ["Commit description"]);
+}
