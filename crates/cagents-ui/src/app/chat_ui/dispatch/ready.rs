@@ -546,7 +546,7 @@ impl Cagents {
                         runtime.waiting_work = Default::default();
                     }
                     runtime.complete_exit_queue = false;
-                    let previous_session = std::mem::replace(&mut runtime.session, session.clone());
+                    let previous_session = runtime.replace_session(session.clone());
                     runtime.set_disconnected(false);
                     let cleared_previous = previous_session.id;
                     let cleared_current = session.id;
