@@ -777,12 +777,14 @@ class Steps(unittest.TestCase):
         change = (
             '2026-12-25T13:24:14.700000Z  INFO cagentsd: starting cagentsd version="0.2.26"\n'
             "2026-12-25T13:24:14.710000Z  INFO cagents_host::supervisor: how long ago each step of the change of daemons was "
+            "read_wait_ms=120 unread_pages=900 still_unread_pages=0 "
             "began_ms=2710 waiting_ms=2500 asked_ms=1800 ended_ms=60 placed_ms=50 disk_faults=7\n"
             '2026-12-25T13:24:15.200000Z  INFO cagents_host::host: cagents daemon is ready ready_ms=480 parts_ms="lease 2.1"\n'
         )
         self.assertEqual(proof.start_steps(said + parting + change)["change_ms"],
                          {"began": -1000, "waiting": -790, "asked": -90, "ended": 1650, "placed": 1660,
-                          "first_line": 1700, "ready": 2200, "disk_faults": 7})
+                          "first_line": 1700, "ready": 2200, "disk_faults": 7,
+                          "read_wait_ms": 120, "unread_pages": 900, "still_unread_pages": 0})
         self.assertNotIn("change_ms", proof.start_steps(said + parting + change.replace("2026-12-25T13:24:14.71", "?")))
         for half in ("", "starting cagentsd\n", "cagents daemon is ready ready_ms=5\n", said.rstrip()[:-3]):
             self.assertIsNone(proof.start_steps(half.splitlines(keepends=True)[-1] if half else half))

@@ -80,6 +80,14 @@ const LETTING_GO: Duration = Duration::from_secs(2);
 const WARMING: Duration = Duration::from_secs(10);
 /// How much of that it waits to hear whether it was taken back.
 const ASKING: Duration = Duration::from_secs(2);
+/// How long another version waits, while the one before it still serves, until
+/// its program is read from the disk.
+const READING: Duration = Duration::from_secs(3);
+/// It says that it is ready no later than this after it began, whatever is
+/// still to be read. [`WARMING`] is over soon after.
+const READ_BY: Duration = Duration::from_secs(5);
+/// How often it looks what is still missing.
+const LOOK: Duration = Duration::from_millis(50);
 /// How long a daemon may take to let go before it is killed.
 const PARTING: Duration = Duration::from_secs(5);
 /// How long a new supervisor may take to accept the listener, or another
@@ -1731,6 +1739,8 @@ pub struct Successor {
 /// When what a change of daemons waits for happened, on one clock. The daemon
 /// that takes the place keeps it, so that it is there whichever version left.
 struct Change {
+    /// The wait for its program before it was ready.
+    reading: Option<Reading>,
     /// This process ran.
     began: Instant,
     /// It said that it is ready, and waited.
@@ -1754,6 +1764,12 @@ impl Change {
     fn tell(&self) {
         let ago = |then: Instant| then.elapsed().as_millis() as u64;
         tracing::info!(
+            read_wait_ms = self
+                .reading
+                .as_ref()
+                .map(|read| read.waited.as_millis() as u64),
+            unread_pages = self.reading.as_ref().and_then(|read| read.unread),
+            still_unread_pages = self.reading.as_ref().and_then(|read| read.missing),
             began_ms = ago(self.began),
             waiting_ms = ago(self.ready),
             asked_ms = self.asked.map(ago),
@@ -1810,6 +1826,9 @@ impl Supervision {
             // to either.
             end_with_parent(false)?;
         }
+        // Nobody waits for this one while the one before it serves. After a
+        // crash clients do, so that start doesn't wait.
+        let reading = beside_another.then(|| Reading::wait(began));
         channel.say(&Word {
             ready: true,
             stands_by: true,
@@ -1861,6 +1880,7 @@ impl Supervision {
             return Err(invalid("the supervisor didn't say what to go on with"));
         };
         let change = Change {
+            reading,
             began,
             ready,
             asked: asked_at,
@@ -1945,14 +1965,199 @@ impl Supervision {
     }
 }
 
-/// Has the kernel read this program ahead, so that nothing has to come from
-/// the disk once clients wait. It doesn't wait for that.
+/// Has the kernel begin to read this program ahead, so that less has to come
+/// from the disk once clients wait. It doesn't wait for that, and Linux reads
+/// no more than the first few megabytes for it. [`Reading::wait`] has the rest
+/// read where there is time.
 fn warm_up() {
     #[cfg(target_os = "linux")]
     if let Ok(image) = File::open("/proc/self/exe") {
         // SAFETY: posix_fadvise takes scalar arguments and a live descriptor.
         unsafe { libc::posix_fadvise(image.as_raw_fd(), 0, 0, libc::POSIX_FADV_WILLNEED) };
     }
+}
+
+/// How long this process waited for its own program to be read.
+struct Reading {
+    waited: Duration,
+    /// Pages that weren't in memory as the wait began. `None` if the system
+    /// doesn't say.
+    unread: Option<usize>,
+    /// Pages that still weren't as it ended.
+    missing: Option<usize>,
+}
+
+impl Reading {
+    /// Has the whole program read and waits for that, but no longer than
+    /// [`READING`] or until [`READ_BY`] after `began`. It never reads itself.
+    /// Asking can take a moment too when the disk has much to do, so it asks
+    /// for little at a time. Whatever goes wrong only ends the wait.
+    fn wait(began: Instant) -> Self {
+        let started = Instant::now();
+        let deadline = (started + READING).min(began + READ_BY);
+        let (mut own, mut unread) = (OwnProgram::open(), None);
+        until_read(deadline, || {
+            let own = own.as_mut()?;
+            let missing = own.missing()?;
+            unread.get_or_insert(missing);
+            if missing > 0 {
+                own.ask(deadline);
+            }
+            Some(missing)
+        });
+        Self {
+            waited: started.elapsed(),
+            unread,
+            // Looked at anew: the last look came before the last requests.
+            missing: own.as_mut().and_then(OwnProgram::missing),
+        }
+    }
+}
+
+/// Asks `missing` again and again until nothing is, it can't say, or the
+/// `deadline` has passed, and returns what it said last.
+fn until_read(deadline: Instant, mut missing: impl FnMut() -> Option<usize>) -> Option<usize> {
+    loop {
+        let left = missing()?;
+        let time = deadline.saturating_duration_since(Instant::now());
+        if left == 0 || time.is_zero() {
+            return Some(left);
+        }
+        thread::sleep(LOOK.min(time));
+    }
+}
+
+/// This process's whole program file, mapped but never touched.
+#[cfg(target_os = "linux")]
+struct OwnProgram {
+    file: File,
+    at: std::ptr::NonNull<u8>,
+    length: usize,
+    page: usize,
+    /// All pages before this one were in memory at the last look.
+    from: usize,
+    /// A byte for each page from there on, whose lowest bit says whether the
+    /// page is in memory.
+    resident: Vec<u8>,
+}
+
+#[cfg(target_os = "linux")]
+impl OwnProgram {
+    /// Linux cuts a request for more than the disk's read-ahead short without
+    /// saying so. This is the least that any disk has by default.
+    const PIECE: usize = 128 * 1024;
+
+    fn open() -> Option<Self> {
+        Self::map(File::open("/proc/self/exe").ok()?)
+    }
+
+    fn map(file: File) -> Option<Self> {
+        let length = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        // SAFETY: sysconf takes a scalar and reads no memory of ours.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
+        // SAFETY: a new mapping of a live descriptor, at a place the kernel
+        // picks. An empty file is refused.
+        let at = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                length,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if at == libc::MAP_FAILED {
+            return None;
+        }
+        Some(Self {
+            file,
+            at: std::ptr::NonNull::new(at.cast())?,
+            length,
+            page,
+            from: 0,
+            resident: vec![0; length.div_ceil(page)],
+        })
+    }
+
+    /// How many of its pages aren't in memory. The kernel calls them all
+    /// present for a file that this user neither owns nor may write.
+    fn missing(&mut self) -> Option<usize> {
+        let before = self.from * self.page;
+        if before >= self.length {
+            return Some(0);
+        }
+        // SAFETY: the rest of the mapping is this value's own, `before` is
+        // less than its length and at a page's start, and there is a byte for
+        // each page from there on.
+        let said = unsafe {
+            libc::mincore(
+                self.at.as_ptr().add(before).cast(),
+                self.length - before,
+                self.resident.as_mut_ptr(),
+            )
+        };
+        if said != 0 {
+            return None;
+        }
+        let read = self
+            .resident
+            .iter()
+            .take_while(|page| **page & 1 == 1)
+            .count();
+        self.resident.drain(..read);
+        self.from += read;
+        Some(self.resident.iter().filter(|page| **page & 1 == 0).count())
+    }
+
+    /// Asks for every piece in which a page was missing, until `deadline`.
+    fn ask(&self, deadline: Instant) {
+        let pages = (Self::PIECE / self.page).max(1);
+        for (index, piece) in self.resident.chunks(pages).enumerate() {
+            if piece.iter().all(|page| page & 1 == 1) {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            let at = (self.from + index * pages) * self.page;
+            // SAFETY: posix_fadvise takes scalar arguments and a live
+            // descriptor.
+            unsafe {
+                libc::posix_fadvise(
+                    self.file.as_raw_fd(),
+                    at as libc::off_t,
+                    (piece.len() * self.page) as libc::off_t,
+                    libc::POSIX_FADV_WILLNEED,
+                )
+            };
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnProgram {
+    fn drop(&mut self) {
+        // SAFETY: nothing else has the mapping, and nothing refers into it.
+        unsafe { libc::munmap(self.at.as_ptr().cast(), self.length) };
+    }
+}
+
+/// Elsewhere nothing is read ahead, so there is nothing to wait for.
+#[cfg(not(target_os = "linux"))]
+struct OwnProgram;
+
+#[cfg(not(target_os = "linux"))]
+impl OwnProgram {
+    fn open() -> Option<Self> {
+        None
+    }
+
+    fn missing(&mut self) -> Option<usize> {
+        None
+    }
+
+    fn ask(&self, _deadline: Instant) {}
 }
 
 impl Go {
@@ -3078,6 +3283,43 @@ mod tests {
         drop(child.stdin.take());
         assert!(before.ends_before_word_from(&Channel(own)));
         child.wait().unwrap();
+    }
+
+    #[test]
+    fn the_wait_for_the_program_ends_when_it_is_read_or_time_is_up() {
+        let far = Instant::now() + Duration::from_secs(60);
+        let mut left = [9, 4, 0, 7].into_iter();
+        assert_eq!(until_read(far, || left.next()), Some(0));
+        assert_eq!(left.next(), Some(7), "nobody asked again");
+
+        assert_eq!(until_read(far, || None), None);
+        assert_eq!(until_read(Instant::now(), || Some(5)), Some(5));
+        let limit = Instant::now() + Duration::from_millis(30);
+        assert_eq!(until_read(limit, || Some(5)), Some(5));
+        assert!(Instant::now() >= limit);
+        // The one before gives up on it only after both.
+        assert!(READ_BY < WARMING);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_program_that_left_memory_is_read_to_its_end() {
+        // On a disk, and longer than one request reads anywhere we know of.
+        let mut file = tempfile::tempfile_in("/var/tmp").unwrap();
+        io::Write::write_all(&mut file, &vec![7; 12 << 20]).unwrap();
+        file.sync_all().unwrap();
+        // SAFETY: posix_fadvise takes scalar arguments and a live descriptor.
+        unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        let mut program = OwnProgram::map(file).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let left = until_read(deadline, || {
+            let missing = program.missing()?;
+            program.ask(deadline);
+            Some(missing)
+        });
+        assert_eq!(left, Some(0));
+        assert!(OwnProgram::map(tempfile::tempfile().unwrap()).is_none());
+        assert!(OwnProgram::open().unwrap().missing().is_some());
     }
 
     #[test]

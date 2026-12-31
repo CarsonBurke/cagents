@@ -577,7 +577,7 @@ def change_steps(parting, lines, start):
            for name, ago in re.findall(r"\b(began|waiting|asked|ended|placed)_ms=(\d+)", told[-1])},
         **({"first_line": round(first_line - let_go)} if first else {}),
         "ready": round(ready - let_go),
-        **{name: int(it) for name, it in re.findall(r"\b(disk_faults)=(\d+)", told[-1])},
+        **{name: int(it) for name, it in re.findall(r"\b(disk_faults|read_wait_ms|unread_pages|still_unread_pages)=(\d+)", told[-1])},
     }
 
 

@@ -4731,7 +4731,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   took, by their own account. `change_ms` says when, after the old one let go, its
   process had ended (`ended`), the new one was given its place (`placed`) and wrote its
   first line (`first_line`), whichever version the old one is. `disk_faults` leaves out
-  waits for pages already being read ahead, so 0 doesn't say that nothing waited.
+  waits for pages already being read ahead, so 0 doesn't say that nothing waited. It ends when
+  the new service has its place, not when it is ready.
   With `--install`, for releases from 0.2.20 on, it starts the installed service
   again, as only one that is started here writes `service.log`. For switches that check command waits, `--steps` also records `commands_ms` on
   each leg. Each pair is when the command began and ended, in milliseconds from
