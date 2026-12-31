@@ -62,6 +62,11 @@ fn against_lines(against: &[Against], local: &[LocalWarning]) -> Vec<AgainstLine
             lines.push(AgainstLine { text, tone });
         }
     };
+    let mut failed = Vec::new();
+    let mut running = Vec::new();
+    let mut has_checks = false;
+    let mut has_checks_may_start = false;
+    let mut unlisted = Vec::new();
     for item in against {
         match item {
             Against::NewCommits(_) => {
@@ -70,35 +75,27 @@ fn against_lines(against: &[Against], local: &[LocalWarning]) -> Vec<AgainstLine
             Against::Objection(_) => {
                 push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Error);
             }
-            _ => {}
+            Against::FailedCheck(_) => failed.push(item.clone()),
+            Against::RunningCheck(_) => running.push(item.clone()),
+            Against::Checks => has_checks = true,
+            Against::ChecksMayStart => has_checks_may_start = true,
+            Against::UnlistedChecks(_) => unlisted.push(item.clone()),
         }
     }
-    let failed: Vec<Against> = against
-        .iter()
-        .filter(|item| matches!(item, Against::FailedCheck(_)))
-        .cloned()
-        .collect();
     if !failed.is_empty() {
         push_said(&mut lines, &failed, NoticeTone::Error);
     }
-    let running: Vec<Against> = against
-        .iter()
-        .filter(|item| matches!(item, Against::RunningCheck(_)))
-        .cloned()
-        .collect();
     if !running.is_empty() {
         push_said(&mut lines, &running, NoticeTone::Muted);
     }
-    if against.contains(&Against::Checks) {
+    if has_checks {
         push_said(&mut lines, &[Against::Checks], NoticeTone::Warning);
     }
-    if against.contains(&Against::ChecksMayStart) {
+    if has_checks_may_start {
         push_said(&mut lines, &[Against::ChecksMayStart], NoticeTone::Warning);
     }
-    for item in against {
-        if matches!(item, Against::UnlistedChecks(_)) {
-            push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Warning);
-        }
+    for item in &unlisted {
+        push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Warning);
     }
     for warning in local {
         lines.push(AgainstLine {
@@ -155,11 +152,23 @@ fn steward_entry_matches(
         crate::work::ItemKey::Branch(identity) => {
             matched_projects.contains(&entry.item.project.as_path())
                 && head_branch.is_some_and(|branch| {
-                    identity == &crate::work::branch_identity(std::ffi::OsStr::new(branch))
+                    *identity == crate::work::branch_identity(std::ffi::OsStr::new(branch))
                 })
         }
         crate::work::ItemKey::Worktree(path) => worktree_paths.contains(&path.as_path()),
     }
+}
+
+/// Resolves `dir` to its owning checkout via longest-prefix match against all
+/// known worktree roots, so a nested worktree (e.g. `/repo/.worktrees/other`)
+/// never falsely matches the primary checkout `/repo`.
+fn directory_belongs_to_worktrees<'a>(
+    dir: &'a Path,
+    all_roots: &[&'a Path],
+    matched: &[&Path],
+) -> bool {
+    worktree_ui::worktree_root(dir, all_roots.iter().copied())
+        .is_some_and(|root| matched.contains(&root))
 }
 
 #[derive(Default)]
@@ -676,9 +685,11 @@ impl Cagents {
             }
             Action::Confirm => self.merge_confirmed(),
             Action::Anyway(anyway) => {
-                let local = anyway
-                    .then(|| self.local_merge_warnings_for_dialog())
-                    .unwrap_or_default();
+                let local = if anyway {
+                    self.local_merge_warnings_for_dialog()
+                } else {
+                    Vec::new()
+                };
                 let state = &mut self.merge_pull_request;
                 // What a merge under way was confirmed with stays as it is.
                 if let Some(dialog) =
@@ -916,6 +927,7 @@ impl Cagents {
             dialog.unclear = true;
             dialog.second_look = true;
             dialog.anyway = false;
+            dialog.acknowledged_local.clear();
             let asked = Asked {
                 pull_request: dialog.key.clone(),
                 shown: dialog.shown.clone(),
@@ -1111,13 +1123,53 @@ impl Cagents {
                 PullRequestKey::from_url(pr.url.as_str())
                     .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
             });
+        let pane_head_repo = self.cards.values().find_map(|runtime| {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                return None;
+            };
+            if let Some(target) = pane.review.target().filter(|target| {
+                PullRequestKey::from_url(target.pull_request.url.as_str())
+                    .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+            }) {
+                return target.pull_request.head_repository_key();
+            }
+            pane.review
+                .listed_target(key.number)
+                .filter(|target| {
+                    PullRequestKey::from_url(target.pull_request.url.as_str())
+                        .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+                })
+                .and_then(|target| target.pull_request.head_repository_key())
+        });
         let head_branch = pull_request
             .map(|pr| pr.head_ref_name.as_str())
             .or_else(|| sidebar_pr.map(|pr| pr.head_ref.as_str()));
         let head_repo = pull_request
             .and_then(PullRequest::head_repository_key)
-            .or_else(|| sidebar_pr.and_then(|pr| pr.head_repository.clone()));
-        let target_repo = head_repo.as_ref().unwrap_or(&key.repository);
+            .or_else(|| sidebar_pr.and_then(|pr| pr.head_repository.clone()))
+            .or(pane_head_repo);
+        // A same-repository PR cannot merge a branch into itself, so when the
+        // head repository is absent and head_ref_name == base_ref_name it is a
+        // fork PR: do not fall back to the base repository or match local
+        // branches of it.
+        let target_repo = match &head_repo {
+            Some(repo) => Some(repo),
+            None if pull_request.is_some_and(|pr| pr.head_ref_name == pr.base_ref_name) => None,
+            None => Some(&key.repository),
+        };
+
+        let mut all_roots: Vec<&Path> = self
+            .known_worktree_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        if let Some(board) = self.work_ui.board() {
+            for item in &board.items {
+                if let Some(worktree) = &item.worktree {
+                    all_roots.push(worktree.path.as_path());
+                }
+            }
+        }
 
         let mut matched_projects: Vec<&Path> = Vec::new();
         let mut matched_worktrees: Vec<&crate::sidebar::SidebarWorktree> = Vec::new();
@@ -1133,8 +1185,9 @@ impl Cagents {
                 .and_then(GitHubAvailability::repository_key)
                 .or_else(|| self.repository_load.read_repository(project.id))
                 .or_else(|| project_lists_pr.then_some(&key.repository));
-            let project_matches_target =
-                project_repo.is_some_and(|repo| repo.same_repository(target_repo));
+            let project_matches_target = target_repo.is_some_and(|target_repo| {
+                project_repo.is_some_and(|repo| repo.same_repository(target_repo))
+            });
             if project_matches_target {
                 let repo_path = project.repository.as_path();
                 if !matched_projects.contains(&repo_path) {
@@ -1142,17 +1195,21 @@ impl Cagents {
                 }
             }
             for worktree in project.worktrees.iter() {
+                all_roots.push(worktree.path.as_path());
                 let by_board = board_items.iter().any(|item| {
                     item.worktree
                         .as_ref()
                         .is_some_and(|wt| wt.path == worktree.path)
                 });
-                let by_branch = !worktree.detached
-                    && head_branch.is_some_and(|branch| worktree.branch.as_deref() == Some(branch))
-                    && match &worktree.head_repository {
-                        Some(wt_repo) => wt_repo.same_repository(target_repo),
-                        None => project_matches_target,
-                    };
+                let by_branch = target_repo.is_some_and(|target_repo| {
+                    !worktree.detached
+                        && head_branch
+                            .is_some_and(|branch| worktree.branch.as_deref() == Some(branch))
+                        && match &worktree.head_repository {
+                            Some(wt_repo) => wt_repo.same_repository(target_repo),
+                            None => project_matches_target,
+                        }
+                });
                 if by_board || by_branch {
                     matched_worktrees.push(worktree);
                     let path = worktree.path.as_path();
@@ -1172,8 +1229,9 @@ impl Cagents {
             && self.durable.cards.iter().any(|card| {
                 card.existence.is_open()
                     && matches!(card.kind, CardKind::Chat(_) | CardKind::Terminal(_))
-                    && worktree_ui::card_directory(card)
-                        .is_some_and(|dir| worktree_paths.iter().any(|wt| dir.starts_with(wt)))
+                    && worktree_ui::card_directory(card).is_some_and(|dir| {
+                        directory_belongs_to_worktrees(dir, &all_roots, &worktree_paths)
+                    })
                     && self
                         .sidebar_state
                         .card_activity(card.id)
@@ -1200,9 +1258,20 @@ impl Cagents {
             warnings.push(LocalWarning::StewardActive);
         }
 
+        let pr_head_oid = pull_request
+            .map(|pr| pr.head_ref_oid.as_str())
+            .filter(|oid| !oid.is_empty());
+        let item_matches_pr_head = |item: &crate::work::Item| {
+            pr_head_oid
+                .is_some_and(|pr_oid| item.head.as_ref().is_some_and(|head| head.oid == pr_oid))
+        };
+
         let mut has_unpushed = false;
         let mut unpushed_count: Option<u64> = None;
         for item in &board_items {
+            if item_matches_pr_head(item) {
+                continue;
+            }
             let item_unpushed = item.head.is_some()
                 && match item.head_comparison {
                     Some(compared) => compared.unpushed == Some(true),
@@ -1222,14 +1291,15 @@ impl Cagents {
                     .is_some_and(|wt| wt.path == worktree.path)
             });
             let synced_with_pr = matching_item.is_some_and(|item| {
-                item.head_comparison
-                    .is_some_and(|compared| compared.unpushed == Some(false))
+                item_matches_pr_head(item)
+                    || item
+                        .head_comparison
+                        .is_some_and(|compared| compared.unpushed == Some(false))
                     || (item.head_comparison.is_none()
                         && item.head.as_ref().is_some_and(|head| {
-                            pull_request.is_some_and(|pr| head.oid == pr.head_ref_oid)
-                                || item.pull_request.as_ref().is_some_and(|pr| {
-                                    pr.contains_local_head && head.oid == pr.head_oid
-                                })
+                            item.pull_request
+                                .as_ref()
+                                .is_some_and(|pr| pr.contains_local_head && head.oid == pr.head_oid)
                         }))
             });
             if !synced_with_pr && let Some(ahead) = worktree.ahead.filter(|&count| count > 0) {
@@ -1254,9 +1324,11 @@ impl Cagents {
             && self.cards.values().any(|runtime| match runtime {
                 CardRuntime::Repository(runtime) => {
                     runtime.blocks_navigation()
-                        && worktree_paths
-                            .iter()
-                            .any(|wt| runtime.descriptor.worktree.starts_with(wt))
+                        && directory_belongs_to_worktrees(
+                            runtime.descriptor.worktree.as_path(),
+                            &all_roots,
+                            &worktree_paths,
+                        )
                 }
                 _ => false,
             });

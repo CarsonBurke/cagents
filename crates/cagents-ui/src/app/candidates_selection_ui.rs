@@ -425,19 +425,49 @@ impl Cagents {
         };
         let count = dialog.members.len();
         let deletable = dialog.worktrees().count();
-        let going = if dialog.delete_worktrees {
-            self.going(dialog).count()
+        let going_worktrees: Vec<(WorktreeId, &Path)> = if dialog.delete_worktrees {
+            self.going(dialog)
+                .map(|(_, worktree, path)| (worktree, path))
+                .collect()
         } else {
-            0
+            Vec::new()
         };
+        let going = going_worktrees.len();
+        let checking = dialog.delete_worktrees
+            && self
+                .worktree_deletion_checking(going_worktrees.iter().map(|(worktree, _)| *worktree));
         // Blockers clear in the background, as a deletion finishes or an
         // editor saves, so they are read live; Confirm reads them again.
         let blockers = self.dismissal_blockers(dialog);
+        let closing = self.closing_terminals(&going_worktrees);
+        let loses = |worktree: &WorktreeId| {
+            self.project_ui.deletion_loses(*worktree) || closing.contains(worktree)
+        };
+        // Keep order steady while checks arrive; once every review is in, sort
+        // blocked and warning-bearing rows first so they are in view without
+        // scrolling, matching `candidates_deletion`.
+        let mut order: Vec<usize> = (0..dialog.members.len()).collect();
+        if dialog.delete_worktrees && !checking {
+            order.sort_by_key(|&index| {
+                let Some((_, worktree, _)) = &dialog.members[index].worktree else {
+                    return 2u8;
+                };
+                if blockers.contains_key(worktree) {
+                    0
+                } else if self.worktree_kept(*worktree).is_some() {
+                    2
+                } else if loses(worktree) {
+                    0
+                } else {
+                    1
+                }
+            });
+        }
         let members = widget::column::with_children(
-            dialog
-                .members
-                .iter()
-                .map(|member| {
+            order
+                .into_iter()
+                .map(|index| {
+                    let member = &dialog.members[index];
                     // Its worktree matters once it is to go too.
                     let worktree = member
                         .worktree
@@ -510,19 +540,17 @@ impl Cagents {
             );
             // What a deletion would lose says nothing while it cannot run.
             if going > 0 && blockers.is_empty() {
-                let worktrees = self
-                    .going(dialog)
-                    .map(|(_, worktree, path)| (worktree, path))
-                    .collect::<Vec<_>>();
-                rows.extend(self.listed_worktree_deletion_rows(&worktrees, worktrees.len()));
+                let losing = going_worktrees
+                    .iter()
+                    .filter(|(worktree, _)| loses(worktree))
+                    .count();
+                rows.extend(self.listed_worktree_deletion_rows(&going_worktrees, losing));
             }
         }
         let confirm = match going {
             0 => format!("Dismiss {}", candidates(count)),
             going => format!("Dismiss and delete {}", worktrees(going)),
         };
-        let checking = dialog.delete_worktrees
-            && self.worktree_deletion_checking(self.going(dialog).map(|(_, worktree, _)| worktree));
         let actions = dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(close_focus_id())

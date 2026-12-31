@@ -270,7 +270,7 @@ fn new_commits_need_a_choice_of_their_own() {
         question.standing.head = commit.repeat(40);
         question
     };
-    let mut app = asked(new("c"));
+    let app = asked(new("c"));
     assert!(confirmed(&app).is_none());
     assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
 
@@ -1782,6 +1782,7 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     // Board-only unpushed & dirty worktree without any sidebar project.
     let mut app = crate::app::tests::context_inspector_test_app(true);
     let mut item = board_item_for_pr1();
+    item.head.as_mut().unwrap().oid = "b".repeat(40);
     item.head_comparison = Some(crate::work::HeadComparison {
         unpushed: Some(true),
         unpulled: Some(false),
@@ -1825,4 +1826,147 @@ fn unpushed_commits_and_uncommitted_edits_guard_merge() {
     drop(answer_now(&mut app, question(Vec::new(), None)));
     assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
     assert!(confirmed(&app).is_some());
+}
+
+/// An active agent inside a nested worktree (e.g. `/r/.worktrees/other-task`)
+/// must not trigger a working-agent warning when merging a PR whose branch is
+/// checked out in the primary checkout `/r`.
+#[test]
+fn nested_worktree_activity_does_not_false_match_primary_checkout_pr() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r");
+    let nested = crate::sidebar::SidebarWorktree::from_durable(
+        crate::model::WorktreeId::new(),
+        "/r/.worktrees/other-task".into(),
+        Some("other-task".into()),
+    );
+    app.sidebar_model.projects[0].worktrees.push(nested);
+
+    let mut card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(session) = &mut card.kind else {
+        unreachable!()
+    };
+    session.launch.working_directory = "/r/.worktrees/other-task/src".into();
+    let card_id = card.id;
+    Arc::make_mut(&mut app.durable).cards.push(card);
+    app.sidebar_state.set_card_activity(
+        card_id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ),
+    );
+
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+    assert!(
+        !dialog_texts(&app)
+            .iter()
+            .any(|text| text == "An agent is still working on this branch")
+    );
+
+    // By contrast, an agent in a plain subdirectory of `/r` still guards `/r`.
+    let mut sub_card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(sub_session) = &mut sub_card.kind else {
+        unreachable!()
+    };
+    sub_session.launch.working_directory = "/r/crates/app".into();
+    let sub_id = sub_card.id;
+    Arc::make_mut(&mut app.durable).cards.push(sub_card);
+    app.sidebar_state.set_card_activity(
+        sub_id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ),
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+}
+
+/// When `head_repository` is absent and `head_ref_name == base_ref_name`, the
+/// PR is necessarily from a fork and must not match the maintainer's local
+/// default branch or branch-only steward runs.
+#[test]
+fn fork_pr_with_missing_head_repository_and_same_branch_name_does_not_match_local_main() {
+    use crate::candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, State as StewardState},
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "main", "/r");
+    {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(4);
+        wt.dirty = Some(crate::repository::DirtyState {
+            unstaged: 2,
+            ..Default::default()
+        });
+    }
+    app.steward.queue = Some(Arc::new(Queue {
+        entries: vec![Entry {
+            id: uuid::Uuid::new_v4(),
+            item: ItemRef {
+                project: "/r/.git".into(),
+                key: crate::work::ItemKey::Branch("main".into()),
+                pull_request: None,
+            },
+            mode: Mode::Soft,
+            state: StewardState::Running,
+            queued_at_unix_ms: 100,
+            queued_by: None,
+            finished_at_unix_ms: None,
+            automation: None,
+            firing: None,
+            agent: None,
+            note: None,
+        }],
+    }));
+
+    let mut fork_question = question(Vec::new(), None);
+    fork_question.pull_request.head_ref_name = "main".into();
+    fork_question.pull_request.base_ref_name = "main".into();
+    fork_question.pull_request.head_repository = None;
+    fork_question.pull_request.head_repository_owner = None;
+
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, fork_question));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+}
+
+/// Immediately after pushing, GitHub's fresh `Question` already has the local
+/// head OID even if the Work board's cached `head_comparison` still says
+/// `unpushed: Some(true)` — do not show a stale unpushed-commits warning.
+#[test]
+fn matching_fresh_pr_head_oid_suppresses_stale_board_unpushed_warning() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
+    app.sidebar_model.projects[0].worktrees[0].ahead = Some(2);
+
+    let mut item = board_item_for_pr1();
+    item.worktree.as_mut().unwrap().path = "/r/wt-feature".into();
+    item.head = Some(crate::work::Head {
+        oid: "a".repeat(40),
+        committed_at_unix_ms: Some(900),
+    });
+    item.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(false),
+    });
+    item.pull_request.as_mut().unwrap().contains_local_head = false;
+    push_board_item(&mut app, 1, item);
+
+    // `question()` reports `pull_request.head_ref_oid == "aaaa..."`, matching `item.head.oid`.
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+    assert!(
+        !dialog_texts(&app)
+            .iter()
+            .any(|text| text.contains("isn't pushed") || text.contains("aren't pushed"))
+    );
 }

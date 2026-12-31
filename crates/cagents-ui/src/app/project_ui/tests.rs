@@ -3664,13 +3664,15 @@ fn a_list_that_scrolls_says_beneath_it_what_even_one_worktree_loses() {
 }
 
 /// Dismissing several candidates when only one of their worktrees is deleted
-/// shows that worktree's loss warning once on its row and never repeats it
-/// verbatim beneath the list.
+/// sorts that warning-bearing row to the top of the list (even when it was
+/// last in selection order) and shows its loss warning once without repeating
+/// it verbatim beneath the list.
 #[test]
 fn dismissing_candidates_does_not_repeat_single_deleted_worktree_warning() {
     use crate::candidates::{Candidate, CandidateId, State};
     let (mut app, _directory, _, _) = two_worktrees();
-    let worktrees: Vec<_> = (0..=LISTED_WHOLE)
+    // Place the losing worktree last behind 3 kept worktrees (`[kept, kept, kept, losing]`).
+    let worktrees: Vec<_> = (0..=LISTED_WHOLE + 1)
         .map(|at| {
             SidebarWorktree::from_durable(
                 WorktreeId::new(),
@@ -3684,9 +3686,10 @@ fn dismissing_candidates_does_not_repeat_single_deleted_worktree_warning() {
         .extend(worktrees.iter().cloned());
     let candidates: Vec<_> = worktrees
         .iter()
-        .map(|worktree| Candidate {
+        .enumerate()
+        .map(|(index, worktree)| Candidate {
             id: CandidateId::new_v4(),
-            title: "Fix".into(),
+            title: format!("Candidate {index}"),
             description: String::new(),
             project: "/repo/.git".into(),
             worktree: worktree.path.clone(),
@@ -3713,12 +3716,13 @@ fn dismissing_candidates_does_not_repeat_single_deleted_worktree_warning() {
         inspection.ignored_total = 1;
     });
     let kept = Answer::Kept("Another candidate is still open in it.".into());
-    app.project_ui
-        .answer_deletion_check(worktrees[0].id, losing);
-    for worktree in &worktrees[1..] {
+    let last = worktrees.len() - 1;
+    for worktree in &worktrees[..last] {
         app.project_ui
             .answer_deletion_check(worktree.id, kept.clone());
     }
+    app.project_ui
+        .answer_deletion_check(worktrees[last].id, losing);
     let said = super::super::chat_ui::tests::texts(
         app.candidates_selection_dialog().unwrap(),
         iced::Size::new(1200.0, 800.0),
@@ -3728,6 +3732,19 @@ fn dismissing_candidates_does_not_repeat_single_deleted_worktree_warning() {
         .filter(|text| text.contains("will be lost"))
         .collect();
     assert_eq!(lost, ["Ignored files will be lost: .env."], "{said:?}");
+    let losing_title = format!("Candidate {last}");
+    let losing_pos = said
+        .iter()
+        .position(|text| text.as_str() == losing_title)
+        .expect("losing candidate is shown");
+    let first_kept_pos = said
+        .iter()
+        .position(|text| text == "Candidate 0")
+        .expect("kept candidate is shown");
+    assert!(
+        losing_pos < first_kept_pos,
+        "losing row must sort to the top above staying rows: {said:?}"
+    );
 }
 
 /// A question about several worktrees says of all of them at once that their
