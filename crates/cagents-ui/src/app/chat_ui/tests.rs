@@ -44238,6 +44238,30 @@ fn a_message_whose_reopened_chat_cannot_be_attached_is_a_draft_again() {
     assert!(!f.app.chat_ui.held_for_update.contains_key(&f.card));
 }
 
+/// The same where the answer waits for the workspace to be written again, and
+/// the projects were replaced before it could be.
+#[test]
+fn a_message_whose_reopened_chat_outlasts_its_projects_is_a_draft_again() {
+    let (mut f, reopening) = message_sent_in_a_stopped_shared_codex_chat();
+    let attaching = project_live_shared_recovery(&mut f);
+    let late = live_shared_recovery_handle(&f);
+    answer_start(&mut f.app, reopening, Ok(late));
+    f.app.set_workspace_reopening(Some(
+        crate::app::shared_views::WorkspaceReopening::Unverified,
+    ));
+    let attached = live_shared_recovery_handle(&f);
+    answer_start(&mut f.app, attaching, Ok(attached));
+    assert!(chat_runtime(&f.app, f.card).holds_until_connected());
+
+    f.app.workspace_model.identity = uuid::Uuid::new_v4();
+    f.app.set_workspace_reopening(None);
+    drop(f.app.resume_workspace_chat_transitions());
+    assert!(f.app.chat_ui.attempt(f.card).is_none());
+    let runtime = chat_runtime(&f.app, f.card);
+    assert!(!runtime.holds_until_connected());
+    assert_eq!(runtime.composer.text().trim(), f.draft);
+}
+
 /// The same where the view moves on again, to what this window can't attach
 /// to by itself, while the published chat is being attached.
 #[test]
