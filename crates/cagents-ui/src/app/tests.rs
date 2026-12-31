@@ -20018,6 +20018,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         lsp_ui: lsp_ui::State::new(LspManager::from_settings(&settings)),
         lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
         navigation_save: None,
+        navigation_save_durable: false,
         replica_capture: ReplicaCapture::default(),
         navigation_save_generation: 0,
         pending_repository_reconciliation: Vec::new(),

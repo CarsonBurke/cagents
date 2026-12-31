@@ -529,7 +529,7 @@ impl Cagents {
             // Saved now, though it is browsing: a shared view holds the
             // pane's kind, and an update to that view arriving before a
             // deferred save would put the previous pull request back.
-            self.persist();
+            self.persist_reconstructible();
         }
         if forget_panel
             && let Some(state) = self.card_state_mut(card)
