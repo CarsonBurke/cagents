@@ -4760,7 +4760,9 @@ its private user (`others_cpu_s`). A busy computer takes up to three times as lo
 same switch. The limits stay the same, but a failure that took too long says `too_busy` if
 it met its limit without the time others can have cost it: `cpu_stalled` times their share
 of the CPU time, for as much of the wait as was measured, until the new version
-served (`measured_ms`). A version that keeps the CPUs busy itself isn't excused. `--quiet SECONDS`
+served (`measured_ms`). The new version's own work raises `cpu_stalled` too, so part of a wait
+it caused itself can be excused while others work as well. Nothing is excused that is more
+than 200 ms over its limit. `--quiet SECONDS`
 waits at most that long before a switch for a moment with a `cpu_stalled` below 0.2. `--keep` keeps the
 private user's files, with what the service said in `service.log` (`--way update` or
 `--steps`, up to a strike after which a client started it).

@@ -69,6 +69,9 @@ FIRST_ANSWER_MS = 300
 # What an agent with too much to do answers, whether or not there is an update.
 QUEUE_FULL = re.compile(r"already has \d+ prompts waiting")
 USABLE_MS = 2000
+# How far over its limit others' work can excuse a wait. In 37 updates to 20 commits on a busy host it explained
+# up to 136 ms of a client's wait, and of a command's up to 206 ms where the client's stayed unexplained.
+EXCUSED_MS = 200
 # `--quiet` waits while something waits for a CPU for this share of the time or more. The same two releases switched
 # in 137 to 179 ms below it and in up to 478 ms above.
 BUSY = 0.2
@@ -692,7 +695,7 @@ class Traffic:
                 took, began = max(since)
                 self.fail("command_waited_too_long",
                           f"one {what} took {took:.0f} ms, and {max(before)[0]:.0f} ms before the switch; "
-                          f"it began {began * 1000.0:+.0f} ms from the press",
+                          f"it began {began * 1000.0:+.0f} ms from the press", waited_ms=round(took),
                           too_busy=all(explained(*command) for command in since if command[0] > limit))
 
         if keep_times:
@@ -1126,8 +1129,11 @@ def stalled_by_others(leg):
 
 def only_too_busy(leg, waited_ms, limit_ms, measured_ms=None):
     """Whether what took too long would have met its limit but for the time others' work can have cost it. That is
-    known only of the part of the wait that was measured: `measured_ms`, or up to as much as the switch took."""
-    if waited_ms is None:
+    known only of the part of the wait that was measured: `measured_ms`, or up to as much as the switch took.
+
+    The new version's own work also has things wait for a CPU, and raises what others seem to have cost. So however
+    busy the host was, what is over the limit by more than EXCUSED_MS counts."""
+    if waited_ms is None or waited_ms - limit_ms > EXCUSED_MS:
         return False
     if measured_ms is None:
         measured_ms = min(waited_ms, leg.get("measured_ms", 0.0))
@@ -1700,7 +1706,8 @@ class Proof(torture.TortureRun):
         if not trace and (leg["longest_wait_ms"] is None or leg["longest_wait_ms"] > limit):
             self.record_failure("client_waited_too_long", "startup",
                                 f"{leg['longest_wait_ms']} ms without a serving service, not {limit}",
-                                kill_index=leg["leg"], too_busy=only_too_busy(leg, leg["longest_wait_ms"], limit))
+                                kill_index=leg["leg"], waited_ms=leg["longest_wait_ms"],
+                                too_busy=only_too_busy(leg, leg["longest_wait_ms"], limit))
         if traffic and not trace:
             traffic.check_waits(pressed, limit, leg, (cpu_time.began, cpu_time.until))
         leg["press_to_serving_ms"] = round((usable - pressed) * 1000.0, 1)

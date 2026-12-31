@@ -108,11 +108,17 @@ class Verdict(unittest.TestCase):
         self.assertLessEqual(len(covers), 140)
         self.assertTrue(rehearsal.COVERS.fullmatch(covers))
         slow, tabs, search = ({"kind": kind} for kind in ("command_waited_too_long", "app_tabs", "app_search"))
-        self.assertEqual(rehearsal.in_short({}), "")
-        self.assertEqual(rehearsal.in_short({"0.2.19": [tabs], "0.2.22": [tabs]}), "; failed once: app_tabs")
-        says = COVERS + rehearsal.in_short({"0.2.19": [slow, tabs, search], "0.2.22": [slow]})
-        self.assertTrue(says.endswith("; failed once: command_waited_too_long and 2 more"))
+        self.assertEqual(rehearsal.in_short({}, 48), "")
+        self.assertEqual(rehearsal.in_short({"0.2.19": [tabs], "0.2.22": [tabs]}, 48), "; failed once: app_tabs")
+        says = COVERS + rehearsal.in_short({"0.2.19": [slow, tabs, search], "0.2.22": [slow]}, 140 - len(COVERS))
+        self.assertTrue(says.endswith("; failed once: command_waited_too_long, +2"))
         self.assertLessEqual(len(says), 140)
+        # Beside the longest wait there may be no room for a name, and part of one would mislead.
+        covers += rehearsal.how_long({"0.2.22": [{"waited_ms": 12345.6}]})
+        for once, count in (([slow], "1 check"), ([slow, tabs, search], "3 checks")):
+            says = covers + rehearsal.in_short({"0.2.19": once}, 140 - len(covers))
+            self.assertTrue(says.endswith(f" ms; failed once: {count}"))
+            self.assertLessEqual(len(says), 140)
 
     def test_people_update_from_the_offered_release_and_the_newest_nightly_before_it(self):
         self.assertEqual(rehearsal.sources("0.2.23", "0.2.19", RELEASES), ["0.2.19", "0.2.22"])
@@ -463,12 +469,12 @@ class Runner(unittest.TestCase):
             self.assertEqual(rehearsal.main(["require", SHA, "--bundle", BUNDLE]), 0)
         self.assertIn("; failed once: app_tabs", output.getvalue())
         # So is that nobody could tell how long people wait, which fits beside it.
-        slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "346 ms"}
+        slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "346 ms", "waited_ms": 345.9}
         permission = [{"kind": f"app_{part}", "area": "app", "detail": ""} for part in ("permission", "order", "bot")]
-        says = self.rehearse({"0.2.19": [], "0.2.22": []}, {"0.2.22": [slow]}, _0_2_19=permission)[-1][2]
-        self.assertEqual(says, f"{COVERS}; untimed; failed once: app_permission and 2 more")
+        says = self.rehearse({"0.2.19": [], "0.2.22": []}, {"0.2.22": [slow | {"waited_ms": 301.2}, slow]}, _0_2_19=permission)[-1][2]
+        self.assertEqual(says, f"{COVERS}; untimed 346 ms; failed once: app_permission, +2")
         self.assertLessEqual(len(says), 140)
-        self.assertEqual(json.loads(verdict.read_text())["not_measured"], {"0.2.22": ["client_waited_too_long: 346 ms"]})
+        self.assertEqual(json.loads(verdict.read_text())["not_measured"], {"0.2.22": ["client_waited_too_long: 346 ms"] * 2})
         self.assertEqual(rehearsal.COVERS.search(says)[0], COVERS)
         # A refusal isn't blamed on it.
         self.assertEqual(self.rehearse({"0.2.19": [], "0.2.22": [lost]}, _0_2_19=[tabs])[-1], (SHA, "failure", COVERS))
@@ -535,8 +541,8 @@ class Runner(unittest.TestCase):
         def report(*failures, **other):
             return whole | {"failures": list(failures)} | other
         busy, unknown = report(explained), report(explained, slow)
-        self.assertEqual(update(busy, busy), ([], [], [explained]))
-        self.assertEqual(update(report(explained, tab), busy), ([], [tab], [explained]))
+        self.assertEqual(update(busy, busy), ([], [], [explained, explained]))
+        self.assertEqual(update(report(explained, tab), busy), ([], [tab], [explained, explained]))
         self.assertEqual(update(report(tab), busy), ([], [tab], [explained]))
         self.assertEqual(update(busy, report()), ([], [explained], []))
         # Twice too slow, and others' work doesn't explain it.
@@ -551,7 +557,7 @@ class Runner(unittest.TestCase):
                         report(explained, draft_left=False), report(explained, app=[])):
             for first in (busy, unknown, halfway):
                 self.assertEqual(update(first, halfway), (None, [], []))
-            self.assertEqual(update(halfway, busy), ([], [], [explained]))
+            self.assertEqual(update(halfway, busy), ([], [], [explained, explained]))
         # What isn't about time refuses it, however busy the host was.
         self.assertEqual(update(busy, report(explained, lost)), ([explained, lost], [], []))
         self.assertEqual(update(busy, report(explained, tab)), ([explained, tab], [], []))

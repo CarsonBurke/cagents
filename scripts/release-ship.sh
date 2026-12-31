@@ -490,7 +490,11 @@ require_rehearsal() {
         case $status in
             0)
                 # It counts as a pass, and whoever releases it should know.
-                [[ $reason != *'; untimed'* ]] || once="; how long people wait was not measured, as the build host was too busy"
+                if [[ $reason =~ \;\ untimed\ ([0-9]+)\ ms ]]; then
+                    once="; one wait took ${BASH_REMATCH[1]} ms, which is too long, but others' work on the build host can explain it"
+                elif [[ $reason == *'; untimed'* ]]; then  # recorded before the time was part of it
+                    once="; how long people wait was not measured, as the build host was too busy"
+                fi
                 [[ $reason != *'; failed once: '* ]] || once+="; failed once: ${reason##*; failed once: }"
                 step "The update to it was rehearsed$once"
                 return 0
