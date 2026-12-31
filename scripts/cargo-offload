@@ -3961,8 +3961,9 @@ class Offload:
             if (held.get("host"), held.get("base")) == (self.host, base):
                 # It lost its connection, which the build host may not have
                 # noticed yet. Its place in line is this build's.
-                # Another at the same time gets one of its own.
-                with contextlib.suppress(FileExistsError):
+                # Another at the same time gets one of its own, as does any
+                # that can't leave a mark here, whose directory may be full.
+                with contextlib.suppress(OSError):
                     open(held["lock"] + ".reclaimed", "x").close()
                     self.since = held.get("since")
             return None

@@ -1868,6 +1868,18 @@ fn bounded_allocation() {
         self.assertEqual([build.held("base") for build in builds], [None, None])
         self.assertEqual([build.since for build in builds], [5, None])
 
+    def test_a_build_that_cannot_mark_a_lost_hold_gets_a_new_place(self):
+        runtime = self.root / "read-only"
+        runtime.mkdir()
+        lock = runtime / "lock"
+        lock.touch()
+        runtime.chmod(0o500)
+        self.addCleanup(runtime.chmod, 0o700)
+        held = json.dumps({"host": "stand-in", "base": "base", "lock": str(lock), "since": 5})
+        build = offload.Offload("stand-in", None, {offload.HELD: held})
+        self.assertIsNone(build.held("base"))
+        self.assertIsNone(build.since)
+
     def test_a_held_exec_builds_all_its_cargo_commands_in_one_lease(self):
         log = self.root / "requests"
         env = self.remote_env() | {"STAND_IN_LOG": str(log)}
