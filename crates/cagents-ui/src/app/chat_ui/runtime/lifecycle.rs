@@ -827,6 +827,7 @@ impl Runtime {
     /// provider that stopped by itself resumes only where its daemon says so.
     pub(in crate::app) fn resumes_in_place(&self) -> bool {
         self.session.proof.is_some()
+            && !self.lost_attachment()
             && !self.has_connected_saved_history(&self.snapshot)
             && (self.terminal_handoff_stopped
                 || self.resume_failed

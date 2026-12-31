@@ -319,6 +319,7 @@ impl Cagents {
         }
         let needs_name = self.channel_needs_name(target.card);
         let card_activity = self.sidebar_state.card_activity(target.card);
+        let start_carries_message = self.start_carries_message(target.card);
         if let Some(runtime) = self.chat_ui.parked.get_mut(&target.card)
             && runtime.target == target
         {
@@ -624,9 +625,10 @@ impl Cagents {
                         card_activity,
                     );
                 runtime.set_disconnected(true);
-                if runtime.lost_attachment() {
+                if runtime.lost_attachment() && !start_carries_message {
                     // A quick restart can race the last stopped snapshot.
-                    // Keep what waited for that provider with the reader.
+                    // Keep what waited for that provider with the reader, unless
+                    // this window's own fresh send started the resume.
                     runtime.hold_after_stop();
                 }
                 runtime.error = Some(error.clone());

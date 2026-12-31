@@ -29101,6 +29101,7 @@ fn restore_waiting_records_returned_ids_against_later_completed_queue() {
 fn an_open_pane_rejoins_a_crashed_codex_restarted_elsewhere_without_sending() {
     for saw_stop in [true, false] {
         let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        app.workspace.resize_viewport(1280.0);
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.queued_messages = saved_queue();
             snapshot.busy = !saw_stop;
@@ -29242,6 +29243,58 @@ fn an_open_pane_needs_a_missing_subscription_and_a_confirmed_conversation() {
         drop(app.reattach_now(card, Instant::now()));
         assert!(app.chat_ui.attempt(card).is_none());
     }
+}
+
+/// A window that starts a resume by sending a fresh message can receive
+/// NOT_ATTACHED on its old subscription before the new one reports ready.
+/// That disconnect must not demote the fresh message that triggered the resume.
+#[test]
+fn a_local_send_to_resume_keeps_its_fresh_message_across_old_stream_detach() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.after_stop = AfterStop::Known(true);
+    write(&mut app, card, "Fresh question");
+    submit(&mut app, card);
+    let next = chat_runtime_attempt(&app, card);
+    assert!(app.start_carries_message(card));
+    assert!(chat_runtime(&app, card).holds_until_connected());
+
+    handle.detach_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+    )));
+    assert!(
+        chat_runtime(&app, card).holds_until_connected(),
+        "old-stream NOT_ATTACHED must not hold the fresh message back"
+    );
+
+    let live = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    answer_start(&mut app, next, Ok(live));
+    assert_eq!(sent(&app, card).as_deref(), Some("Fresh question"));
+}
+
+/// A pane whose earlier resume attempt lost a race must still automatically
+/// reattach via RestoreExisting once its old subscription reports NOT_ATTACHED.
+#[test]
+fn a_failed_resume_still_reattaches_once_the_old_stream_detaches() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.resume_failed = true;
+    handle.detach_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+    )));
+    assert!(!chat_runtime(&app, card).resumes_in_place());
+    drop(app.reattach_now(card, Instant::now()));
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("detached pane should reattach despite earlier failed resume");
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
 }
 
 /// A copy was saved, but Codex kept its queue. It is offered once Codex no

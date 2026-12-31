@@ -1205,8 +1205,9 @@ impl Cagents {
             // A pane whose device isn't connected starts nothing.
             self.card_endpoint(card)
                 .map_or(true, |endpoint| endpoint.is_remote()),
-            self.chat_runs_as_open_agent(card, session)
-                || ((detached || coming_up || self.agent_outlives_daemon(card, session))
+            detached
+                || self.chat_runs_as_open_agent(card, session)
+                || ((coming_up || self.agent_outlives_daemon(card, session))
                     && !self.reader_waits_for_agent(card)),
             crate::instance::window_restore_policy(),
         )
@@ -1300,12 +1301,15 @@ impl Cagents {
                     && !((latest.provider_parked || detached) && latest.read_only_reason.is_none()),
                 "its agent had stopped",
             ),
-            (runtime.resume_failed, "its resume failed"),
+            (!detached && runtime.resume_failed, "its resume failed"),
             (
                 runtime.start_blocked.is_some() || self.chat_retry_blocked(card),
                 "its start was refused",
             ),
-            (runtime.capacity_refused(), "the background service is full"),
+            (
+                !detached && runtime.capacity_refused(),
+                "the background service is full",
+            ),
             (runtime.missing_cli_failed(), "its agent isn't installed"),
             (
                 runtime.auth_error().is_some(),
