@@ -245,7 +245,7 @@ fn tick<'a, Message: 'a>(tick: Tick) -> Element<'a, Message> {
 /// `steered` is for a list whose keys come from the field that opened it:
 /// whether this is the row they are on. The pointer moves that row, so it
 /// draws nothing of its own there.
-fn option_row_style(steered: Option<bool>) -> cosmic::theme::Button {
+pub fn option_row_style(steered: Option<bool>) -> cosmic::theme::Button {
     let appearance =
         move |focused: bool, pointer: Pointer, disabled: bool, theme: &cosmic::Theme| {
             let on: iced::Color = theme.current_container().on.into();
