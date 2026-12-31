@@ -1848,10 +1848,7 @@ pub const HISTORY_NOT_SAVED: &str = "These messages are no longer saved.";
 pub fn history_not_kept(reason: &str) -> bool {
     matches!(
         reason,
-        HISTORY_NOT_KEPT
-            | HISTORY_NOT_KEPT_PAUSED
-            | HISTORY_NOT_SAVED
-            | delivery::CLOSING_INPUT
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | HISTORY_NOT_SAVED | delivery::CLOSING_INPUT
     )
 }
 

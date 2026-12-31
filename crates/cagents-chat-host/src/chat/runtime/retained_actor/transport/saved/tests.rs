@@ -99,6 +99,14 @@ impl Ended {
     fn shown(&self) -> Snapshot {
         self.actor.snapshot(None).unwrap()
     }
+    /// The next page takes a reader of its own, which opens the file anew.
+    fn reader_ends(&self) {
+        let desk = self.actor.0.saved.reader.lock().unwrap().clone();
+        self.actor.0.saved.leave();
+        crate::test_timing::eventually("the reader's end", || {
+            desk.iter().all(|desk| desk.lock().closed)
+        });
+    }
     /// The window once `command` has moved it.
     fn go(&self, command: Command) -> Snapshot {
         self.actor.submit(None, command).unwrap();
@@ -487,26 +495,18 @@ fn a_message_is_copied_whole_after_its_reader_ended() {
     assert!(copies(&shown, at).starts_with("Question "));
 }
 
-#[test]
-fn a_chat_continued_elsewhere_is_shown_as_it_is_and_never_mixed() {
-    let saved = Saved::new(Provider::Claude, &claude(300));
-    let (last, end, all) = left(&saved, 290);
-    let chat = saved.ended(last, Some(end));
-    chat.go(Command::Seek { index: 3 });
-
-    // It goes on in a terminal.
+/// Appends `more` messages to the conversation [`claude`] made of `turns`.
+fn goes_on_in_a_terminal(saved: &Saved, turns: usize, more: std::ops::Range<usize>) {
     use std::io::Write as _;
-    let more: String = (0..3)
+    let more: String = more
         .map(|n| {
-            let parent = if n == 0 {
-                "answer-299".into()
-            } else {
-                format!("later-{}", n - 1)
+            let parent = match n.checked_sub(1) {
+                Some(before) => format!("later-{before}"),
+                None => format!("answer-{}", turns - 1),
             };
-            json!({"type":"user","uuid":format!("later-{n}"),"parentUuid":parent,
-                "sessionId":SESSION,"message":{"role":"user","content":format!("Later {n}")}})
-            .to_string()
-                + "\n"
+            let record = json!({"type":"user","uuid":format!("later-{n}"),"parentUuid":parent,
+                "sessionId":SESSION,"message":{"role":"user","content":format!("Later {n}")}});
+            format!("{record}\n")
         })
         .collect();
     std::fs::OpenOptions::new()
@@ -515,6 +515,16 @@ fn a_chat_continued_elsewhere_is_shown_as_it_is_and_never_mixed() {
         .unwrap()
         .write_all(more.as_bytes())
         .unwrap();
+}
+
+#[test]
+fn a_chat_continued_elsewhere_is_shown_as_it_is_and_never_mixed() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let (last, end, all) = left(&saved, 290);
+    let chat = saved.ended(last, Some(end));
+    chat.go(Command::Seek { index: 3 });
+
+    goes_on_in_a_terminal(&saved, 300, 0..3);
     let shown = chat.go(Command::Seek { index: 5 });
     assert!(all.contains(&ids(&shown)[0]));
     while chat.shown().has_later {
@@ -536,6 +546,619 @@ fn a_chat_continued_elsewhere_is_shown_as_it_is_and_never_mixed() {
         if let chat::ItemContent::Text { text, .. } = &item.content {
             assert!(!text.starts_with("Answer "), "{text}");
         }
+    }
+}
+
+const NOTICE: &str = "codex-notice:only-the-running-chat";
+
+/// `end` with a notice after it that its provider doesn't save.
+fn with_a_notice(mut end: Snapshot) -> Snapshot {
+    end.items.push(Arc::new(Item {
+        id: NOTICE.into(),
+        role: chat::Role::System,
+        content: chat::ItemContent::Text {
+            text: "Heads up".into(),
+            thinking: false,
+            phase: chat::Phase::Commentary,
+        },
+        started_at: None,
+        at: None,
+    }));
+    end.text_copy_sources.conversation.push(None);
+    end
+}
+
+/// The window a phone opens on.
+fn opened(saved: &Saved, chat: &Ended) -> Snapshot {
+    let (_, response) = chat
+        .actor
+        .own_window(&Ask {
+            chat: saved.source.id,
+            rows: 128,
+            from: None,
+            before: None,
+            after: None,
+            more: false,
+            held: None,
+        })
+        .unwrap();
+    match response.decode().unwrap() {
+        ServerResponse::ChatSnapshot {
+            snapshot: Some(snapshot),
+            ..
+        } => snapshot,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Most chats are paused with their window at the end, which is then all
+/// their helper leaves.
+#[test]
+fn a_chat_paused_at_its_end_keeps_it_once_its_reader_scrolls_back() {
+    for (provider, records) in [
+        (Provider::Claude, claude(300)),
+        (Provider::Codex, codex(600)),
+    ] {
+        let saved = Saved::new(provider, &records);
+        let end = with_a_notice(newest(&mut saved.agent(1)));
+        let chat = saved.ended(end.clone(), None);
+        for moved in 0..2 {
+            let shown = chat.go(Command::LoadEarlier);
+            assert!(shown.has_later);
+            assert!(!ids(&shown).contains(&NOTICE.to_owned()));
+            if moved == 1 {
+                std::fs::remove_file(&saved.file).unwrap();
+                chat.reader_ends();
+            } else {
+                let counted = |shown: &Snapshot| {
+                    shown.history.before + ids(shown).len() as u64 + shown.history.after
+                };
+                assert_eq!(
+                    counted(&shown) - shown.history.before,
+                    {
+                        let all = saved.all();
+                        let start = all.iter().position(|id| *id == ids(&shown)[0]).unwrap();
+                        (all.len() - start) as u64 + 1
+                    },
+                    "the notice is counted"
+                );
+                while chat.shown().has_later {
+                    chat.go(Command::LoadLater);
+                }
+                assert_eq!(ids(&chat.shown()), ids(&end), "{provider:?}");
+                chat.go(Command::LoadEarlier);
+            }
+            assert_eq!(chat.actor.newest().unwrap().items, end.items);
+            assert_eq!(opened(&saved, &chat).items, end.items);
+            assert!(chat.shown().has_later);
+            chat.actor.show_end();
+            let shown = chat.shown();
+            assert_eq!((&shown.items, shown.has_later), (&end.items, false));
+            if moved == 0 {
+                chat.go(Command::LoadEarlier);
+                assert_eq!(chat.go(Command::Refresh).items, end.items);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_chat_continued_elsewhere_is_read_past_what_only_the_running_chat_had() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let end = with_a_notice(newest(&mut saved.agent(1)));
+    let chat = saved.ended(end.clone(), None);
+    chat.go(Command::LoadEarlier);
+    goes_on_in_a_terminal(&saved, 300, 0..3);
+    while chat.shown().has_later {
+        chat.go(Command::LoadLater);
+    }
+    let grown = saved.all();
+    let last = grown.last().unwrap();
+    assert_eq!(ids(&chat.shown()).last(), Some(last));
+    chat.go(Command::LoadEarlier);
+    assert_eq!(ids(&chat.go(Command::Refresh)).last(), Some(last));
+    assert_eq!(ids(&opened(&saved, &chat)).last(), Some(last));
+    // Without the file there is still the end its helper left.
+    chat.go(Command::LoadEarlier);
+    std::fs::remove_file(&saved.file).unwrap();
+    chat.reader_ends();
+    assert_eq!(chat.go(Command::Refresh).items, end.items);
+}
+
+/// The reader opens on the file's end, far from the one its helper left.
+#[test]
+fn what_comes_before_the_end_is_found_however_much_was_added_since() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let all = saved.all();
+    let end = newest(&mut saved.agent(1));
+    let chat = saved.ended(end.clone(), None);
+    goes_on_in_a_terminal(&saved, 300, 0..1500);
+    let page = ids(&chat.go(Command::LoadEarlier));
+    let start = all.iter().position(|id| *id == page[0]).unwrap();
+    assert_eq!(page, all[start..start + page.len()]);
+    let left = all.iter().position(|id| *id == ids(&end)[0]).unwrap();
+    assert!(start < left && start + page.len() >= left);
+}
+
+/// A terminal writes to it all the time.
+#[test]
+fn a_file_that_grows_is_not_read_anew_for_every_page() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let chat = saved.ended(newest(&mut saved.agent(1)), None);
+    chat.go(Command::Seek { index: 0 });
+    let mut reader = Reader {
+        remote: Arc::downgrade(&chat.actor.0),
+        open: None,
+    };
+    let mut page = || {
+        let (reply, _) = mpsc::sync_channel(1);
+        let page = Page {
+            remote: Arc::downgrade(&chat.actor.0),
+            number: chat.actor.0.saved.asked.load(Ordering::Acquire),
+            reply,
+            answered: false,
+        };
+        reader.page(&Command::LoadLater, &page).unwrap();
+        reader.reading().unwrap().file.length
+    };
+    let length = page();
+    goes_on_in_a_terminal(&saved, 300, 0..3);
+    assert!(std::fs::metadata(&saved.file).unwrap().len() > length);
+    assert_eq!(page(), length);
+}
+
+/// What else is known of the chat goes on while a page of it is read.
+#[test]
+fn a_page_moves_only_which_messages_are_shown() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let end = newest(&mut saved.agent(1));
+    let chat = saved.ended(end.clone(), None);
+    let page = || {
+        let (reply, _) = mpsc::sync_channel(1);
+        let number = chat.actor.0.saved.asked.fetch_add(1, Ordering::AcqRel) + 1;
+        Page {
+            remote: Arc::downgrade(&chat.actor.0),
+            number,
+            reply,
+            answered: false,
+        }
+    };
+    let earlier = Snapshot {
+        has_later: true,
+        ..at(&mut saved.agent(6), 80)
+    };
+    let slow = page();
+    {
+        let mut shown = chat.actor.0.final_snapshot.lock().unwrap();
+        Arc::make_mut(shown.as_mut().unwrap()).error = Some("Said meanwhile".into());
+    }
+    slow.answer(Ok(earlier.clone()));
+    let shown = chat.shown();
+    assert_eq!(shown.items, earlier.items);
+    assert_eq!(shown.error.as_deref(), Some("Said meanwhile"));
+
+    // Whoever opens a finished run is shown its end, and stays there.
+    let slow = page();
+    chat.actor.show_end();
+    slow.answer(Ok(earlier));
+    assert_eq!(chat.shown().items, end.items);
+}
+
+/// A phone asks again for what is read slowly.
+#[test]
+fn a_place_that_is_still_being_read_can_be_asked_for_again() {
+    let saved = Saved::new(Provider::Claude, &claude(300));
+    let end = newest(&mut saved.agent(1));
+    let chat = saved.ended(end.clone(), None);
+    // Its reader is at something else for good.
+    *chat.actor.0.saved.reader.lock().unwrap() = Some(Arc::new(Desk::new()));
+    let Err(failure) = chat.actor.own_window(&Ask {
+        chat: saved.source.id,
+        rows: 300,
+        from: None,
+        before: Some(end.items[0].id.clone()),
+        after: None,
+        more: true,
+        held: None,
+    }) else {
+        panic!("nothing was read");
+    };
+    assert!(failure.transient, "{}", failure.message);
+    assert_eq!(opened(&saved, &chat).items, end.items);
+}
+
+#[test]
+fn a_reader_at_work_keeps_its_place() {
+    let now = Instant::now();
+    let desk = |busy, leaving, idle_since: u64| {
+        let desk = Desk::new();
+        {
+            let mut queue = desk.lock();
+            queue.busy = busy;
+            queue.leaving = leaving;
+            queue.used = now + Duration::from_secs(idle_since);
+        }
+        Arc::new(desk)
+    };
+    let given = |desks: &[Arc<Desk>]| {
+        let given = gives_way(desks)?;
+        desks.iter().position(|desk| Arc::ptr_eq(desk, given))
+    };
+    assert_eq!(
+        given(&[
+            desk(true, false, 0),
+            desk(false, false, 9),
+            desk(false, false, 5)
+        ]),
+        Some(2)
+    );
+    // Its chat was hidden, but it still has to answer.
+    assert_eq!(
+        given(&[desk(true, true, 0), desk(false, false, 5)]),
+        Some(1)
+    );
+    // One that leaves already does.
+    assert_eq!(
+        given(&[desk(false, false, 0), desk(false, true, 5)]),
+        Some(1)
+    );
+    assert_eq!(given(&[desk(true, false, 0), desk(true, true, 5)]), None);
+}
+
+#[test]
+fn only_a_file_of_the_chats_own_is_opened() {
+    let root = tempfile::tempdir().unwrap();
+    let (file, link, pipe) = (
+        root.path().join("file"),
+        root.path().join("link"),
+        root.path().join("pipe"),
+    );
+    std::fs::write(&file, "saved").unwrap();
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    let name = std::ffi::CString::new(pipe.to_str().unwrap()).unwrap();
+    // SAFETY: `name` is a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    let reading = Reading::of(&file).unwrap();
+    assert_eq!(reading.change(Some(&file)), Change::None);
+    // Nobody writes to the pipe, and opening it doesn't wait for that.
+    for other in [&link, &pipe] {
+        assert!(Reading::of(other).is_err());
+        std::fs::rename(other, &file).unwrap();
+        assert_eq!(reading.change(Some(&file)), Change::Replaced);
+    }
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(reading.change(Some(&file)), Change::None);
+}
+
+/// A chat whose agent runs: what the provider sends goes through the adapter
+/// that shows a running chat.
+struct Live {
+    adapter: Box<dyn Adapter>,
+    store: Store,
+}
+impl Live {
+    fn start(saved: &Saved) -> (Self, Vec<Value>) {
+        let mut launch = saved.source.launch.clone();
+        launch.session_id = None;
+        let (_, mut adapter) = chat::protocol::create(&launch).unwrap();
+        let step = adapter.initialize().unwrap();
+        let mut live = Self {
+            adapter,
+            store: Store::new().unwrap(),
+        };
+        let writes = live.take(step);
+        (live, writes)
+    }
+    fn take(&mut self, step: chat::protocol::Step) -> Vec<Value> {
+        for event in step.events {
+            self.store.apply(event).unwrap();
+        }
+        step.writes
+    }
+    fn receive(&mut self, frame: Value) -> Vec<Value> {
+        let step = self.adapter.receive(frame).unwrap();
+        self.take(step)
+    }
+    /// Answers the request for `method` among `writes`.
+    fn reply(&mut self, writes: &[Value], method: &str, result: Value) -> Vec<Value> {
+        let request = asked(writes, "method", method);
+        self.receive(json!({"id":request["id"],"result":result}))
+    }
+    fn prompt(&mut self, text: String) -> Vec<Value> {
+        let step = self
+            .adapter
+            .command(Command::Prompt {
+                text,
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        self.take(step)
+    }
+}
+fn asked<'a>(writes: &'a [Value], field: &str, name: &str) -> &'a Value {
+    (writes.iter().find(|frame| frame[field] == name))
+        .unwrap_or_else(|| panic!("no {name} in {writes:?}"))
+}
+
+/// Pauses `live` at its end, then reads back to the start and down again. All
+/// rows must be the running chat's own, in its order, `apart` of them last and
+/// only there.
+fn reads_what_ran(saved: &Saved, mut live: Live, apart: usize) {
+    // A running chat shows when it saw things, a saved one when they were.
+    let plain = |shown: &Snapshot| -> Vec<Item> {
+        shown
+            .items
+            .iter()
+            .map(|item| Item {
+                started_at: None,
+                at: None,
+                ..item.as_ref().clone()
+            })
+            .collect()
+    };
+    let end = newest(&mut live.store);
+    let all: Vec<Item> = {
+        let mut all = plain(&at(&mut live.store, 0));
+        while all.len() < live.store.len() as usize {
+            let next = plain(&at(&mut live.store, all.len() as u64));
+            let from = next
+                .iter()
+                .position(|item| item.id == all.last().unwrap().id)
+                .unwrap();
+            all.extend_from_slice(&next[from + 1..]);
+        }
+        all
+    };
+    assert!(end.has_earlier && all.len() > 300, "{}", all.len());
+    let chat = saved.ended(end.clone(), None);
+    let mut seen = plain(&chat.shown());
+    while chat.shown().has_earlier {
+        let shown = chat.go(Command::LoadEarlier);
+        let page = plain(&shown);
+        let start = all.iter().position(|item| *item == page[0]).unwrap();
+        assert_eq!(page, all[start..start + page.len()]);
+        assert_eq!(shown.history.after, (all.len() - start - page.len()) as u64);
+        let held = all.len() - seen.len();
+        assert!(start + page.len() >= held);
+        seen.splice(0..0, all[start.min(held)..held].iter().cloned());
+    }
+    assert_eq!(seen, all);
+    let mut below = Vec::new();
+    while chat.shown().has_later {
+        below = plain(&chat.go(Command::LoadLater));
+    }
+    assert_eq!(below, all[all.len() - below.len()..]);
+    assert!(below.len() > apart);
+    let saved_rows = saved.all();
+    assert_eq!(saved_rows.len(), all.len() - apart);
+    chat.go(Command::Seek { index: 0 });
+    assert_eq!(chat.go(Command::Refresh).items, end.items);
+}
+
+#[test]
+fn a_claude_chat_that_ran_is_read_on_under_the_ids_it_ran_with() {
+    let mut saved = Saved::new(Provider::Claude, "");
+    let (mut live, writes) = Live::start(&saved);
+    let initialize = asked(&writes, "type", "control_request");
+    live.receive(
+        json!({"type":"control_response","response":{"subtype":"success",
+        "request_id":initialize["request_id"],"response":{}}}),
+    );
+    let mut records: Vec<Value> = Vec::new();
+    let mut session = String::new();
+    for turn in 0..100 {
+        let writes = live.prompt(format!("Question {turn}"));
+        let user = asked(&writes, "type", "user").clone();
+        session = user["session_id"].as_str().unwrap().to_owned();
+        records.push(user.clone());
+        live.receive(user);
+        let step = format!("step-{turn}");
+        for (message, blocks) in [
+            (
+                format!("m-work-{turn}"),
+                vec![
+                    json!({"type":"thinking","thinking":format!("Look at {turn}."),"signature":"s"}),
+                    json!({"type":"text","text":format!("Checking {turn}.")}),
+                    json!({"type":"tool_use","id":step,"name":"mcp__fixture__lookup",
+                        "input":{"query":format!("{turn}")}}),
+                ],
+            ),
+            (
+                format!("m-answer-{turn}"),
+                vec![json!({"type":"text","text":format!("Answer {turn}.")})],
+            ),
+        ] {
+            let mut stream = |event: Value| {
+                live.receive(json!({"type":"stream_event","session_id":session,"event":event}));
+            };
+            stream(json!({"type":"message_start","message":{"id":message}}));
+            for (index, block) in blocks.iter().enumerate() {
+                let (empty, delta) = match block["type"].as_str().unwrap() {
+                    "thinking" => (
+                        json!({"type":"thinking","thinking":""}),
+                        json!({"type":"thinking_delta","thinking":block["thinking"]}),
+                    ),
+                    "text" => (
+                        json!({"type":"text","text":""}),
+                        json!({"type":"text_delta","text":block["text"]}),
+                    ),
+                    _ => (
+                        json!({"type":"tool_use","id":block["id"],"name":block["name"],"input":{}}),
+                        json!({"type":"input_json_delta",
+                            "partial_json":block["input"].to_string()}),
+                    ),
+                };
+                let mut stream = |event: Value| {
+                    live.receive(json!({"type":"stream_event","session_id":session,"event":event}));
+                };
+                stream(json!({"type":"content_block_start","index":index,"content_block":empty}));
+                stream(json!({"type":"content_block_delta","index":index,"delta":delta}));
+                // Claude Code sends each finished block as a message of its
+                // own, and saves it so.
+                let record = json!({"type":"assistant","uuid":format!("{message}-{index}"),
+                    "session_id":session,"message":{"id":message,"role":"assistant",
+                        "content":[block]}});
+                live.receive(record.clone());
+                records.push(record);
+                live.receive(json!({"type":"stream_event","session_id":session,
+                    "event":{"type":"content_block_stop","index":index}}));
+            }
+            live.receive(json!({"type":"stream_event","session_id":session,
+                "event":{"type":"message_stop"}}));
+            if blocks.len() > 1 {
+                let result = json!({"type":"user","uuid":format!("result-{turn}"),
+                    "session_id":session,"message":{"role":"user","content":[
+                        {"type":"tool_result","tool_use_id":step,"content":format!("Found {turn}")}]}});
+                live.receive(result.clone());
+                records.push(result);
+            }
+        }
+        live.receive(
+            json!({"type":"result","uuid":format!("done-{turn}"),"session_id":session,
+            "subtype":"success","is_error":false,"result":format!("Answer {turn}.")}),
+        );
+    }
+    let mut parent = Value::Null;
+    let transcript: String = records
+        .into_iter()
+        .map(|mut record| {
+            record["sessionId"] = json!(session);
+            record["parentUuid"] = parent.take();
+            record["timestamp"] = json!("2026-11-06T12:00:00.000Z");
+            parent = record["uuid"].clone();
+            format!("{record}\n")
+        })
+        .collect();
+    std::fs::remove_file(&saved.file).unwrap();
+    saved.file.set_file_name(format!("{session}.jsonl"));
+    std::fs::write(&saved.file, transcript).unwrap();
+    saved.source.launch.session_id = Some(session);
+    reads_what_ran(&saved, live, 0);
+}
+
+#[test]
+fn a_codex_chat_that_ran_is_read_on_under_the_ids_it_ran_with() {
+    for mode in ["paginated", "legacy"] {
+        let saved = Saved::new(Provider::Codex, "");
+        let (mut live, writes) = Live::start(&saved);
+        let home = saved.root.path().join("codex");
+        let attach = live.reply(
+            &writes,
+            "initialize",
+            json!({"userAgent":"codex fixture","codexHome":home}),
+        );
+        let opened = live.reply(
+            &attach,
+            "thread/start",
+            json!({"thread":{"id":THREAD,"canAcceptDirectInput":true,"historyMode":mode,
+                "status":{"type":"idle"}}}),
+        );
+        let ready = live.reply(&opened, "skills/list", json!({"data":[]}));
+        live.reply(
+            &ready,
+            "thread/queue/list",
+            json!({"data":[],"nextCursor":null}),
+        );
+        let mut records = vec![
+            json!({"type":"session_meta","payload":{"id":THREAD,"cwd":"/tmp","history_mode":mode}}),
+        ];
+        let event = |payload: Value| json!({"type":"event_msg","payload":payload});
+        for index in 0..110 {
+            let turn = format!("turn-{index}");
+            let (question, answer) = (format!("Question {index}"), format!("Answer {index}"));
+            let (user, call, said) = (
+                format!("user-{index}"),
+                format!("call-{index}"),
+                format!("msg-{index}"),
+            );
+            let tell = |live: &mut Live, method: &str, mut params: Value| {
+                params["threadId"] = json!(THREAD);
+                live.receive(json!({"method":method,"params":params}));
+            };
+            tell(
+                &mut live,
+                "turn/started",
+                json!({"turn":{"id":turn,"status":"inProgress","items":[]}}),
+            );
+            let user_item = json!({"id":user,"type":"userMessage",
+                "content":[{"type":"text","text":question}]});
+            tell(
+                &mut live,
+                "item/completed",
+                json!({"turnId":turn,"item":user_item}),
+            );
+            tell(
+                &mut live,
+                "item/started",
+                json!({"turnId":turn,"item":{"id":call,"type":"commandExecution",
+                    "command":format!("echo {index}"),"cwd":"/repo","status":"inProgress",
+                    "aggregatedOutput":""}}),
+            );
+            tell(
+                &mut live,
+                "item/commandExecution/outputDelta",
+                json!({"turnId":turn,"itemId":call,"delta":"o"}),
+            );
+            tell(
+                &mut live,
+                "item/completed",
+                json!({"turnId":turn,"item":{"id":call,"type":"commandExecution",
+                    "command":format!("echo {index}"),"cwd":"/repo","status":"completed",
+                    "exitCode":0,"aggregatedOutput":"ok"}}),
+            );
+            tell(
+                &mut live,
+                "item/agentMessage/delta",
+                json!({"turnId":turn,"itemId":said,"delta":"Ans"}),
+            );
+            tell(
+                &mut live,
+                "item/completed",
+                json!({"turnId":turn,"item":{"id":said,"type":"agentMessage","text":answer}}),
+            );
+            tell(
+                &mut live,
+                "turn/completed",
+                json!({"turn":{"id":turn,"status":"completed","items":[]}}),
+            );
+
+            let item = |item: Value| {
+                event(
+                    json!({"type":"item_completed","thread_id":THREAD,"turn_id":turn,
+                    "item":item}),
+                )
+            };
+            let message = |role: &str, id: Option<&str>, kind: &str, text: &str| {
+                json!({"type":"response_item","payload":{"type":"message","role":role,"id":id,
+                    "content":[{"type":kind,"text":text}]}})
+            };
+            records.extend([
+                event(json!({"type":"task_started","turn_id":turn})),
+                message("user", None, "input_text", &question),
+                item(json!({"type":"UserMessage","id":user,
+                    "content":[{"type":"text","text":question,"text_elements":[]}]})),
+                json!({"type":"response_item","payload":{"type":"function_call",
+                    "name":"exec_command","call_id":call,"arguments":"{}"}}),
+                json!({"type":"response_item","payload":{"type":"function_call_output",
+                    "call_id":call,"output":"ok"}}),
+                item(json!({"type":"CommandExecution","id":call,
+                    "command":["/bin/sh","-lc",format!("echo {index}")],"cwd":"/repo",
+                    "status":"completed","exit_code":0,"aggregated_output":"ok"})),
+                item(json!({"type":"AgentMessage","id":said,
+                    "content":[{"type":"Text","text":answer}]})),
+                message("assistant", Some(&said), "output_text", &answer),
+                event(json!({"type":"task_complete","turn_id":turn})),
+            ]);
+        }
+        // Codex says this of the running chat, and saves nothing of it.
+        live.receive(json!({"method":"warning","params":{"threadId":THREAD,
+            "message":"Long threads can make the model less accurate."}}));
+        let last = newest(&mut live.store).items.last().unwrap().id.clone();
+        assert!(last.starts_with("codex-notice:"), "{last}");
+        let rollout: String = records.iter().map(|record| format!("{record}\n")).collect();
+        std::fs::write(&saved.file, rollout).unwrap();
+        reads_what_ran(&saved, live, 1);
     }
 }
 

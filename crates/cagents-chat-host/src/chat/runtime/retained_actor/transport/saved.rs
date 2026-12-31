@@ -22,7 +22,7 @@ use crate::chat::{
 };
 use std::{
     collections::VecDeque,
-    os::unix::fs::FileExt as _,
+    os::unix::fs::{FileExt as _, OpenOptionsExt as _},
     path::Path,
     sync::{Condvar, OnceLock, Weak, atomic::AtomicU64, mpsc},
 };
@@ -136,7 +136,9 @@ impl Page {
             .upgrade()
             .is_some_and(|remote| remote.saved.asked.load(Ordering::Acquire) == self.number)
     }
-    /// Shows `window` unless the reader has gone elsewhere since.
+    /// Shows `window` unless the reader has gone elsewhere since. Only which
+    /// messages are shown changes: what else is known of the chat can have
+    /// changed while they were read.
     fn answer(mut self, window: Result<Snapshot, String>) {
         self.settle(window);
     }
@@ -160,13 +162,21 @@ impl Page {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(last) = shown.as_ref().filter(|_| latest) {
-                let next = match &window {
-                    Ok(window) => Some(window.clone()),
-                    Err(_) => last.history_loading.then(|| last.as_ref().clone()),
+                let window = match &window {
+                    Ok(window) => Some(window),
+                    Err(_) => last.history_loading.then_some(last.as_ref()),
                 };
-                if let Some(mut next) = next {
-                    next.generation = last.generation + 1;
-                    next.history_loading = false;
+                if let Some(window) = window {
+                    let next = Snapshot {
+                        generation: last.generation + 1,
+                        history_loading: false,
+                        items: window.items.clone(),
+                        text_copy_sources: window.text_copy_sources.clone(),
+                        has_earlier: window.has_earlier,
+                        has_later: window.has_later,
+                        history: window.history,
+                        ..last.as_ref().clone()
+                    };
                     *shown = Some(Arc::new(next));
                     shows = true;
                 }
@@ -205,7 +215,15 @@ struct Queue {
     leaving: bool,
     /// It takes no more requests.
     closed: bool,
+    /// Its reader is at work on a request.
+    busy: bool,
     used: Instant,
+}
+impl Queue {
+    /// Whether its reader ends as soon as it is asked to.
+    fn idle(&self) -> bool {
+        !self.busy && self.requests.is_empty()
+    }
 }
 impl Desk {
     fn new() -> Self {
@@ -214,6 +232,7 @@ impl Desk {
                 requests: VecDeque::new(),
                 leaving: false,
                 closed: false,
+                busy: false,
                 used: Instant::now(),
             }),
             ready: Condvar::new(),
@@ -238,11 +257,19 @@ impl Desk {
         self.ready.notify_all();
         None
     }
+    /// The next request, once the reader is done with the one before.
     fn take(&self) -> Option<Request> {
+        {
+            let mut queue = self.lock();
+            queue.busy = false;
+            queue.used = Instant::now();
+        }
+        ROOM.changed();
         let mut queue = self.lock();
         let until = Instant::now() + IDLE;
         loop {
             if let Some(request) = queue.requests.pop_front() {
+                queue.busy = true;
                 return Some(request);
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -262,12 +289,33 @@ impl Desk {
 /// The readers that run, of every chat.
 struct Room {
     desks: Mutex<Vec<Arc<Desk>>>,
-    left: Condvar,
+    /// One of them left or became idle.
+    changed: Condvar,
+}
+impl Room {
+    fn changed(&self) {
+        // Whoever looked before this waits by now.
+        drop(self.desks.lock().unwrap_or_else(|p| p.into_inner()));
+        self.changed.notify_all();
+    }
 }
 static ROOM: Room = Room {
     desks: Mutex::new(Vec::new()),
-    left: Condvar::new(),
+    changed: Condvar::new(),
 };
+/// Which of `desks` gives its place up: one that is leaving anyway, or else
+/// the one idle the longest. One at work ends only once it has answered, so
+/// where all are, the first to be done is waited for.
+fn gives_way(desks: &[Arc<Desk>]) -> Option<&Arc<Desk>> {
+    desks
+        .iter()
+        .filter_map(|desk| {
+            let queue = desk.lock();
+            queue.idle().then_some((!queue.leaving, queue.used, desk))
+        })
+        .min_by_key(|(stays, used, _)| (*stays, *used))
+        .map(|(_, _, desk)| desk)
+}
 /// A reader's place among those that run, which it gives up however it ends.
 struct Seat(Arc<Desk>);
 impl Seat {
@@ -275,21 +323,11 @@ impl Seat {
     fn take(desk: &Arc<Desk>) -> Self {
         let mut desks = ROOM.desks.lock().unwrap_or_else(|p| p.into_inner());
         while desks.len() >= READERS {
-            let longest = desks
-                .iter()
-                .filter_map(|desk| {
-                    let queue = desk.lock();
-                    (!queue.leaving).then(|| (queue.used, desk.clone()))
-                })
-                .min_by_key(|(used, _)| *used);
-            // One is on its way out otherwise.
-            if desks.iter().all(|desk| !desk.lock().leaving)
-                && let Some((_, desk)) = longest
-            {
+            if let Some(desk) = gives_way(&desks) {
                 desk.leave();
             }
             desks = ROOM
-                .left
+                .changed
                 .wait_timeout(desks, Duration::from_secs(1))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
@@ -309,7 +347,7 @@ impl Drop for Seat {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .retain(|desk| !Arc::ptr_eq(desk, &self.0));
-        ROOM.left.notify_all();
+        ROOM.changed.notify_all();
         drop(left);
     }
 }
@@ -504,9 +542,22 @@ enum Change {
     Replaced,
 }
 impl Reading {
-    fn of(path: &Path) -> std::io::Result<Self> {
-        let file = File::open(path)?;
+    /// Opens the file as the parsers do.
+    fn open(path: &Path) -> std::io::Result<(File, std::fs::Metadata)> {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
         let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::other(
+                "The saved conversation must be a regular file",
+            ));
+        }
+        Ok((file, metadata))
+    }
+    fn of(path: &Path) -> std::io::Result<Self> {
+        let (file, metadata) = Self::open(path)?;
         let length = metadata.len();
         Ok(Self {
             path: path.into(),
@@ -532,8 +583,10 @@ impl Reading {
         if path != self.path {
             return Change::Replaced;
         }
-        let Ok(metadata) = std::fs::metadata(path) else {
-            return Change::None;
+        let (file, metadata) = match Self::open(path) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Change::None,
+            Err(_) => return Change::Replaced,
         };
         if (metadata.dev(), metadata.ino()) != (self.device, self.inode)
             || metadata.len() < self.length
@@ -545,7 +598,7 @@ impl Reading {
         {
             return Change::None;
         }
-        let kept = File::open(path).and_then(|file| Self::sample(&file, self.length));
+        let kept = Self::sample(&file, self.length);
         if kept.is_ok_and(|sample| sample == self.sample) {
             if metadata.len() == self.length {
                 Change::None
@@ -692,6 +745,35 @@ impl Shift {
     }
 }
 
+/// Where the newest rows a helper left are in the saved conversation.
+struct Ending {
+    /// The place of the last one that both have, and the place its helper
+    /// counted for it.
+    saved: u64,
+    shown: u64,
+    /// How many of them come after it. Only the running chat had those, as a
+    /// notice of its own.
+    apart: u64,
+    /// How many items the file has after it.
+    added: u64,
+}
+impl Ending {
+    /// `None` where the file has none of them, as far as it was read.
+    fn of(left: &Snapshot, store: &Store) -> Result<Option<Self>, Failure> {
+        for ((row, index), apart) in item_indexes(left).into_iter().rev().zip(0..) {
+            if let Some(saved) = store.index_of(row)? {
+                return Ok(Some(Self {
+                    saved,
+                    shown: left.history.before + index,
+                    apart,
+                    added: store.len().saturating_sub(saved + 1),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
 struct Reader {
     remote: Weak<Remote>,
     open: Option<Open>,
@@ -829,6 +911,7 @@ impl Reader {
     fn shift(&mut self, shown: &Snapshot, page: Option<&Page>) -> Result<Shift, Failure> {
         let rows = item_indexes(shown);
         let count = rows.last().map_or(0, |(_, index)| index + 1);
+        let left = self.left(shown)?;
         loop {
             let store = &self.reading()?.store;
             for (row, index) in &rows {
@@ -836,12 +919,26 @@ impl Reader {
                     return Ok(Shift(at as i64 - (shown.history.before + index) as i64));
                 }
             }
-            let far = shown.history.after + count + ASTRAY;
-            if store.len() >= far || !self.read_back()? {
-                // Only what the running chat said of itself is shown. It ends
-                // where the saved conversation does.
-                let total = shown.history.before + count + shown.history.after;
-                return Ok(Shift(self.reading()?.store.len() as i64 - total as i64));
+            let ending = match &left {
+                Some(left) => Ending::of(left, store)?,
+                None => None,
+            };
+            // Where none of the end the helper left is read yet, more than
+            // that was added to the file.
+            let beyond = left.is_some() && ending.is_none();
+            let added = ending.as_ref().map_or(0, |ending| ending.added);
+            let far = added + shown.history.after + count + ASTRAY;
+            if !beyond && store.len() >= far || !self.read_back()? {
+                // Only what the running chat said of itself is shown. It is
+                // placed by the end its helper left, which else is the saved
+                // conversation's.
+                return Ok(match ending {
+                    Some(ending) => Shift(ending.saved as i64 - ending.shown as i64),
+                    None => {
+                        let total = shown.history.before + count + shown.history.after;
+                        Shift(self.reading()?.store.len() as i64 - total as i64)
+                    }
+                });
             }
             self.go_on(page)?;
         }
@@ -860,8 +957,14 @@ impl Reader {
     }
     fn page(&mut self, command: &Command, page: &Page) -> Result<Snapshot, Failure> {
         let shown = self.shown()?;
-        let end = matches!(command, Command::Refresh | Command::LoadLater);
-        self.opened(end)?;
+        let end = matches!(command, Command::Refresh);
+        if let Err(failure) = self.opened(end).map(drop) {
+            // What was added can't be read, but the end its helper left can.
+            return match self.left(&shown)? {
+                Some(left) if end => Ok(left),
+                _ => Err(failure),
+            };
+        }
         let mut shift = self.shift(&shown, Some(page))?;
         let rows = || shown.items.iter().map(|item| item.id.as_str());
         match command {
@@ -925,14 +1028,27 @@ impl Reader {
                 }
             }
             Command::LoadLater => {
-                let store = &mut self.reading()?.store;
-                match store.page_from(rows(), Turn::Later)? {
-                    Some(window) => self.place(&shown, window, shift, false),
-                    // Only the helper had what comes after this.
-                    None => self
-                        .left(&shown)?
-                        .ok_or_else(|| "No newer cached transcript is available".to_owned().into()),
+                let mut later = self.reading()?.store.page_from(rows(), Turn::Later)?;
+                if later.as_ref().is_none_or(|window| !window.has_later) {
+                    // What was added since is read once they come to it, not
+                    // for every page of a conversation that is written to.
+                    self.opened(true)?;
+                    shift = self.shift(&shown, Some(page))?;
+                    later = self.reading()?.store.page_from(rows(), Turn::Later)?;
                 }
+                if let Some(window) = later {
+                    return self.place(&shown, window, shift, false);
+                }
+                // Only the helper had what comes after this, unless the file
+                // went on from there.
+                let left = self.left(&shown)?;
+                let added = match &left {
+                    Some(left) => Ending::of(left, &self.reading()?.store)?
+                        .is_some_and(|ending| ending.added > 0),
+                    None => false,
+                };
+                left.filter(|_| !added)
+                    .ok_or_else(|| "No newer cached transcript is available".to_owned().into())
             }
             _ => Err("Not a page".to_owned().into()),
         }
@@ -976,29 +1092,18 @@ impl Reader {
         let before = before.max(0) as u64;
         let (mut has_later, mut after) = (window.has_later, window.history.after);
         if let Some(left) = left {
-            let store = &self.reading()?.store;
-            // Rows only the running chat had, as a notice of its own, come
-            // after what was saved.
-            let mut apart = 0;
-            let mut last = None;
-            for (row, _) in item_indexes(&left).iter().rev() {
-                last = store.index_of(row)?;
-                if last.is_some() {
-                    break;
-                }
-                apart += 1;
-            }
-            match last {
-                Some(last) if last + 1 < store.len() && apart == 0 => {
+            match Ending::of(&left, &self.reading()?.store)? {
+                Some(ending) if ending.added > 0 => {
                     self.remote()?
                         .0
                         .saved
                         .outgrown
                         .store(true, Ordering::Release);
                 }
-                Some(_) if apart > 0 => {
+                // What only the running chat had comes after what was saved.
+                Some(ending) if ending.apart > 0 => {
                     has_later = true;
-                    after += apart;
+                    after += ending.apart;
                 }
                 _ => {}
             }

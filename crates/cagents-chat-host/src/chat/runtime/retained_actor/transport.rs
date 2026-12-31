@@ -843,11 +843,12 @@ struct Remote {
     state: Mutex<Arc<Resident>>,
     publication: Mutex<()>,
     final_snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// The newest messages, where the final snapshot's window ends before
-    /// them and they were published. Set before the snapshot is.
+    /// The newest messages the helper left, unless they are unknown: the
+    /// final snapshot's window can end before them, and readers move it off
+    /// them. Set before the snapshot is.
     final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
-    /// The final snapshot as it was published, where there are newest messages
-    /// beside it: readers move the one above between the two.
+    /// The final snapshot as it was published, where its window ended before
+    /// the newest messages: readers move the one above between the two.
     final_left: Mutex<Option<Arc<Snapshot>>>,
     /// Reads the rest of the conversation once its helper ended.
     saved: saved::Saved,
@@ -2904,6 +2905,7 @@ impl RemoteActor {
             // A paused chat is closed once more to be resumed. The helper left
             // the same as the first time, and readers have moved on from it.
             if shown.is_none() {
+                let at_end = !snapshot.has_later;
                 let snapshot = Arc::new(snapshot);
                 *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
                     newest.is_some().then(|| snapshot.clone());
@@ -2911,7 +2913,11 @@ impl RemoteActor {
                     .0
                     .final_newest
                     .lock()
-                    .unwrap_or_else(|p| p.into_inner()) = newest.map(Arc::new);
+                    .unwrap_or_else(|p| p.into_inner()) = newest
+                    .or_else(|| {
+                        at_end.then(|| final_snapshot::Newest::of(snapshot.as_ref().clone()))
+                    })
+                    .map(Arc::new);
                 *shown = Some(snapshot);
             }
         }
