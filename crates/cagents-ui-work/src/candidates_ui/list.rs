@@ -27,7 +27,7 @@ use crate::{
     candidates::{Candidate, CommentOutcome, steward::State as Stage},
     design::{self, space},
     interaction::{
-        RichTip, context_menu_lazy, focused_key, focused_unclaimed_key, is_space, tooltip,
+        RichTip, context_menu_lazy, control_key, focused_unclaimed_key, is_space, tooltip,
     },
     model::TerminalId,
     settings::PullRequestFilter,
@@ -949,10 +949,10 @@ impl<'a> View<'a> {
         let button = focused_unclaimed_key(button, move |event| {
             is_space(event).then(|| toggle.clone()).flatten()
         });
-        // With work selected, Enter goes on to the message about it, wherever
-        // the keyboard is in the list.
+        // With work selected, Enter on the row goes on to the message about
+        // it. The button in it is still pressed.
         let view = *self;
-        let button = focused_key(button, move |event| {
+        let button = control_key(row_id(&row.card), button, move |event| {
             let text = state.typed_about_selection(event)?;
             text.is_empty()
                 .then(|| view.gated(Action::Write(text)))
@@ -1529,7 +1529,7 @@ pub(super) fn selection_row(state: &State, modal_open: bool) -> Element<'_, Acti
         (
             all.clone(),
             format!("{all} selected"),
-            "Show what is selected",
+            "Sent with each one's link, worktree and comments",
         )
     } else {
         (

@@ -22,6 +22,9 @@ const KEPT_ABOVE: f32 = 120.0;
 
 impl Cagents {
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(typed) = self.space_for_selection(&action) {
+            return typed;
+        }
         let answered: Vec<_> = match &action {
             Action::Dismissed { results, .. } => results.iter().map(|(id, _)| *id).collect(),
             _ => Vec::new(),

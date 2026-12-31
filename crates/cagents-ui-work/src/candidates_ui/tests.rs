@@ -3646,6 +3646,7 @@ fn every_control_stays_whole_inside_a_narrow_pane() {
         [
             "4 candidates selected",
             "Clear selection",
+            "4 separate chats",
             "Dismiss 1 filed for review",
             "Delete 2 worktrees",
         ]

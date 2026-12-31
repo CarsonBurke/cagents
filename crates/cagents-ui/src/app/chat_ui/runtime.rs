@@ -188,11 +188,7 @@ impl Runtime {
             if !self
                 .attachments
                 .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
+                .any(|old| old.is_same_file(&attachment))
             {
                 self.attachments.push(attachment);
             }

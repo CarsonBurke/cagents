@@ -9,13 +9,10 @@ use super::page_box::{Command, NewChat, Outcome, Page, spelled_out};
 use super::*;
 use crate::candidates::{
     self as wire,
-    items::{Comment, GivenComment, ItemRequest, MAX_ITEMS, Place as CommentPlace},
+    items::{Comment, GivenComment, ItemRequest, MAX_ITEMS, Place as CommentPlace, Side},
 };
 use crate::candidates_ui::{Action as ListAction, Subject};
 use crate::work_ui::CardRef;
-
-/// How many events of a filed candidate are read at once.
-const EVENTS: u16 = 200;
 
 static COMMANDS: [Command; 2] = [
     Command {
@@ -37,6 +34,9 @@ pub(in crate::app) struct State {
     gathered: u64,
     /// What chats that have yet to start are about.
     handed: Vec<Handed>,
+    /// Whether the keyboard is on its way from the list to the box, where a
+    /// Space typed after the first letters still lands on the row.
+    arriving: bool,
 }
 
 /// The message as it was when Send was pressed, which is all that goes.
@@ -74,6 +74,8 @@ pub enum BoxAction {
     Gathered(u64, Result<Vec<Left>, String>),
     /// The comments an agent was given are recorded as such, or not.
     Given(Result<(), String>),
+    /// The keyboard has come to the box.
+    Arrived,
 }
 
 /// The message an agent gets: what was typed, then where each candidate is and
@@ -112,18 +114,45 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// A comment as an agent reads it: where it is about, then what it says.
+/// A comment as an agent reads it: where it is about, with what that said, and
+/// then what it says.
 fn note(comment: &Comment) -> String {
     let place = match &comment.place {
         Some(CommentPlace::File { path, lines, .. }) => {
             let path = path.display();
             match lines {
-                Some(lines) if lines.first == lines.last => format!("{path}:{}: ", lines.first),
-                Some(lines) => format!("{path}:{}-{}: ", lines.first, lines.last),
+                Some(lines) => {
+                    let mut place = format!("{path}:{}", lines.first);
+                    if lines.last != lines.first {
+                        place.push_str(&format!("-{}", lines.last));
+                    }
+                    if lines.side == Side::Old {
+                        place.push_str(" (before the change)");
+                    }
+                    place.push(':');
+                    if let Some(quote) = lines.quote.as_deref().map(str::trim_end)
+                        && !quote.is_empty()
+                    {
+                        for line in quote.lines() {
+                            place.push_str("\n> ");
+                            place.push_str(line);
+                        }
+                        place.push('\n');
+                    } else {
+                        place.push(' ');
+                    }
+                    place
+                }
                 None => format!("{path}: "),
             }
         }
-        Some(CommentPlace::Picture { address, .. }) => format!("{address}: "),
+        Some(CommentPlace::Picture { address, spot, .. }) => match spot {
+            Some(spot) => format!(
+                "{address}, {}% from the left and {}% from the top: ",
+                spot.across, spot.down
+            ),
+            None => format!("{address}: "),
+        },
         Some(CommentPlace::Other) | None => String::new(),
     };
     format!("{place}{}", comment.text)
@@ -198,7 +227,7 @@ fn read_left(
                 wire::Request::Timeline {
                     id,
                     before,
-                    limit: EVENTS,
+                    limit: wire::MAX_LIMIT,
                 },
             )?;
             let wire::Response::Timeline(page) = response else {
@@ -307,6 +336,10 @@ impl Cagents {
                     }
                 }
             }
+            BoxAction::Arrived => {
+                self.selection_chat.arriving = false;
+                Task::none()
+            }
             BoxAction::Given(result) => {
                 if let Err(error) = result {
                     tracing::warn!(%error, "could not record the comments an agent was given");
@@ -375,11 +408,27 @@ impl Cagents {
     /// Puts the keyboard in the box, with `text` typed there. With no box to
     /// write in, Enter opens the row as it does with nothing selected.
     pub(in crate::app) fn write_about_selection(&mut self, text: &str) -> Task<Message> {
-        match self.write_in_page_box(&Candidates, text) {
-            Some(written) => written,
+        let arrived = Message::SelectionChat(BoxAction::Arrived);
+        match self.write_in_page_box(&Candidates, text, arrived) {
+            Some(written) => {
+                self.selection_chat.arriving = true;
+                written
+            }
             None if text.is_empty() => self.apply_candidates_action(ListAction::OpenCurrent),
             None => Task::none(),
         }
+    }
+
+    /// The Space that `action` selects a row with, typed in the box instead
+    /// when it was pressed as part of the message.
+    pub(in crate::app) fn space_for_selection(
+        &mut self,
+        action: &ListAction,
+    ) -> Option<Task<Message>> {
+        (self.selection_chat.arriving
+            && self.page_box_written().is_some()
+            && matches!(action, ListAction::ToggleRow(_) | ListAction::ToggleCurrent))
+        .then(|| self.write_about_selection(" "))
     }
 
     /// Reads what was left on the selected candidates, for a message about

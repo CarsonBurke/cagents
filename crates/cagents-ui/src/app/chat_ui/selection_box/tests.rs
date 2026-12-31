@@ -76,10 +76,15 @@ fn a_steward_command_is_its_words_and_other_commands_stay() {
 /// A window whose focused pane lists two branches of one project and one of
 /// another.
 fn listing() -> Cagents {
+    listing_at(API)
+}
+
+/// [`listing`], with the first project's checkout at `api`.
+fn listing_at(api: &str) -> Cagents {
     let mut app = context_inspector_test_app(false);
     app.device_ui.devices = vec!["local".into()];
     app.refresh_ui.focused = true;
-    add_project(&mut app, "acme-api", API);
+    add_project(&mut app, "acme-api", api);
     add_project(&mut app, "web-shop", SHOP);
     drop(app.workspace.resize_viewport(1600.0));
     drop(app.open_utility_card(CardKind::Work));
@@ -92,12 +97,12 @@ fn listing() -> Cagents {
     let mut board = list::board(
         &["acme-api", "web-shop"],
         vec![
-            at("fix/zoom", API, 1),
-            at("fix/scroll", API, 2),
+            at("fix/zoom", api, 1),
+            at("fix/scroll", api, 2),
             at("fix/cart", SHOP, 3),
         ],
     );
-    board.projects[0].repository = API.into();
+    board.projects[0].repository = api.into();
     board.projects[1].repository = SHOP.into();
     app.candidates_ui = list::viewing(board, Vec::new());
     app
@@ -154,6 +159,20 @@ fn chats(app: &Cagents) -> Vec<CardId> {
         .filter(|card| card.existence.is_open() && matches!(card.kind, CardKind::Chat(_)))
         .map(|card| card.id)
         .collect()
+}
+
+/// The start of `card`'s chat is refused, as no account has usage.
+fn refuse(app: &mut Cagents, card: CardId) {
+    let target = chat_runtime(app, card).target;
+    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
+    drop(app.update(Message::ChatUi(Action::CapacityRouted(
+        target,
+        receipt,
+        CapacityRouteOutcome::Refused {
+            refusal: SendRefusal::AccountUnavailable,
+            note: "No account has usage left.".into(),
+        },
+    ))));
 }
 
 #[test]
@@ -234,6 +253,33 @@ fn a_message_starts_one_chat_about_the_whole_selection() {
     assert_eq!(kept(&app), None);
 }
 
+/// Workspace home holds no project's panes, so the window turns to the
+/// project's channel for the chat, and the list goes along.
+#[test]
+fn the_list_stays_beside_a_chat_that_opens_in_its_projects_channel() {
+    let storage = tempfile::tempdir().unwrap();
+    let checkout = storage.path().join("acme-api");
+    std::fs::create_dir(&checkout).unwrap();
+    let checkout = checkout.canonicalize().unwrap();
+    let mut app = listing_at(checkout.to_str().unwrap());
+    app.sidebar_model.projects[0].kind = crate::model::ProjectKind::Folder;
+    app.workspace_model.identity = uuid::Uuid::new_v4();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    assert!(app.durable.active_channel.is_none(), "it starts at home");
+    act(&mut app, ListAction::SelectAll);
+    fill(&mut app, "Compare these");
+    send_answered(&mut app, Ok(vec![Left::default(); 3]));
+
+    let started = chats(&app);
+    let list = app.utility_card(&CardKind::Work).unwrap();
+    assert!(app.durable.active_channel.is_some(), "in the channel");
+    assert_eq!(
+        app.workspace.order().collect::<Vec<_>>(),
+        [list, started[0]]
+    );
+    assert_eq!(app.workspace.focused(), Some(started[0]));
+}
+
 #[test]
 fn a_chat_for_each_goes_in_a_channel_of_its_project() {
     let storage = tempfile::tempdir().unwrap();
@@ -309,18 +355,11 @@ fn a_refused_start_brings_the_message_and_its_selection_back() {
     let [card] = chats(&app)[..] else {
         panic!("one chat is on its way")
     };
-    let target = chat_runtime(&app, card).target;
-    let receipt = app.chat_ui.capacity_routes[&target].receipt.clone();
-    drop(app.update(Message::ChatUi(Action::CapacityRouted(
-        target,
-        receipt,
-        CapacityRouteOutcome::Refused {
-            refusal: SendRefusal::AccountUnavailable,
-            note: "No account has usage left.".into(),
-        },
-    ))));
+    refuse(&mut app, card);
     assert_eq!(text(&app), "Compare these");
     assert_eq!(app.candidates_ui.selection_len(), 3);
+    // Its pane goes once the keyboard has left it.
+    drop(app.update(Message::CommitClose(card)));
     assert!(
         app.card_state(card)
             .is_none_or(|closed| !closed.existence.is_open()),
@@ -328,6 +367,148 @@ fn a_refused_start_brings_the_message_and_its_selection_back() {
     );
     let note = shown(&app).composer_note().unwrap_or_default();
     assert!(note.contains("No account has usage left."), "{note}");
+}
+
+#[test]
+fn a_refused_chat_that_was_written_in_keeps_everything() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut app = listing();
+    let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    act(&mut app, ListAction::SelectAll);
+    fill(&mut app, "Compare these");
+    send_answered(&mut app, Ok(vec![Left::default(); 3]));
+    let [card] = chats(&app)[..] else {
+        panic!("one chat is on its way")
+    };
+    let given = chat_runtime(&app, card).composer.text();
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&format!(
+        "{}\nRun the tests too",
+        given.trim_end()
+    )));
+    refuse(&mut app, card);
+    assert_eq!(chats(&app), [card], "it stays open");
+    let held = chat_runtime(&app, card).composer.text();
+    assert!(held.contains("Compare these"), "{held}");
+    assert!(held.contains("Run the tests too"), "{held}");
+    assert_eq!(app.candidates_ui.selection_len(), 0);
+    assert_eq!(kept(&app), None, "and not in two places");
+
+    // Sent from there as it first was, it is still that chat's.
+    chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(&given));
+    let again = chat_runtime(&app, card).submit_action(PromptMode::Send, true);
+    drop(app.update(Message::ChatUi(again)));
+    refuse(&mut app, card);
+    assert_eq!(chats(&app), [card]);
+    assert_eq!(kept(&app), None);
+}
+
+#[test]
+fn chats_refused_together_bring_their_message_back_once() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut app = listing();
+    let _ = app.account_ui.add_managed_fixture(Provider::Codex, 105);
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    act(&mut app, ListAction::SelectAll);
+    act(&mut app, ListAction::Separate(true));
+    fill(&mut app, "Finish this");
+    send_answered(&mut app, Ok(vec![Left::default(); 3]));
+    act(&mut app, ListAction::SelectAll);
+    fill(&mut app, "And this");
+    let started = chats(&app);
+    assert_eq!(started.len(), 3);
+    refuse(&mut app, started[0]);
+    refuse(&mut app, started[1]);
+    assert_eq!(text(&app), "Finish this\n\nAnd this");
+}
+
+/// Until its agent has the message, a chat may still go back to its draft.
+#[test]
+fn a_chat_that_only_connects_has_yet_to_take_the_message() {
+    let storage = tempfile::tempdir().unwrap();
+    let mut app = listing();
+    open_session_at(&mut app, storage.path().join("box.sqlite3"), "box-test");
+    act(&mut app, ListAction::SelectAll);
+    fill(&mut app, "Compare these");
+    send_answered(&mut app, Ok(vec![Left::default(); 3]));
+    let card = chats(&app)[0];
+    let connect = |app: &mut Cagents, items| {
+        let runtime = chat_runtime_mut(app, card);
+        let snapshot = Snapshot {
+            items,
+            ..Snapshot::default()
+        };
+        let handle = ClientHandle::fixture(runtime.session.clone(), snapshot);
+        runtime.connection = Connection::Live(Arc::new(handle));
+        drop(app.settle_page_boxes());
+    };
+    connect(&mut app, Vec::new());
+    assert_eq!(app.selection_chat.handed.len(), 1);
+    assert!(app.page_boxes.awaits_starts());
+    connect(
+        &mut app,
+        vec![Arc::new(chat::Item {
+            id: "prompt".into(),
+            role: chat::Role::User,
+            content: crate::app::chat_ui::tests::text("Compare these"),
+            started_at: None,
+            at: None,
+        })],
+    );
+    assert!(app.selection_chat.handed.is_empty());
+    assert!(!app.page_boxes.awaits_starts());
+}
+
+/// What the page adds would go into the command.
+#[test]
+fn a_message_oh_my_pi_would_run_doesnt_go() {
+    let mut app = listing();
+    act(&mut app, ListAction::SelectAll);
+    let card = app.page_box_card(&Candidates).unwrap();
+    chat_runtime_mut(&mut app, card).session.launch.provider = Provider::Omp;
+    for command in ["!cargo test", " $ ls"] {
+        fill(&mut app, command);
+        send(&mut app);
+        assert!(app.selection_chat.gathering.is_none(), "{command}");
+        let note = shown(&app).composer_note().unwrap_or_default();
+        assert!(note.contains("would run this"), "{note}");
+    }
+    assert_eq!(app.candidates_ui.selection_len(), 3);
+}
+
+#[test]
+fn a_comment_says_which_lines_it_is_about_and_what_they_said() {
+    let about = |place: serde_json::Value| {
+        note(
+            &serde_json::from_value(serde_json::json!({
+                "id": uuid::Uuid::nil(),
+                "text": "Why?",
+                "at_unix_ms": 1,
+                "place": place,
+            }))
+            .unwrap(),
+        )
+    };
+    let lines = |side: &str, last: u32, quote: Option<&str>| {
+        about(serde_json::json!({
+            "kind": "file",
+            "path": "src/zoom.rs",
+            "lines": {"side": side, "first": 4, "last": last, "quote": quote},
+        }))
+    };
+    assert_eq!(lines("new", 4, None), "src/zoom.rs:4: Why?");
+    assert_eq!(
+        lines("old", 5, Some("let a;\nlet b;\n")),
+        "src/zoom.rs:4-5 (before the change):\n> let a;\n> let b;\nWhy?"
+    );
+    assert_eq!(
+        about(serde_json::json!({
+            "kind": "picture",
+            "address": "https://example.com/a.webp",
+            "spot": {"across": 40, "down": 20},
+        })),
+        "https://example.com/a.webp, 40% from the left and 20% from the top: Why?"
+    );
 }
 
 #[test]
@@ -342,7 +523,36 @@ fn typing_reaches_the_box_and_escape_leads_back_out() {
     assert_eq!(card, window.app.page_box_card(&Candidates));
     window.press(Named::Escape);
     assert!(window.app.page_box_written().is_none());
+    let row = window.app.candidates_ui.keyboard_focus();
+    assert!(row.is_some());
+    assert_eq!(window.focused(), row, "the list has the keyboard");
     assert_eq!(window.app.candidates_ui.selection_len(), 3);
     window.press(Named::Escape);
     assert_eq!(window.app.candidates_ui.selection_len(), 0);
+}
+
+/// Typed fast, a Space reaches the row before the keyboard has left it.
+#[test]
+fn a_space_typed_on_the_way_to_the_box_is_part_of_the_message() {
+    let mut app = listing();
+    act(&mut app, ListAction::SelectAll);
+    let row = app.candidates_ui.selected()[0].clone();
+    act(&mut app, ListAction::Write("a".into()));
+    act(&mut app, ListAction::ToggleRow(row.clone()));
+    act(&mut app, ListAction::Write("b".into()));
+    assert_eq!(text(&app), "a b");
+    assert_eq!(app.candidates_ui.selection_len(), 3);
+
+    // Back in the list, the row has its Space again.
+    app.leave_page_box(&Candidates);
+    act(&mut app, ListAction::ToggleRow(row.clone()));
+    assert_eq!(app.candidates_ui.selection_len(), 2);
+    act(&mut app, ListAction::ToggleRow(row.clone()));
+
+    // So it has where Tab led to it from the box.
+    act(&mut app, ListAction::Write(String::new()));
+    drop(app.update(Message::SelectionChat(BoxAction::Arrived)));
+    act(&mut app, ListAction::ToggleRow(row));
+    assert_eq!(app.candidates_ui.selection_len(), 2);
+    assert_eq!(text(&app), "a b");
 }

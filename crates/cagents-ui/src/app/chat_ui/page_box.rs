@@ -7,8 +7,8 @@
 //! own, and says what a sent message starts. The draft outlives what it is
 //! about, so what was typed is there for the next thing.
 //!
-//! The box keeps what it sent until those chats have started, and takes back
-//! what one refuses.
+//! The box keeps what it sent until those chats have it, and takes back what
+//! one refuses, unless its chat was written in since: that one keeps it all.
 
 use super::*;
 use crate::model::UnsentChat;
@@ -32,11 +32,11 @@ pub(in crate::app) struct Command {
 /// What became of a chat a box started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::app) enum Outcome {
-    /// Its agent, in this session, has the message.
+    /// Its agent, in this session, took the message.
     Started(TerminalId),
     /// It couldn't start: the message goes back in the box.
     Refused,
-    /// It was closed before it started.
+    /// It was closed before it started, or started with something else.
     Closed,
 }
 
@@ -88,7 +88,7 @@ pub(in crate::app) struct State {
     /// What an earlier window kept for each page, by its key, until it has its
     /// box.
     kept: BTreeMap<String, UnsentChat>,
-    /// What went to chats that have yet to start.
+    /// What went to chats whose agents have yet to take it.
     sent: Vec<Sent>,
 }
 
@@ -106,8 +106,31 @@ struct Held {
 struct Sent {
     page: &'static dyn Page,
     card: CardId,
+    /// As it was written in the box.
     text: String,
     attachments: Vec<Attachment>,
+    /// As its chat was given it.
+    message: String,
+    /// Whether its chat was refused with something else written there, which
+    /// makes the message that chat's to keep.
+    left: bool,
+    /// Whether what its chat last sent has the message, which someone may have
+    /// written over there.
+    carried: bool,
+}
+
+impl Sent {
+    /// Whether `runtime`, its chat, holds something else than what it was
+    /// given.
+    fn written_in(&self, runtime: &Runtime) -> bool {
+        let given = &self.attachments;
+        runtime.composer.text().trim() != self.message.trim()
+            || runtime.attachments.len() != given.len()
+            || !(runtime.attachments.iter())
+                .all(|held| given.iter().any(|sent| held.is_same_file(sent)))
+            || runtime.attachment_inserts.count() != 0
+            || runtime.attachment_inserts.unsent.is_some()
+    }
 }
 
 /// A chat for a box to start.
@@ -275,6 +298,12 @@ impl Cagents {
     /// The keyboard goes to the box the person does something in.
     pub(super) fn note_box_used(&mut self, action: &Action) {
         let target = match action {
+            // The composer lets go of its selection as the keyboard leaves it,
+            // and scrolls under a pointer without it.
+            Action::Composer(
+                _,
+                text_editor::Action::ClearSelection | text_editor::Action::Scroll { .. },
+            ) => None,
             Action::Composer(target, _) | Action::ComposerActions(target, true) => Some(*target),
             action if action.is_from_reader() => action
                 .mutation_target()
@@ -384,12 +413,13 @@ impl Cagents {
         self.load_draft_details(target)
     }
 
-    /// Puts the keyboard in `page`'s box, with `text` typed there. `None`
-    /// while it has no box.
+    /// Puts the keyboard in `page`'s box, with `text` typed there, and says
+    /// `arrived` once it is. `None` while it has no box.
     pub(super) fn write_in_page_box(
         &mut self,
         page: &dyn Page,
         text: &str,
+        arrived: Message,
     ) -> Option<Task<Message>> {
         self.page_box_card(page)?;
         let target = self.page_box_target(page)?;
@@ -405,7 +435,12 @@ impl Cagents {
                 ))
             })
             .collect();
-        tasks.push(iced::widget::operation::focus(composer(target.card)).map(cosmic::Action::App));
+        // Typing's own tasks can take a while, as its save does.
+        tasks.push(
+            iced::widget::operation::focus(composer(target.card))
+                .map(cosmic::Action::App)
+                .chain(cosmic::task::message(arrived)),
+        );
         Some(Task::batch(tasks))
     }
 
@@ -427,11 +462,15 @@ impl Cagents {
                 return None;
             }
             self.leave_page_box(page);
-            let back = page
-                .keyboard_focus(self)
-                .map_or_else(Task::none, |control| {
-                    iced::widget::operation::focus(control).map(cosmic::Action::App)
-                });
+            // With nowhere on the page to go, the composer still lets go: it
+            // would take the page's next key.
+            let back = match page.keyboard_focus(self) {
+                Some(control) => iced::widget::operation::focus(control),
+                None => iced::advanced::widget::operate(
+                    iced::advanced::widget::operation::focusable::unfocus(),
+                ),
+            }
+            .map(cosmic::Action::App);
             return Some((back, Projection::Full));
         }
         if let Some(answer) = self.boxed_chat_key(event, captured) {
@@ -473,6 +512,13 @@ impl Cagents {
         let runtime = self.chat_runtime(target)?;
         let refusal = if resume_invocation(&runtime.composer.text()).is_some() {
             Some("Use /resume in a chat that is open.")
+        } else if runtime.session.launch.provider == Provider::Omp
+            && chat::compose::opens_shell_command(runtime.composer.text().trim())
+        {
+            // What the page adds would be run with it.
+            Some(
+                "oh-my-pi would run this as a command. Start the message with something other than ! or $.",
+            )
         } else if runtime.attachment_inserts.count() != 0 {
             Some("An attachment is still being added. Send again once it is there.")
         } else if runtime.attachment_inserts.unsent.is_some() {
@@ -508,12 +554,23 @@ impl Cagents {
         let asked = chats.len();
         let mut tasks = Vec::new();
         let mut opened = Vec::new();
+        let mut sent = Vec::new();
         for chat in chats {
+            let message = chat.message.clone();
             let Some((card, task)) = self.place_page_chat(page, chat, &attachments) else {
                 break;
             };
             tasks.push(task);
             opened.push(card);
+            sent.push(Sent {
+                page,
+                card,
+                text: text.clone(),
+                attachments: attachments.clone(),
+                message,
+                left: false,
+                carried: true,
+            });
             if let Some(CardRuntime::Chat(started)) = self.cards.get_mut(&card) {
                 started.carry_picked_mode(picked.clone());
                 let send = started.submit_action(mode, false);
@@ -530,12 +587,7 @@ impl Cagents {
         }
         // Only now, so that a chat refused at once finds the box as it is
         // left; see `settle_page_boxes`.
-        self.page_boxes.sent.extend(opened.iter().map(|card| Sent {
-            page,
-            card: *card,
-            text: text.clone(),
-            attachments: attachments.clone(),
-        }));
+        self.page_boxes.sent.extend(sent);
         tasks.push(self.save_unsent_text_soon());
         (opened, Task::batch(tasks))
     }
@@ -562,15 +614,23 @@ impl Cagents {
             return Some((card, Task::batch([filed, opened])));
         }
         let directory = session.launch.recipe.working_directory.clone();
+        let beside = page.pane(self);
+        let shown = beside.filter(|pane| self.workspace.card(*pane).is_some());
         let scope = self.new_pane_view_with_redirect(
             &directory,
             self.shared_views.creating_default.is_none(),
         )?;
+        // The project's channel may have taken the place of the view the page
+        // was in. The page comes along, as it does when asked for again from
+        // there, so that the chat opens beside it. One the
+        // person had left stays where it is.
+        let along = shown
+            .filter(|pane| self.workspace.card(*pane).is_none())
+            .map_or_else(Task::none, |pane| self.rehome_utility_card(pane));
         let held = self.hold_draft(message, attachments);
-        let beside = page.pane(self);
         let (card, opened) =
             self.insert_chat_card_as(session, beside, false, Some(held), None, None, false);
-        Some((card, Task::batch([scope, opened])))
+        Some((card, Task::batch([scope, along, opened])))
     }
 
     /// A new card whose draft opens with `text`.
@@ -585,25 +645,43 @@ impl Cagents {
         card
     }
 
-    /// Lets go of the messages whose chats have started, and takes back those
-    /// a chat refused to start with.
+    /// Lets go of the messages whose agents took them, and takes back those a
+    /// chat refused to start with. A chat can still return to its draft until
+    /// its agent has the message, so connecting settles nothing.
     pub(super) fn settle_page_boxes(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         let mut settled = Vec::new();
-        for sent in std::mem::take(&mut self.page_boxes.sent) {
+        for mut sent in std::mem::take(&mut self.page_boxes.sent) {
             let open = self
                 .card_state(sent.card)
                 .is_some_and(|card| card.existence.is_open());
             match self.cards.get(&sent.card) {
                 Some(CardRuntime::Chat(runtime)) if open => {
-                    if !runtime.is_draft() {
-                        let outcome = Outcome::Started(runtime.session.id);
-                        settled.push((sent, outcome, String::new()));
-                    } else if let Some(reason) = self.refused_start_reason(sent.card) {
-                        settled.push((sent, Outcome::Refused, reason));
-                    } else {
-                        self.page_boxes.sent.push(sent);
+                    if let Some(queued) = &runtime.queued {
+                        sent.carried = queued.prompt.text().contains(sent.message.trim());
                     }
+                    let taken = !runtime.is_draft()
+                        && (runtime.handle())
+                            .is_some_and(|handle| handle.has_accepted_user_input());
+                    if taken {
+                        let outcome = if sent.carried {
+                            Outcome::Started(runtime.session.id)
+                        } else {
+                            Outcome::Closed
+                        };
+                        settled.push((sent, outcome, String::new()));
+                        continue;
+                    }
+                    if !sent.left
+                        && let Some(reason) = self.refused_start_reason(sent.card)
+                    {
+                        if !sent.written_in(runtime) {
+                            settled.push((sent, Outcome::Refused, reason));
+                            continue;
+                        }
+                        sent.left = true;
+                    }
+                    self.page_boxes.sent.push(sent);
                 }
                 _ => settled.push((sent, Outcome::Closed, String::new())),
             }
@@ -627,11 +705,18 @@ impl Cagents {
             let written = runtime.composer.text();
             if written.trim().is_empty() {
                 runtime.replace_draft(text_editor::Content::with_text(&sent.text));
-            } else if written.trim() != sent.text.trim() {
-                runtime.replace_draft(text_editor::Content::with_text(&format!(
-                    "{}\n\n{written}",
-                    sent.text.trim_end()
-                )));
+            } else {
+                // Another chat of the same message may have brought it back.
+                let back = sent.text.trim();
+                let there = written
+                    .trim()
+                    .strip_prefix(back)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with("\n\n"));
+                if !there {
+                    runtime.replace_draft(text_editor::Content::with_text(&format!(
+                        "{back}\n\n{written}"
+                    )));
+                }
             }
             runtime.merge_attachments(sent.attachments);
             runtime
