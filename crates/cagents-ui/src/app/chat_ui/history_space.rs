@@ -125,6 +125,11 @@ pub(super) enum Cause {
 }
 
 impl Asked {
+    #[cfg(test)]
+    pub(super) fn requested(&self) -> Option<view::Page> {
+        self.requested.map(|edge| edge.page)
+    }
+
     pub(super) fn reader_moved(&mut self) {
         self.last = None;
         self.way = None;
@@ -158,13 +163,7 @@ impl Asked {
         };
         *moves -= 1;
         let due = at.elapsed() < DUE;
-        if self
-            .coming
-            .take_if(|(moves, _)| *moves == 0 || !due)
-            .is_some()
-        {
-            self.requested = None;
-        }
+        self.coming.take_if(|(moves, _)| *moves == 0 || !due);
         due
     }
 
@@ -285,18 +284,28 @@ impl Runtime {
         }
     }
 
-    /// Notes where `next` takes loaded rows away though nothing here asked
-    /// for another window, and where it brings them back.
-    pub(super) fn observe_other_readers(&mut self, next: &chat::Snapshot) {
+    /// Compare store rows before projection joins parts of one long message.
+    /// A change in the number of cached items alone is not the requested page.
+    pub(super) fn observe_requested_page(&mut self, next: &chat::Snapshot) {
         if let Some(edge) = self.history_space.requested {
             let items = self
                 .logical_prose
                 .raw_items()
                 .unwrap_or(&self.snapshot.items);
-            if edge.item(items) != edge.item(&next.items) {
+            // An earlier seek can arrive after this one was accepted.
+            if edge.item(items) != edge.item(&next.items)
+                && self
+                    .sought
+                    .is_none_or(|index| Self::window_row(next, index).is_some())
+            {
                 self.history_space.requested = None;
             }
         }
+    }
+
+    /// Notes where `next` takes loaded rows away though nothing here asked
+    /// for another window, and where it brings them back.
+    pub(super) fn observe_other_readers(&mut self, next: &chat::Snapshot) {
         let connected =
             std::mem::replace(&mut self.history_space.connected, self.kept_place.is_none());
         // A long message has a row for each of its parts, and which of them

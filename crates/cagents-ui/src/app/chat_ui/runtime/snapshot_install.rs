@@ -199,6 +199,7 @@ impl Runtime {
             self.follow_agents_hold();
             return TranscriptPass::Skipped;
         }
+        self.observe_requested_page(&snapshot);
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,

@@ -698,6 +698,57 @@ fn a_short_window_watches_the_page_the_reader_asked_for() {
     }
 }
 
+#[test]
+fn a_joined_answer_still_ends_at_its_last_part() {
+    let answer = "a".repeat(chat::TRANSCRIPT_PART_BYTES + 10);
+    let mut chat = Conversation::folded(64);
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items = logical_prose::parts("answer", &answer, 0..2);
+        snapshot.has_later = true;
+        snapshot.history.after = 10;
+    });
+    assert_eq!(chat.reader.runtime().snapshot.items.len(), 1);
+    chat.reader
+        .runtime_mut()
+        .window_asked(Some(Page::Newer), None);
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items.insert(0, Arc::new(ran_command(0)));
+        snapshot.history.before -= 1;
+    });
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Newer)
+    );
+    chat.reader.publish(|snapshot| {
+        snapshot.generation += 1;
+        snapshot.items.push(Arc::new(ran_command(1)));
+        snapshot.history.after -= 1;
+    });
+    assert_eq!(chat.reader.runtime().history_space.requested(), None);
+}
+
+#[test]
+fn a_late_page_cannot_satisfy_a_seek_farther_back() {
+    let mut chat = Conversation::folded(64);
+    let far = (chat.start - 90) as u64;
+    let near = (chat.start - 20) as u64;
+    let runtime = chat.reader.runtime_mut();
+    runtime.window_asked(None, Some(near));
+    runtime.window_asked(None, Some(far));
+    runtime.sought = Some(far);
+    chat.start -= 52;
+    chat.show();
+    assert_eq!(
+        chat.reader.runtime().history_space.requested(),
+        Some(Page::Earlier)
+    );
+    chat.start -= 70;
+    chat.show();
+    assert_eq!(chat.reader.runtime().history_space.requested(), None);
+}
+
 /// A timer can wake just after a new connection has accepted a request for
 /// the same page, or the reader went further in the same direction.
 #[test]
