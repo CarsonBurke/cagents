@@ -496,8 +496,7 @@ impl Reach {
         match self {
             Self::Worktree => Some(Icon::Worktree),
             Self::Project => Some(Icon::Folder),
-            Self::Everywhere if crate::device::is_remote() => Some(Icon::Server),
-            Self::Everywhere => Some(Icon::Display),
+            Self::Everywhere => Some(Icon::computer(!crate::device::is_remote())),
             Self::Unsent => None,
         }
     }
