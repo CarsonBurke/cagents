@@ -844,10 +844,28 @@ struct AutomaticSend {
     mode: PromptMode,
     /// The person picked the account, so the chat keeps it.
     chosen: bool,
+    /// It takes along what waits in the window, not what is in the composer.
+    queue: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
     cancelled: Option<Cancelled>,
+}
+
+/// What a conversation was to change accounts for; see [`AutomaticSend`].
+#[derive(Clone, Copy)]
+struct MovePurpose {
+    chosen: bool,
+    queue: bool,
+}
+
+impl AutomaticSend {
+    fn purpose(&self) -> MovePurpose {
+        MovePurpose {
+            chosen: self.chosen,
+            queue: self.queue,
+        }
+    }
 }
 
 #[derive(Clone)]

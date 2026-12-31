@@ -9,10 +9,15 @@ use super::*;
 #[derive(Debug, Clone)]
 pub(super) struct NextAccount {
     account: Account,
+    /// What the person calls that account.
+    label: String,
     /// The chat as that account would launch it.
     session: chat::Session,
     /// The commands the person was told the move ends, and went on.
     ends: Option<crate::agent::background::Tasks>,
+    /// Messages wait here until nothing of the chat is lost by the move, as
+    /// the composer says.
+    holds_queue: bool,
 }
 
 impl NextAccount {
@@ -26,6 +31,10 @@ impl NextAccount {
         self.session.launch.session_id == session.launch.session_id
             && chat_account_home(&self.session) != chat_account_home(session)
     }
+
+    pub(super) fn label(&self) -> &str {
+        &self.label
+    }
 }
 
 /// How long the provider keeps what it read of a conversation, so that its
@@ -38,6 +47,12 @@ fn remembers_for_ms(provider: Provider) -> u64 {
 
 /// A conversation shorter than this is read again without anyone noticing.
 const WORTH_TELLING_TOKENS: u64 = 50_000;
+
+/// What a chat's provider takes along when its process ends for a move.
+enum LostOnMove {
+    Schedule(String),
+    Background(String, crate::agent::background::Tasks),
+}
 
 impl Runtime {
     /// The launch whose account the composer shows: the one the next message
@@ -73,6 +88,54 @@ impl Runtime {
                 .schedule
                 .pending_until()
                 .is_some_and(|until| until > now)
+    }
+
+    /// What moving to `next` would end of this chat. `None` where nothing is
+    /// lost, or the person was `told` and went on.
+    fn lost_on_move(&self, next: &NextAccount, told: bool) -> Option<LostOnMove> {
+        let label = &next.label;
+        if self.would_lose_schedule() {
+            return Some(LostOnMove::Schedule(format!(
+                "Moving to {label} would end what this chat has scheduled. Cancel that, or choose its last account again."
+            )));
+        }
+        let left = &self.snapshot.left_running;
+        if left.is_empty() || told && next.ends.as_ref() == Some(left) {
+            return None;
+        }
+        let noun = if left.listed.iter().all(|task| task.command) {
+            "command"
+        } else {
+            "task"
+        };
+        let what = match left.len() {
+            1 => format!("a background {noun}"),
+            count => format!("{count} background {noun}s"),
+        };
+        Some(LostOnMove::Background(
+            format!("Moving to {label} ends {what}."),
+            left.clone(),
+        ))
+    }
+
+    /// Holds what waits here back from the account picked for it until the
+    /// person sends it, saying `why`.
+    pub(super) fn hold_queue_from_move(&mut self, why: impl Into<String>) {
+        self.followups_stopped = true;
+        self.note_waiting_message(why);
+        let _ = self.present();
+    }
+
+    /// Gives up the account picked for the next message. What waited for the
+    /// move goes on by itself again.
+    fn forget_next_account(&mut self) -> Option<NextAccount> {
+        let next = self.next_account.take()?;
+        if next.holds_queue && self.followups_stopped {
+            self.followups_stopped = false;
+            self.drop_waiting_message_note();
+            let _ = self.present();
+        }
+        Some(next)
     }
 
     /// The tokens another account would have to read again that this one still
@@ -119,8 +182,11 @@ impl Cagents {
         runtime.close_account_picker();
         match chosen {
             Some(Ok(next)) => {
+                runtime.forget_next_account();
                 runtime.next_account = next;
                 runtime.drop_attempt_note();
+                // What waits here goes where the footer now says.
+                return self.dispatch_queued(target);
             }
             Some(Err(refusal)) => runtime.note_attempt(refusal),
             None => {}
@@ -143,8 +209,7 @@ impl Cagents {
             return Ok(None);
         }
         let account = self
-            .known_account(id)
-            .filter(|account| account.provider == launch.provider)
+            .listed_provider_account(launch.provider, id)
             .ok_or("That account is no longer available for this chat.")?;
         if runtime.would_lose_schedule() {
             return Err(
@@ -177,9 +242,13 @@ impl Cagents {
             );
         }
         Ok(Some(NextAccount {
+            label: self
+                .account_label(id)
+                .unwrap_or_else(|| "the other account".into()),
             account,
             session,
             ends: None,
+            holds_queue: false,
         }))
     }
 
@@ -192,6 +261,7 @@ impl Cagents {
         target: Target,
         mode: PromptMode,
     ) -> Option<Task<Message>> {
+        self.leave_removed_choice(target);
         let runtime = self.chat_runtime(target)?;
         let next = runtime.next_account.as_ref()?;
         let text = runtime.composer.text();
@@ -207,60 +277,177 @@ impl Cagents {
             return None;
         }
         let account = next.account.clone();
-        let label = self
-            .account_label(&account.id())
-            .unwrap_or_else(|| "the other account".into());
-        if runtime.would_lose_schedule() {
-            return Some(self.decline_send(
-                target,
-                SendRefusal::AccountUnavailable,
-                format!("Moving to {label} would end what this chat has scheduled. Cancel that, or choose its last account again."),
-            ));
-        }
-        let left = &runtime.snapshot.left_running;
-        if !left.is_empty() && next.ends.as_ref() != Some(left) {
-            let left = left.clone();
-            let noun = if left.listed.iter().all(|task| task.command) {
-                "command"
-            } else {
-                "task"
-            };
-            let what = match left.len() {
-                1 => format!("a background {noun}"),
-                count => format!("{count} background {noun}s"),
-            };
-            if let Some(next) = self
-                .chat_runtime_mut(target)
-                .and_then(|runtime| runtime.next_account.as_mut())
-            {
-                next.ends = Some(left);
-            }
-            return Some(self.decline_send(
-                target,
-                SendRefusal::AccountUnavailable,
-                format!("Moving to {label} ends {what}. Send again to go ahead."),
-            ));
-        }
         let revision = runtime.revision;
-        Some(self.send_on_account(target, account, revision, mode, true))
+        let refusal = match runtime.lost_on_move(next, true) {
+            None => return Some(self.send_on_account(target, account, revision, mode, true)),
+            Some(LostOnMove::Schedule(why)) => why,
+            Some(LostOnMove::Background(why, left)) => {
+                if let Some(next) = self
+                    .chat_runtime_mut(target)
+                    .and_then(|runtime| runtime.next_account.as_mut())
+                {
+                    next.ends = Some(left);
+                }
+                format!("{why} Send again to go ahead.")
+            }
+        };
+        Some(self.decline_send(target, SendRefusal::AccountUnavailable, refusal))
     }
 
-    /// Whether what waits in `target`'s window for the turn to end goes on
-    /// the account picked meanwhile. Where that would end other work, it goes
-    /// where the chat is, and a later message moves it.
-    pub(super) fn queue_goes_to_next_account(&self, target: Target) -> bool {
-        self.chat_runtime(target).is_some_and(|runtime| {
-            runtime.next_account.is_some()
-                && !runtime.followups_stopped
-                && runtime.rests_between_turns()
-                && runtime.resume_guards.is_empty()
-                && runtime.going_followups().next().is_some()
-                && runtime.queue_submit_refusal().is_none()
-                && runtime.snapshot.left_running.is_empty()
-                && !runtime.would_lose_schedule()
-                && account_switch_hold(&runtime.snapshot).is_none()
-        })
+    /// Takes what waits in `target`'s window to the account picked for it.
+    /// The chat moves first and they go once it has, so what is being written
+    /// meanwhile stays as it is. What can't go there yet waits here and says
+    /// why: it never goes to an account the footer doesn't show.
+    ///
+    /// `None` where no account is picked or nothing here is due.
+    pub(super) fn send_queue_on_next_account(
+        &mut self,
+        target: Target,
+        starting: bool,
+    ) -> Option<Task<Message>> {
+        let starting = starting
+            || self.shared_views.reopening.is_some()
+            || self.chat_has_reopening_attachment(target.card);
+        let runtime = self.chat_card_runtime_mut(target)?;
+        let latest = runtime.handle()?.snapshot();
+        let next = runtime.next_account.as_ref()?;
+        let holds = next.holds_queue && runtime.followups_stopped;
+        if latest.busy
+            || latest.exited
+            || !latest.ready
+            || runtime.followups_stopped && !holds
+            || runtime.going_followups().next().is_none()
+            // Whether these still have to go is looked up first.
+            || runtime
+                .resume_guards
+                .iter()
+                .any(|guard| guard.checked != Some((target, latest.turn_generation, true)))
+        {
+            return None;
+        }
+        // A chat out of sight may not have been read since its turn.
+        runtime.refresh_if_published();
+        let next = runtime.next_account.as_ref()?;
+        // Its next snapshot, or the end of what is in the way, looks again.
+        if starting || !runtime.rests_between_turns() {
+            return Some(Task::none());
+        }
+        let held = account_switch_subagents(&runtime.snapshot, &next.label);
+        let lost = runtime.lost_on_move(next, !holds);
+        if holds && (held.is_some() || lost.is_some()) {
+            return Some(Task::none());
+        }
+        let (why, ends) = match (held, lost) {
+            (Some(why), _) | (None, Some(LostOnMove::Schedule(why))) => (Some(why), None),
+            (None, Some(LostOnMove::Background(why, left))) => (
+                Some(format!("{why} Press Send now to go ahead.")),
+                Some(left),
+            ),
+            (None, None) => (None, None),
+        };
+        let account = next.account.id();
+        if let Some(next) = &mut runtime.next_account {
+            next.holds_queue = why.is_some();
+            if ends.is_some() {
+                next.ends = ends;
+            }
+        }
+        if let Some(why) = why {
+            runtime.hold_queue_from_move(why);
+            return Some(Task::none());
+        }
+        runtime.followups_stopped = false;
+        runtime.drop_waiting_message_note();
+        runtime.clear_stop_on_return();
+        let send = AutomaticSend {
+            revision: runtime.revision,
+            mode: PromptMode::Send,
+            chosen: true,
+            queue: true,
+            settings: SendSettings::shown(runtime),
+            cancel: SwitchCancel::default(),
+            cancelled: None,
+        };
+        let moving = self.change_chat_account(target.card, account, Some(send));
+        if !self.chat_start_pending(target.card)
+            && let Some(runtime) = self.chat_card_runtime_mut(target)
+        {
+            // Asked again at every change, it would fail as often.
+            let label = runtime
+                .next_account
+                .as_ref()
+                .map_or("the other account", NextAccount::label)
+                .to_owned();
+            runtime.hold_queue_from_move(format!("This chat couldn't move to {label}."));
+        }
+        Some(moving)
     }
+
+    /// Gives up the account picked for `target`'s next message once it was
+    /// removed. The chat goes on where it is, as the footer then shows.
+    pub(super) fn leave_removed_choice(&mut self, target: Target) -> bool {
+        let gone = self
+            .chat_runtime(target)
+            .and_then(|runtime| runtime.next_account.as_ref())
+            .is_some_and(|next| {
+                self.listed_provider_account(next.account.provider, &next.account.id())
+                    .is_none()
+            });
+        if !gone {
+            return false;
+        }
+        let own = self.chat_runtime(target).and_then(|runtime| {
+            let launch = &runtime.session.launch;
+            self.account_label(&self.chat_account(launch.provider, &launch.recipe)?)
+        });
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return false;
+        };
+        let Some(next) = runtime.forget_next_account() else {
+            return false;
+        };
+        runtime.note_waiting_message(match own {
+            Some(own) => format!("{} was removed, so this chat stays on {own}.", next.label),
+            None => format!("{} was removed.", next.label),
+        });
+        true
+    }
+
+    /// Has every chat give up an account picked for it that was removed, here
+    /// or in another window.
+    pub(in crate::app) fn leave_removed_choices(&mut self) -> Task<Message> {
+        let picked: Vec<Target> = self
+            .cards
+            .values()
+            .filter_map(|card| match card {
+                CardRuntime::Chat(runtime) if runtime.next_account.is_some() => {
+                    Some(runtime.target)
+                }
+                _ => None,
+            })
+            .collect();
+        let mut tasks = Vec::new();
+        for target in picked {
+            if self.leave_removed_choice(target) {
+                tasks.push(self.dispatch_queued(target));
+            }
+        }
+        Task::batch(tasks)
+    }
+}
+
+/// Why messages waiting for the chat in `snapshot` can't take it to the
+/// account `label` yet: a background subagent holds it.
+fn account_switch_subagents(snapshot: &Snapshot, label: &str) -> Option<String> {
+    let hold = snapshot.work_hold();
+    let held = hold.subagents();
+    (!held.is_empty()).then(|| {
+        format!(
+            "Your message goes once this chat can move to {label}. {} To go sooner, stop {}.",
+            held.detail(),
+            held.where_to_stop()
+        )
+    })
 }
 
 #[cfg(test)]

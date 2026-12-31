@@ -161,6 +161,9 @@ pub(super) struct State {
     /// A successful authoritative result has admitted the registry's policy.
     /// The constructor's default is only a placeholder until then.
     pub(super) registry_ready: bool,
+    /// Accounts were added, removed or chosen since the chats were last
+    /// checked against them.
+    registry_changed: bool,
     store: Option<Store>,
     homes: Option<Homes>,
     remote_system_homes: BTreeMap<Provider, PathBuf>,
@@ -522,6 +525,7 @@ impl State {
             discovery_manual: BTreeMap::new(),
             registry,
             registry_ready: false,
+            registry_changed: false,
             store,
             homes,
             remote_system_homes: BTreeMap::new(),
@@ -636,8 +640,14 @@ impl State {
         self.registry_ready = true;
         if self.registry != registry {
             self.registry = registry;
+            self.registry_changed = true;
             self.sync_accounts();
         }
+    }
+
+    /// Whether the registry changed since this was last asked.
+    pub(super) fn take_registry_changed(&mut self) -> bool {
+        std::mem::take(&mut self.registry_changed)
     }
 
     pub(super) fn display_address<'a>(&self, address: &'a str) -> std::borrow::Cow<'a, str> {

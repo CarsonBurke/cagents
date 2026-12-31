@@ -3984,7 +3984,11 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
+        ((held_for_update
+            || self.going_followups().next().is_some()
+            // What the provider holds goes first, on the account it runs on.
+            || self.next_account.is_some() && !self.snapshot.queued_messages.is_empty())
+            && mode != PromptMode::Steer
             || mode == PromptMode::Queue
                 // The provider's own queue goes with its process, on the
                 // account it runs on.
