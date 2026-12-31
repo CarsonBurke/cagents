@@ -3410,9 +3410,10 @@ impl Handle {
             std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
         // A window lists what waits without attaching to it, and reads the list
-        // when it is told that something changed.
+        // when it is told that something changed; phones read it with sessions.
         if !replanned.is_empty() {
             watchers.notifications_changed();
+            watchers.mobile_sessions_changed();
         }
         for (id, subscribers) in streams {
             let limit = limits.get(&id).cloned().map(|mut limit| {

@@ -24,6 +24,7 @@ import dev.cagents.mobile.protocol.ModelChoice
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
 import dev.cagents.mobile.protocol.Session
+import dev.cagents.mobile.protocol.SessionLimit
 import dev.cagents.mobile.protocol.Subagent
 import dev.cagents.mobile.protocol.ToolStatus
 import dev.cagents.mobile.protocol.WaitingFor
@@ -146,6 +147,18 @@ class ConversationChromeTest {
         )) {
             assertEquals(listOf(limit), heading.status)
             assertTrue(heading.limited)
+            assertFalse(heading.usageWait)
+        }
+        val waiting = listed.copy(limit = SessionLimit(1_000, goesOn = true))
+        val waitingView = ConversationView.of(RemoteState(sessions = listOf(waiting)), "desk", "s")
+        val waitHeadline = "Waiting for usage until 18:00"
+        for (heading in listOf(
+            SessionHeading.of(waiting, worktree = null, limit = waitHeadline),
+            SessionHeading.of(waitingView, ConversationState(activity = Activity.Working, busy = true), worktree = null, limit = waitHeadline, listed = AgentStanding.Limited),
+        )) {
+            assertEquals(listOf(waitHeadline), heading.status)
+            assertTrue(heading.usageWait)
+            assertFalse(heading.limited)
         }
     }
 

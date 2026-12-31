@@ -20,6 +20,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.DataUsage
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -35,10 +36,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -100,6 +104,8 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
     val choosable = accounts.takeIf { link.accountDefault }
     val choosing = shown.choosing
     val choosesNow = link.live && choosing == null
+    var pulling by remember { mutableStateOf(false) }
+    LaunchedEffect(pulling, shown.reading) { if (!shown.reading) pulling = false }
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbar) },
@@ -119,6 +125,14 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
                             )
                         }
                     },
+                    actions = {
+                        if (readable) {
+                            IconButton(
+                                onClick = reading::read,
+                                enabled = link.live && !shown.reading && choosing == null,
+                            ) { Icon(Icons.Outlined.Refresh, "Refresh usage") }
+                        }
+                    },
                 )
                 ConnectionBanner(
                     connection = link.connection,
@@ -130,23 +144,39 @@ internal fun UsageScreen(vm: MainViewModel, snackbar: SnackbarHostState, onBack:
                     onSettings = onSettings,
                     onReviewHostKey = vm::reviewHostKey,
                 )
+                if (accounts != null) {
+                    Box(Modifier.fillMaxWidth().clearOfSides().heightIn(min = 4.dp)) {
+                        if (shown.reading && !pulling) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
             }
         },
     ) { padding ->
         when {
-            accounts != null && accounts.providers.isNotEmpty() -> LazyColumn(
-                contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = padding.calculateBottomPadding() + 16.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.fillMaxSize(),
+            accounts != null && accounts.providers.isNotEmpty() -> PullToRefreshBox(
+                isRefreshing = pulling && shown.reading,
+                onRefresh = {
+                    if (readable && link.live && choosing == null) {
+                        pulling = true
+                        reading.read()
+                    }
+                },
+                modifier = Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()),
             ) {
-                shown.failure?.let { failure ->
-                    item(key = "failure") { UsageProblem(vm.explainReading(failure), reading::read) }
-                }
-                accounts.providers.forEach { provider ->
-                    val choices = choosable?.defaultChoices(provider).orEmpty()
-                    providerAccounts(provider, computer, clock) { account ->
-                        choices.firstOrNull { it.account == account }?.let { choice ->
-                            ChooseDefault(choice, choosing, enabled = choosesNow) { vm.chooseDefault(choice, clock) }
+                LazyColumn(
+                    contentPadding = PaddingValues(bottom = padding.calculateBottomPadding() + 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxSize(),
+                ) {
+                    shown.failure?.let { failure ->
+                        item(key = "failure") { UsageProblem(vm.explainReading(failure), reading::read) }
+                    }
+                    accounts.providers.forEach { provider ->
+                        val choices = choosable?.defaultChoices(provider).orEmpty()
+                        providerAccounts(provider, computer, clock) { account ->
+                            choices.firstOrNull { it.account == account }?.let { choice ->
+                                ChooseDefault(choice, choosing, enabled = choosesNow) { vm.chooseDefault(choice, clock) }
+                            }
                         }
                     }
                 }
@@ -259,8 +289,7 @@ private fun AccountCard(account: AccountUsage, provider: AccountProvider, comput
                         },
                     )
                 }
-                val why = account.detail ?: "Sign in again on $computer.".takeIf { account.state == AccountState.SignedOut }
-                why?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = muted) }
+                accountDetail(account, computer)?.let { Text(it, style = MaterialTheme.typography.bodyMedium, color = muted) }
             }
             account.windows.forEach { WindowRow(it, account.observedAt, clock) }
             account.extra?.let { extra ->
@@ -335,6 +364,14 @@ private fun UsageProblem(message: String, onAgain: () -> Unit) {
         }
     }
 }
+
+/** Why an account is signed out or unavailable, falling back to a clear note when the computer sent no detail. */
+internal fun accountDetail(account: AccountUsage, computer: String): String? =
+    account.detail?.takeIf { it.isNotBlank() } ?: when (account.state) {
+        AccountState.SignedOut -> "Sign in again on $computer."
+        AccountState.Unavailable -> "Couldn't read usage on $computer."
+        else -> null
+    }
 
 /** How wide a card gets on a tablet, as Settings' form. */
 private val MEASURE = 640.dp
