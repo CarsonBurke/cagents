@@ -751,6 +751,7 @@ fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
     // work.
     assert_eq!(list(&app, None), ([true, false], vec![true, false, true]));
     let mut out = snapshot.clone().unwrap();
+    out.status = UsageStatus::Limited;
     for window in &mut out.windows {
         window.used = 1.0;
     }

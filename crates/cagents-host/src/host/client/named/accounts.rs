@@ -295,7 +295,7 @@ fn own_settings_of(
     if !registry.contains_managed_home(homes, Provider::Codex, key) || registry.is_archived(key) {
         return Err(ProtocolError::new(
             ProtocolErrorCode::InvalidRequest,
-            "This account is no longer on the device".into(),
+            "This account is no longer on the device",
             false,
         ));
     }
