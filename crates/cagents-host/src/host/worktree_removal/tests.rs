@@ -320,7 +320,8 @@ fn an_agent_observation_in_the_worktree_is_waited_for_and_refuses_its_removal_if
     let (root, worktree) = tree();
     let host = host();
     host.services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             super::super::model::Registry::at(&root.path().join("registry.sqlite3")).unwrap(),
         ))));
     let probes = Arc::clone(host.agent_probes());

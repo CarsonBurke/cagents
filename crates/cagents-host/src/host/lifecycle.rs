@@ -1,11 +1,11 @@
 //! Deadline-driven retirement. Cleanup and receipt reads run outside HostState.
-use super::model::Registry;
+use super::model::RegistryMutex;
 use super::state::{Retirement, SharedHost};
 use crate::upgrade::handoff::UnattachedDisposition;
 use crate::{daemon::child_reaper, model::TerminalId, terminal::TerminalRetirement};
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex, TryLockError},
+    sync::{Arc, TryLockError},
     time::{Duration, Instant},
 };
 
@@ -337,7 +337,7 @@ fn observe_terminal_retirements(
     failed_or_stale_only: bool,
 ) -> (
     Arc<super::control_gate::ControlGate>,
-    Option<Arc<crate::host::model::RegistryMutex>>,
+    Option<Arc<RegistryMutex>>,
     Vec<ReadyRetirement>,
     bool,
 ) {
@@ -415,7 +415,7 @@ fn observe_terminal_retirements(
 
 fn apply_ready_retirements_exclusive(
     host: &SharedHost,
-    registry: Option<&Arc<crate::host::model::RegistryMutex>>,
+    registry: Option<&Arc<RegistryMutex>>,
     ready: Vec<ReadyRetirement>,
     mut retention_error_reported: Option<&mut bool>,
     mut settlement_retry: Option<&mut Option<Instant>>,
@@ -541,10 +541,7 @@ enum Census {
 
 // Maintenance shares the accept loop's thread, and may hold the control gate.
 // Waiting out a slow commit here would stop every new connection with it.
-fn pin_census(
-    registry: Option<&Arc<crate::host::model::RegistryMutex>>,
-    candidates: &BTreeSet<TerminalId>,
-) -> Census {
+fn pin_census(registry: Option<&Arc<RegistryMutex>>, candidates: &BTreeSet<TerminalId>) -> Census {
     let Some(registry) = registry else {
         return Census::Failed("The workspace registry is unavailable".to_owned());
     };

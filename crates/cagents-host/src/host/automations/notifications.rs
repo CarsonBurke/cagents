@@ -156,7 +156,7 @@ impl Transfer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
     use crate::{
         agent::Provider,

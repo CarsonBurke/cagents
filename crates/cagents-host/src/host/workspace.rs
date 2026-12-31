@@ -13,10 +13,7 @@ use crate::{
         views::{Change, Pane, Scope},
     },
 };
-use std::{
-    sync::{Arc, Mutex},
-    time::Instant,
-};
+use std::{sync::Arc, time::Instant};
 
 mod arrange;
 mod browser_panes;

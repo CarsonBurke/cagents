@@ -3084,7 +3084,7 @@ fn stopped_notification_journal_keeps_no_run_receipt_and_scheduler_control_progr
     // journal receipt. No notification thread/portal/provider is started.
     let (notifications, _) = crate::host::notifications::Handle::inert_for_test();
     host.services().set_notifications(Some(notifications));
-    let registry = Arc::new(Mutex::new(model));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", model));
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
         registry: registry.clone(),

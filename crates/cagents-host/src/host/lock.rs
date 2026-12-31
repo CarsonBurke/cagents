@@ -688,6 +688,18 @@ impl<T> TimedMutex<T> {
         self.slot.snapshot()
     }
 
+    /// As [`Mutex::get_mut`].
+    #[cfg(target_os = "linux")]
+    pub(crate) fn get_mut(&mut self) -> LockResult<&mut T> {
+        self.inner.get_mut()
+    }
+
+    /// As [`Mutex::into_inner`].
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> LockResult<T> {
+        self.inner.into_inner()
+    }
+
     /// As [`Mutex::lock`].
     #[track_caller]
     pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {

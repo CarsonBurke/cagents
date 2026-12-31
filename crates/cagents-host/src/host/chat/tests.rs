@@ -159,7 +159,6 @@ pub(super) fn direct_completion_actor(
 #[test]
 fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
     use crate::chat::{failure::delivery::DELIVERY_NOT_SENT, runtime::Deliveries};
-    use std::sync::Mutex;
 
     let directory = tempfile::tempdir().unwrap();
     let host = completion_wake_host();
@@ -331,7 +330,8 @@ fn unanswered_prompt_lifts_stop_only_when_accepted() {
     host.services().set_unfinished(Some(chats));
     host.services()
         .set_chat_deliveries(Some(Arc::new(Deliveries::in_memory().unwrap())));
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
     ));
     host.services()

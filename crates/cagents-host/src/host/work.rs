@@ -1803,7 +1803,7 @@ impl Handle {
             send_back: send_back::Shared::default(),
             #[cfg(target_os = "linux")]
             dead_locks: dead_locks::Held::with_cancellation(cancellation.clone()),
-            store: crate::host::model::RegistryMutex::new("registry", store),
+            store: Mutex::new(store),
             conversations: conversations::Conversations::default(),
             cancellation,
         }))

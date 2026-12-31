@@ -924,9 +924,7 @@ impl Registry {
     /// Locks `registry` to write it while holding the host mutex, which the
     /// caller locks after this.
     #[track_caller]
-    pub(in crate::host) fn lock_for_host_writes(
-        registry: &std::sync::Mutex<Self>,
-    ) -> HostWrites<'_> {
+    pub(in crate::host) fn lock_for_host_writes(registry: &RegistryMutex) -> HostWrites<'_> {
         let registry = Self::lock_syncing_late(registry);
         HostWrites {
             _turn: registry.take_write_turn(),
@@ -937,7 +935,7 @@ impl Registry {
     /// Locks `registry` for writes that lock the host themselves; see
     /// [`LateSync`].
     #[track_caller]
-    pub(in crate::host) fn lock_syncing_late(registry: &std::sync::Mutex<Self>) -> LateSync<'_> {
+    pub(in crate::host) fn lock_syncing_late(registry: &RegistryMutex) -> LateSync<'_> {
         LateSync::new(registry.lock().unwrap_or_else(|p| p.into_inner()))
     }
 

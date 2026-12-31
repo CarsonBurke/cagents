@@ -16,7 +16,7 @@
 //! wakes, and disconnects therefore reach these services concurrently without
 //! serializing on `HostMutex<HostState>`.
 
-use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 
 #[derive(Clone, Default)]
 pub(in crate::host) struct ServiceHandles(Arc<RwLock<Inner>>);

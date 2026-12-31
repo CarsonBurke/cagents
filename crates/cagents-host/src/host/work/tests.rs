@@ -171,7 +171,8 @@ fn work_scanner_reads_projects_on_committed_changes() {
     use crate::workspace_model::ModelEdit;
 
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         super::super::model::Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
     ));
     let host = super::super::service::test_host();
