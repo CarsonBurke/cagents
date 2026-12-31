@@ -1756,6 +1756,105 @@ fn a_file_change_previews_its_first_changed_lines() {
     );
 }
 
+#[test]
+fn a_reopened_chat_shows_only_the_time_of_its_last_exchange() {
+    let mut answer = text("answer", "All clear");
+    let at = 1_700_000_000_000;
+    answer.at = Some(at);
+    let mut saved = snapshot(vec![answer]);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    let first = mirror.update("s", &saved, true).unwrap().state;
+    assert_eq!(first.finished, None);
+    assert_eq!(first.last_active, Some(at));
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(json["last_active"], at);
+    assert!(json.get("finished").is_none());
+
+    let mut parked = saved.clone();
+    parked.exited = true;
+    parked.ready = false;
+    assert_eq!(conversation_state(&parked).last_active, None);
+    parked.session_id = Some("thread-1".into());
+    assert_eq!(conversation_state(&parked).last_active, None);
+    let mut read_only = parked.clone();
+    read_only.read_only_reason = Some("Saved history".into());
+    assert_eq!(conversation_state(&read_only).last_active, Some(at));
+    parked.provider_parked = true;
+    assert_eq!(conversation_state(&parked).last_active, Some(at));
+    parked.busy = true;
+    assert_eq!(conversation_state(&parked).last_active, None);
+
+    let mut failed_mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    failed_mirror.resume_failure = Some("The agent couldn't start.".into());
+    let mut parked_failed = saved.clone();
+    parked_failed.exited = true;
+    parked_failed.ready = false;
+    parked_failed.provider_parked = true;
+    assert_eq!(
+        failed_mirror
+            .update("s", &parked_failed, true)
+            .unwrap()
+            .state
+            .last_active,
+        None
+    );
+
+    for change in [
+        (|s| s.busy = true) as fn(&mut chat::Snapshot),
+        |s| s.waiting = true,
+        |s| s.ready = false,
+        |s| s.history_loading = true,
+        |s| s.has_later = true,
+        |s| s.error = Some("Login required".into()),
+        |s| s.send_now = Some(chat::SendNow::Delivering),
+        |s| s.finished_at = Some(1_700_000_100_000),
+        |s| {
+            s.requests.push(chat::Request {
+                kind: chat::RequestKind::Question,
+                id: "confirm".into(),
+                title: "Keep these?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            })
+        },
+        |s| {
+            s.queued_messages.push(chat::QueuedMessage {
+                id: "next".into(),
+                text: "Run the tests too".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: Vec::new(),
+            })
+        },
+    ] {
+        let mut changed = saved.clone();
+        change(&mut changed);
+        let state = conversation_state(&changed);
+        assert_eq!(state.last_active, None);
+        assert!(
+            serde_json::to_value(state)
+                .unwrap()
+                .get("last_active")
+                .is_none()
+        );
+    }
+
+    // A state-only change must clear the old line on a connected phone.
+    saved.generation += 1;
+    saved.history_loading = true;
+    let loading = mirror.update("s", &saved, false).unwrap();
+    assert!(loading.items.is_empty());
+    assert_eq!(loading.state.last_active, None);
+    saved.generation += 1;
+    saved.history_loading = false;
+    saved.finished_at = Some(at + 1);
+    let finished = mirror.update("s", &saved, false).unwrap().state;
+    assert_eq!(finished.last_active, None);
+    assert_eq!(finished.finished.unwrap().at, at + 1);
+}
+
 /// A settled conversation says how its last turn ended, as the desktop's
 /// closing stamp does; one still at work says nothing of it.
 #[test]

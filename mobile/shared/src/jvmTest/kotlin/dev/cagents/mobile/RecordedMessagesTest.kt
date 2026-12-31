@@ -464,6 +464,11 @@ class RecordedMessagesTest {
         assertTrue(plain.items.all { it.step == null })
         assertTrue(assertIs<ItemBody.Changes>(plain.items.first { it.id == "c" }.body).files.single().preview.isEmpty())
         assertNull(plain.state.finished)
+        assertNull(plain.state.lastActive)
+
+        val reopened = event<Event.Conversation>("event conversation last active").update
+        assertNull(reopened.state.finished)
+        assertEquals(1700000000000L, reopened.state.lastActive)
     }
 
     @Test

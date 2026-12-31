@@ -908,6 +908,12 @@ turn's end isn't known. The outcome is kept from when the turn ended: only the
 provider's own later account of that turn, that it was stopped or its outcome
 is unknown, changes an ordinary finish.
 
+`state.last_active` is the newest time in the last exchange, in Unix
+milliseconds, when the conversation is at rest but nobody saw a turn end (for
+example, a chat reopened after its process exited). It is absent whenever
+`state.finished` is present, while the agent works, waits, asks, queues or
+loads history, or while an error stands.
+
 On a slow connection, updates are combined: the bridge holds back while
 the phone is behind and then sends everything that changed since the last
 update it sent.

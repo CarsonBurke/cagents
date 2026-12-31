@@ -942,6 +942,8 @@ data class ConversationState(
     @SerialName("fast_mode") val fastMode: FastMode? = null,
     /** How a settled conversation's last turn ended; absent while it works. Sent under [Feature.StepTitles]. */
     val finished: TurnEnd? = null,
+    /** Newest work in the last exchange, in Unix milliseconds, when at rest with no observed finish. Absent on older computers. */
+    @SerialName("last_active") val lastActive: Long? = null,
 )
 
 /** What closes a settled transcript, as the desktop's "Finished 5 min ago": [at] is Unix milliseconds. */
