@@ -86,12 +86,10 @@ pub(in crate::host) fn can_reopen_saved_chat(host: &SharedHost, source: &Session
         state.proof().clone()
     };
     if source.native_continuity.retains_provider() {
-        if !matches!(parked_proof(source, &proof), Ok(Some(_))) {
-            return false;
-        }
-        return match binding(host, source.id) {
+        let bound = match binding(host, source.id) {
             Ok(Some((_, agent))) => matches!(&agent.session, Some(HostedSession::Chat(bound))
                 if !agent.closed && agent.console.is_none() && bound == source),
+            // Its pane is what reopens a chat without an agent.
             Ok(None) => crate::host::workspace::writer(host).is_ok_and(|store| {
                 store
                     .lock()
@@ -101,6 +99,8 @@ pub(in crate::host) fn can_reopen_saved_chat(host: &SharedHost, source: &Session
             }),
             Err(_) => false,
         };
+        // Last, as proving an end reads every process.
+        return bound && matches!(stopped(host, source, &proof), Ok(Some(_)));
     }
     let Ok(Some((_, agent))) = binding(host, source.id) else {
         return false;
@@ -122,22 +122,61 @@ fn is_old_durable_codex(source: &Session, live: &HostSessionProof) -> bool {
         && source
             .proof
             .as_ref()
-            .is_some_and(|old| old.is_complete() && old.boot_id == live.boot_id && old != live)
+            .is_some_and(|old| old.is_complete() && old != live)
+}
+
+/// How the retained server of a saved Codex chat stopped.
+pub(super) enum Stopped {
+    /// Its holder parked it, and recorded the settings it ran with.
+    Parked(CodexParkedProof),
+    /// It ended in another way, such as by itself or by being killed. That
+    /// leaves no record, so the processes there are have to show it.
+    Ended,
+}
+
+impl Stopped {
+    fn parked(&self) -> Option<&CodexParkedProof> {
+        match self {
+            Self::Parked(proof) => Some(proof),
+            Self::Ended => None,
+        }
+    }
+}
+
+/// How the server of `source` stopped, or `None` while anything could still
+/// write its conversation: a holder that runs but can't be reached, any
+/// process with the thread open, or processes that can't be read.
+fn stopped(
+    host: &SharedHost,
+    source: &Session,
+    live: &HostSessionProof,
+) -> Result<Option<Stopped>, ProtocolError> {
+    if !is_old_durable_codex(source, live) {
+        return Ok(None);
+    }
+    if let Some(parked) = parked_proof(source, live)? {
+        return Ok(Some(Stopped::Parked(parked)));
+    }
+    // Only a look: the start proves it again once nothing else can start.
+    match require_ended_codex_execution(host, source, &live.boot_id) {
+        Ok(()) => Ok(Some(Stopped::Ended)),
+        Err(reason) => {
+            tracing::info!(chat = %source.id, kind = ?reason.kind(), "a saved Codex chat's server isn't proved ended");
+            Ok(None)
+        }
+    }
 }
 
 fn parked_proof(
     source: &Session,
     live: &HostSessionProof,
 ) -> Result<Option<CodexParkedProof>, ProtocolError> {
-    if !is_old_durable_codex(source, live) {
-        return Ok(None);
-    }
     crate::chat::native_holder::parked_codex_source(source, live).map_err(retryable_unavailable)
 }
 
-/// Open a proved timed retirement only through explicit pane preparation or
+/// Open a chat whose server stopped only through explicit pane preparation or
 /// a managed prompt. ResolveExisting may offer the action without taking it.
-pub(in crate::host) fn reopen_parked(
+pub(in crate::host) fn reopen_stopped(
     host: &SharedHost,
     source: &Session,
     pane: Option<&PaneResumeOrigin>,
@@ -156,7 +195,7 @@ pub(in crate::host) fn reopen_parked(
     if let Ok(current) = super::resolve_upgrade(host, source) {
         return Ok(Some(current));
     }
-    let Some(parked) = parked_proof(source, &live)? else {
+    let Some(stopped) = stopped(host, source, &live)? else {
         return Ok(None);
     };
     if let Some((registry, agent)) = binding(host, source.id)? {
@@ -169,14 +208,14 @@ pub(in crate::host) fn reopen_parked(
             source,
             registry,
             agent.id,
-            Some((parked, pane.cloned())),
+            Some((stopped, pane.cloned())),
             false,
             OPENING_SAVED,
         )?;
         return super::resolve_upgrade(host, source).map(Some);
     }
     let pane = pane.ok_or_else(|| {
-        retryable_unavailable("Reopen the paused Codex conversation from its saved pane.")
+        retryable_unavailable("Reopen the stopped Codex conversation from its saved pane.")
     })?;
     if &pane.source != source {
         return Err(retryable_unavailable(
@@ -197,7 +236,7 @@ pub(in crate::host) fn reopen_parked(
     let reconnect = Reconnect {
         registry,
         previous: source.clone(),
-        parked: Some(parked),
+        stopped: Some(stopped),
         pane: Some(pane.clone()),
         managed: false,
         patience: OPENING_SAVED,
@@ -303,7 +342,7 @@ fn restore_managed(
     source: &Session,
     registry: SharedRegistry,
     agent: AgentId,
-    parked: Option<(CodexParkedProof, Option<PaneResumeOrigin>)>,
+    stopped: Option<(Stopped, Option<PaneResumeOrigin>)>,
     over_transcript: bool,
     patience: Duration,
 ) -> Result<bool, ProtocolError> {
@@ -337,7 +376,7 @@ fn restore_managed(
         previous.native_continuity = chat::NativeContinuity::ReconnectOnly;
     }
     let previous = &previous;
-    let allowed = if parked.is_some() {
+    let allowed = if stopped.is_some() {
         !agent.closed && agent.console.is_none() && previous == source
     } else {
         matches_saved_chat(&agent, previous, source, &proof)
@@ -360,11 +399,11 @@ fn restore_managed(
     let mut successor = previous.clone();
     successor.proof = Some(proof);
     let successor = HostedSession::Chat(successor);
-    let (parked, pane) = parked.map_or((None, None), |(proof, pane)| (Some(proof), pane));
+    let (stopped, pane) = stopped.map_or((None, None), |(stopped, pane)| (Some(stopped), pane));
     let reconnect = Reconnect {
         registry,
         previous: previous.clone(),
-        parked,
+        stopped,
         pane,
         managed: true,
         patience,
@@ -409,7 +448,7 @@ fn restore_managed(
 pub(super) struct Reconnect {
     pub(super) registry: SharedRegistry,
     previous: Session,
-    pub(super) parked: Option<CodexParkedProof>,
+    pub(super) stopped: Option<Stopped>,
     pub(super) pane: Option<PaneResumeOrigin>,
     managed: bool,
     /// How long the provider may take to open the saved conversation.
@@ -438,13 +477,18 @@ impl Reconnect {
         self.previous.id
     }
 
+    /// The settings its parked server ran with, which the next one keeps.
+    pub(super) fn parked(&self) -> Option<&CodexParkedProof> {
+        self.stopped.as_ref().and_then(Stopped::parked)
+    }
+
     pub(super) fn parked_previous(&self) -> Option<&Session> {
-        self.parked.as_ref().map(|_| &self.previous)
+        self.parked().map(|_| &self.previous)
     }
 
     fn launch_source(&self) -> Session {
         let mut requested = self.previous.clone();
-        if self.parked.is_some() {
+        if self.stopped.is_some() {
             requested.native_continuity = chat::NativeContinuity::ReconnectOnly;
         }
         requested
@@ -511,7 +555,7 @@ impl Reconnect {
         // A pane may have been attached just before the original thread ID
         // was recorded. Both descriptors identify the same prior provider.
         let mut issued = self.previous.clone();
-        if self.parked.is_none() {
+        if self.stopped.is_none() {
             issued.launch.session_id = None;
         }
         state

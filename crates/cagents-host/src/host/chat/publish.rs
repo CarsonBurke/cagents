@@ -284,7 +284,7 @@ fn start_publishing_inner(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.stopped.is_some()))
         && super::super::agent_execution::mailbox::defers_for_update(host)
     {
         return Err(retryable_unavailable(
@@ -1568,7 +1568,7 @@ fn start_publishing_inner(
             require_codex_resume_environment(original, &spec, &recovery_environment)?;
         }
         if let Some(reconnect) = reconnect {
-            if let Some(parked) = &reconnect.parked {
+            if let Some(parked) = reconnect.parked() {
                 parked
                     .validate_launch(&spec, &recovery_environment)
                     .map_err(retryable_unavailable)?;
@@ -1836,8 +1836,7 @@ fn start_publishing_inner(
             );
             let confirmed = confirmed.and_then(|()| {
                 reconnect
-                    .parked
-                    .as_ref()
+                    .parked()
                     .map_or(Ok(()), |parked| parked.validate_successor(&handle))
             });
             if let Err(failure) = confirmed {

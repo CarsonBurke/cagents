@@ -3789,11 +3789,12 @@ fn negotiate_with_restore_intent(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let proof = live.clone();
-    let parked_codex_retry = intent == Intent::RetryStart && is_parked_codex_retry_source(&session);
-    let existing_only = intent == Intent::RestoreExisting || parked_codex_retry;
+    let stopped_codex_retry =
+        intent == Intent::RetryStart && is_stopped_codex_retry_source(&session);
+    let existing_only = intent == Intent::RestoreExisting || stopped_codex_retry;
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        if intent == Intent::RetryStart && !parked_codex_retry {
+        if intent == Intent::RetryStart && !stopped_codex_retry {
             let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
             assert!(matches!(inventory.request, ClientRequest::ChatList));
             codec
@@ -4624,12 +4625,22 @@ fn cold_retained_codex_resolve_refusal_keeps_the_daemons_recovery() {
 }
 
 #[test]
-fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
-    for scoped in [false, true] {
-        let source = durable_owned_codex_card();
+fn stopped_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
+    // Codex stays stopped across a restart of the computer, and can be
+    // updated while it is.
+    for (scoped, restarted_and_updated) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut source = durable_owned_codex_card();
         let live = host_proof("current");
         let mut reopened = source.clone();
         reopened.proof = Some(live.clone());
+        if restarted_and_updated {
+            source.proof.as_mut().unwrap().boot_id = "earlier-boot".into();
+            reopened.native_continuity = super::super::NativeContinuity::Durable {
+                provider_version: "0.101.0".into(),
+            };
+        }
         let origin = scoped.then(|| ipc::PaneResumeOrigin {
             registry: uuid::Uuid::new_v4(),
             card: crate::model::CardId::new(),
@@ -4811,15 +4822,20 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
 }
 
 #[test]
-fn parked_codex_retry_reattaches_only_the_exact_reopened_conversation() {
+fn stopped_codex_retry_reattaches_only_the_exact_reopened_conversation() {
     let source = durable_owned_codex_card();
     let proof = host_proof("current");
     let mut reopened = source.clone();
     reopened.proof = Some(proof.clone());
-    for changed in [false, true] {
+    let unretained = Some(super::super::NativeContinuity::ReconnectOnly);
+    for (other_thread, continuity) in [(false, None), (true, None), (false, unretained)] {
+        let changed = other_thread || continuity.is_some();
         let mut answer = reopened.clone();
-        if changed {
+        if other_thread {
             answer.launch.session_id = Some("other-thread".into());
+        }
+        if let Some(continuity) = continuity {
+            answer.native_continuity = continuity;
         }
         let (result, request, recovery) = negotiate_with_restore_intent(
             &proof,

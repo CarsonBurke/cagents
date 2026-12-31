@@ -4383,7 +4383,7 @@ impl Cagents {
             && session.launch.session_id.is_some()
             && (!session.native_continuity.retains_provider()
                 || (intent == chat::Intent::RetryStart
-                    && chat::client::is_parked_codex_retry_source(&session)))
+                    && chat::client::is_stopped_codex_retry_source(&session)))
         {
             self.chat_ui
                 .explicit_starts
