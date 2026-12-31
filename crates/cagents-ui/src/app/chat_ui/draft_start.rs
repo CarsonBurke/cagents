@@ -1901,10 +1901,11 @@ impl Cagents {
                     != stopped::Readiness::Cannot
             }
             _ => {
+                let elsewhere = self.card_elsewhere(card) || crate::device::selected().is_some();
                 starting
                     || self
                         .blocked_failure(card)
-                        .is_some_and(|blocked| blocked.reopen.reopens())
+                        .is_some_and(|blocked| blocked.reopen.reopens_from(elsewhere))
             }
         }
     }

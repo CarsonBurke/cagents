@@ -1019,9 +1019,11 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
+                            let elsewhere =
+                                self.card_elsewhere(id) || crate::device::selected().is_some();
                             if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .filter(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens_from(elsewhere))
                             {
                                 let label = blocked.reopen.reopen_label();
                                 controls.push(

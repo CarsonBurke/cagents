@@ -1585,10 +1585,14 @@ impl Cagents {
                 });
             }
             Action::Reconnect(target)
-                if self
-                    .chat_runtime(target)
-                    .and_then(|runtime| runtime.start_blocked)
-                    .is_some_and(blocked_recovery::Reopen::reopens_on_send) =>
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.start_blocked.is_some_and(|reopen| {
+                        reopen.reopens_on_send_from(
+                            runtime.files_elsewhere.is_some()
+                                || crate::device::selected().is_some(),
+                        )
+                    })
+                }) =>
             {
                 return self.reopen_stopped(target.card);
             }

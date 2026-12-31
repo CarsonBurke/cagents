@@ -1903,6 +1903,48 @@ fn a_chat_that_waits_for_a_restart_names_the_computer_it_ran_on() {
             "{said:?}"
         );
     }
+
+    // On this computer, restarting ends the window, so retrying after restart
+    // is neither offered as a button nor allowed as a send loop; on another
+    // computer, both stay available.
+    let (local_failed, card) = blocked_app_with(true, true, false, Reopen::AfterRestart);
+    let local_buttons = buttons(&local_failed, card);
+    assert!(
+        local_buttons
+            .iter()
+            .all(|(label, _)| label != "Retry after restart"),
+        "{local_buttons:?}"
+    );
+    assert!(
+        local_buttons.contains(&("Start a new chat".to_owned(), true)),
+        "{local_buttons:?}"
+    );
+    assert!(!local_failed.chat_takes_resume(card));
+
+    let (mut remote_failed, card) = blocked_app_with(true, true, false, Reopen::AfterRestart);
+    let id = "5d0c2a9e-2f4b-4b8e-9a43-0f6f1f3e8b17".parse().unwrap();
+    crate::app::device_keys::place_card_on(
+        &mut remote_failed,
+        card,
+        crate::device::DeviceKey::Device(id),
+    );
+    let remote_buttons = buttons(&remote_failed, card);
+    assert!(
+        remote_buttons.contains(&("Retry after restart".to_owned(), true)),
+        "{remote_buttons:?}"
+    );
+    assert!(remote_failed.chat_takes_resume(card));
+
+    let (local_rt, card) = blocked_app_with(true, true, true, Reopen::AfterRestart);
+    let rt = chat_runtime(&local_rt, card);
+    assert!(rt.send_refusal(true).is_some());
+    assert!(rt.blocked_until(true).is_some());
+
+    let (mut remote_rt, card) = blocked_app_with(true, true, true, Reopen::AfterRestart);
+    chat_runtime_mut(&mut remote_rt, card).files_elsewhere = Some("studio".into());
+    let rt = chat_runtime(&remote_rt, card);
+    assert!(rt.send_refusal(true).is_none());
+    assert!(rt.blocked_until(true).is_none());
 }
 
 /// Each permanent refusal's visible headline and caption say what the reason

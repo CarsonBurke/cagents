@@ -291,20 +291,27 @@ impl Reopen {
         )
     }
 
-    /// Whether the reader's Reopen conversation is the way back: a start of
-    /// the saved conversation, which the refused restore would not make.
-    pub(in crate::app) fn reopens(self) -> bool {
-        self.reopen_intent().is_some()
+    /// Whether the reader's Reopen conversation is the way back from this
+    /// window: a start of the saved conversation, which the refused restore
+    /// would not make. A restart of this computer ends this window, so
+    /// retrying after restart is only actionable for another computer.
+    pub(in crate::app) fn reopens_from(self, elsewhere: bool) -> bool {
+        match self {
+            Self::AfterRestart => elsewhere,
+            _ => self.reopen_intent().is_some(),
+        }
     }
 
     /// Whether a message reopens it, as nothing else stands in its way, or
-    /// may not by then. A process can end or the chat's computer can
-    /// restart while a window on another computer stays open.
-    pub(super) fn reopens_on_send(self) -> bool {
-        matches!(
-            self,
-            Self::UpdateStopped | Self::DaemonLost | Self::RecheckOwner | Self::AfterRestart
-        )
+    /// may not by then. A process can end, or another computer can restart
+    /// while this window stays open; this computer's own restart ends this
+    /// window.
+    pub(super) fn reopens_on_send_from(self, elsewhere: bool) -> bool {
+        match self {
+            Self::UpdateStopped | Self::DaemonLost | Self::RecheckOwner => true,
+            Self::AfterRestart => elsewhere,
+            _ => false,
+        }
     }
 
     /// What the button that reopens it is called.

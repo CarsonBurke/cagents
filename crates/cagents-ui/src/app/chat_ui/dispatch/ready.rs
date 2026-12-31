@@ -1380,7 +1380,11 @@ impl Cagents {
                             message: failure.message.clone(),
                         },
                     );
-                    if update_refused || blocked.is_some_and(blocked_recovery::Reopen::reopens) {
+                    let elsewhere =
+                        self.card_elsewhere(target.card) || crate::device::selected().is_some();
+                    if update_refused
+                        || blocked.is_some_and(|reopen| reopen.reopens_from(elsewhere))
+                    {
                         // The pane says what the update did to it and
                         // offers what works now, so an error that it
                         // could not reopen would only alarm.
