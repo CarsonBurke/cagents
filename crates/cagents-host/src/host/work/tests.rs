@@ -136,7 +136,9 @@ fn work_project_reads_skip_unrelated_view_history() {
 
     let host = super::super::service::test_host();
     host.services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let handle = Handle::idle(Arc::downgrade(&host));
     for scope in [
         Scope::All,
@@ -937,7 +939,9 @@ fn only_a_persons_refresh_has_tickets_that_could_not_be_read_tried_again() {
     let work = Handle::idle(Arc::downgrade(&host));
     host.services().set_work(Some(work.clone()));
     host.services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     for (client, in_agent_session) in [(PERSON, false), (AGENT, true)] {
         host.lock().unwrap().register_client(client);
         host.client_standing()

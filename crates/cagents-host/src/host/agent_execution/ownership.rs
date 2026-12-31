@@ -1447,7 +1447,9 @@ mod tests {
         crate::host::unfinished::restored(&host);
         unfinished.keep();
         host.services()
-            .set_execution_registry(Some(std::sync::Arc::new(std::sync::Mutex::new(registry))));
+            .set_execution_registry(Some(std::sync::Arc::new(
+                crate::host::model::RegistryMutex::new("registry", registry),
+            )));
         CutFixture {
             host,
             agent_id: accepted.agent.id,

@@ -737,8 +737,9 @@ mod service {
             let registry =
                 crate::host::model::Registry::at(&directory.path().join("registry.sqlite3"))
                     .unwrap();
-            host.services()
-                .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+            host.services().set_execution_registry(Some(Arc::new(
+                crate::host::model::RegistryMutex::new("registry", registry),
+            )));
             let service = Handle::open(&host, &directory.path().join(FILE_NAME)).unwrap();
             host.services().set_schedules(Some(service.clone()));
             Self {

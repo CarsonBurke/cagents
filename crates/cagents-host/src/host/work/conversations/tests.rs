@@ -3240,7 +3240,8 @@ fn a_poll_from_before_a_close_does_not_overwrite_a_reopened_checkout() {
 
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().join("repo");
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
     ));
     let kind = crate::model::ProjectKind::Git;
@@ -3348,7 +3349,8 @@ fn a_project_whose_git_directory_is_gone_for_a_while_keeps_what_is_known_of_it()
     let folder = root.join("notes");
     create_repository(&folder);
     let (git, away) = (folder.join(".git"), root.join("away"));
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         Registry::at(&root.join("registry.sqlite3")).unwrap(),
     ));
     registry
@@ -3484,7 +3486,8 @@ fn closing_projects_and_watches_releases_branch_history_but_keeps_reads_before_r
     let closing = root.join("closing");
     let remaining = root.join("remaining");
     let database = root.join("work.sqlite3");
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         Registry::at(&root.join("registry.sqlite3")).unwrap(),
     ));
     for repository in [&closing, &remaining] {
@@ -5470,7 +5473,9 @@ fn an_ended_automation_run_still_lists_its_work() {
     let (recorded, _) = ended(automation(), Provider::Antigravity);
     let (own, _) = ended(Origin::User, Provider::Claude);
     host.services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
 
     let key: String = project
         .to_str()

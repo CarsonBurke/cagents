@@ -516,7 +516,7 @@ fn one_per_lineage<T, L: Eq + std::hash::Hash>(
 /// the ID of a session whose conversation was resumed since: the latest one of
 /// its lineage, then the first, whose ID names the lineage.
 pub(super) fn successors(
-    registry: &Mutex<crate::host::model::Registry>,
+    registry: &crate::host::model::RegistryMutex,
     handle: &str,
 ) -> Result<Vec<TerminalId>, String> {
     let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
@@ -531,7 +531,7 @@ pub(super) fn successors(
 /// its terminal runs, a pane shows it, or nobody put its agent away.
 fn still_open(
     host: &SharedHost,
-    registry: &Mutex<crate::host::model::Registry>,
+    registry: &crate::host::model::RegistryMutex,
     id: TerminalId,
 ) -> Result<bool, String> {
     if super::live_session(host, id).is_some() {

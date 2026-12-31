@@ -7680,7 +7680,9 @@ fn pending_requests_are_read_as_the_session_listing_is() {
         super::super::model::Registry::at(&directory.path().join("pending-requests.sqlite"))
             .unwrap();
     host.services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let connect = |client_id| {
         let (stream, peer) = UnixStream::pair().unwrap();
         let wire = stream.try_clone().unwrap();

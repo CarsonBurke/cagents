@@ -300,7 +300,12 @@ mod tests {
             .unwrap()
             .pop()
             .unwrap();
-        (directory, Arc::new(Mutex::new(registry)), automation, entry)
+        (
+            directory,
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
+            automation,
+            entry,
+        )
     }
 
     fn waiting(entry: Entry) -> (Transfer, mpsc::Sender<Result<(), String>>) {
@@ -324,7 +329,8 @@ mod tests {
     #[test]
     fn empty_transfer_has_no_deadline() {
         let directory = tempfile::tempdir().unwrap();
-        let registry = Arc::new(Mutex::new(
+        let registry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         ));
         let (notifications, _) = Handle::inert_for_test();

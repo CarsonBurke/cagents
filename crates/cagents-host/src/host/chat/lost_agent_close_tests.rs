@@ -49,7 +49,9 @@ fn retained_source(host: &SharedHost, saved_boot: &str) -> Fixture {
     let registry =
         super::super::model::Registry::at(&directory.path().join("lost-agent.sqlite")).unwrap();
     host.services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let marker = directory.path().join("provider-started");
     let program = directory.path().join("provider");
     std::fs::write(

@@ -184,7 +184,7 @@ impl Deciding {
             .unwrap();
         let by = active(&registry);
         Self {
-            registry: Arc::new(Mutex::new(registry)),
+            registry: Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
             desk: Desk::new(DEVICE.into(), by),
             control: Control::default(),
             _directory: directory,

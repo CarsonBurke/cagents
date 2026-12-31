@@ -85,8 +85,9 @@ impl Fixture {
                 kind: ProjectKind::Git,
             })
             .unwrap();
-        host.services()
-            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let service =
             super::super::Service::start_with(&host, Err("no store in this fixture".into()))
                 .unwrap();

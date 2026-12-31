@@ -801,7 +801,7 @@ fn a_shared_codex_console_keeps_its_native_agent_and_requires_the_current_pair()
     );
     // A console that ended, and whose replacement never started, doesn't
     // stand in the way of the next one.
-    let registry = std::sync::Mutex::new(registry);
+    let registry = crate::host::model::RegistryMutex::new("registry", registry);
     let ended = crate::host::chat::ended_codex_console(&registry, chat.id)
         .unwrap()
         .expect("no holder runs it");

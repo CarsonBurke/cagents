@@ -1372,6 +1372,13 @@ impl HostLock {
     pub(crate) fn lock_contention_snapshot(&self) -> Vec<super::lock::LockContention> {
         let mut stats = vec![self.state.contention()];
         stats.extend(self.leaf_watch.contention_snapshot());
+        let services = self.services();
+        stats.extend(
+            [services.execution_registry(), services.workspace_registry()]
+                .into_iter()
+                .flatten()
+                .map(|registry| registry.contention()),
+        );
         stats
     }
 
@@ -2152,8 +2159,8 @@ struct DeferredTerminalAuthority {
 /// Open the workspace connections before making any of them visible to callers.
 pub(super) struct WorkspaceConnections {
     model: super::model::Registry,
-    workspace: Option<Arc<Mutex<super::model::Registry>>>,
-    execution: Option<Arc<Mutex<super::model::Registry>>>,
+    workspace: Option<Arc<super::model::RegistryMutex>>,
+    execution: Option<Arc<super::model::RegistryMutex>>,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
     delivered_frames: Option<Arc<super::model::DeliveredFrames>>,
 }
@@ -2174,15 +2181,15 @@ impl WorkspaceConnections {
                 None
             }
         };
-        let open = |writer| match model.execution_connection() {
-            Ok(connection) => Some(Arc::new(Mutex::new(connection))),
+        let open = |lock, writer| match model.execution_connection() {
+            Ok(connection) => Some(Arc::new(super::model::RegistryMutex::new(lock, connection))),
             Err(error) => {
                 tracing::error!(%error, writer, "cannot open the workspace registry writer");
                 None
             }
         };
-        let execution = open("agent execution");
-        let workspace = open("workspace model");
+        let execution = open("execution_registry", "agent execution");
+        let workspace = open("workspace_registry", "workspace model");
         Self {
             model,
             workspace,

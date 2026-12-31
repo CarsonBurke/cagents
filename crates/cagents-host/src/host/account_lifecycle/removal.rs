@@ -385,7 +385,7 @@ fn agent_name(registry: &Registry, agent: &Agent) -> Result<String, String> {
 
 fn ensure_no_detached_holders(
     host: &SharedHost,
-    registry: &std::sync::Arc<std::sync::Mutex<Registry>>,
+    registry: &std::sync::Arc<crate::host::model::RegistryMutex>,
     proof: &crate::model::HostSessionProof,
     source: &Home,
     target: &[Home],

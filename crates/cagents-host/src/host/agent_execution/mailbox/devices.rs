@@ -1670,7 +1670,8 @@ mod tests {
         let now = super::super::super::now;
         let (device, _, device_registry) = fixture();
         let peer = link_desktop();
-        let local: SharedRegistry = Arc::new(Mutex::new(
+        let local: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
         ));
         let device_registry = super::super::registry(&device).unwrap();
@@ -2115,7 +2116,8 @@ mod tests {
         let (caller, other) = (Lineage(TerminalId::new()), Lineage(TerminalId::new()));
         // This computer knows this session as one of its own.
         let local = registry.reserve_terminal_ids().unwrap()[0];
-        let registry: SharedRegistry = Arc::new(Mutex::new(registry));
+        let registry: SharedRegistry =
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         let (mine, anothers, persons) = (TerminalId::new(), TerminalId::new(), TerminalId::new());
         let relayed = |device: &str, key, state, held| Relayed {
             device: device.into(),
@@ -2195,7 +2197,8 @@ mod tests {
     #[test]
     fn many_devices_sessions_fit_one_answer() {
         let directory = tempfile::tempdir().unwrap();
-        let registry: SharedRegistry = Arc::new(Mutex::new(
+        let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
         ));
         let wide = "\u{754c}".repeat(256);
@@ -2312,7 +2315,8 @@ mod tests {
             return;
         }
         let directory = tempfile::tempdir().unwrap();
-        let registry: SharedRegistry = Arc::new(Mutex::new(
+        let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
         ));
         let relays = Relays::default();
@@ -2451,7 +2455,8 @@ mod tests {
         )
         .unwrap();
         save(&key, true);
-        let local: SharedRegistry = Arc::new(Mutex::new(
+        let local: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&device_registry.with_file_name("here.sqlite3")).unwrap(),
         ));
         let device_registry = super::super::registry(&device).unwrap();
@@ -2789,7 +2794,8 @@ mod tests {
         let relays = Relays::default();
         relays.stop();
         let directory = tempfile::tempdir().unwrap();
-        let registry: SharedRegistry = Arc::new(Mutex::new(
+        let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
         ));
         relays.follow_links(&Weak::new(), &registry);
@@ -2799,7 +2805,8 @@ mod tests {
     #[test]
     fn kick_with_room_wakes_watcher_once_full_mailbox_drops_below_limit() {
         let directory = tempfile::tempdir().unwrap();
-        let registry: SharedRegistry = Arc::new(Mutex::new(
+        let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
         ));
         let full_lineage = Lineage(TerminalId::new());
@@ -2851,7 +2858,8 @@ mod tests {
     #[test]
     fn relayed_delivery_separates_remote_send_from_local_record() {
         let directory = tempfile::tempdir().unwrap();
-        let registry: SharedRegistry = Arc::new(Mutex::new(
+        let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
         ));
         let (replier_lineage, peer_sender) =
@@ -3450,7 +3458,8 @@ mod tests {
         let now = super::super::super::now;
         let (device, request, device_registry_path) = fixture();
         let peer = link_desktop();
-        let local: SharedRegistry = Arc::new(Mutex::new(
+        let local: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             Registry::at(&device_registry_path.with_file_name("here-drain.sqlite3")).unwrap(),
         ));
         let device_registry = super::super::registry(&device).unwrap();

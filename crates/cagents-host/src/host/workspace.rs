@@ -98,7 +98,9 @@ fn withdrawn_open() -> ProtocolError {
     )
 }
 
-pub(super) fn writer(host: &SharedHost) -> Result<Arc<Mutex<Registry>>, ProtocolError> {
+pub(super) fn writer(
+    host: &SharedHost,
+) -> Result<Arc<crate::host::model::RegistryMutex>, ProtocolError> {
     host.services()
         .workspace_registry()
         .ok_or_else(|| unavailable("The workspace model writer is unavailable"))

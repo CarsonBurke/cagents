@@ -946,7 +946,10 @@ fn own_feedback_leaves_a_candidate_as_seen_as_it_was() {
 
 fn install_execution_registry(host: &SharedHost, path: &Path) {
     host.services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(Registry::at(path).unwrap()))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
+            Registry::at(path).unwrap(),
+        ))));
 }
 
 fn install_feedback_author(

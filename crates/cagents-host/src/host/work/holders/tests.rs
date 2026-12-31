@@ -72,8 +72,9 @@ impl Daemon {
             })
             .unwrap();
         let host = test_host();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let work = Self::started(&root, &host);
         Self {
             root,

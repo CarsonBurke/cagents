@@ -255,7 +255,7 @@ fn hosted_and_durable_work_inside_the_worktree_refuses_its_removal() {
             kind: ProjectKind::Folder,
         })
         .unwrap();
-    let registry = Arc::new(Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     host.services()
         .set_execution_registry(Some(Arc::clone(&registry)));
     let reservation = Reservation::install(&host, &worktree).unwrap();
@@ -492,7 +492,7 @@ fn worktree_refusal_names_blocking_chat_agent_and_close_command() {
             HostedSession::Chat(session.clone()),
         )
         .unwrap();
-    let registry = Arc::new(Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     host.services()
         .set_execution_registry(Some(Arc::clone(&registry)));
 
@@ -591,7 +591,7 @@ fn worktree_refusal_never_tells_caller_to_close_persons_chat_or_other_agents() {
         &crate::account::Account::system(Provider::Claude),
     )
     .unwrap();
-    let registry = Arc::new(Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     host.services()
         .set_execution_registry(Some(Arc::clone(&registry)));
 

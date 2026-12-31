@@ -170,7 +170,7 @@ impl Handle {
         let store = store::Store::open_detailed(path)?;
         let initial_revision = store.revision();
         Ok(Self(Arc::new(Inner {
-            store: Mutex::new(store),
+            store: crate::host::model::RegistryMutex::new("registry", store),
             last_notified: AtomicU64::new(initial_revision),
             handing_off: Mutex::new(HashSet::new()),
             epoch: Uuid::new_v4(),

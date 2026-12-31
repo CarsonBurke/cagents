@@ -288,7 +288,7 @@ mod tests {
     use super::*;
     use crate::workspace_model::ModelEdit;
 
-    fn registry() -> (Arc<Mutex<Registry>>, tempfile::TempDir) {
+    fn registry() -> (Arc<crate::host::model::RegistryMutex>, tempfile::TempDir) {
         let directory = tempfile::tempdir().unwrap();
         let mut registry = Registry::at(&directory.path().join("model.sqlite3")).unwrap();
         registry
@@ -298,7 +298,10 @@ mod tests {
                 kind: Default::default(),
             })
             .unwrap();
-        (Arc::new(Mutex::new(registry)), directory)
+        (
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
+            directory,
+        )
     }
 
     /// Opens a project, and returns where it is.
@@ -338,7 +341,11 @@ mod tests {
 
     /// Counts how often this thread reaches `at`, once per call, and finds the
     /// registry unlocked there.
-    fn watch(at: Pause, registry: &Arc<Mutex<Registry>>, reached: &Rc<Cell<usize>>) {
+    fn watch(
+        at: Pause,
+        registry: &Arc<crate::host::model::RegistryMutex>,
+        reached: &Rc<Cell<usize>>,
+    ) {
         let (registry, reached) = (registry.clone(), reached.clone());
         pause_at(at, move || {
             // A writer that panicked leaves it poisoned, though unlocked.

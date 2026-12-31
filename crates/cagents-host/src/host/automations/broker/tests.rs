@@ -37,7 +37,7 @@ fn manual_precheck_fixture() -> (
     let host = crate::host::service::test_host();
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(registry)),
+        registry: Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
         root: directory.path().join("prechecks"),
         wake: Wake::default(),
         workers: Mutex::default(),
@@ -2660,7 +2660,8 @@ fn scheduler_retries_a_panicked_tick_and_stops() {
     let host = crate::host::service::test_host();
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(
+        registry: Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         )),
         root: directory.path().into(),
@@ -2705,7 +2706,8 @@ fn empty_scheduler_waits_for_an_event_instead_of_a_fixed_tick() {
     let host = crate::host::service::test_host();
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(
+        registry: Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         )),
         root: directory.path().into(),
@@ -2770,7 +2772,7 @@ fn a_tick_with_nothing_scheduled_or_owned_sets_no_deadline() {
     )));
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(registry)),
+        registry: Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
         root: directory.path().join("prechecks"),
         wake: Wake::default(),
         workers: Mutex::default(),
@@ -2849,7 +2851,7 @@ fn update_write_gate_defers_precheck_observation_without_blocking_scheduler_shut
             host_incarnation: HostIncarnation::new("test"),
         },
     )));
-    let registry = Arc::new(Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     let handle = Handle(Arc::new(Inner {
         host: Arc::downgrade(&host),
         registry: registry.clone(),

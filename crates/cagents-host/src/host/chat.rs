@@ -2885,7 +2885,7 @@ pub(super) fn require_ended_resume_terminal(
 /// a view that was put away before the one meant to replace it could start.
 /// None while a holder may still run it, or where the agent has another's.
 pub(in crate::host) fn ended_codex_console(
-    registry: &Mutex<super::model::Registry>,
+    registry: &super::model::RegistryMutex,
     chat: TerminalId,
 ) -> Result<Option<crate::model::TerminalSession>, String> {
     let console = registry

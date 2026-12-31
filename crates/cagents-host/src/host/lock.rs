@@ -669,6 +669,54 @@ impl<T> Drop for LeafGuard<'_, T> {
     }
 }
 
+/// A plain mutex that says who kept whom waiting, like the locks above, for
+/// one held while the disk is. It has neither their order nor their watch.
+pub(crate) struct TimedMutex<T> {
+    inner: Mutex<T>,
+    slot: WatchSlot,
+}
+
+impl<T> TimedMutex<T> {
+    pub(crate) fn new(name: &'static str, value: T) -> Self {
+        Self {
+            inner: Mutex::new(value),
+            slot: WatchSlot::new(name),
+        }
+    }
+
+    pub(crate) fn contention(&self) -> LockContention {
+        self.slot.snapshot()
+    }
+
+    /// As [`Mutex::lock`].
+    #[track_caller]
+    pub(crate) fn lock(&self) -> LockResult<MutexGuard<'_, T>> {
+        let caller = Location::caller();
+        let guard = match self.inner.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Err(poisoned),
+            Err(TryLockError::WouldBlock) => {
+                let start = Instant::now();
+                let guard = self.inner.lock();
+                // Before this caller takes the holder's place in the slot.
+                self.slot.record_wait(start.elapsed(), caller);
+                guard
+            }
+        };
+        self.slot.publish_acquisition(current_thread(), caller);
+        guard
+    }
+
+    /// As [`Mutex::try_lock`].
+    #[track_caller]
+    pub(crate) fn try_lock(&self) -> std::sync::TryLockResult<MutexGuard<'_, T>> {
+        let guard = self.inner.try_lock()?;
+        self.slot
+            .publish_acquisition(current_thread(), Location::caller());
+        Ok(guard)
+    }
+}
+
 pub(crate) struct HostMutex<T> {
     inner: Mutex<T>,
     slot: WatchSlot,

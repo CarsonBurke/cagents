@@ -101,7 +101,9 @@ fn a_closed_chat_takes_the_lines_of_its_earlier_sessions_with_it() {
     fixture
         .host
         .services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let latest = chat::latest::Latest {
         asked: "Rank the results".into(),
         said: "Recency wins.".into(),
@@ -456,7 +458,7 @@ fn an_agent_waits_for_the_person_until_its_saved_request_is_decided() {
     let chat = Helped::new();
     let registry =
         crate::host::model::Registry::at(&chat.directory.path().join("model.sqlite3")).unwrap();
-    let registry = Arc::new(Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     chat.host
         .services()
         .set_execution_registry(Some(registry.clone()));
@@ -981,7 +983,9 @@ fn a_crashed_helper_shows_once_the_chat_that_started_it_is_at_rest() {
     fixture
         .host
         .services()
-        .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
 
     let crashed = [(fixture.id, "crashed".to_owned())];
     fixture.handle.command(Command::Refresh).unwrap();
@@ -1021,7 +1025,9 @@ fn an_updates_stop_leaves_nothing_though_the_provider_ends_with_it() {
     std::fs::create_dir(&runtime).unwrap();
     let registry = Registry::at(&fixture.directory.path().join("registry.sqlite3")).unwrap();
     let services = fixture.host.services();
-    services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+    services.set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+        "registry", registry,
+    ))));
     services.set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
     let _courier = Courier::start_in(&fixture.host, Some(runtime.clone())).unwrap();
     let _update = crate::instance::UpdateDrain::acquire_in(&runtime).unwrap();
@@ -1112,7 +1118,9 @@ fn an_agent_closed_at_work_was_asked_to_stop_before_its_run_ended() {
             .update_agent_run(run, revision, Update::Started { provider_key }, 2)
             .unwrap();
         let services = fixture.host.services();
-        services.set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        services.set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
         let other =
             rusqlite::Connection::open(fixture.directory.path().join("registry.sqlite3")).unwrap();
         other

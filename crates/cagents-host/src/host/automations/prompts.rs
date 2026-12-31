@@ -2382,7 +2382,7 @@ mod tests {
                 .observe([(answerer.id, session, request)], [], 0);
             Self {
                 host,
-                registry: Arc::new(Mutex::new(registry)),
+                registry: Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
                 answering,
                 answerer,
                 key,
@@ -2895,7 +2895,7 @@ mod tests {
                 .unwrap();
             let answerer = registry.prompt_answerers().unwrap().remove(0);
             Self {
-                registry: Arc::new(Mutex::new(registry)),
+                registry: Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
                 answerer,
                 firing: claimed.firing.id,
                 agent: claimed.accepted.unwrap().agent.id,
@@ -3132,8 +3132,9 @@ mod tests {
         assert!(!created.enabled);
 
         let host = crate::host::service::test_host();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let mut request = approval("r1");
         request.actions = [("allow", "Allow once"), ("deny", "Deny")]
             .map(|(id, label)| chat::Choice {
@@ -3187,7 +3188,8 @@ mod tests {
         assert!(enabled.enabled);
 
         // Restart: reopen the SQLite registry and restore a fresh `Work`.
-        let reopened = Arc::new(Mutex::new(
+        let reopened = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&model_path).unwrap(),
         ));
         host.services()
@@ -3324,7 +3326,8 @@ mod tests {
     }
 
     fn restart_and_tick(host: &SharedHost, model_path: &std::path::Path) -> super::Handle {
-        let reopened = Arc::new(Mutex::new(
+        let reopened = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(model_path).unwrap(),
         ));
         host.services().set_execution_registry(Some(reopened));
@@ -3438,8 +3441,9 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let answers = Arc::default();
         let handle = read_back(vec![prompt_request("r1", "Before enable")], &answers);
         let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
@@ -3504,7 +3508,7 @@ mod tests {
             100,
         );
         let host = crate::host::service::test_host();
-        let registry = Arc::new(Mutex::new(registry));
+        let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         host.services()
             .set_execution_registry(Some(Arc::clone(&registry)));
         let answers = Arc::default();
@@ -3578,8 +3582,9 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let answers = Arc::default();
         let handle = read_back(vec![prompt_request("r1", "Before enable")], &answers);
         let [before_enable] = <[_; 1]>::try_from(handle.requests()).unwrap();
@@ -3636,7 +3641,8 @@ mod tests {
             );
 
             let host = crate::host::service::test_host();
-            let shared_registry = Arc::new(Mutex::new(registry));
+            let shared_registry =
+                Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
             host.services()
                 .set_execution_registry(Some(Arc::clone(&shared_registry)));
             let answers = Arc::default();
@@ -3698,7 +3704,8 @@ mod tests {
             );
 
             let host = crate::host::service::test_host();
-            let shared_registry = Arc::new(Mutex::new(registry));
+            let shared_registry =
+                Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
             host.services()
                 .set_execution_registry(Some(Arc::clone(&shared_registry)));
             super::super::service::enabled(
@@ -3782,7 +3789,8 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        let shared_registry = Arc::new(Mutex::new(registry));
+        let shared_registry =
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         super::super::service::enabled(&host, created.id, created.revision, true, true, None)
@@ -3898,8 +3906,9 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         let everywhere_on = super::super::service::enabled(
             &host,
             everywhere_auto.id,
@@ -3982,7 +3991,8 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        let shared_registry = Arc::new(Mutex::new(registry));
+        let shared_registry =
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         let enabled =
@@ -4127,7 +4137,8 @@ mod tests {
         );
 
         let host = crate::host::service::test_host();
-        let shared_registry = Arc::new(Mutex::new(registry));
+        let shared_registry =
+            Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         host.services()
             .set_execution_registry(Some(Arc::clone(&shared_registry)));
         let enabled =

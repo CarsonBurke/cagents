@@ -656,7 +656,9 @@ fn history_reader(host: &SharedHost, close: bool) -> (tempfile::TempDir, Session
         super::super::super::model::Registry::at(&directory.path().join("capacity-model.sqlite"))
             .unwrap();
     host.services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let mut source = session();
     source.proof = Some(host.lock().unwrap().proof().clone());
     source.launch.session_id = Some("12345678-1234-4234-8234-123456789abc".into());
@@ -1778,8 +1780,9 @@ fn pending_launches_and_retained_managed_authorities_block_resident_release() {
             registry.register_agent_authority(&owned).unwrap();
         }
         assert!(registry.agent_for_session(source.id).unwrap().is_none());
-        host.services()
-            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
         assert!(
             inspect(&host, source.id)
                 .unwrap()
@@ -2056,7 +2059,7 @@ fn pending_terminal_handoff_can_reattach_and_complete_without_starting_a_writer(
         )
     };
     assert_eq!(receipt.pane, Some(pane.id));
-    let registry = Arc::new(std::sync::Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     {
         let mut state = host.lock().unwrap();
         state
@@ -2433,7 +2436,9 @@ fn explicit_history_reads_a_saved_codex_conversation_without_its_app_server() {
         super::super::super::model::Registry::at(&directory.path().join("capacity-model.sqlite"))
             .unwrap();
     host.services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let conversation = "12345678-1234-4234-8234-123456789abc";
     let saved = directory.path().join("codex/sessions/2026/12/10");
     std::fs::create_dir_all(&saved).unwrap();

@@ -1584,7 +1584,7 @@ mod tests {
         let (occupied_sid, occupied_actor) = register_launch("pending-occupied", true);
         let (_installed_sid, installed_actor) = register_launch("installed", false);
 
-        let shared = Arc::new(Mutex::new(registry));
+        let shared = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         let occupied = BTreeSet::from([occupied_sid]);
         let abandoned = abandoned_pending_launch_actors(&new_proof, &shared, &occupied);
 

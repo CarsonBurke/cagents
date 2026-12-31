@@ -281,11 +281,12 @@ fn courier_defers_new_dispatch_and_wakes_when_the_update_releases_its_fence() {
     let host = crate::host::service::test_host();
     {
         let state = host.lock().unwrap();
-        state
-            .services
-            .set_execution_registry(Some(Arc::new(Mutex::new(
+        state.services.set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new(
+                "registry",
                 crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            ))));
+            ),
+        )));
         state
             .services
             .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
@@ -329,11 +330,12 @@ fn courier_holds_work_while_an_update_drains_without_refusing_it() {
     let host = crate::host::service::test_host();
     {
         let state = host.lock().unwrap();
-        state
-            .services
-            .set_execution_registry(Some(Arc::new(Mutex::new(
+        state.services.set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new(
+                "registry",
                 crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
-            ))));
+            ),
+        )));
         state
             .services
             .set_mailbox_seal(Some(Arc::new(Seal::new([7; 32]))));
@@ -368,7 +370,8 @@ fn courier_requeues_a_claim_if_a_request_arrives_after_its_idle_scan() {
     };
 
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
     ));
     let session = TerminalId::new();
@@ -540,7 +543,8 @@ fn courier_keeps_delivery_after_actor_step_fails_with_queued_input() {
         agent_execution::mailbox::Party, chat::runtime::courier_tests::RequestRaceFixture,
     };
     let directory = tempfile::tempdir().unwrap();
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
     ));
     let session = TerminalId::new();
@@ -635,7 +639,8 @@ fn retained_idle_uncertainty_keeps_the_courier_claim_and_explicit_refusal_requeu
             RetainedInputOutcome::Unavailable | RetainedInputOutcome::Disconnected
         );
         let directory = tempfile::tempdir().unwrap();
-        let registry = Arc::new(Mutex::new(
+        let registry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         ));
         let session = TerminalId::new();
@@ -859,7 +864,8 @@ fn courier_survives_prune_and_delivery_panics_and_stops() {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(
+        registry: Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         )),
         seal: Arc::new(Seal::new([7; 32])),
@@ -972,7 +978,8 @@ fn atomic_account_cache_replacement_wakes_the_courier() {
     let handle = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         host: Weak::new(),
-        registry: Arc::new(Mutex::new(
+        registry: Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&root.join("model.sqlite3")).unwrap(),
         )),
         seal: Arc::new(Seal::new([7; 32])),
@@ -1114,7 +1121,8 @@ fn empty_courier_waits_for_an_event_instead_of_the_fallback_tick() {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
         host: Arc::downgrade(&host),
-        registry: Arc::new(Mutex::new(
+        registry: Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         )),
         seal: Arc::new(Seal::new([7; 32])),
@@ -1344,7 +1352,8 @@ impl Delivering {
     ) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let host = crate::host::service::test_host();
-        let registry = Arc::new(Mutex::new(
+        let registry = Arc::new(crate::host::model::RegistryMutex::new(
+            "registry",
             crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap(),
         ));
         let session = TerminalId::new();
@@ -2324,7 +2333,7 @@ fn a_restarted_courier_replays_failed_releases_and_preserves_settled_mail() {
     fixture.actor.settle();
     fixture.actor.set_persons_queue(false);
     let reopened = crate::host::model::Registry::at(&path).unwrap();
-    fixture.registry = Arc::new(Mutex::new(reopened));
+    fixture.registry = Arc::new(crate::host::model::RegistryMutex::new("registry", reopened));
     {
         let state = fixture.host.lock().unwrap();
         state
@@ -2441,7 +2450,7 @@ fn recover_claims_settles_taken_messages_via_retained_helper_without_replaying()
     let reopened = crate::host::model::Registry::at(&path).unwrap();
     let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
     let frames = Arc::new(reopened.open_delivered_frames().unwrap());
-    let registry = Arc::new(Mutex::new(reopened));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", reopened));
     let courier = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
@@ -2621,7 +2630,7 @@ fn recover_claims_retries_transient_taken_error_and_falls_back_when_helper_is_lo
         .unwrap();
     let seal = Arc::new(Seal::new(store.mailbox_key().unwrap()));
     let frames = Arc::new(store.open_delivered_frames().unwrap());
-    let registry = Arc::new(Mutex::new(store));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", store));
     let courier = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,
@@ -2742,7 +2751,7 @@ fn recover_claims_replays_claim_killed_before_recording_delivered_frames() {
     let reopened = crate::host::model::Registry::at(&path).unwrap();
     let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
     let frames = Arc::new(reopened.open_delivered_frames().unwrap());
-    fixture.registry = Arc::new(Mutex::new(reopened));
+    fixture.registry = Arc::new(crate::host::model::RegistryMutex::new("registry", reopened));
     {
         let state = fixture.host.lock().unwrap();
         state
@@ -2830,7 +2839,7 @@ fn recover_claims_keeps_claim_recorded_in_delivered_frames_without_replaying() {
             created_ms: claim_now + 1,
         };
         reopened.post_message(&fresh).unwrap();
-        fixture.registry = Arc::new(Mutex::new(reopened));
+        fixture.registry = Arc::new(crate::host::model::RegistryMutex::new("registry", reopened));
         {
             let state = fixture.host.lock().unwrap();
             state
@@ -2913,7 +2922,7 @@ fn recover_claims_keeps_recorded_batch_when_a_sibling_was_already_read() {
     let reopened = crate::host::model::Registry::at(&path).unwrap();
     let seal = Arc::new(Seal::new(reopened.mailbox_key().unwrap()));
     let frames = Arc::new(reopened.open_delivered_frames().unwrap());
-    fixture.registry = Arc::new(Mutex::new(reopened));
+    fixture.registry = Arc::new(crate::host::model::RegistryMutex::new("registry", reopened));
     {
         let state = fixture.host.lock().unwrap();
         state
@@ -4193,8 +4202,10 @@ fn a_relayed_reply_without_a_peer_label_names_another_computer() {
 fn surviving_retained_claims_settle_taken_directly_reset_untaken_and_defer_on_query_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("model.sqlite3");
-    let registry: SharedRegistry =
-        Arc::new(Mutex::new(crate::host::model::Registry::at(&path).unwrap()));
+    let registry: SharedRegistry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
+        crate::host::model::Registry::at(&path).unwrap(),
+    ));
     let old_epoch = uuid::Uuid::new_v4();
     let new_epoch = uuid::Uuid::new_v4();
 
@@ -4525,7 +4536,7 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
 
     let seal = Arc::new(Seal::new(store.mailbox_key().unwrap()));
     let frames = Arc::new(store.open_delivered_frames().unwrap());
-    let registry = Arc::new(Mutex::new(store));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", store));
     let courier = Handle(Arc::new(Inner {
         claim_epoch: uuid::Uuid::new_v4(),
         update_runtime: None,

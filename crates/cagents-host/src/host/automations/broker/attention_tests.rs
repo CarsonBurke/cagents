@@ -73,7 +73,11 @@ fn fixture() -> (tempfile::TempDir, agent_execution::SharedRegistry, Run) {
         })
         .unwrap();
     let run = add_waiting_run(&mut registry);
-    (directory, Arc::new(Mutex::new(registry)), run)
+    (
+        directory,
+        Arc::new(crate::host::model::RegistryMutex::new("registry", registry)),
+        run,
+    )
 }
 
 fn retry_due(transfer: &mut AttentionTransfer) {
@@ -85,8 +89,9 @@ fn retry_due(transfer: &mut AttentionTransfer) {
 fn an_idle_tick_reads_past_another_connections_write_lock() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("registry.sqlite3");
-    let registry: agent_execution::SharedRegistry =
-        Arc::new(Mutex::new(Registry::at(&path).unwrap()));
+    let registry: agent_execution::SharedRegistry = Arc::new(
+        crate::host::model::RegistryMutex::new("registry", Registry::at(&path).unwrap()),
+    );
     let writer = rusqlite::Connection::open(&path).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
 
@@ -362,7 +367,8 @@ fn reopened_source_replays_a_lost_ack_without_resurrecting_dismissed_attention()
     drop(notifications);
     drop(journal);
     drop(registry);
-    let registry = Arc::new(Mutex::new(
+    let registry = Arc::new(crate::host::model::RegistryMutex::new(
+        "registry",
         Registry::at(&directory.path().join("registry.sqlite3")).unwrap(),
     ));
     let (notifications, mut journal) =

@@ -579,8 +579,9 @@ mod tests {
         // Install an execution registry so drain settles without scheduling retries.
         let dir = tempfile::tempdir().unwrap();
         let registry = crate::host::model::Registry::at(&dir.path().join("model.sqlite3")).unwrap();
-        host.services()
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
 
         let _guard = host.lock().unwrap();
         let worker_host = Arc::clone(&host);

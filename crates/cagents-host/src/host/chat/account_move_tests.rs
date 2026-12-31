@@ -1238,9 +1238,9 @@ fn an_agent_is_closed_before_or_after_it_changes_accounts() {
     let directory = &chat.source.launch.recipe.working_directory;
     let registry =
         super::super::model::Registry::at(&directory.join("account-move.sqlite")).unwrap();
-    chat.host
-        .services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+    chat.host.services().set_execution_registry(Some(Arc::new(
+        crate::host::model::RegistryMutex::new("registry", registry),
+    )));
     let agent = lost_agent(&chat.host, directory, &chat.source).agent.id;
     let host = Arc::clone(&chat.host);
     let (response, steps) = chat.run(move |step| {
@@ -1383,7 +1383,7 @@ fn windows_keep_what_is_typed_through_an_account_change() {
         let directory = chat.source.launch.recipe.working_directory.clone();
         let registry =
             super::super::model::Registry::at(&directory.join("account-move.sqlite")).unwrap();
-        let registry = Arc::new(std::sync::Mutex::new(registry));
+        let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
         chat.host
             .services()
             .set_execution_registry(Some(registry.clone()));

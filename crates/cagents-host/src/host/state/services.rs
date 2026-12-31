@@ -44,8 +44,8 @@ struct Inner {
     delivered_frames: Option<Arc<super::super::model::DeliveredFrames>>,
     channel_titles: Option<super::super::workspace::titles::Updates>,
     terminal_metadata: Option<super::super::workspace::terminal_metadata::Updates>,
-    workspace_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
-    execution_registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+    workspace_registry: Option<Arc<super::super::model::RegistryMutex>>,
+    execution_registry: Option<Arc<super::super::model::RegistryMutex>>,
     mailbox: Option<super::super::agent_execution::mailbox::Handle>,
     mailbox_failed: bool,
     mailbox_seal: Option<Arc<crate::agent_execution::mailbox::Seal>>,
@@ -597,7 +597,7 @@ impl ServiceHandles {
 
     pub(in crate::host) fn workspace_registry(
         &self,
-    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+    ) -> Option<Arc<super::super::model::RegistryMutex>> {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -607,7 +607,7 @@ impl ServiceHandles {
 
     pub(in crate::host) fn set_workspace_registry(
         &self,
-        registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+        registry: Option<Arc<super::super::model::RegistryMutex>>,
     ) {
         self.0
             .write()
@@ -704,7 +704,7 @@ impl ServiceHandles {
 
     pub(in crate::host) fn execution_registry(
         &self,
-    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+    ) -> Option<Arc<super::super::model::RegistryMutex>> {
         self.0
             .read()
             .unwrap_or_else(PoisonError::into_inner)
@@ -714,7 +714,7 @@ impl ServiceHandles {
 
     pub(in crate::host) fn set_execution_registry(
         &self,
-        registry: Option<Arc<Mutex<super::super::model::Registry>>>,
+        registry: Option<Arc<super::super::model::RegistryMutex>>,
     ) {
         self.0
             .write()
@@ -725,7 +725,7 @@ impl ServiceHandles {
     #[cfg(test)]
     pub(in crate::host) fn take_execution_registry(
         &self,
-    ) -> Option<Arc<Mutex<super::super::model::Registry>>> {
+    ) -> Option<Arc<super::super::model::RegistryMutex>> {
         self.0
             .write()
             .unwrap_or_else(PoisonError::into_inner)

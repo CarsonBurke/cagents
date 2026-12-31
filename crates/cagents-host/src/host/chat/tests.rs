@@ -181,9 +181,9 @@ fn a_keyed_send_is_refused_when_its_ledger_or_registry_is_unavailable() {
         let instance = state.chats[&chat].execution_instance();
         let work = state.chat_work(chat, instance);
         state.idle_adoptions.insert(chat, work);
-        state
-            .services
-            .set_execution_registry(Some(Arc::new(Mutex::new(registry))));
+        state.services.set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", registry),
+        )));
     }
 
     let send = || {
@@ -1671,7 +1671,7 @@ fn retained_cache_reads_keep_agent_ownership_for_commands_and_deliveries() {
         registry.agent_for_session(chat_id).unwrap(),
         Some(agent.clone())
     );
-    let registry = Arc::new(std::sync::Mutex::new(registry));
+    let registry = Arc::new(crate::host::model::RegistryMutex::new("registry", registry));
     host.services()
         .set_execution_registry(Some(registry.clone()));
     let assert_owned = || {
@@ -2948,7 +2948,9 @@ fn long_saved_claude(last: Option<Value>) -> (tempfile::TempDir, SharedHost, Ses
     let registry =
         crate::host::model::Registry::at(&root.path().join("long-chat-model.sqlite")).unwrap();
     host.services()
-        .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(registry))));
+        .set_execution_registry(Some(Arc::new(crate::host::model::RegistryMutex::new(
+            "registry", registry,
+        ))));
     let cwd = root.path().join("deleted-project");
     let config = root.path().join("claude-config");
     let project: String = cwd

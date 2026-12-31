@@ -395,6 +395,10 @@ pub(super) enum ChatSourceEdit<'a> {
     Resume(&'a crate::chat::Session),
 }
 
+/// A connection that threads share. Whoever locks it can wait for the disk
+/// and for writers on other connections, so long waits name both sides.
+pub(in crate::host) type RegistryMutex = super::lock::TimedMutex<Registry>;
+
 pub(crate) struct Registry {
     db: Connection,
     path: PathBuf,
@@ -932,6 +936,7 @@ impl Registry {
 
     /// Locks `registry` for writes that lock the host themselves; see
     /// [`LateSync`].
+    #[track_caller]
     pub(in crate::host) fn lock_syncing_late(registry: &std::sync::Mutex<Self>) -> LateSync<'_> {
         LateSync::new(registry.lock().unwrap_or_else(|p| p.into_inner()))
     }
@@ -2847,7 +2852,7 @@ mod tests {
     fn writers_on_either_side_of_the_host_mutex_take_turns() {
         let (mut registry, _directory) = registry();
         registry.apply(&open("/lock-order")).unwrap();
-        let execution = std::sync::Mutex::new(registry.execution_connection().unwrap());
+        let execution = RegistryMutex::new("registry", registry.execution_connection().unwrap());
         let turn = registry.write_turn();
         let host = crate::host::lock::HostMutex::new(());
         let (began, beginning) = std::sync::mpsc::channel();

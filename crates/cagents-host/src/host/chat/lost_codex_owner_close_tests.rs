@@ -71,8 +71,9 @@ impl Fixture {
         let host = Arc::new(HostLock::new(HostState::new(proof.clone())));
         let store =
             super::super::model::Registry::at(&root.join("lost-codex-owner.sqlite")).unwrap();
-        host.services()
-            .set_execution_registry(Some(Arc::new(std::sync::Mutex::new(store))));
+        host.services().set_execution_registry(Some(Arc::new(
+            crate::host::model::RegistryMutex::new("registry", store),
+        )));
         let id = TerminalId::new();
         let allocation = root.join(format!("cagents-codex-{id}"));
         std::fs::create_dir(&allocation).unwrap();

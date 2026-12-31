@@ -86,7 +86,7 @@ pub(super) use ownership::{cancel_agent_run, interactive, reconcile_agent_run};
 pub(super) const EXECUTION_CLIENT: u64 = 0;
 pub(super) const NEW_WORK_HELD: &str =
     "The daemon is not starting new work now, as during an update; try again shortly";
-pub(super) type SharedRegistry = Arc<Mutex<Registry>>;
+pub(super) type SharedRegistry = Arc<crate::host::model::RegistryMutex>;
 
 pub(super) fn registry(host: &SharedHost) -> Result<SharedRegistry, String> {
     host.services()

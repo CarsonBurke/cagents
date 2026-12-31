@@ -121,6 +121,7 @@ fn projection(source: &Session, confirmed: String) -> Session {
 }
 
 /// Locks the Registry for `require_execution_owner` and what it permits.
+#[track_caller]
 fn lock_for_owner_check(
     registry: &super::super::agent_execution::SharedRegistry,
 ) -> std::sync::MutexGuard<'_, super::super::model::Registry> {
