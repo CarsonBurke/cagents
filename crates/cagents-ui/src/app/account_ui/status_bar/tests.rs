@@ -1900,6 +1900,9 @@ fn the_bar_takes_color_only_when_the_chat_in_front_cannot_go_on() {
     let codex = weekly_account(&mut app, Provider::Codex, 2, 0.5, 0.1);
     set(&mut app, &front, 0.95);
     set(&mut app, &codex, 1.0);
+    // Started on the reader's default, the chat may leave it.
+    let default = app.account_ui.account(&front).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&default);
     chat_on(&mut app, &front);
     assert_eq!(
         inks(&app),
