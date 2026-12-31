@@ -469,11 +469,15 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
 }
 
 /// What the phone says of a request the provider's service turned down, as the
-/// desktop does: its words alone read as a lost connection.
+/// desktop does: its words alone read as a lost connection. A reason it gives
+/// follows.
 fn blocked_text(provider: Provider, message: &str) -> Option<String> {
     chat::failure::Failure::parse(provider, message)
         .filter(|failure| failure.kind == chat::failure::FailureKind::Blocked)
-        .map(|failure| format!("{}.", failure.summary))
+        .map(|failure| match failure.reason {
+            Some(reason) => format!("{}. {reason}", failure.summary),
+            None => format!("{}.", failure.summary),
+        })
 }
 
 /// What the phone says of an error a provider reported whose own words don't
@@ -484,11 +488,11 @@ fn named_failure(provider: Provider, words: &str) -> Option<String> {
     blocked_text(provider, words).or_else(|| {
         (provider != Provider::Claude && chat::failure::Failure::parse(provider, words).is_none())
             .then(|| {
-                format!(
-                    "{} stopped with an error: {}",
-                    provider.label(),
-                    chat::failure::reported_text(words).trim()
-                )
+                let said = format!("{} stopped with an error", provider.label());
+                match chat::failure::reported_text(words).trim() {
+                    "" => said,
+                    words => format!("{said}: {words}"),
+                }
             })
     })
 }
@@ -1404,19 +1408,22 @@ impl Mirror {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
+            // The daemon's word on the permission mode stands below whatever
+            // failed, and is kept there.
+            let reported = chat::failure::without_mode_notice(message).unwrap_or(message);
+            let mode_notice = &message[reported.len()..];
             // The provider's own error, where the conversation has it as one:
             // cagents' reports of anything else name what they are about.
-            let words = chat::failure::reported_text(message).trim();
+            let words = chat::failure::reported_text(reported).trim();
             let provider_said = snapshot.items.iter().rev().any(|item| {
                 chat::failure::provider_error_text(self.provider, item)
                     .is_some_and(|said| chat::failure::reported_text(said).trim() == words)
             });
-            state.error = Some(
-                provider_said
-                    .then(|| named_failure(self.provider, message))
-                    .flatten()
-                    .unwrap_or_else(|| failure_text(self.provider, message).into_owned()),
-            );
+            let said = provider_said
+                .then(|| named_failure(self.provider, reported))
+                .flatten()
+                .map_or_else(|| failure_text(self.provider, reported), Cow::Owned);
+            state.error = Some(format!("{said}{mode_notice}"));
         }
         if !snapshot.exited {
             self.resume_failure = None;

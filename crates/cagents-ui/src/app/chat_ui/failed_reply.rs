@@ -826,6 +826,22 @@ mod tests {
     }
 
     #[test]
+    fn a_refusal_that_gives_its_reason_says_it_on_the_card() {
+        let flagged = "This request has been flagged for possible cybersecurity risk.";
+        for (reported, given) in [(BLOCKED, false), (flagged, true)] {
+            let items = vec![
+                asked("ask", "Tidy the notes"),
+                work(),
+                error(Provider::Codex, "failed", reported),
+            ];
+            let (app, card, ..) = failed(Provider::Codex, items, Some(reported));
+            let said = visible_text(&app, card).join("\n");
+            assert!(said.contains("Codex's service refused to answer"), "{said}");
+            assert_eq!(said.matches(reported).count(), usize::from(given), "{said}");
+        }
+    }
+
+    #[test]
     fn an_error_of_unknown_wording_is_named_plainly_with_its_words_under_details() {
         let said = "Unhandled frame 0x1f in decoder";
         for (provider, heading) in [
