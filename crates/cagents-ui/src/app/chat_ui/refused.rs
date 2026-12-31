@@ -93,7 +93,7 @@ impl Action {
             | Self::ComposerUndo(..)
             | Self::DiscardClosedDraft(..)
             | Self::AppendProviderDraft(_)
-            | Self::RetryEarlierHistory(_)
+            | Self::RetryHistory(_)
             | Self::ChangeLimitWait(..)
             | Self::PermissionRetry(..)
             | Self::PermissionDismiss(..)

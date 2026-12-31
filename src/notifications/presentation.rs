@@ -27,7 +27,13 @@ pub fn device_message(event: &super::Event, previews: bool, device: &str) -> Mes
 
 fn message_from(event: &super::Event, previews: bool, device: Option<&str>) -> Message {
     use super::{Kind, RequestType, Target};
-    let content = previews.then_some(event.content.as_ref()).flatten();
+    let content = event.content.clone();
+    let content = if previews {
+        content
+    } else {
+        content.and_then(super::Content::unquoted)
+    };
+    let content = content.as_ref();
     let excerpt = content
         .map(|content| plain_preview(&content.preview))
         .filter(|value| !value.is_empty());
@@ -384,7 +390,7 @@ mod tests {
         });
         let private = message(&event, false);
         assert!(!private.title.contains("authentication"));
-        assert!(!private.body.contains("login"));
+        assert_eq!(private.body, "Approval needed");
         let rich = message(&event, true);
         assert_eq!(rich.title, "Refactor authentication");
         assert_eq!(
@@ -448,10 +454,14 @@ mod tests {
             assert_eq!(rich.title, "Migration review A");
             assert_eq!(rich.body.lines().next(), Some(expected));
             assert_eq!(rich.body.lines().nth(1), Some("Codex · worktree"));
-            // Privacy-off output remains the original generic presentation.
+            // With previews off it still says what kind of answer is wanted.
             let private = message(&event, false);
             assert!(!private.body.contains(excerpt));
             assert!(!private.title.contains("Migration"));
+            assert_eq!(
+                private.body.lines().next(),
+                expected.strip_suffix(&format!(": {excerpt}"))
+            );
         }
     }
 

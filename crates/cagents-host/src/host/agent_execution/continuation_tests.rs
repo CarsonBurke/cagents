@@ -13027,6 +13027,16 @@ fn an_answer_that_lasts_waits_for_the_owed_mode_whoever_gives_it() {
         let named = AgentId::from_uuid(id.as_uuid());
         super::super::control(&chat.host, &Authority::default(), named, command).map(drop)
     };
+    let desktop = ClientRequest::ChatCommand {
+        chat_id: id,
+        command: Command::Answer {
+            request_id: request_id.clone(),
+            action: "allow_session".into(),
+            answers: Vec::new(),
+        },
+    };
+    let error = process_request(&chat.host, WINDOW, desktop).unwrap_err();
+    assert!(error.message.contains(&not_in_plan()), "{error:?}");
     let error = answer("allow_session").unwrap_err();
     assert!(error.contains(&not_in_plan()), "{error}");
     answer("allow").unwrap();
@@ -18096,14 +18106,17 @@ impl Limited {
         messages.map(|message| message.text.clone()).collect()
     }
 
-    /// Whether the provider was asked about the login since its turn ended.
-    fn was_asked_about_login(&self, handle: &runtime::Handle) -> bool {
+    /// A scan takes the map while it checks logins. Even after the scan we
+    /// asked for, another may already have taken it. Wait only for the entry
+    /// to be visible, then check the first timestamp we saw.
+    #[track_caller]
+    fn assert_login_not_rechecked(&self, handle: &runtime::Handle) {
         let courier = self.continuations();
-        let state = courier.continuations().state();
-        state
-            .signed_out
-            .get(&self.chat.id)
-            .is_none_or(|waits| Some(waits.since) != handle.finished_at())
+        let since = crate::test_timing::wait_for("the queued chat's sign-in wait", || {
+            let state = courier.continuations().state();
+            state.signed_out.get(&self.chat.id).map(|wait| wait.since)
+        });
+        assert_eq!(Some(since), handle.finished_at(), "login rechecked early");
     }
 }
 
@@ -18123,7 +18136,7 @@ fn a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again() {
     std::fs::write(chat.root.join("signed-in"), "").unwrap();
     // It was last read before the login ran out.
     chat.scan();
-    assert!(!chat.was_asked_about_login(&handle));
+    chat.assert_login_not_rechecked(&handle);
 
     // Someone else signed in there.
     let mut entry = crate::account::cache::Cache::installation()
@@ -18138,7 +18151,7 @@ fn a_queue_held_for_a_sign_in_goes_once_the_account_is_signed_in_again() {
         .store_account(account, entry)
         .unwrap();
     chat.scan();
-    assert!(!chat.was_asked_about_login(&handle));
+    chat.assert_login_not_rechecked(&handle);
     assert_eq!(chat.queued_texts(&handle), ["P1"]);
 
     let accounts = &chat.accounts;

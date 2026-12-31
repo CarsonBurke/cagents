@@ -7,6 +7,7 @@
 //! patterns can match between them, commonly a few of a hundred, so the parser
 //! goes through a line once and asks no others.
 
+use super::spaces::Spaces;
 use super::spelling::{flags_spelled_out, for_ascii, refers, Part, Parts};
 use super::syntax_definition::*;
 use super::syntax_set::SyntaxSet;
@@ -172,6 +173,8 @@ pub(crate) struct Reading {
     /// The engine can search a line for it in one go, rather than try one
     /// place after another.
     plain: bool,
+    /// A miss holds for the spaces and tabs that follow.
+    spaces: Spaces,
 }
 
 impl Reading {
@@ -187,6 +190,7 @@ impl Reading {
             places: Places::ALL,
             needs: None,
             plain: false,
+            spaces: Spaces::Never,
         }))
     }
 
@@ -212,6 +216,18 @@ impl Reading {
             Expr::parse_tree_with_flags(&read, FLAG_ONIGURUMA_MODE | FLAG_UNICODE).ok()?;
         let places = starts(&read).and(leads(&tree.expr));
         let needs = required(&tree.expr);
+        // A reference can tell how much the first repeat took. Control
+        // verbs can stop it trying the rest of the lengths.
+        let spaces = if names_groups
+            || !tree.backrefs.is_empty()
+            || !tree.condition_groups.is_empty()
+            || tree.contains_subroutines
+            || pattern.contains("(*")
+        {
+            Spaces::Never
+        } else {
+            Spaces::of(&tree.expr)
+        };
         // How the engine tells whether to make one automaton of it all.
         let context = AnalyzeContext {
             explicit_capture_group_0: optimize(&mut tree, OptimizeOptions::default()),
@@ -222,6 +238,7 @@ impl Reading {
             places,
             needs: RARE.iter().copied().find(|rare| needs & 1 << rare != 0),
             plain: plain && !names_groups,
+            spaces,
         })
     }
 }
@@ -349,6 +366,7 @@ pub(crate) struct Planned {
     /// As in [`Reading`].
     pub(crate) needs: Option<u8>,
     pub(crate) plain: bool,
+    pub(crate) spaces: Spaces,
 }
 
 impl Plan {
@@ -421,6 +439,7 @@ fn collect(
                     reads_groups: reads_groups(syntaxes, pattern),
                     needs: reading.needs,
                     plain: reading.plain,
+                    spaces: reading.spaces,
                 };
                 patterns.push((planned, reading.places));
             }

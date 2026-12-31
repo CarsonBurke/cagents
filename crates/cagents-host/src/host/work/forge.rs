@@ -130,6 +130,33 @@ impl Snapshot {
             && self.read == other.read
             && self.others_read == other.others_read
     }
+
+    /// Whether both are of the same remotes and list the same pull requests,
+    /// of the same branches and in the same states. What a daemon can't take
+    /// back goes by these: a pin it drops, a merge it tells of, and a queued
+    /// pull request it finds gone.
+    pub(super) fn same_pull_requests(&self, other: &Self) -> bool {
+        self.repository == other.repository
+            && self.remotes == other.remotes
+            && self.states() == other.states()
+    }
+
+    /// Each pull request's number, branch and state, and whether it's a draft.
+    fn states(&self) -> BTreeSet<(u64, &str, &str, bool)> {
+        self.pull_requests
+            .iter()
+            .chain(self.others.values())
+            .map(|listed| {
+                (
+                    listed.number,
+                    listed.head_ref_name.as_str(),
+                    listed.state.0.as_str(),
+                    listed.is_draft,
+                )
+            })
+            .collect()
+    }
+
     /// One of these pull requests, as a board or list shows it.
     pub fn to_work(
         &self,

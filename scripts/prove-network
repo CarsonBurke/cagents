@@ -10,8 +10,9 @@ as the other user. Nothing here reaches a real installation.
 
 DIR of --install holds the release they start with (archive, SHA256SUMS,
 install.sh), and --feed the newer one they find (see scripts/release feed).
-Published releases read no such folder. With --published each of them asks
-GitHub, as people's do, where VERSION has to be the one everybody is offered.
+With --feed a private HTTPS proxy answers published services from that
+folder. With --published each asks GitHub directly, where VERSION has to be
+the one everybody is offered.
 What the chats and terminals lose meanwhile is scripts/prove-update's part.
 """
 
@@ -33,10 +34,14 @@ import threading
 import time
 
 REPOSITORY = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPOSITORY / "scripts"))
+import prove_update_github as github
+
 REHEARSE = REPOSITORY / "scripts/rehearse-update"
 SSH = REPOSITORY / "tests/fixtures/computers-ssh.py"
 NAMES = ("desk", "laptop", "server")
-ARCHIVE = ("cagents-", "-x86_64-unknown-linux-gnu.tar.gz")
+TARGET = "x86_64-unknown-linux-gnu"
+ARCHIVE = ("cagents-", f"-{TARGET}.tar.gz")
 # Instead of the minute a new version has to prove itself. Pauses between two
 # calls to a computer that doesn't answer stay as long as they are.
 TRIAL_SECONDS = 3
@@ -88,6 +93,7 @@ class Computer:
         self.root = Path(tempfile.mkdtemp(prefix="tn", dir="/var/tmp"))
         self.home = self.root / "home"
         self.versions = self.home / ".local/share/cagents-install/versions"
+        self.github = None
 
     def rehearse(self, *arguments, timeout=300.0, check=True):
         """Runs a command of scripts/rehearse-update for this user."""
@@ -106,7 +112,12 @@ class Computer:
         """Installs `version`. It finds newer ones in `feed`, or on GitHub if that is None."""
         self.rehearse("init")
         # The installer starts a service, which reads the feed it started with.
-        self.rehearse("feed", "--github" if feed is None else feed)
+        if feed is None:
+            self.rehearse("feed", "--github")
+        else:
+            # Since 0.2.20 a published service contacts GitHub itself, without curl.
+            self.github = github.GitHub(feed, lambda: newest_in(feed), self.root / "github")
+            self.rehearse("feed", "--https-only", feed, self.github.proxy, self.github.authority)
         self.rehearse("install", release, version, Path(release) / "install.sh")
         self.rehearse("stop-daemon")
         ssh = self.root / "bin/ssh"
@@ -114,6 +125,13 @@ class Computer:
         ssh.chmod(0o755)
         (self.root / "asleep").mkdir()
         (self.root / "apart").touch()
+
+    def end(self, keep):
+        try:
+            return self.rehearse("stop" if keep else "cleanup", check=False)
+        finally:
+            if self.github:
+                self.github.close()
 
     def environment(self):
         text = self.rehearse("env", f"CAGENTS_DAEMON_TRIAL_SECONDS={TRIAL_SECONDS}", "/usr/bin/env", "-0").stdout
@@ -239,7 +257,13 @@ class Network:
                 if not refused.get("retry") or time.monotonic() > deadline or ENDED.is_set():
                     raise Failed(f"{computer.name} doesn't look for {self.new}: {refused.get('why')}")
                 time.sleep(0.5)
-            return computer.wait_for(f"ready for {self.new}", lambda it: it.get("ready") == self.new, PREPARE_SECONDS)
+            computer.wait_for(f"ready for {self.new}", lambda it: it.get("ready") == self.new, PREPARE_SECONDS)
+            # The same version may be live on GitHub. Even if all the pieces
+            # were reusable, preparation needed the new release's file list.
+            if self.options.feed:
+                files = f"cagents-{self.new}-{TARGET}.files.json"
+                if not computer.github or not computer.github.served(f"v{self.new}", files):
+                    raise Failed(f"{computer.name} prepared {self.new} without reading {files} from the feed")
 
         with self.timed("ready_ms"):
             self.each(ready, computers)
@@ -276,12 +300,8 @@ class Network:
             raise Failed(f"{broken.name} started the broken version {now - starts} more times")
 
     def end(self):
-        def clean(computer):
-            if self.options.keep:
-                return computer.rehearse("stop", check=False)
-            return computer.rehearse("cleanup", check=False)
-
-        for computer, done in zip(self.computers, self.each(clean)):
+        cleaned = self.each(lambda computer: computer.end(self.options.keep))
+        for computer, done in zip(self.computers, cleaned):
             if done.returncode != 0:
                 print(f"{computer.name}: {computer.root} is left over: {done.stderr.strip()[-300:]}", file=sys.stderr)
 
@@ -415,9 +435,14 @@ def carry_out(name, options):
         report["measured"] = network.measured
         # They would stay if this was cut short as well.
         before = [signal.signal(it, signal.SIG_IGN) for it in SIGNALS]
-        network.end()
-        for it, handler in zip(SIGNALS, before):
-            signal.signal(it, handler)
+        try:
+            network.end()
+        finally:
+            for it, handler in zip(SIGNALS, before):
+                signal.signal(it, handler)
+        if options.feed:
+            report["github_bytes"] = {computer.name: computer.github.bytes for computer in network.computers
+                                      if computer.github}
     return report
 
 

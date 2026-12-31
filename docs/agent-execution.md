@@ -317,11 +317,13 @@ before it does anything again. Prompts queued behind the run still follow it.
 
 Claude Code, Codex, Oh My Pi and Antigravity leave it to the operating system
 when the disk gets what they write of a conversation, which can take half a
-minute. cagents has it written within a few seconds of each prompt and each
-message in a chat, so that a power cut takes little of what was said. What an
-agent does between two messages can still take longer. If the prompt was lost
-all the same, the agent is given it again. Oh My Pi, Antigravity and Muse don't
-let cagents check that, so after a power cut their agents get it again.
+minute. cagents has that file written out once after each prompt or answer a
+person sends, and once when reattaching to a chat after a restart, so that a
+power cut keeps what the person wrote. Ongoing agent turns, tool calls and
+automated runs are left to the operating system. If an agent or automation
+prompt was lost all the same, the agent is given it again. Oh My Pi,
+Antigravity and Muse don't let cagents check that, so after a power cut their
+agents get it again.
 
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation
@@ -474,7 +476,7 @@ for the full report contract.
 
 The sessions of automations that answer permission prompts, such as the Permission reviewer, quote the prompts they answer, so `ls` and `ls --channel` leave them out unless given `--all`. When they left any out, the hint says how many and names the command with `--all`, and `--json` reports the count as `data.answerers_left_out`, absent when it is zero or the daemon predates it. A daemon that predates it refuses `ls --channel --all`. A session of one still sees its own row.
 
-The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent, then its agents (held up first, then working or running in the background, then idle), then live peers held up (limited, waiting on the user, failed, or running an agent that is waiting, failed or interrupted), working peers, peers in the caller's channel or checkout, and the rest, the most recently active first within each. A line below the rows counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, `$COLUMNS` when set to a positive integer and no terminal width is reported, or 120 columns otherwise; the hint breaks between its commands onto indented lines to keep to it. Where the columns before a row's context would leave it fewer than 40 columns, accounts are named in fewer columns, still told apart, to make room. Within the context, a row's title is cut first, then its directory, view, activity and cold cache are left out in that order, then its title is cut further, and only then its project. A limited row says when its limit resets before what the limit is, so a row cut short keeps it. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
+The listing is a page that fits an agent's context: at most 20 sessions, each on one line. The caller comes first, then its parent, then its agents (held up first, then working or running in the background, then idle), then live peers held up (limited, waiting on the user, failed, or running an agent that is waiting, failed or interrupted), working peers, peers in the caller's channel or checkout, and the rest, the most recently active first within each. A line below the rows counts the sessions left out by state and, where they span projects, by project, and the hint names `--limit 0`, which lists them all, and `--project NAME`. `--limit N` shows N. A line is as wide as the terminal, `$COLUMNS` when set to a positive integer and no terminal width is reported, or 120 columns otherwise; the hint breaks between its commands onto indented lines to keep to it. Where the columns before a row's context would leave it fewer than 40 columns, accounts are named in fewer columns, still told apart, to make room. Within the context, a row's title is cut first, down to 32 columns; then its directory and view are left out, why it stopped or waits is cut, its project is left out, and its title is cut to 16 columns. When it was last active, `cache cold` and when its limit resets are never left out, so a row that needs more room for them is wider than the rest. A provider's own words for when a limit resets are cut to 28 columns. `--json` and `--fields` list every session unless given `--limit`, which ranks and cuts them in the same way and adds `data.omitted`.
 
 ```sh
 cagents ls
@@ -486,11 +488,11 @@ cagents work show 123   # which chat holds a pull request, instead of asking eac
 ```text
 $ cagents ls --limit 3
 SESSION   PROVIDER  STATE    ACCOUNT   CONTEXT
-9f005968  claude    working  system    me
-7c0fba49  claude    idle     work      .worktrees/fix; "Fix flaky login test"; my agent 51c3e8a2, run succeeded
-3e81d0aa  codex     working  09f8da2b
+9f005968  claude    working            "Ship the release"; active 12 sec ago; me
+7c0fba49  claude    idle     work      "Fix flaky login test"; active 14 hr ago; cache cold (160k tokens); .worktrees/fix
+3e81d0aa  claude    idle               "Port the parser"; active 5 min ago; my agent 51c3e8a2, run succeeded
 +14 more chats and terminals (idle 12, exited 2)
-(project cagents at ~/src/cagents)
+(project cagents at ~/src/cagents; claude on system unless a row names another)
 
 ACCOUNT   LEFT          RESETS
 work      6% of Weekly  in 3 days
@@ -499,7 +501,9 @@ hint: `cagents ls --limit 0` lists them all; `cagents transcript SESSION` reads 
       `cagents ls --all` lists every project; `cagents account list` shows what is left of every account
 ```
 
-A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it; they accept at least four characters of it too. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
+A row shows a session or agent ID by its shortest prefix that is unique in the listing, at least eight characters. `send`, `ask`, `transcript` and the `agent` commands accept that prefix. A plain shell's ID is shown in full, because only the `terminal` commands take it; they accept at least four characters of it too. A shell, a terminal where no agent has been observed, has no state, so its STATE reads `-` unless it has exited. When every row is in one project, the listing names it once, with its primary checkout, and shows directories relative to that checkout. Rows from several projects name their own and show directories in full. An account that needs attention is listed once, below the rows, with what is left of it: one a listed row is limited on, or whose reading says it is limited, running low or signed out. A stale reading alone lists none; `cagents account list` shows every account. A row names its account only where that account is in this list or isn't the one most of its provider's rows use, which the line below the rows names. A row without room for everything keeps its title, when it was last active and `cache cold`, and shortens why the chat stopped or waits. An account is named by its label, without characters that show nothing and cut to 24 columns, or else by its key, shortened as IDs are. A label that would read as another account's name keeps its key beside it, as in `work (a84362d7)`, both together in 24 columns. `--json` names each by its full ID. The last line suggests what to run next.
+
+A cold cache means a message may make the provider read the whole context again. The row shows `cache cold` once at least 10,000 tokens would be read again. If the provider gives no cache estimate, the listing counts an hour from the later of the chat's last activity and the pending request shown in the row. In `--json`, `cache.basis` then reads `guessed`. A chat waiting for background work gets no guess.
 
 Where `--all` lists a session on a linked device, a DEVICE column names the computer each runs on, `local` for this one, and the device's sessions and agents are shown as `build-host:7c0fba49`, ready for `send`, `ask`, `transcript` and `agent`. A plain shell there is shown by its full ID alone, for `cagents --device build-host terminal snapshot ID`. Two devices that list the same ID share a row that names both, and an ID that is also one of this computer's is listed as this computer's alone. A line below the rows names each device whose sessions could not be listed, and why. The device tells neither a session's directory, account nor context use, so its row lacks them. A session whose provider the device could not name reads `unknown`. With `--json`, only a session on a device has a `device`, and `also_on` lists the other devices that claim the same ID. `data.devices`, absent when no linked device may be used, has an entry for each: its `device`; its `state`, which is `listed`, `connecting`, `unreachable` (with a `reason`) or `needs_update`; and, where the list had no room for all of its sessions, how many it left out as `left_out`. `data.devices_unread` says why, when none of the devices could be read. `--tree` and `--rollup` cover this computer only.
 

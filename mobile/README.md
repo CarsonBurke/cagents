@@ -233,6 +233,9 @@ mise run mobile:install   # build the preview and install it on the connected ph
 mise run mobile:install-debug  # the debuggable build instead
 ```
 
+When changing a library or plugin, [review and update its checksums](../docs/development.md#android-dependency-checksums)
+in the same commit.
+
 Both builds install beside a release build as `dev.cagents.mobile.debug`, and
 either replaces the other, keeping the phone's key and trusted hosts.
 They are signed with this machine's debug key (`~/.android/debug.keystore`,

@@ -11,8 +11,9 @@
 //! other key, and the pointer, counts at once. Where a dialog closed long
 //! after the last key, no Enter, Escape or Space counts at first.
 
-use super::request_card::{Card, refusal};
+use super::request_card::{Card, OpenChoices, refusal, set_out};
 use super::*;
+use crate::chat::subject::Answered;
 use crate::interaction::AnswerKey;
 
 /// How long after a key did something on a card a second press of it is taken
@@ -88,7 +89,7 @@ impl Runtime {
     pub(super) fn waiting_for_keys(&self) -> Option<(&Card, widget::Id)> {
         self.request_cards
             .in_order()
-            .filter(|card| !self.commands.answering(&card.request.id))
+            .filter(|card| card.read().is_some() && !self.commands.answering(&card.request.id))
             .filter_map(|card| {
                 let control = if card.request.kind == chat::RequestKind::Question {
                     view::question_start_id(self.target, &card.request, &self.answers)
@@ -357,6 +358,54 @@ impl Cagents {
         iced::widget::operation::focus(self.card_keyboard_focus(card)).map(cosmic::Action::App)
     }
 
+    /// Shows the other answers `open`, or puts them away.
+    ///
+    /// A key that opens them goes to the first, where the same key pressed
+    /// again does nothing, and one that closes them goes back to what opened
+    /// them. The pointer leaves the keyboard alone, so that no answer has it
+    /// that nobody chose.
+    pub(super) fn show_request_choices(
+        &mut self,
+        target: Target,
+        open: Option<OpenChoices>,
+    ) -> Task<Message> {
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return Task::none();
+        };
+        if runtime.pressed_again() {
+            return Task::none();
+        }
+        let was = runtime.request_cards.open_choices();
+        runtime.request_cards.show_choices(open);
+        let now = runtime.request_cards.open_choices();
+        let Some(OpenChoices { serial, answered }) = now.or(was) else {
+            return Task::none();
+        };
+        let has_keyboard = runtime.request_keyboard(serial).is_some();
+        if !key_moved_keyboard() {
+            return Task::none();
+        }
+        runtime.rest_composer_keys();
+        if !has_keyboard {
+            // Escape from the message box, which keeps it.
+            return Task::none();
+        }
+        let first = now
+            .and_then(|_| runtime.request_cards.made(serial))
+            .and_then(|card| {
+                set_out(&card.request, Some(card))
+                    .into_iter()
+                    .filter_map(|face| face.others)
+                    .find(|(way, _)| *way == answered)
+                    .and_then(|(_, others)| others.first().copied())
+                    .map(|choice| view::card_answer_id(target, serial, &choice.id))
+            });
+        let control = first.unwrap_or_else(|| view::others_id(target, serial, answered));
+        workspace_widget::focus_or(control, card_control_id(target.card, "chat-composer"))
+            .map(cosmic::Action::App)
+            .chain(self.show_keyboard())
+    }
+
     /// Closes the box of a refusal's note. What was written stays for when it
     /// is opened again, and isn't sent until then.
     pub(super) fn close_denial_note(&mut self, target: Target, request: &str) -> Task<Message> {
@@ -390,6 +439,9 @@ impl Cagents {
             runtime.rest_composer_keys();
             return self.handle_chat_ui(Action::ComposerActions(target, false));
         }
+        if runtime.shows_other_answers() {
+            return self.show_request_choices(target, None);
+        }
         if runtime.image_viewer.is_some() {
             runtime.rest_composer_keys();
             return self.handle_chat_ui(Action::CloseImage(images::ViewerHost::Pane(target)));
@@ -402,7 +454,7 @@ impl Cagents {
             return iced::widget::operation::focus(self.card_keyboard_focus(target.card))
                 .map(cosmic::Action::App);
         }
-        if runtime.commands.answering(&card.request.id) {
+        if card.read().is_none() || runtime.commands.answering(&card.request.id) {
             return Task::none();
         }
         if runtime.denial_notes.contains(&card.request.id) {
@@ -451,6 +503,10 @@ impl Cagents {
         let mut answered_from = vec![view::denial_note_id(target, &request.id)];
         if let Some(card) = runtime.request_cards.get(&request.id) {
             answered_from.push(view::card_answer_id(target, card.serial, &action));
+            answered_from.extend(
+                [Answered::Allowed, Answered::Refused]
+                    .map(|answered| view::others_id(target, card.serial, answered)),
+            );
         }
         let command = Command::Answer {
             request_id: request.id.clone(),
@@ -1067,6 +1123,48 @@ mod tests {
             "{:?}",
             chat.sent()
         );
+    }
+
+    /// ACP option IDs are the agent's. A yes called "deny" is never an
+    /// Escape target, nor may a lasting no disappear behind that yes.
+    #[test]
+    fn escape_never_sends_an_allowance_named_deny() {
+        let mut request = approval("one");
+        request.fields.clear();
+        request.actions = vec![
+            chat::Choice {
+                id: "deny".into(),
+                label: "Allow once".into(),
+                description: chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
+            },
+            chat::Choice {
+                id: "never".into(),
+                label: chat::DENY_AND_REMEMBER.into(),
+                description: format!(
+                    "{}. Agent keeps this choice.",
+                    chat::ACP_LASTING_DESCRIPTION
+                ),
+            },
+        ];
+        let subject = request.subject.as_mut().unwrap();
+        subject.allows = Some("deny".into());
+        subject.refuses = None;
+        let mut chat = Chat::asked(&[request]);
+        assert!(chat.runtime().waiting_for_keys().is_none());
+        let card = chat.runtime().request_cards.get("one").unwrap();
+        assert_eq!(set_out(&card.request, Some(card)).len(), 2);
+        chat.does(Action::RefuseRequest(chat.target, card.serial));
+        assert!(chat.sent().is_none());
+    }
+
+    #[test]
+    fn a_change_takes_no_answer_keys_until_it_is_read() {
+        let mut chat = Chat::asked(&[change("one")]);
+        assert!(chat.runtime().waiting_for_keys().is_none());
+        chat.does(Action::RefuseRequest(chat.target, chat.serial("one")));
+        assert!(chat.sent().is_none());
+        chat.runtime_mut().request_cards.read_for_test();
+        assert_eq!(chat.answers(enter(false)), answer("one", chat::DENY));
     }
 
     #[test]
@@ -3017,5 +3115,124 @@ mod tests {
             let (pressed, _) = window.deliver_event(escape(false));
             assert!(stops(&pressed), "twice {twice}: {pressed:?}");
         }
+    }
+
+    /// A request with a wider yes behind its narrowest.
+    fn widened(id: &str) -> chat::Request {
+        let mut request = approval(id);
+        request.actions.push(chat::Choice {
+            id: chat::ALLOW_TOOL_IN_CHAT.into(),
+            label: "Allow in this chat".into(),
+            description: "Allows make in this chat.".into(),
+        });
+        request
+    }
+
+    fn others(chat: &Chat) -> widget::Id {
+        view::others_id(chat.target, chat.serial("one"), Answered::Allowed)
+    }
+
+    fn open(chat: &Chat) -> bool {
+        chat.runtime().request_cards.open_choices().is_some()
+    }
+
+    /// Enter on the chevron goes to the first wider answer, and pressed twice
+    /// it doesn't give it.
+    #[test]
+    fn enter_twice_on_the_chevron_grants_nothing() {
+        let mut chat = Chat::asked(&[widened("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        let chevron = others(&chat);
+        let wider = chat.answer("one", chat::ALLOW_TOOL_IN_CHAT);
+        let (asked, focused) = chat.plays(
+            focus(chevron),
+            [
+                drawn(),
+                keys([enter(false)]),
+                drawn(),
+                keys([enter(false)]),
+                drawn(),
+            ],
+        );
+        assert_eq!(asked, ["RequestChoices", "RequestKeyIgnored"]);
+        assert_eq!(focused, Some(Some(wider)));
+        assert!(open(&chat));
+        assert!(chat.sent().is_none());
+
+        // On its own, the same key gives it.
+        chat.rests_no_more();
+        let (asked, _) = chat.plays(Task::none(), [keys([enter(false)])]);
+        assert_eq!(asked, ["Answer"]);
+    }
+
+    /// The pointer opens the list without putting the keyboard on an answer.
+    #[test]
+    fn a_click_on_the_chevron_chooses_no_answer() {
+        let mut chat = Chat::asked(&[widened("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        drop(chat.app.workspace.resize_viewport(1600.0));
+        let (card, chevron) = (chat.card, others(&chat));
+        let wider = chat.answer("one", chat::ALLOW_TOOL_IN_CHAT);
+        let mut window = Keyboard::new(&mut chat.app);
+        window.click(&chevron);
+        assert_ne!(window.focused(), Some(wider));
+        assert!(chat_runtime(window.app, card).shows_other_answers());
+    }
+
+    /// Escape puts the wider answers away and refuses nothing, from the card
+    /// and from the message box, which keeps the keyboard.
+    #[test]
+    fn escape_puts_the_wider_answers_away_before_it_refuses() {
+        let mut chat = Chat::asked(&[widened("one")]);
+        chat.runtime_mut().request_cards.read_to_end_for_test();
+        let (chevron, composer) = (others(&chat), chat.composer());
+        chat.plays(
+            focus(chevron.clone()),
+            [drawn(), keys([enter(false)]), drawn()],
+        );
+        assert!(open(&chat));
+        let (_, focused) = chat.plays(Task::none(), [keys([escape(false)]), drawn()]);
+        assert!(!open(&chat));
+        assert_eq!(focused, Some(Some(chevron)));
+        assert!(chat.sent().is_none());
+
+        let shown = OpenChoices {
+            serial: chat.serial("one"),
+            answered: Answered::Allowed,
+        };
+        chat.rests_no_more();
+        chat.runtime_mut().request_cards.show_choices(Some(shown));
+        let (asked, focused) = chat.plays(
+            focus(composer.clone()),
+            [drawn(), keys([escape(false)]), drawn()],
+        );
+        assert_eq!(asked, ["RequestChoices"]);
+        assert_eq!(focused, Some(Some(composer)));
+        assert!(!open(&chat));
+        assert!(chat.sent().is_none());
+    }
+
+    /// The wider answers belong to one request: they go as it changes or is
+    /// gone, and another's stay away.
+    #[test]
+    fn the_wider_answers_go_with_their_request() {
+        let mut chat = Chat::asked(&[widened("one")]);
+        let show = |chat: &mut Chat| {
+            let shown = OpenChoices {
+                serial: chat.serial("one"),
+                answered: Answered::Allowed,
+            };
+            chat.does(Action::RequestChoices(chat.target, Some(shown)));
+            assert!(open(chat));
+        };
+        show(&mut chat);
+        let mut changed = widened("one");
+        changed.subject.as_mut().unwrap().literal = "make clean".into();
+        chat.asks(&[changed]);
+        assert!(!open(&chat));
+        chat.rests_no_more();
+        show(&mut chat);
+        chat.asks(&[widened("two")]);
+        assert!(!open(&chat));
     }
 }

@@ -258,7 +258,7 @@ pub(super) fn begin_chat_command(
     // from what became of its delivery key before.
     let tried = std::cell::Cell::new(false);
     use super::super::agent_execution::{
-        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input,
+        admit_answer, admit_chat_input, admit_chat_question, admit_turn_input, answer_widens,
     };
     // Send now hands over messages that wait, and begins a turn with them
     // where none runs.
@@ -267,12 +267,10 @@ pub(super) fn begin_chat_command(
         _ if only_asks => admit_chat_question,
         chat::Command::Answer {
             request_id, action, ..
-        } if chat::declines(action)
-            || chat::plan_approval_mode(action).is_none()
-                && handle
-                    .requests()
-                    .iter()
-                    .any(|request| request.id == *request_id && request.answers_alone(action)) =>
+        } if handle
+            .requests()
+            .iter()
+            .any(|request| request.id == *request_id && !answer_widens(request, action)) =>
         {
             admit_answer
         }

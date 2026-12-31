@@ -76,6 +76,25 @@ class Verdict(unittest.TestCase):
             self.assertEqual(rehearsal.main(["require", "main", "--bundle", BUNDLE]), 2)
             self.assertEqual(rehearsal.main(["require", SHA, "--bundle", "latest"]), 2)
 
+    def test_how_several_commits_stand_is_asked_once(self):
+        verdicts = {SHA: ("SUCCESS", COVERS), OTHER: ("FAILURE", COVERS), "e" * 40: (), "f" * 40:
+                    ("ERROR", f"{rehearsal.GAVE_UP} no disk"),
+                    # People have this version already, and nothing can be said of its update any more.
+                    "9" * 40: ("SUCCESS", COVERS.replace("0.2.23", "0.2.19", 1))}
+        data = answer()
+        data |= {f"c{index}": answer(*verdict)["object"] for index, verdict in enumerate(verdicts.values())}
+        said = io.StringIO()
+        with patch.object(rehearsal, "query", return_value=data) as query, contextlib.redirect_stdout(said):
+            self.assertEqual(rehearsal.main(["standings", *verdicts]), 0)
+        self.assertEqual(query.call_count, 1)
+        self.assertTrue(all(f'c{index}:object(oid:"{sha}")' in query.call_args[0][0] for index, sha in enumerate(verdicts)))
+        rows = [line.split("\t") for line in said.getvalue().splitlines()]
+        self.assertEqual([(sha, standing) for sha, standing, _ in rows],
+                         list(zip(verdicts, ("passed", "failed", "none", "unknown", "unknown"))))
+        self.assertTrue(rows[3][2].endswith(f"ask {'f' * 40}"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rehearsal.main(["standings", SHA, "main"]), 2)
+
     def test_a_verdict_fits_the_length_github_keeps(self):
         covers = f"10.20.300 from 10.20.298 10.20.299 {BUNDLE}"
         self.assertLessEqual(len(covers), 140)

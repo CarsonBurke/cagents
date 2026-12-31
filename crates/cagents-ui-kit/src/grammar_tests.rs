@@ -8,6 +8,8 @@ use two_face::re_exports::syntect::parsing::{
 };
 
 // That crate is no member of the workspace, so its own tests run from here.
+#[path = "../../../vendor/syntect/src/parsing/spaces.rs"]
+mod spaces;
 #[path = "../../../vendor/syntect/src/parsing/spelling.rs"]
 mod spelling;
 
@@ -287,6 +289,67 @@ fn a_pattern_that_takes_long_at_every_place_doesnt_hold_a_line_up() {
         let syntax = syntaxes.find_syntax_by_token("kt").unwrap();
         assert_alike(&syntaxes, syntax, &" ".repeat(200_000));
     });
+}
+
+/// Both a command after indentation and an expression after an operator
+/// have rules that read past the whole run before they can say no.
+#[test]
+fn spaces_before_a_command_or_an_expression_keep_the_same_scopes() {
+    let syntaxes = two_face::syntax::extra_no_newlines();
+    let spaces = " \t".repeat(320);
+    for (token, line) in [
+        ("sh", format!("{spaces}echo ok; {spaces}alias ls=ls")),
+        ("ts", format!("x = {spaces}value;")),
+        ("ts", format!("x = {spaces}fn<number>(1);")),
+    ] {
+        let syntax = syntaxes.find_syntax_by_token(token).unwrap();
+        assert_alike(&syntaxes, syntax, &line);
+    }
+}
+
+/// A miss on one run, then a match. In the last cases the match can
+/// even start in the same run as the miss.
+#[test]
+fn only_a_leading_repeat_can_answer_for_the_rest_of_the_spaces() {
+    for (pattern, text) in [
+        (r"\s+\b(alias)(?![-=\w])", "   echo   alias"),
+        (r"[ \t]*?x(?!y)", "\t  z \tx"),
+        (r"\s*+x", "  z  x"),
+        (r"\s*foo|\s+bar", "  z  bar"),
+        (r"\s*x| y", "  y"),
+        (r"(?=\s*x) x", "  x"),
+        (r"(?<!z)\s*x", "z  x"),
+        (r"(?<![z])\s*x", "z  x"),
+        (r"(?<![z\t])\s*x", "z\t\t  x"),
+        (r"(?:\sY)?\s*x", "  Y x"),
+        (r"(?!\s{2,}x) ", "  x"),
+        (r"\s{1,2}x", "   x"),
+        (r"(?>\s*?) x", "  x"),
+        (r"(\s+)a\1b", "  a b"),
+        (r"(?<spaces>\s+)a\k<spaces>b", "  a b"),
+    ] {
+        let syntaxes = only(&format!(
+            r"%YAML 1.2
+---
+name: Spaces
+scope: source.spaces
+contexts:
+  main:
+    - match: '{pattern}'
+      scope: matched.spaces
+"
+        ));
+        let syntax = syntaxes.find_syntax_by_name("Spaces").unwrap();
+        // Exercise the long-line path, including on a line with Unicode.
+        for padding in ["a", "é"] {
+            let line = format!("{}:{text}", padding.repeat(520));
+            assert_alike(&syntaxes, syntax, &line);
+            assert!(
+                !starts_of("matched.spaces", &[&line], &syntaxes, "Spaces")[0].is_empty(),
+                "{pattern:?} did not match {text:?}"
+            );
+        }
+    }
 }
 
 /// Two contexts of the JavaScript grammar hand the place before such a comment

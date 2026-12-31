@@ -114,6 +114,9 @@ class GitHub(unittest.TestCase):
             self.assertRegex(headers["Content-Range"], rf"^bytes {wanted[0]}-[0-9]/10$")
         self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces", Range="bytes=10-12")[0], 416)
         self.assertEqual(self.github.bytes, 18)
+        self.assertTrue(self.github.served("v0.2.4", "pieces"))
+        self.assertFalse(self.github.served("v0.2.3", "pieces"))
+        self.assertFalse(self.github.served("v0.2.4", "release-metadata-2.json"))
 
     def test_nothing_else_is_there(self):
         releases = "/CarsonBurke/cagents/releases"
@@ -597,6 +600,27 @@ class Others(unittest.TestCase):
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
         self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
 
+    def test_each_provider_needs_a_turn_in_hand_on_each_leg(self):
+        run = FakeProof()
+        run.others = proof.OtherChats(run, ["codex", "omp"], 2)
+        run.to_work = 5
+        for leg in (1, 2):
+            run.held = {"chat-1": f"claude-{leg}"}
+            run.others.held = {name: f"{leg}-{name}" for name in run.others.chats}
+            for token in (*run.held.values(), *run.others.held.values()):
+                run.note(1.0, token, "prompt_start")
+            run.note(2.0, f"{leg}-codex-1", "prompt_done")
+            if leg == 2:
+                run.note(2.0, "2-codex-2", "prompt_done")
+            report = {"leg": leg}
+            proof.Proof.service_ended(run, report, time.monotonic())
+            self.assertEqual(report["turns_in_hand"], 4 if leg == 1 else 3)
+            if leg == 1:
+                self.assertEqual(run.failures, [])
+        failure, = run.failures
+        self.assertEqual(failure[0], "nothing_at_work")
+        self.assertIn("codex", failure[1])
+
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()
         others = proof.OtherChats(run, ["muse"], 1)
@@ -1065,6 +1089,64 @@ class Installed(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "lists no chat"):
             proof.chat_to_open(seen)
 
+    def test_a_release_with_bot_channels_still_opens_the_channel(self):
+        run = object.__new__(proof.InstalledProof)
+        run.version = "0.2.24"
+        run.seen = lambda: {"t1": "Work of bot-1 · idle"}
+        pressed = []
+        run.rehearse = lambda *args: pressed.append(args)
+        run.windows = SimpleNamespace(wait_for=lambda met, what, _: self.assertTrue(met(["Work of bot-1"]), what))
+        self.assertEqual(run.open_chat(proof.BOT), proof.BOT)
+        self.assertEqual(pressed, [("drive", "click", "--stale-ok", "t1")])
+
+    def test_the_bot_is_opened_in_its_own_place_and_projects_return(self):
+        more = "5 more bots, 1 needs a look, switch sidebar to Bots"
+        back = "Back to Projects"
+        row = "Work of bot-1 · ~/proj · Finished"
+        other = "Work of bot-10 · ~/proj · Finished"
+        pane = "Chat pane Work of bot-1, ~/proj, focused, Claude Code"
+
+        def open_from(sidebar, *, listed=True, opened=pane, focused=None):
+            run = object.__new__(proof.InstalledProof)
+            run.version = "0.2.25"
+            clicks, tabs = [], [focused] if focused else []
+            run.windows = SimpleNamespace(wait_for=lambda met, what, _: self.assertTrue(
+                met(["Work of bot-1 — cagents"]) and not met(["Work of bot-10 — cagents"]), what))
+
+            def named():
+                return [{"text": text, "role": "button", "x": 10, "y": 20 * n, "width": 8, "height": 10}
+                        for n, text in enumerate(["New tab", *sidebar, *tabs])]
+
+            def drive(verb, at):
+                if verb == "hover":
+                    return
+                self.assertEqual(verb, "click")
+                text = next(c["text"] for c in named() if at == f"14,{c['y'] + 5}")
+                clicks.append(text)
+                if text == more:
+                    sidebar[:] = [back, other] + ([row] if listed else [])
+                elif text == row:
+                    tabs[:] = [opened]
+                elif text == back:
+                    sidebar[:] = ["Open channel Initial check for chat-1"]
+                else:
+                    self.fail(f"the wrong control was pressed: {text}")
+
+            run.named, run.drive = named, drive
+            with patch.object(proof.app, "until", twice):
+                self.assertEqual(run.open_chat(proof.BOT), proof.BOT)
+            return clicks
+
+        self.assertEqual(open_from([more]), [more, row, back])
+        self.assertEqual(open_from([row, more]), [row])
+        self.assertEqual(open_from([back, other, row]), [row, back])
+        self.assertEqual(open_from([row, more], focused=pane), [])
+        with self.assertRaisesRegex(RuntimeError, "0 controls"):
+            open_from([more], listed=False)
+        for wrong in (pane.replace("focused", "not focused"), pane.replace("bot-1", "bot-10"), "Bots pane Work of bot-1"):
+            with self.assertRaisesRegex(RuntimeError, "window shows no"):
+                open_from([row], opened=wrong)
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
@@ -1108,6 +1190,129 @@ class Installed(unittest.TestCase):
         windows.start()
         windows.join(timeout=5.0)
         self.assertIsInstance(windows.error, OSError)
+
+
+class WaitingBot(unittest.TestCase):
+    """The headless run that asks permission before the first switch."""
+
+    def setUp(self):
+        proof_run = object.__new__(proof.InstalledProof)
+        proof_run.launches_besides = 0
+        proof_run.next_token = lambda _: "T"
+        proof_run.answered_approvals = []
+        proof_run.pending_approvals = {"other": {"kind": "Question"}}
+        proof_run.record_failure = lambda *args, **kw: self.fail(str(args))
+        self.enabled = True
+        self.definition = {"agent": {"permission_mode": None}, "prompt": "Check tests"}
+        self.run_row = {"id": "run", "state": "waiting", "agent": "owner", "run": "execution"}
+        self.events = ["sched_start", "approval_asked"]
+        self.answers = []
+        self.firings = [self.run_row]
+
+        def create(name, prompt, **options):
+            self.assertIsNone(options["permission_mode"])
+            self.assertIn("[torture-sched: T approve=bash]", prompt)
+            return 0, {"data": {"automation": {"id": "bot", "revision": 3}}}, "", ""
+
+        def cli(command, action, target, *args, **kw):
+            if command == "agent":
+                self.assertEqual(target, "owner")
+                if action == "answer":
+                    self.assertEqual(args, ("opaque", "one-time"))
+                    self.answers.append(args)
+                    if len(self.answers) == 2:
+                        error = {"kind": "protocol", "message": "No pending request opaque",
+                                 "details": {"code": "invalid_request", "retryable": False}}
+                        return 1, None, "", json.dumps({"ok": False, "error": error})
+                    self.events.extend(["approval_answered", "sched_done"])
+                    self.run_row.update(state="succeeded")
+                    return 0, {"ok": True}, "", ""
+                self.assertEqual(action, "requests")
+                data = {"requests": [{"id": "other", "kind": "Command"},
+                                     {"id": "opaque", "kind": "Command", "subject": {"allows": "one-time"},
+                                      "command": "echo T"}]}
+            else:
+                self.assertEqual((command, target), ("automation", "bot"))
+                data = {"show": {"automation": {"id": "bot", "enabled": self.enabled,
+                                                "definition": self.definition, "execution_revision": 7}},
+                        "enable": {}, "history": {"history": {"firings": self.firings}},
+                        "run-now": {"firing": {"id": "run"}}}[action]
+            return 0, {"data": data}, "", ""
+
+        proof_run.create_automation = create
+        proof_run.cli = cli
+        proof_run.whole_ledger = lambda: [{"event": event, "token": "T"} for event in self.events]
+        self.bot = proof.WaitingBot(proof_run)
+        polling = patch.object(proof, "comes_true", lambda met, seconds: met() or met())
+        polling.start()
+        self.addCleanup(polling.stop)
+        self.bot.seed()
+
+    def test_same_run_once_even_with_new_settings_and_opaque_request_id(self):
+        self.definition = {**self.definition, "new_field": "default"}
+        self.bot.finish()
+        self.bot.verify()
+        self.assertEqual(self.bot.proof.launches_besides, 1)
+        self.assertEqual(len(self.answers), 2)  # the second must be refused
+        self.assertEqual(len(self.bot.proof.answered_approvals), 1)
+        self.assertIn("other", self.bot.proof.pending_approvals)
+        self.events.append("sched_done")
+        with self.assertRaisesRegex(RuntimeError, "provider"):
+            self.bot.verify()
+
+    def test_an_ended_run_is_acceptable_only_if_the_bot_stays_on(self):
+        self.run_row.update(state="interrupted")
+        self.bot.finish()
+        self.bot.verify()
+        self.assertFalse(self.answers)
+        self.enabled = False
+        with self.assertRaisesRegex(RuntimeError, "turned.*off"):
+            self.bot.verify()
+
+    def test_it_waits_at_the_first_switch_after_preparation_and_never_starts_a_second_run(self):
+        run = self.bot.proof
+        with patch.object(proof.Proof, "hold_turns"), patch.object(proof, "WaitingBot") as waiting:
+            run.hold_turns(1)
+            waiting.assert_not_called()
+            run.bot = {"id": "the continuing bot"}
+            run.hold_turns(1)
+            run.hold_turns(2)
+            waiting.assert_called_once_with(run)
+            waiting.return_value.seed.assert_called_once_with()
+
+    def test_the_same_agent_and_execution_must_stay_through_restart(self):
+        self.bot.finish()
+        for field, different in (("agent", None), ("run", "another")):
+            with self.subTest(field=field), patch.dict(self.run_row, {field: different}):
+                with self.assertRaisesRegex(RuntimeError, "agent or execution changed"):
+                    self.bot.verify()
+
+    def test_an_unanswered_command_cannot_succeed(self):
+        self.run_row.update(state="succeeded")
+        with self.assertRaisesRegex(RuntimeError, "without approval"):
+            self.bot.finish()
+
+    def test_a_changed_rule_or_a_second_run_fails(self):
+        old = self.definition
+        self.definition = {"agent": {"permission_mode": "bypassPermissions"}, "prompt": "Check tests"}
+        with self.assertRaisesRegex(RuntimeError, "settings"):
+            self.bot.finish()
+        self.definition = old
+        self.firings.append({"id": "extra"})
+        with self.assertRaisesRegex(RuntimeError, "original run"):
+            self.bot.finish()
+
+    def test_no_scheduled_runs_around_the_end_of_the_year(self):
+        for month in range(1, 13):
+            with patch.object(proof.time, "gmtime", return_value=SimpleNamespace(tm_mon=month)):
+                scheduled = int(proof.manual_schedule().split()[3])
+            self.assertIn(scheduled, range(1, 13))
+            self.assertNotIn(scheduled, (month, month % 12 + 1))
+
+    def test_cannot_leave_a_release_pending(self):
+        self.run_row.update(state="interrupted", release_pending=True)
+        with self.assertRaisesRegex(RuntimeError, "did not settle"):
+            self.bot.finish()
 
 
 class Bot(unittest.TestCase):
@@ -1306,9 +1511,48 @@ class Restart(unittest.TestCase):
         self.assertIn("conversation codex-1", detail)
 
     def test_a_new_terminal_has_to_work_after_it(self):
-        for command in ("spawn", "write", "wait"):
+        for command in ("spawn", "write", "wait", "close"):
             with self.subTest(fails=command):
                 self.assertEqual([kind for kind, _ in self.restarted(no_terminal=command)], ["no_new_terminal"])
+
+    def test_a_new_terminal_claimed_during_close_must_still_answer_and_close(self):
+        changed = "Saved terminal ownership changed before close; no cleanup was started"
+
+        def check(*, message=changed, code="terminal_unavailable", retryable=True, fail_at=None,
+                  malformed=False, desktop=True):
+            error = {"kind": "protocol", "message": message, "details": {"code": code, "retryable": retryable}}
+            stderr = "connection closed" if malformed else json.dumps({"ok": False, "error": error})
+            run = object.__new__(proof.InstalledProof)
+            calls, failures = [], []
+
+            def cli(kind, command, *args, check=True, **_):
+                self.assertEqual(kind, "terminal")
+                calls.append((command, *args))
+                if command == "spawn":
+                    return 0, {"data": {"terminal": {"session": {"id": "t"}}}}, "", ""
+                if len(calls) == 4:
+                    self.assertFalse(check)
+                    return 1, None, "", stderr
+                self.assertTrue(check)
+                if command == fail_at and len(calls) > 4:
+                    raise RuntimeError(f"second {command} failed")
+                return 0, {}, "", ""
+
+            run.project, run.cli, run.has_desktop = Path("/work"), cli, desktop
+            run.record_failure = lambda kind, *_: failures.append(kind)
+            run.verify_new_terminal()
+            return calls[3:], failures, run.terminal_close_retried
+
+        close = ("close", "t")
+        again = [close, ("write", "t", "after refusal\n"), ("wait", "t", "--text", "got after refusal"), close]
+        self.assertEqual(check(), (again, [], True))
+        for index in (1, 2, 3):
+            with self.subTest(failure=again[index][0]):
+                self.assertEqual(check(fail_at=again[index][0]), (again[:index + 1], ["no_new_terminal"], index == 3))
+        for other in ({"message": "cleanup remains unconfirmed"}, {"retryable": False},
+                      {"code": "internal"}, {"malformed": True}, {"desktop": False}):
+            with self.subTest(reply=other):
+                self.assertEqual(check(**other), ([close], ["no_new_terminal"], False))
 
     def test_it_needs_an_installed_release(self):
         with patch.object(proof.torture, "check_caller_authority"), patch("sys.stderr"), \

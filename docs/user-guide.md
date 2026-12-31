@@ -1692,7 +1692,7 @@ channel you came from is as you left it. Choose the bot again to go to its lates
 chat.
 
 To make one, choose **+** above the list, say what the agent should do, when, and
-in which project or worktree, then choose **Save and enable**, or **Save** to leave it paused. With
+in which project or worktree, then choose **Save and turn on**, or **Save** to leave it off. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1704,7 +1704,7 @@ Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
 and the run's page names it. The form shows what the command says now. Only the instructions come from the command: the
 agent, its account and its permissions are the automation's own, so editing the
-command never lets the automation do more. **Enable** and **Run now** agree to
+command never lets the automation do more. Turning it on and **Run now** agree to
 the command as the page shows it: if it was changed since, nothing starts until
 you have read what it says now. That also goes for a run you started that is
 still waiting to begin. An answer to what a command asks counts only for
@@ -1738,19 +1738,20 @@ keeps the account it is on. Choose an account to keep every run on it. A line
 under the account says so where runs may still move, as they can for automations
 saved by an older cagents; choose the account again there to keep every run on it.
 
-A new automation starts with **Save and enable**, or stays paused with **Save**.
-Saving a change to one that is on leaves it on, and one that is paused stays paused
-unless you choose **Save and enable**. When it is saved but can't be turned on, its
+A new automation starts with **Save and turn on**, or stays off with **Save**.
+Saving a change to one that is on leaves it on, and one that is off stays off
+unless you choose **Save and turn on**. When it is saved but can't be turned on, its
 page says why. If another folder is now where it works, the form says so before it
 saves a change to what it runs. If one that is on follows a saved command whose text
-couldn't be read, the form says that saving will pause it.
+couldn't be read, the form says that saving will turn it off.
 
 **Model** lists what the agent offers on its account, as a chat does. To use one that
 isn't listed, choose **Another model…** and type its ID.
 
-A paused automation's page shows what it will do and with which settings, and
-**Enable** or **Run now** there starts it at once. **Duplicate** and **Remove…** are in
-the **⋯** menu beside them. **Duplicate** opens the new bot form filled in from this
+The switch at the top of an automation's page turns it on and off. While it is off, the
+page says above its settings what turning it on lets it do. The play button beside it
+runs it now, unless only something in cagents starts it, such as a permission prompt.
+**Open chat**, **Pin**, **Duplicate** and **Remove…** are in the **⋯** menu. **Duplicate** opens the new bot form filled in from this
 one, under a name of its own, and makes nothing until you save.
 
 To give bots to someone, press **Export** at the top of the bot list and choose a
@@ -1762,21 +1763,23 @@ before you share it.
 **Import** beside it reads such a file and shows, for each bot in it, what starts it,
 every command it would run, what its agent may do, and the project it goes in. Clear
 the ones you don't want, and choose a project where none of yours matches. They are
-added paused; read what each would run before you enable it, above all if someone
+added turned off; read what each would run before you turn it on, above all if someone
 else wrote the file. [Share automations as a
 file](#share-automations-as-a-file) says how projects and saved commands are matched.
 
-Right-click a bot in the sidebar for the same actions, and to pin it. **Enable**
-and **Run now** there, and **Paused** at the end of its row, start it at once if
-you enabled it before and it hasn't been changed since. Otherwise its page opens,
-for you to read and press **Enable** there; one that follows a saved command always
-opens. **Enable** in a bot's inspector starts it at once, except for one that follows a
-saved command. The search button above the list finds a name, a folder, what starts a
+Right-click a bot in the sidebar for the same actions, and to pin it. **Turn on**
+and **Run now** there, and **Off** or **Paused** at the end of its row, start it at once if
+it does what it did when you last saved it or turned it on. If an agent, the command
+line or another device changed that since, its page opens for you to read and turn it
+on there. The same goes for a saved command it follows. A window that hasn't seen you save or
+turn on the bot goes by the bot's history instead, which counts the command line and your
+other devices as you. The switch in the inspector beside a bot's chat does the same, with what turning it on
+allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
-`cagents automation list` and `show`. Once that is seen to, **Enable** carries on.
+`cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
 
 ### Where an automation's runs appear
 
@@ -1799,7 +1802,7 @@ Closing the tab while the run waits only puts the tab away; **End chat** ends it
 
 ### When runs start, wait or are skipped
 
-Enabled automations run with every window closed, but only while the computer is
+Automations that are on run with every window closed, but only while the computer is
 on and cagents' background service is running: see
 [Starting at boot](daemon.md#starting-at-boot). When it starts, it makes up for a
 run it missed in the last 15 minutes and skips older ones. An automation has one
@@ -1815,9 +1818,16 @@ as ever, and the status bar says that a run was skipped, with **See why** to the
 bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
-outside the agent's permissions. Each time it exits with zero, a run starts and is
+outside the agent's permissions. Time asleep counts toward the interval. If a
+check comes due while the computer sleeps, cagents checks once after it wakes,
+usually within a minute. When the command exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
+
+If a run can't start yet, the bot holds the output and waits before checking
+that command again. Choose **Discard what it found** to give up this item.
+The command keeps checking at its usual interval. Until a successful check
+prints something different, the bot ignores that output, even after a restart.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
@@ -1862,13 +1872,13 @@ long, fails and pauses the automation.
 
 If the automation's folder or account is gone, the run fails without a new agent or
 channel, and the automation pauses until you fix it. After a folder was moved or
-deleted, choose where it runs under **Edit** and save it before you enable it.
+deleted, choose where it runs under **Edit** and save it before you turn it on.
 
 An automation runs only in the folder it was saved with. If a different folder is at
 that path, or a restart leaves cagents unable to tell that it is the same one, the
 automation pauses and its page says which. If the folder there is the right one,
 press **Use this folder and resume**. If it was paused for another reason, such as
-by you, press **Enable**: the button there is **Use this folder**, which leaves it
+by you, turn it on at the top: the button there is **Use this folder**, which leaves it
 paused. An automation that answers permission prompts stays on, but its runs fail
 until you press **Use this folder**. Agents can't confirm a folder.
 
@@ -1886,11 +1896,11 @@ resuming the automation doesn't bring it back. A run that is working goes on, bu
 something stops it before it is done, it ends there instead of waiting, even if you
 have resumed the automation by then. A run you start with
 **Run now** while the automation is paused still goes on after its wait,
-also when you enable the automation meanwhile.
+also when you turn the automation on meanwhile.
 
 If the waiting run was cut off in the middle of its work, such as by a restart, it
 may have left something half done. Pausing the automation then ends that run with an
-uncertain outcome, and the automation can't be enabled again until you have ended
+uncertain outcome, and the automation can't be turned on again until you have ended
 the run's agent. One that answers permission prompts, or works through the steward
 queue, can.
 
@@ -1934,8 +1944,8 @@ A fork of the chat is always yours, and the automation goes on in the original.
 If the chat's agent crashes in the middle of a run, that run fails, its prompt
 isn't sent again, and the automation stays on. The next run opens the same chat
 again in the same way. After two such runs in a row the automation pauses, since
-the chat itself may be what makes its agent crash. End that chat, then enable the
-automation again: its next run starts a new chat.
+the chat itself may be what makes its agent crash. End that chat, then turn the
+automation on again: its next run starts a new chat.
 
 Subagents that a run with a chat of its own leaves at work when it ends may go on for
 up to six hours. Until they are done, the run says that its subagents are still at
@@ -2018,7 +2028,10 @@ paused copy.
 
 #### Change what starts a bot
 
-A bot can have several triggers, of any kinds: up to 17, counting the first.
+A bot can have several triggers, of any kinds: up to 17, counting the first. Its page
+lists them. Add one there on a schedule, when a command succeeds, or when a script
+starts it, and remove any but the last. In a terminal you can add every kind, and
+change one:
 
 ```sh
 cagents bot triggers BOT_ID
@@ -2032,8 +2045,10 @@ shows a trigger of each kind to write in the file. This works for the bots that 
 with cagents too, and an update of cagents leaves the triggers you gave them alone.
 
 Changing one leaves the others as they are: each keeps its ID, is due when it was
-due, and still waits for what it waited for. The bot is then paused until you enable
-it. A run under way goes on; one that hasn't begun is called off. A bot's only trigger
+due, and still waits for what it waited for. Editing triggers in a terminal turns the bot
+off. On the bot’s page, a bot that is on stays on, so a command you add there can
+run right away, outside the agent’s permissions. A run under way goes on; one that
+hasn't begun is called off. A bot's only trigger
 can't be removed: edit it, or pause the bot.
 
 Each run is told only what the trigger that started it found, and `cagents bot run`
@@ -2060,7 +2075,7 @@ someone. If one can't be exported, the others are, and `export` says which it wa
 and exits 4.
 
 `import` adds every automation in the file, paused, and shows all that each would
-run. Read that before you enable one, above all if someone else wrote the file.
+run. Read that before you turn one on, above all if someone else wrote the file.
 Each automation works in the open project that has its Git remote, or else in the
 only open project of its name. If there is none, nothing is imported, and
 `--project FOLDER` chooses a folder. With it, only a Git remote decides that an
@@ -2091,7 +2106,7 @@ notification, unless you turned those off. **Review request** opens **Approve
 scheduled work?** with the prompt, schedule, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
 the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and enable** creates the automation; **Decline** creates nothing. The agent
+**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
 is told which you chose.
 
 You can also answer from a terminal:
@@ -2183,9 +2198,10 @@ you are notified of the first failure only. Each decision appears in the chat's
 transcript, such as "Allowed by Permission reviewer: …", or "Permission reviewer
 couldn't decide this: …" when its runs failed or its answer couldn't be given, and under
 **Decisions** on the automation's page, where selecting one opens its chat. Runs that
-decided nothing, such as failed ones, are under **Unfinished runs**; **Run history** has
-them all. **Run now** has it answer what is waiting, including prompts it left for you
-or that waited before you turned it on. A waiting prompt says whether an automation will
+decided nothing, such as failed ones, are under **Runs**; **Run history** has
+them all. On the bot’s page, choose **⋯** then **Answer waiting prompts** to have it
+answer prompts it left for you or that waited before you turned it on. In a terminal,
+use `cagents automation run-now`. A waiting prompt says whether an automation will
 decide it or has left it for you, and offers **Turn off for this chat**, which also
 holds when you resume it; when no prompt is waiting, use
 `cagents automation session SESSION_ID off` (or `on`). Only you can change these
@@ -2218,7 +2234,7 @@ Each merge starts an automation once, and only one from after you turned it on
 counts. A merge that arrives while its last run is still going waits for that run to
 finish. With no window open, a run may start up to about ten minutes after the
 merge. If the automation stops by itself, for example because its account was
-removed, it catches up once you enable it again. The merge it stopped at is tried
+removed, it catches up once you turn it on again. The merge it stopped at is tried
 again only if nothing had been sent for it and its first command wasn't cut off. If
 you pause the automation yourself, or move one that counts only its own project's
 merges to another project, merges meanwhile don't count. A merge whose run couldn't
@@ -2308,11 +2324,13 @@ Codex, which has to be installed and signed in.
   files worth keeping, such as `.env`. It runs read-only on Codex, in any project in
   your sidebar, also with no window open.
 
-A built-in you haven't edited is improved by later versions of cagents. Once you
-edit anything but its triggers, its account, where its runs are shown or its reuse
-time, it stays as you left it; its page notes when a newer default exists, and **Restore default…** in its **⋯**
-menu opens the editor with the default filled in and those three kept, to review and
-save. Saving it removes the triggers you added. A removed built-in isn't added back on its own: the Automations list offers
+A built-in you haven't edited is improved by later versions of cagents, also with
+another account, reuse time or place to show its runs. So is one with other triggers,
+unless the new version lets its agent do more. Edit anything else and it stays as you
+left it. Its page notes when a newer default exists, and **Restore default…** in its
+**⋯** menu opens the editor with the default filled in, to review and save. That keeps
+the account, the reuse time and where its runs are shown, and removes the triggers you
+added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.
@@ -2479,7 +2497,8 @@ hold credentials. cagents doesn't delete it.
 and requests for attention. Alerts are suppressed while their pane is focused,
 unless **Also for the chat I’m looking at** is enabled; a pane the pointer only rests on
 does not count as focused. By default, they name the agent and
-folder without copying prompts or output. **Show what was said** optionally
+folder, and whether it has a question, a plan or an approval for you, without
+copying prompts or output. **Show what was said** optionally
 adds bounded message context. **Send**, beside **Test notification**, reports
 whether cagents could send it to your desktop (on macOS it is handed to Script
 Editor, which does not report if System Settings hid it); your desktop's
@@ -2533,6 +2552,9 @@ the moment an alert is sent can lose or repeat it.
 - **Wrap long lines** is off by default. Markdown and plain text wrap anyway unless
   you turn off **Wrap Markdown and text**. Editor and terminal text default to 14
   logical pixels; a terminal font size you already saved is kept.
+- Lines longer than 2,048 bytes stay editable in plain text. The editor skips
+  syntax coloring on those lines, so a comment or code block that starts or
+  ends there can also affect how the next lines look.
 - Editor settings can override the terminal font family and size. **Ctrl+=**,
   **Ctrl+-**, and **Ctrl+0** zoom or reset the focused editor, diff, or terminal.
 

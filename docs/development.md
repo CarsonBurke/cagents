@@ -1,6 +1,7 @@
 # Development
 
 - [Tasks](#tasks)
+- [Android dependency checksums](#android-dependency-checksums)
 - [Prerequisites](#prerequisites)
 - [Feature boundaries](#feature-boundaries)
 - [Development runner](#development-runner)
@@ -150,6 +151,46 @@ The scripts remain the lower-level entry points, documented in the sections
 below, for options a task does not forward, other build profiles, and callers
 that cannot run mise: GitHub CI, `scripts/native-evidence` sessions, and the
 build host's slots.
+
+## Android dependency checksums
+
+Gradle checks the SHA-256 of Android libraries, plugins and their metadata
+against [the reviewed list](../mobile/gradle/verification-metadata.xml).
+This covers the native libraries in RaTeX's AAR. The [Gradle wrapper](../mobile/gradle/wrapper/gradle-wrapper.properties)
+checks its own distribution separately.
+
+When changing a dependency, update the version in
+[`libs.versions.toml`](../mobile/gradle/libs.versions.toml) or the plugin
+declaration. From the repository root, have Gradle propose checksums on the
+build host and bring the file back for review.
+
+```sh
+scripts/gradle-remote --fetch gradle/verification-metadata.xml -- \
+  --write-verification-metadata sha256 help
+git diff -- mobile/gradle/verification-metadata.xml
+```
+
+[Gradle records what it resolves](https://docs.gradle.org/current/userguide/securing_dependencies.html)
+and keeps earlier entries. Check each new artifact against the publisher's
+checksums or an independently obtained copy. Investigate any changed checksum
+for an existing version before trusting it. Remove entries for versions no
+longer used. When upgrading the Android Gradle plugin, check the AAPT2 POM,
+Linux, macOS and Windows JARs and their published SHA-256 files in
+[Google's Maven repository](https://maven.google.com/web/index.html#com.android.tools.build:aapt2).
+Gradle's `help` task misses these, and a Linux build uses only the Linux one.
+
+Run the tests and build each variant with verification on.
+
+```sh
+scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTest \
+  :androidApp:assembleDebug :androidApp:assemblePreview :androidApp:assembleRelease
+```
+
+If a task resolves an additional artifact, verify its source, repeat the
+first command with that task in place of `help`, and review the diff again.
+Commit the reviewed file with the dependency change. The
+[release packager](releasing.md#build-and-attach-the-apks) uses the file
+from the commit being packaged.
 
 ## Prerequisites
 
@@ -4597,10 +4638,10 @@ Claude chat's whole transcript with what it was sent. Run it on fw16 from a plai
 # Between directories that hold a matched cagents and cagentsd:
 scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
 
-# A release that updates itself from a feed (see scripts/release feed), and goes back:
-scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+# Update from a feed (see scripts/release feed) and go back with Codex at work on both legs:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back --providers codex
 
-# The same, with a restart of everything in the end, as a release is rehearsed:
+# Rehearse a release by updating through the app, then restarting everything:
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app --restart --providers codex
 ```
 
@@ -4622,6 +4663,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
+- Each provider named in `--providers` needs at least one turn in progress at every
+  switch. Increase `--hold` if its turns end too soon. For a round trip with Codex
+  use 0.2.23 or newer on both sides. Earlier versions cannot take over a running
+  Codex chat on the way back.
 - `--rounds N` walks the route again, for many switches in a row.
 - `--flushes` counts what the service flushes to disk during a switch with `--way
   update` (not `msync`), and how often it looks through all processes, with `strace`.
@@ -4657,7 +4702,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `--windows`, a bot that goes on in one chat also runs before the update, after it and
   after the restart, with its chat in view: the pane must follow it, and all its runs must
   be in one conversation. Releases up to 0.2.19 give a bot's chat away once a window
-  shows it, so under those it isn't opened.
+  shows it, so under those it isn't opened. A second bot waits for permission to run
+  a command during the update. Its run must end or let the user approve that same
+  command once. The bot must stay enabled with its settings intact through restart.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4697,8 +4744,12 @@ scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
 scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
-The second line updates one published release to the one GitHub offers everybody, with
-its real signatures. Every computer then downloads what changed, some 100 MB.
+With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
+from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
+file list through its proxy, even with a rehearsal build. The report's `github_bytes`
+lists how much each computer fetched that way.
+With `--published` every computer contacts GitHub and downloads what changed in
+the release offered to everybody, some 100 MB.
 
 ## Troubleshooting
 

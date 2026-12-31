@@ -140,9 +140,7 @@ internal fun atomsOf(text: String, lines: Boolean = true): AtomText? {
                         dollar = !dollar
                         at++
                     }
-                    // A closing dollar sign straight before a digit is a price, as in "$5-$10",
-                    // and one straight before a letter a variable, as in "$PATH:$HOME".
-                    !display && text.getOrNull(end + 1)?.isLetterOrDigit() == true -> {
+                    !display && priceOrVariable(text, at, end) -> {
                         out.append(c)
                         spent = end
                         at++
@@ -177,6 +175,20 @@ internal fun atomsOf(text: String, lines: Boolean = true): AtomText? {
         }
     }
     return AtomText(out.toString(), atoms)
+}
+
+// A brace or parenthesis begins another shell expansion, except for a
+// single-letter function followed by its argument, as in "$f$(x)".
+private fun priceOrVariable(text: String, start: Int, end: Int): Boolean {
+    return when (val next = text.getOrNull(end + 1)) {
+        null -> false
+        '{', '_' -> true
+        '(' -> {
+            val first = text.codePointAt(start + 1)
+            !Character.isLetter(first) || start + 1 + Character.charCount(first) != end
+        }
+        else -> next.isLetterOrDigit()
+    }
 }
 
 /** Where the math a dollar sign at [at] opens closes, or null when it opens none. */

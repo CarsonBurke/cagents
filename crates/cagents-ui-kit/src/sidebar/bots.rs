@@ -108,9 +108,9 @@ fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, Sideba
     match (bot.end, bot_rail_badges(bot).news) {
         (Some(End::WaitsForInput), _) => Some(says("Waiting", design::warning_text)),
         (Some(End::Failed), _) => Some(says("Failed", design::destructive_text)),
-        (Some(End::Paused), None) => Some(paused(bot, modal_open)),
-        (Some(End::Paused), Some(news)) => Some(
-            widget::row::with_children(vec![news_mark(news), paused(bot, modal_open)])
+        (Some(end @ (End::Paused | End::Off)), None) => Some(paused(bot, end, modal_open)),
+        (Some(end @ (End::Paused | End::Off)), Some(news)) => Some(
+            widget::row::with_children(vec![news_mark(news), paused(bot, end, modal_open)])
                 .spacing(space::XXS)
                 .align_y(Alignment::Center)
                 .into(),
@@ -136,20 +136,25 @@ fn paused_focus_id(id: uuid::Uuid) -> Id {
     entity_id("bot.paused", id)
 }
 
-/// What says a bot is paused, and turns it on.
-fn paused(bot: &SidebarBot, modal_open: bool) -> Element<'static, SidebarAction> {
+/// What says a bot is off, and turns it on.
+fn paused(bot: &SidebarBot, end: End, modal_open: bool) -> Element<'static, SidebarAction> {
     let refused = bot.offers.enable_refused();
     let enable = SidebarAction::Bots(BotsAction::Do {
         id: bot.id,
         revision: bot.revision,
         action: BotAction::Enable,
     });
+    let label = end.off_label().unwrap_or_default();
     let button = button::custom(
-        widget::container(design::caption("Paused"))
+        widget::container(design::caption(label))
             .class(design::transparent())
             .center_y(Length::Fill),
     )
-    .name(format!("Paused. Enable {}", bot.name))
+    .name(format!(
+        "{label}. {} {}",
+        BotAction::Enable.label(),
+        bot.name
+    ))
     .id(paused_focus_id(bot.id))
     .class(crate::ui_controls::button::secondary_class())
     .padding([0.0, space::XS])
@@ -377,7 +382,7 @@ fn bot_row(
         )
     };
     let badges = bot_rail_badges(bot);
-    let muted = bot.end == Some(End::Paused) && badges.news.is_none();
+    let muted = bot.end.is_some_and(|end| end.off_label().is_some()) && badges.news.is_none();
     let tip = bot_tooltip(bot);
     if compact {
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);

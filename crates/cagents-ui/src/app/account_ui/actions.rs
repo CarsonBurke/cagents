@@ -572,12 +572,14 @@ impl Cagents {
         })
     }
 
-    /// Computes the forecasts again on the blocking pool, while the pane or
-    /// a popover shows them: the figures may have moved, the history file
-    /// may have grown, and a reading ages into staleness by itself.
-    pub(super) fn refresh_forecasts(&mut self) -> Task<Message> {
-        let shown =
-            self.utility_card(&CardKind::Accounts).is_some() || self.accounts_popup_is_open();
+    /// Computes the forecasts again on the blocking pool, while the pane, a
+    /// popover or a composer's account choice shows them: the figures may
+    /// have moved, the history file may have grown, and a reading ages into
+    /// staleness by itself.
+    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
+        let shown = self.utility_card(&CardKind::Accounts).is_some()
+            || self.accounts_popup_is_open()
+            || self.chat_account_choice_is_open();
         if !shown {
             return Task::none();
         }
@@ -2094,6 +2096,14 @@ impl Cagents {
                 self.account_ui.popover_bar_choices = !self.account_ui.popover_bar_choices;
                 Task::none()
             }
+            Action::OpenAddMenu => {
+                // Keep the Quick Chat draft, but uncover the Accounts toolbar.
+                let open = self.leave_quick_chat_for(Self::open_accounts_at_top);
+                if self.account_ui.can_add_account() && self.accounts_pane_on_screen() {
+                    return Task::batch([open, self.update_account_ui(Action::AddMenu(true))]);
+                }
+                open
+            }
             Action::OpenPane => {
                 self.close_account_popover();
                 self.dismiss_chat_picker();
@@ -2242,15 +2252,7 @@ impl Cagents {
                 self.account_ui.table.close_popups();
                 self.account_ui.table.link = Some((Provider::Antigravity, path));
                 // Set up the form first so opening Accounts focuses its input.
-                let open = self.update_account_ui(Action::OpenPane);
-                Task::batch([
-                    open,
-                    iced::widget::operation::snap_to(
-                        table::scroll_id(),
-                        iced::widget::scrollable::RelativeOffset::START,
-                    )
-                    .map(cosmic::Action::App),
-                ])
+                self.open_accounts_at_top()
             }
             Action::LinkInput(path) => {
                 if !self.account_ui.table.linking
@@ -2921,6 +2923,18 @@ impl Cagents {
                 Task::batch([self.save_settings_task(false), self.refresh_forecasts()])
             }
         }
+    }
+
+    fn open_accounts_at_top(&mut self) -> Task<Message> {
+        let open = self.update_account_ui(Action::OpenPane);
+        Task::batch([
+            open,
+            iced::widget::operation::snap_to(
+                table::scroll_id(),
+                iced::widget::scrollable::RelativeOffset::START,
+            )
+            .map(cosmic::Action::App),
+        ])
     }
 
     /// Puts the keyboard in the pane's open menu, when one was opened with it.
@@ -5472,6 +5486,7 @@ impl Cagents {
                 accounts: &offered.accounts,
                 current: running,
                 says_reset: self.settings.show_reset_countdown,
+                forecasts: Some(&self.account_ui.forecasts),
             },
             held,
             rerouted: current
@@ -5504,6 +5519,13 @@ impl Cagents {
                         .is_some_and(|account| &account.id == id)
             })
             .count()
+    }
+
+    /// Whether a composer lists the accounts its conversation could run on.
+    fn chat_account_choice_is_open(&self) -> bool {
+        self.cards.values().any(
+            |card| matches!(card, CardRuntime::Chat(runtime) if runtime.account_picker_is_open()),
+        )
     }
 
     /// Whether a conversation on `provider` is open in some pane.

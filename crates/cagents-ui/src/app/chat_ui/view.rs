@@ -2,6 +2,7 @@ use super::coordination::Coordinated;
 use super::make_default::DefaultFooter;
 use super::*;
 use crate::chat::quotation::Quoted;
+use crate::chat::subject::Answered;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
@@ -18,6 +19,7 @@ mod schedule;
 mod task_stops;
 mod transcript_memo;
 mod turn_view;
+use super::history_space::{Cause, HistoryNotice};
 pub(in crate::app) use crate::launch_form::effort_label;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
@@ -1270,7 +1272,6 @@ struct MainTranscriptKey {
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
     history_answer: Option<String>,
-    history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
     history_covered_bits: u32,
@@ -1481,6 +1482,13 @@ fn user_bubble<'a>(
 }
 
 const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
+/// How far beneath a message its pill floats.
+const MESSAGE_ACTION_GAP: f32 = 2.0;
+/// How far from a message its pill reaches.
+const MESSAGE_ACTION_REACH: f32 =
+    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE;
+// Beneath an open row's detail, the pill stays within the row's card.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
     + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
@@ -1494,7 +1502,65 @@ pub(super) fn message_actions<'a>(
     place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let floating = widget::container(actions)
+    super::hover::over_under(
+        message,
+        action_pill(actions),
+        pinned,
+        place.into(),
+        MESSAGE_ACTION_GAP,
+    )
+}
+
+/// Where the actions of the reader's own message go: before its bubble, or in
+/// a narrow pane over the blank middle of the "Show more" line of one that
+/// `folds`, and above any other. A step may follow the bubble closely.
+fn prompt_actions(folds: bool) -> super::hover::Place {
+    use super::hover::{Otherwise, Place};
+    Place::Before {
+        foot: step::GAP_S,
+        otherwise: if folds {
+            Otherwise::Corner(step::GAP_M + ROW_CHEVRON_ROOM)
+        } else {
+            // The inspector toggle is above the end of a chat's first message.
+            Otherwise::Above(design::PRIMARY_CONTROL_SIZE + step::GAP_XS)
+        },
+    }
+}
+// Above a message that opens an exchange, the pill stays off what precedes it.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
+
+/// What the chevron at the end of a row takes, with the space around it.
+const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
+
+/// [`message_actions`] for a row of the timeline, which has no room beneath
+/// it: at the end of its first line. The words of a row end before them, and
+/// those of one that `discloses` show in full once it is open, so there they
+/// stand before its chevron, which stays put.
+fn row_actions<'a>(
+    row: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    discloses: bool,
+    pinned: bool,
+) -> Element<'a, Message> {
+    let actions = widget::container(action_pill(actions));
+    if !discloses {
+        let actions = actions.padding(iced::Padding::from([2.0, step::GAP_S]).left(step::GAP_XS));
+        return super::hover::over_end(row, actions, pinned);
+    }
+    super::hover::over_pinned(
+        row,
+        actions
+            .padding(iced::Padding::from([2.0, ROW_CHEVRON_ROOM]).left(0.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start),
+        pinned,
+    )
+}
+
+fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
+    widget::container(actions)
         .padding(MESSAGE_ACTION_PADDING)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
@@ -1511,8 +1577,7 @@ pub(super) fn message_actions<'a>(
                 },
                 ..Default::default()
             }
-        }));
-    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
+        }))
 }
 
 /// How tall the pinned plan is allowed to grow.
@@ -3275,7 +3340,7 @@ pub(super) fn reveal_composer_row(
 /// newest after the reader has gone back - and the surface says which one it
 /// is waiting on at the edge the rows will appear at, so the direction has to
 /// travel with the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Earlier,
     Newer,
@@ -3319,6 +3384,12 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// Where the rows start, on the far side, that a page for the space on
+    /// screen leaves out. Known only while such space is on screen.
+    next_drops: Option<f32>,
+    /// The primary button is held over the transcript, as while its
+    /// scrollbar's thumb is dragged.
+    held: bool,
     /// The settled main transcript layout, absent during provisional restoration.
     history_layout: Option<HistoryLayout>,
 }
@@ -3415,6 +3486,8 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            next_drops: None,
+            held: false,
             history_layout: None,
         }
     }
@@ -3432,6 +3505,12 @@ impl Scroll {
     }
     pub(super) fn with_unloaded(self, unloaded: Unloaded) -> Self {
         Self { unloaded, ..self }
+    }
+    pub(super) fn with_next_drops(self, next_drops: Option<f32>) -> Self {
+        Self { next_drops, ..self }
+    }
+    pub(super) fn with_held(self, held: bool) -> Self {
+        Self { held, ..self }
     }
     /// The same geometry scrolled to `from_top`.
     pub(super) fn at(self, from_top: f32) -> Self {
@@ -3550,6 +3629,56 @@ impl Scroll {
         } else {
             None
         }
+    }
+
+    /// Whether the reader is at the conversation's newest messages. Space
+    /// before the window is only on screen there when what is loaded is too
+    /// short for the screen, and nothing is on its way to fill it.
+    pub(super) fn at_newest(self) -> bool {
+        self.unloaded.after <= 0.0 && self.at_bottom()
+    }
+
+    /// Whether any of the space that `page` would fill is on screen.
+    pub(super) fn shows_space(self, page: Page) -> bool {
+        match page {
+            Page::Earlier => self.unloaded.before > 0.0 && self.into_loaded() < 0.0,
+            Page::Newer | Page::Latest => {
+                self.unloaded.after > 0.0 && self.short_of_loaded_end() < 0.0
+            }
+        }
+    }
+
+    /// The page for the space on screen, the earlier one first.
+    pub(super) fn space_shown(self) -> Option<Page> {
+        [Page::Earlier, Page::Newer]
+            .into_iter()
+            .find(|page| self.shows_space(*page))
+    }
+
+    /// Whether any loaded row can be on screen.
+    pub(super) fn shows_loaded(self) -> bool {
+        self.from_top + self.window > self.unloaded.before
+            && self.from_top < self.content - self.unloaded.after
+    }
+
+    /// The page to load because the space standing for it is on screen,
+    /// however the reader came to it.
+    ///
+    /// There is none where loading it would only take away other rows they
+    /// see: at the conversation's newest messages, and where the loaded rows
+    /// are too few to cover the screen. Nor is there while they hold the
+    /// thumb, whose place in the conversation a page would change.
+    pub(super) fn unfilled(self) -> Option<Page> {
+        if self.held {
+            return None;
+        }
+        let page = self.space_shown()?;
+        let covers = !self.shows_loaded() || self.loaded() >= self.window;
+        let keeps = self.next_drops.is_none_or(|drops| match page {
+            Page::Earlier => self.from_top + self.window <= drops,
+            Page::Newer | Page::Latest => self.from_top >= drops,
+        });
+        (covers && keeps && !(page == Page::Earlier && self.at_newest())).then_some(page)
     }
 
     pub(super) fn unfetched_target(self, history: chat::HistoryExtent) -> Option<Sought> {
@@ -5420,6 +5549,15 @@ pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget:
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
 }
 
+/// The chevron on the card `card` that shows the other answers that go with
+/// `answered`.
+pub(super) fn others_id(target: Target, card: u64, answered: Answered) -> widget::Id {
+    card_control_id(
+        target.card,
+        &format!("chat-card-others-{card}-{answered:?}"),
+    )
+}
+
 /// The offered answer `choice` of a question's `field`.
 fn question_choice_id(
     target: Target,
@@ -5473,6 +5611,8 @@ pub(super) fn note_opener_id(target: Target, card: u64) -> widget::Id {
 
 #[cfg(test)]
 mod frame_cost;
+#[cfg(test)]
+mod history_space_tests;
 #[cfg(test)]
 mod issue1506_tests;
 #[cfg(test)]

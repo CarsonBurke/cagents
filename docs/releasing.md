@@ -396,7 +396,8 @@ mise run mobile:release -- --ref "$sha" \
   --output "/var/tmp/cagents-android-$sha"
 ```
 
-Gradle creates the unsigned release APK from the exported commit. The
+The exported commit must include the [reviewed Android dependency checksums](development.md#android-dependency-checksums).
+Gradle checks them in strict mode as it builds the unsigned release APK. The
 packager checks the keystore against the pinned certificate, signs with
 `apksigner`, then verifies the signature and the APK's production package
 ID and version. The APK gets `versionName` from the Cargo release version and
@@ -491,17 +492,22 @@ One command takes a commit of main to a nightly:
 mise run release -- ship
 ```
 
-It takes the newest commit of main whose tests passed and whose files for Linux,
-Apple Silicon and updates GitHub Actions has built and checked. It says how many
-commits that is behind main and which it leaves out, shows what people will
-read, and asks for the version once. If no commit is that far, it takes the one
-likely ready first and [waits for it](#waiting-for-a-commit). Then it tags the
-commit, waits while the
-[Release workflow](#signing-in-github-actions) signs those files and leaves a
-draft, and publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a fresh Linux and a fresh Mac machine, start
-with the tag: they set the release before to work meanwhile, and update to this
-one from GitHub once it is published. When both did, it offers the nightly to
-those who get nightlies and starts the next version on main. Each step says how long it took.
+Of main's commits whose tests passed and whose files for Linux, Apple Silicon
+and updates GitHub Actions has built and checked, it takes the newest to which
+updates [were rehearsed](#rehearsing) with a pass, so nothing is left to wait
+for. Without one, it takes the newest whose rehearsal has not failed. It says
+how much older than main that is and which commits it leaves out, and why it did
+not take newer ones that are built. If the release is for something that landed
+just now, name that commit with `--commit`, which has it built and rehearsed
+first. It shows what people will read, and asks for the version once. If no
+commit is that far, it takes the one likely ready first and [waits for
+it](#waiting-for-a-commit). Then it tags the commit, waits while the [Release
+workflow](#signing-in-github-actions) signs those files and leaves a draft, and
+publishes the draft as a [nightly](#nightlies). The [canaries](#canaries), a
+fresh Linux and a fresh Mac machine, start with the tag: they set the release
+before to work meanwhile, and update to this one from GitHub once it is
+published. When both did, it offers the nightly to those who get nightlies and
+starts the next version on main. Each step says how long it took.
 
 - `--dry-run` shows what it would release, and what that still needs, and changes
   nothing. `--commit SHA` names the commit, which may have only just landed, and
@@ -576,8 +582,10 @@ Before tagging, land the release's summary for the website's
 headline, up to five New and up to four Fixed items, and any Install notes (new
 packages or platforms). Write each item as one short sentence about what a
 person can now do or what no longer goes wrong; leave out internal, test and
-release-tooling changes. The tagged commit's summary also leads the notes
-installed apps show (see [Release notes](#release-notes)). The site shows a
+release-tooling changes. The same summary leads the notes
+installed apps show (see [Release notes](#release-notes)). Correcting it needs no
+new build: the release takes it from main, even for an older commit (one from
+before the release workflow did so has its own signed, which `ship` says). The site shows a
 summary only once its release, or a newer one, is offered to everybody, dated as
 GitHub published the nightly, and offering it rebuilds the site from main, so
 the summary appears with the release. A release without one is listed with its
@@ -599,16 +607,21 @@ release's body is never rewritten.
 ### Release notes
 
 The notes an installed cagents shows before it updates are signed into the
-release's metadata, so they are fixed before main can be consulted:
-`scripts/release-metadata notes` reads the summary from the tagged commit's
-own `website/releases.json`. Land the summary before tagging for it to reach
-installed apps. With one, the notes lead with it, as the release body does,
+release's metadata, with the summary that main's `website/releases.json` has at
+that moment. Land the summary before tagging for it to reach installed apps; it
+need not be in the tagged commit, which may be an older one that is built and
+rehearsed already. With one, the notes lead with it, as the release body does,
 and the commit notes follow under "Every change"; without one, or with a list
 the check refuses (which it warns about), they are the commit notes alone.
-`scripts/release cut`, `build`, the release workflow and
-`scripts/build-release-linux` all write them this way, so the notes the cut
-prints are the ones that are signed. The release body replaces their summaries
-with main's.
+`scripts/release cut`, `build`, `ship` and the release workflow all write them
+this way, so the notes that `cut` and `ship` print are the ones that are signed,
+unless main's summary changes in between. Before that, a bundle has the summary of
+its own commit. A tag runs its own commit's workflow, so for a commit from before
+the workflow asked main, `ship` and `cut --actions` print the summary in that commit,
+and say so. If the summary on main was changed after the commit, `ship` shows the
+changes the commit leaves out beside it, as it may name one of them. A list the check
+refuses, or a summary too long to sign, stops `cut` and `ship` before anything is
+tagged or pushed. The release body takes main's summary once more as it is published.
 
 The notes cover what is new to most people: everything since the newest release
 that was offered to everybody when the tag was made. They pass over nightlies,
@@ -705,8 +718,11 @@ fetches main's by itself, and pushing a tag any other way skips these checks.
      update as failed.
 
    It takes about 5 minutes, plus the published release's download the
-   first time. Interrupting it stops the run on the host too. The harness
-   defaults to the cut commit. A draft can select a later harness when testing
+   first time. The command has two hours in all, including the initial checks
+   and downloads. The build host enforces the remaining time even if SSH drops.
+   On timeout or interruption the proof gets up to two minutes to shut down.
+   An interrupted proof cannot authorize publishing. The harness defaults to
+   the cut commit. A draft can select a later harness when testing
    a harness fix. The app is gone through as the cut commit does it all the same,
    if it has a `scripts/prove_update_app.py`.
 
@@ -1299,7 +1315,10 @@ a qualification runs the other jobs:
   of the tag's run (`gh run rerun RUN_ID`, without `--failed`): **admit** chooses
   the bundle for the others. That is also the way back if the bundle is older than
   three days, or if **publish** can't use it: delete that run's
-  `qualified-release-N` artifact first.
+  `qualified-release-N` artifact first. If the summary on main changed after a draft
+  was begun, rerunning all jobs signs other notes and **publish** refuses that draft:
+  delete the draft on GitHub, and rerun the failed jobs. `ship` avoids this: while
+  what the run signed is kept, for a day, it reruns only the jobs that failed.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.

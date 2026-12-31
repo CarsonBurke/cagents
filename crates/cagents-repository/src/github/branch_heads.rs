@@ -94,7 +94,7 @@ pub(super) fn record_discovered_pull_requests<'a>(
     if cancellation.is_cancelled() {
         return;
     }
-    let Some(root) = polling::shared_root() else {
+    let Some(root) = polling::shared_answers() else {
         return;
     };
     let Ok(credential) = crate::github_status::credential_fingerprint() else {
@@ -232,7 +232,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let shared_ctx = (shareable && !cancellation.is_cancelled())
             .then(|| {
                 Some((
-                    polling::shared_root()?,
+                    polling::shared_answers()?,
                     crate::github_status::credential_fingerprint().ok()?,
                 ))
             })

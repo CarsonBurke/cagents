@@ -450,6 +450,16 @@ pub(super) fn watch_health(
                 _ if in_doubt => line.blame(),
                 Health::Unwell(unwell) => {
                     tracing::error!(why = %unwell.why, took_ms, "this version doesn't do");
+                    // The supervisor can stop this process as soon as it
+                    // hears the verdict. Record only the trial that failed,
+                    // never the version that came back to check the failure.
+                    if !unwell.missing.sessions.is_empty() {
+                        let failures = host
+                            .lifecycle()
+                            .taking_up()
+                            .missing_adoptions(&unwell.missing.sessions);
+                        crate::diagnostics::record_update_failures(failures);
+                    }
                     line.unwell(unwell);
                 }
                 _ => {

@@ -38,9 +38,8 @@ const STEPS_OF_A_SEARCH: usize = 1_000_000;
 ///
 /// What an automaton reads takes no steps, so this puts no end to that. Of the
 /// patterns that are one as a whole, the parser counts how often they miss
-/// instead. Nothing limits those that only have one in them, such as the shell's
-/// `\s*\b(alias)(?![-=\w])`: a long line of spaces takes it time in the square
-/// of its length.
+/// instead. For a leading run of spaces, as in the shell's
+/// `\s*\b(alias)(?![-=\w])`, it remembers a miss for the rest of that run.
 const STEPS_AT_A_PLACE: usize = 1024;
 
 /// So many forms of a pattern with groups filled in are kept. Each is for the

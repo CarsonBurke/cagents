@@ -138,6 +138,8 @@ impl Draft {
         rows.extend(self.place_rows());
         widget::column::with_children(
             [
+                self.allows()
+                    .map(|allows| crate::design::body(allows).into()),
                 group("", "", rows).view("", ""),
                 self.other_triggers(calendar),
                 Some(self.instructions(commands)),
@@ -213,7 +215,7 @@ impl Draft {
         } else if self.is_shell_command() {
             rows.push(typed_row(
                 "Trigger command",
-                "Runs as you, outside the agent’s permissions. Each time it exits with 0, a run starts and is given its output.",
+                "Each time it exits with 0, a run starts and is given its output.",
                 "e.g. ./check-inbox --unread",
                 &self.trigger_command,
                 Field::TriggerCommand,
@@ -240,6 +242,39 @@ impl Draft {
         rows
     }
 
+    /// What having it on lets it do, as its page says that.
+    fn allows(&self) -> Option<String> {
+        let own = match self.trigger {
+            PERMISSION_PROMPT => Some(When::PermissionPrompt { scope: self.scope }),
+            STEWARD_QUEUE => Some(When::StewardQueue {
+                scope: self.scope,
+                at_once: self.at_once,
+            }),
+            SHELL_COMMAND_TRIGGER => Some(When::ShellCommand {
+                command: String::new(),
+                interval_seconds: 0,
+                timeout_seconds: 0,
+            }),
+            _ => None,
+        };
+        let project = self
+            .target
+            .and_then(|index| self.targets.get(index))
+            .map_or("its project", |target| target.project.as_str());
+        let prompt = if self.takes_items() {
+            self.prompt.text()
+        } else {
+            String::new()
+        };
+        triggers::allows(
+            own.iter().chain(&self.extra_triggers),
+            project,
+            self.precheck,
+            &prompt,
+            self.answered_on(),
+        )
+    }
+
     /// What else starts it, which this form keeps as it is.
     fn other_triggers<'a>(&self, calendar: &Calendar) -> Option<Element<'a, Action>> {
         let others: Vec<_> = self
@@ -247,7 +282,7 @@ impl Draft {
             .iter()
             .map(|when| TriggerRow::new(when, calendar))
             .collect();
-        (!others.is_empty()).then(|| triggers_card("Other triggers", others, |_| Vec::new()))
+        (!others.is_empty()).then(|| triggers_card("Other triggers", others, |_| Vec::new(), None))
     }
 
     /// When a schedule starts it.
@@ -763,7 +798,7 @@ impl Draft {
                 rows.push(
                     field(
                         "Command to run first",
-                        "Runs as you, outside the agent’s permissions.",
+                        "",
                         crate::ui_controls::field::editor("Command to run first", &self.shell)
                             .on_surface(crate::design::raised)
                             .on_action(Action::Shell)

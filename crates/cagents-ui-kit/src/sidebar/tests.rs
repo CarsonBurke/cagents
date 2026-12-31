@@ -6483,9 +6483,7 @@ fn a_worktree_name_counts_each_agent_by_what_it_is_doing() {
             unread: attention.unread != 0,
             activity: attention.activity(),
             has_panes: true,
-            scheduled: None,
-            unfinished: None,
-            background: None,
+            ..WorktreeRowState::default()
         };
         let name = worktree_accessible_name(&row, false, false, &state).into_owned();
         assert_eq!(
@@ -6814,12 +6812,26 @@ fn a_worktree_being_deleted_still_tells_its_sessions_news() {
     };
     let news = "2 agents working\nConsole disconnected\n\
                 Waiting for a background command: cargo build";
-    let kept = worktree_tooltip(&row, false, None, &state).plain();
+    let kept = worktree_tooltip(&row, false, None, &state);
     assert!(kept.ends_with(news), "{kept}");
     row.deletion = Some(RowDeletion::Deleting);
     assert_eq!(
-        worktree_tooltip(&row, false, None, &state).plain(),
+        project_list::deletion_tooltip(
+            &worktree_tooltip(&row, false, None, &state),
+            row.deletion.as_ref()
+        )
+        .plain(),
         format!("{kept}\nDeleting…")
+    );
+}
+
+#[test]
+fn a_row_words_how_long_ago_its_chats_were_active() {
+    let now = 1_790_000_000_000;
+    let calendar = crate::ui_controls::Calendar::at_unix_ms(now);
+    assert_eq!(
+        project_list::last_active_line(now - 5 * 60_000, &calendar).unwrap(),
+        "Last active 5 min ago"
     );
 }
 
@@ -26282,7 +26294,7 @@ fn the_bots_heading_marks_only_what_no_row_beneath_it_says() {
         notice: Some("Automation paused".into()),
         ..bot(End::Paused, Some(false))
     };
-    let paused_by_the_person = bot(End::Paused, None);
+    let paused_by_the_person = bot(End::Off, None);
 
     let all = [waits, paused_by_cagents, failed];
     let listed: Vec<_> = all.iter().collect();
@@ -26547,6 +26559,7 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
         vec![
             bot(41, "Issue triage", End::Failed, "Failed"),
             bot(42, "Test runner", End::WaitsForInput, "Waiting for input"),
+            bot(44, "Release notes", End::Off, "Off"),
             paused_bot(),
         ],
         BotList {
@@ -26560,7 +26573,7 @@ fn a_bots_row_says_how_it_stands_and_the_filter_finds_that() {
         },
     );
     let texts = bot_mode_texts(&model, &state);
-    for text in ["Failed", "Waiting", "Paused", "Waiting for approval"] {
+    for text in ["Failed", "Waiting", "Off", "Paused", "Waiting for approval"] {
         assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
     }
 
@@ -26892,7 +26905,7 @@ fn a_bots_menu_groups_what_its_row_offers() {
         words(&bot),
         [
             "Run now",
-            "Enable",
+            "Turn on",
             "Edit",
             "-",
             "Pin",
@@ -27059,7 +27072,7 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
     let (model, state) = bot_mode(vec![paused.clone()], loaded());
     crate::interaction::outwait_double_click();
     let sent = bot_mode_presses(
-        [(&model, "Paused. Enable"), (&model, "Paused. Enable")],
+        [(&model, "Paused. Turn on"), (&model, "Paused. Turn on")],
         &state,
     );
     assert!(

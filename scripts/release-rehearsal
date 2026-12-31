@@ -22,6 +22,9 @@ releases it names. Whatever isn't known to have passed did not.
         for a verdict would be in vain. Asking again changes nothing
   ready whether waiting for a verdict on this commit can help: there is a pass
         already, or the build host's timer runs
+  standings SHA...
+        a line for each: the commit, `passed`, `failed`, `none` or `unknown` as
+        `require` would say of the bundle that was rehearsed, and why, between tabs
   run   rehearse one commit, if there is one to rehearse (build host)
 """
 
@@ -60,6 +63,7 @@ TARGET = "x86_64-unknown-linux-gnu"
 # What a verdict covers: the version, what it was updated from and the Linux archive.
 COVERS = re.compile(r"(\d+\.\d+\.\d+) from (\d+\.\d+\.\d+(?: \d+\.\d+\.\d+)?) ([0-9a-f]{64})")
 PASSED, FAILED, UNKNOWN, NO_VERDICT = 0, 1, 2, 3
+STANDINGS = {PASSED: "passed", FAILED: "failed", UNKNOWN: "unknown", NO_VERDICT: "none"}
 # A run that broke off by itself, or was only too slow on a busy host, says nothing of the commit, so it is tried
 # again, this often in all.
 TRIES = 3
@@ -181,6 +185,21 @@ def require(sha, bundle):
     status, why = judge(*standing(data), bundle, *released(data))
     print(f"release-rehearsal: {sha}: {why.replace(' ask SHA', f' ask {sha}')}", file=sys.stdout if status == PASSED else sys.stderr)
     return status
+
+
+def standings(shas):
+    """How each commit stands, asked in one query. Which bundle a release takes is left for `require` to check."""
+    data = query(" ".join([*(f"c{index}:{STANDING % sha}" for index, sha in enumerate(shas)), RELEASES]))
+    offered, releases = released(data)
+    for index, sha in enumerate(shas):
+        try:
+            state, says, since = standing({"object": data[f"c{index}"]})
+            covers = COVERS.search(says)
+            status, why = judge(state, says, since, covers and covers[3], offered, releases)
+        except Broken as error:  # it may be of a version that is out already, which says nothing of the others
+            status, why = UNKNOWN, str(error)
+        print(sha, STANDINGS[status], " ".join(why.replace(" ask SHA", f" ask {sha}").split()), sep="\t")
+    return 0
 
 
 def on_host(script):
@@ -667,14 +686,17 @@ def main(argv=None):
             command.add_argument("--bundle", required=True)
         elif name == "ask":
             command.add_argument("--bundle")
+    commands.add_parser("standings").add_argument("shas", nargs="+", metavar="sha")
     try:
         options = parser.parse_args(argv)
-        if getattr(options, "sha", None) is not None and not SHA.fullmatch(options.sha):
+        if not all(map(SHA.fullmatch, getattr(options, "shas", [getattr(options, "sha", None) or "0" * 40]))):
             raise Broken("name the commit by its full SHA")
         if getattr(options, "bundle", None) is not None and not DIGEST.fullmatch(options.bundle):
             raise Broken("name the bundle by the SHA-256 of its Linux archive")
         if options.command == "require":
             return require(options.sha, options.bundle)
+        if options.command == "standings":
+            return standings(options.shas)
         if options.command == "ready":
             return ready(options.sha)
         return ask(options.sha, options.bundle) if options.command == "ask" else run()

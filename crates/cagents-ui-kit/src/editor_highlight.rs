@@ -24,6 +24,11 @@ use crate::syntax_theme::{emphasized, style_token, syntect_theme, token_font};
 /// edit reparses from the snapshot before it rather than from the top.
 const LINES_PER_SNAPSHOT: usize = 50;
 
+/// The editor colours lines on the window's thread, up to a snapshot's
+/// worth for one key. Don't give a grammar an unbounded line of generated
+/// code there. This is in bytes, like the limits on code in a chat.
+const HIGHLIGHT_LIMIT: usize = 2 * 1024;
+
 /// The grammar and palette code is highlighted with.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Code {
@@ -91,6 +96,14 @@ impl text_highlighter::Highlighter for Highlighter {
     }
 
     fn highlight_line(&mut self, line: &str) -> Self::Iterator<'_> {
+        // Give both grammars a blank line in its place. No spans, but still
+        // advance the line, apply end-of-line operations and keep snapshots.
+        // A delimiter on the omitted line itself won't change the state.
+        let line = if line.len() > HIGHLIGHT_LIMIT {
+            ""
+        } else {
+            line
+        };
         match self {
             Self::Code(code) => Box::new(
                 code.highlight_line(line)
@@ -1022,6 +1035,48 @@ cargo clean && cargo build --locked
         assert_eq!(task_box("-[ ] tight"), None);
         assert_eq!(task_box("[ ] bare"), None);
         assert_eq!(task_box("- [y] other"), None);
+    }
+
+    #[test]
+    fn an_overlong_line_is_plain_and_keeps_the_grammars_place_across_edits() {
+        let at_limit = format!("//{}", "é".repeat((HIGHLIGHT_LIMIT - 2) / 2));
+        let over = format!("{at_limit}!");
+        let mut code = Highlighter::new(&settings(false, "rs"));
+        assert!(code.highlight_line(&at_limit).next().is_some());
+        assert!(code.highlight_line(&over).next().is_none());
+        assert_eq!(code.current_line(), 2);
+        assert!(code.highlight_line("fn main() {}").next().is_some());
+
+        // The long line ends a snapshot inside a Markdown code block. The
+        // next line should still be in the block, even after a rewind.
+        let mut markdown = Highlighter::new(&settings(true, "md"));
+        markdown.highlight_line("```rust").for_each(drop);
+        for _ in 1..LINES_PER_SNAPSHOT - 1 {
+            markdown.highlight_line("").for_each(drop);
+        }
+        assert!(markdown.highlight_line(&over).next().is_none());
+        for _ in 0..2 {
+            assert_eq!(markdown.current_line(), LINES_PER_SNAPSHOT);
+            assert!(
+                markdown
+                    .highlight_line("fn main() {}")
+                    .any(|(_, highlight)| {
+                        matches!(
+                            highlight,
+                            Highlight::Markdown(MarkdownHighlight {
+                                style: Style {
+                                    tone: Tone::Syntax(_),
+                                    ..
+                                },
+                                ..
+                            })
+                        )
+                    })
+            );
+            markdown.highlight_line("```").for_each(drop);
+            assert!(markdown.highlight_line("Plain words").next().is_none());
+            markdown.change_line(LINES_PER_SNAPSHOT);
+        }
     }
 
     /// An edit part-way down a long document reparses from the snapshot

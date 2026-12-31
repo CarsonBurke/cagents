@@ -25,6 +25,9 @@ pub enum Action {
     Used,
     /// What stopped chats left unfinished changed.
     Unfinished(crate::chat::unfinished::Reply),
+    /// When chats that worked since the last time were last at work, in Unix
+    /// milliseconds.
+    LastActive(Vec<(TerminalId, u64)>),
     /// What waits for usage changed.
     LimitWaits(Vec<crate::terminal_ipc::named::LimitWaitView>),
     Activated(Target),
@@ -136,6 +139,7 @@ impl ViewedRun {
     }
 }
 
+mod last_active;
 mod unfinished;
 use unfinished::Unfinished;
 
@@ -218,6 +222,8 @@ pub(super) struct State {
     /// Derived once per broker snapshot, never searched during row rendering.
     pub previews: HashMap<TerminalId, Preview>,
     pub(super) unfinished: Unfinished,
+    /// When each chat was last at work, in Unix milliseconds.
+    last_active: HashMap<TerminalId, u64>,
     /// The chats off screen that could not start or send their message, and
     /// why.
     refused_starts: BTreeMap<CardId, crate::chat::unfinished::Fact>,
@@ -291,6 +297,7 @@ impl Default for State {
             attended: None,
             previews: HashMap::new(),
             unfinished: Unfinished::default(),
+            last_active: HashMap::new(),
             refused_starts: BTreeMap::new(),
             preview_generation: 0,
             presence: Arc::new(Mutex::new(Presence::default())),
@@ -526,6 +533,7 @@ fn observe(
     bound: &mut bool,
     unfinished: &mut crate::chat::unfinished::Reply,
     waits: &mut Vec<crate::terminal_ipc::named::LimitWaitView>,
+    active: &mut Option<crate::chat::latest::Mark>,
 ) -> Result<(), String> {
     let mut client = connect()?;
     let run = client.run().clone();
@@ -543,6 +551,7 @@ fn observe(
         .map_err(|error| error.to_string())?;
     unfinished::observe(&mut client, sender, unfinished)?;
     out_of_usage::observe(&mut client, sender, waits)?;
+    last_active::observe(&mut client, sender, active)?;
     // Changes made before watching were not pushed to this window.
     // AutomationRequestsChanged(None) reads both automation and command proposals.
     for action in [
@@ -566,6 +575,7 @@ fn observe(
                 observe_attended(&mut client, sender)?;
                 unfinished::observe(&mut client, sender, unfinished)?;
                 out_of_usage::observe(&mut client, sender, waits)?;
+                last_active::observe(&mut client, sender, active)?;
                 Action::Snapshot(snapshot)
             }
             Update::Activated(session) => Action::Activated(session),
@@ -766,6 +776,7 @@ impl Cagents {
                 // Outlives a lost connection, as what the window shows does.
                 let mut unfinished = crate::chat::unfinished::Reply::default();
                 let mut waits = Vec::new();
+                let mut active = None;
                 while !observer.is_closed() {
                     let mut bound = false;
                     if let Err(error) = observe(
@@ -774,6 +785,7 @@ impl Cagents {
                         &mut bound,
                         &mut unfinished,
                         &mut waits,
+                        &mut active,
                     ) {
                         tracing::debug!(%error, "notification observation disconnected");
                         if bound {
@@ -1463,6 +1475,10 @@ impl Cagents {
                 self.unfinished_changed(reply);
                 Task::none()
             }
+            Action::LastActive(times) => {
+                self.chats_last_active(times);
+                Task::none()
+            }
             Action::LimitWaits(waits) => {
                 self.limit_waits_told(waits);
                 Task::none()
@@ -1564,7 +1580,7 @@ impl Cagents {
                 let generation = self.notification_ui.preview_generation;
                 for (rank, notice) in self.notification_ui.snapshot.notices.iter().enumerate() {
                     if !notice.acknowledged
-                        && notice.event.content.is_some()
+                        && notice.event.quotes()
                         && !self.notification_ui.acknowledged.contains(&notice.id)
                         && let Some(session) = notice.event.source_session()
                     {

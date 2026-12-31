@@ -91,6 +91,37 @@ fn typed_answer(request: &chat::Request, action: &str) -> ConsoleCommand {
     })
 }
 
+/// An ACP agent names its own options, including the ones a person gives
+/// while a change of mode is still on the way.
+#[test]
+fn a_lasting_approval_waits_for_the_mode_even_with_a_refusals_id() {
+    let widens = |id: &str, description: &str| {
+        let request = chat::Request {
+            kind: chat::RequestKind::Approval,
+            id: "ask".into(),
+            title: "Edit a file".into(),
+            description: String::new(),
+            fields: Vec::new(),
+            actions: vec![chat::Choice {
+                id: id.into(),
+                label: "Proceed".into(),
+                description: description.into(),
+            }],
+            subject: None,
+        };
+        answer_widens(&request, id)
+    };
+    for id in ["deny", "reject", "decline", "abort", "cancel"] {
+        assert!(widens(id, chat::ACP_LASTING_DESCRIPTION), "{id}");
+        assert!(widens(id, chat::subject::UNKNOWN_ANSWER), "{id}");
+        assert!(!widens(id, chat::ACP_ALLOW_ONCE_DESCRIPTION), "{id}");
+    }
+    assert!(!widens(
+        "approve:default",
+        chat::ACP_REJECT_ONCE_DESCRIPTION
+    ));
+}
+
 /// An agent that runs with nothing asking may do by itself what any answer
 /// allows, so it gives each a person could.
 #[test]
