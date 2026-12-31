@@ -2079,12 +2079,10 @@ impl Claude {
             });
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
-        let spares = request["spare_background_tasks"] == true;
         let mut step = self.write_control(request)?;
         let stop = string(&step.writes[0], "request_id").to_owned();
-        if spares {
-            step.writes.extend(self.stop_moved_commands());
-        }
+        // Without the flag too, an interrupt ends agents but no commands.
+        step.writes.extend(self.stop_moved_commands());
         if by.holds_queue() {
             let withdrawn = self.hold_queue()?;
             step.writes.splice(0..0, withdrawn);
