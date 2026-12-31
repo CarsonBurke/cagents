@@ -165,10 +165,21 @@ declaration. From the repository root, have Gradle propose checksums on the
 build host and bring the file back for review.
 
 ```sh
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
 scripts/gradle-remote --fetch gradle/verification-metadata.xml -- \
-  --write-verification-metadata sha256 help
+  -g "$HOME/.cache/cagents-gradle-empty" \
+  "-Porg.gradle.java.installations.paths=$(ssh fw16 'ls -d ~/.gradle/jdks/*-21-*/' | head -1)" \
+  --write-verification-metadata sha256 \
+  :shared:jvmTest :androidApp:testDebugUnitTest :androidApp:assemblePreview
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
 git diff -- mobile/gradle/verification-metadata.xml
 ```
+
+This builds the app from an empty Gradle home, in about ten minutes. With the usual
+one, Gradle can leave out a POM it read on an earlier build; the list then passes on
+the build host and fails on GitHub, which downloads everything. A `--dry-run` would
+be quicker but writes its list to another file. Run one at a time, since runs share
+that folder.
 
 [Gradle records what it resolves](https://docs.gradle.org/current/userguide/securing_dependencies.html)
 and keeps earlier entries. Check each new artifact against the publisher's
@@ -177,7 +188,7 @@ for an existing version before trusting it. Remove entries for versions no
 longer used. When upgrading the Android Gradle plugin, check the AAPT2 POM,
 Linux, macOS and Windows JARs and their published SHA-256 files in
 [Google's Maven repository](https://maven.google.com/web/index.html#com.android.tools.build:aapt2).
-Gradle's `help` task misses these, and a Linux build uses only the Linux one.
+A Linux build uses only the Linux one, so Gradle doesn't list the others.
 
 Run the tests and build each variant with verification on.
 
@@ -187,7 +198,7 @@ scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTest \
 ```
 
 If a task resolves an additional artifact, verify its source, repeat the
-first command with that task in place of `help`, and review the diff again.
+first command with that task added, and review the diff again.
 Commit the reviewed file with the dependency change. The
 [release packager](releasing.md#build-and-attach-the-apks) uses the file
 from the commit being packaged.
