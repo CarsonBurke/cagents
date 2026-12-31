@@ -26,6 +26,9 @@ pub(super) const GAP_XS: f32 = space::XS;
 pub(super) const GAP_S: f32 = space::S;
 pub(super) const GAP_M: f32 = space::M;
 pub(super) const GAP_L: f32 = design::GRID_UNIT * 7.0;
+/// What an open row leaves beneath its detail: as much as an answer does, so
+/// the copy and time that show there stay within the row's own card.
+pub(super) const DETAIL_FOOT: f32 = GAP_L;
 
 /// How many of a live group's newest rows show beneath its closed line.
 ///
@@ -1468,7 +1471,7 @@ impl Runtime {
                     Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
-                .padding([GAP_S, GAP_M])
+                .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))
                 .width(Length::Fill),
                 true,
             ));
@@ -1647,7 +1650,7 @@ impl Runtime {
                     Alignment::Start,
                     self.row_copy_note_shown(item),
                 ))
-                .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(GAP_M))
+                .padding(iced::Padding::from([GAP_S, GAP_M]).bottom(DETAIL_FOOT))
                 .width(Length::Fill)
                 .into(),
             );
