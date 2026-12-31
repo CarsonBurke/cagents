@@ -1915,7 +1915,7 @@ fn a_pane_in_the_way_of_a_removal_is_named_and_closed_there() {
         .account_ui
         .plain_name(app.account_ui.account(&managed).unwrap());
     let texts = asked_texts(&app);
-    assert!(texts.iter().any(|text| *text == title), "{texts:?}");
+    assert!(texts.contains(&title), "{texts:?}");
     assert!(
         answer(&app, &format!("Remove {name}")).is_empty(),
         "nothing is removed under an open pane"
