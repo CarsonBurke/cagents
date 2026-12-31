@@ -3035,6 +3035,144 @@ fn unchanged_forge_polls_stamp_activity_only_after_an_hour() {
 }
 
 #[test]
+fn a_listing_is_written_down_at_once_for_what_the_next_daemon_acts_on() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let database = directory.path().join("work.sqlite3");
+    let store = super::super::store::Store::open(&database).unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    work.shared().track(&repository, "repo", 0, None).local = Some(Arc::default());
+    let empty = forge::Snapshot {
+        pull_requests: Vec::new(),
+        ..(*facts("/w/app").project.unwrap().snapshot.unwrap()).clone()
+    };
+    let listing = |title: &str, state: &str| {
+        let mut only = listed(1, "feat", state);
+        only.title = title.into();
+        forge::Snapshot {
+            pull_requests: vec![only],
+            ..empty.clone()
+        }
+    };
+    let mut tickets = super::super::tickets::Memory::default();
+    let mut poll = |snapshot: &forge::Snapshot| {
+        work.shared()
+            .projects
+            .get_mut(&repository)
+            .unwrap()
+            .poll_requested = true;
+        work.forge_tick(&mut tickets, |_, _, _, _| {
+            forge::Outcome::Synced(snapshot.clone())
+        });
+    };
+    let written = || {
+        let (_, json) = work
+            .store(|store| store.forge_snapshot(&repository))
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<forge::Snapshot>(&json)
+            .unwrap()
+            .pull_requests
+            .pop()
+            .map(|listed| listed.title)
+    };
+    let titled = |title: &str| Some(title.to_owned());
+
+    poll(&listing("first", "OPEN"));
+    assert_eq!(written(), titled("first"));
+    poll(&listing("second", "OPEN"));
+    assert_eq!(written(), titled("first"), "it was only just written down");
+    work.keep_listings();
+    assert_eq!(
+        written(),
+        titled("second"),
+        "a daemon that stops leaves the last one"
+    );
+
+    poll(&listing("third", "OPEN"));
+    assert_eq!(written(), titled("second"));
+    work.shared()
+        .projects
+        .get_mut(&repository)
+        .unwrap()
+        .last_forge_snapshot_write = Some(Instant::now() - super::super::LISTING_STAMP);
+    // This poll finds nothing new, but the one before did.
+    poll(&listing("third", "OPEN"));
+    assert_eq!(written(), titled("third"));
+
+    poll(&listing("merged", "MERGED"));
+    assert_eq!(written(), titled("merged"));
+    poll(&empty);
+    assert_eq!(written(), None);
+
+    // What could not be written down is due at the next poll.
+    let other = rusqlite::Connection::open(&database).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON forge
+             BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+        )
+        .unwrap();
+    poll(&listing("opened", "OPEN"));
+    assert_eq!(written(), None);
+    other.execute_batch("DROP TRIGGER refuse;").unwrap();
+    poll(&listing("opened", "OPEN"));
+    assert_eq!(written(), titled("opened"));
+}
+
+/// The person may have moved the card of a pull request that GitHub listed
+/// just before an update or a crash ended the daemon.
+#[test]
+fn an_earlier_daemons_listing_ends_no_pin() {
+    let directory = tempfile::tempdir().unwrap();
+    let repository = directory.path().join("repo");
+    let mut store =
+        super::super::store::Store::open(&directory.path().join("work.sqlite3")).unwrap();
+    let column = crate::work::Column::InReview;
+    store
+        .set_pin(&repository, "branch:new", Some(column))
+        .unwrap();
+    let work = Handle::load(std::sync::Weak::new(), Some(store), 7);
+    let listing = facts("/w/app").project.unwrap().snapshot.unwrap();
+    let restored = super::super::Restored {
+        forge: Some((1, (*listing).clone())),
+        ..Default::default()
+    };
+    let id = work
+        .shared()
+        .track(&repository, "repo", 0, Some(restored))
+        .id;
+    let scan = |sequence| {
+        let job = super::super::Job {
+            repository: repository.clone(),
+            id,
+            first: sequence == 1,
+            previous: None,
+            change: Default::default(),
+            full: true,
+            in_use: Arc::default(),
+            hints: Arc::default(),
+            sequence,
+        };
+        work.publish(job, Ok(Default::default()));
+    };
+    let pinned = || {
+        let kept = work.store(|store| store.pins()).unwrap().len();
+        assert_eq!(work.shared().pins.len(), kept);
+        kept
+    };
+
+    scan(1);
+    assert_eq!(pinned(), 1);
+    let mut tickets = super::super::tickets::Memory::default();
+    work.forge_tick(&mut tickets, |_, _, _, _| {
+        forge::Outcome::Synced((*listing).clone())
+    });
+    scan(2);
+    assert_eq!(pinned(), 0, "now GitHub has no such pull request");
+}
+
+#[test]
 fn a_changed_poll_publishes_while_the_store_is_busy_and_rechecks_the_checkout() {
     let directory = tempfile::tempdir().unwrap();
     let repository = directory.path().join("repo");

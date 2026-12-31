@@ -17,6 +17,7 @@ mod end_codex;
 pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
+mod terminal_origin;
 pub(super) mod trust;
 pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
@@ -962,6 +963,11 @@ fn changed_for_instance(
             return;
         }
         if let Update::TurnStarted { generation } = &update {
+            if let Some(flush) = host.services().transcript_flush()
+                && flush.is_pending(id)
+            {
+                flush.launch_known(id, stream.current_session().launch);
+            }
             super::unfinished::turn_started(&host, id, *generation);
             if let Some(notifications) = host.services().notifications() {
                 notifications.session_started_turn(id, predecessors);
@@ -972,8 +978,9 @@ fn changed_for_instance(
             &update,
             Update::Activity { .. } | Update::Latest(_) | Update::ConversationNameChanged
         ) && let Some(flush) = host.services().transcript_flush()
+            && flush.is_pending(id)
         {
-            flush.changed(id, stream.current_session().launch);
+            flush.launch_known(id, stream.current_session().launch);
         }
         match &update {
             Update::Activity { state, .. } if !stream.handle.is_ending() => {

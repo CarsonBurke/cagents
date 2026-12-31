@@ -18,10 +18,12 @@ PIN = hashlib.sha256(b"fixture certificate").hexdigest()
 
 GRADLE = r"""#!/bin/bash
 set -eu
-[[ $* == '-- :androidApp:assembleRelease -Pcagents.releaseVersion=1.2.3 -Pcagents.releaseVersionCode=1002003' ]]
-[[ -f crates/mobile-api/fixtures/v1.jsonl ]]
-[[ ! -e mobile/local.properties && ! -v CAGENTS_GRADLE_LOCAL ]]
 echo gradle >> "$FIXTURE/log"
+[[ $* == '-- --dependency-verification=strict :androidApp:assembleRelease -Pcagents.releaseVersion=1.2.3 -Pcagents.releaseVersionCode=1002003' ]]
+[[ -f crates/mobile-api/fixtures/v1.jsonl ]]
+[[ $(cat mobile/gradle/verification-metadata.xml) == 'reviewed checksums' ]]
+[[ ! -e mobile/local.properties && ! -v CAGENTS_GRADLE_LOCAL ]]
+if [[ -v FIXTURE_FAILED_VERIFICATION ]]; then exit 1; fi
 out=mobile/androidApp/build/outputs/apk/release
 mkdir -p "$out"
 printf 'fixture-unsigned' > "$out/androidApp-release-unsigned.apk"
@@ -90,6 +92,7 @@ class PackageAndroid(unittest.TestCase):
         self.write(self.checkout / "scripts/gradle-remote", GRADLE, 0o755)
         self.write(self.checkout / "crates/mobile-api/fixtures/v1.jsonl", "{}\n")
         self.write(self.checkout / "mobile/gradlew", "fixture")
+        metadata = self.write(self.checkout / "mobile/gradle/verification-metadata.xml", "reviewed checksums")
         self.write(self.checkout / "Cargo.toml", f'[package]\nversion = "{VERSION}"\n')
         for name, body in (("aapt", AAPT), ("apksigner", APKSIGNER), ("keytool", KEYTOOL)):
             self.write(self.tools / name, body, 0o755)
@@ -101,6 +104,7 @@ class PackageAndroid(unittest.TestCase):
         self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
                  "commit", "-qm", "fixture release source")
         self.commit = self.git("rev-parse", "HEAD")
+        self.write(metadata, "local changes")
         self.write(self.checkout / "mobile/local.properties", "untracked")
         self.write(self.checkout / "scripts/gradle-remote", "#!/bin/bash\nexit 99\n", 0o755)
 
@@ -143,6 +147,23 @@ class PackageAndroid(unittest.TestCase):
         shutil.rmtree(self.signing)
         self.assertEqual(self.verify().returncode, 0)
         self.assert_refused(self.build(), "--output must be a new directory")
+
+    def test_refuses_a_source_commit_without_dependency_checksums(self):
+        self.git("rm", "--cached", "mobile/gradle/verification-metadata.xml")
+        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                 "commit", "-qm", "missing checksums")
+        self.commit = self.git("rev-parse", "HEAD")
+        result = self.build()
+        self.assert_refused(result, "expected a nonempty regular file")
+        self.assertIn("mobile/gradle/verification-metadata.xml", result.stderr)
+        self.assertFalse(self.log.exists())
+        self.assertFalse(self.output.exists())
+
+    def test_gradle_refusal_stops_packaging_before_signing(self):
+        self.env["FIXTURE_FAILED_VERIFICATION"] = "1"
+        self.assert_refused(self.build(), "gradle-remote failed")
+        self.assertEqual(self.log.read_text().splitlines(), ["gradle"])
+        self.assertFalse(self.output.exists())
 
     def test_build_ignores_local_commit_replacements(self):
         self.write(self.checkout / "scripts/gradle-remote",

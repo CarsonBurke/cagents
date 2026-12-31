@@ -68,7 +68,7 @@ pub struct IconButton<'a, Message> {
     focus_stop: bool,
     tab_stop: bool,
     tone: Option<Tone>,
-    /// Drawn on [`design::soft_lift`] rather than the quiet surface.
+    /// Drawn on [`design::lift`] rather than the quiet surface.
     soft: bool,
     /// Whether the tooltip opens above the control rather than below it.
     tip_above: bool,
@@ -138,8 +138,8 @@ impl<'a, Message> IconButton<'a, Message> {
         self
     }
 
-    /// Lifts the control off the [`design::raised`] surface it sits on with
-    /// a borderless [`design::soft_lift`], as the composer's Send is: the
+    /// Lifts the control off the surface it sits on with
+    /// a borderless [`design::lift`], as the composer's Send is: the
     /// one control there that stands for what pressing Enter does.
     pub fn soft(mut self) -> Self {
         self.soft = true;
@@ -525,7 +525,7 @@ fn styled_control(selected: bool, tone: Option<Tone>, outlined: bool) -> cosmic:
 /// the ink when it has none, beyond the soft lift it rests on.
 const SOFT_SELECTED_TINT: f32 = 0.18;
 
-/// An icon control on [`design::soft_lift`], borderless, deepening under the
+/// An icon control on [`design::lift`], borderless, deepening under the
 /// pointer as the composer's other soft controls do. Selected, as an armed
 /// Stop is, its fill leans toward its tone, so the state reads in the body
 /// and not the glyph alone. Keyboard focus rings it.
@@ -534,7 +534,13 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
         let component = &theme.current_container().component;
         let fill = if selected {
             let toward = tone.map_or(component.on.into(), |tone| tone.resolve(theme));
-            design::mix(fill, toward, SOFT_SELECTED_TINT)
+            design::layered(
+                fill,
+                iced::Color {
+                    a: SOFT_SELECTED_TINT,
+                    ..toward
+                },
+            )
         } else {
             fill
         };
@@ -549,18 +555,16 @@ pub fn soft_control_style(selected: bool, tone: Option<Tone>) -> cosmic::theme::
         )
     };
     cosmic::theme::Button::Custom {
-        active: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift(theme))
-        }),
+        active: Box::new(move |focused, theme| appearance(focused, theme, design::lift(theme))),
         disabled: Box::new(move |theme| widget::button::Style {
             icon_color: Some(design::disabled_icon_color(theme)),
-            ..appearance(false, theme, design::soft_lift(theme))
+            ..appearance(false, theme, design::lift(theme))
         }),
         hovered: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift_hovered(theme))
+            appearance(focused, theme, design::lift_hovered(theme))
         }),
         pressed: Box::new(move |focused, theme| {
-            appearance(focused, theme, design::soft_lift_pressed(theme))
+            appearance(focused, theme, design::lift_pressed(theme))
         }),
     }
 }
@@ -910,7 +914,7 @@ mod tests {
             }
         };
         let (rest, armed) = (fill(false), fill(true));
-        assert_eq!(rest, design::soft_lift(&theme));
+        assert_eq!(rest, design::lift(&theme));
         let red = design::destructive_color(&theme);
         let distance = |color: iced::Color| {
             (color.r - red.r).abs() + (color.g - red.g).abs() + (color.b - red.b).abs()

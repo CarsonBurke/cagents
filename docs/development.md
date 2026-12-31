@@ -1,6 +1,7 @@
 # Development
 
 - [Tasks](#tasks)
+- [Android dependency checksums](#android-dependency-checksums)
 - [Prerequisites](#prerequisites)
 - [Feature boundaries](#feature-boundaries)
 - [Development runner](#development-runner)
@@ -150,6 +151,57 @@ The scripts remain the lower-level entry points, documented in the sections
 below, for options a task does not forward, other build profiles, and callers
 that cannot run mise: GitHub CI, `scripts/native-evidence` sessions, and the
 build host's slots.
+
+## Android dependency checksums
+
+Gradle checks the SHA-256 of Android libraries, plugins and their metadata
+against [the reviewed list](../mobile/gradle/verification-metadata.xml).
+This covers the native libraries in RaTeX's AAR. The [Gradle wrapper](../mobile/gradle/wrapper/gradle-wrapper.properties)
+checks its own distribution separately.
+
+When changing a dependency, update the version in
+[`libs.versions.toml`](../mobile/gradle/libs.versions.toml) or the plugin
+declaration. From the repository root, have Gradle propose checksums on the
+build host and bring the file back for review.
+
+```sh
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
+scripts/gradle-remote --fetch gradle/verification-metadata.xml -- \
+  -g "$HOME/.cache/cagents-gradle-empty" \
+  "-Porg.gradle.java.installations.paths=$(ssh fw16 'ls -d ~/.gradle/jdks/*-21-*/' | head -1)" \
+  --write-verification-metadata sha256 \
+  :shared:jvmTest :androidApp:testDebugUnitTest :androidApp:assemblePreview
+ssh fw16 'rm -rf ~/.cache/cagents-gradle-empty'
+git diff -- mobile/gradle/verification-metadata.xml
+```
+
+This builds the app from an empty Gradle home, in about ten minutes. With the usual
+one, Gradle can leave out a POM it read on an earlier build; the list then passes on
+the build host and fails on GitHub, which downloads everything. A `--dry-run` would
+be quicker but writes its list to another file. Run one at a time, since runs share
+that folder.
+
+[Gradle records what it resolves](https://docs.gradle.org/current/userguide/securing_dependencies.html)
+and keeps earlier entries. Check each new artifact against the publisher's
+checksums or an independently obtained copy. Investigate any changed checksum
+for an existing version before trusting it. Remove entries for versions no
+longer used. When upgrading the Android Gradle plugin, check the AAPT2 POM,
+Linux, macOS and Windows JARs and their published SHA-256 files in
+[Google's Maven repository](https://maven.google.com/web/index.html#com.android.tools.build:aapt2).
+A Linux build uses only the Linux one, so Gradle doesn't list the others.
+
+Run the tests and build each variant with verification on.
+
+```sh
+scripts/gradle-remote -- :shared:jvmTest :androidApp:testDebugUnitTest \
+  :androidApp:assembleDebug :androidApp:assemblePreview :androidApp:assembleRelease
+```
+
+If a task resolves an additional artifact, verify its source, repeat the
+first command with that task added, and review the diff again.
+Commit the reviewed file with the dependency change. The
+[release packager](releasing.md#build-and-attach-the-apks) uses the file
+from the commit being packaged.
 
 ## Prerequisites
 
@@ -1610,6 +1662,18 @@ does: the build host can't tell that from a lost connection. The host may not
 notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
 
+A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
+comes up to two hours later still gets a slot first. One that comes later than
+that does not, so a build that can wait always gets its turn. Set it for what
+nobody is waiting for. The mark counts only while waiting for a slot. A build
+that has one takes the host's memory shares in turn like any other, and only
+its separate test phase runs at a lower priority. To move a waiting build up,
+stop it and run it again without the setting: it goes by when it first got in
+line.
+
+While it waits, a build says how many are ahead of it, and again every five
+minutes if that has changed.
+
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
 gets in line an hour before it came, because one run tests several finished
 pull requests. It passes builds that have waited less than that when it comes,
@@ -1704,7 +1768,8 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's.
+`queue_ms` counts only its own wait. `train` marks a merge train's,
+and `yields` one that let later builds go first.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry
@@ -4597,10 +4662,10 @@ Claude chat's whole transcript with what it was sent. Run it on fw16 from a plai
 # Between directories that hold a matched cagents and cagentsd:
 scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
 
-# A release that updates itself from a feed (see scripts/release feed), and goes back:
-scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+# Update from a feed (see scripts/release feed) and go back with Codex at work on both legs:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back --providers codex
 
-# The same, with a restart of everything in the end, as a release is rehearsed:
+# Rehearse a release by updating through the app, then restarting everything:
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app --restart --providers codex
 ```
 
@@ -4622,6 +4687,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
+- Each provider named in `--providers` needs at least one turn in progress at every
+  switch. Increase `--hold` if its turns end too soon. For a round trip with Codex
+  use 0.2.23 or newer on both sides. Earlier versions cannot take over a running
+  Codex chat on the way back.
 - `--rounds N` walks the route again, for many switches in a row.
 - `--flushes` counts what the service flushes to disk during a switch with `--way
   update` (not `msync`), and how often it looks through all processes, with `strace`.
@@ -4638,7 +4707,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   over HTTPS as people do, and nothing here reaches the network. The report's
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
-- `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
+- `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
+  pictures of a run with failures, in `REPORT.shots/`.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree
@@ -4657,7 +4727,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `--windows`, a bot that goes on in one chat also runs before the update, after it and
   after the restart, with its chat in view: the pane must follow it, and all its runs must
   be in one conversation. Releases up to 0.2.19 give a bot's chat away once a window
-  shows it, so under those it isn't opened.
+  shows it, so under those it isn't opened. A second bot waits for permission to run
+  a command during the update. Its run must end or let the user approve that same
+  command once. The bot must stay enabled with its settings intact through restart.
 - `--computers 3` links three private users, over an `ssh` of its own, and presses
   Update on the first.
 
@@ -4697,8 +4769,13 @@ scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
 scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
-The second line updates one published release to the one GitHub offers everybody, with
-its real signatures. Every computer then downloads what changed, some 100 MB.
+With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
+from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
+file list through its proxy, even with a rehearsal build, so the installed release
+must be 0.2.20 or later; older ones don't use the proxy. The report's `github_bytes`
+lists how much each computer fetched that way.
+With `--published` every computer contacts GitHub and downloads what changed in
+the release offered to everybody, some 100 MB.
 
 ## Troubleshooting
 

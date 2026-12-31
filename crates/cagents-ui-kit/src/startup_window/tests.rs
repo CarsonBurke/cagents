@@ -258,6 +258,7 @@ fn diagnostic_details_are_historical_fixed_categories_without_private_records() 
         cli_protocol: crate::terminal_ipc::PROTOCOL_VERSION,
         path: "/PRIVATE_DIAGNOSTICS_PATH".into(),
         chat_send_records: Some(Vec::new()),
+        update_adoption_records: Some(Vec::new()),
         transcript_caches: None,
         transcript_databases: Default::default(),
         holders_readable: false,

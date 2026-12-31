@@ -34,8 +34,10 @@ def ago(**since):
     return (datetime.now(timezone.utc) - timedelta(**since)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def answer(state=None, says="", offered="0.2.19", releases=RELEASES, commit=True, since=ago(minutes=9)):
-    status = state and {"context": {"state": state, "description": says, "createdAt": since}}
+def answer(state=None, says="", offered="0.2.19", releases=RELEASES, commit=True, since=ago(minutes=9),
+           creator="CarsonBurke"):
+    status = state and {"context": {"state": state, "description": says, "createdAt": since,
+                                    "creator": creator and {"login": creator}}}
     return {"object": {"status": status} if commit else None,
             "latestRelease": {"tagName": f"v{offered}"},
             "releases": {"nodes": [{"tagName": "nightly", "isDraft": False},
@@ -75,6 +77,31 @@ class Verdict(unittest.TestCase):
                 self.assertEqual(rehearsal.main(["require", SHA, "--bundle", BUNDLE]), 2)
             self.assertEqual(rehearsal.main(["require", "main", "--bundle", BUNDLE]), 2)
             self.assertEqual(rehearsal.main(["require", SHA, "--bundle", "latest"]), 2)
+
+    def test_only_the_account_that_rehearses_gives_verdicts(self):
+        for state in ("SUCCESS", "FAILURE", "PENDING"):
+            for creator in ("somebody", "github-actions[bot]", None):
+                self.assertEqual(self.require(state, COVERS, creator=creator, since=ago(hours=9)), 3)
+        self.assertIn("creator{login}", rehearsal.STANDING)
+
+    def test_how_several_commits_stand_is_asked_once(self):
+        verdicts = {SHA: ("SUCCESS", COVERS), OTHER: ("FAILURE", COVERS), "e" * 40: (), "f" * 40:
+                    ("ERROR", f"{rehearsal.GAVE_UP} no disk"),
+                    # People have this version already, and nothing can be said of its update any more.
+                    "9" * 40: ("SUCCESS", COVERS.replace("0.2.23", "0.2.19", 1))}
+        data = answer()
+        data |= {f"c{index}": answer(*verdict)["object"] for index, verdict in enumerate(verdicts.values())}
+        said = io.StringIO()
+        with patch.object(rehearsal, "query", return_value=data) as query, contextlib.redirect_stdout(said):
+            self.assertEqual(rehearsal.main(["standings", *verdicts]), 0)
+        self.assertEqual(query.call_count, 1)
+        self.assertTrue(all(f'c{index}:object(oid:"{sha}")' in query.call_args[0][0] for index, sha in enumerate(verdicts)))
+        rows = [line.split("\t") for line in said.getvalue().splitlines()]
+        self.assertEqual([(sha, standing) for sha, standing, _ in rows],
+                         list(zip(verdicts, ("passed", "failed", "none", "unknown", "unknown"))))
+        self.assertTrue(rows[3][2].endswith(f"ask {'f' * 40}"))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(rehearsal.main(["standings", SHA, "main"]), 2)
 
     def test_a_verdict_fits_the_length_github_keeps(self):
         covers = f"10.20.300 from 10.20.298 10.20.299 {BUNDLE}"
@@ -398,12 +425,12 @@ class Runner(unittest.TestCase):
         self.assertFalse(rehearsal.wants(SHA, "1"))
         self.assertTrue(self.recorded[-1][2].startswith(rehearsal.GAVE_UP))
 
-    def rehearse(self, proofs, **once):
+    def rehearse(self, proofs, untimed={}, **once):
         once = {name.strip("_").replace("_", "."): failures for name, failures in once.items()}
 
         def update_from(source, *_, walk):
             self.assertEqual(getattr(walk, "name", None), "walk.py" if source == "0.2.19" else None)  # once, after the update most people make
-            return proofs[source], once.get(source, [])
+            return proofs[source], once.get(source, []), untimed.get(source, [])
         with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
                 patch.object(rehearsal, "trusting", lambda version: version), \
                 patch.object(rehearsal, "update_from", update_from), \
@@ -435,6 +462,14 @@ class Runner(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as output:
             self.assertEqual(rehearsal.main(["require", SHA, "--bundle", BUNDLE]), 0)
         self.assertIn("; failed once: app_tabs", output.getvalue())
+        # So is that nobody could tell how long people wait, which fits beside it.
+        slow = {"kind": "client_waited_too_long", "area": "startup", "detail": "346 ms"}
+        permission = [{"kind": f"app_{part}", "area": "app", "detail": ""} for part in ("permission", "order", "bot")]
+        says = self.rehearse({"0.2.19": [], "0.2.22": []}, {"0.2.22": [slow]}, _0_2_19=permission)[-1][2]
+        self.assertEqual(says, f"{COVERS}; untimed; failed once: app_permission and 2 more")
+        self.assertLessEqual(len(says), 140)
+        self.assertEqual(json.loads(verdict.read_text())["not_measured"], {"0.2.22": ["client_waited_too_long: 346 ms"]})
+        self.assertEqual(rehearsal.COVERS.search(says)[0], COVERS)
         # A refusal isn't blamed on it.
         self.assertEqual(self.rehearse({"0.2.19": [], "0.2.22": [lost]}, _0_2_19=[tabs])[-1], (SHA, "failure", COVERS))
         kept = json.loads(verdict.read_text())
@@ -450,12 +485,13 @@ class Runner(unittest.TestCase):
                                  ([[slow], None], None), ([[slow, lost]], [slow, lost]), ([None], None),
                                  # A press in the app that failed once, or always.
                                  ([[tab], []], []), ([[tab, bot], []], []), ([[tab], [tab]], [tab]), ([[tab], [bot]], [bot]),
-                                 ([[tab, slow], []], []), ([[tab], [slow]], [slow]), ([[tab, lost]], [tab, lost]),
+                                 ([[tab, slow], []], []), ([[tab, lost]], [tab, lost]),
                                  ([[tab], None], None)):
             left = list(proofs)
 
             def prove(_, __, report, log, walk):
                 report.write_text(json.dumps({"legs": [], "left": len(left)}))
+                report.with_suffix(".service.log").write_text(f"{len(left)}")
                 log.write_text("")
                 shutil.rmtree(shots := report.with_suffix(".shots"), ignore_errors=True)
                 if left[0]:
@@ -466,7 +502,7 @@ class Runner(unittest.TestCase):
             with patch.object(rehearsal, "trusting", lambda version: version), patch.object(rehearsal, "prove", prove), \
                     contextlib.redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(rehearsal.update_from("0.2.19", "feed", self.state, walk="walk.py"),
-                                 (expected, proofs[0] if len(proofs) == 2 and expected == [] else []))
+                                 (expected, proofs[0] if len(proofs) == 2 and expected == [] else [], []))
             self.assertEqual(left, [])
             told = [f"release-rehearsal: from 0.2.19, which is done once more: {failure['kind']}: {failure['detail']}"
                     for failure in proofs[0] or ()] if len(proofs) == 2 else []
@@ -474,16 +510,16 @@ class Runner(unittest.TestCase):
             if len(proofs) == 2:
                 for name, tries_left in (("from-0.2.19-first", 2), ("from-0.2.19", 1)):
                     self.assertEqual(json.loads((self.state / f"{name}.json").read_text())["left"], tries_left)
+                    self.assertEqual((self.state / f"{name}.service.log").read_text(), str(tries_left))
                 self.assertEqual([path.name for path in (self.state / "from-0.2.19-first.shots").iterdir()], ["2"])
 
-    def test_too_slow_says_nothing_only_if_others_work_explains_all_of_it_twice(self):
-        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9,
-                 "legs": [{"stalled_by_others": 0.1}, {"stalled_by_others": 0.41}]}
-        slow, explained, crashed, lost = (
+    def test_too_slow_is_not_measured_where_others_work_explains_it_and_all_else_counts(self):
+        whole = {"draft_left": True, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{}]}
+        slow, explained, crashed, lost, tab = (
             {"kind": kind, "area": area, "detail": "", **more} for kind, area, more in (
                 ("client_waited_too_long", "startup", {"too_busy": False}),
                 ("command_waited_too_long", "switch", {"too_busy": True}),
-                ("harness_exception", "harness", {}), ("draft_lost", "windows", {})))
+                ("harness_exception", "harness", {}), ("draft_lost", "windows", {}), ("app_tabs", "app", {})))
 
         def update(*tries):
             left, script = list(tries), self.state / "prove-update"
@@ -494,29 +530,38 @@ class Runner(unittest.TestCase):
             Path(f"{script}.n").unlink(missing_ok=True)
             with patch.object(rehearsal, "trusting", lambda version: version), \
                     patch.object(rehearsal, "SCRIPTS", self.state), contextlib.redirect_stdout(io.StringIO()):
-                return rehearsal.update_from("0.2.22", "feed", self.state, walk="walk.py")[0]
+                return rehearsal.update_from("0.2.22", "feed", self.state, walk="walk.py")
 
         def report(*failures, **other):
             return whole | {"failures": list(failures)} | other
-        busy, quiet = report(explained), report(explained, slow)
-        with self.assertRaisesRegex(rehearsal.Busy, "only too slow from 0.2.22, .* 41% and 41% of the time"):
-            update(busy, busy)
-        self.assertEqual(update(busy, quiet), [explained, slow])
-        self.assertEqual(update(quiet, busy), [explained])
-        for halfway in (report(explained, crashed), report(explained, crashed, restarted_ms=None),
-                        report(explained, restarted_ms=None), report(explained, draft_left=False),
-                        report(explained, app=[])):
-            for tries in ((halfway, halfway), (busy, halfway), (halfway, busy)):
-                self.assertEqual(update(*tries), [explained])
-        self.assertEqual(update(busy, report(explained, lost)), [explained, lost])
-        self.assertEqual(update(busy, report()), [])
+        busy, unknown = report(explained), report(explained, slow)
+        self.assertEqual(update(busy, busy), ([], [], [explained]))
+        self.assertEqual(update(report(explained, tab), busy), ([], [tab], [explained]))
+        self.assertEqual(update(report(tab), busy), ([], [tab], [explained]))
+        self.assertEqual(update(busy, report()), ([], [explained], []))
+        # Twice too slow, and others' work doesn't explain it.
+        self.assertEqual(update(unknown, unknown), ([explained, slow], [], []))
+        self.assertEqual(update(unknown, report(slow, crashed)), ([slow], [], []))
+        # Once it does and once it doesn't, or it was met once.
+        for tries in ((busy, unknown), (unknown, busy), (report(tab), unknown)):
+            with self.assertRaisesRegex(rehearsal.Busy, "too slow from 0.2.22 in one of two updates"):
+                update(*tries)
+        # Not everything else was looked at, so that isn't a pass, nor does it refuse the commit.
+        for halfway in (report(explained, crashed), report(explained, restarted_ms=None),
+                        report(explained, draft_left=False), report(explained, app=[])):
+            for first in (busy, unknown, halfway):
+                self.assertEqual(update(first, halfway), (None, [], []))
+            self.assertEqual(update(halfway, busy), ([], [], [explained]))
+        # What isn't about time refuses it, however busy the host was.
+        self.assertEqual(update(busy, report(explained, lost)), ([explained, lost], [], []))
+        self.assertEqual(update(busy, report(explained, tab)), ([explained, tab], [], []))
 
     def test_a_busy_host_never_passes_or_hides_a_failure_and_is_given_up(self):
         def updates(**ends):
             def update_from(source, *_, walk):
                 if isinstance(end := ends[source.replace(".", "_")], Exception):
                     raise end
-                return end, []
+                return end, [], []
             return patch.object(rehearsal, "update_from", update_from)
         busy, lost = rehearsal.Busy("too slow, busy"), {"kind": "draft_lost", "area": "windows", "detail": "gone"}
         with patch.object(rehearsal, "fetch_bundle", lambda *_: ("0.2.23", BUNDLE, self.state)), \
@@ -558,6 +603,7 @@ class Runner(unittest.TestCase):
             with patch.object(rehearsal, "SCRIPTS", self.state):
                 self.assertEqual(rehearsal.prove("old", "feed", report, self.state / "log", walk), expected)
             self.assertEqual("--button --app of/the/commit.py --restart" in (self.state / "arguments").read_text(), bool(walk))
+            self.assertIn("--restart --steps --providers", (self.state / "arguments").read_text())
             self.assertEqual("--app" in (self.state / "arguments").read_text(), bool(walk))
 
 

@@ -1,7 +1,8 @@
 //! Which agents the person handed work to, and which problems with their
 //! pull requests were sent back to them. A send is written down before its
 //! message is, under the ID the message will have, so after a daemon stopped
-//! in between the mailbox tells whether it was sent.
+//! in between the mailbox tells whether it was sent. All of it has to outlast a
+//! power cut as the mailbox does, or an agent is sent the same thing twice.
 use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{TransactionBehavior, params, params_from_iter};
@@ -54,7 +55,7 @@ impl Store {
         agent: AgentId,
         at_unix_ms: u64,
     ) -> Result<(), String> {
-        self.0
+        self.flushed()?
             .execute(
                 "INSERT OR IGNORE INTO handed_over (agent, at_unix_ms) VALUES (?1, ?2)",
                 params![agent.to_string(), stored(at_unix_ms)],
@@ -145,8 +146,8 @@ impl Store {
     /// written, when the pull request's agent was told of any of its causes
     /// at that commit already.
     pub(in crate::host::work) fn begin_send(&mut self, send: &Sending) -> Result<bool, String> {
-        let tx = self
-            .0
+        let mut db = self.flushed()?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         let written = tx
@@ -189,7 +190,7 @@ impl Store {
 
     /// The mailbox has `message`.
     pub(in crate::host::work) fn posted(&mut self, message: MessageId) -> Result<(), String> {
-        self.0
+        self.flushed()?
             .execute(
                 "UPDATE sent_back SET posted = 1 WHERE message = ?1",
                 [message.to_string()],
@@ -220,8 +221,8 @@ impl Store {
 
     /// `message` was never posted: its agent was told of nothing.
     pub(in crate::host::work) fn withdraw(&mut self, message: MessageId) -> Result<(), String> {
-        let tx = self
-            .0
+        let mut db = self.flushed()?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         for table in ["sent_back", "sent_back_causes"] {
@@ -241,8 +242,8 @@ impl Store {
         pull_request: &str,
         causes: &BTreeSet<String>,
     ) -> Result<(), String> {
-        let tx = self
-            .0
+        let mut db = self.flushed()?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         for cause in causes {
@@ -280,8 +281,8 @@ impl Store {
         &mut self,
         before_unix_ms: u64,
     ) -> Result<(), String> {
-        let tx = self
-            .0
+        let mut db = self.flushed()?;
+        let tx = db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(failed)?;
         let before = [stored(before_unix_ms)];

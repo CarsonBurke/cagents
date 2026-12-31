@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_controls::Icon;
 use cagents_conversation_history::{
     remote::Unheard,
     wire::{Heard, Messages, Passage},
@@ -363,25 +364,35 @@ fn prepared_answer(
     Action::Prepared(card, attempt, result, None)
 }
 
+/// Whether this is the process `test` runs its body in. A device is selected
+/// for a whole process and saved in its config directory, so such a test runs
+/// again on its own, with directories of its own. `child` marks that run.
+fn in_own_process(child: &str, test: &str) -> bool {
+    if std::env::var_os(child).is_some() {
+        return true;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(child, "1")
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination() {
     const CHILD: &str = "CAGENTS_TEST_REMOVED_DEVICE_DRAFT";
     const TEST: &str = "app::resume_ui::tests::a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("XDG_DATA_HOME", root.path().join("data"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !in_own_process(CHILD, TEST) {
         return;
     }
     crate::device::save(crate::device::Device {
@@ -3884,8 +3895,49 @@ fn the_widest_reach_is_named_after_its_computer() {
         ..Scope::default()
     };
     assert_eq!(scope.label(Reach::Everywhere), "This computer");
+    assert_eq!(Reach::Everywhere.icon(), Some(Icon::Display));
     assert_eq!(scope.place(Reach::Everywhere), "on this computer");
     assert_eq!(scope.place(Reach::Project), "in shop");
+}
+
+/// In a window on another computer the widest reach is that computer's, with
+/// the name and icon the device menu gives it.
+#[test]
+fn the_widest_reach_of_a_device_window_is_that_device() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_REACH";
+    const TEST: &str = "app::resume_ui::tests::the_widest_reach_of_a_device_window_is_that_device";
+    if !in_own_process(CHILD, TEST) {
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "studio".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("studio")).unwrap();
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let scope = Scope {
+        reach: Reach::Everywhere,
+        project: "shop".into(),
+        ..Scope::default()
+    };
+    assert_eq!(Reach::Everywhere.icon(), Some(Icon::Server));
+    assert_eq!(scope.label(Reach::Everywhere), "studio");
+    assert_eq!(scope.place(Reach::Everywhere), "on studio");
+    assert_eq!(Reach::Project.icon(), Some(Icon::Folder));
+    assert_eq!(scope.place(Reach::Project), "in shop");
+
+    let directory = tempfile::tempdir().unwrap();
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![saved(directory.path())]);
+    app.resume_ui.scope = Some(scope);
+    app.resume_ui.indexing = Some((1, 4));
+    assert_eq!(app.resume_empty_reason(), "Looking for chats on studio…");
+    app.resume_ui.indexing = None;
+    assert_eq!(app.resume_empty_reason(), "No chats on studio yet.");
 }
 
 /// Choosing a chat that runs in a terminal of this window goes to that

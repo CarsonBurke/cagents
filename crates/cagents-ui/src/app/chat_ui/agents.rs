@@ -1501,7 +1501,7 @@ impl Runtime {
             None => "Back to the chat".to_owned(),
         })
         .id(card_control_id(target.card, BACK_CONTROL))
-        .class(crate::ui_controls::button::soft_class())
+        .class(crate::ui_controls::button::secondary_class())
         .padding([0.0, space::S])
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));

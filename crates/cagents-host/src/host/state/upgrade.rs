@@ -1,6 +1,7 @@
 //! Daemon upgrade preparation, terminal carrying, and checkpoint restore for [`HostState`].
 
 use super::*;
+use crate::diagnostics::{AdoptionProblem as Problem, AdoptionStep as Step};
 
 /// A confirmed preparation's refusal, as the update should take it. Its
 /// capability is minted by the same request, so an inventory that moved
@@ -1565,6 +1566,7 @@ pub(in crate::host) fn restore_orphaned_holders_preserving(
             let blocked = stopped.blocks_terminal(record.terminal)
                 && !preserved.contains(&record.terminal);
             if blocked {
+                host.lifecycle().taking_up().note_adoption(record.terminal, None, Step::RestoreTerminal, Problem::StoppedForUpdate);
                 tracing::warn!(name: "stopped_terminal_holder_left", terminal = %record.terminal, "an update stopped this terminal, so its holder is not taken up in this pass");
             }
             !blocked
@@ -1601,11 +1603,12 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
     admit: impl FnOnce() -> Option<A>,
 ) {
     let socket = crate::terminal::holder::socket(directory, record.terminal);
+    let taking_up = host.lifecycle().taking_up();
     // What the adopted worker inherits, until it is recorded on it.
     let mut unrecorded = None;
     let restored = (|| {
         let (recovery, screen_lost) =
-            host.lifecycle().taking_up().ask(INSPECTION, |answer_by| {
+            taking_up.inspect_helper(record.kind, record.terminal, INSPECTION, |answer_by| {
                 crate::terminal::inspect_holder_until(&socket, record, proof, answer_by)
             })?;
         let Some(_admitted) = admit() else {
@@ -1617,6 +1620,12 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
             last_exit: None,
         };
         unrecorded = Some((recovery.clone(), screen_lost));
+        taking_up.note_adoption(
+            record.terminal,
+            None,
+            Step::RestoreTerminal,
+            Problem::NotFinished,
+        );
         start_terminal_view(
             host,
             0,
@@ -1627,6 +1636,9 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
             Some(socket.clone()),
             Some(recovery),
         )
+        .inspect_err(|error| {
+            taking_up.terminal_failed(record.terminal, Step::RestoreTerminal, error)
+        })
         .map_err(|error| error.message)?;
         let (recovery, screen_lost) = unrecorded.take().expect("inherited before starting");
         host.lock()
@@ -1636,6 +1648,9 @@ pub(in crate::host) fn adopt_orphaned_holder<A>(
                 screen_lost,
                 recovery.source.resume_hint.as_deref(),
             )
+            .inspect_err(|error| {
+                taking_up.terminal_failed(record.terminal, Step::RecordTerminal, error)
+            })
             .map_err(|error| error.message)?;
         restore_adopted_authority(host, &recovery.source, &recovery.previous_sources);
         Ok::<_, String>(())
@@ -3173,6 +3188,17 @@ pub(super) fn adopt_carried_terminal(
     #[cfg(not(target_os = "macos"))]
     let parked = false;
     let mut error = "no directory for holders".to_owned();
+    let taking_up = host.lifecycle().taking_up();
+    taking_up.note_adoption(
+        id,
+        None,
+        Step::InspectTerminal,
+        if holders.is_some() {
+            Problem::NotFinished
+        } else {
+            Problem::NotFound
+        },
+    );
     if let Some(holders) = holders {
         let socket = holder_socket(holders, id);
         for attempt in 1..=ADOPTION_ATTEMPTS {
@@ -3199,6 +3225,12 @@ pub(super) fn adopt_carried_terminal(
                             )
                         })
                     {
+                        taking_up.note_adoption(
+                            id,
+                            None,
+                            Step::InspectTerminal,
+                            Problem::SessionMismatch,
+                        );
                         return Err("holder does not retain the checkpoint's issued lineage".into());
                     }
                     return Ok((recovery, screen_lost));
@@ -3220,10 +3252,12 @@ pub(super) fn adopt_carried_terminal(
             let (previous, screen_lost) = match previous {
                 Ok(previous) => previous,
                 Err(failure) => {
+                    taking_up.note_adoption(id, None, Step::InspectTerminal, Problem::Unavailable);
                     error = failure;
                     break;
                 }
             };
+            taking_up.note_adoption(id, None, Step::RestoreTerminal, Problem::NotFinished);
             let mut session = terminal.source.clone();
             session.continuity = TerminalContinuity::RelaunchAvailable {
                 recipe: session.launch.clone(),
@@ -3267,6 +3301,7 @@ pub(super) fn adopt_carried_terminal(
                     return true;
                 }
                 Err(failure) => {
+                    taking_up.terminal_failed(id, Step::RestoreTerminal, &failure);
                     error = failure.message;
                     let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                     if !hosted_before && state.terminals.contains_key(&id) {

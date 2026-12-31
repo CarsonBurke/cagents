@@ -659,7 +659,7 @@ where
         let background = if self.quiet && (disabled || !(hovered || state.is_open)) {
             Color::TRANSPARENT
         } else if disabled {
-            super::button::disabled_fill(theme)
+            design::lift_disabled(theme)
         } else {
             super::button::secondary_fill(theme, hovered, state.is_open)
         };

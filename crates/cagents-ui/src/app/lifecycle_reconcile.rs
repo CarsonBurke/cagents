@@ -1551,6 +1551,14 @@ impl Cagents {
         let Some(card) = self.workspace.focused().and_then(|id| self.card_state(id)) else {
             return;
         };
+        let open_worktree = |path: &Path| {
+            self.first_worktree_at(path)
+                .map(|(project, worktree)| SidebarAction::OpenWorktree {
+                    project_id: project.id,
+                    worktree_id: worktree.id,
+                    path: worktree.path.clone(),
+                })
+        };
         let action = match &card.kind {
             CardKind::Repository(view) => self
                 .sidebar_model
@@ -1574,28 +1582,8 @@ impl Cagents {
                             })
                         })
                 }),
-            CardKind::Terminal(session) => self.sidebar_model.projects.iter().find_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.path == session.launch.working_directory)
-                    .map(|worktree| SidebarAction::OpenWorktree {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                        path: worktree.path.clone(),
-                    })
-            }),
-            CardKind::Chat(session) => self.sidebar_model.projects.iter().find_map(|project| {
-                project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.path == session.launch.recipe.working_directory)
-                    .map(|worktree| SidebarAction::OpenWorktree {
-                        project_id: project.id,
-                        worktree_id: worktree.id,
-                        path: worktree.path.clone(),
-                    })
-            }),
+            CardKind::Terminal(session) => open_worktree(&session.launch.working_directory),
+            CardKind::Chat(session) => open_worktree(&session.launch.recipe.working_directory),
             CardKind::Browser(session) => self.sidebar_model.projects.iter().find_map(|project| {
                 #[cfg(target_os = "linux")]
                 let session = self.browser_own_session(card.id).unwrap_or(session);
@@ -1685,16 +1673,10 @@ impl Cagents {
                 bot_place::BotPlace::Shared => None,
             };
         }
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder && project.repository == path {
-                Some(WorkspaceDestination::Folder(project.id))
-            } else {
-                project
-                    .worktrees
-                    .iter()
-                    .find(|worktree| worktree.path == path)
-                    .map(|worktree| WorkspaceDestination::Worktree(worktree.id))
-            }
+        let (project, row) = self.checkout_project(path)?;
+        Some(match row {
+            Some(row) => WorkspaceDestination::Worktree(row.id),
+            None => WorkspaceDestination::Folder(project.id),
         })
     }
 

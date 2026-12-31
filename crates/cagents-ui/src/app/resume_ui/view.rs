@@ -1472,16 +1472,8 @@ pub(super) fn resume_reaches<'a>(
                     .align_y(Alignment::Center)
                     .into()
                 };
-                // The sidebar's icons: its worktree glyph for a worktree, a
-                // folder for a project. The device menu's for a computer.
-                let icon = match reach {
-                    Reach::Worktree => Some(crate::ui_controls::Icon::Worktree),
-                    Reach::Project => Some(crate::ui_controls::Icon::Folder),
-                    Reach::Everywhere => Some(crate::ui_controls::Icon::Display),
-                    Reach::Unsent => None,
-                };
                 let mut contents: Vec<Element<'_, Message>> = Vec::new();
-                if let Some(icon) = icon {
+                if let Some(icon) = reach.icon() {
                     contents.push(crate::ui_controls::passive_icon(
                         icon,
                         design::COMPACT_ICON_SIZE + 2,
