@@ -2216,7 +2216,8 @@ fn proofless_client_restore_of_a_pending_start_reports_transition_not_identity_m
     };
     server.join().unwrap();
     assert_eq!(failure.recovery, chat::Recovery::Retry);
-    assert_eq!(failure.message, "Chat is already starting or closing");
+    // What a window goes by to ask for the chat again.
+    assert!(failure.is_ownership_changing(), "{failure:?}");
     assert_eq!(
         host.lock().unwrap().chat_spawning.get(&source.id),
         Some(&source)
