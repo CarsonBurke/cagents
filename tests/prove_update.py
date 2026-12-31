@@ -1364,9 +1364,48 @@ class Restart(unittest.TestCase):
         self.assertIn("conversation codex-1", detail)
 
     def test_a_new_terminal_has_to_work_after_it(self):
-        for command in ("spawn", "write", "wait"):
+        for command in ("spawn", "write", "wait", "close"):
             with self.subTest(fails=command):
                 self.assertEqual([kind for kind, _ in self.restarted(no_terminal=command)], ["no_new_terminal"])
+
+    def test_a_new_terminal_claimed_during_close_must_still_answer_and_close(self):
+        changed = "Saved terminal ownership changed before close; no cleanup was started"
+
+        def check(*, message=changed, code="terminal_unavailable", retryable=True, fail_at=None,
+                  malformed=False, desktop=True):
+            error = {"kind": "protocol", "message": message, "details": {"code": code, "retryable": retryable}}
+            stderr = "connection closed" if malformed else json.dumps({"ok": False, "error": error})
+            run = object.__new__(proof.InstalledProof)
+            calls, failures = [], []
+
+            def cli(kind, command, *args, check=True, **_):
+                self.assertEqual(kind, "terminal")
+                calls.append((command, *args))
+                if command == "spawn":
+                    return 0, {"data": {"terminal": {"session": {"id": "t"}}}}, "", ""
+                if len(calls) == 4:
+                    self.assertFalse(check)
+                    return 1, None, "", stderr
+                self.assertTrue(check)
+                if command == fail_at and len(calls) > 4:
+                    raise RuntimeError(f"second {command} failed")
+                return 0, {}, "", ""
+
+            run.project, run.cli, run.has_desktop = Path("/work"), cli, desktop
+            run.record_failure = lambda kind, *_: failures.append(kind)
+            run.verify_new_terminal()
+            return calls[3:], failures, run.terminal_close_retried
+
+        close = ("close", "t")
+        again = [close, ("write", "t", "after refusal\n"), ("wait", "t", "--text", "got after refusal"), close]
+        self.assertEqual(check(), (again, [], True))
+        for index in (1, 2, 3):
+            with self.subTest(failure=again[index][0]):
+                self.assertEqual(check(fail_at=again[index][0]), (again[:index + 1], ["no_new_terminal"], index == 3))
+        for other in ({"message": "cleanup remains unconfirmed"}, {"retryable": False},
+                      {"code": "internal"}, {"malformed": True}, {"desktop": False}):
+            with self.subTest(reply=other):
+                self.assertEqual(check(**other), ([close], ["no_new_terminal"], False))
 
     def test_it_needs_an_installed_release(self):
         with patch.object(proof.torture, "check_caller_authority"), patch("sys.stderr"), \
