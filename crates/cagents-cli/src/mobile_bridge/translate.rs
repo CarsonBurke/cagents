@@ -450,40 +450,86 @@ fn failure_text<'a>(
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if provider == Provider::Claude
+        && let Some(login) = ClaudeLogin::parse(message)
+    {
+        return Cow::Owned(claude_login_text(login));
+    }
     if let Some(blocked) = blocked_text(provider, message) {
         return Cow::Owned(blocked);
     }
-    if message.starts_with(chat::failure::PROVIDER_EXITED)
-        && let Some(failure) = chat::failure::Failure::parse(provider, message)
-    {
-        // A more specific cause (such as a usage limit) can be reported
-        // together with the exit. Keep its own recovery advice.
+    let structured = restart.is_some()
+        || message.starts_with(chat::failure::PROVIDER_EXITED)
+        || message.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY);
+    if structured && let Some(failure) = chat::failure::Failure::parse(provider, message) {
+        if failure.kind == chat::failure::FailureKind::Authentication {
+            return Cow::Owned(join_sentence(
+                &failure.summary,
+                "Sign in to the account on your computer to continue.",
+            ));
+        }
+        // A bare exit without a stated stderr reason gets a short restart
+        // explanation with the next action; exits that carry a specific cause
+        // or stderr reason keep that reason so actionable detail is not lost.
         if failure.kind == chat::failure::FailureKind::Exited
             && failure.action.is_empty()
+            && !failure.summary.contains(": ")
             && let Some(command) = restart
         {
-            return Cow::Borrowed(match command {
-                chat::Command::Prompt { .. } | chat::Command::Slash { .. } => {
-                    "The agent couldn't start. Your message wasn't sent. Send it again to retry."
-                }
-                _ => "The agent couldn't start. Try again or open this chat on your computer.",
-            });
+            return Cow::Borrowed(bare_restart_failure(command));
         }
-        return Cow::Owned(if failure.action.is_empty() {
-            failure.summary
-        } else {
-            format!("{}. {}", failure.summary, failure.action)
-        });
+        return Cow::Owned(join_sentence(&failure.summary, failure.action));
+    }
+    if let Some(command) = restart
+        && is_bare_exit_summary(provider, message)
+    {
+        return Cow::Borrowed(bare_restart_failure(command));
     }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
-    let login = (provider == Provider::Claude)
-        .then(|| ClaudeLogin::parse(message))
-        .flatten();
-    let Some(login) = login else {
-        return Cow::Borrowed(chat::failure::reported_text(message));
+    Cow::Borrowed(chat::failure::reported_text(message))
+}
+
+fn bare_restart_failure(command: &chat::Command) -> &'static str {
+    match command {
+        chat::Command::Prompt { .. } | chat::Command::Slash { .. } => {
+            "The agent couldn't start. Your message wasn't sent. Send it again to retry."
+        }
+        _ => "The agent couldn't start. Try again or open this chat on your computer.",
+    }
+}
+
+fn is_bare_exit_summary(provider: Provider, message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed == "The reopened conversation stopped as soon as it started" {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix(provider.label()) else {
+        return false;
     };
+    !rest.contains(": ")
+        && (rest.starts_with(" quit unexpectedly with code ")
+            || matches!(
+                rest,
+                " was force-stopped" | " was stopped" | " crashed" | " stopped unexpectedly"
+            ))
+}
+
+fn join_sentence(summary: &str, action: &str) -> String {
+    let summary = summary.trim();
+    let action = action.trim();
+    if action.is_empty() {
+        return summary.to_owned();
+    }
+    if summary.ends_with(['.', '!', '?', '\u{2026}']) {
+        format!("{summary} {action}")
+    } else {
+        format!("{summary}. {action}")
+    }
+}
+
+fn claude_login_text(login: ClaudeLogin) -> String {
     let action = match login {
         ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
             "Sign in to the account on your computer to continue."
@@ -491,7 +537,22 @@ fn failure_text<'a>(
         ClaudeLogin::External => login.action(),
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
-    Cow::Owned(format!("{}. {action}", login.summary()))
+    join_sentence(login.summary(), action)
+}
+
+fn indicates_failed_standing(provider: Provider, message: &str) -> bool {
+    if let Some(failure) = chat::failure::Failure::parse(provider, message) {
+        return !matches!(
+            failure.kind,
+            chat::failure::FailureKind::AccountLimit
+                | chat::failure::FailureKind::Interrupted
+                | chat::failure::FailureKind::CommandOutOfMemory
+        );
+    }
+    message.starts_with(chat::failure::PROVIDER_EXITED)
+        || message.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
+        || message.starts_with("Cannot start ")
+        || is_bare_exit_summary(provider, message)
 }
 
 /// What the phone says of a request the provider's service turned down, as the
@@ -1374,8 +1435,9 @@ impl ResumeNote {
 pub struct Mirror {
     /// Names the conversation's permission modes.
     pub(super) provider: Provider,
-    /// A failed start leaves its reason beside the unsent draft.
-    resume_failure: Option<String>,
+    /// A failed start leaves its reason beside the unsent draft, with whether
+    /// the header should show Failed (usage-limit exits keep limit status).
+    resume_failure: Option<(String, bool)>,
     resume_note: Option<ResumeNote>,
     /// Where its steps name their paths from.
     place: Place,
@@ -1415,8 +1477,12 @@ impl Mirror {
     }
 
     pub(super) fn restart_refused(&mut self, command: &chat::Command, error: &mut api::Error) {
+        let failed = !matches!(
+            chat::failure::Failure::parse(self.provider, &error.message),
+            Some(failure) if failure.kind == chat::failure::FailureKind::AccountLimit
+        );
         error.message = failure_text(self.provider, &error.message, Some(command)).into_owned();
-        self.resume_failure = Some(error.message.clone());
+        self.resume_failure = Some((error.message.clone(), failed));
     }
 
     pub(super) fn resumed(&mut self, note: Option<String>) {
@@ -1437,15 +1503,17 @@ impl Mirror {
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
-        // A change notification can reattach to the same stopped agent.
-        // Only a fresh snapshot can tell us that the restart took effect.
-        let stopped = resumable(snapshot) && !snapshot.provider_parked;
-        if !stopped {
+        // A change notification can reattach to the same stopped or parked
+        // agent. Only a running snapshot tells us the restart took effect.
+        let resumable = resumable(snapshot);
+        if !resumable {
             self.resume_failure = None;
         }
-        if let Some(message) = &self.resume_failure {
+        if let Some((message, failed)) = &self.resume_failure {
             state.error = Some(message.clone());
-            state.standing = Some(api::Standing::Failed);
+            if *failed {
+                state.standing = Some(api::Standing::Failed);
+            }
         } else if let Some(message) = error {
             // The daemon's word on the permission mode stands below whatever
             // failed, and is kept there.
@@ -1463,7 +1531,10 @@ impl Mirror {
                 .flatten()
                 .map_or_else(|| failure_text(self.provider, reported, None), Cow::Owned);
             state.error = Some(format!("{said}{mode_notice}"));
-            if stopped && reported.starts_with(chat::failure::PROVIDER_EXITED) {
+            if resumable
+                && !snapshot.provider_parked
+                && indicates_failed_standing(self.provider, reported)
+            {
                 state.standing = Some(api::Standing::Failed);
             }
         }

@@ -577,6 +577,76 @@ fn a_refused_restart_preserves_recovery_advice_and_distinguishes_settings_from_m
     }
 }
 
+/// Waking a parked chat and restarting with actionable stderr both explain the
+/// failure cleanly, keep specific causes, and avoid marking usage limits Failed.
+#[test]
+fn a_parked_wake_or_stderr_restart_failure_keeps_specific_causes_and_limits() {
+    let parked_session = session();
+    let wake = (parked_session.id, OpenFor::ResumeParked);
+    let mut snapshot = ended();
+    snapshot.provider_parked = true;
+    snapshot.error = None;
+    let (watch, _daemon, lines, _shown) = follow_from(
+        &parked_session,
+        snapshot,
+        vec![
+            (
+                wake,
+                Err(api_error(
+                    api::ErrorCode::NotAllowed,
+                    "Provider exited with exit status: 1",
+                )),
+            ),
+            (
+                wake,
+                Err(api_error(
+                    api::ErrorCode::NotAllowed,
+                    "Provider exited with exit status: 1\nProvider stderr (last 16 KiB): error: no such model",
+                )),
+            ),
+            (
+                wake,
+                Err(api_error(
+                    api::ErrorCode::NotAllowed,
+                    "Provider exited with exit status: 1. Last ignored output: You've hit your limit · resets 3pm",
+                )),
+            ),
+        ],
+        Start {
+            starts_work: true,
+            ..Start::default()
+        },
+    );
+
+    assert!(watch.send(message(2, "Wake up", uuid::Uuid::new_v4())));
+    let failed = change(&lines);
+    assert_eq!(
+        failed.state.error.as_deref(),
+        Some("The agent couldn't start. Your message wasn't sent. Send it again to retry.")
+    );
+    assert_eq!(failed.state.standing, Some(api::Standing::Failed));
+    let _ = answer(&lines, 2).unwrap_err();
+
+    assert!(watch.send(message(3, "Try again", uuid::Uuid::new_v4())));
+    let with_stderr = change(&lines);
+    assert!(
+        with_stderr
+            .state
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("no such model")),
+        "{:?}",
+        with_stderr.state.error
+    );
+    assert_eq!(with_stderr.state.standing, Some(api::Standing::Failed));
+    let _ = answer(&lines, 3).unwrap_err();
+
+    assert!(watch.send(message(4, "One more", uuid::Uuid::new_v4())));
+    let limited = change(&lines);
+    assert_ne!(limited.state.standing, Some(api::Standing::Failed));
+    let _ = answer(&lines, 4).unwrap_err();
+}
+
 /// No opening is offered, so asking the daemon to resume it would fail here.
 #[test]
 fn a_phone_that_may_not_start_work_is_told_so_when_it_writes_to_an_ended_agent() {

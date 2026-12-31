@@ -104,6 +104,13 @@ class ConversationChromeTest {
         val restarted = SessionHeading.of(view, stopped.copy(standing = null, error = null), worktree = null)
         assertEquals(listOf("Idle"), restarted.status)
         assertFalse(restarted.failed)
+        val limited = SessionHeading.of(view, stopped, worktree = null, limit = "Out of usage until 18:00")
+        assertEquals(listOf("Out of usage until 18:00"), limited.status)
+        assertTrue(limited.limited)
+        assertFalse(limited.failed)
+        val offline = SessionHeading.of(view, stopped, worktree = null, listed = AgentStanding.NotConnected)
+        assertEquals(listOf("Not connected"), offline.status)
+        assertFalse(offline.failed)
     }
 
     @Test

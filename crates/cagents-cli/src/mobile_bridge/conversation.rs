@@ -869,8 +869,7 @@ impl Connection {
                 Ok(())
             }
             Err(mut error) => {
-                if restarting
-                    && error.code != api::ErrorCode::NotWatchable
+                if error.code != api::ErrorCode::NotWatchable
                     && let Some(command) = command
                 {
                     self.restart_refused(followed, command, &mut error);

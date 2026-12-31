@@ -2103,7 +2103,7 @@ pub struct ConversationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     /// As [`Session::standing`], of what the conversation itself shows:
-    /// `starting`, `stopping`, or what goes on in the background.
+    /// `starting`, `stopping`, `failed`, or what goes on in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<Standing>,
     /// A turn is running.

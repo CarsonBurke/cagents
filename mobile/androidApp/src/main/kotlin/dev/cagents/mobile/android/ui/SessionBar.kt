@@ -119,6 +119,7 @@ internal data class SessionHeading(
                 limited -> limit
                 stopped && failed -> wentWrong(listed)
                 state.busy && listed == AgentStanding.Stopping -> standingText(listed, null)
+                state.standing == AgentStanding.Failed && !stopped -> null
                 else -> standingText(state.standing, state.background)
             }
             return SessionHeading(
