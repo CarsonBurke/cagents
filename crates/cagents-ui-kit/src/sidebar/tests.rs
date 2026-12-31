@@ -27151,7 +27151,7 @@ fn bot_row_layout(
         advanced::{Shell, clipboard},
         mouse,
     };
-    let mut element = bots::bot_row(bot, "", false, true, false);
+    let mut element = bots::bot_row(bot, "", false, false);
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
     let size = Size::new(width, WORKTREE_ROW_HEIGHT);
@@ -27257,7 +27257,7 @@ fn what_a_bots_pin_stands_on_can_not_be_told_from_its_row() {
                     selected,
                     ..bot.clone()
                 };
-                let mut element = bots::bot_row(&bot, "", false, true, false);
+                let mut element = bots::bot_row(&bot, "", false, false);
                 let mut renderer = headless_renderer();
                 let mut tree = Tree::new(&element);
                 let row = element.as_widget_mut();
@@ -27324,16 +27324,20 @@ fn a_bots_pin_pins_it_and_a_pinned_one_is_unpinned() {
             loaded: true,
             ..BotList::default()
         };
-        let (model, state) = bot_mode(vec![bot], list);
-        crate::interaction::outwait_double_click();
-        let sent = bot_mode_presses([(&model, name), (&model, name)], &state);
-        assert_eq!(
-            sent,
-            [SidebarAction::TogglePinBot {
-                id,
-                pinned: !pinned
-            }]
-        );
+        let (model, bot_mode) = bot_mode(vec![bot], list);
+        // A pinned bot has a row over the projects too.
+        let over_projects = pinned.then(SidebarState::default);
+        for state in std::iter::once(bot_mode).chain(over_projects) {
+            crate::interaction::outwait_double_click();
+            let sent = bot_mode_presses([(&model, name), (&model, name)], &state);
+            assert_eq!(
+                sent,
+                [SidebarAction::TogglePinBot {
+                    id,
+                    pinned: !pinned
+                }]
+            );
+        }
     }
 }
 
