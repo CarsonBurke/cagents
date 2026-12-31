@@ -121,7 +121,7 @@ step chat
 ask
 shot question
 confirm='text in ("Remove", "Remove account")'
-if [ -n "$(locate '"Close this" in text or "Close it first" in text' 'x, y')" ]; then
+if [ -n "$(locate '"Close this" in text or "open pane" in text' 'x, y')" ]; then
     "$ne" drive click Cancel >/dev/null
     "$ne" drive key Escape >/dev/null
     "$ne" drive click 'Open channel Release notes' >/dev/null
