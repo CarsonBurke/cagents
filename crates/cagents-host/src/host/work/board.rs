@@ -607,7 +607,6 @@ mod tests {
             scan::Branch {
                 oid: "draft-oid".into(),
                 committed_at_unix_ms: Some(NOW - 50 * HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 2,
@@ -620,7 +619,6 @@ mod tests {
             scan::Branch {
                 oid: "merged-plain-oid".into(),
                 committed_at_unix_ms: Some(NOW - 50 * HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 1,
@@ -633,7 +631,6 @@ mod tests {
             scan::Branch {
                 oid: "unshared-oid".into(),
                 committed_at_unix_ms: Some(NOW - HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 3,
@@ -1211,7 +1208,6 @@ mod tests {
                     scan::Branch {
                         oid: head.oid.clone(),
                         committed_at_unix_ms: head.committed_at_unix_ms,
-                        worktree: primary.map(|_| checkout.path.clone()),
                         comparison: checkout.comparison.clone(),
                     },
                 );
