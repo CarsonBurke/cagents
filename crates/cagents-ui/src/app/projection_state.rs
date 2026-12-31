@@ -42,6 +42,11 @@ pub(super) enum Projection {
     /// draws it, and only the source control stages read it, to start the
     /// reads it now owes.
     SourceControl,
+    /// Only a chat's activity, attention, schedule, background work or
+    /// decision count changed. Sidebar channel/worktree/chat rows and an
+    /// open palette reflect it; worktree protections, ownership, source
+    /// control, chrome, inspectors and probes do not.
+    SidebarStatus,
     /// Anything else, including every user action.
     Full,
 }
@@ -55,6 +60,7 @@ impl Projection {
             Self::ScopedChrome(_) => "ScopedChrome",
             Self::TranscriptProbes => "TranscriptProbes",
             Self::SourceControl => "SourceControl",
+            Self::SidebarStatus => "SidebarStatus",
             Self::Full => "Full",
         }
     }

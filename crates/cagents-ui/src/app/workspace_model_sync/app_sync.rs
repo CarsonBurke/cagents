@@ -1674,6 +1674,7 @@ impl Cagents {
         changes: EdgeChanges,
     ) -> (Task<Message>, Projection) {
         let title = channel_title_only(edit, &changes.effects, &changes.views);
+        let agent_label_only = self.agents_only_renamed(edit, &changes);
         let mut phase = WorkspaceProjectionTiming::new(true);
         let Some(Installed {
             task: installed,
@@ -1721,10 +1722,64 @@ impl Cagents {
         {
             return (Task::batch([installed, title]), Projection::Full);
         }
+        if agent_label_only {
+            #[cfg(test)]
+            if !self.observed_run.is_some_and(|owed| owed.reconcile) {
+                super::reconcile_oracle::check_skipped(self, edit_kind(edit));
+            }
+            let naming_source = Arc::downgrade(&self.durable);
+            let naming = self.refresh_channel_naming();
+            let projection = if naming_source.as_ptr() == Arc::as_ptr(&self.durable) {
+                Projection::Unchanged
+            } else {
+                Projection::Chrome
+            };
+            return (Task::batch([installed, naming]), projection);
+        }
         (
             Task::batch([installed, self.reconcile_after_edge()]),
             Projection::Full,
         )
+    }
+
+    /// Whether `edit`/`changes` only updates `name` on agents that already
+    /// exist in `self.workspace_model.agents`, with no view, channel, project,
+    /// order, close or removal changes and no deferred reconciliation owed.
+    /// In that case pane adoption, view quarantine, shared-view reconciliation
+    /// and chrome cannot change (`agent.name` is not read by `sync_chrome`).
+    fn agents_only_renamed(&mut self, edit: &ModelEdit, changes: &EdgeChanges) -> bool {
+        if !matches!(edit, ModelEdit::AgentsChanged)
+            || self.observed_run.is_some_and(|owed| owed.reconcile)
+            || !changes.views.is_empty()
+            || !changes.effects.closed.is_empty()
+            || !changes.effects.channels.is_empty()
+            || !changes.effects.projects.is_empty()
+            || !changes.effects.removed_channels.is_empty()
+            || !changes.effects.removed_projects.is_empty()
+            || !changes.effects.navigation_orders.is_empty()
+            || changes.effects.project_order.is_some()
+            || changes.effects.browser_agents.is_some()
+            || !changes.effects.removed_agents.is_empty()
+            || changes.effects.agents.is_empty()
+            || self.reconciliation_owed_inner(false).is_some()
+        {
+            return false;
+        }
+        changes.effects.agents.iter().all(|incoming| {
+            self.workspace_model
+                .agents
+                .iter()
+                .find(|held| held.id == incoming.id)
+                .is_some_and(|held| {
+                    held.origin == incoming.origin
+                        && held.spec == incoming.spec
+                        && held.placement == incoming.placement
+                        && held.session == incoming.session
+                        && held.console == incoming.console
+                        && held.created_ms == incoming.created_ms
+                        && held.closed == incoming.closed
+                })
+        })
     }
 
     /// Work this window holds that only a complete reconciliation finishes,
@@ -1735,13 +1790,17 @@ impl Cagents {
     /// publish; every edge until it settles then reconciles, as before edges
     /// could skip, and the trace gives the reason.
     pub(super) fn reconciliation_owed(&mut self) -> Option<&'static str> {
+        self.reconciliation_owed_inner(true)
+    }
+
+    fn reconciliation_owed_inner(&mut self, include_naming: bool) -> Option<&'static str> {
         if !self.pending_repository_reconciliation.is_empty() {
             Some("a repository reconciliation is deferred")
         } else if self.holds_unpublished_local_chat() {
             Some("an unpublished local chat needs reconciliation")
         } else if self.holds_unqueued_creation() {
             Some("a new terminal's Insert wasn't queued")
-        } else if self.channel_title_suggestion_pending() {
+        } else if include_naming && self.channel_title_suggestion_pending() {
             Some("a channel name suggestion is waiting")
         } else if self.channel_ui.deletion_unsettled() {
             Some("a channel deletion is unsettled")
@@ -2528,12 +2587,18 @@ impl Cagents {
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
         // its revision and the navigation list its cache.
+        let mut navigation_orders: HashMap<&Path, &[crate::workspace_model::NavigationItem]> =
+            HashMap::with_capacity(model.navigation_orders.len());
+        for order in &model.navigation_orders {
+            navigation_orders
+                .entry(order.repository.as_path())
+                .or_insert(order.items.as_slice());
+        }
         let navigation_order = |project: &SidebarProject| {
-            model
-                .navigation_orders
-                .iter()
-                .find(|order| order.repository == project.repository)
-                .map_or(&[][..], |order| order.items.as_slice())
+            navigation_orders
+                .get(project.repository.as_path())
+                .copied()
+                .unwrap_or(&[])
         };
         if self
             .sidebar_model
@@ -2548,16 +2613,16 @@ impl Cagents {
                 }
             }
         }
+        let mut channel_indices: HashMap<ChannelId, usize> =
+            HashMap::with_capacity(self.durable.channels.len());
+        for (index, local) in self.durable.channels.iter().enumerate() {
+            channel_indices.entry(local.id).or_insert(index);
+        }
         for shared in &model.channels {
             if self.channel_ui.is_deleting(shared.id) || self.channel_ui.was_deleted(shared.id) {
                 continue;
             }
-            match self
-                .durable
-                .channels
-                .iter()
-                .position(|local| local.id == shared.id)
-            {
+            match channel_indices.get(&shared.id).copied() {
                 Some(index) => {
                     if self.absorb_shared_channel(index, shared) {
                         changed = true;
@@ -2565,7 +2630,11 @@ impl Cagents {
                 }
                 None => {
                     match self.adopt_shared_channel(shared, model.project(&shared.repository)) {
-                        Adoption::Applied => changed = true,
+                        Adoption::Applied => {
+                            let index = self.durable.channels.len().saturating_sub(1);
+                            channel_indices.insert(shared.id, index);
+                            changed = true;
+                        }
                         Adoption::Opening(task) => tasks.push(task),
                         Adoption::Retained => {}
                     }

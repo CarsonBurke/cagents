@@ -697,24 +697,51 @@ impl ProjectionInputs {
     }
 
     /// What the action changed, given the saved pane `before` and `now`. A
-    /// changed title reaches only the chrome, as a terminal's does; any other
-    /// change reaches the whole projection.
+    /// changed title reaches only the chrome, as a terminal's does; a change
+    /// confined to a chat's activity, attention, schedule, background work or
+    /// decision count reaches only the sidebar status rows; any other change
+    /// reaches the whole projection.
     fn projection(
         &self,
         after: &Self,
         before: Option<&CardState>,
         now: Option<&CardState>,
     ) -> Projection {
-        if self != after {
+        let structural_changed = self.presence != after.presence
+            || self.channel_title != after.channel_title
+            || self.scope != after.scope
+            || self.update != after.update
+            || self.preview != after.preview
+            || self.cards != after.cards
+            || self.channels != after.channels
+            || self.active_channel != after.active_channel
+            || self.focused != after.focused;
+        if structural_changed {
             return Projection::Full;
         }
+        let status_changed = self.activity != after.activity
+            || self.standing != after.standing
+            || self.attention != after.attention
+            || self.decisions != after.decisions
+            || self.resting != after.resting
+            || self.attention_stale != after.attention_stale;
+        let is_chat = now.is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
         match (before, now) {
-            (before, now) if before == now => Projection::Unchanged,
+            (before, now) if before == now => {
+                if !status_changed {
+                    Projection::Unchanged
+                } else if is_chat {
+                    Projection::SidebarStatus
+                } else {
+                    Projection::Full
+                }
+            }
             (Some(before), Some(now))
-                if CardState {
-                    title: now.title.clone(),
-                    ..before.clone()
-                } == *now =>
+                if !status_changed
+                    && CardState {
+                        title: now.title.clone(),
+                        ..before.clone()
+                    } == *now =>
             {
                 Projection::Chrome
             }
