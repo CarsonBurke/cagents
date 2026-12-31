@@ -351,6 +351,12 @@ fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
         ),
         (
             Provider::Codex,
+            "This request has been flagged for possible cybersecurity risk.",
+            "Codex's service refused to answer. This request has been flagged for possible cybersecurity risk.",
+        ),
+        (Provider::Codex, "", "Codex stopped with an error"),
+        (
+            Provider::Codex,
             "Unhandled frame 0x1f in decoder",
             "Codex stopped with an error: Unhandled frame 0x1f in decoder",
         ),
@@ -367,6 +373,11 @@ fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
     ] {
         let both = (shown.to_owned(), shown.to_owned());
         assert_eq!(said(provider, words, words), both);
+        // What the daemon says of the permission mode stays below it.
+        let notice = chat::failure::MODE_UNTAKEN;
+        let (error, item) = said(provider, words, &format!("{words}\n{notice}"));
+        assert_eq!(error, format!("{shown}\n{notice}"));
+        assert_eq!(item, shown);
     }
     // One about something else keeps its own words.
     let (error, _) = said(

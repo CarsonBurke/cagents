@@ -817,7 +817,7 @@ impl State {
                     failure.summary,
                     failure.action,
                     Some(failure.kind),
-                    failure.reason.map(reason_line),
+                    failure.reason.as_deref().map(reason_line),
                     false,
                 )
             } else if let Some(outcome) = DeliveryOutcome::parse(text) {
