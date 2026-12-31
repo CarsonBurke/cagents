@@ -125,6 +125,17 @@ pub(super) fn read_generation(
         .map_err(|e| e.to_string())
 }
 
+/// Only a first claim can join a pending direct Close. A second window
+/// can publish before the writer drains, so absence at the start of Close
+/// alone cannot distinguish the two. Older generations stay opaque.
+const FIRST_CLAIM: &str = "first:";
+
+pub(in crate::host) fn initial_window_pin(generation: &str) -> bool {
+    generation
+        .strip_prefix(FIRST_CLAIM)
+        .is_some_and(|id| uuid::Uuid::try_parse(id).is_ok())
+}
+
 impl Registry {
     /// A pin only defers retiring a worker alive on this boot. A process crash
     /// keeps a committed WAL frame in the OS, and power loss ends the worker
@@ -136,9 +147,9 @@ impl Registry {
             let generation = uuid::Uuid::new_v4().to_string();
             for terminal in terminals {
                 tx.execute(
-                    "INSERT INTO terminal_retention_pins(terminal,generation) VALUES (?1,?2)
-                     ON CONFLICT(terminal) DO UPDATE SET generation=excluded.generation",
-                    params![terminal.to_string(), generation],
+                    "INSERT INTO terminal_retention_pins(terminal,generation) VALUES (?1,?3 || ?2)
+                     ON CONFLICT(terminal) DO UPDATE SET generation=?2",
+                    params![terminal.to_string(), generation, FIRST_CLAIM],
                 )
                 .map_err(|error| error.to_string())?;
             }

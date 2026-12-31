@@ -121,6 +121,7 @@ mod terminal_conversations;
 pub(in crate::host) use terminal_conversations::TerminalAccount;
 mod terminal_owners;
 mod terminal_retention;
+pub(in crate::host) use terminal_retention::initial_window_pin;
 pub(in crate::host) mod terminal_sources;
 #[cfg(test)]
 mod view_cost_bench;
