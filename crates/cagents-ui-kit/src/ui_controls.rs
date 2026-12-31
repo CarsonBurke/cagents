@@ -73,9 +73,10 @@ pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::{yielding, yielding_to};
 
 pub use display::{
-    COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
-    home_folder, on_accent_color, path_from_home, sentence, time_caption,
+    COUNT_BADGE_HEIGHT, CountShape, CountTone, MONOGRAM, badge, bounded_badge, change_counts,
+    comment_card, count_badge, count_badge_width_bound, count_pill, display_path,
+    filter_count_badge, home_folder, monogram, on_accent_color, path_from_home, sentence,
+    time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;

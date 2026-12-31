@@ -1881,6 +1881,16 @@ impl Cagents {
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
+            Message::DiscardIssueCommentsAndClose(generation) => {
+                if generation != self.dialogs.automation_close_generation {
+                    return Task::none();
+                }
+                let Some(window) = self.dialogs.transient_work_close.take() else {
+                    return Task::none();
+                };
+                pull_request_review::issues::discard_unposted();
+                cosmic::task::message(Message::WindowCloseRequested(window))
+            }
             Message::DiscardUnsentChangesAndClose(generation) => {
                 if generation != self.dialogs.automation_close_generation {
                     return Task::none();

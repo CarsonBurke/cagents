@@ -308,17 +308,59 @@ pub fn change_counts<'a, Message: 'a>(counts: &str) -> Element<'a, Message> {
     }
 }
 
+/// The side of a [`monogram`].
+pub const MONOGRAM: f32 = 24.0;
+
+/// Stands in for the face of `name`: its initial, on a colour that is always
+/// the same for that name, so that who speaks shows without reading.
+pub fn monogram<'a, Message: 'a>(name: &str) -> Element<'a, Message> {
+    const WASH: f32 = 0.24;
+    let initial = name
+        .chars()
+        .find(|ch| ch.is_alphanumeric())
+        .map_or_else(|| "?".into(), |ch| ch.to_uppercase().to_string());
+    let color = name_color(name);
+    widget::container(
+        caption(initial)
+            .font(design::heading_font())
+            .class(cosmic::theme::Text::Default),
+    )
+    .center(MONOGRAM)
+    .class(cosmic::theme::Container::custom(move |theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(iced::Color { a: WASH, ..color })),
+            text_color: Some(design::tone_text_color_on_wash(theme, color, WASH)),
+            border: iced::Border {
+                radius: (MONOGRAM / 2.0).into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }))
+    .into()
+}
+
+/// A colour of `name`'s own, all equally strong: only the hue differs.
+fn name_color(name: &str) -> iced::Color {
+    // FNV-1a, which is the same in every build and window.
+    let hash = name.bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte.to_ascii_lowercase())).wrapping_mul(0x0100_0193)
+    });
+    let hue = (hash % 360) as f32 / 60.0;
+    let channel = |offset: f32| {
+        let at = (hue + offset) % 6.0;
+        let share = (2.0 - (at - 3.0).abs()).clamp(0.0, 1.0);
+        0.80 - 0.45 * share
+    };
+    iced::Color::from_rgb(channel(0.0), channel(4.0), channel(2.0))
+}
+
 pub fn comment_card<'a, Message: 'a>(
     author: &str,
     created_at: &str,
     body: Element<'a, Message>,
     actions: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    let initial = author
-        .chars()
-        .next()
-        .map(|ch| ch.to_uppercase().to_string())
-        .unwrap_or_else(|| "?".into());
     let time: Element<'a, Message> = match created_at.parse::<jiff::Timestamp>() {
         Ok(at) => time_caption(&crate::ui_controls::Calendar::now(), at),
         Err(_) => caption(created_at.to_owned()).into(),
@@ -326,15 +368,7 @@ pub fn comment_card<'a, Message: 'a>(
     widget::container(
         widget::column::with_children(vec![
             widget::row::with_children(vec![
-                widget::container(heading(initial))
-                    .center_x(24)
-                    .center_y(24)
-                    .class(design::surface(
-                        Some(design::raised),
-                        [design::RADIUS_M; 4],
-                        false,
-                    ))
-                    .into(),
+                monogram(author),
                 heading(author.to_owned()).width(Length::Fill).into(),
                 time,
                 actions,

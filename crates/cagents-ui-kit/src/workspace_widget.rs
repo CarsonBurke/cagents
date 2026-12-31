@@ -1270,12 +1270,13 @@ pub fn focus_card_if_outside<Message: Send + 'static>(
     })
 }
 
-/// Gives the keyboard to the first control Tab stops on inside `container`,
-/// where a reader on the keyboard goes on from, or to `fallback` while there is
-/// none there. It is scrolled into view. A control inside that has the keyboard
+/// Gives the keyboard to the first control Tab stops on inside `container`, or
+/// to `chosen` there if one is given, where a reader on the keyboard goes on
+/// from, or to `fallback` while there is none there. It is scrolled into view. A control inside that has the keyboard
 /// already keeps it.
 pub fn focus_first_within<Message: Send + 'static>(
     container: widget::Id,
+    chosen: Option<widget::Id>,
     fallback: widget::Id,
 ) -> Task<Message> {
     use cosmic::iced::advanced::widget::operation::{self, Outcome, focusable};
@@ -1285,6 +1286,7 @@ pub fn focus_first_within<Message: Send + 'static>(
     #[derive(Clone)]
     struct Enter {
         container: widget::Id,
+        chosen: Option<widget::Id>,
         fallback: widget::Id,
         /// The next traversal enters the container.
         entering: bool,
@@ -1304,11 +1306,15 @@ pub fn focus_first_within<Message: Send + 'static>(
 
         fn focusable(
             &mut self,
-            _id: Option<&widget::Id>,
+            id: Option<&widget::Id>,
             _bounds: Rectangle,
             state: &mut dyn operation::Focusable,
         ) {
-            let first = self.within && !self.found && state.is_focus_stop();
+            let wanted = self
+                .chosen
+                .as_ref()
+                .is_none_or(|chosen| id.is_some_and(|id| IdEq::eq(&id.0, &chosen.0)));
+            let first = self.within && !self.found && wanted && state.is_focus_stop();
             self.found |= first;
             if self.moving {
                 if first {
@@ -1349,6 +1355,7 @@ pub fn focus_first_within<Message: Send + 'static>(
 
     cosmic::iced::advanced::widget::operate(Enter {
         container,
+        chosen,
         fallback,
         entering: false,
         within: false,

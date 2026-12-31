@@ -3308,6 +3308,12 @@ impl Cagents {
         if matches!(kind, Some(CardKind::Automations)) && self.automation_ui.shows_import() {
             return Icon::Download.handle();
         }
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&id)
+            && pane.branch.is_none()
+            && pane.review.shows_issues()
+        {
+            return Icon::Issue.handle();
+        }
         self.card_provider(id)
             .map_or_else(generic, crate::ui_controls::provider_icon)
     }
