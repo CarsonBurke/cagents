@@ -308,7 +308,7 @@ def answering_peer(review):
                     return review.Scenario._request(self, frame, codex_home)
             return base.Scenario._request(self, frame, codex_home)
 
-    return types.SimpleNamespace(Scenario=Scenario, serve=base.serve)
+    return types.SimpleNamespace(Scenario=Scenario, serve=base.serve, resumed_sandbox=base.resumed_sandbox)
 
 
 def serve_stdio(peer, home, record, incoming, outgoing):
