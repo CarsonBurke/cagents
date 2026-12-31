@@ -1275,13 +1275,40 @@ impl Cagents {
         let state = &self.account_ui;
         let mut accounts: Vec<_> = accounts
             .into_iter()
-            .map(|account| (account, state.stopped(account, state.now_ms)))
+            .map(|account| {
+                let stopped = state.stopped(account, state.now_ms);
+                let idle = stopped.is_some() && !self.works_on_shared_login(account, current);
+                (account, stopped, idle)
+            })
             .collect();
-        accounts.sort_by_key(|(_, stopped)| stopped.is_some());
+        accounts.sort_by_key(|(.., idle)| *idle);
         accounts
             .into_iter()
-            .map(|(account, stopped)| self.account_row(account, stopped, names_agent, current))
+            .map(|(account, stopped, idle)| {
+                self.account_row(account, stopped, idle, names_agent, current)
+            })
             .collect()
+    }
+
+    /// Whether `account` takes work though another row has its login or home:
+    /// the chat in front goes on there, and chats start on the reader's
+    /// default.
+    fn works_on_shared_login(&self, account: &AccountState, current: Option<&AccountId>) -> bool {
+        let state = &self.account_ui;
+        (current == Some(&account.id) || self.reader_starts_on(account).is_some())
+            && account.usage().present
+            && !state.routing_blocked(&account.account, state.now_ms)
+            && matches!(
+                state.login_conflict(account),
+                Some(LoginConflict::SameLogin { .. } | LoginConflict::SameHome { .. })
+            )
+    }
+
+    /// Where the reader chose an account to start new chats on, whether they
+    /// start on `account`: that one, or the one that stands in while it is out.
+    fn reader_starts_on(&self, account: &AccountState) -> Option<StartsNewWork> {
+        self.starts_new_work(account.account.provider)
+            .filter(|starts| starts.default.is_some() && starts.account == account.id)
     }
 
     /// `Auto` on an agent's heading where cagents picks the account for
@@ -1297,13 +1324,14 @@ impl Cagents {
 
     /// One account of the popup's list, which opens its details: its ring,
     /// its name, what is left and when that resets, each in a column of its
-    /// own down the list. One that takes no work is dimmed and says why in
-    /// place of a figure.
+    /// own down the list. One that is `stopped` says why in place of a figure,
+    /// and is dimmed where it is `idle`.
     /// `names_agent` says which agent's it is, where no heading does.
     fn account_row<'a>(
         &'a self,
         account: &'a AccountState,
         stopped: Option<Stopped>,
+        idle: bool,
         names_agent: bool,
         current: Option<&AccountId>,
     ) -> Element<'a, Message> {
@@ -1342,7 +1370,7 @@ impl Cagents {
             );
         }
         let mut label = crate::ui_controls::fade_text(name.clone());
-        if stopped.is_some() {
+        if idle {
             label = label.class(quiet());
         }
         // What tells the account apart, beside its name.
@@ -1351,13 +1379,8 @@ impl Cagents {
             spoken.push("this chat".to_owned());
             marks.push(one_line("This chat").class(quiet()).into());
         }
-        // Which single account new chats start on where the reader chose one,
-        // whether that one or the one that stands in while it is out. The
-        // agent's heading says that cagents picks it otherwise.
-        if let Some(starts) = self.starts_new_work(provider)
-            && starts.default.is_some()
-            && starts.account == account.id
-        {
+        // The agent's heading says so where cagents picks it.
+        if let Some(starts) = self.reader_starts_on(account) {
             let why = starts
                 .why(&account.id)
                 .unwrap_or("New chats start on this account.");
