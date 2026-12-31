@@ -5863,7 +5863,10 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
     let projections = crate::app::terminal_output_tests::projections();
     let mut cache = Cache::new();
     let second = row(&app, "Row 2");
+    // Opened beneath a pointer that rests on a row, the picker keeps its own.
     cache = point(&mut app, cache, second);
+    assert_eq!(selected(&app), "Row 0");
+    cache = point(&mut app, cache, second + iced::Vector::new(1.0, 0.0));
     assert_eq!(selected(&app), "Row 2");
     // Leaving by any side, including below the dialog where the list
     // hears nothing, leaves the selection where it was.
