@@ -28,7 +28,7 @@ use overflow_fade::*;
 mod composer_popover;
 pub use composer_popover::composer_popover;
 mod pair;
-pub use pair::{footed, with_inspector};
+pub use pair::{footed, footed_reserving, with_inspector};
 mod hover_card;
 pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;

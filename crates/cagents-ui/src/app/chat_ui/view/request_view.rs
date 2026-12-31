@@ -148,22 +148,44 @@ impl<'a> RequestCard<'a> {
                         .into(),
                     );
                 }
-                top.push(match (&card.plan, &card.subject) {
+                let body = match (&card.plan, &card.subject) {
                     (Some(plan), _) => self.plan(plan),
                     (None, Some(_)) => self.asked(card),
                     (None, None) => self.question_fields(),
-                });
-                crate::interaction::footed(
-                    widget::column::with_children(top)
+                };
+                let stack = |rows| {
+                    widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .width(Length::Fill),
-                    widget::container(
-                        widget::column::with_children(self.foot())
-                            .spacing(step::GAP_M)
-                            .width(Length::Fill),
-                    )
-                    .padding(iced::Padding::ZERO.top(step::GAP_M)),
-                )
+                        .width(Length::Fill)
+                };
+                if self.request.kind == chat::RequestKind::Approval {
+                    // Measure the heading first: it can wrap too. Keep
+                    // non-scrollable notices/notes visible under `body`, and
+                    // reserve room for that upper region against the scrollable
+                    // answers so neither can crush the other to zero height.
+                    let pre = self.pre_answers();
+                    let upper = if pre.is_empty() {
+                        body
+                    } else {
+                        let pre_foot = widget::container(stack(pre))
+                            .padding(iced::Padding::ZERO.top(step::GAP_M));
+                        crate::interaction::footed(body, pre_foot)
+                    };
+                    let answers_foot = widget::container(stack(self.answers()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    let room = 6.0 * design::line_body() + 2.0 * FOCUS_RING_ROOM;
+                    top.push(crate::interaction::footed_reserving(
+                        upper,
+                        answers_foot,
+                        room,
+                    ));
+                    stack(top).into()
+                } else {
+                    let foot = widget::container(stack(self.foot()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    top.push(body);
+                    crate::interaction::footed(stack(top), foot)
+                }
             }
             _ => {
                 let mut rows = self.heading();
@@ -656,6 +678,12 @@ impl<'a> RequestCard<'a> {
 
     /// Everything that stays in view under what the request is about.
     fn foot(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = self.pre_answers();
+        rows.extend(self.answers());
+        rows
+    }
+
+    fn pre_answers(&self) -> Vec<Element<'a, Message>> {
         let mut rows = Vec::new();
         rows.extend(self.card.and_then(|card| self.unshown(card)));
         let fields_scrolled_above = self.card.is_some_and(|card| {
@@ -697,7 +725,11 @@ impl<'a> RequestCard<'a> {
                 uri,
             ));
         }
-        rows.push(self.answered_by());
+        rows
+    }
+
+    fn answers(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = vec![self.answered_by()];
         if let Some(note) = self.prompt_answering.clone() {
             rows.extend(prompt_answering_view(self.target, self.request, note));
         }
@@ -1053,6 +1085,12 @@ impl<'a> RequestCard<'a> {
         }
         // Keep the same two children when a chevron opens and closes, so
         // that its button keeps the keyboard and stays where it was pressed.
+        let menu_room = if open.is_some() {
+            // Two lines of a long alternative, with its padding and focus ring.
+            2.0 * (design::line_body() + space::S + FOCUS_RING_ROOM) + step::GAP_S
+        } else {
+            0.0
+        };
         let open = open.unwrap_or_else(|| widget::Space::new().into());
         let answers: Element<'a, Message> = if pinned {
             let controls = rows.padding(padding).width(Length::Fill);
@@ -1068,11 +1106,11 @@ impl<'a> RequestCard<'a> {
                 "Scroll for more answers and terms.".into()
             }))
             .max_height(self.ceiling / 2.0);
-            // Give the alternatives room even beside very tall answers.
-            // Together they must leave a third of the card for the request.
-            widget::container(crate::interaction::footed(open, controls))
-                .max_height(self.ceiling * 2.0 / 3.0)
-                .into()
+            widget::container(crate::interaction::footed_reserving(
+                open, controls, menu_room,
+            ))
+            .max_height(self.ceiling * 2.0 / 3.0)
+            .into()
         } else {
             widget::column::with_children(vec![open, rows.into()]).into()
         };

@@ -327,7 +327,7 @@ impl Operation for Scroll {
         }
         if self.only_overflow
             && !matches!(self.motion, Motion::Across(_))
-            && content.height <= bounds.height
+            && content.height <= bounds.height + 0.5
         {
             return;
         }

@@ -6092,6 +6092,45 @@ fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
         only_write(&repeated)["result"]["outcome"],
         json!({"outcome": "cancelled"})
     );
+    // Different IDs can still read alike after joining the agent's lines.
+    // The one-time answer must be distinguishable from the lasting one.
+    let alike = ask(json!([
+        {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+        {"optionId": "forever", "name": "Allow\nonce", "kind": "allow_always"},
+        {"optionId": "no", "name": "This\nproject", "kind": "reject_once"},
+        {"optionId": "never", "name": "This project", "kind": "reject_always"},
+        {"optionId": "again", "name": "This project", "kind": "reject_always"}
+    ]));
+    let request = alike
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        request.subject.as_ref().unwrap().allows.as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("once", "Allow once"),
+            ("forever", "Always allow"),
+            ("no", "Deny · This project"),
+            ("never", "Always deny · This project"),
+            ("again", "Always deny · This project (2)"),
+        ]
+    );
+    assert_eq!(
+        request.actions[1].description,
+        chat::ACP_LASTING_DESCRIPTION
+    );
     let step = ask(json!([
         allow,
         {"optionId": "ok", "name": "Reject", "kind": "reject_once"}

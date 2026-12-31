@@ -374,7 +374,7 @@ impl Acp {
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
-        let actions = options
+        let mut actions: Vec<_> = options
             .iter()
             .map(|(option, name, kind)| Choice {
                 id: option.clone(),
@@ -401,6 +401,7 @@ impl Acp {
                 },
             })
             .collect();
+        distinguish_options(&options, &mut actions);
         let calls = self.subagents.calls(&call_id).unwrap_or(&self.calls);
         // A subagent's request says which subagent asks: the agent's own
         // says only what it asks to do.
@@ -1274,12 +1275,13 @@ fn unknown_fields(params: &Value) -> String {
     }
 }
 
+const OPTION_KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
+
 /// The option of `kind` that answers this request and nothing more, out of
 /// each option's ID, name and kind. An agent may offer several of a kind,
 /// apart only by their names: then it is the one plainly named, since the
 /// others may cover more. One named as another kind of answer is none.
 fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String> {
-    const KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
     let mut of_kind = options.iter().filter(|(_, _, of)| of == kind);
     let named = |(_, name, _): &&(String, String, String)| option_label(name, kind).is_some();
     let one = match of_kind.clone().find(named) {
@@ -1291,7 +1293,7 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
     // an option over another of the same kind.
     let name = option_line(name);
     let otherwise = !name.is_empty()
-        && KINDS
+        && OPTION_KINDS
             .iter()
             .any(|other| *other != kind && option_label(&name, other).is_some());
     (!otherwise).then(|| id.clone())
@@ -1308,12 +1310,56 @@ fn option_line(name: &str) -> String {
         .join(" ")
 }
 
+/// Joining lines or naming a plain answer can leave two buttons saying the
+/// same thing. Say what each does, keeping any scope the agent named. The
+/// original options still decide which ID is offered and which one leads.
+fn distinguish_options(options: &[(String, String, String)], actions: &mut [Choice]) {
+    let names: Vec<_> = actions
+        .iter()
+        .map(|choice| option_words(&choice.label))
+        .collect();
+    for (index, (_, _, kind)) in options.iter().enumerate() {
+        let (earlier, rest) = actions.split_at_mut(index);
+        let label = &mut rest[0].label;
+        if names
+            .iter()
+            .filter(|name| **name == names[index])
+            .nth(1)
+            .is_some()
+            && let Some(does) = option_label("", kind)
+        {
+            *label = if OPTION_KINDS
+                .iter()
+                .any(|kind| option_label(label, kind).is_some())
+            {
+                does.into()
+            } else {
+                format!("{does} · {label}")
+            };
+        }
+        // Two IDs of the same kind can still carry the same name.
+        if earlier.iter().any(|choice| choice.label == *label) {
+            let original = std::mem::take(label);
+            for number in 2.. {
+                *label = format!("{original} ({number})");
+                if earlier.iter().all(|choice| choice.label != *label) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn option_words(name: &str) -> String {
+    name.trim().trim_end_matches(['.', '!']).to_lowercase()
+}
+
 /// What an option is called when its own name says no more than its kind
 /// does. Agents name the same answer Allow, Approve or Yes, and Reject,
 /// Decline or No; it reads the same whoever asks. A name that says more,
 /// such as what a lasting answer covers, is the agent's to keep.
 fn option_label(name: &str, kind: &str) -> Option<&'static str> {
-    let name = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let name = option_words(name);
     let (label, bare): (_, &[&str]) = match kind {
         "allow_once" => (
             "Allow once",
