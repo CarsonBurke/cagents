@@ -30,6 +30,7 @@ use iced::futures::{Stream, StreamExt, stream};
 use crate::{design, diff_view::SnippetHighlighter, settings::SyntaxTheme, text_selection};
 
 mod cache;
+pub mod math;
 
 /// The longest fence highlighted; a longer one is drawn plain.
 const HIGHLIGHT_LIMIT: usize = 64 * 1024;
@@ -501,12 +502,18 @@ impl Fence {
 /// Drawing and dropping one recurse, and anyone can write a comment.
 const MAX_NESTING: usize = 32;
 
-/// Parses Markdown for this viewer, which supplies its own code highlighting.
+/// Parses Markdown for this viewer, which supplies its own code highlighting
+/// and draws its [`math`].
 pub fn parse(source: &str) -> Arc<[markdown::Item]> {
-    if nests_too_deep(source, markdown::OPTIONS) {
+    let read = crate::markdown_source::rewrite_math(source);
+    if nests_too_deep(&read, markdown::OPTIONS) {
         return Arc::from([as_typed(source)]);
     }
-    markdown::parse_with_raw_code(source).collect()
+    if !read.contains('$') {
+        return markdown::parse_with_raw_code(&read, None).collect();
+    }
+    let items = markdown::parse_with_raw_code(&read, Some(math::read)).collect();
+    math::arranged(items).into()
 }
 
 /// `source` as one paragraph, for a text that can't be read as Markdown.
@@ -539,36 +546,48 @@ fn nests_too_deep(source: &str, options: pulldown_cmark::Options) -> bool {
 pub fn parse_with_lines(
     source: &str,
 ) -> (Arc<[markdown::Item]>, Arc<[std::ops::RangeInclusive<u32>]>) {
+    use crate::markdown_source::{CRLF, LINE, rewrite_math};
+
+    let read = rewrite_math(source);
     let mut line_starts = vec![0usize];
-    for (index, byte) in source.bytes().enumerate() {
-        if byte == b'\n' {
-            line_starts.push(index + 1);
-        }
-    }
+    line_starts.extend(
+        read.match_indices(['\n', LINE, CRLF])
+            .map(|(index, end)| index + end.len()),
+    );
     let line_of = |offset: usize| -> u32 {
         let one_based = line_starts.partition_point(|&start| start <= offset);
         u32::try_from(one_based.max(1)).unwrap_or(u32::MAX)
     };
-    if nests_too_deep(source, markdown::OPTIONS | markdown::FRONT_MATTER) {
+    if nests_too_deep(&read, markdown::OPTIONS | markdown::FRONT_MATTER) {
         return (
             Arc::from([as_typed(source)]),
-            Arc::from([1..=line_of(source.len().saturating_sub(1))]),
+            Arc::from([1..=line_of(read.len().saturating_sub(1))]),
         );
     }
     let mut items = Vec::new();
     let mut lines = Vec::new();
-    for (item, range) in markdown::parse_with_raw_code_and_ranges(source) {
+    let math = read.contains('$');
+    let read_math = math.then_some(math::read as markdown::ReadMath);
+    for (item, range) in markdown::parse_with_raw_code_and_ranges(&read, read_math) {
         let start = line_of(range.start);
         // Trim trailing newlines so a block ending with `\n` ends on its last
         // content line rather than the blank line beneath it.
         let mut end_offset = range.end;
-        let bytes = source.as_bytes();
+        let bytes = read.as_bytes();
         while end_offset > range.start && matches!(bytes.get(end_offset - 1), Some(b'\n' | b'\r')) {
             end_offset -= 1;
         }
         let end = line_of(end_offset.saturating_sub(1).max(range.start)).max(start);
-        items.push(item);
-        lines.push(start..=end);
+        let first = items.len();
+        if math {
+            math::arrange(item, &mut items);
+        } else {
+            items.push(item);
+        }
+        match &items[first..] {
+            [_] => lines.push(start..=end),
+            parts => lines.extend(math::lines_of(parts, &read[range], start)),
+        }
     }
     (Arc::from(items), Arc::from(lines))
 }

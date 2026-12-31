@@ -65,6 +65,8 @@ pub mod line_target;
 pub mod live_read;
 pub mod lsp;
 pub mod markdown_links;
+pub mod markdown_source;
+pub mod math;
 pub mod operation_recovery;
 pub mod pdf_viewer;
 pub mod picture_grid;

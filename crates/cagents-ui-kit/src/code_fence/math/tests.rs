@@ -1,0 +1,217 @@
+use super::*;
+use crate::code_fence::{parse, parse_with_lines};
+
+/// Made up, and written as a report is: formulas in a numbered list, in bold
+/// text, beside inline code and in nested bullets.
+const REPORT: &str = r"1. **Result for $T\to\infty$:** with shrinkage ($r = \sigma_{\text{err}}/\sigma_Q$), $\mathbb{E}[1/P\mid \hat P=p] \sim 1/(\rho^2 p)$ keeps a $1/p$ pole.
+2. **Why fixed $T$ fails:** via `ratio` $= G(1/2)/G(1)$, the number $\kappa_{\text{step}} = \frac{2\,\text{ratio}-1}{2\,\text{ratio}-0.5}$ gives `8M` ($0.398 \to +8.1\%$).
+3. **Kernel (`Name`):**
+   - Mapping `rank`'s value $p$ to $z = \mathrm{clamp}(\Phi^{-1}(1-p), -4, 4)$ fixes it.
+     - Lower tail: $\lambda_- = \max(\sqrt{\varepsilon/2},\; 0.65\,\kappa_{\text{step}})$
+";
+
+/// The texts of `items` in reading order, each with `[…]` around a formula
+/// in its line, `[[…]]` around one that is a block, and `{…}` around code.
+fn shown(items: &[Item]) -> Vec<String> {
+    fn text(text: &Text) -> String {
+        text.runs()
+            .map(|run| match run.drawn.as_ref().and_then(Written::of) {
+                Some(written) if written.formula.display => format!("[[{}]]", written.source()),
+                Some(written) => format!("[{}]", written.source()),
+                None if run.code => format!("{{{}}}", run.text),
+                None => run.text,
+            })
+            .collect()
+    }
+    fn read(items: &[Item], texts: &mut Vec<String>) {
+        for item in items {
+            match item {
+                Item::Paragraph(shown) | Item::Heading(_, shown) => texts.push(text(shown)),
+                Item::Image { alt, .. } => texts.push(text(alt)),
+                Item::CodeBlock { code, .. } => texts.push(format!("{{{code}}}")),
+                Item::Quote(items) => read(items, texts),
+                Item::List { bullets, .. } => {
+                    for bullet in bullets {
+                        let (Bullet::Point { items } | Bullet::Task { items, .. }) = bullet;
+                        read(items, texts);
+                    }
+                }
+                Item::Table { columns, rows } => {
+                    for column in columns {
+                        read(&column.header, texts);
+                    }
+                    for cell in rows.iter().flat_map(|row| &row.cells) {
+                        read(cell, texts);
+                    }
+                }
+                Item::Rule => {}
+            }
+        }
+    }
+    let mut texts = Vec::new();
+    read(items, &mut texts);
+    texts
+}
+
+fn parsed(source: &str) -> Vec<String> {
+    shown(&parse(source))
+}
+
+#[test]
+fn a_reports_formulas_are_all_drawn() {
+    let texts = parsed(REPORT);
+    assert_eq!(
+        texts[0],
+        r"Result for [$T\to\infty$]: with shrinkage ([$r = \sigma_{\text{err}}/\sigma_Q$]), [$\mathbb{E}[1/P\mid \hat P=p] \sim 1/(\rho^2 p)$] keeps a [$1/p$] pole."
+    );
+    let formulas = REPORT.matches('$').count() / 2;
+    assert_eq!(texts.concat().matches("[$").count(), formulas);
+    let (with_lines, lines) = parse_with_lines(REPORT);
+    assert_eq!(shown(&with_lines), texts);
+    assert_eq!(lines.as_ref(), [1..=5]);
+}
+
+#[test]
+fn every_delimiter_is_read_and_kept() {
+    assert_eq!(
+        parsed("One $a_1$, two \\(b_2\\).\n\n$$c_3$$\n\n\\[d_4\\]"),
+        [
+            "One [$a_1$], two [\\(b_2\\)].",
+            "[[$$c_3$$]]",
+            "[[\\[d_4\\]]]"
+        ]
+    );
+}
+
+#[test]
+fn formulas_are_drawn_in_headings_tables_quotes_and_links() {
+    assert_eq!(
+        parsed("## Rate $\\eta$\n\n> For *any $x$* here.\n\n[The $k$ page](https://example.test)"),
+        ["Rate [$\\eta$]", "For any [$x$] here.", "The [$k$] page"]
+    );
+    assert_eq!(
+        parsed("| Name | $\\sigma$ |\n|---|---|\n| $$x^2$$ | \\(y\\) |\n"),
+        ["Name", "[$\\sigma$]", "[$$x^2$$]", "[\\(y\\)]"],
+        "a cell has no room for a block"
+    );
+    let items = parse("[$k$](https://example.test)");
+    let Item::Paragraph(text) = &items[0] else {
+        panic!("expected a paragraph");
+    };
+    let run = text.runs().next().unwrap();
+    assert!(run.drawn.is_some());
+    assert_eq!(run.link.as_deref(), Some("https://example.test"));
+}
+
+#[test]
+fn prices_shell_variables_and_code_stay_as_written() {
+    for text in [
+        "It costs $5 to $10.",
+        "Set $PATH:$HOME first.",
+        "Use ${name}$(date) here.",
+        "One dollar $ alone.",
+    ] {
+        assert_eq!(parsed(text), [text]);
+        assert_eq!(shown(&parse_with_lines(text).0), [text]);
+    }
+    assert_eq!(parsed("Run `echo $a$` now."), ["Run {echo $a$} now."]);
+    assert_eq!(
+        parsed("```sh\necho $a$ \\(b\\)\n```"),
+        ["{echo $a$ \\(b\\)\n}"]
+    );
+}
+
+#[test]
+fn a_formula_that_cannot_be_drawn_shows_its_tex_and_no_other_is_affected() {
+    assert_eq!(
+        parsed("A $\\notacommand{x}$ beside $y$.\n\n$$\\alsonot$$\n\n\\(\\nor{this}\\)"),
+        [
+            "A {$\\notacommand{x}$} beside [$y$].",
+            "{$$\\alsonot$$}",
+            "{\\(\\nor{this}\\)}",
+        ]
+    );
+}
+
+#[test]
+fn display_math_is_a_block_wherever_it_was_written() {
+    assert_eq!(
+        parsed(
+            "So $$a+b$$ holds.\n\n- Then:\n  $$\n  c\n  = d\n  $$\n  after\n\n> \\[\n> e\n> \\]"
+        ),
+        [
+            "So",
+            "[[$$a+b$$]]",
+            "holds.",
+            "Then:",
+            "[[$$\nc\n= d\n$$]]",
+            "after",
+            "[[\\[\ne\n\\]]]",
+        ]
+    );
+}
+
+#[test]
+fn each_block_keeps_the_lines_it_was_written_on() {
+    let source = "# Top\n\nBefore\n$$\na\n= b\n$$\nafter\nit.\n\n\\[ c \\]\n\nEnd $d$\n";
+    let (items, lines) = parse_with_lines(source);
+    assert_eq!(
+        shown(&items),
+        [
+            "Top",
+            "Before",
+            "[[$$\na\n= b\n$$]]",
+            "after it.",
+            "[[\\[ c \\]]]",
+            "End [$d$]",
+        ]
+    );
+    assert_eq!(
+        lines.as_ref(),
+        [1..=1, 3..=3, 4..=7, 8..=9, 11..=11, 13..=13]
+    );
+    let (_, crlf) = parse_with_lines(&source.replace('\n', "\r\n"));
+    assert_eq!(crlf, lines);
+}
+
+/// Only an answer's Markdown is rewritten beyond its math.
+#[test]
+fn the_rest_of_a_document_reads_as_it_did_without_math() {
+    let plain = "---\ntitle: T\n---\n\n    indented\n\nA <b>tag</b> here.\n";
+    let (items, _) = parse_with_lines(plain);
+    let (with_math, _) = parse_with_lines(&format!("{plain}\n\\(x\\)\n"));
+    let texts = shown(&with_math);
+    assert_eq!(texts.last().unwrap(), "[\\(x\\)]");
+    assert_eq!(texts[..texts.len() - 1], shown(&items));
+}
+
+/// Opening a long document full of math, against the same one with its
+/// formulas set as code: `cargo test … -- --ignored --nocapture`.
+#[test]
+#[ignore = "performance measurement; run with --ignored --nocapture"]
+fn measure_a_document_full_of_math() {
+    let document = |open: &str, close: &str| -> String {
+        (0..200)
+            .map(|round| {
+                format!(
+                    "Step {round}: {open}\\mathbb{{E}}[r_{{{round}}}]{close} where \
+                     {open}a_t \\sim \\pi_\\Phi(\\mathcal{{H}}_{{1:t}}) + {round}{close}, and \
+                     {open}\\frac{{n(n+1)}}{{{round}}}{close} grows.\n\n"
+                )
+            })
+            .collect()
+    };
+    let time = |markdown: &str| {
+        let start = std::time::Instant::now();
+        std::hint::black_box(parse_with_lines(markdown));
+        start.elapsed()
+    };
+    let (math, code) = (document("$", "$"), document("`", "`"));
+    // The faces load once in the life of the application.
+    std::hint::black_box(math::typeset("x", false));
+    let (first, again, baseline) = (time(&math), time(&math), time(&code));
+    println!(
+        "{} bytes, 600 formulas: {first:?} first, {again:?} again; as code {baseline:?}",
+        math.len()
+    );
+}

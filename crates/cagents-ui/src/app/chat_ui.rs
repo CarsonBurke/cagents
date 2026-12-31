@@ -294,15 +294,6 @@ pub(super) fn prune_pasted_images() {
     clipboard_image::prune_cache();
 }
 
-/// [`Action::MathRendered`] each time the rasterizer has made formulas.
-fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
-    iced::futures::stream::unfold(math::rendered(), |mut receiver| async move {
-        receiver.changed().await.ok()?;
-        receiver.borrow_and_update();
-        Some((action(Action::MathRendered), receiver))
-    })
-}
-
 /// [`Action::EditPreviewsRead`] each time a large patch has been read for
 /// its edit card.
 fn edit_previews_read() -> impl iced::futures::Stream<Item = Message> + Send {

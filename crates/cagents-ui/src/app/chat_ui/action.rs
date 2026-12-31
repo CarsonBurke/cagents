@@ -75,9 +75,6 @@ pub enum Action {
     /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
-    /// Formulas have been rasterized, which drawing the visible
-    /// conversations again shows; see [`math`].
-    MathRendered,
     /// A large patch has been read for its edit card, which drawing the
     /// visible conversations again shows; see [`edit_card::Slot`].
     EditPreviewsRead,
@@ -1064,7 +1061,6 @@ impl Action {
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
@@ -1105,7 +1101,6 @@ impl Action {
             Self::SendAgain(..) => "SendAgain",
             Self::ReopenStopped(..) => "ReopenStopped",
             Self::FlowAvailable => "FlowAvailable",
-            Self::MathRendered => "MathRendered",
             Self::EditPreviewsRead => "EditPreviewsRead",
             Self::FlowRequest(..) => "FlowRequest",
             Self::FlowReady(..) => "FlowReady",
@@ -1730,7 +1725,6 @@ impl Action {
             | Self::ReattachDue(..)
             | Self::UpdateRecoveryReady
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FlowRequest(..)
             | Self::FlowReady(..)
