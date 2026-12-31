@@ -427,8 +427,7 @@ pub fn connect_ready_daemon_for_restore_at(
 }
 
 /// A person pressed Retry or Reconnect, or sent a message: what an earlier start
-/// failed for may be over, so the next one is made afresh. Everything they do to
-/// bring a chat back calls this first.
+/// failed for may be over, so the next one is made afresh.
 pub fn allow_restore_start() {
     RESTORE_START.allow();
     NEWER_STORE.allow();
