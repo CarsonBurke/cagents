@@ -43,4 +43,11 @@ done
 "$ne" drive hover 1,1 >/dev/null
 sleep 2
 "$ne" shot "$scene-delivery-notices"
+# The copy and time that pointing at each of these shows: the last of two
+# prompts in a row, a monitor's event and a report with nothing to open.
+for hover in 'prompt:the last one is done' 'monitor:finishing on the slowest' 'report:what a restart does'; do
+    "$ne" drive hover "${hover#*:}" >/dev/null
+    sleep 2
+    "$ne" shot "$scene-delivery-${hover%%:*}-hover"
+done
 printf '%s\n' 'Scene ready. Expand the command/report rows and capture details with native-evidence shot.'
