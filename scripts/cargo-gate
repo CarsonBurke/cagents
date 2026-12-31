@@ -33,7 +33,7 @@ fi
 # checkout whose gate is older than the installed one runs the installed one,
 # so a worktree that has fallen behind main does not keep main's fixes from its
 # builds.
-gate_version=91
+gate_version=92
 installed=${CAGENTS_BUILD_INSTALLED_GATE-/var/tmp/cagents-cargo-gate}
 # The helpers this gate runs are the ones beside the file it is, so an
 # installed gate keeps its own while a newer installation takes its name.
@@ -187,12 +187,14 @@ Environment:
                          shared jobserver
   CAGENTS_BUILD_IDLE=1   Build in the background of every other build and
                          test: only on CPU time nothing else wants, with
-                         Cargo jobs of its own
+                         Cargo jobs of its own. In line for a slot on the
+                         build host, it gives way as with `queued`
   CAGENTS_BUILD_IDLE=queued
                          For a build that can wait. In line for a slot on
                          the build host, builds without this setting go
-                         first if they come up to 2 hours after it; later
-                         ones do not, so its turn always comes. It then uses
+                         first if they come up to 2 hours after it (a merge
+                         train's, up to 3); later ones do not, so its turn
+                         always comes. It then uses
                          the shared jobserver while holding shares, and
                          lowers the priority of the separate test phase
   CAGENTS_BUILD_YIELD=1  Build at idle priority and exit 124 if shares

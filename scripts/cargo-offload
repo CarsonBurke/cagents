@@ -138,8 +138,9 @@ LEASE_FOLLOWS = 5
 # has waited longer than this is passed by none.
 TRAIN_LEAD = 60 * 60
 # How long, in seconds, a build marked as able to wait gives way: those that
-# aren't get in line ahead of it if they come within this after it. It never
-# gives way to one that comes later, so its turn always comes. On fw16's
+# aren't get in line ahead of it if they come within this after it, or a merge
+# train's within TRAIN_LEAD more. It never gives way to one that comes later,
+# so its turn always comes. On fw16's
 # busiest day, the longest waits for a slot were around two and a half hours.
 GIVES_WAY = 2 * 60 * 60
 # How often, in seconds, a waiting build hears how many are ahead of it now.
@@ -2666,6 +2667,10 @@ if command == "lease":
             except BlockingIOError:
                 lock.close()
                 continue
+            # One may have come since this round began.
+            if passed():
+                lock.close()
+                break
             if not built(index):
                 # It fills from now on, whether new or emptied before.
                 Path(slot, "made").touch()
@@ -4074,7 +4079,7 @@ class Offload:
                             + (f"; if this is stopped, this checkout's next build within "
                                f"{format_duration(PLACE_KEPT)} takes its place in line"
                                if self.place(top) else "")
-                            + (f"; as CAGENTS_BUILD_IDLE=queued asks, builds without it that come in the "
+                            + (f"; as CAGENTS_BUILD_IDLE={self.environment['CAGENTS_BUILD_IDLE']} asks, builds without it that come in the "
                                f"{GIVES_WAY // 3600} hours after it go first"
                                if self.standing(top) == "yields" else ""))
                     else:
@@ -4124,10 +4129,11 @@ class Offload:
 
     def standing(self, top):
         """How a build stands to the others in line: a merge train's goes
-        ahead of some, and one marked as able to wait after some."""
+        ahead of some, and one marked as able to wait, or to run in the
+        background, after some."""
         if self.in_train(top):
             return "train"
-        return "yields" if self.environment.get("CAGENTS_BUILD_IDLE") == "queued" else ""
+        return "yields" if self.environment.get("CAGENTS_BUILD_IDLE") in ("queued", "1") else ""
 
     def in_train(self, top):
         """Whether scripts/merge-train runs this build. It tells by what the
