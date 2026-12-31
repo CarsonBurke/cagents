@@ -9,9 +9,8 @@
 #   bot     a chat that is a run of an automation.
 set -euo pipefail
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/lib/fixture-home.sh"
-: "${CAGENTS_EVIDENCE_TASK:?name the native-evidence task}"
+require_fixture_home HOME "${CAGENTS_EVIDENCE_TASK:+$CAGENTS_EVIDENCE_TASK/fixture/home}"
 fixture=$CAGENTS_EVIDENCE_TASK/fixture
-require_fixture_home HOME "$fixture/home"
 require_fixture_home CLAUDE_CONFIG_DIR "$fixture/home/.claude"
 width=${1:?usage: chat-beginning-scene.sh WIDTH}
 case $width in *[!0-9]*) exit 2 ;; esac
