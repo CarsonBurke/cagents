@@ -283,13 +283,13 @@ impl Runtime {
             }
             // Its first attempt was refused, and it is asked for again. No
             // message is needed for that.
-            EmptyPage::Unread { .. }
+            EmptyPage::Unread { .. } | EmptyPage::Gone
                 if self.never_attached() && self.rejoin == reattach::Rejoin::Quiet =>
             {
                 EmptyPage::Connecting
             }
             // It hasn't been asked for yet, or is back by itself.
-            EmptyPage::Unread { .. }
+            EmptyPage::Unread { .. } | EmptyPage::Gone
                 if self.reconnects_quietly()
                     || matches!(self.page_wait, Some((_, PageWait::Answer))) =>
             {
@@ -2901,5 +2901,21 @@ mod tests {
         assert_eq!(app.chat_working_session(card), Some((session, false)));
         assert!(app.ask_before_chat_close(card).is_some());
         assert!(app.dialogs.chat_close_confirm.is_some());
+    }
+
+    /// A reconnecting chat whose saved file is missing says it is connecting
+    /// (or stays quiet while reconnecting quietly), rather than claiming its
+    /// messages are no longer saved while its agent may still answer.
+    #[test]
+    fn a_reconnecting_chat_with_missing_saved_history_still_says_connecting() {
+        let (mut app, card, ..) = resumed(Provider::Antigravity);
+        let target = chat_runtime(&app, card).target;
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.saved_view = Some(SavedView::Unavailable { gone: true });
+        runtime.rejoin = reattach::Rejoin::Quiet;
+        assert!(runtime.never_attached());
+        assert_eq!(runtime.empty_page(), EmptyPage::Connecting);
+        assert_eq!(runtime.empty_page().says(), "Connecting to this chat.");
+        assert!(runtime.page_is_on_its_way());
     }
 }
