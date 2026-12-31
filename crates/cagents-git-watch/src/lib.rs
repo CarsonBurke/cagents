@@ -474,19 +474,21 @@ impl Project {
         change.membership |= discovery;
     }
 
-    /// Checkouts with at least one installed content watch. A partially
-    /// covered checkout can still lose events for the directories we saw.
+    /// Checkouts whose files are covered by installed content watches (leaving
+    /// out worktrees in `unwatched`, such as those beyond the watch budget).
     /// Limiting the search to newly acquired watches identifies which
     /// checkouts need a catch-up read after an ordinary plan change.
     fn watched_files(
         &self,
         registered: &BTreeMap<PathBuf, RegisteredPath>,
+        unwatched: &BTreeSet<WorktreeId>,
         only_acquired: bool,
     ) -> BTreeSet<WorktreeId> {
         self.worktrees
             .iter()
             .filter(|worktree| {
                 worktree.interest.watches_files()
+                    && !unwatched.contains(&worktree.id)
                     && (registered
                         .range(worktree.root.clone()..)
                         .take_while(|(path, _)| path.starts_with(&worktree.root))
@@ -504,6 +506,56 @@ impl Project {
             })
             .map(|worktree| worktree.id)
             .collect()
+    }
+
+    /// Which watched worktrees of this project could have missed events
+    /// because the watch at `watch` was retired:
+    ///
+    /// - A content watch inside a worktree (`worktree.tracks(watch) == Some(Tracked::Directory)`)
+    ///   affects only that worktree, never siblings or an enclosing checkout
+    ///   whose census does not track it (such as `.worktrees/<name>`).
+    /// - A watch at or above a worktree's root (`worktree.root.starts_with(watch)`)
+    ///   affects the watched worktrees beneath it (such as a renamed parent
+    ///   directory or a retired enclosing recursive root).
+    /// - A worktree's private metadata watch (such as `git_dir/rebase-merge`
+    ///   or `common_dir/worktrees/<name>`) affects only that worktree, never
+    ///   siblings or shared metadata paths (`refs`, `reftable`, `worktrees`).
+    fn worktrees_affected_by_watch(
+        &self,
+        watch: &Path,
+        watched: &BTreeSet<WorktreeId>,
+    ) -> BTreeSet<WorktreeId> {
+        let mut affected = BTreeSet::new();
+        for worktree in &self.worktrees {
+            if !watched.contains(&worktree.id) {
+                continue;
+            }
+            if worktree.tracks(watch) == Some(Tracked::Directory)
+                || worktree.root.starts_with(watch)
+            {
+                affected.insert(worktree.id);
+            }
+        }
+        let shared_metadata = watch
+            .strip_prefix(&self.common_dir)
+            .ok()
+            .is_some_and(|rel| {
+                rel.starts_with("refs")
+                    || rel.starts_with("reftable")
+                    || rel == Path::new("worktrees")
+            });
+        if !shared_metadata
+            && let Some(owner) = self
+                .worktrees
+                .iter()
+                .filter(|worktree| watch.starts_with(&worktree.git_dir))
+                .max_by_key(|worktree| worktree.git_dir.components().count())
+                .map(|worktree| worktree.id)
+            && watched.contains(&owner)
+        {
+            affected.insert(owner);
+        }
+        affected
     }
 
     /// What `event` changed. `moved` compares the shared configuration with
@@ -1131,7 +1183,7 @@ impl Pending {
         flushed
     }
 
-    fn retire_watches(&mut self, event: &Event) -> bool {
+    fn retire_watches(&mut self, event: &Event, now: Instant) -> bool {
         if !matches!(
             event.kind,
             EventKind::Remove(RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other)
@@ -1139,24 +1191,36 @@ impl Pending {
         ) {
             return false;
         }
-        let mut affected = BTreeSet::new();
+        let mut affected: BTreeMap<ProjectId, Vec<PathBuf>> = BTreeMap::new();
         for path in &event.paths {
             for watch in self.watches.invalidated_by(path) {
                 if self.retired.insert(watch.clone()) {
-                    affected.extend(self.watches.paths[watch].iter().copied());
+                    for &id in &self.watches.paths[watch] {
+                        affected.entry(id).or_default().push(watch.clone());
+                    }
                 }
             }
         }
         let mut changed = false;
-        for id in affected {
-            if self.projects.contains_key(&id) {
-                let mut change =
-                    Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
-                change.coverage = Some(false);
-                change.recoverable = true;
-                self.changes.entry(id).or_default().merge(change);
-                changed = true;
-            }
+        for (id, watches) in affected {
+            let worktrees = {
+                let Some(project) = self.projects.get(&id) else {
+                    continue;
+                };
+                let mut worktrees = BTreeSet::new();
+                if let Some(watched) = self.watched_files.get(&id) {
+                    for watch in &watches {
+                        worktrees.extend(project.worktrees_affected_by_watch(watch, watched));
+                    }
+                }
+                worktrees
+            };
+            self.note_emitted(id, &worktrees, now);
+            let mut change = Change::recovering(worktrees);
+            change.coverage = Some(false);
+            change.recoverable = true;
+            self.changes.entry(id).or_default().merge(change);
+            changed = true;
         }
         changed
     }
@@ -1200,7 +1264,9 @@ impl Pending {
                 self.faulted = true;
             }
         }
-        let mut changed = event.as_ref().is_ok_and(|event| self.retire_watches(event));
+        let mut changed = event
+            .as_ref()
+            .is_ok_and(|event| self.retire_watches(event, now));
         let mut wake_loop = false;
         let affected = match &event {
             Ok(event) if !event.need_rescan() => event
@@ -1880,14 +1946,16 @@ impl Monitor {
                         .copied()
                         .collect::<BTreeSet<_>>();
                     drop(old_watches);
+                    let empty = BTreeSet::new();
                     let mut watched_files = projects
                         .iter()
                         .map(|(&id, project)| {
+                            let planned_unwatched = unwatched.get(&id).unwrap_or(&empty);
                             (
                                 id,
                                 (
-                                    project.watched_files(&registered, false),
-                                    project.watched_files(&registered, true),
+                                    project.watched_files(&registered, planned_unwatched, false),
+                                    project.watched_files(&registered, planned_unwatched, true),
                                 ),
                             )
                         })
