@@ -226,7 +226,7 @@ impl Runtime {
     }
 
     /// Why what waits here can't go through the composer.
-    fn queue_submit_refusal(&self) -> Option<&'static str> {
+    pub(super) fn queue_submit_refusal(&self) -> Option<&'static str> {
         let text = self.combined_followups().0;
         if !self.composer_is_untouched()
             || self
