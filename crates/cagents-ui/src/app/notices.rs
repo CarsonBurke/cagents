@@ -1296,7 +1296,7 @@ pub(super) const NOTICE_DETAIL_LINES: usize = 4;
 
 /// Button styling for a control inside a `notice_surface`.
 pub(super) fn notice_surface_button() -> cosmic::theme::Button {
-    crate::ui_controls::button::soft_class()
+    crate::ui_controls::button::secondary_class()
 }
 
 /// Button styling for a notice's lesser action: without a resting surface, so

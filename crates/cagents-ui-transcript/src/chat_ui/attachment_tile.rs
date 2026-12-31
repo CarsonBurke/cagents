@@ -381,9 +381,9 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for Tile<'_, Message> {
                 // The caret beside its reference marks it as hover does:
                 // Backspace or Delete there takes it.
                 if state.hovered || self.marked {
-                    crate::design::soft_lift_hovered(theme)
+                    crate::design::lift_hovered(theme)
                 } else {
-                    crate::design::soft_lift(theme)
+                    crate::design::lift(theme)
                 },
             );
         }

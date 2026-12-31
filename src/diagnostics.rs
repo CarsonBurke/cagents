@@ -25,6 +25,10 @@ pub use daemon_trace::install as install_daemon_tracing;
 #[cfg(feature = "host")]
 #[doc(hidden)]
 pub use daemon_trace::{record_left_running, record_lock_stall};
+mod adoption;
+#[cfg(feature = "host")]
+pub use adoption::record_update_failures;
+pub use adoption::{AdoptionFailure, AdoptionProblem, AdoptionStep};
 mod chat_send;
 pub use chat_send::ChatSendRefusal;
 #[cfg(feature = "ui")]
@@ -352,6 +356,7 @@ pub enum Event {
         id: Option<Uuid>,
         check: Check,
     },
+    UpdateAdoptionFailed(AdoptionFailure),
     ChatSendRefused {
         card: crate::model::CardId,
         generation: u64,
@@ -574,6 +579,13 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
         return Err(unsafe_path());
     }
     let mut parent = File::open("/")?;
+    // The application directory remains private even when opening a
+    // separate stream one level below the ordinary diagnostics log.
+    let private_levels = if path.parent().is_some_and(|p| p.ends_with("diagnostics")) {
+        3
+    } else {
+        2
+    };
     let parts: Vec<_> = path.components().collect();
     for (index, part) in parts.iter().enumerate().skip(1) {
         let Component::Normal(name) = part else {
@@ -615,7 +627,7 @@ fn directory(path: &Path, create: bool) -> io::Result<File> {
         {
             return Err(unsafe_path());
         }
-        if index + 2 >= parts.len() && (m.uid() != uid || m.mode() & 0o777 != 0o700) {
+        if index + private_levels >= parts.len() && (m.uid() != uid || m.mode() & 0o777 != 0o700) {
             return Err(unsafe_path());
         }
         parent = child;
@@ -1067,6 +1079,8 @@ pub struct Report {
     pub products: Vec<ProductReport>,
     /// Separate from lifecycle evidence, which must survive chat retry bursts.
     pub chat_send_records: Option<Vec<Record>>,
+    /// The version on each record is the daemon that failed its trial.
+    pub update_adoption_records: Option<Vec<Record>>,
     /// Original aggregate over the cache directories, including actor journals.
     pub transcript_caches: Option<crate::transcript_cache::Usage>,
     pub transcript_databases: TranscriptDatabases,
@@ -1159,6 +1173,7 @@ impl Report {
                 ));
             }
         }
+        adoption::report(&mut lines, self.update_adoption_records.as_deref(), now);
         match &self.chat_send_records {
             Some(records) => {
                 if let Some(record) = records
@@ -1365,6 +1380,7 @@ fn event_label(value: &Event) -> String {
                 reason.label()
             )
         }
+        Event::UpdateAdoptionFailed(failure) => failure.label(),
         Event::ProtocolMismatch => "protocol mismatch".into(),
         Event::EventsSkipped { count } => format!("{count} skipped events"),
     }
@@ -1430,8 +1446,8 @@ pub fn inspect_at(path: PathBuf) -> io::Result<Report> {
             None => ProductReport::from_records(product, readable, Vec::new()),
         })
         .collect();
-    let chat_send_records = match directory(&path.join(chat_send::DIRECTORY), false) {
-        Ok(dir) => read_product(&dir, Product::Ui).ok(),
+    let auxiliary = |name: &str, product| match directory(&path.join(name), false) {
+        Ok(dir) => read_product(&dir, product).ok(),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Vec::new()),
         Err(_) => None,
     };
@@ -1439,9 +1455,10 @@ pub fn inspect_at(path: PathBuf) -> io::Result<Report> {
         schema_version: SCHEMA_VERSION,
         cli_version: crate::version(),
         cli_protocol: crate::terminal::ipc::PROTOCOL_VERSION,
+        chat_send_records: auxiliary(chat_send::DIRECTORY, Product::Ui),
+        update_adoption_records: auxiliary(adoption::DIRECTORY, Product::Daemon),
         path,
         products,
-        chat_send_records,
         transcript_caches: None,
         transcript_databases: TranscriptDatabases::default(),
         holders_readable: true,
@@ -2235,6 +2252,69 @@ mod tests {
             }
             assert_eq!(std::fs::read(current).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn adoption_diagnostics_name_the_failed_version_even_after_rollback() {
+        use crate::agent::Provider;
+        let (_root, path) = fixture();
+        let session = Uuid::new_v4();
+        let separate = path.join(adoption::DIRECTORY);
+        let mut trial = Recorder::open_version(&separate, Product::Daemon, "0.9.1").unwrap();
+        let failure = AdoptionFailure {
+            session,
+            provider: Some(Provider::Codex),
+            step: AdoptionStep::ConfirmChat,
+            problem: AdoptionProblem::ConversationChanged,
+        };
+        trial.append(Event::UpdateAdoptionFailed(failure)).unwrap();
+        let mut previous = Recorder::open_version(&path, Product::Daemon, "0.9.0").unwrap();
+        previous.append(Event::Startup).unwrap();
+        previous.append(Event::Ready).unwrap();
+        let report = inspect_at(path.clone()).unwrap();
+        let records = report.update_adoption_records.as_ref().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].version, "0.9.1");
+        assert_eq!(
+            serde_json::to_value(&records[0].event).unwrap(),
+            serde_json::json!({
+                "kind":"update_adoption_failed", "session":session,
+                "provider":"Codex", "step":"confirm_chat", "problem":"conversation_changed"
+            })
+        );
+        let human = report.human();
+        assert!(
+            human.contains(&format!(
+                "Update to 0.9.1 could not carry over session {session}, Codex"
+            )),
+            "{human}"
+        );
+        assert!(human.contains("provider confirmed a different conversation"));
+        let daemon = &report.products[1];
+        assert_eq!(daemon.records.len(), 2);
+        assert_eq!(daemon.last_observed.as_ref().unwrap().version, "0.9.0");
+
+        let application = path.parent().unwrap();
+        std::fs::set_permissions(application, PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(
+            inspect_at(path.clone())
+                .unwrap()
+                .update_adoption_records
+                .is_none()
+        );
+        assert!(Recorder::open(&separate, Product::Daemon).is_err());
+        std::fs::set_permissions(application, PermissionsExt::from_mode(0o700)).unwrap();
+
+        // A corrupt supplemental record leaves ordinary diagnostics readable.
+        std::fs::write(separate.join(Product::Daemon.filename(0)), b"bad record\n").unwrap();
+        let damaged = inspect_at(path).unwrap();
+        assert!(damaged.update_adoption_records.is_none());
+        assert!(
+            damaged
+                .human()
+                .contains("Update adoption diagnostics unavailable")
+        );
+        assert_eq!(damaged.products[1].records.len(), 2);
     }
 
     #[test]

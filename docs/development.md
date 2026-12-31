@@ -4638,10 +4638,10 @@ Claude chat's whole transcript with what it was sent. Run it on fw16 from a plai
 # Between directories that hold a matched cagents and cagentsd:
 scripts/prove-update --version old=DIR --version new=DIR --route old,new,old --way update
 
-# A release that updates itself from a feed (see scripts/release feed), and goes back:
-scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back
+# Update from a feed (see scripts/release feed) and go back with Codex at work on both legs:
+scripts/prove-update --install RELEASE_DIR --feed FEED --windows --back --providers codex
 
-# The same, with a restart of everything in the end, as a release is rehearsed:
+# Rehearse a release by updating through the app, then restarting everything:
 scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app --restart --providers codex
 ```
 
@@ -4663,6 +4663,10 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
 - `--chats 80 --terminals 30 --providers codex,agy,muse,omp --other-chats 2` is a
   large workload, and `--past 1200` puts that many closed agents with their runs
   into the store.
+- Each provider named in `--providers` needs at least one turn in progress at every
+  switch. Increase `--hold` if its turns end too soon. For a round trip with Codex
+  use 0.2.23 or newer on both sides. Earlier versions cannot take over a running
+  Codex chat on the way back.
 - `--rounds N` walks the route again, for many switches in a row.
 - `--flushes` counts what the service flushes to disk during a switch with `--way
   update` (not `msync`), and how often it looks through all processes, with `strace`.
@@ -4740,8 +4744,12 @@ scripts/prove-network --install RELEASE_DIR --feed FEED [SCENARIO ...]
 scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 ```
 
-The second line updates one published release to the one GitHub offers everybody, with
-its real signatures. Every computer then downloads what changed, some 100 MB.
+With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
+from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
+file list through its proxy, even with a rehearsal build. The report's `github_bytes`
+lists how much each computer fetched that way.
+With `--published` every computer contacts GitHub and downloads what changed in
+the release offered to everybody, some 100 MB.
 
 ## Troubleshooting
 

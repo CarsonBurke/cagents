@@ -114,6 +114,9 @@ class GitHub(unittest.TestCase):
             self.assertRegex(headers["Content-Range"], rf"^bytes {wanted[0]}-[0-9]/10$")
         self.assertEqual(self.ask(f"{releases}/download/v0.2.4/pieces", Range="bytes=10-12")[0], 416)
         self.assertEqual(self.github.bytes, 18)
+        self.assertTrue(self.github.served("v0.2.4", "pieces"))
+        self.assertFalse(self.github.served("v0.2.3", "pieces"))
+        self.assertFalse(self.github.served("v0.2.4", "release-metadata-2.json"))
 
     def test_nothing_else_is_there(self):
         releases = "/CarsonBurke/cagents/releases"
@@ -596,6 +599,27 @@ class Others(unittest.TestCase):
                                   "omp": {"turns": {"cut": 1}, "next": {"refused": 1}}})
         self.assertEqual(run.failures, [("turn_cut", "omp-1: o"), ("next_prompt_refused", "omp-1: no")])
         self.assertEqual(others.runs, {"after-codex-1-1": "run of after-codex-1-1"})
+
+    def test_each_provider_needs_a_turn_in_hand_on_each_leg(self):
+        run = FakeProof()
+        run.others = proof.OtherChats(run, ["codex", "omp"], 2)
+        run.to_work = 5
+        for leg in (1, 2):
+            run.held = {"chat-1": f"claude-{leg}"}
+            run.others.held = {name: f"{leg}-{name}" for name in run.others.chats}
+            for token in (*run.held.values(), *run.others.held.values()):
+                run.note(1.0, token, "prompt_start")
+            run.note(2.0, f"{leg}-codex-1", "prompt_done")
+            if leg == 2:
+                run.note(2.0, "2-codex-2", "prompt_done")
+            report = {"leg": leg}
+            proof.Proof.service_ended(run, report, time.monotonic())
+            self.assertEqual(report["turns_in_hand"], 4 if leg == 1 else 3)
+            if leg == 1:
+                self.assertEqual(run.failures, [])
+        failure, = run.failures
+        self.assertEqual(failure[0], "nothing_at_work")
+        self.assertIn("codex", failure[1])
 
     def test_a_turn_that_ended_before_the_switch_proves_nothing_about_it(self):
         run = FakeProof()

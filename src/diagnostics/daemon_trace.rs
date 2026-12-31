@@ -182,7 +182,7 @@ fn lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) ->
 }
 
 /// Runs `work` on its own thread and waits for it at most `limit`.
-fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+pub(super) fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::sync_channel(1);
     let spawned = thread::Builder::new()
         .name("cagents-last-record".into())

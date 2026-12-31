@@ -1818,9 +1818,16 @@ as ever, and the status bar says that a run was skipped, with **See why** to the
 bot's page.
 
 **A command succeeds** runs a shell command of yours again and again,
-outside the agent's permissions. Each time it exits with zero, a run starts and is
+outside the agent's permissions. Time asleep counts toward the interval. If a
+check comes due while the computer sleeps, cagents checks once after it wakes,
+usually within a minute. When the command exits with zero, a run starts and is
 given its output. The same output starts another run no sooner than 5 minutes after
 the last one ended, and waits longer each time it comes again, up to an hour.
+
+If a run can't start yet, the bot holds the output and waits before checking
+that command again. Choose **Discard what it found** to give up this item.
+The command keeps checking at its usual interval. Until a successful check
+prints something different, the bot ignores that output, even after a restart.
 
 **Run a command first** runs a shell command, the precheck, in the chosen
 directory. If it exits with zero, the prompt is sent; any other exit skips the
