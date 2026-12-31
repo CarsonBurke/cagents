@@ -3685,11 +3685,13 @@ def main(argv=None):
             if thread.is_alive():
                 thread.join(timeout=90.0)
         for proof in proofs:
-            if options.report and proof.failures:
+            if options.report:
                 try:
-                    keep_pictures(proof.root, Path(options.report))
+                    keep_log(proof.root, Path(options.report))
+                    if proof.failures:
+                        keep_pictures(proof.root, Path(options.report))
                 except OSError as error:  # the private user has to go all the same
-                    print(f"prove-update: the pictures are lost: {error}", file=sys.stderr)
+                    print(f"prove-update: the pictures or the service's log are lost: {error}", file=sys.stderr)
             proof.teardown()
     reports = [proof.report() for proof in proofs]
     report = computers.report(reports) if options.computers else reports[0]
@@ -3702,6 +3704,12 @@ def main(argv=None):
     for leg in report["legs"] if options.computers else ():
         print(f"all on {leg['to']} {leg['all_ms']} ms after the press")
     return 0 if report["failure_count"] == 0 else 1
+
+
+def keep_log(root, report):
+    """Put what the services said beside the report, before the root goes: it tells which lock a command waited for."""
+    if (said := Path(root, "service.log")).is_file():
+        shutil.copyfile(said, report.with_suffix(".service.log"))
 
 
 def keep_pictures(root, report):

@@ -996,7 +996,8 @@ first also through what people do with the app (`--app`), as every update ends i
 That is done as the rehearsed commit's own `scripts/prove_update_app.py` does it, which knows
 what its controls are called.
 
-The verdict is the commit status `cagents/release-rehearsal`. It names the version, the
+The verdict is the commit status `cagents/release-rehearsal`, which counts only from the
+account that owns the repository, as fw16 has. It names the version, the
 releases it was updated from and the SHA-256 of the Linux archive, and counts for nothing
 else:
 
@@ -1020,9 +1021,12 @@ app_tabs`), which `require` and `ship` print, and in full in `verdict.json`: a c
 that fails now and then isn't refused, but whoever ships is told. That report and its
 pictures are kept as `from-VERSION-first.*`. An app or a service that ended meanwhile
 (`window_gone`, `service_gone`) is refused without a second try. If both were too slow,
-it failed, unless both got to the end and other people's work on the host explains every
-failure in both ([`too_busy`](development.md#proving-updates)): then the status says
-"Can't tell" with the shares, which is no pass, and counts as one of the three tries. A
+it failed, unless other people's work on the host explains it
+([`too_busy`](development.md#proving-updates)). Explained in both, that limit was not
+measured, and the update passes if all else was looked at and held: the status ends in
+`; untimed`, `verdict.json` has the times under `not_measured`, and `ship` says so.
+Explained in one of the two, the status says "Can't tell", which is no pass, and counts as
+one of the three tries. A
 commit that qualified again has another bundle. `ask` with the digest of its archive has
 that one rehearsed, as `ship` does. `ship` first checks with `ready`, before it asks for
 confirmation or waits for builds. Reports and output are in

@@ -4683,7 +4683,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   over HTTPS as people do, and nothing here reaches the network. The report's
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
-- `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
+- `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
+  pictures of a run with failures, in `REPORT.shots/`.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree

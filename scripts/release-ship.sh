@@ -490,7 +490,8 @@ require_rehearsal() {
         case $status in
             0)
                 # It counts as a pass, and whoever releases it should know.
-                [[ $reason != *'; failed once: '* ]] || once="; failed once: ${reason##*; failed once: }"
+                [[ $reason != *'; untimed'* ]] || once="; how long people wait was not measured, as the build host was too busy"
+                [[ $reason != *'; failed once: '* ]] || once+="; failed once: ${reason##*; failed once: }"
                 step "The update to it was rehearsed$once"
                 return 0
                 ;;
@@ -524,19 +525,22 @@ standing_of() {
 
 # The commit to release of the SHAs given, which are complete, as "SHA BEHIND":
 # the newest whose rehearsal passed, so that nothing is left to wait for; else the
-# newest that may still pass. One of another version than main's is for neither.
+# newest that has yet to be rehearsed; else the newest whose rehearsal gave up, which
+# needs somebody to look. One of another version than main's is for none.
 newest_rehearsed() {
-    local verdicts=$1 released=$2 sha passed='' open=''
+    local verdicts=$1 released=$2 sha passed='' open='' unknown=''
     shift 2
     for sha in "$@"; do
         [[ $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || continue
         case $(standing_of "$sha") in
             passed) passed+="$sha"$'\ttrue\n' ;;
             failed) ;;
+            unknown) unknown+="$sha"$'\ttrue\n' ;;
             *) open+="$sha"$'\ttrue\n' ;;
         esac
     done
-    newest_qualified_actions "$passed" "$verdicts" "$released" || newest_qualified_actions "$open" "$verdicts" "$released"
+    newest_qualified_actions "$passed" "$verdicts" "$released" || newest_qualified_actions "$open" "$verdicts" "$released" \
+        || newest_qualified_actions "$unknown" "$verdicts" "$released"
 }
 
 # Sets SHIP_SHA to the commit to release: COMMIT, or of main's commits whose

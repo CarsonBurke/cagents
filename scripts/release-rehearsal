@@ -70,6 +70,8 @@ TRIES = 3
 WALK = "scripts/prove_update_app.py"
 TOO_SLOW = ("client_waited_too_long", "command_waited_too_long")
 GAVE_UP = "Gave up."
+# Ends what a pass says if the host was too busy to tell how long the update kept people waiting.
+UNTIMED = "; untimed"
 # How many of a commit's qualification runs are looked through for its bundle.
 LOOKED_THROUGH = 5
 # How many of the newest runs are looked through for a bundle nobody asked for. Those cancelled early have none.
@@ -94,7 +96,7 @@ class Broken(Exception):
 
 
 class Busy(Broken):
-    """It was only too slow, on a host that was too busy to tell why."""
+    """It was too slow, and whether that was the update or the host can't be told."""
 
 
 def key_of(version):
@@ -143,16 +145,21 @@ def query(fields):
 
 
 def standing(data):
-    """The state a commit's verdict has, what it says and since when, or (None, "", None)."""
+    """The state a commit's verdict has, what it says and since when, or (None, "", None).
+
+    Whoever can write to the repository can set any status, and so can a workflow of a branch. Only
+    the account that the build host rehearses with gives verdicts."""
     commit = data.get("object")
     if not commit:
         raise Broken("GitHub doesn't know this commit")
     status = (commit.get("status") or {}).get("context") or {}
+    if (status.get("creator") or {}).get("login") != REPOSITORY.split("/")[0]:
+        return None, "", None
     since = status.get("createdAt")
     return status.get("state"), status.get("description") or "", since and datetime.fromisoformat(since)
 
 
-STANDING = 'object(oid:"%s"){... on Commit{status{context(name:"' + CONTEXT + '"){state description createdAt}}}}'
+STANDING = 'object(oid:"%s"){... on Commit{status{context(name:"' + CONTEXT + '"){state description createdAt creator{login}}}}}'
 LOOK = f"look at `journalctl --user -u {UNIT.replace('.timer', '')}` on {HOST}"
 
 
@@ -382,7 +389,7 @@ def clear_up():
     """Remove what a rehearsal that was killed left. The caller holds the lock, so none is going on."""
     shutil.rmtree(STATE / "work", ignore_errors=True)
     for log in (STATE / "reports").glob("*/from-*.log"):
-        if log.with_suffix(".json").exists():
+        if log.name.endswith(".service.log") or log.with_suffix(".json").exists():
             continue  # it got to the end, and removed its private user itself
         root = re.search(r"\broot=(/var/tmp/ti[a-z0-9_]{8})\b", log.read_text(errors="replace"))
         if root and Path(root[1], ".rehearse-update").exists():
@@ -487,10 +494,11 @@ def walk_of(sha, work):
 def prove(source, feed, report, log, walk):
     """What failed in one update, and with `walk` in the app after it, or None if the run broke off by itself."""
     report.unlink(missing_ok=True)
+    report.with_suffix(".service.log").unlink(missing_ok=True)
     shutil.rmtree(report.with_suffix(".shots"), ignore_errors=True)
     with log.open("w") as stream:
         proof = subprocess.Popen([SCRIPTS / "prove-update", "--install", source, "--feed", feed, "--windows",
-                                  "--button", *(["--app", walk] if walk else []), "--restart", "--providers", "codex",
+                                  "--button", *(["--app", walk] if walk else []), "--restart", "--steps", "--providers", "codex",
                                   "--quiet", str(QUIET_SECONDS), "--report", report],
                                  stdin=subprocess.DEVNULL, stdout=stream, stderr=subprocess.STDOUT)
         try:
@@ -520,32 +528,39 @@ def got_to_the_end(said, walk):
 
 
 def update_from(source, feed, kept, walk):
-    """What failed in the update from `source`, or None if nothing could be said, and what
-    failed only the first time.
+    """What failed in the update from `source`, or None if nothing could be said, what failed
+    only the first time, and what took too long while the host was too busy to say why.
 
     The host is everybody's, so one update that only took too long is done once more, and so
     is one that was fine until the app was gone through, some sixty presses and waits. It
-    passes only if nothing at all fails then: a control that is broken fails twice. If
-    others' work explains twice that it was too slow, that says nothing."""
+    passes only if nothing else fails then: a control that is broken fails twice. Too slow
+    twice is a failure, but not where others' work explains it: that wasn't measured, and all
+    else was. Too slow for no such reason in one of the two leaves open what it was."""
     report, log = (kept / f"from-{source}.{kind}" for kind in ("json", "log"))
-    failures, once = prove(trusting(source), feed, report, log, walk), []
+    failures, once, untimed = prove(trusting(source), feed, report, log, walk), [], []
     if failures and all(may_have_slipped(failure) for failure in failures):
-        busy = [stall_of(report, walk)]
         print(*(f"release-rehearsal: from {source}, which is done once more: {told(failure)}" for failure in failures),
               sep="\n", flush=True)
-        for path in (report, log, report.with_suffix(".shots")):
+        for kind in (".json", ".log", ".service.log", ".shots"):
+            kept_as = report.with_stem(f"{report.stem}-first").with_suffix(kind)
+            shutil.rmtree(kept_as, ignore_errors=True)
             with contextlib.suppress(FileNotFoundError):  # no pictures
-                kept_as = path.with_stem(f"{path.stem}-first")
-                shutil.rmtree(kept_as, ignore_errors=True)
-                path.replace(kept_as)
+                report.with_suffix(kind).replace(kept_as)
         first, failures = failures, prove(trusting(source), feed, report, log, walk)
         once = first if failures == [] else []
         if failures and all(failure["kind"] in TOO_SLOW for failure in failures):
-            busy.append(stall_of(report, walk))
-            if None not in busy:
-                raise Busy(f"only too slow from {source}, while others' work kept the CPUs from it "
-                           f"{' and '.join(f'{share:.0%}' for share in busy)} of the time")
-    return failures, once
+            unexplained = [any(failure["kind"] in TOO_SLOW and failure.get("too_busy") is not True for failure in each)
+                           for each in (first, failures)]
+            if not all(unexplained):
+                if not is_whole(report, walk):
+                    return None, [], []
+                if any(unexplained):
+                    raise Busy(f"too slow from {source} in one of two updates, which others' work doesn't explain")
+                once = [failure for failure in first if failure["kind"] not in TOO_SLOW]
+                failures, untimed = [], failures
+                print(*(f"release-rehearsal: from {source}, not measured on a busy host: {told(failure)}" for failure in untimed),
+                      sep="\n", flush=True)
+    return failures, once, untimed
 
 
 def may_have_slipped(failure):
@@ -567,17 +582,13 @@ def in_short(once):
     return f"; failed once: {kinds[0]}{more}" if kinds else ""
 
 
-def stall_of(report, walk):
-    """How much of a switch others' work took the CPUs, if the update got to its end and that explains all that failed
-    in it, the harness's own failures too."""
+def is_whole(report, walk):
+    """Whether the update got to its end, and all that was to be looked at was."""
     said = json.loads(report.read_text())
     try:
-        whole = got_to_the_end(said, walk)
+        return got_to_the_end(said, walk) and not any(failure["area"] == "harness" for failure in said["failures"])
     except (KeyError, IndexError):
-        return None
-    if whole and all(failure.get("too_busy") is True for failure in said["failures"]):
-        return max(leg.get("stalled_by_others", 0.0) for leg in said["legs"])
-    return None
+        return False
 
 
 def record(sha, state, says):
@@ -614,14 +625,14 @@ def rehearse(sha, artifact):
             came_from = sources(version, *released(query(RELEASES)))
             prune(came_from)
             walk = walk_of(sha, work)
-            failed, once, unclear = {}, {}, None
+            failed, once, untimed, unclear = {}, {}, {}, None
             for source in came_from:
                 since = time.monotonic()
                 try:
                     # Every update ends in the same app, which is walked through once.
-                    failures, slipped = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
+                    failures, slipped, busy = update_from(source, feed, kept, walk=walk if source == came_from[0] else None)
                 except Busy as error:
-                    unclear, failures, slipped = error, [], []
+                    unclear, failures, slipped, busy = error, [], [], []
                 took[source] = time.monotonic() - since
                 if failures is None:
                     raise Broken(f"the update from {source} broke off; see {kept / f'from-{source}.log'}")
@@ -629,6 +640,8 @@ def rehearse(sha, artifact):
                     failed[source] = failures
                 if slipped:
                     once[source] = slipped
+                if busy:
+                    untimed[source] = busy
             if unclear and not failed:
                 raise unclear
         signal.alarm(0)
@@ -641,8 +654,9 @@ def rehearse(sha, artifact):
     covers = f"{version} from {' '.join(came_from)} {found}"
     (kept / "verdict.json").write_text(json.dumps({
         "artifact": artifact, "covers": covers, "failed": in_full(failed), "failed_once": in_full(once),
+        "not_measured": in_full(untimed),
         "seconds": {name: round(seconds) for name, seconds in took.items()}}, indent=2) + "\n")
-    note = "" if failed else in_short(once)  # what failed once isn't what refuses it
+    note = "" if failed else f"{UNTIMED if untimed else ''}{in_short(once)}"  # what failed once isn't what refuses it
     # Written last, so that nothing before it can be taken for a pass.
     record(sha, "failure" if failed else "success", covers + note)
     (STATE / "tries" / sha).unlink(missing_ok=True)

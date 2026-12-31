@@ -3822,6 +3822,10 @@ cat "$FIXTURE/standings"
         # None passed: the newest that may still.
         self.assertEqual(ship(first=none, second=none, third=failed)[0], self.fix)
         self.assertEqual(ship(first=failed, second=("unknown", "it fell silent"), third=failed)[0], self.fix)
+        # One whose rehearsal gave up needs somebody to look, so an older one that nobody rehearsed yet comes first.
+        gave_up = ("unknown", "it can't be told whether the update works")
+        self.assertEqual(ship(first=none, second=gave_up, third=gave_up)[0], self.feature)
+        self.assertEqual(ship(first=passed, second=none, third=gave_up)[0], self.feature)
         # A complete commit is no candidate for later either once that failed.
         chosen, result = ship(first=failed, second=failed, third=failed)
         self.assertNotIn(chosen, (self.feature, self.fix, later))
@@ -3898,9 +3902,10 @@ exit "$status"
             self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; failed once: app_tabs", "0")
+                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; untimed; failed once: app_tabs", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), ["; failed once: app_tabs", ""])
+        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), [
+            "; how long people wait was not measured, as the build host was too busy; failed once: app_tabs", ""])
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
         self.assertEqual(asked, [require, require, ask, require, require, require, drafted])
