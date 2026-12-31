@@ -3394,6 +3394,7 @@ impl Cagents {
                             for refusal in [
                                 chat::failure::HISTORY_NOT_KEPT,
                                 chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                                chat::failure::HISTORY_NOT_SAVED,
                             ] {
                                 runtime.withdraw_attempt(refusal);
                             }

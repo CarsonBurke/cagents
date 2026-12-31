@@ -187,6 +187,20 @@ pub(super) fn create_history_pages(
     create_inner(launch, None, true, Reading::Pages(ending))
 }
 
+pub(super) fn saved_transcript(
+    launch: &Launch,
+) -> Result<super::SavedTranscript, super::SetupError> {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    let (config, cwd) = History::locate(launch, id)?;
+    match History::transcript(&config, &cwd, id) {
+        Ok((path, _)) => Ok(super::SavedTranscript::At(path)),
+        Err(HistoryUnavailable::Missing(_)) => Ok(super::SavedTranscript::Missing),
+        Err(HistoryUnavailable::Unconfirmed(error) | HistoryUnavailable::Unreadable(error)) => {
+            Err(error)
+        }
+    }
+}
+
 pub(super) fn transcript_length(launch: &Launch) -> u64 {
     let id = launch.session_id.as_deref().unwrap_or_default();
     History::locate(launch, id)

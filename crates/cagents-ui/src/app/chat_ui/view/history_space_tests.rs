@@ -1089,6 +1089,7 @@ fn messages_nothing_kept_are_said_to_be_missing_until_the_chat_runs() {
         (chat::failure::HISTORY_NOT_KEPT_PAUSED, true),
         // What the helper of an agent that died answers.
         (chat::failure::delivery::CLOSING_INPUT, false),
+        (chat::failure::HISTORY_NOT_SAVED, true),
     ] {
         for (end, shown) in ENDS
             .into_iter()
@@ -1112,7 +1113,9 @@ fn messages_nothing_kept_are_said_to_be_missing_until_the_chat_runs() {
                 let runtime = chat.reader.runtime();
                 assert_eq!(
                     runtime.history_notice_for(end),
-                    Some(HistoryNotice::NotKept)
+                    Some(HistoryNotice::NotKept {
+                        gone: refusal == chat::failure::HISTORY_NOT_SAVED
+                    })
                 );
                 assert_eq!(runtime.error, None);
                 assert_eq!(runtime.composer_note(), None);

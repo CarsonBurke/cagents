@@ -111,6 +111,20 @@ impl Cagents {
         }
     }
 
+    /// Has the chat that takes the place of `card`'s in the same conversation,
+    /// as when a message from elsewhere resumed it, look as this one does.
+    pub(in crate::app) fn leave_look_to_successor(&mut self, card: CardId) {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return;
+        };
+        // One that never took up what it is owed leaves that as it is.
+        if !self.carried.looks.owed.contains_key(&card)
+            && let Some(owed) = runtime.left_to_successor()
+        {
+            self.carried.looks.owed.insert(card, owed);
+        }
+    }
+
     /// Has each chat that is shown for the first time look as the process
     /// before this one left it. Runs in the update that gives it its messages,
     /// so that no frame shows it otherwise.

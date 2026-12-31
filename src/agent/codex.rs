@@ -255,7 +255,7 @@ pub fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
 pub const ROLLOUT_SCAN: usize = 262_144;
 
 #[cfg(any(feature = "ui", feature = "host"))]
-const MISSING: &str = "The Codex thread's rollout is missing";
+pub const MISSING: &str = "The Codex thread's rollout is missing";
 
 /// Where Codex keeps, among other things, which rollout each thread is at.
 #[cfg(any(feature = "ui", feature = "host"))]

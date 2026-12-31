@@ -96,7 +96,10 @@ pub(super) enum HistoryNotice {
         returns: bool,
     },
     /// The chat isn't running, and nothing it left behind has it.
-    NotKept,
+    NotKept {
+        /// Whether resuming it can't bring it back either.
+        gone: bool,
+    },
     Failed {
         page: view::Page,
         cause: Cause,
@@ -349,7 +352,9 @@ impl Runtime {
         }
         let failure = self.page_failure().filter(|failure| failure.page == page)?;
         Some(match self.history_kept_back() {
-            Some(_) => HistoryNotice::NotKept,
+            Some(reason) => HistoryNotice::NotKept {
+                gone: reason == chat::failure::HISTORY_NOT_SAVED,
+            },
             None => HistoryNotice::Failed {
                 page,
                 cause: match failure.reason {
