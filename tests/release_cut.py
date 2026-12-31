@@ -754,6 +754,19 @@ class ReleaseCut(unittest.TestCase):
         self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
                         printed)
 
+    def test_a_summary_corrected_on_main_reaches_the_notes_of_a_commit_built_before_it(self):
+        self.bundle(self.fix)
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("cut", "--commit", self.fix, "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        notes = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())["notes"]
+        self.assertTrue(notes.startswith("Share chats\\.\n\n### New\n- Share a chat\\.\n"), notes)
+
     def after_a_nightly(self):
         """Main at 0.2.5 after the nightly v0.2.4, with a summary of each, and
         a bundle of its tip. Everybody is offered v0.2.3."""
@@ -860,7 +873,7 @@ class ReleaseCut(unittest.TestCase):
         self.qualified({tip: True})
         result = self.release("ship", "--dry-run")
         self.assertIn("\n  ## From v0.2.4\n\n  Share chats.\n", result.stdout)
-        self.assertIn("website/releases.json has no summary of v0.2.5 itself at that commit.", result.stdout)
+        self.assertIn("website/releases.json on main has no summary of v0.2.5 itself.", result.stdout)
 
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)
@@ -3123,7 +3136,7 @@ exec /usr/bin/git "$@"
         self.assertIn(f"v0.2.4 would be {self.feature} (feat(chat): something people asked for)\n"
                       f"It is 1 commit(s) behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
         self.assertRegex(result.stdout, r"Not taken: \w+ fix\(terminal\): something that broke, as its tests failed\.")
-        self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
+        self.assertIn("on main has no summary of v0.2.4, so", result.stdout)
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
         self.qualified({self.fix: True}, platforms=("linux",))
         lacking = self.release("ship", "--dry-run", "--commit", self.fix)

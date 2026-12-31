@@ -577,8 +577,9 @@ Before tagging, land the release's summary for the website's
 headline, up to five New and up to four Fixed items, and any Install notes (new
 packages or platforms). Write each item as one short sentence about what a
 person can now do or what no longer goes wrong; leave out internal, test and
-release-tooling changes. The tagged commit's summary also leads the notes
-installed apps show (see [Release notes](#release-notes)). The site shows a
+release-tooling changes. The same summary leads the notes
+installed apps show (see [Release notes](#release-notes)). Correcting it needs no
+new build: the release takes it from main, whichever commit is tagged. The site shows a
 summary only once its release, or a newer one, is offered to everybody, dated as
 GitHub published the nightly, and offering it rebuilds the site from main, so
 the summary appears with the release. A release without one is listed with its
@@ -600,16 +601,16 @@ release's body is never rewritten.
 ### Release notes
 
 The notes an installed cagents shows before it updates are signed into the
-release's metadata, so they are fixed before main can be consulted:
-`scripts/release-metadata notes` reads the summary from the tagged commit's
-own `website/releases.json`. Land the summary before tagging for it to reach
-installed apps. With one, the notes lead with it, as the release body does,
+release's metadata, with the summary that main's `website/releases.json` has at
+that moment. Land the summary before tagging for it to reach installed apps; it
+need not be in the tagged commit, which may be an older one that is built and
+rehearsed already. With one, the notes lead with it, as the release body does,
 and the commit notes follow under "Every change"; without one, or with a list
 the check refuses (which it warns about), they are the commit notes alone.
-`scripts/release cut`, `build`, the release workflow and
-`scripts/build-release-linux` all write them this way, so the notes the cut
-prints are the ones that are signed. The release body replaces their summaries
-with main's.
+`scripts/release cut`, `build`, `ship` and the release workflow all write them
+this way, so the notes that `cut` and `ship` print are the ones that are signed,
+unless main's summary changes in between. Before that, a bundle has the summary of
+its own commit. The release body takes main's summary once more as it is published.
 
 The notes cover what is new to most people: everything since the newest release
 that was offered to everybody when the tag was made. They pass over nightlies,
@@ -1300,7 +1301,9 @@ a qualification runs the other jobs:
   of the tag's run (`gh run rerun RUN_ID`, without `--failed`): **admit** chooses
   the bundle for the others. That is also the way back if the bundle is older than
   three days, or if **publish** can't use it: delete that run's
-  `qualified-release-N` artifact first.
+  `qualified-release-N` artifact first. If the summary on main changed after a draft
+  was begun, the rerun signs other notes and **publish** refuses that draft: delete
+  the draft on GitHub, and rerun all jobs again.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.

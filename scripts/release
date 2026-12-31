@@ -822,7 +822,8 @@ choose_notes_since() {
     NOTES_SINCE=${NOTES_SINCE:-none}
 }
 
-# The notes of the commit SHA, released as VERSION, after NOTES_SINCE.
+# The notes of the commit SHA, released as VERSION, after NOTES_SINCE, with the
+# summaries that MAIN has now, as the release workflow writes them.
 cut_notes() {
     local sha=$1 since
     since=$(awk -v ref="refs/tags/$NOTES_SINCE" '$2 == ref' <<< "$RELEASE_TAGS")
@@ -830,7 +831,7 @@ cut_notes() {
         cut -f1 <<< "$since" | fetch_cut_objects || fail "cannot fetch $NOTES_SINCE from origin"
     fi
     "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
-        --since "$NOTES_SINCE" --to "$sha" --tags-from-stdin <<< "$since"
+        --since "$NOTES_SINCE" --to "$sha" --summaries-at "$MAIN" --tags-from-stdin <<< "$since"
 }
 
 # Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.

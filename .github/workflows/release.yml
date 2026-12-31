@@ -109,13 +109,14 @@ jobs:
           artifact-ids: ${{ steps.complete.outputs.metadata_artifact_id }}
           path: ${{ runner.temp }}/metadata
       - name: Refresh the release notes in the metadata
+        # Main's summaries, so that correcting one needs no new build of the commit.
         if: steps.admit.outputs.sign == 'true'
         env:
           VERSION: ${{ steps.admit.outputs.version }}
           COMMIT: ${{ steps.admit.outputs.commit }}
         run: |
           scripts/release-metadata notes --repository "$GITHUB_WORKSPACE" --version "$VERSION" \
-            --to "$COMMIT" > "$RUNNER_TEMP/release-notes.md"
+            --to "$COMMIT" --summaries-at refs/remotes/origin/main > "$RUNNER_TEMP/release-notes.md"
           scripts/release-metadata renote --metadata "$RUNNER_TEMP/metadata/release-metadata.json" \
             --version "$VERSION" --source-commit "$COMMIT" --notes "$RUNNER_TEMP/release-notes.md"
       - name: Keep the metadata for signing

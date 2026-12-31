@@ -562,9 +562,9 @@ print_shipped_notes() {
         changes=$(sed '1,/^## Every change$/d' <<< "$notes" | grep -c '^- ' || :)
         printf '\nIts notes, over the list of its %s changes:\n\n%s\n\n' "$changes" "$summary"
         [[ $summary == *"#$TAG)"* ]] \
-            || printf 'website/releases.json has no summary of %s itself at that commit.\n\n' "$TAG"
+            || printf 'website/releases.json on main has no summary of %s itself.\n\n' "$TAG"
     else
-        printf '\nwebsite/releases.json has no summary of %s at that commit, so people see only the list of its %s changes.\n\n' \
+        printf '\nwebsite/releases.json on main has no summary of %s, so people see only the list of its %s changes.\n\n' \
             "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
     fi
 }
