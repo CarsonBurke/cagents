@@ -1347,6 +1347,7 @@ impl Source {
                 .and_then(|mut history| read(&mut history));
             match ending {
                 Ok(found) => return Ok(found),
+                Err(error) if error == search::FIRST_TOO_LONG => return Err(error),
                 Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
             }
         }
@@ -1435,8 +1436,9 @@ impl Source {
         let seeks = Finder::new(wanted, None, search::PATIENCE)
             .seeks()
             .is_some();
+        let deadline = std::time::Instant::now() + search::PATIENCE;
         self.read(rollouts, seeks, |history| {
-            let mut finder = Finder::new(wanted, find, search::PATIENCE);
+            let mut finder = Finder::new(wanted, find, search::PATIENCE).with_deadline(deadline);
             let exhausted = offer(history, &mut finder, &recognize)?;
             finder.finish(exhausted)
         })
@@ -1740,7 +1742,7 @@ struct Codex {
     revision: FileRevision,
     index: Arc<Index>,
     remaining: usize,
-    cursor_hints: Option<CursorHints>,
+    cursor_hints: Option<(String, CursorHints)>,
     // Batches skipped on a candidate index alone still need to be
     // consulted if an older item could share one of their IDs.
     skipped: Vec<(usize, Arc<IdHints>)>,
@@ -1836,9 +1838,14 @@ impl History for Codex {
             seen.extend(ids.iter().cloned());
         } else {
             drop(visited);
-            let cursor = *self
-                .cursor_hints
-                .get_or_insert_with(|| CursorHints::new(before));
+            let cursor = match &self.cursor_hints {
+                Some((cached, hints)) if cached == before => *hints,
+                _ => {
+                    let hints = CursorHints::new(before);
+                    self.cursor_hints = Some((before.to_owned(), hints));
+                    hints
+                }
+            };
             let batch = self
                 .index
                 .hints
@@ -3828,7 +3835,11 @@ mod tests {
         wanted.limit = 3;
         let found = find(&wanted);
         assert_eq!(texts(&found), ["0", "1", "2"]);
-        assert_eq!(found.later.as_ref(), Some(&found.entries[2].id));
+        let next_cursor = found.later.expect("newer messages remain");
+        assert_ne!(next_cursor, found.entries[2].id);
+        wanted.since = Some(search::Bound::Entry(next_cursor));
+        let next = find(&wanted);
+        assert_eq!(texts(&next), ["3", "4", "5"]);
     }
 
     /// Parts of a long Claude conversation: how long each takes, and how much
@@ -4087,5 +4098,37 @@ mod tests {
         assert!(chat_reads_ok);
         exited.expect("add_exited_terminals must succeed without HostMutex");
         worker.join().unwrap();
+    }
+
+    /// Seeking `--before <B> --until <U>` across multiple Codex rollout batches
+    /// rebuilds `CursorHints` when the sought cursor switches from `<B>` to `<U>`.
+    #[test]
+    fn codex_find_rebuilds_cursor_hints_for_before_and_older_until() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let pad = "x".repeat(4096);
+        let mut saved = String::new();
+        // 200 turns * ~4 KiB > 800 KiB spans at least four 256 KiB Codex batches.
+        for i in 0..200 {
+            saved.push_str(TURN);
+            saved.push_str(&saved_message(
+                &format!("msg-{i:03}"),
+                &format!("body-{i:03} {pad}"),
+            ));
+        }
+        std::fs::write(&path, saved).unwrap();
+        let rollouts = Rollouts::default();
+        let wanted = Wanted {
+            before: Some("msg-100".into()),
+            until: Some(search::Bound::Entry("msg-020".into())),
+            limit: 2,
+            bytes: search::WINDOW_BYTES,
+            ..Wanted::default()
+        };
+        let (_, outcome) = source
+            .find(&rollouts, &wanted, None, |_| None)
+            .expect("multi-batch --before + older --until must locate until");
+        let ids: Vec<_> = outcome.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["msg-019", "msg-020"]);
     }
 }

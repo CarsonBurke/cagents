@@ -186,6 +186,7 @@ fn hints(
     if let Some(earlier) = &found.page.earlier {
         let earlier = Wanted {
             before: Some(earlier.clone()),
+            until: None,
             ..wanted.clone()
         };
         let does = match (found.out_of_time, wanted.find.is_some()) {
@@ -400,21 +401,34 @@ mod tests {
     #[test]
     fn what_was_left_out_is_said_with_how_to_get_it() {
         let mut found = found(vec![at("a", 0, Content::User(text("Begin", 0)))]);
-        found.later = Some("a".into());
+        found.later = Some("b".into());
         let first = Wanted {
             first: true,
             limit: 1,
             ..wanted()
         };
-        let a = cursor("a");
+        let (a, b) = (cursor("a"), cursor("b"));
         assert_eq!(
             shown(&found, &first, Some(1)),
             format!(
                 "\n2 min ago [user]\n  Begin\n\n\
-                hint: `cagents transcript 0000 --since {a} --first 1` goes on from the last one"
+                hint: `cagents transcript 0000 --since {b} --first 1` goes on from the last one"
             )
         );
-        assert_eq!(found_json(&found, &first, &[])["later"], json!(a));
+        assert_eq!(found_json(&found, &first, &[])["later"], json!(b));
+
+        // Continuation of an `--until` read drops `--until` because `--before`
+        // already starts older than it.
+        let mut until_found = super::tests::found(vec![at("a", 0, Content::User(text("Old", 0)))]);
+        until_found.page.earlier = Some("a".into());
+        let until_wanted = Wanted {
+            until: Some(Bound::Entry("z".into())),
+            limit: 1,
+            ..wanted()
+        };
+        let rendered = shown(&until_found, &until_wanted, Some(1));
+        assert!(rendered.contains(&format!("--before {a}")), "{rendered}");
+        assert!(!rendered.contains("--until"), "{rendered}");
 
         found = super::tests::found(Vec::new());
         found.page.earlier = Some("a".into());

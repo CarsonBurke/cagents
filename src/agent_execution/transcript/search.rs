@@ -30,6 +30,10 @@ pub const WINDOW_BYTES: usize = 24 * 1024;
 /// How long one read looks before it says how far back it got. A pass over
 /// all of a 590 MB conversation takes about two seconds.
 pub const PATIENCE: Duration = Duration::from_secs(15);
+/// Refusal returned when `--first` runs out of time or pages before reaching
+/// the start of the conversation.
+pub const FIRST_TOO_LONG: &str = "This chat is too long to reach its start in one read. \
+    Read back from its end instead, without --first";
 
 /// JSON on the wire, so what can be asked for can grow.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,10 +161,11 @@ pub struct Finder<'a> {
     oldest: Option<String>,
     reached: Option<u64>,
     started: Option<Instant>,
+    deadline: Option<Instant>,
     patience: Duration,
     end: Option<End>,
-    /// Newer entries gave way to older ones.
-    later: bool,
+    /// The oldest newer entry dropped to make room for older ones under `--first`.
+    later: Option<String>,
 }
 
 struct Kept {
@@ -218,10 +223,17 @@ impl<'a> Finder<'a> {
             oldest: None,
             reached: None,
             started: None,
+            deadline: None,
             patience,
             end: None,
-            later: false,
+            later: None,
         }
+    }
+
+    /// Share one wall-clock deadline across retries of a single read.
+    pub fn with_deadline(mut self, deadline: Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 
     /// The entry to skip to, until it is reached.
@@ -270,9 +282,13 @@ impl<'a> Finder<'a> {
             // An item can be saved some time after it was made, so one that
             // is too old says little of those before it. A page of them does.
             self.end = Some(End::Since);
-        } else if self
-            .started
-            .is_some_and(|started| started.elapsed() >= self.patience)
+        } else if self.looked
+            && (self
+                .deadline
+                .is_some_and(|deadline| Instant::now() >= deadline)
+                || self
+                    .started
+                    .is_some_and(|started| started.elapsed() >= self.patience))
         {
             self.end = Some(End::Time);
         }
@@ -282,6 +298,11 @@ impl<'a> Finder<'a> {
     /// Whether `item` is in the stretch wanted.
     fn within(&mut self, item: &Item) -> bool {
         if let Some(before) = self.before {
+            if let Some(Bound::Entry(until)) = &self.wanted.until
+                && matches_cursor(until, &item.id)
+            {
+                self.entered = true;
+            }
             if matches_cursor(before, &item.id) {
                 self.before = None;
                 // Until an older item is covered, this one marks where to
@@ -292,6 +313,7 @@ impl<'a> Finder<'a> {
         }
         let at = at(item);
         self.looked = true;
+        self.started.get_or_insert_with(Instant::now);
         self.timed |= at.is_some();
         let newer = match &self.wanted.until {
             None => false,
@@ -300,6 +322,10 @@ impl<'a> Finder<'a> {
             Some(Bound::Entry(until)) => !self.entered && !matches_cursor(until, &item.id),
         };
         if newer {
+            if matches!(self.wanted.until, Some(Bound::At(_))) {
+                self.oldest = Some(item.id.clone());
+                self.reached = at.or(self.reached);
+            }
             return false;
         }
         self.entered = true;
@@ -332,13 +358,31 @@ impl<'a> Finder<'a> {
             return self.keep(entry(item, content), false, counted);
         };
         if sent && let Some(content) = self.matching(item, find) {
+            let matched_entry = entry(item, content);
+            if !self.wanted.first {
+                let match_bytes = matched_entry.content.bytes();
+                let mut newer_bytes: usize =
+                    self.newer.iter().map(|near| near.content.bytes()).sum();
+                if !self.entries.is_empty() && self.bytes + newer_bytes + match_bytes > self.budget
+                {
+                    return false;
+                }
+                while self.entries.is_empty()
+                    && !self.newer.is_empty()
+                    && newer_bytes + match_bytes > self.budget
+                {
+                    if let Some(dropped) = self.newer.pop_front() {
+                        newer_bytes -= dropped.content.bytes();
+                    }
+                }
+            }
             for near in std::mem::take(&mut self.newer) {
                 if !self.keep(near, false, false) {
                     return false;
                 }
             }
             self.owed = usize::from(self.wanted.context);
-            return self.keep(entry(item, content), true, true);
+            return self.keep(matched_entry, true, true);
         }
         let context = usize::from(self.wanted.context);
         if context == 0 || !is_message(item) {
@@ -416,21 +460,28 @@ impl<'a> Finder<'a> {
     /// Drops the newest entries that older ones leave no room for. One over
     /// the limit can still be near an older match, and shows until it isn't.
     fn give_way(&mut self) {
+        let mut over = false;
         while self.counted > self.limit
             && let Some(newest) = self.entries.iter_mut().find(|kept| kept.counted)
         {
             newest.counted = false;
             self.counted -= 1;
-            self.later = true;
+            over = true;
         }
-        while self.later
-            && self
-                .entries
-                .iter()
-                .position(|kept| kept.counted)
-                .is_some_and(|near| near > usize::from(self.wanted.context))
-        {
-            self.drop_newest();
+        if over || self.later.is_some() {
+            let context = usize::from(self.wanted.context);
+            while let Some(first_counted) = self.entries.iter().position(|kept| kept.counted) {
+                let gap_before = self
+                    .entries
+                    .iter()
+                    .take(first_counted)
+                    .any(|kept| kept.mark.apart);
+                if first_counted > context || gap_before {
+                    self.drop_newest();
+                } else {
+                    break;
+                }
+            }
         }
         while self.bytes > self.budget && self.entries.len() > 1 {
             self.drop_newest();
@@ -441,7 +492,7 @@ impl<'a> Finder<'a> {
         if let Some(kept) = self.entries.pop_front() {
             self.bytes -= kept.entry.content.bytes();
             self.counted -= usize::from(kept.counted);
-            self.later = true;
+            self.later = Some(kept.entry.id);
         }
     }
 
@@ -514,6 +565,9 @@ impl<'a> Finder<'a> {
             );
         }
         if let Some(entry) = self.seeks() {
+            if self.end == Some(End::Time) {
+                return Err("The cursor is too far back to reach in one read".into());
+            }
             return Err(gone(entry));
         }
         if let Some(Bound::Entry(since)) = &self.wanted.since
@@ -522,12 +576,8 @@ impl<'a> Finder<'a> {
         {
             return Err(gone(since));
         }
-        if self.wanted.first && self.end == Some(End::Time) {
-            return Err(
-                "This chat is too long to reach its start in one read. Read back from its end \
-                instead, without --first"
-                    .into(),
-            );
+        if self.wanted.first && !exhausted && self.end != Some(End::Since) {
+            return Err(FIRST_TOO_LONG.into());
         }
         for kept in &mut self.entries {
             if let Content::Tools(run) = &mut kept.entry.content {
@@ -539,11 +589,7 @@ impl<'a> Finder<'a> {
             None if exhausted => None,
             _ => self.oldest,
         };
-        let later = self
-            .entries
-            .front()
-            .filter(|_| self.later)
-            .map(|kept| kept.entry.id.clone());
+        let later = self.later;
         let (entries, marks) = self
             .entries
             .into_iter()
@@ -945,18 +991,116 @@ mod tests {
         };
         let found = read(&first);
         assert_eq!(ids(&found), ["m1", "m2", "m3"]);
-        assert_eq!(found.later.as_deref(), Some("m3"));
+        assert_eq!(found.later.as_deref(), Some("m4"));
         assert_eq!(found.earlier, None);
-        first.since = Some(Bound::Entry("m3".into()));
-        assert_eq!(ids(&read(&first)), ["m3", "m4"]);
+        first.since = Some(Bound::Entry("m4".into()));
+        let next = read(&first);
+        assert_eq!(ids(&next), ["m4", "m5"]);
+        assert_eq!(next.later.as_deref(), Some("m6"));
+
+        // `--first 1` advances to the next entry rather than looping on itself.
+        let mut one = Wanted {
+            first: true,
+            limit: 1,
+            ..wanted()
+        };
+        let first_one = read(&one);
+        assert_eq!(ids(&first_one), ["m1"]);
+        let next_cursor = first_one.later.clone().expect("newer messages remain");
+        assert_ne!(next_cursor, "m1");
+        one.since = Some(Bound::Entry(next_cursor));
+        let second_one = read(&one);
+        assert!(!ids(&second_one).contains(&"m1"));
+
         first.find = sought("cache");
         first.since = None;
         first.limit = 1;
         first.context = 1;
-        assert_eq!(ids(&read(&first)), ["m3", "m4", "m5"]);
+        let match_page = read(&first);
+        assert_eq!(ids(&match_page), ["m3", "m4", "m5"]);
+        assert_eq!(match_page.later.as_deref(), Some("m7"));
         first.limit = 200;
         let found = read(&first);
         assert_eq!(found.later, None);
+
+        // When a dropped newer match sits across a gap from the kept oldest match,
+        // `--first 1 -C 1` drops the older match's context across `--` too.
+        let gap_first = Wanted {
+            first: true,
+            limit: 1,
+            context: 1,
+            find: sought("er"),
+            ..wanted()
+        };
+        let gap_found = read(&gap_first);
+        assert_eq!(ids(&gap_found), ["m1", "m3"]);
+        assert!(gap_found.marks.iter().all(|mark| !mark.apart));
+
+        // When the second match is already the newest entry and stays as context,
+        // nothing was dropped so `later` is None.
+        let tail_first = Wanted {
+            first: true,
+            limit: 1,
+            context: 1,
+            find: sought("me"),
+            ..wanted()
+        };
+        let tail_found = read(&tail_first);
+        assert_eq!(ids(&tail_found), ["m8", "m9", "m10"]);
+        assert_eq!(tail_found.later, None);
+    }
+
+    #[test]
+    fn grep_context_does_not_leak_orphaned_entries_when_budget_is_full() {
+        // Subtest 1: m4 (150 B) + older context m3 (20 B) = 170 B fits in 200 B.
+        // m2 (25 B) goes into `self.newer` (170 + 25 = 195 <= 200), then match
+        // m1 (25 B) overflows (170 + 25 + 25 = 220 > 200) and must reject before
+        // pushing m2 as an orphaned context entry.
+        let items = vec![
+            said(1, Role::User, &format!("alpha {}", "a".repeat(19))),
+            said(2, Role::Assistant, &"b".repeat(25)),
+            said(3, Role::Assistant, &"c".repeat(20)),
+            said(4, Role::User, &format!("alpha {}", "d".repeat(144))),
+        ];
+        let tight = Wanted {
+            find: sought("alpha"),
+            context: 1,
+            bytes: EXCERPT_BYTES,
+            ..wanted()
+        };
+        let found = read_in(&items, &tight, 10).unwrap();
+        assert_eq!(ids(&found), ["m3", "m4"]);
+        assert!(found.marks.iter().all(|mark| !mark.apart));
+
+        // Subtest 2: when the very first match's newer context is oversized
+        // (190 B + 17 B > 200 B), drop the context rather than crowding out the match.
+        let first_items = vec![
+            said(1, Role::User, "alpha first match"),
+            said(2, Role::Assistant, &"x".repeat(190)),
+        ];
+        let first_tight = Wanted {
+            find: sought("first match"),
+            context: 1,
+            full: true,
+            bytes: EXCERPT_BYTES,
+            ..wanted()
+        };
+        let found = read_in(&first_items, &first_tight, 10).unwrap();
+        assert_eq!(ids(&found), ["m1"]);
+        assert!(found.marks[0].matched);
+    }
+
+    #[test]
+    fn manual_until_and_older_before_does_not_fail_with_gone() {
+        let items = conversation();
+        let combined = Wanted {
+            until: Some(Bound::Entry("m8".into())),
+            before: Some("m6".into()),
+            limit: 2,
+            ..wanted()
+        };
+        let found = read_in(&items, &combined, 3).unwrap();
+        assert_eq!(ids(&found), ["m4", "m5"]);
     }
 
     #[test]
@@ -981,6 +1125,41 @@ mod tests {
         // What it read so far isn't how the chat began.
         find.first = true;
         assert!(slow(&find).unwrap_err().contains("--first"));
+
+        // Skipping past `--until <time>` is bounded by the same timer and keeps
+        // its continuation cursor and timestamp.
+        let until_slow = Wanted {
+            until: Some(Bound::At(MINUTE)),
+            ..wanted()
+        };
+        let mut finder = Finder::new(&until_slow, None, Duration::ZERO);
+        assert!(finder.push(&items[9]));
+        assert!(!finder.end_page());
+        let timed_out = finder.finish(false).unwrap();
+        assert!(timed_out.out_of_time);
+        assert_eq!(timed_out.earlier.as_deref(), Some("m10"));
+        assert_eq!(timed_out.reached, Some(10 * MINUTE));
+
+        // Timing out while seeking `--until <entry>` says the cursor was too far
+        // back instead of falsely claiming it is not in history.
+        let until_entry_slow = Wanted {
+            until: Some(Bound::Entry("m1".into())),
+            ..wanted()
+        };
+        let mut finder = Finder::new(&until_entry_slow, None, Duration::ZERO);
+        assert!(finder.push(&items[9]));
+        assert!(!finder.end_page());
+        assert!(
+            finder
+                .finish(false)
+                .unwrap_err()
+                .contains("too far back to reach")
+        );
+
+        // Hitting MAX_PAGES (`exhausted == false`, `end == None`) also refuses `--first`.
+        let mut capped = Finder::new(&find, None, PATIENCE);
+        assert!(capped.push(&items[9]));
+        assert!(capped.finish(false).unwrap_err().contains("--first"));
     }
 
     #[test]
