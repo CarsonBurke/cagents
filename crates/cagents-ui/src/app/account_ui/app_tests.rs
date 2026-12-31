@@ -412,7 +412,7 @@ fn a_new_account_whose_browser_is_taken_signs_in_with_a_code() {
 /// cancelled, and the code gets a home of its own.
 #[test]
 fn a_waiting_browser_sign_in_is_given_up_for_a_code() {
-    let mut app = context_inspector_test_app(false);
+    let mut app = app_in_repo();
     app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
     let key = uuid::Uuid::from_u128(513);
     let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
@@ -423,6 +423,8 @@ fn a_waiting_browser_sign_in_is_given_up_for_a_code() {
         Ok((key, home.clone(), "/tools/codex".into(), None)),
     );
     assert!(app.signs_in_by_browser(&app.account_ui.logins[0]));
+    // Off the strip and never hosted, its tab closes without the daemon.
+    let _ = app.select_worktree("/elsewhere".into(), false);
     let task = app.update(Message::AccountUi(Action::UseCodeInstead(key)));
     assert!(task.units() > 0);
     assert!(app.sign_in_card(Provider::Codex, &home).is_none());
