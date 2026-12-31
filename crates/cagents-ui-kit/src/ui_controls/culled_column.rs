@@ -151,6 +151,9 @@ struct State {
     /// a new sort takes the row away from the others in view, so a filter
     /// that hides the row and is then cleared returns to it.
     reading: std::cell::Cell<Option<(u64, f32)>>,
+    /// A jump to the end of a window not yet measured. Follow its bottom
+    /// once, then keep the row at the top still as usual.
+    jumped_to_end: std::cell::Cell<bool>,
     /// Where, from the column's top, the viewport's top must be for the row
     /// being read to stay where it was drawn, when a layout since
     /// [`keep_in_place`] last scrolled has moved that row.
@@ -190,9 +193,18 @@ impl State {
         // the viewport up to its end; the user did not move.
         let clamped = last.is_some_and(|(was, _)| was > top) && top + shown >= height - 0.5;
         if moved && !clamped {
+            // End can reveal a kept last row while the heights of the rows
+            // just above it are still estimates. Measuring those rows must
+            // not put the last row back below the viewport.
+            let jumped_to_end =
+                top > 0.0 && top + shown >= height - 0.5 && self.covered.end < height;
+            self.jumped_to_end.set(jumped_to_end);
             // At the very top, rows added above should show.
-            self.reading
-                .set((top > 0.0).then(|| self.row_at(top)).flatten());
+            self.reading.set(
+                (top > 0.0 && !jumped_to_end)
+                    .then(|| self.row_at(top))
+                    .flatten(),
+            );
         }
     }
 
@@ -444,6 +456,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         // The row the user is reading stays put however the rows above it
         // change. While a filter hides it, nothing is followed and the
         // scrollable keeps its offset, as it would without culling.
+        let jumped_to_end = state.jumped_to_end.take() && state.keys == self.keys;
         let in_place = state.list(&self.keys).or(state.reading.get());
         let anchor = in_place.and_then(|(key, offset)| {
             let index = self.keys.iter().position(|row| *row == key)?;
@@ -455,7 +468,11 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         let past_view = state.beneath - state.screen.get();
         let target = |tops: &[f32]| {
             let end = (tops[tops.len() - 1] - self.spacing + past_view).max(0.0);
-            anchor.map(|(index, offset)| (tops[index] + offset).clamp(0.0, end))
+            if jumped_to_end {
+                Some(end)
+            } else {
+                anchor.map(|(index, offset)| (tops[index] + offset).clamp(0.0, end))
+            }
         };
         let typography = crate::design::typography_epoch();
         if (state.width - width).abs() > 0.5 || state.typography != typography {
@@ -1844,17 +1861,15 @@ mod tests {
     #[test]
     fn the_end_of_the_list_stays_in_view_with_what_is_beneath_it() {
         const PADDING: f32 = 12.0;
+        // A short heading and a short final fold, like Candidates. Until
+        // the rows around the fold are measured, the end is too near.
+        let height = |key| if matches!(key, 0 | 59) { 26.0 } else { ROW };
         let mut renderer = super::super::accessibility_probe::headless_renderer();
         let padded = || {
             keep_in_place(
                 cosmic_widget::scrollable(
-                    cosmic_widget::container(keyed(
-                        (0..60).collect(),
-                        Rc::default(),
-                        uneven,
-                        std::iter::empty(),
-                    ))
-                    .padding(PADDING),
+                    cosmic_widget::container(keyed((0..60).collect(), Rc::default(), height, [59]))
+                        .padding(PADDING),
                 )
                 .id(Id::new("lane"))
                 .height(Length::Fill),
@@ -1862,24 +1877,28 @@ mod tests {
         };
         let mut ui = UserInterface::build(padded(), SCREEN, Cache::new(), &mut renderer);
         settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        // To the very end, once the rows there have been measured.
-        for _ in 0..3 {
-            ui.operate(
-                &renderer,
-                &mut operation::scrollable::scroll_to(
-                    Id::new("lane"),
-                    AbsoluteOffset {
-                        x: None,
-                        y: Some(f32::MAX),
-                    },
-                ),
-            );
-            settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
-        }
+        // End requests just the offset that brings the last row on screen,
+        // once, from the layout that knew its position only by estimate.
+        let before = Positions::of(&mut ui, &renderer)
+            .on_screen("row-59")
+            .unwrap();
+        let to = before + height(59) + PADDING - SCREEN.height;
+        ui.operate(
+            &renderer,
+            &mut operation::scrollable::scroll_to(
+                Id::new("lane"),
+                AbsoluteOffset {
+                    x: None,
+                    y: Some(to),
+                },
+            ),
+        );
+        settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
+        assert!(Positions::of(&mut ui, &renderer).0 > to + 1.0);
         let beneath_last = |ui: &mut UserInterface<'_, (), Theme, Renderer>,
                             renderer: &Renderer| {
             let last = Positions::of(ui, renderer).on_screen("row-59").unwrap();
-            SCREEN.height - last - uneven(59)
+            SCREEN.height - last - height(59)
         };
         assert!((beneath_last(&mut ui, &renderer) - PADDING).abs() <= 0.5);
         // The view is built again, as each time the list is read.
