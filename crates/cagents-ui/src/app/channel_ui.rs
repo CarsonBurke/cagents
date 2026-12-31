@@ -1385,7 +1385,6 @@ impl Consent {
 }
 
 const QUESTION: super::dialog_ui::Question = super::dialog_ui::Question::DeleteChannel;
-const CONFIRMATION: settings::Confirmation = settings::Confirmation::DeleteChannel;
 
 fn cancel_id() -> widget::Id {
     widget::Id::new("dialog.channel.close")
@@ -1888,7 +1887,9 @@ impl Cagents {
                 self.delete_consented_channel(deletion.channel, &deletion.consent)
             }
             Action::Dismiss => {
-                self.dismiss_confirmation(CONFIRMATION);
+                if let Some(confirmation) = QUESTION.skippable() {
+                    self.dismiss_confirmation(confirmation);
+                }
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
@@ -3040,7 +3041,9 @@ impl Cagents {
         if consent.conversations == 0 && consent.unsaved.is_empty() && !always_confirm {
             return self.delete_channel(id);
         }
-        if !self.asks(CONFIRMATION) && !self.channel_ui.failed.contains_key(&id) {
+        if QUESTION.skippable().is_some_and(|c| !self.asks(c))
+            && !self.channel_ui.failed.contains_key(&id)
+        {
             return self.delete_consented_channel(id, &consent);
         }
         self.open_channel_deletion_dialog(id, consent, false)
@@ -3095,7 +3098,9 @@ impl Cagents {
             failure: self.channel_ui.failed.get(&id).cloned(),
             kept,
         });
-        self.dismiss_confirmation(CONFIRMATION);
+        if let Some(confirmation) = QUESTION.skippable() {
+            self.dismiss_confirmation(confirmation);
+        }
         iced::widget::operation::focus(self.channel_dialog_focus()).map(cosmic::Action::App)
     }
 
@@ -3174,11 +3179,15 @@ impl Cagents {
         if current.unsaved.is_empty() {
             let deletion = self.delete_channel(id);
             // A tick is a choice only once a deletion goes ahead.
-            let remember = if self.channel_deletion_started(id) {
-                self.commit_confirmation(CONFIRMATION)
-            } else {
-                self.dismiss_confirmation(CONFIRMATION);
-                Task::none()
+            let remember = match QUESTION.skippable() {
+                Some(confirmation) if self.channel_deletion_started(id) => {
+                    self.commit_confirmation(confirmation)
+                }
+                Some(confirmation) => {
+                    self.dismiss_confirmation(confirmation);
+                    Task::none()
+                }
+                None => Task::none(),
             };
             return Task::batch([remember, deletion]);
         }
@@ -4560,8 +4569,10 @@ impl Cagents {
             rows.push(design::caption(reason).into());
         }
         let actions = super::dialog_ui::confirmation_actions_beside(
-            self.asks(CONFIRMATION)
-                .then(|| self.dont_ask_again_control(CONFIRMATION, true)),
+            QUESTION
+                .skippable()
+                .filter(|confirmation| self.asks(*confirmation))
+                .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
             crate::ui_controls::button::secondary("Cancel")
                 .id(cancel_id())
                 .on_press(Message::ChannelUi(Action::Dismiss)),

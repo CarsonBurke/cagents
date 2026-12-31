@@ -161,13 +161,13 @@ impl Question {
             Self::CloseActiveTerminal => {
                 Consequence::Routine(settings::Confirmation::CloseActiveTerminal)
             }
-            Self::DeleteChannel => Consequence::Routine(settings::Confirmation::DeleteChannel),
             Self::RemoveProject => Consequence::Routine(settings::Confirmation::RemoveProject),
             Self::DeleteSidebarSelection => {
                 Consequence::Routine(settings::Confirmation::DeleteSidebarSelection)
             }
             Self::TerminalPaneKept => Consequence::Report,
-            Self::ResetSettings
+            Self::DeleteChannel
+            | Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
             | Self::DeleteStash

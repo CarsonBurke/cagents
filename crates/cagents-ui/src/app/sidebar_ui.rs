@@ -524,6 +524,22 @@ impl Cagents {
                 Task::none()
             }
             SidebarAction::RenameChannel(id) => self.update_chrome(chrome_ui::Action::RenameChannel(id)),
+            SidebarAction::NewChatInChannel(id) => {
+                let (accepted, open) = self.open_sidebar_row(OpenRow::Channel { id, linked: None });
+                if accepted && self.durable.active_channel == Some(id) {
+                    Task::batch([open, self.new_native_thread()])
+                } else {
+                    open
+                }
+            }
+            SidebarAction::NewTerminalInChannel(id) => {
+                let (accepted, open) = self.open_sidebar_row(OpenRow::Channel { id, linked: None });
+                if accepted && self.durable.active_channel == Some(id) {
+                    Task::batch([open, self.dispatch(Message::NewTerminal)])
+                } else {
+                    open
+                }
+            }
             SidebarAction::ReopenTabs(id) => self.reopen_tabs(id),
             SidebarAction::MarkChannelRead(id) => {
                 let cards = self.durable.channels.iter().find(|channel| channel.id == id)

@@ -424,7 +424,7 @@ fn dismissing_an_unconfirmed_close_allows_fresh_close_of_the_replacement() {
     let question = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(question.unconfirmed);
     assert_eq!(question.title(), "Close a terminal that may be running?");
-    assert_eq!(question.body(), super::UNCONFIRMED_CLOSE);
+    assert_eq!(question.body(false), super::UNCONFIRMED_CLOSE);
     assert!(
         !question.offers_dont_ask_again(),
         "it follows the question about active processes"
@@ -1047,12 +1047,12 @@ fn the_question_for_a_terminal_only_proved_gone_says_it_keeps_running() {
     intent.pending = false;
     intent.unconfirmed = true;
     intent.leaves_running = true;
-    assert_eq!(intent.body(), super::UNCONFIRMED_SHARED_CLOSE);
+    assert_eq!(intent.body(false), super::UNCONFIRMED_SHARED_CLOSE);
     intent.leaves_running = false;
-    assert_eq!(intent.body(), super::UNCONFIRMED_CLOSE);
+    assert_eq!(intent.body(false), super::UNCONFIRMED_CLOSE);
     // Nor does one the person chose to leave processes running beside.
     intent.leave = vec![UnreadableProcess::fixture(7, 70, "ssh-agent")];
-    assert_eq!(intent.body(), super::UNCONFIRMED_LEAVING_CLOSE);
+    assert_eq!(intent.body(false), super::UNCONFIRMED_LEAVING_CLOSE);
 }
 
 /// The daemon refusing a close as changed means another window runs
@@ -3627,14 +3627,14 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
         dialog_ui::Question::LeaveTerminalProcessesRunning
     );
     assert_eq!(intent.title(), "Close pane and leave 2 processes running?");
-    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
+    assert!(intent.body(false).contains("sleep (PID 4242): sleep 60"));
     assert!(
         intent
-            .body()
+            .body(false)
             .contains("worker (PID 4243): python3 worker.py")
     );
     assert!(
-        !intent.body().contains("can't reach this terminal"),
+        !intent.body(false).contains("can't reach this terminal"),
         "daemon answered; must not misreport unreachable"
     );
 
@@ -3710,7 +3710,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     assert!(intent.abandon_exited);
     assert!(!intent.unconfirmed);
     assert_eq!(intent.title(), "Close pane and leave sleep running?");
-    assert!(intent.body().contains("sleep (PID 4242): sleep 60"));
+    assert!(intent.body(false).contains("sleep (PID 4242): sleep 60"));
 
     // 3. Failure paths after clicking "Close anyway" (Active, Unreachable,
     // Stale) must reset abandon_exited and keep the pane honestly instead of
@@ -3810,7 +3810,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
     let intent = app.terminal_close_state.intent.as_ref().unwrap();
     assert!(intent.offers_leaving());
     assert!(intent.abandon_exited);
-    assert!(!intent.body().contains("(unconfirmed)"));
+    assert!(!intent.body(false).contains("(unconfirmed)"));
     drop(app.cancel_terminal_close());
     assert!(app.terminal_close_state.intent.is_none());
     assert!(!app.terminal_close_state.attempts.contains(&session.id));

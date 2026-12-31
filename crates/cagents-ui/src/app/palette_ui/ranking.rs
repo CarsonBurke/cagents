@@ -282,6 +282,10 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
             &["worktree", "create worktree", "new checkout", "new branch"]
         }
         Message::NewBrowser => &["browser", "new browser", "web page"],
+        #[cfg(target_os = "linux")]
+        Message::BrowserImport(_) => &["import", "cookies", "logins", "passwords", "browser"],
+        Message::ChromeUi(chrome_ui::Action::RenameChannel(_)) => &["rename", "channel name"],
+        Message::ChannelUi(channel_ui::Action::Delete(_)) => &["remove channel", "delete channel"],
         Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => &["path", "copy folder"],
         Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => {
             &["close others", "close all others"]

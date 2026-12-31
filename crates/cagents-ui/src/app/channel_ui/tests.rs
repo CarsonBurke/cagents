@@ -126,31 +126,18 @@ fn deletion_answers_stay_in_reach_beside_a_long_failure() {
     );
 }
 
-/// "Don't ask again" sits across the dialog from the answers, on their line,
-/// so a press meant for one of them can't turn the question off.
+/// Channel deletion is irreversible, so it never offers "Don't ask again".
 #[test]
-fn dont_ask_again_sits_across_the_dialog_from_the_answers() {
-    use super::super::dialog_ui::{
-        dont_ask_again_id,
-        tests::{SCALED_MINIMUM_WINDOW, action_geometry},
-    };
+fn deletion_never_offers_dont_ask_again() {
+    use super::super::dialog_ui::{dont_ask_again_id, tests::SCALED_MINIMUM_WINDOW};
     let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
+    app.settings
+        .set_asks(settings::Confirmation::DeleteChannel, false);
     drop(app.handle_channel_ui(Action::Delete(channel)));
-    let bounds = |id| {
-        action_geometry(
-            super::super::dialog_ui::overlay(app.channel_dialog_view().unwrap(), None, 1.0),
-            SCALED_MINIMUM_WINDOW,
-            &id,
-        )
-        .3
-    };
-    let (aside, cancel) = (bounds(dont_ask_again_id(CONFIRMATION)), bounds(cancel_id()));
-    assert!(aside.width > 0.0 && cancel.width > 0.0);
-    assert!(
-        aside.x + aside.width + space::XL <= cancel.x,
-        "{aside:?} is clear of {cancel:?}"
-    );
-    assert!((aside.center_y() - cancel.center_y()).abs() < 1.0);
+    assert!(app.channel_ui.modal_open());
+    let view = super::super::dialog_ui::overlay(app.channel_dialog_view().unwrap(), None, 1.0);
+    let ids = super::super::tests::laid_out_ids(view, SCALED_MINIMUM_WINDOW);
+    assert!(!ids.contains(&dont_ask_again_id(settings::Confirmation::DeleteChannel)));
 }
 
 /// Deleting is what the person asked for, so Enter does it.
@@ -172,56 +159,10 @@ fn deletion_opens_on_delete_and_enter_deletes_the_channel() {
     assert!(app.channel_ui.is_deleting(channel));
 }
 
-/// A tick counts once the deletion goes ahead, and then the next one isn't
-/// asked about.
+/// An earlier deletion failure is shown in the confirmation dialog.
 #[test]
-fn dont_ask_again_is_remembered_by_deleting_and_forgotten_by_cancelling() {
+fn a_confirmation_shows_an_earlier_failure() {
     let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
-    let tick = || Message::DontAskAgain(CONFIRMATION, true);
-    drop(app.handle_channel_ui(Action::Delete(channel)));
-    drop(app.update(tick()));
-    drop(app.update(Message::ChannelUi(Action::Dismiss)));
-    assert!(app.settings.asks(CONFIRMATION));
-    assert!(!app.dialogs.dont_ask_again.contains(&CONFIRMATION));
-
-    drop(app.handle_channel_ui(Action::Delete(channel)));
-    drop(app.update(tick()));
-    drop(app.update(Message::ChannelUi(Action::ConfirmDelete)));
-    assert!(!app.settings.asks(CONFIRMATION));
-
-    let (mut next, channel, _survivor, _card) = channel_with_a_conversation();
-    next.settings.set_asks(CONFIRMATION, false);
-    drop(next.handle_channel_ui(Action::Delete(channel)));
-    assert!(!next.channel_ui.modal_open());
-    assert!(next.channel_ui.is_deleting(channel));
-}
-
-/// A deletion refused after the answer keeps the channel, so the tick made
-/// with it isn't kept either.
-#[test]
-fn a_tick_on_a_refused_deletion_is_forgotten() {
-    let (mut app, channel, _survivor, card) = channel_with_a_conversation();
-    drop(app.handle_channel_ui(Action::Delete(channel)));
-    drop(app.update(Message::DontAskAgain(CONFIRMATION, true)));
-    app.shared_views.requested_transfers.insert(
-        uuid::Uuid::new_v4(),
-        shared_views::RequestedTransfer {
-            card,
-            created_channel: None,
-        },
-    );
-    drop(app.handle_channel_ui(Action::ConfirmDelete));
-    assert!(!app.channel_ui.modal_open(), "the deletion was tried");
-    assert!(app.settings.asks(CONFIRMATION));
-    assert!(!app.dialogs.dont_ask_again.contains(&CONFIRMATION));
-    assert!(!app.channel_ui.is_deleting(channel));
-}
-
-/// Not being asked doesn't hide why the last deletion failed.
-#[test]
-fn a_skipped_confirmation_still_shows_an_earlier_failure() {
-    let (mut app, channel, _survivor, _card) = channel_with_a_conversation();
-    app.settings.set_asks(CONFIRMATION, false);
     app.channel_ui.failed.insert(channel, "Disk full".into());
     drop(app.handle_channel_ui(Action::Delete(channel)));
     assert!(app.channel_ui.modal_open());

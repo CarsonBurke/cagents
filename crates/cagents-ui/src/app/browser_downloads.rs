@@ -139,6 +139,8 @@ pub enum Action {
     ShowSaved(DownloadId),
     /// Takes the row away; a file not saved goes with it.
     Dismiss(DownloadId),
+    /// Dismisses completed and failed rows while keeping active and unsaved ones.
+    ClearCompleted,
 }
 
 impl Downloads {
@@ -632,6 +634,13 @@ impl Cagents {
                 self.browser_downloads.remove(id);
                 Task::none()
             }
+            Action::ClearCompleted => {
+                self.browser_downloads.0.retain(|download| {
+                    !download.stage.forgettable()
+                        || matches!(download.stage, Stage::Failed { retrying: true, .. })
+                });
+                Task::none()
+            }
         }
     }
 
@@ -645,6 +654,16 @@ impl Cagents {
             return iced::widget::Space::new().height(Length::Shrink).into();
         }
         let can_retry_failed = self.has_live_person_browser();
+        let clearable = self
+            .browser_downloads
+            .0
+            .iter()
+            .filter(|download| {
+                download.stage.forgettable()
+                    && !matches!(download.stage, Stage::Failed { retrying: true, .. })
+            })
+            .count();
+        let total = self.browser_downloads.0.len();
         let rows: Vec<Element<'_, Message>> = self
             .browser_downloads
             .0
@@ -657,16 +676,39 @@ impl Cagents {
             widget::container(widget::column::with_children(rows)).padding([0.0, space::S]),
         )
         .height(Length::Shrink);
-        widget::column::with_children(vec![
-            crate::design::horizontal_rule(),
+        let mut column = vec![crate::design::horizontal_rule()];
+        if clearable > 1 {
+            let label = if clearable == total {
+                "Dismiss all"
+            } else {
+                "Clear finished"
+            };
+            column.push(
+                widget::container(
+                    widget::row::with_children(vec![
+                        design::caption("Downloads").width(Length::Fill).into(),
+                        crate::ui_controls::button::quiet(label)
+                            .on_press(message(Action::ClearCompleted))
+                            .into(),
+                    ])
+                    .align_y(Alignment::Center)
+                    .spacing(space::S),
+                )
+                .width(Length::Fill)
+                .padding([space::XXS, space::S])
+                .class(cosmic::theme::Container::Background)
+                .into(),
+            );
+        }
+        column.push(
             widget::container(list)
                 .width(Length::Fill)
                 .max_height(VISIBLE_ROWS * row_height + space::XS * 2.0)
                 .padding([space::XS, 0.0])
                 .class(cosmic::theme::Container::Background)
                 .into(),
-        ])
-        .into()
+        );
+        widget::column::with_children(column).into()
     }
 }
 
@@ -803,8 +845,20 @@ fn download_row<'a>(download: &'a Download, can_retry_failed: bool) -> Element<'
             children.push(close("Discard", Action::Dismiss(id)));
         }
         Stage::Failed { retrying, .. } => {
-            if can_retry_failed && !retrying {
+            if *retrying {
+                children.push(
+                    crate::ui_controls::button::secondary("Retrying…")
+                        .disabled_reason("Retrying download")
+                        .into(),
+                );
+            } else if can_retry_failed {
                 children.push(button("Try again", Action::Retry(id), false));
+            } else {
+                children.push(
+                    crate::ui_controls::button::secondary("Try again")
+                        .disabled_reason("Open a browser pane to download again.")
+                        .into(),
+                );
             }
             children.push(close("Dismiss", Action::Dismiss(id)));
         }
@@ -1520,5 +1574,49 @@ mod tests {
             "window shutdown must cancel in-flight reservation workers"
         );
         drop(reserve_task);
+    }
+
+    #[tokio::test]
+    async fn clear_completed_preserves_active_and_unsaved_downloads() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut app, _card) = app_with_browser();
+        let saved = DownloadId::fixture(501);
+        let failed = DownloadId::fixture(502);
+        let retrying = DownloadId::fixture(505);
+        let asking = DownloadId::fixture(503);
+        let unsaved = DownloadId::fixture(504);
+        let reserved = Reserved::create(&root.path().join("cache"), "unsaved.bin").unwrap();
+        let recv_path = reserved.path().to_owned();
+        std::fs::write(&recv_path, b"abc").unwrap();
+        let received = reserved.received(&recv_path, 3).unwrap();
+        let dummy = root.path().join("saved.bin");
+        let make = |id, stage| Download {
+            id,
+            url: "https://example.com/file".into(),
+            name: format!("file-{id:?}.bin"),
+            stage,
+        };
+        app.browser_downloads.0 = vec![
+            make(saved, Stage::Saved(dummy)),
+            make(
+                failed,
+                Stage::Failed {
+                    reason: "network error".into(),
+                    retrying: false,
+                },
+            ),
+            make(
+                retrying,
+                Stage::Failed {
+                    reason: "network error".into(),
+                    retrying: true,
+                },
+            ),
+            make(asking, Stage::Asking { total: None }),
+            make(unsaved, Stage::Unsaved(received, "disk full".into())),
+        ];
+        drop(app.update_browser_download(Action::ClearCompleted));
+        let remaining: Vec<DownloadId> = app.browser_downloads.0.iter().map(|d| d.id).collect();
+        assert_eq!(remaining, vec![retrying, asking, unsaved]);
     }
 }

@@ -569,19 +569,32 @@ mod tests {
     }
 
     #[test]
-    fn dismissed_import_can_reopen_without_duplicating_a_loading_browser() {
+    fn dismissed_import_closes_temporary_blank_browser_and_reopens_cleanly() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         drop(app.update(Message::BrowserImport(Action::Open)));
-        let card = app.durable.cards[0].id;
+        assert_eq!(app.durable.cards.len(), 1);
         drop(app.update(Message::BrowserImport(Action::Cancel)));
         assert!(!app.browser_import.open());
         assert!(!app.modal_is_open());
+        assert!(
+            !app.durable
+                .cards
+                .iter()
+                .any(|card| card.existence.is_open()),
+            "cancelling import should close the temporary about:blank card"
+        );
         drop(app.update(Message::BrowserImport(Action::Open)));
         assert!(app.browser_import.open());
         assert!(app.modal_is_open());
         assert!(app.browser_import_dialog().is_some());
-        assert_eq!(app.durable.cards.len(), 1);
-        assert_eq!(app.durable.cards[0].id, card);
+        assert_eq!(
+            app.durable
+                .cards
+                .iter()
+                .filter(|card| card.existence.is_open())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -620,9 +633,8 @@ mod tests {
             texts.0
         };
         let mut app = super::super::tests::context_inspector_test_app(false);
-        drop(app.update(Message::BrowserImport(Action::Open)));
+        drop(app.add_browser(Url::parse("https://example.com").unwrap()));
         let card = app.durable.cards[0].id;
-        drop(app.update(Message::BrowserImport(Action::Cancel)));
         let visible = || BrowserEvent::LifecycleChanged(BrowserLifecycle::Visible);
 
         // The profile hasn't asked: the page showing doesn't offer.
@@ -734,6 +746,9 @@ pub(super) struct State {
     query: String,
     page: usize,
     rows: Vec<SelectionRow>,
+    /// Temporary `about:blank` browser card opened by `Action::Open`, closed
+    /// on cancel if the user never navigated it away.
+    created_card: Option<CardId>,
 }
 
 const PAGE_ROWS: usize = 60;
@@ -1053,8 +1068,22 @@ impl Cagents {
                     // Create the card in this authorized update. Queuing a
                     // public OpenBrowser message after mounting the intro
                     // would be rejected by the modal input fence.
-                    return self.add_browser(Url::parse("about:blank").unwrap());
+                    let before: std::collections::HashSet<CardId> =
+                        self.durable.cards.iter().map(|card| card.id).collect();
+                    let task = self.add_browser(Url::parse("about:blank").unwrap());
+                    self.browser_import.created_card = self
+                        .durable
+                        .cards
+                        .iter()
+                        .find(|card| {
+                            card.existence.is_open()
+                                && matches!(card.kind, CardKind::Browser(_))
+                                && !before.contains(&card.id)
+                        })
+                        .map(|card| card.id);
+                    return task;
                 }
+                self.browser_import.created_card = None;
             }
             Action::Consent => {
                 if !matches!(
@@ -1361,8 +1390,28 @@ impl Cagents {
                     self.browser_import.confirm_cancel =
                         !self.browser_import.cancel.load(Ordering::Relaxed);
                 } else {
+                    let imported = matches!(
+                        &self.browser_import.phase,
+                        Phase::Finished(outcome) if outcome.imported
+                    );
                     self.browser_import.phase = Phase::Closed;
                     self.browser_import.found.clear();
+                    if let Some(card) = self.browser_import.created_card.take()
+                        && !imported
+                    {
+                        let still_blank = self.card_state(card).is_some_and(|state| {
+                            state.existence.is_open()
+                                && matches!(
+                                    &state.kind,
+                                    CardKind::Browser(session)
+                                        if session.current_url.as_str() == "about:blank"
+                                            && session.history.len() <= 1
+                                )
+                        });
+                        if still_blank {
+                            return self.request_card_removal(card);
+                        }
+                    }
                 }
             }
             Action::KeepWorking => self.browser_import.confirm_cancel = false,

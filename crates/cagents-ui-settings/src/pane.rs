@@ -4575,7 +4575,7 @@ mod keyboard_table_tests {
                 SettingsField::CreditCagentsInCommits,
             ),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
-            ("Confirmations", confirm(Confirmation::DeleteChannel)),
+            ("Confirmations", confirm(Confirmation::RemoveProject)),
             (
                 "Confirm closing a working chat",
                 confirm(Confirmation::StopWorkingChat),
@@ -4586,7 +4586,7 @@ mod keyboard_table_tests {
             ),
             (
                 "Confirm deleting a channel",
-                confirm(Confirmation::DeleteChannel),
+                confirm(Confirmation::RemoveProject),
             ),
             (
                 "Confirm removing a project",

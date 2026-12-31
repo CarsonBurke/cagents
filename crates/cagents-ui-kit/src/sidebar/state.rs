@@ -1466,7 +1466,7 @@ impl SidebarState {
 
     /// Whether the menu of `channel`'s row offers to reopen closed tabs.
     pub fn offers_closed_tabs(&self, channel: ChannelId) -> bool {
-        self.nav.channel_offers(channel).closed_tabs
+        self.nav.closed_tabs.contains(&channel)
     }
 
     /// Whether `row` can be opened in a new slot now: a channel or pane,
@@ -3309,6 +3309,8 @@ impl SidebarState {
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
             | SidebarAction::MarkChannelRead(_)
+            | SidebarAction::NewChatInChannel(_)
+            | SidebarAction::NewTerminalInChannel(_)
             | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)
             | SidebarAction::MarkAllRead

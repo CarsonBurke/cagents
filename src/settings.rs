@@ -895,10 +895,9 @@ pub enum Confirmation {
 }
 
 impl Confirmation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 4] = [
         Self::StopWorkingChat,
         Self::CloseActiveTerminal,
-        Self::DeleteChannel,
         Self::RemoveProject,
         Self::DeleteSidebarSelection,
     ];

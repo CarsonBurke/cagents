@@ -320,6 +320,11 @@ impl Cagents {
             CardKind::Browser(session) => Some(session),
             _ => None,
         });
+        #[cfg(target_os = "linux")]
+        let external_only_browser =
+            browser_runtime.is_none() && self.browser_unavailable_reason().is_some();
+        #[cfg(not(target_os = "linux"))]
+        let external_only_browser = true;
 
         // A pane whose content starts with a toolbar keeps the closed
         // inspector's toggle at the toolbar's end rather than over its
@@ -338,245 +343,217 @@ impl Cagents {
                 Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
             );
         #[cfg(target_os = "linux")]
-        let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
-            let browser_loading = browser_runtime.is_some_and(|browser| {
-                browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
-            });
-            let address = browser_runtime
-                .map(|browser| {
-                    browser
-                        .address
-                        .editable_str(browser.typing == Some(ChromeControl::Address))
-                })
-                .or_else(|| chrome.map(|chrome| chrome.caption.as_str()))
-                .unwrap_or(SanitizedLocation::INVALID);
-            let active = browser_runtime.is_some();
-            let can_go_back = active && session.history_index > 0;
-            let can_go_forward =
-                active && session.history_index.saturating_add(1) < session.history.len();
-            let mut address_input = crate::ui_controls::field::text("URL", address)
-                .private()
-                .id(chrome.map_or_else(
-                    || card_control_id(id, "browser.address"),
-                    |chrome| chrome.browser_address_id.clone(),
-                ))
-                .width(Length::Fill);
-            if active {
-                address_input = address_input
-                    .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
-                    .on_submit(move |_| Message::BrowserNavigate(id));
-            }
-            let agent_indicator = self.browser_agent_indicator(id, session.id);
-            let agent_page = agent_indicator.is_some();
-            let toolbar = widget::container(
-                widget::row::with_children(
-                    vec![
-                        Element::from(
-                            crate::ui_controls::icon_button(Icon::ChevronLeft, "Back")
-                                .chord(Some(BROWSER_BACK_CHORD))
+        let browser_toolbar: Option<Element<'a, Message>> = if external_only_browser {
+            browser_session.map(|session| {
+                self.external_browser_toolbar(
+                    id,
+                    session,
+                    chrome,
+                    slot_corner.as_ref(),
+                    toolbar_toggle(),
+                )
+            })
+        } else {
+            browser_session.map(|session| {
+                let browser_loading = browser_runtime.is_some_and(|browser| {
+                    browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
+                });
+                let address = browser_runtime
+                    .map(|browser| {
+                        browser
+                            .address
+                            .editable_str(browser.typing == Some(ChromeControl::Address))
+                    })
+                    .or_else(|| chrome.map(|chrome| chrome.caption.as_str()))
+                    .unwrap_or(SanitizedLocation::INVALID);
+                let active = browser_runtime.is_some();
+                let can_go_back = active && session.history_index > 0;
+                let can_go_forward =
+                    active && session.history_index.saturating_add(1) < session.history.len();
+                let mut address_input = crate::ui_controls::field::text("URL", address)
+                    .private()
+                    .id(chrome.map_or_else(
+                        || card_control_id(id, "browser.address"),
+                        |chrome| chrome.browser_address_id.clone(),
+                    ))
+                    .width(Length::Fill);
+                if active {
+                    address_input = address_input
+                        .on_input(move |value| Message::BrowserAddressChanged { card: id, value })
+                        .on_submit(move |_| Message::BrowserNavigate(id));
+                }
+                let agent_indicator = self.browser_agent_indicator(id, session.id);
+                let agent_page = agent_indicator.is_some();
+                let toolbar = widget::container(
+                    widget::row::with_children(
+                        vec![
+                            Element::from(
+                                crate::ui_controls::icon_button(Icon::ChevronLeft, "Back")
+                                    .chord(Some(BROWSER_BACK_CHORD))
+                                    .tip_above()
+                                    .id(chrome.map_or_else(
+                                        || card_control_id(id, "browser.back"),
+                                        |chrome| chrome.browser_back_id.clone(),
+                                    ))
+                                    .on_press_maybe(
+                                        can_go_back.then_some(Message::BrowserBack(id)),
+                                    ),
+                            ),
+                            crate::ui_controls::icon_button(Icon::ChevronRight, "Forward")
+                                .chord(Some(BROWSER_FORWARD_CHORD))
                                 .tip_above()
                                 .id(chrome.map_or_else(
-                                    || card_control_id(id, "browser.back"),
-                                    |chrome| chrome.browser_back_id.clone(),
+                                    || card_control_id(id, "browser.forward"),
+                                    |chrome| chrome.browser_forward_id.clone(),
                                 ))
-                                .on_press_maybe(can_go_back.then_some(Message::BrowserBack(id))),
-                        ),
-                        crate::ui_controls::icon_button(Icon::ChevronRight, "Forward")
-                            .chord(Some(BROWSER_FORWARD_CHORD))
+                                .on_press_maybe(
+                                    can_go_forward.then_some(Message::BrowserForward(id)),
+                                )
+                                .into(),
+                            if browser_loading {
+                                crate::ui_controls::icon_button(Icon::Cancel, "Stop")
+                            } else {
+                                crate::ui_controls::icon_button(Icon::Refresh, "Reload")
+                                    .chord(Some(browser_reload_chord()))
+                            }
                             .tip_above()
                             .id(chrome.map_or_else(
-                                || card_control_id(id, "browser.forward"),
-                                |chrome| chrome.browser_forward_id.clone(),
+                                || card_control_id(id, "browser.reload"),
+                                |chrome| chrome.browser_reload_id.clone(),
                             ))
-                            .on_press_maybe(can_go_forward.then_some(Message::BrowserForward(id)))
+                            .on_press_maybe(active.then_some(if browser_loading {
+                                Message::BrowserStop(id)
+                            } else {
+                                Message::BrowserReload(id)
+                            }))
                             .into(),
-                        if browser_loading {
-                            crate::ui_controls::icon_button(Icon::Cancel, "Stop")
-                        } else {
-                            crate::ui_controls::icon_button(Icon::Refresh, "Reload")
-                                .chord(Some(browser_reload_chord()))
-                        }
+                            if let Some(slot) = slot_corner.as_ref() {
+                                let fade = crate::ui_controls::Fade::new();
+                                pane_inspector::pane_corner_actions(
+                                    id,
+                                    address_input.into(),
+                                    Some(slot),
+                                    None,
+                                    fade,
+                                    self.modal_is_open(),
+                                    Padding::ZERO.right(space::XXS),
+                                    BROWSER_TOOLBAR_HEIGHT,
+                                    true,
+                                    true,
+                                )
+                            } else {
+                                address_input.into()
+                            },
+                        ]
+                        .into_iter()
+                        .chain(
+                            browser_runtime
+                                .filter(|browser| browser.unverified)
+                                .map(|_| browser_view::unverified_mark()),
+                        )
+                        .chain(
+                            browser_runtime
+                                .filter(|browser| browser.document.is_none())
+                                .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
+                        )
+                        .chain(agent_indicator)
+                        .chain([crate::ui_controls::icon_button(
+                            Icon::Open,
+                            // An agent's page leaves its own profile for the
+                            // person's browser, where the person's sign-ins are.
+                            if agent_page {
+                                "Open in system browser, with your sign-ins"
+                            } else {
+                                "Open in system browser"
+                            },
+                        )
+                        .name("Open in system browser")
                         .tip_above()
-                        .id(chrome.map_or_else(
-                            || card_control_id(id, "browser.reload"),
-                            |chrome| chrome.browser_reload_id.clone(),
-                        ))
-                        .on_press_maybe(active.then_some(if browser_loading {
-                            Message::BrowserStop(id)
-                        } else {
-                            Message::BrowserReload(id)
-                        }))
-                        .into(),
-                        if let Some(slot) = slot_corner.as_ref() {
-                            let fade = crate::ui_controls::Fade::new();
-                            pane_inspector::pane_corner_actions(
-                                id,
-                                address_input.into(),
-                                Some(slot),
-                                None,
-                                fade,
-                                self.modal_is_open(),
-                                Padding::ZERO.right(space::XXS),
-                                BROWSER_TOOLBAR_HEIGHT,
-                                true,
-                                true,
-                            )
-                        } else {
-                            address_input.into()
-                        },
-                    ]
-                    .into_iter()
-                    .chain(
-                        browser_runtime
-                            .filter(|browser| browser.unverified)
-                            .map(|_| browser_view::unverified_mark()),
+                        .id(card_control_id(id, "browser.system"))
+                        .on_press(Message::OpenBrowserInSystem(id))
+                        .into()])
+                        .chain(toolbar_toggle())
+                        .collect::<Vec<_>>(),
                     )
-                    .chain(
-                        browser_runtime
-                            .filter(|browser| browser.document.is_none())
-                            .and_then(|browser| browser_view::zoom_reset(id, browser.zoom)),
-                    )
-                    .chain(agent_indicator)
-                    .chain([crate::ui_controls::icon_button(
-                        Icon::Open,
-                        // An agent's page leaves its own profile for the
-                        // person's browser, where the person's sign-ins are.
-                        if agent_page {
-                            "Open in system browser, with your sign-ins"
-                        } else {
-                            "Open in system browser"
-                        },
-                    )
-                    .name("Open in system browser")
-                    .tip_above()
-                    .id(card_control_id(id, "browser.system"))
-                    .on_press(Message::OpenBrowserInSystem(id))
-                    .into()])
-                    // Logins go to the person's profile, which an agent's
-                    // page doesn't use.
-                    .chain((!agent_page).then(|| {
-                        crate::ui_controls::icon_button(Icon::Import, "Import browser logins")
-                            .tip_above()
-                            .id(card_control_id(id, "browser.import-logins"))
-                            .on_press(Message::BrowserImport(browser_import_ui::Action::Open))
-                            .into()
-                    }))
-                    .chain(toolbar_toggle())
-                    .collect::<Vec<_>>(),
+                    .align_y(Alignment::Center)
+                    .spacing(space::XS)
+                    .width(Length::Fill),
                 )
+                .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
                 .align_y(Alignment::Center)
-                .spacing(space::XS)
-                .width(Length::Fill),
-            )
-            .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
-            .align_y(Alignment::Center)
-            .padding([0.0, space::S])
-            .class(cosmic::theme::Container::Background);
-            let browser_loading = match self.cards.get(&id) {
-                Some(CardRuntime::Browser(browser)) => {
-                    browser.lifecycle == BrowserLifecycle::Restoring || browser.load_state.is_some()
+                .padding([0.0, space::S])
+                .class(cosmic::theme::Container::Background);
+                let browser_loading = match self.cards.get(&id) {
+                    Some(CardRuntime::Browser(browser)) => {
+                        browser.lifecycle == BrowserLifecycle::Restoring
+                            || browser.load_state.is_some()
+                    }
+                    Some(CardRuntime::Loading) | None => true,
+                    _ => false,
+                };
+                let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
+                if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
+                    toolbar.push(browser_view::find_bar(id, find));
+                    toolbar.push(crate::design::horizontal_rule());
                 }
-                Some(CardRuntime::Loading) | None => true,
-                _ => false,
-            };
-            let mut toolbar = vec![toolbar.into(), crate::design::horizontal_rule()];
-            if let Some(find) = browser_runtime.and_then(|browser| browser.find.as_ref()) {
-                toolbar.push(browser_view::find_bar(id, find));
-                toolbar.push(crate::design::horizontal_rule());
-            }
-            if browser_runtime.is_some_and(|browser| browser.waiting) {
-                toolbar.push(browser_view::waiting_notice());
-                toolbar.push(crate::design::horizontal_rule());
-            }
-            if browser_runtime.is_some_and(|browser| browser.elsewhere) {
-                toolbar.push(browser_view::elsewhere_notice(id));
-                toolbar.push(crate::design::horizontal_rule());
-            }
-            // What the page waits on comes first.
-            if browser_runtime.is_some_and(|browser| browser.cut_off && browser.dialog.is_none()) {
-                toolbar.push(browser_view::cut_off_notice(id));
-                toolbar.push(crate::design::horizontal_rule());
-            }
-            // Its tips open over the page, which draws over what the window
-            // draws.
-            let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(
-                chrome_tip::TipSource::Toolbar(id),
-                browser_view::reports_typing(
-                    id,
-                    browser_runtime.map(|browser| &**browser),
-                    widget::column::with_children(toolbar).into(),
-                ),
-            )];
-            rows.extend(self.browser_agent_notices(id, session.id));
-            rows.extend(self.browser_clipboard_question(id));
-            rows.extend(self.browser_dialog(id));
-            if browser_runtime.is_some_and(|browser| browser.address_error) {
-                rows.push(
-                    crate::design::caption("Invalid URL — edit the address and try again.").into(),
-                );
-            }
-            rows.push(crate::ui_controls::indeterminate_progress_bar(
-                browser_loading,
-                BROWSER_PROGRESS_HEIGHT,
-            ));
-            widget::column::with_children(rows).into()
-        });
+                if browser_runtime.is_some_and(|browser| browser.waiting) {
+                    toolbar.push(browser_view::waiting_notice());
+                    toolbar.push(crate::design::horizontal_rule());
+                }
+                if browser_runtime.is_some_and(|browser| browser.elsewhere) {
+                    toolbar.push(browser_view::elsewhere_notice(id));
+                    toolbar.push(crate::design::horizontal_rule());
+                }
+                // What the page waits on comes first.
+                if browser_runtime
+                    .is_some_and(|browser| browser.cut_off && browser.dialog.is_none())
+                {
+                    toolbar.push(browser_view::cut_off_notice(id));
+                    toolbar.push(crate::design::horizontal_rule());
+                }
+                // Its tips open over the page, which draws over what the window
+                // draws.
+                let mut rows: Vec<Element<'a, Message>> = vec![self.chrome_tips(
+                    chrome_tip::TipSource::Toolbar(id),
+                    browser_view::reports_typing(
+                        id,
+                        browser_runtime.map(|browser| &**browser),
+                        widget::column::with_children(toolbar).into(),
+                    ),
+                )];
+                rows.extend(self.browser_agent_notices(id, session.id));
+                rows.extend(self.browser_clipboard_question(id));
+                rows.extend(self.browser_dialog(id));
+                if browser_runtime.is_some_and(|browser| browser.address_error) {
+                    rows.push(
+                        widget::container(
+                            crate::design::caption("Invalid URL — edit the address and try again.")
+                                .class(cosmic::theme::Text::Custom(crate::design::warning_text)),
+                        )
+                        .width(Length::Fill)
+                        .padding([space::XS, space::S])
+                        .into(),
+                    );
+                    rows.push(crate::design::horizontal_rule());
+                }
+                rows.push(crate::ui_controls::indeterminate_progress_bar(
+                    browser_loading,
+                    BROWSER_PROGRESS_HEIGHT,
+                ));
+                widget::column::with_children(rows).into()
+            })
+        };
 
         let card_focused = self.pane_takes_keys(id, focused);
         #[cfg(not(target_os = "linux"))]
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
-            let agent_indicator = self.browser_agent_indicator(id, session.id);
-            let address = chrome
-                .map(|chrome| chrome.caption.as_str())
-                .unwrap_or(SanitizedLocation::INVALID);
-            let address = crate::ui_controls::field::text("Saved URL", address)
-                .private()
-                .id(chrome.map_or_else(
-                    || card_control_id(id, "browser.address"),
-                    |chrome| chrome.browser_address_id.clone(),
-                ))
-                .width(Length::Fill);
-            let address_control: Element<'a, Message> = if let Some(slot) = slot_corner.as_ref() {
-                let fade = crate::ui_controls::Fade::new();
-                pane_inspector::pane_corner_actions(
-                    id,
-                    address.into(),
-                    Some(slot),
-                    None,
-                    fade,
-                    self.modal_is_open(),
-                    Padding::ZERO.right(space::XXS),
-                    BROWSER_TOOLBAR_HEIGHT,
-                    true,
-                    true,
-                )
-            } else {
-                address.into()
-            };
-            let toolbar = widget::container(
-                widget::row::with_children(
-                    vec![address_control]
-                        .into_iter()
-                        .chain(agent_indicator)
-                        .chain([
-                            crate::ui_controls::button::primary("Open in system browser")
-                                .id(card_control_id(id, "browser.system"))
-                                .on_press(Message::OpenBrowserInSystem(id))
-                                .into(),
-                        ])
-                        .chain(toolbar_toggle())
-                        .collect::<Vec<_>>(),
-                )
-                .align_y(Alignment::Center)
-                .spacing(space::XS)
-                .width(Length::Fill),
+            self.external_browser_toolbar(
+                id,
+                session,
+                chrome,
+                slot_corner.as_ref(),
+                toolbar_toggle(),
             )
-            .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
-            .align_y(Alignment::Center)
-            .padding([0.0, space::S])
-            .class(cosmic::theme::Container::Background);
-            widget::column::with_children(vec![toolbar.into(), crate::design::horizontal_rule()])
-                .into()
         });
 
         let retry_label = super::card_chrome::retry_label(browser_session.is_some());
@@ -786,7 +763,7 @@ impl Cagents {
                         Some(widget::selectable_text(if browser_session.is_some() {
                             if let Some(reason) = self.browser_failure_reason(message) {
                                 reason
-                            } else if cfg!(target_os = "linux") {
+                            } else if !external_only_browser {
                                 std::borrow::Cow::Borrowed("The browser could not load. Try again or open it in your system browser.")
                             } else {
                                 std::borrow::Cow::Borrowed("This build does not include the integrated browser. Open the saved page in your system browser.")
@@ -908,7 +885,7 @@ impl Cagents {
                                     // Retry does nothing once Close owns the pane.
                                     .on_press_maybe(
                                         (!self.terminal_close_in_progress(id)).then_some(
-                                            if cfg!(not(target_os = "linux"))
+                                            if external_only_browser
                                                 && browser_session.is_some()
                                             {
                                                 Message::OpenBrowserInSystem(id)
@@ -1181,5 +1158,66 @@ impl Cagents {
             surface
         };
         self.wrap_card_chrome(id, card, chrome, show_resize_splitter, surface)
+    }
+
+    fn external_browser_toolbar<'a>(
+        &'a self,
+        id: CardId,
+        session: &'a crate::model::BrowserSession,
+        chrome: Option<&'a CardChrome>,
+        slot_corner: Option<&super::slots::SlotCornerProps>,
+        toolbar_toggle: Option<Element<'a, Message>>,
+    ) -> Element<'a, Message> {
+        let agent_indicator = self.browser_agent_indicator(id, session.id);
+        let address = chrome
+            .map(|chrome| chrome.caption.as_str())
+            .unwrap_or(SanitizedLocation::INVALID);
+        let address = crate::ui_controls::field::text("Saved URL", address)
+            .private()
+            .id(chrome.map_or_else(
+                || card_control_id(id, "browser.address"),
+                |chrome| chrome.browser_address_id.clone(),
+            ))
+            .width(Length::Fill);
+        let address_control: Element<'a, Message> = if let Some(slot) = slot_corner {
+            let fade = crate::ui_controls::Fade::new();
+            pane_inspector::pane_corner_actions(
+                id,
+                address.into(),
+                Some(slot),
+                None,
+                fade,
+                self.modal_is_open(),
+                Padding::ZERO.right(space::XXS),
+                BROWSER_TOOLBAR_HEIGHT,
+                true,
+                true,
+            )
+        } else {
+            address.into()
+        };
+        let toolbar = widget::container(
+            widget::row::with_children(
+                vec![address_control]
+                    .into_iter()
+                    .chain(agent_indicator)
+                    .chain([
+                        crate::ui_controls::button::primary("Open in system browser")
+                            .id(card_control_id(id, "browser.system"))
+                            .on_press(Message::OpenBrowserInSystem(id))
+                            .into(),
+                    ])
+                    .chain(toolbar_toggle)
+                    .collect::<Vec<_>>(),
+            )
+            .align_y(Alignment::Center)
+            .spacing(space::XS)
+            .width(Length::Fill),
+        )
+        .height(Length::Fixed(BROWSER_TOOLBAR_HEIGHT))
+        .align_y(Alignment::Center)
+        .padding([0.0, space::S])
+        .class(cosmic::theme::Container::Background);
+        widget::column::with_children(vec![toolbar.into(), crate::design::horizontal_rule()]).into()
     }
 }

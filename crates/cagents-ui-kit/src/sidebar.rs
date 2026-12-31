@@ -4499,10 +4499,11 @@ impl NavigationListState {
     }
 
     /// What the row of `channel` offers now.
-    fn channel_offers(&self, channel: ChannelId) -> ChannelOffers {
+    fn channel_offers(&self, channel: ChannelId, attention: AttentionSummary) -> ChannelOffers {
         ChannelOffers {
             new_slot: self.opens_in_new_slot(SelectionRow::Channel(channel)),
             closed_tabs: self.closed_tabs.contains(&channel),
+            unread: attention.unread > 0,
         }
     }
 
@@ -4884,6 +4885,10 @@ pub enum SidebarAction {
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
     MarkChannelRead(ChannelId),
+    /// Starts a new chat in the channel.
+    NewChatInChannel(ChannelId),
+    /// Opens a new terminal in the channel.
+    NewTerminalInChannel(ChannelId),
     /// Puts back the tabs of the channel's chats that go on without one.
     ReopenTabs(ChannelId),
     /// Reads the news a worktree's row, or a Folder's header, shows.

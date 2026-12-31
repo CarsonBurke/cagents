@@ -130,7 +130,7 @@ impl CloseIntent {
     }
 
     /// What the dialog's body says beneath its title.
-    fn body(&self) -> &str {
+    fn body(&self, has_chat: bool) -> &str {
         self.detail.as_deref().unwrap_or(if self.pending {
             "Closing…"
         } else if self.unconfirmed && self.leaves_running {
@@ -139,8 +139,10 @@ impl CloseIntent {
             UNCONFIRMED_LEAVING_CLOSE
         } else if self.unconfirmed {
             UNCONFIRMED_CLOSE
-        } else {
+        } else if has_chat {
             "Closing stops what this terminal, or the chat it belongs to, is still running."
+        } else {
+            "Closing stops what this terminal is still running."
         })
     }
 
@@ -2394,6 +2396,13 @@ impl Cagents {
         if !self.terminal_close_dialog_visible() {
             return None;
         }
+        let has_chat = terminal_session(self.card_state(intent.card))
+            .or(intent.saved_source.as_ref())
+            .or(intent.completed_source.as_ref())
+            .is_some_and(|session| {
+                session.owned_codex_listener.is_some()
+                    || crate::agent::Provider::from_program(&session.launch.program).is_some()
+            });
         let rows: Vec<Element<'_, Message>> = vec![
             crate::design::title(intent.title()).into(),
             // Panes can share a title's first words, and a group close asks
@@ -2410,7 +2419,7 @@ impl Cagents {
                     .to_owned(),
             )
             .into(),
-            crate::design::body(intent.body()).into(),
+            crate::design::body(intent.body(has_chat)).into(),
         ];
         // A detail is an outcome the dialog is reporting, not a question it is
         // asking: it offers one way out rather than a refusal beside a
@@ -2428,12 +2437,13 @@ impl Cagents {
                     .on_press_maybe((!intent.pending).then_some(Message::ConfirmTerminalClose)),
             )]
         } else if intent.detail.is_some() {
-            vec![
-                crate::ui_controls::button::primary("Dismiss")
+            vec![super::dialog_ui::closing_actions(
+                None,
+                [crate::ui_controls::button::primary("Dismiss")
                     .id(cancel_id())
                     .on_press_maybe((!intent.pending).then_some(Message::CancelTerminalClose))
-                    .into(),
-            ]
+                    .into()],
+            )]
         } else {
             vec![super::dialog_ui::confirmation_actions_beside(
                 intent

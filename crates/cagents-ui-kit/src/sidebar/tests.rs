@@ -4433,6 +4433,32 @@ fn a_row_offers_to_settle_and_read_what_it_shows() {
         Some(&SidebarAction::ReopenTabs(channel))
     );
 
+    let channel_read = |unread| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = usize::from(unread);
+        let element = channel_view(
+            &project(),
+            &channel,
+            Listing::Live,
+            channel.attention,
+            false,
+            false,
+            Some(1),
+            "",
+            ChannelOffers {
+                unread,
+                ..Default::default()
+            },
+        );
+        (channel.id, chosen_in_menu(element, MARK_READ_LABEL))
+    };
+    assert_eq!(channel_read(false).1, None);
+    let (channel, sent) = channel_read(true);
+    assert_eq!(
+        sent.expect("unread channel offers mark as read").last(),
+        Some(&SidebarAction::MarkChannelRead(channel))
+    );
+
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |unread, unfinished| {
         context_controls(

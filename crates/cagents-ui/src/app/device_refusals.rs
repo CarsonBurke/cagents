@@ -159,6 +159,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RefreshProject { project_id, .. }
         | A::CreatePullRequest { project_id, .. } => Reach::Project(*project_id),
         A::RenameChannel(channel)
+        | A::NewChatInChannel(channel)
+        | A::NewTerminalInChannel(channel)
         | A::RetryChannelDeletion {
             channel_id: channel,
         }

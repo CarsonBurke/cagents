@@ -2969,7 +2969,7 @@ impl MemberViews<'_> {
                     false,
                     selected,
                     &nav.query,
-                    nav.channel_offers(channel.id),
+                    nav.channel_offers(channel.id, nav.shown_attention(channel.attention)),
                 );
                 (content, &channel.deletion)
             }
@@ -3666,7 +3666,7 @@ fn compact_project<'a>(
                     true,
                     nav.rows.group_size(SelectionRow::Channel(channel.id)),
                     &nav.query,
-                    nav.channel_offers(channel.id),
+                    nav.channel_offers(channel.id, nav.shown_attention(channel.attention)),
                 ),
                 SelectionRow::Channel(channel.id),
                 nav,
@@ -5334,7 +5334,7 @@ fn in_progress_row(
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.channel_offers(channel.id),
+            nav.channel_offers(channel.id, attention),
         ),
         InProgressItem::Card(card) => card_context_controls(
             control,
@@ -5466,12 +5466,13 @@ pub(super) struct ChannelOffers {
     pub(super) new_slot: bool,
     /// Some of its chats go on without the tab the person closed.
     pub(super) closed_tabs: bool,
+    /// The channel has unread updates to clear.
+    pub(super) unread: bool,
 }
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the application asks first,
-/// unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
@@ -5495,48 +5496,48 @@ fn channel_context_controls(
             ),
         )];
         if selection_count == Some(1) {
-            entries.insert(
-                0,
+            let mut top = vec![
+                Item::Button(
+                    "New chat".into(),
+                    Some(Icon::Agent.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewChat),
+                ),
+                Item::Button(
+                    "New terminal".into(),
+                    Some(Icon::Terminal.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewTerminal),
+                ),
+                Item::Divider,
                 Item::Button(
                     "Rename channel".into(),
                     Some(Icon::Rename.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
                 ),
-            );
-            entries.insert(
-                1,
-                Item::Button(
+            ];
+            if offers.unread {
+                top.push(Item::Button(
                     MARK_READ_LABEL.into(),
                     Some(Icon::Check.handle()),
                     ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
-                ),
-            );
-        }
-        if selection_count == Some(1) {
-            entries.insert(2, Item::Divider);
-            if offers.closed_tabs {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        REOPEN_TABS_LABEL.into(),
-                        Some(Icon::Undo.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
-                    ),
-                );
+                ));
             }
             if unfinished {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        MARK_DONE_LABEL.into(),
-                        Some(Icon::CompletedIssue.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
-                    ),
-                );
+                top.push(Item::Button(
+                    MARK_DONE_LABEL.into(),
+                    Some(Icon::CompletedIssue.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
+                ));
+            }
+            if offers.closed_tabs {
+                top.push(Item::Button(
+                    REOPEN_TABS_LABEL.into(),
+                    Some(Icon::Undo.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                ));
             }
             if offers.new_slot {
-                entries.insert(0, Item::Divider);
-                entries.insert(
+                top.insert(0, Item::Divider);
+                top.insert(
                     0,
                     Item::Button(
                         NEW_SLOT_LABEL.into(),
@@ -5545,6 +5546,9 @@ fn channel_context_controls(
                     ),
                 );
             }
+            top.push(Item::Divider);
+            top.extend(entries);
+            entries = top;
         }
         items(&std::collections::HashMap::new(), entries)
     }) else {
@@ -5643,6 +5647,8 @@ impl widget::menu::Action for CardContextCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChannelMenuCommand {
     OpenInNewSlot,
+    NewChat,
+    NewTerminal,
     Delete,
     Rename,
     MarkRead,
@@ -5655,6 +5661,8 @@ impl widget::menu::Action for ChannelContextCommand {
 
     fn message(&self) -> SidebarAction {
         match self.2 {
+            ChannelMenuCommand::NewChat => return SidebarAction::NewChatInChannel(self.0),
+            ChannelMenuCommand::NewTerminal => return SidebarAction::NewTerminalInChannel(self.0),
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
             ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),
