@@ -35,6 +35,17 @@ pub(super) fn attach(
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         !state.chats.contains_key(&session.id) && !state.chat_handoffs.contains_key(&session.id)
     };
+    // Its start has reserved it and not published it yet. To say that it isn't
+    // here would tell a window to stop asking for it.
+    if missing
+        && host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .chat_spawning
+            .contains_key(&session.id)
+    {
+        return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
+    }
     if missing && !floor_history::recover_attachment(host, &session).map_err(unavailable)? {
         if let Some(response) = capacity::restore_automation_history(host, client, &session)? {
             return Ok(response);

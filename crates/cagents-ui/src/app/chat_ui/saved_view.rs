@@ -736,6 +736,8 @@ impl Cagents {
     /// Whether `failure` is the daemon's lasting refusal to let this window
     /// join a chat that it only asked to join, or that was never connected
     /// here. Nothing is known against the chat itself, which may be running.
+    /// One that the daemon doesn't have is no such chat: asking to join it
+    /// again would only be refused again.
     pub(super) fn join_refused(
         &self,
         target: Target,
@@ -746,6 +748,7 @@ impl Cagents {
         // before, so it is looked up by its card.
         let in_pane = matches!(self.cards.get(&target.card), Some(CardRuntime::Chat(_)));
         failure.recovery == chat::Recovery::Blocked
+            && !reattach::says_not_running(&failure.message)
             && attempt.shared_attachment.is_none()
             && !attempt.upgrade_unsaved
             && attempt.session.launch.session_id.is_some()

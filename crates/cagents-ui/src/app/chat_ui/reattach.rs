@@ -485,10 +485,11 @@ impl Cagents {
                     if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
                         continue;
                     }
+                    let never_attached = self.card_never_attached(card);
                     if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
                         lost.gave_up_unresponsive = false;
                         lost.attempts = 0;
-                        lost.coming_up = false;
+                        lost.coming_up &= never_attached;
                         lost.step = Step::Waiting(soon);
                         woke = true;
                     }
@@ -754,12 +755,19 @@ impl Cagents {
             if !self.chat_ui.reattach.tracks(card) && self.page_awaits_connection(card) {
                 continue;
             }
+            // The window only ever asked to join one that was never connected
+            // here. The daemon answering again is no reason to start its agent.
+            let never_attached = self.card_never_attached(card);
+            let not_running = never_attached
+                && matches!(self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.error.as_deref().is_some_and(says_not_running));
             let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
                 attempts: 0,
                 step: Step::GaveUp { again: true },
                 waiting_for_workspace: None,
                 attach_only: false,
-                coming_up: false,
+                coming_up: not_running,
                 put_off_hidden: false,
                 away: false,
                 stopped: false,
@@ -785,8 +793,7 @@ impl Cagents {
                 }
                 Step::Settled | Step::GaveUp { again: true } => {
                     lost.attempts = 0;
-                    // Whatever was bringing it up is long done.
-                    lost.coming_up = false;
+                    lost.coming_up &= never_attached;
                     lost.step = Step::Waiting(soon);
                 }
                 // An attempt that set out before the daemon was back
@@ -2721,8 +2728,13 @@ pub(super) mod tests {
         drop(app.pump_reattach(Instant::now() + Duration::from_secs(24 * 60 * 60)));
         settled(&app);
 
+        // Whatever asks again, it only joins: nobody asked for its agent.
+        let joins = |app: &Cagents, asked: &str| {
+            let out = app.chat_ui.attempt(card).expect(asked);
+            assert_eq!(out.intent, chat::Intent::RestoreExisting, "{asked}");
+        };
         drop(app.reattach_now(card, Instant::now()));
-        assert!(attempt(&app, card).is_some(), "Retry asks once more");
+        joins(&app, "Retry asks once more");
         refuse_as(&mut app, card, TAKING_OVER);
         settled(&app);
 
@@ -2733,12 +2745,12 @@ pub(super) mod tests {
             .unwrap()
             .put_off_hidden = true;
         drop(app.reattach_shown_chats(Instant::now()));
-        assert!(attempt(&app, card).is_some(), "so does showing it");
+        joins(&app, "so does showing it");
         refuse_as(&mut app, card, TAKING_OVER);
         settled(&app);
 
         drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
-        assert!(attempt(&app, card).is_some(), "and the daemon answering");
+        joins(&app, "and the daemon answering");
         reconnect(&mut app, card);
         assert!(chat_runtime(&app, card).connected());
     }
@@ -2872,10 +2884,44 @@ pub(super) mod tests {
         }
         assert!(notices(&app).is_empty());
 
+        // The daemon answering again starts none of their agents.
+        drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+        for card in [first, later, unknown] {
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            let out = app.chat_ui.attempt(card).expect("it is asked about");
+            assert_eq!(out.intent, chat::Intent::RestoreExisting);
+            refuse_as(&mut app, card, ended);
+            assert!(!app.chat_ui.reattach.tracks(card));
+        }
+
         let refused = first_attach_refused(&mut app, TAKING_OVER);
         make_attempt(&mut app, refused);
         refuse(&mut app, refused, chat::Recovery::Blocked);
         assert!(app.chat_ui.reattach.due(refused).is_none());
+    }
+
+    /// The daemon can drop a chat while its pane has no connection. Joining it
+    /// again would be refused each time, so its pane doesn't offer that.
+    #[test]
+    fn a_chat_dropped_while_its_connection_was_lost_does_not_offer_to_join_it() {
+        let mut app = sized_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        app.chat_ui.reattach.chats.get_mut(&card).unwrap().coming_up = true;
+        make_attempt(&mut app, card);
+        let out = app.chat_ui.attempt(card).expect("an attempt is out");
+        assert_eq!(out.intent, chat::Intent::RestoreExisting);
+        let target = out.target;
+        let failure = chat::StartFailure {
+            message: "Exact native chat not found; no replacement process was spawned".into(),
+            recovery: chat::Recovery::Blocked,
+        };
+        answer_start(&mut app, target, Err(failure));
+        let blocked = chat_runtime(&app, card).start_blocked;
+        assert_eq!(blocked, Some(blocked_recovery::Reopen::Unproven));
+        assert!(blocked.unwrap().offers_fresh());
     }
 
     /// A connection already closed as its answer arrives is a failed attempt,
