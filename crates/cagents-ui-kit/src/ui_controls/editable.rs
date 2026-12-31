@@ -928,7 +928,7 @@ mod tests {
         let mut tree = typed_tree(&value);
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         for (typed, wanted) in [("", "cd x\n"), ("y", "cd xy\n"), ("z", "cd xyz\n")] {
-            let mut field = TextInput::new("Command", value.clone())
+            let mut field = TextInput::new("Name", value.clone())
                 .on_input(|value| value)
                 .keeps_lines();
             tree.diff(&mut field as &mut dyn Widget<String, Theme, Renderer>);
