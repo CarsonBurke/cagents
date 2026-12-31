@@ -151,3 +151,16 @@ fn an_older_answer_does_not_replace_a_newer_one() {
     drop(app.handle_chat_ui(Action::WaitingWorkRead(vec![answer])));
     assert!(chat_runtime(&app, card).waiting_work.rows().is_empty());
 }
+
+#[test]
+fn unsupported_remove_uses_plain_background_service_copy() {
+    let error = removed(Ok(None)).unwrap_err();
+    assert!(
+        error.contains("background service"),
+        "must refer to the background service, got: {error}"
+    );
+    assert!(
+        !error.contains("daemon"),
+        "must not leak daemon jargon to users: {error}"
+    );
+}

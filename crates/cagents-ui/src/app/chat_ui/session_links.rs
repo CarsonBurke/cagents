@@ -23,7 +23,16 @@ fn never_sent(
         .map_err(|error| error.to_string())?
     {
         Reply::Submitted(submitted) => Ok(submitted),
-        _ => Err("The daemon answered something else".into()),
+        other => {
+            tracing::warn!(
+                reply = ?std::mem::discriminant(&other),
+                "unexpected background service reply for submitted agent lookup"
+            );
+            Err(
+                "The background service returned an unreadable reply. Reopen this window if cagents was recently updated."
+                    .into(),
+            )
+        }
     }
 }
 

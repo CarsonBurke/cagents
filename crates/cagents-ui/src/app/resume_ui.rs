@@ -3597,8 +3597,23 @@ impl Cagents {
                     .into_iter()
                     .next()
                     .map(|row| row.path)
-                    .ok_or_else(|| "Unexpected device response".into()),
-                _ => Err("Unexpected device response".into()),
+                    .ok_or_else(|| {
+                        tracing::warn!(
+                            "device project navigation reply contained no worktrees for kept draft recovery"
+                        );
+                        "Couldn't find that project folder on the other computer. Try again."
+                            .to_owned()
+                    }),
+                other => {
+                    tracing::warn!(
+                        reply = other.kind_name(),
+                        "unexpected device reply for kept draft directory"
+                    );
+                    Err(
+                        "Couldn't read the project folder from the other computer. Try again, or update cagents if the two computers run different versions."
+                            .to_owned(),
+                    )
+                }
             });
             Message::ResumeConversation(Action::KeptDraftDirectory(attempt, result))
         })

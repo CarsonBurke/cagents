@@ -363,6 +363,9 @@ pub enum Message {
         attempt: u64,
         result: Result<(), String>,
     },
+    /// Closes this window cleanly and opens a fresh one through the launcher,
+    /// leaving the background service and its chats and terminals running.
+    ReopenWindow,
     TerminationRequested,
     CancelTransientWorkClose,
     /// Closes the window whose panes and drafts couldn't be saved.

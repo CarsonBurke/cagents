@@ -903,7 +903,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
         !state.window_state_refused(),
         "a refused catalog row leaves terminal handoffs free to commit"
     );
-    assert_eq!(save_health_views(&state, |_| None, None).len(), 1);
+    assert_eq!(save_health_views(&state, |_| None, None, false).len(), 1);
 
     let mut event = health_event(
         2,
@@ -918,7 +918,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
     assert!(state.apply(event));
     assert!(state.window_state_refused());
     assert_eq!(
-        save_health_views(&state, |_| None, None).len(),
+        save_health_views(&state, |_| None, None, false).len(),
         2,
         "the lane's failure and the refusal are separate notices"
     );
