@@ -1,6 +1,7 @@
 //! Startup loss reconciliation, ended-actor collection, and retired receipt compaction.
 
 use super::*;
+use crate::host::steps;
 
 /// Name passed to `InputPayload::Once` for a retained-helper run submission.
 pub(in crate::host) fn run_claim_name(run: crate::model::RunId, claim_id: uuid::Uuid) -> String {
@@ -166,24 +167,25 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                 continue;
             };
             let names: Vec<String> = group.iter().map(|send| send.once_name.clone()).collect();
-            let (taken_list, pending_list) = match handle.taken_and_pending(&names) {
-                Ok(answer) => answer,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        session = %session_id,
-                        actor = %actor_instance,
-                        "cannot query surviving helper for sending_retained claims"
-                    );
-                    continue;
-                }
-            };
+            let (taken_list, pending_list) =
+                match steps::asking(|| handle.taken_and_pending(&names)) {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            session = %session_id,
+                            actor = %actor_instance,
+                            "cannot query surviving helper for sending_retained claims"
+                        );
+                        continue;
+                    }
+                };
             let taken_set: BTreeSet<String> = taken_list.into_iter().collect();
             // The helper may still be deciding about one. Its run stays as it
             // is, and the courier asks again: nobody is served meanwhile.
             let pending_set: BTreeSet<String> = pending_list.into_iter().collect();
             let mut rpc_failed = false;
-            if let Err(error) = handle.refresh_retained_state() {
+            if let Err(error) = steps::asking(|| handle.refresh_retained_state()) {
                 tracing::warn!(
                     %error,
                     session = %session_id,
@@ -584,8 +586,10 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
-    crate::host::state::side_by_side::each(&actors, |target| {
-        finish_startup_loss(host, &registry, target);
+    steps::asking(|| {
+        crate::host::state::side_by_side::each(&actors, |target| {
+            finish_startup_loss(host, &registry, target);
+        });
     });
     Ok(())
 }
@@ -1054,11 +1058,16 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                         .completed_execution_instance_for_process(retired.source())
                         .is_some()
                 {
-                    crate::host::agent_execution::stopped(host, retired.source())?;
+                    steps::saving(|| {
+                        crate::host::agent_execution::stopped(host, retired.source())
+                    })?;
+                    steps::settled(|settling| settling.chats += 1);
                 }
                 continue;
             }
-            let retirement = match inspect_or_retire_dead_discovery(ownership.owner(), &proof) {
+            let retirement = match steps::asking(|| {
+                inspect_or_retire_dead_discovery(ownership.owner(), &proof)
+            }) {
                 Ok(retirement) => retirement,
                 Err(error) => {
                     require_daemon_lease(
@@ -1271,8 +1280,8 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // before the helper did. Finish it through its attachment.
                 // One that still fails holds back only its own conversation,
                 // whose resume tries again.
-                match finish_retired_cleanup(host, ownership.owner().terminal) {
-                    Ok(true) => {}
+                match steps::saving(|| finish_retired_cleanup(host, ownership.owner().terminal)) {
+                    Ok(true) => steps::settled(|settling| settling.chats += 1),
                     Ok(false) => {
                         tracing::warn!(actor=%ownership.actor(), "A retired helper is still attached; its retirement was left uncommitted");
                     }
@@ -1282,19 +1291,21 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 }
                 continue;
             }
-            let committed = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .commit_native_actor_retirement_checked(
-                    ownership.actor(),
-                    ownership.owner(),
-                    &receipt.source,
-                    receipt
-                        .launch_account_scope
-                        .as_ref()
-                        .map_err(String::as_str),
-                    receipt.confirmed_session.as_deref(),
-                );
+            let committed = steps::saving(|| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .commit_native_actor_retirement_checked(
+                        ownership.actor(),
+                        ownership.owner(),
+                        &receipt.source,
+                        receipt
+                            .launch_account_scope
+                            .as_ref()
+                            .map_err(String::as_str),
+                        receipt.confirmed_session.as_deref(),
+                    )
+            });
             match committed {
                 Ok(()) => {}
                 Err(ActorMutationError::Storage(error)) => return Err(error),
@@ -1315,7 +1326,8 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             // The receipt proves the process ended. Record that like any other
             // stop, so its agent stays open and a resumed successor can adopt
             // it this boot, not only after the next startup.
-            crate::host::agent_execution::stopped(host, &receipt.source)?;
+            steps::saving(|| crate::host::agent_execution::stopped(host, &receipt.source))?;
+            steps::settled(|settling| settling.chats += 1);
         }
     }
 }

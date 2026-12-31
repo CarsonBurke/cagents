@@ -672,7 +672,7 @@ def start_steps(said):
     return {
         **({"change_ms": change} if change else {}),
         **({"let_go": {name: int(it) for name, it in re.findall(r"\b([a-z_]+)=(\d+)", parting[-1])}} if parting else {}),
-        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms)=(\d+)", starts[-1])},
+        **{name: int(took) for name, took in re.findall(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms|settled_chats|settled_runs|asking_ms|saving_ms)=(\d+)", starts[-1])},
         "parts_ms": {name: float(took) for name, took in (part.rsplit(" ", 1) for part in parts[1].split(", "))},
     }
 
