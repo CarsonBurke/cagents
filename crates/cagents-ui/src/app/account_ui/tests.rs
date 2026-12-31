@@ -1834,7 +1834,7 @@ fn three_antigravity_accounts_lead_with_their_gemini_week_and_show_5h_second() {
     }
 
     // Used-up 5-hour with 48% of the week left: ring stays at 48% in Current
-    // color, and 5-hour says "out until …" in destructive ink.
+    // color, and 5-hour says "out until …".
     app.account_ui
         .account_mut(&acc2)
         .unwrap()
@@ -1995,7 +1995,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     let mode = AccountUsageDisplay::Left;
     let before = NOW - 1;
     // Before the session resets, the week keeps its own color and figure,
-    // while the spent session warns beside it in destructive ink.
+    // while the spent session says so beside it.
     assert_eq!(chip(account, "Codex", before, mode).text, "80% left");
     assert_eq!(chip(account, "Codex", before, mode).tone, ChipTone::Current);
     let before_shorter = shorter_summary(account, before, mode).unwrap();
@@ -2155,8 +2155,16 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
     assert_eq!(exhausted.tone, ChipTone::Exhausted);
     assert_eq!(exhausted.text, "Out of usage");
     assert_eq!(tone(0.95, UsageStatus::Ok).tone, ChipTone::Exhausted);
-    assert!(ChipTone::Current.color().is_none());
-    assert!(ChipTone::Exhausted.color().is_some());
+    // However little is left, its ring looks like any other current one.
+    for tone in [
+        ChipTone::Current,
+        ChipTone::Low,
+        ChipTone::Exhausted,
+        ChipTone::Attention,
+    ] {
+        assert!(tone.ring_tone().is_none(), "{tone:?}");
+    }
+    assert!(ChipTone::Stale.ring_tone().is_some());
 
     // Old figures stay muted however low they were.
     let mut old = snapshot(

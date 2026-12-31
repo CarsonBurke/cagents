@@ -188,6 +188,22 @@ impl Operation for AccountCheck {
     type Reply = AccountCheckReply;
 }
 
+/// Says whether the Codex account `key` that cagents made has settings of its
+/// own rather than the shared ones, after making that so where `own` asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountOwnSettings {
+    pub key: uuid::Uuid,
+    pub own: Option<bool>,
+    /// Goes back to the shared settings though the account's own differ.
+    /// Without it such an account keeps them, and the reply says so.
+    pub discard: bool,
+}
+
+impl Operation for AccountOwnSettings {
+    const CAPABILITY: Capability = Capability::AccountOwnSettings;
+    type Reply = crate::account::home::OwnSettings;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -1383,6 +1399,25 @@ impl Operation for SessionListingV2 {
         crate::agent_execution::directory::ListingWithAnswerers,
         { super::BACKGROUND_WORK },
     >;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Reads the part of a session's conversation that `wanted` asks for, where
+/// the baseline `Transcript` reads a page of all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindInTranscript {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub wanted: crate::agent_execution::transcript::search::Wanted,
+}
+
+impl Operation for FindInTranscript {
+    const CAPABILITY: Capability = Capability::FindInTranscript;
+    type Reply =
+        Recorded<crate::agent_execution::transcript::search::Found, { super::BACKGROUND_WORK }>;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -5269,6 +5304,22 @@ mod tests {
     }
 
     #[test]
+    fn account_own_settings_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &AccountOwnSettings {
+                key: uuid::Uuid::from_u128(1),
+                own: Some(false),
+                discard: true,
+            },
+            &crate::account::home::OwnSettings {
+                own: true,
+                differs: true,
+            },
+        );
+    }
+
+    #[test]
     fn account_report_frames_match_the_recording() {
         use crate::account::{
             UsageReset, UsageSource, UsageStatus,
@@ -6262,6 +6313,56 @@ mod tests {
             reply
         );
         check_recorded_frames(feature, &framed, &response);
+    }
+
+    #[test]
+    fn find_in_transcript_frames_match_the_recording() {
+        use crate::agent_execution::transcript::{
+            Content, Entry, Page, Text,
+            search::{Bound, Found, Mark, Pattern, Sender, Wanted},
+        };
+        let request = FindInTranscript {
+            authority: Default::default(),
+            wanted: Wanted {
+                session: "1a2b".into(),
+                before: Some("5199ced19c".into()),
+                since: Some(Bound::At(1_798_600_000_000)),
+                until: Some(Bound::Entry("0a1b2c3d4e".into())),
+                from: Some(Sender::Session("reviewer".into())),
+                find: Some(Pattern {
+                    text: "cache".into(),
+                    regex: true,
+                }),
+                context: 2,
+                first: true,
+                limit: 20,
+                bytes: 24_576,
+                tools: true,
+                full: true,
+            },
+        };
+        let reply = Recorded(Found {
+            page: Page {
+                session: member_with_background(None),
+                entries: vec![Entry {
+                    id: "msg_1:0".into(),
+                    at: Some(1_798_600_001_000),
+                    content: Content::User(Text {
+                        text: "…drop the cache".into(),
+                        omitted: 40,
+                    }),
+                }],
+                earlier: Some("msg_0:0".into()),
+            },
+            marks: vec![Mark {
+                matched: true,
+                apart: false,
+            }],
+            later: Some("msg_1:0".into()),
+            out_of_time: true,
+            reached: Some(1_798_600_000_500),
+        });
+        exchange_matches_its_recording(332, &request, &reply);
     }
 
     #[test]

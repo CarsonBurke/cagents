@@ -717,7 +717,7 @@ impl Runtime {
                     }
                 }
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Block,
+                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
@@ -2035,7 +2035,7 @@ impl Runtime {
                 let observed = self.observed_scroll.clone();
                 // Read as it is drawn: scrolling builds no row anew.
                 // Nor is anything on its way where nothing kept it.
-                let comes = !matches!(notice, Some(HistoryNotice::NotKept));
+                let comes = !matches!(notice, Some(HistoryNotice::NotKept { .. }));
                 let outlined = move || {
                     let observed = observed.borrow();
                     comes && !observed.get(&None).is_some_and(|scroll| scroll.at_newest())
@@ -3649,6 +3649,7 @@ mod tests {
                 vec![],
                 None,
                 1.0,
+                None,
             )
         }
 

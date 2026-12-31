@@ -26,8 +26,8 @@ use super::{
     checkbox::tile::{self, Access, Look, Motion, Place, Pointer},
     count_badge, field,
     hover_reveal::{self, Region},
-    mark_sweep, multi_select, option_row, option_row_style, row_mark, segmented_compact,
-    segmented_full_width, segmented_tabs, view_tabs,
+    mark_sweep, multi_select, option_row, row_mark, segmented_compact, segmented_full_width,
+    segmented_tabs, view_tabs,
 };
 
 const SORT_OPTIONS: [&str; 3] = ["Most usage left first", "Soonest reset first", "By name"];
@@ -65,7 +65,7 @@ const CHECKBOX_SURFACES: [(&str, fn(&cosmic::Theme) -> iced::Color); 7] = [
     ("Popover", design::floating_fill),
     ("Dialog", design::dialog_base),
     ("Accent wash", design::accent_wash),
-    ("Current row", |theme| design::current_row_fill(theme, 0.0)),
+    ("Chosen row", design::chosen_fill),
 ];
 /// Every way a checkbox is drawn: what can be done with it, where the pointer
 /// is, whether the keyboard is on it, and whether it is quiet.
@@ -140,12 +140,12 @@ fn devices(count: usize, keeps_first: bool) -> Vec<MultiOption<usize>> {
             let name = DEVICE_NAMES
                 .get(index)
                 .map_or_else(|| format!("runner-{index}"), |name| (*name).to_owned());
-            let device = MultiOption::new(index, name);
+            let device = MultiOption::new(index, name).icon(Icon::computer(index == 0));
             match index {
-                0 if keeps_first => device.icon(Icon::Display).note("This computer").fixed(),
-                0 => device.icon(Icon::Display).note("This computer"),
-                2 => device.icon(Icon::Server).note("Needs an update"),
-                _ => device.icon(Icon::Server),
+                0 if keeps_first => device.note("This computer").fixed(),
+                0 => device.note("This computer"),
+                2 => device.note("Needs an update"),
+                _ => device,
             }
         })
         .collect()
@@ -751,6 +751,7 @@ impl GalleryState {
     fn row_mark_specimen(&self) -> Element<'_, GalleryMessage> {
         const ROW_INSET: f32 = space::XS + space::XXS;
         const FIRST_LINE: f32 = ROW_INSET + design::LINE_BODY / 2.0;
+        const SECOND_LINE: f32 = ROW_INSET + design::LINE_BODY + design::LINE_CAPTION / 2.0;
 
         let marked = self.marked.iter().filter(|marked| **marked).count();
         let picture = widget::container(design::caption("C"))
@@ -760,15 +761,19 @@ impl GalleryState {
                 [design::RADIUS_XS; 4],
                 false,
             ));
+        let over = Region::new();
         let header = widget::row::with_children(vec![
             row_mark(
-                picture,
                 CheckState::of(marked, MARKED_ROWS.len()),
                 "Select the group",
             )
             .width(design::list::label_offset())
+            .region(&over)
+            .shown(marked > 0)
             .on_press(GalleryMessage::MarkAll)
             .into(),
+            picture.into(),
+            widget::Space::new().width(space::S).into(),
             design::body("A group").width(Length::Fill).into(),
             design::caption(format!("{marked} of {}", MARKED_ROWS.len()))
                 .class(cosmic::theme::Text::Custom(design::muted_text))
@@ -784,16 +789,17 @@ impl GalleryState {
             .enumerate()
             .map(|(index, (glyph, title, line))| {
                 let region = Region::new();
-                let mark = row_mark(
-                    glyph.handle().icon().size(design::ROW_ICON_SIZE),
-                    self.marked[index],
-                    format!("Select {title}"),
-                )
-                .width(design::list::label_offset())
-                .line_center(FIRST_LINE)
-                .region(&region)
-                .on_press(GalleryMessage::Mark(index))
-                .sweep(&sweep, GalleryMessage::MarkTo(index));
+                let mark = row_mark(self.marked[index], format!("Select {title}"))
+                    .width(design::list::label_offset())
+                    .beneath(
+                        glyph.handle().icon().size(design::ROW_ICON_SIZE),
+                        FIRST_LINE,
+                        SECOND_LINE,
+                    )
+                    .region(&region)
+                    .shown(marked > 0)
+                    .on_press(GalleryMessage::Mark(index))
+                    .sweep(&sweep, GalleryMessage::MarkTo(index));
                 let lines = widget::column::with_children(vec![
                     design::body(*title).into(),
                     design::caption(*line)
@@ -807,7 +813,7 @@ impl GalleryState {
                     lines.into(),
                 ]))
                 .name(*title)
-                .class(option_row_style(self.marked[index]))
+                .class(crate::sidebar::sidebar_button_style(false))
                 .padding(0)
                 .width(Length::Fill)
                 .height(Length::Fixed(design::PULL_REQUEST_BROWSER_ROW_HEIGHT))
@@ -819,7 +825,7 @@ impl GalleryState {
         specimen(
             "8. Row Marks",
             widget::column::with_children(vec![
-                header.into(),
+                hover_reveal::region(header, &over),
                 mark_sweep(list, &sweep)
                     .on_end(GalleryMessage::MarksEnd)
                     .into(),

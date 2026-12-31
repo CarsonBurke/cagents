@@ -40,7 +40,7 @@ mod publication;
 mod retirement;
 
 use handshake::*;
-pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source};
+pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source, says_not_reopened};
 pub use places::Place;
 use places::Places;
 use publication::*;
@@ -93,10 +93,34 @@ fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, S
                 format!("Cannot connect to the proven chat daemon: {e}"),
             )
         })
+    } else if intent == Intent::Restore && !endpoint.is_remote() {
+        // A window restores its chats by itself, so they share one start of the
+        // daemon, and each has to know when none has answered for it yet. A
+        // device's chats it only ever joins, whatever the failure was.
+        crate::terminal::connect_ready_daemon_for_restore_at(endpoint)
+            .map(ChatStream::from)
+            .map_err(|error| restore_unasked(&error))
     } else {
         crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map(ChatStream::from)
             .map_err(|error| error.to_string().into())
+    }
+}
+
+/// A restore that no daemon was asked for: none runs or can be started, it is
+/// being updated, or its handshake failed. The restore is still owed.
+fn restore_unasked(error: &crate::terminal::HostedTerminalStartError) -> StartFailure {
+    use crate::{control::ControlError, terminal::HostedTerminalStartError};
+    let recovery = match error {
+        HostedTerminalStartError::HostProtocol(ControlError::ReplyTimeout { .. })
+        | HostedTerminalStartError::Connect(ControlError::ReplyTimeout { .. }) => {
+            super::Recovery::Unresponsive
+        }
+        _ => super::Recovery::Unreached,
+    };
+    StartFailure {
+        message: error.to_string(),
+        recovery,
     }
 }
 
@@ -308,6 +332,7 @@ fn start_failure(error: ipc::ProtocolError) -> StartFailure {
             RetryAdvice::Retry => Recovery::Retry,
             RetryAdvice::AfterStartupRecovery => Recovery::UpdateRecovery,
             RetryAdvice::Reopen => Recovery::UpdateStopped,
+            RetryAdvice::RecheckOwner => Recovery::RecheckOwner,
             RetryAdvice::AfterRestart => Recovery::AfterRestart,
             RetryAdvice::None => Recovery::Blocked,
         },

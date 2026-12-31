@@ -3,6 +3,7 @@
 //! daemon finds a part at a time. It says how many there are once that is
 //! known, and where the next one is as soon as nothing nearer can turn up.
 use super::scroll_ticks as ticks;
+use crate::chat::failure::HISTORY_NOT_SAVED;
 use crate::chat::find::{Author, Earlier, Found, Passage, Place, Start};
 use std::{
     cell::Cell,
@@ -96,6 +97,8 @@ pub enum Loaded {
     Older,
     /// The chat isn't connected, and nothing else reads its conversation.
     Unconnected,
+    /// What the provider saved of the ended chat is gone.
+    Gone,
     Failed,
 }
 
@@ -117,6 +120,7 @@ pub enum Missing {
     NeedsResume,
     Older,
     Unconnected,
+    Gone,
     Failed,
 }
 
@@ -938,8 +942,12 @@ impl Whole {
                 self.progress = Progress::Loaded(Loaded::Older);
                 return;
             }
-            Err(_) => {
-                self.progress = Progress::Loaded(Loaded::Failed);
+            Err(reason) => {
+                self.progress = Progress::Loaded(if reason == HISTORY_NOT_SAVED {
+                    Loaded::Gone
+                } else {
+                    Loaded::Failed
+                });
                 return;
             }
         };
@@ -1287,6 +1295,7 @@ impl Whole {
             Progress::Done(_, Earlier::NeedsResume) => Some(Missing::NeedsResume),
             Progress::Loaded(Loaded::Older) if partial => Some(Missing::Older),
             Progress::Loaded(Loaded::Unconnected) if partial => Some(Missing::Unconnected),
+            Progress::Loaded(Loaded::Gone) if partial => Some(Missing::Gone),
             Progress::Loaded(Loaded::Failed) if partial => Some(Missing::Failed),
             _ => None,
         }

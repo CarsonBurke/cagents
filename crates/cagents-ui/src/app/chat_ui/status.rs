@@ -646,6 +646,7 @@ impl State {
             chat::failure::FailureKind::Capacity => Some("Provider at capacity"),
             chat::failure::FailureKind::Connection => Some("Connection interrupted"),
             chat::failure::FailureKind::Interrupted => Some("Interrupted"),
+            chat::failure::FailureKind::Blocked => Some("Refused by the service"),
             chat::failure::FailureKind::OutOfMemory => Some("Stopped: out of memory"),
             // The agent carried on; its notice is in the transcript.
             chat::failure::FailureKind::CommandOutOfMemory => None,

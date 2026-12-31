@@ -764,6 +764,78 @@ pub(super) fn restore(
     )
 }
 
+/// How a refusal to start a saved chat's agent again begins.
+const NOT_REOPENED: &str = "The saved conversation could not be reopened";
+
+/// Whether `message` says that a saved chat's agent couldn't be started
+/// again, rather than that its running agent couldn't be joined.
+pub fn says_not_reopened(message: &str) -> bool {
+    message.starts_with(NOT_REOPENED)
+}
+
+/// The chats the daemon runs now, as it describes them itself.
+fn hosted_chats(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    attach_request: &mut u64,
+    proof: &HostSessionProof,
+) -> Result<Vec<Session>, StartFailure> {
+    let inventory_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
+    crate::terminal_ipc::ChatInventoryPage::collect(
+        |request| {
+            let request_id = *attach_request;
+            *attach_request += 1;
+            codec
+                .write(
+                    &mut DeadlineWriter::new(
+                        stream,
+                        inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
+                    ),
+                    &ClientEnvelope {
+                        version: codec.protocol(),
+                        request_id,
+                        proof: Some(proof.clone()),
+                        request,
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            let remaining = inventory_deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(StartFailure::retry("Timed out reading the chat inventory"));
+            }
+            receive_start_with_timeout(stream, codec, request_id, Some(proof), remaining)
+        },
+        StartFailure::from,
+    )
+}
+
+/// The daemon's own description of the chat `session` describes, where the
+/// daemon runs it. A pane can hold an earlier one than the daemon has since
+/// published, and is refused for good with that. Joining is all this allows.
+fn hosted_successor(
+    stream: &mut UnixStream,
+    codec: &mut FrameCodec,
+    attach_request: &mut u64,
+    proof: &HostSessionProof,
+    session: &Session,
+) -> Option<Session> {
+    let hosted = hosted_chats(stream, codec, attach_request, proof)
+        .and_then(|sessions| {
+            set_chat_timeouts(stream)
+                .map(|()| sessions)
+                .map_err(Into::into)
+        })
+        .ok()?
+        .into_iter()
+        .find(|hosted| hosted.id == session.id)?;
+    (hosted.proof.as_ref() == Some(proof)
+        && hosted.launch.provider == session.launch.provider
+        && (session.launch.session_id.is_none()
+            || hosted.launch.session_id == session.launch.session_id)
+        && (hosted == *session || UpgradeRecovery::candidate(session, &hosted).is_some()))
+    .then_some(hosted)
+}
+
 pub(super) fn restore_with_environment(
     stream: &mut UnixStream,
     codec: &mut FrameCodec,
@@ -856,33 +928,7 @@ pub(super) fn restore_with_environment(
         // Shared panes can be published before their first attachment records
         // ownership. Recover the daemon's exact descriptor before considering
         // a restart; a missing presentation proof does not mean no writer exists.
-        let inventory_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
-        let sessions = crate::terminal_ipc::ChatInventoryPage::collect(
-            |request| {
-                let request_id = *attach_request;
-                *attach_request += 1;
-                codec
-                    .write(
-                        &mut DeadlineWriter::new(
-                            stream,
-                            inventory_deadline.min(Instant::now() + CHAT_IO_TIMEOUT),
-                        ),
-                        &ClientEnvelope {
-                            version: codec.protocol(),
-                            request_id,
-                            proof: Some(proof.clone()),
-                            request,
-                        },
-                    )
-                    .map_err(|error| error.to_string())?;
-                let remaining = inventory_deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(StartFailure::retry("Timed out reading the chat inventory"));
-                }
-                receive_start_with_timeout(stream, codec, request_id, Some(proof), remaining)
-            },
-            StartFailure::from,
-        )?;
+        let sessions = hosted_chats(stream, codec, attach_request, proof)?;
         set_chat_timeouts(stream)?;
         if let Some(hosted) = sessions.into_iter().find(|hosted| hosted.id == session.id) {
             if hosted.proof.as_ref() != Some(proof)
@@ -1040,6 +1086,16 @@ pub(super) fn restore_with_environment(
         ));
     }
     if existing_only {
+        if refusal
+            .as_ref()
+            .is_some_and(|refusal| refusal.recovery == crate::chat::Recovery::Blocked)
+            && let Some(hosted) = hosted_successor(stream, codec, attach_request, proof, &session)
+        {
+            if hosted != session {
+                *upgrade_recovery = Some((session, hosted.clone()));
+            }
+            return Ok(ClientRequest::ChatAttach { session: hosted });
+        }
         // Read-only restoration must not start a provider, nor turn a typed
         // permanent refusal into permission to repeat the same request.
         return Err(refusal.unwrap_or_else(|| StartFailure::retry(
@@ -1312,12 +1368,15 @@ pub(super) fn resume_retained(
         Ok(prepared) => prepared,
         Err(mut failure) => {
             // Its reason says what may still run, and what to do.
-            if failure.recovery == crate::chat::Recovery::AfterRestart {
+            if matches!(
+                failure.recovery,
+                crate::chat::Recovery::RecheckOwner | crate::chat::Recovery::AfterRestart
+            ) {
                 return Err(failure);
             }
             // "Yet" only where a later attempt can succeed.
             failure.message = format!(
-                "The saved conversation could not be reopened{}, so nothing was restarted or resent. {}",
+                "{NOT_REOPENED}{}, so nothing was restarted or resent. {}",
                 if failure.recovery == crate::chat::Recovery::Blocked {
                     ""
                 } else {

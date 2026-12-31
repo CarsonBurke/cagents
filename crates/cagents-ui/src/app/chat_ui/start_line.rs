@@ -274,6 +274,7 @@ impl Cagents {
         self.workspace.visibility(card).is_some()
             || self.chrome_ui.workspace_switcher_preview == Some(card)
             || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card)
     }
 
     /// Whether a chat the reader looks at has yet to connect. One that waits

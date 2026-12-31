@@ -457,8 +457,8 @@ pub enum Recovery {
     /// socket could not be found or connected, the connection closed before
     /// its handshake, or the daemon speaks another protocol. Nothing was
     /// requested, so the conversation it would have moved is untouched.
-    /// An attach-only restore that reached no daemon says so too: what it
-    /// waits on is the daemon, or the device that hosts it.
+    /// A restore that reached no daemon says so too: what it waits on is the
+    /// daemon, or the device that hosts it, and it is still to be made.
     Unreached,
     /// An attach-only restore reached the device, but no cagents daemon runs
     /// there, as after the device restarted or was updated. Nothing was
@@ -478,6 +478,10 @@ pub enum Recovery {
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,
+    /// The daemon couldn't rule out an earlier owner. It can check again
+    /// after that process ends. Older daemons also report this when they
+    /// cannot check until the computer restarts.
+    RecheckOwner,
     /// A [`Self::Blocked`] refusal that a restart of this computer lifts: the
     /// daemon cannot prove that an earlier process of this boot no longer
     /// holds the conversation, and a new boot proves every such process gone.
@@ -526,6 +530,7 @@ impl Recovery {
         matches!(
             self,
             Self::Blocked
+                | Self::RecheckOwner
                 | Self::AfterRestart
                 | Self::UpdateRecovery
                 | Self::UpdateStopped
@@ -706,6 +711,16 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Whether `other` is this very picture or file, whatever else is known
+    /// of either.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+            (None, None) => self.path == other.path,
+            _ => false,
+        }
+    }
+
     pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),

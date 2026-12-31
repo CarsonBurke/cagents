@@ -63,6 +63,16 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Reads or changes whether a Codex account has settings of its own; see
+    /// [`crate::terminal_ipc::named::AccountOwnSettings`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn account_own_settings(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountOwnSettings,
+    ) -> Result<Option<crate::account::home::OwnSettings>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::DEVICE_OPERATION_DEADLINE)
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -826,6 +836,26 @@ impl ControlClient {
         } else {
             self.request_named(request)?.map(|reply| reply.0)
         })
+    }
+
+    /// The part of a conversation that `wanted` asks for; see
+    /// [`crate::terminal_ipc::named::FindInTranscript`]. `Ok(None)` from a
+    /// daemon that predates it, which is sent nothing.
+    pub fn find_in_transcript(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        wanted: crate::agent_execution::transcript::search::Wanted,
+    ) -> Result<Option<crate::agent_execution::transcript::search::Found>, ControlError> {
+        use crate::terminal_ipc::named::FindInTranscript;
+        if !self.supports(FindInTranscript::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let found = self.request_named_until(
+            FindInTranscript { authority, wanted },
+            Instant::now() + super::TRANSCRIPT_TIMEOUT,
+        )?;
+        Ok(found.map(|found| found.0))
     }
 
     /// The sessions on the devices agents on the daemon's computer may use;

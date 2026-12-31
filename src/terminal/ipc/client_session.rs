@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{OLDEST_PROTOCOL, ProtocolError, ServerEnvelope, ServerMessage, ServerResponse};
+use super::{ProtocolError, ServerEnvelope, ServerMessage, ServerResponse, speaks_protocol};
 use crate::model::HostSessionProof;
 
 /// Linux AF_UNIX backlog pressure returns EAGAIN without connecting. Retry
@@ -220,9 +220,9 @@ pub enum Greeting {
 impl Greeting {
     /// Reads the `answer` to the greeting `request_id` in `greeted`. The newer
     /// side speaks the older one's protocol, so nothing is left to try with a
-    /// newer service, nor with one from before [`OLDEST_PROTOCOL`].
+    /// newer service, nor with one whose protocol we no longer speak.
     pub fn of(answer: &ServerEnvelope, greeted: u16, request_id: u64) -> Self {
-        if !(OLDEST_PROTOCOL..greeted).contains(&answer.version) {
+        if answer.version >= greeted || !speaks_protocol(answer.version) {
             Self::Answered(greeted)
         } else if answer.request_id == Some(request_id) {
             Self::Again(answer.version)
@@ -398,7 +398,7 @@ mod tests {
             request_id,
             ..connected()
         };
-        for version in OLDEST_PROTOCOL..next {
+        for version in (OLDEST_PROTOCOL..next).filter(|&version| speaks_protocol(version)) {
             assert_eq!(
                 Greeting::of(&answer(version, Some(7)), next, 7),
                 Greeting::Again(version)
@@ -409,7 +409,7 @@ mod tests {
                 Greeting::Answered(version)
             );
         }
-        for version in [OLDEST_PROTOCOL - 1, next, next + 1] {
+        for version in [OLDEST_PROTOCOL - 1, 333, next, next + 1] {
             assert_eq!(
                 Greeting::of(&answer(version, Some(7)), next, 7),
                 Greeting::Answered(next)
@@ -428,7 +428,7 @@ mod tests {
             validate_handshake(&envelope, PROTOCOL_VERSION, 7),
             Ok(&envelope.proof)
         );
-        let selected = PROTOCOL_VERSION - 1;
+        let selected = super::super::OLDEST_PROTOCOL;
         envelope.version = selected;
         assert_eq!(
             validate_handshake(&envelope, selected, 7),

@@ -406,6 +406,7 @@ impl Cagents {
             Message::Phone(action) => self.update_phone(action),
             Message::Succession(event) => self.update_succession(event),
             Message::Start(action) => self.update_start(action),
+            Message::SelectionChat(action) => self.update_selection_chat(action),
             Message::QuickChat(action) => {
                 if action.stays_in_box() {
                     projection = self.palette_projection();
@@ -1578,11 +1579,11 @@ impl Cagents {
                     let generation = self.window_exit.begin_update_prepare();
                     if !self.notices.has(NoticeKey::UpdateWaiting) {
                         self.status = Some(
-                            TransientNotice::warning(
+                            TransientNotice::progress(
                                 Raised::Background,
+                                NoticeKey::UpdatePreparation,
                                 "Saving windows for update…",
-                            )
-                            .with_key(NoticeKey::UpdatePreparation),
+                            ),
                         );
                     }
                     Task::batch([
@@ -1756,9 +1757,13 @@ impl Cagents {
             Message::WindowCloseSaved { attempt, result } => {
                 self.window_close_saved(attempt, result)
             }
+            Message::ReopenWindow => self.reopen_window(),
             // A session manager can end the process regardless of any close
             // question. Persist through the usual exit while it can finish.
-            Message::TerminationRequested => self.commit_application_exit(None),
+            Message::TerminationRequested => {
+                self.window_exit.reopen_on_exit = false;
+                self.commit_application_exit(None)
+            }
             Message::CloseWithoutSaving => {
                 let Some(window) = self
                     .dialogs
@@ -1780,6 +1785,7 @@ impl Cagents {
                 self.close_application(None)
             }
             Message::CancelTransientWorkClose => {
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
                 self.keep_unsent_changes(LeavingBy::Close);
@@ -1805,6 +1811,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
@@ -1837,6 +1844,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 Task::batch([
                     self.show_commands(),
@@ -1865,6 +1873,7 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.return_to_feedback()
             }
@@ -1917,6 +1926,7 @@ impl Cagents {
                 if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
                     return Task::none();
                 }
+                self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 if let Some(action) = self.automation_ui.keep_draft_action() {
                     self.automation_ui.update(action);
@@ -2580,7 +2590,10 @@ impl Cagents {
             Message::BrowserView(card, action) => self.update_browser_view(card, action),
             #[cfg(target_os = "linux")]
             Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
-            Message::RetryCard(card) => self.retry_card(card),
+            Message::RetryCard(card) => {
+                crate::terminal::allow_restore_start();
+                self.retry_card(card)
+            }
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
             Message::BrowserAddressChanged { card, value } => {
@@ -3377,10 +3390,10 @@ impl Cagents {
                 task
             }
             Message::ResumeConversation(action) => {
-                // The picker's search, what was heard of it, its scope, the
-                // row under the pointer and how far its list is scrolled are
-                // its own: the pointer crossing rows must not rebuild every
-                // card's chrome.
+                // The picker's search, what was heard of it, its indexed and
+                // listed rows, its scope, the row under the pointer and how far
+                // its list is scrolled are its own: indexing batches and moving
+                // the pointer must not rebuild every card's chrome.
                 if matches!(
                     action,
                     resume_ui::Action::Query(_)
@@ -3388,6 +3401,8 @@ impl Cagents {
                         | resume_ui::Action::Point(..)
                         | resume_ui::Action::Scrolled { .. }
                         | resume_ui::Action::Heard(..)
+                        | resume_ui::Action::Indexed(..)
+                        | resume_ui::Action::Listed(..)
                 ) && !self.update_tail_may_close_or_commit()
                 {
                     projection = Projection::Unchanged;
@@ -3629,7 +3644,7 @@ impl Cagents {
                 cosmic::iced::core::animation::set_reduced_motion(prefs.reduced_motion);
                 Task::none()
             }
-            Message::MarkdownFencesReady => {
+            Message::MarkdownFencesReady | Message::FormulasDrawn => {
                 if !self.update_tail_may_close_or_commit() {
                     projection = Projection::Unchanged;
                 }
@@ -3687,7 +3702,7 @@ impl Cagents {
                 } else {
                     rejoin
                 };
-                let confirmation = if !self.daemon_health_ui.health.unavailable()
+                let confirmation = if !daemon_health_ui::can_restart_daemon(&self.daemon_health_ui.health)
                     && self.daemon_health_ui.confirmation
                 {
                     self.update_daemon_health_ui(daemon_health_ui::Action::Cancel)
@@ -4233,6 +4248,10 @@ impl Cagents {
         let activation = self.retry_notification_activation();
         let visibility = projection_stage!("visible_attention", self.sync_visible_attention());
         projection_stage!("notification_presence", self.sync_notification_presence());
+        let reattaching = projection_stage!(
+            "chat_shown_reattach",
+            self.reattach_shown_chats(Instant::now())
+        );
         // Ahead of the keyboard, which a page's message box can take.
         let restoring = projection_stage!("chat_restoring_pages", self.show_restoring_pages());
         let keyboard = Task::batch([
@@ -4274,6 +4293,7 @@ impl Cagents {
             task,
             activation,
             visibility,
+            reattaching,
             restoring,
             keyboard,
             preview,

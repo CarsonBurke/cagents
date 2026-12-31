@@ -90,6 +90,9 @@ pub enum FontPickerAction {
         field: SettingsField,
         step: interaction::ListStep,
     },
+    /// The pointer came over an option: the keys' row gives way to it, so
+    /// one row is highlighted, and Enter takes what is typed again.
+    Pointed(SettingsField),
     /// Commit the highlighted suggestion (if any) or the typed value on Enter.
     Submit { field: SettingsField, value: String },
     /// Pick a specific font family option by clicking it.
@@ -196,6 +199,7 @@ impl FontPicker {
             | FontPickerAction::Unfocused(field)
             | FontPickerAction::Open(field)
             | FontPickerAction::Step { field, .. }
+            | FontPickerAction::Pointed(field)
             | FontPickerAction::Submit { field, .. }
             | FontPickerAction::Pick { field, .. } => Some(*field),
             FontPickerAction::Close | FontPickerAction::Dismiss(_) => None,
@@ -314,6 +318,12 @@ impl FontPicker {
                     focus: None,
                     reveal: next.map(|index| (field, index)),
                 }
+            }
+            FontPickerAction::Pointed(field) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.field == field) {
+                    open.highlighted = None;
+                }
+                FontPickerEffect::default()
             }
             FontPickerAction::Submit { field, value } => {
                 let chosen = if let Some(open) =
@@ -636,19 +646,21 @@ pub(super) fn font_setting_with_families<'a>(
         let rows = ui_controls::culled_column(keys, move |row| {
             let option = visible[row];
             let is_selected = selected == Some(option);
-            ui_controls::listbox::option_of(
-                ui_controls::option_row(options.label(option))
-                    .id(option_id(field, option))
-                    .selected(is_selected)
-                    .highlighted(highlighted == Some(row))
-                    .on_press(Action::FontPicker(FontPickerAction::Pick {
-                        field,
-                        value: options.value(option).to_owned(),
-                    })),
-                is_selected,
-                row,
-                count,
-            )
+            let mut offered = ui_controls::option_row(options.label(option))
+                .id(option_id(field, option))
+                .selected(is_selected)
+                .on_press(Action::FontPicker(FontPickerAction::Pick {
+                    field,
+                    value: options.value(option).to_owned(),
+                }));
+            if let Some(highlighted) = highlighted {
+                offered = offered.highlighted(highlighted == row);
+            }
+            let mut pointed = widget::mouse_area(offered);
+            if highlighted.is_some() {
+                pointed = pointed.on_enter(Action::FontPicker(FontPickerAction::Pointed(field)));
+            }
+            ui_controls::listbox::option_of(pointed, is_selected, row, count)
         })
         .spacing(design::POPOVER_ROW_GAP)
         .estimate(design::DENSE_ROW_HEIGHT)

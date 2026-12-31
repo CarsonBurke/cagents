@@ -94,6 +94,7 @@ pub enum AutomationCommand {
         revision: u64,
     },
     /// Decline a request to schedule work.
+    #[command(alias = "reject")]
     Decline {
         /// Request UUID from automation proposals.
         id: Uuid,
@@ -143,6 +144,7 @@ pub enum AutomationCommand {
         request_id: Option<Uuid>,
     },
     /// List definitions, ordered by ID.
+    #[command(alias = "ls")]
     List {
         #[arg(long)]
         #[arg(help = "Continue after the last automation UUID in the previous page.")]
@@ -245,7 +247,7 @@ pub enum AutomationCommand {
         revision: u64,
     },
     /// Remove a definition.
-    #[command(after_help = "Past runs remain in history.")]
+    #[command(alias = "rm", after_help = "Past runs remain in history.")]
     Remove {
         #[arg(help = "The stable resource ID.")]
         id: Uuid,

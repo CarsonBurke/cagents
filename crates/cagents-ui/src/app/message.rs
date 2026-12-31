@@ -5,6 +5,9 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Formulas in conversations or previews have been rasterized, which
+    /// drawing them again shows.
+    FormulasDrawn,
     /// Of this window and the programs before and after this one.
     Succession(succession::Event),
     Device(device_ui::Action),
@@ -12,6 +15,7 @@ pub enum Message {
     Phone(phone_ui::Action),
     Start(start_ui::Action),
     QuickChat(chat_ui::composer_box::BoxAction),
+    SelectionChat(chat_ui::selection_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
@@ -363,6 +367,9 @@ pub enum Message {
         attempt: u64,
         result: Result<(), String>,
     },
+    /// Closes this window cleanly and opens a fresh one through the launcher,
+    /// leaving the background service and its chats and terminals running.
+    ReopenWindow,
     TerminationRequested,
     CancelTransientWorkClose,
     /// Closes the window whose panes and drafts couldn't be saved.

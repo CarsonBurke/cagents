@@ -210,41 +210,24 @@ mod tests {
             ("a hovered row", |theme| {
                 over(
                     design::base(theme),
-                    design::ink_tint(theme, design::HOVERED_TINT),
+                    design::ink_tint(theme, design::pointed_tint(theme)),
                 )
             }),
         ];
-        let chosen: [Role; 5] = [
+        let chosen: [Role; 4] = [
             ("an inline code chip", design::code_chip),
             ("a message of the person's", design::accent_wash),
             ("a selected row", |theme| {
-                over(
-                    design::base(theme),
-                    design::ink_tint(theme, design::SELECTED_TINT),
-                )
+                over(design::base(theme), design::chosen_fill(theme))
             }),
             ("a keyboard-focused control", |theme| {
                 over(design::base(theme), design::focus_fill(theme))
             }),
-            ("the current row", |theme| {
-                over(design::base(theme), design::current_row_fill(theme, 0.0))
-            }),
         ];
         // A project's rows share a tray in the sidebar.
-        let nested: [Role; 2] = [
-            ("a selected row in a group", |theme| {
-                over(
-                    design::rail_tray(theme),
-                    design::ink_tint(theme, design::SELECTED_TINT),
-                )
-            }),
-            ("the current row in a group", |theme| {
-                over(
-                    design::rail_tray(theme),
-                    design::current_row_fill(theme, 0.0),
-                )
-            }),
-        ];
+        let nested: [Role; 1] = [("a selected row in a group", |theme| {
+            over(design::rail_tray(theme), design::chosen_fill(theme))
+        })];
         let disabled: [Role; 2] = [
             ("a disabled control", design::disabled_color),
             ("a disabled icon", design::disabled_icon_color),

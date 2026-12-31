@@ -903,7 +903,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
         !state.window_state_refused(),
         "a refused catalog row leaves terminal handoffs free to commit"
     );
-    assert_eq!(save_health_views(&state, |_| None, None).len(), 1);
+    assert_eq!(save_health_views(&state, |_| None, None, false).len(), 1);
 
     let mut event = health_event(
         2,
@@ -918,7 +918,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
     assert!(state.apply(event));
     assert!(state.window_state_refused());
     assert_eq!(
-        save_health_views(&state, |_| None, None).len(),
+        save_health_views(&state, |_| None, None, false).len(),
         2,
         "the lane's failure and the refusal are separate notices"
     );
@@ -5873,6 +5873,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
         Message::ToggleContextInspector,
+        Message::InspectorToolbar(inspector_toolbar::Action::ShowFiles(focused)),
         Message::Repository(RepositoryAction::NewTerminal { card: focused }),
         // Opening in a new slot, from a sidebar row or the palette.
         Message::Sidebar(SidebarAction::OpenInNewSlot(sidebar::SelectionRow::Card(
@@ -20000,6 +20001,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         palette: palette_ui::State::default(),
         quick_chat: Default::default(),
+        page_boxes: Default::default(),
+        selection_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),
@@ -23871,7 +23874,6 @@ fn candidates_beneath_a_dialog_only_keep_time_and_close_what_is_open() {
         Action::Tick,
         Action::Pointed(false),
         Action::ProjectMenu(false),
-        Action::MarkedRead(Vec::new(), Ok(Vec::new())),
         details(crate::work_ui::Action::Problems(false)),
         details(crate::work_ui::Action::Dismiss(widget::Id::new("opener"))),
     ] {

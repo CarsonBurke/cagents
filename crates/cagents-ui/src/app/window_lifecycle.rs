@@ -111,6 +111,11 @@ pub(super) struct ExitState {
     pub(super) window_close_save: Option<WindowCloseSave>,
     pub(super) window_close_attempt: u64,
     pub(super) verified_exit_snapshot: Option<(u64, Arc<WorkspaceState>)>,
+    /// Reopen this window through the launcher once it closes, leaving the
+    /// background service and its chats and terminals running.
+    pub(super) reopen_on_exit: bool,
+    #[cfg(test)]
+    pub(super) reopen_dispatched: bool,
     /// Set once the application has committed to exiting. No later close
     /// request may start the exit again.
     pub(super) exit: Option<ApplicationExit>,
@@ -850,10 +855,16 @@ impl Cagents {
                     .is_some_and(|card| card.existence.is_open())
             })
             .collect::<HashSet<_>>();
+        let page_boxes = if workspace_visible {
+            self.page_boxes_on_screen()
+        } else {
+            Vec::new()
+        };
         let mut failures = Vec::new();
         for (id, runtime) in &mut self.cards {
             let visible = (workspace_visible && visible_cards.contains(id))
-                || self.quick_chat.shown_card() == Some(*id);
+                || self.quick_chat.shown_card() == Some(*id)
+                || page_boxes.contains(id);
             if let Err(error) = runtime.set_visible(visible) {
                 failures.push((*id, visible, error));
             }
@@ -947,6 +958,7 @@ impl Cagents {
         match message {
             Message::ChromeUi(_) => true,
             Message::AccountUi(action) => action.sent_by_popover() && self.accounts_popup_is_open(),
+            Message::ReopenWindow => self.chrome_ui.open_popup() == Some(chrome_ui::Popup::Notices),
             _ => false,
         }
     }
@@ -1111,6 +1123,8 @@ impl Cagents {
         if self.quick_chat.shown_card() == Some(card) {
             return self.inputs_blocked_over_quick_chat();
         }
+        // A page's box is part of its pane.
+        let card = self.hosting_pane(card);
         self.workspace_inputs_blocked()
             || self.pane_inspector_layout(card) == Some(InspectorLayout::Overlay)
     }
@@ -1282,6 +1296,7 @@ impl Cagents {
         }
         self.dialogs.transient_work_close = None;
         Some(if self.awaited_close_failed(&awaited) {
+            self.window_exit.reopen_on_exit = false;
             self.focus_after_closing(ModalLayer::TransientWorkClose)
         } else {
             self.request_window_close(window)
@@ -1357,11 +1372,14 @@ impl Cagents {
     }
 
     pub(super) fn begin_window_close_save(&mut self, window: window::Id) -> Task<Message> {
+        if self.window_exit.window_close_save.is_some() {
+            return Task::none();
+        }
         if self.core.main_window_id() != Some(window)
             || self.window_exit.exit.is_some()
-            || self.window_exit.window_close_save.is_some()
             || self.window_exit.update_prepared
         {
+            self.window_exit.reopen_on_exit = false;
             return Task::none();
         }
         // A retry supersedes the previous failure so an identical second
@@ -1474,6 +1492,7 @@ impl Cagents {
             || self.durable.id != save.snapshot.id
         {
             self.window_exit.window_close_save = None;
+            self.window_exit.reopen_on_exit = false;
             return Task::none();
         }
         match result {
@@ -1500,6 +1519,7 @@ impl Cagents {
             return Task::none();
         };
         if self.dialogs.dirty_repository_close.is_some() {
+            self.window_exit.reopen_on_exit = false;
             return Task::none();
         }
         if self.window_close_transient_blocker().is_some()
@@ -1519,10 +1539,58 @@ impl Cagents {
         self.close_application(None)
     }
 
+    /// Whether this window is already closing or handing off to reopen.
+    pub(super) fn is_reopening_window(&self) -> bool {
+        self.window_exit.reopen_on_exit
+            || self.update_ui.restarting
+            || self.window_exit.exit.is_some()
+    }
+
+    /// Reopens this window without stopping the background service.
+    ///
+    /// Closes this window through the normal close flow and spawns the
+    /// detached launcher once activations are closed, so the launcher waits
+    /// for this process to release its lease and opens a fresh window.
+    pub(super) fn reopen_window(&mut self) -> Task<Message> {
+        if self.window_exit.reopen_on_exit
+            || self.window_exit.exit.is_some()
+            || self.window_exit.window_close_save.is_some()
+            || self.dialogs.dirty_repository_close.is_some()
+            || self.window_exit.update_prepared
+            || self.update_ui.restarting
+            || self.update_ui.updating()
+            || self.modal_is_open()
+        {
+            return Task::none();
+        }
+        if self.chrome_ui.open_popup().is_some() {
+            self.chrome_ui.close();
+        }
+        #[cfg(not(test))]
+        if let Err(error) = reopen_launcher_path() {
+            tracing::warn!(%error, "could not locate the cagents launcher to reopen this window");
+            self.status = Some(TransientNotice::failure(
+                Raised::Asked,
+                "Couldn't reopen this window automatically. Close this window and open cagents again.",
+                error,
+            ));
+            return Task::none();
+        }
+        self.window_exit.reopen_on_exit = true;
+        match self.core.main_window_id() {
+            Some(window) => self.request_window_close(window),
+            None => {
+                self.persist();
+                self.close_application(None)
+            }
+        }
+    }
+
     pub(super) fn commit_application_exit(
         &mut self,
         device_placement: Option<device_ui::SwitchPlacement>,
     ) -> Task<Message> {
+        self.window_exit.reopen_on_exit = false;
         if self.window_exit.exit.is_some() {
             return Task::none();
         }
@@ -1563,6 +1631,16 @@ impl Cagents {
         // launcher waits for this process to release the window lease and
         // starts a fresh window.
         self.activation_rx.close();
+        if std::mem::take(&mut self.window_exit.reopen_on_exit) && device_placement.is_none() {
+            #[cfg(test)]
+            {
+                self.window_exit.reopen_dispatched = true;
+            }
+            #[cfg(not(test))]
+            if let Err(error) = spawn_reopen_window() {
+                tracing::warn!(%error, "could not launch cagents to reopen this window");
+            }
+        }
         self.external_opens.end_fetches();
         let reaped = self.lsp_ui.manager.begin_shutdown();
         let reap = cosmic::task::future(async move {
@@ -1913,7 +1991,10 @@ impl Cagents {
             DirtyCloseIntent::PaneGroup => self.chrome_ui.closing_group.clear(),
             DirtyCloseIntent::Channel(channel) => self.cancel_channel_deletion(channel),
             DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
-            DirtyCloseIntent::Application(_) => self.keep_unsent_changes(LeavingBy::Close),
+            DirtyCloseIntent::Application(_) => {
+                self.window_exit.reopen_on_exit = false;
+                self.keep_unsent_changes(LeavingBy::Close);
+            }
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::ProjectPanes(_) => {}
         }
         self.focus_after_closing(ModalLayer::DirtyRepositoryClose)
@@ -2366,10 +2447,157 @@ mod strip_attempt_tests {
     }
 }
 
+/// The `cagents` launcher executable to use when reopening this window.
+///
+/// Inside an installation tree (`<prefix>/versions/<v>/bin/cagents-ui`),
+/// prefers `<prefix>/current/bin/cagents` so reopening switches to a newly
+/// installed version; otherwise falls back to the CLI beside this executable.
+#[cfg(not(test))]
+fn reopen_launcher_path() -> Result<PathBuf, String> {
+    if let Some(tree) = crate::take_over::own_tree()
+        && let Some(versions) = tree.parent()
+        && versions.file_name().is_some_and(|name| name == "versions")
+        && let Some(prefix) = versions.parent()
+        && let Ok(served) = prefix.join("current").canonicalize()
+        && served != tree
+    {
+        let failed = crate::install::Install::at(prefix).is_ok_and(|install| {
+            install.state().failed.iter().any(|entry| {
+                served
+                    .file_name()
+                    .is_some_and(|name| name == entry.tree.as_str())
+            })
+        });
+        let current = served.join("bin/cagents");
+        if !failed && current.is_file() {
+            return Ok(current);
+        }
+    }
+    let launcher = crate::companion::Product::Cli
+        .beside_current()
+        .map_err(|error| error.to_string())?;
+    if !launcher.is_file() {
+        return Err(format!(
+            "the cagents launcher was not found beside this executable at {}",
+            launcher.display()
+        ));
+    }
+    Ok(launcher)
+}
+
+#[cfg(not(test))]
+fn reopen_launcher_args(device: Option<&str>, slot: &str) -> Vec<String> {
+    let origin = device.and_then(|name| {
+        crate::device::placement::origin(name, slot)
+            .ok()
+            .flatten()
+            .or_else(|| crate::instance::window_beside(name, slot).ok().flatten())
+    });
+    reopen_launcher_args_with(device, slot, origin)
+}
+
+fn reopen_launcher_args_with(
+    device: Option<&str>,
+    slot: &str,
+    origin: Option<String>,
+) -> Vec<String> {
+    match device {
+        None => vec![
+            "--device=local".to_owned(),
+            "ui".to_owned(),
+            "--window".to_owned(),
+            slot.to_owned(),
+        ],
+        Some(name) => {
+            let device_flag = format!("--device={name}");
+            if let Some(origin) = origin {
+                vec![device_flag, "ui".to_owned(), "--window".to_owned(), origin]
+            } else if slot
+                == crate::device::scoped_window_slot(name, crate::instance::PRIMARY_WINDOW)
+            {
+                vec![device_flag, "ui".to_owned()]
+            } else {
+                vec![device_flag, "ui".to_owned(), "--new-window".to_owned()]
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn spawn_reopen_window() -> Result<(), String> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt as _;
+
+    let launcher = reopen_launcher_path()?;
+    let device = crate::device::selected().map(|device| device.name.as_str());
+    let args = reopen_launcher_args(device, crate::instance::window_slot());
+    let mut command = crate::descriptor_limit::companion(launcher);
+    command
+        .args(args)
+        .env_remove(crate::instance::UI_LAUNCH_HANDSHAKE_ENV)
+        .env_remove(crate::instance::UI_LAUNCH_RECOVERY_PROGRESS_ENV)
+        .env(crate::instance::UI_LAUNCH_FROM_APP_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    command.process_group(0);
+    command.spawn().map(drop).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod window_move_tests {
     use super::*;
     use iced::futures::{StreamExt, stream};
+
+    #[test]
+    fn reopen_launcher_args_preserve_local_and_device_window_slots() {
+        assert_eq!(
+            reopen_launcher_args_with(None, "primary", None),
+            ["--device=local", "ui", "--window", "primary"]
+        );
+        assert_eq!(
+            reopen_launcher_args_with(None, "window-2", None),
+            ["--device=local", "ui", "--window", "window-2"]
+        );
+        let primary_remote =
+            crate::device::scoped_window_slot("example-host", crate::instance::PRIMARY_WINDOW);
+        assert_eq!(
+            reopen_launcher_args_with(Some("example-host"), &primary_remote, None),
+            ["--device=example-host", "ui"]
+        );
+        assert_eq!(
+            reopen_launcher_args_with(
+                Some("example-host"),
+                &primary_remote,
+                Some("window-2".to_owned())
+            ),
+            ["--device=example-host", "ui", "--window", "window-2"]
+        );
+        let dash_remote =
+            crate::device::scoped_window_slot("-desk", crate::instance::PRIMARY_WINDOW);
+        assert_eq!(
+            reopen_launcher_args_with(Some("-desk"), &dash_remote, None),
+            ["--device=-desk", "ui"]
+        );
+        let fresh_remote = crate::device::fresh_window_slot();
+        assert_eq!(
+            reopen_launcher_args_with(Some("example-host"), &fresh_remote, None),
+            ["--device=example-host", "ui", "--new-window"]
+        );
+    }
+
+    #[test]
+    fn commit_application_exit_clears_reopen_on_exit() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.window_exit.reopen_on_exit = true;
+        drop(app.commit_application_exit(None));
+        assert!(
+            !app.window_exit.reopen_dispatched,
+            "external application exits must never spawn a relauncher"
+        );
+        assert!(!app.window_exit.reopen_on_exit);
+    }
 
     #[tokio::test(flavor = "current_thread", start_paused = true)]
     async fn a_drag_is_reported_once_it_comes_to_rest() {

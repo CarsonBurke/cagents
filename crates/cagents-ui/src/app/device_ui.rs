@@ -21,6 +21,8 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Shown when the other computer answers an operation with a mismatched reply.
+const UNEXPECTED_DEVICE_REPLY: &str = "Couldn't read the reply from that computer. Try again, or update cagents if the two computers run different versions.";
 /// Why a device isn't asked for something else.
 const WAIT_FOR_OPERATION: &str = "Wait for the current device operation to finish, then try again.";
 /// Over unsaved edits a window that is gone left, for as long as the file is
@@ -3873,7 +3875,12 @@ impl Cagents {
                     }
                     Ok(reply @ (Reply::Saved | Reply::SavedUnconfirmed { .. })) => {
                         let Some(Operation::Write { content, .. }) = pending else {
-                            self.device_ui.notice = Some("Unexpected device response".into());
+                            tracing::warn!(
+                                pending = pending.as_ref().map(Operation::kind_name),
+                                reply = reply.kind_name(),
+                                "unexpected device save reply without a pending write"
+                            );
+                            self.device_ui.notice = Some(UNEXPECTED_DEVICE_REPLY.into());
                             return Task::none();
                         };
                         self.device_ui.unconfirmed_save = None;
@@ -3949,7 +3956,14 @@ impl Cagents {
                             kind,
                         });
                     }
-                    Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
+                    Ok(other) => {
+                        tracing::warn!(
+                            pending = pending.as_ref().map(Operation::kind_name),
+                            reply = other.kind_name(),
+                            "unexpected device operation reply"
+                        );
+                        self.device_ui.notice = Some(UNEXPECTED_DEVICE_REPLY.into());
+                    }
                 }
                 return Task::none();
             }
@@ -4679,8 +4693,10 @@ impl Cagents {
             .map(|(index, name)| {
                 let label = device_label(name);
                 let current = name == selected;
-                let (icon, detail, relay_note, relay_tip) = if name == "local" {
-                    (Icon::Display, None, None, None)
+                let local = name == "local";
+                let icon = Icon::computer(local);
+                let (detail, relay_note, relay_tip) = if local {
+                    (None, None, None)
                 } else {
                     // A device named after its host is not told so twice.
                     let host = self
@@ -4698,7 +4714,7 @@ impl Cagents {
                         (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
                         (None, None) => None,
                     };
-                    (Icon::Server, detail, relay_note, relay_tip)
+                    (detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.
@@ -5497,6 +5513,7 @@ impl Cagents {
                 .into()
             }
             None => crate::ui_controls::field::editor(name, &state.content)
+                .on_surface(crate::design::dialog_base)
                 .font(cagents_ui_terminal::monospace_font(
                     self.settings.editor_font_family(),
                 ))

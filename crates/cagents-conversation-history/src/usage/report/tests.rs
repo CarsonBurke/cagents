@@ -314,6 +314,7 @@ fn chats_without_figures_are_counted_as_missing() {
         began: began(&[
             (Provider::Claude, "one"),
             (Provider::Claude, "gone"),
+            (Provider::Muse, "muse-missing"),
             (Provider::Antigravity, "a"),
             (Provider::Antigravity, "b"),
         ]),
@@ -357,11 +358,16 @@ fn chats_without_figures_are_counted_as_missing() {
         [
             (Provider::Antigravity, MissingReason::NotKept, 3),
             (Provider::Claude, MissingReason::NoRecord, 1),
+            (Provider::Muse, MissingReason::NoRecord, 1),
         ]
     );
     assert_eq!(
         missing_on(&record, Some("claude:/home")),
         [(Provider::Claude, MissingReason::NoRecord, 1)]
+    );
+    assert_eq!(
+        missing_on(&record, Some("muse:/home")),
+        [(Provider::Muse, MissingReason::NoRecord, 1)]
     );
     // Its record may be one of those still to be read.
     record.0.progress.left = 1;
@@ -487,4 +493,130 @@ fn a_limit_is_split_where_the_work_here_explains_it() {
 fn a_limit_is_not_split_where_it_fills_up_regardless() {
     let week = week_of(&limited([90_000, 1, 1, 1, 70_000, 1, 1, 1]));
     assert_eq!(week.split, Split::Unexplained);
+}
+
+#[test]
+fn bot_folders_use_human_bot_names_in_projects_weekly_split_and_untitled_top_chats() {
+    const HOUR: i64 = 3_600_000;
+    let reviewer_id: uuid::Uuid = "11111111-1111-4111-8111-111111111111".parse().unwrap();
+    let bot_dir = cagents::automations::bot_workspace_dir(Path::new("/data"), reviewer_id);
+    let bot_dir_str = bot_dir.to_string_lossy().into_owned();
+
+    let mut record = Record::new();
+    let bot_chat = record.chat("bot-session-1", true);
+    let shop_chat = record.chat("shop-session-1", true);
+    for hour in 0..8 {
+        let (chat, folder) = if hour < 6 {
+            (shop_chat, SHOP)
+        } else {
+            (bot_chat, bot_dir_str.as_str())
+        };
+        for quarter in 0..4 {
+            let at_ms = hour * HOUR + quarter * SLOT_MS;
+            record.used(chat, at_ms, folder, OPUS, 10_000);
+        }
+    }
+    let mut account = AccountHistory::default();
+    account.windows.insert(
+        "week".into(),
+        WindowHistory {
+            kind: WindowKind::Weekly,
+            label: "Weekly".into(),
+            span_secs: Some(7 * 86_400),
+            points: (0..=8)
+                .map(|hour| Point {
+                    from: hour * 3_600,
+                    until: hour * 3_600,
+                    used: hour as u32 * 400,
+                    resets_at: Some(7 * 86_400),
+                })
+                .collect(),
+        },
+    );
+    let mut history = UsageHistory::default();
+    history.accounts.insert("claude:/home".into(), account);
+
+    let known = Known {
+        bots: HashMap::from([(reviewer_id, "Permission reviewer".into())]),
+        ..Known::default()
+    };
+    let by_project = report(
+        &query(Breakdown::Project),
+        &record.0,
+        &known,
+        &history,
+        &record.0,
+    );
+
+    assert_eq!(
+        shares(&by_project.groups),
+        [("shop", 0.75), ("Permission reviewer", 0.25)]
+    );
+    let bot_convo = by_project
+        .conversations
+        .iter()
+        .find(|chat| chat.session == "bot-session-1")
+        .unwrap();
+    assert_eq!(bot_convo.project, "Permission reviewer");
+    assert_eq!(bot_convo.title.as_deref(), Some("Permission reviewer"));
+
+    let Split::Explained { groups, .. } = &by_project.accounts[0].week.as_ref().unwrap().split
+    else {
+        panic!("expected explained split");
+    };
+    assert_eq!(groups[0].0, "shop");
+    assert_eq!(groups[1].0, "Permission reviewer");
+
+    // Under Breakdown::Model, project parts also show the bot name.
+    let by_model = report(
+        &query(Breakdown::Model),
+        &record.0,
+        &known,
+        &history,
+        &record.0,
+    );
+    let project_parts: Vec<&str> = by_model.groups[0]
+        .parts
+        .iter()
+        .filter(|part| part.kind == PartKind::Project)
+        .map(|part| part.name.as_str())
+        .collect();
+    assert_eq!(project_parts, ["shop", "Permission reviewer"]);
+}
+
+#[test]
+fn bots_with_colliding_names_are_disambiguated_by_short_id() {
+    let first: uuid::Uuid = "11111111-1111-4111-8111-111111111111".parse().unwrap();
+    let second: uuid::Uuid = "22222222-2222-4222-8222-222222222222".parse().unwrap();
+    let dir_a = cagents::automations::bot_workspace_dir(Path::new("/data"), first);
+    let dir_b = cagents::automations::bot_workspace_dir(Path::new("/data"), second);
+
+    let mut record = Record::new();
+    let chat_a = record.chat("a", true);
+    let chat_b = record.chat("b", true);
+    record.used(chat_a, 0, &dir_a.to_string_lossy(), OPUS, 200_000);
+    record.used(chat_b, 0, &dir_b.to_string_lossy(), OPUS, 100_000);
+
+    let known = Known {
+        bots: HashMap::from([
+            (first, "Nightly triage".into()),
+            (second, "Nightly triage".into()),
+        ]),
+        ..Known::default()
+    };
+    let report = report(
+        &query(Breakdown::Project),
+        &record.0,
+        &known,
+        &UsageHistory::default(),
+        &Recorded::default(),
+    );
+    assert_eq!(
+        report
+            .groups
+            .iter()
+            .map(|group| group.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Nightly triage (11111111)", "Nightly triage (22222222)"]
+    );
 }

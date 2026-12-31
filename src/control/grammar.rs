@@ -216,7 +216,7 @@ impl TopCommand {
             Self::Whoami(fields) => fields.selected(),
             Self::Transcript(arguments) => arguments.selects_fields(),
             Self::Agent {
-                command: AgentCommand::List { fields },
+                command: AgentCommand::List { fields, .. },
             } => !fields.is_empty(),
             Self::Models(arguments) => arguments.selects_fields(),
             Self::Work { command, list } => match command {
@@ -351,6 +351,7 @@ pub enum TopCommand {
     )]
     Transcript(TranscriptArgs),
     /// Start, message, inspect, wait for, and close provider agents.
+    #[command(alias = "agents")]
     Agent {
         #[command(subcommand)]
         command: AgentCommand,
@@ -394,6 +395,7 @@ pub enum TopCommand {
         list: WorkListArgs,
     },
     /// File and review candidates for pull requests.
+    #[command(alias = "candidate")]
     Candidates {
         #[command(subcommand)]
         command: CandidateCommand,
@@ -405,7 +407,10 @@ pub enum TopCommand {
         command: AutomationCommand,
     },
     /// Save reusable agent actions and run them on demand.
-    #[command(after_help = "Use commands only when the user asks you to.")]
+    #[command(
+        alias = "commands",
+        after_help = "Use commands only when the user asks you to."
+    )]
     Command {
         #[command(subcommand)]
         command: CommandCommand,
@@ -416,9 +421,10 @@ pub enum TopCommand {
         #[command(subcommand)]
         command: TerminalCommand,
     },
-    /// Name the panes every window shares.
+    /// List, name, arrange and open the panes every window shares.
     #[command(
-        after_help = "From an agent a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the pane's automatic title, unless the person has named it. From the person's own shell, name the pane, or the chat it shows, with --pane; `cagents ls` lists them."
+        alias = "panes",
+        after_help = "From an agent a name is the agent's: it shows unless the person names the pane, and never replaces the person's name. Clearing it shows the pane's automatic title, unless the person has named it. From the person's own shell, name the pane, or the chat it shows, with --pane; `cagents pane list` lists them."
     )]
     Pane {
         #[command(subcommand)]
@@ -426,6 +432,7 @@ pub enum TopCommand {
     },
     /// Open, list and close browser panes beside an agent's pane.
     #[command(
+        alias = "browsers",
         after_help = "An agent no sandbox confines opens panes beside its own; each lineage has at most 8 open, and agents 24 together. The person can take a pane over, and its agent's closing leaves it with them."
     )]
     Browser {
@@ -434,6 +441,7 @@ pub enum TopCommand {
     },
     /// Show pages you made, such as a report, in this chat.
     #[command(
+        alias = "artifacts",
         after_help = "The person sees each page as a card in the chat, and opens it in a browser. A page suits numbers, comparisons, charts and before/after results; Markdown suits prose, lists and small tables."
     )]
     Artifact {
@@ -452,6 +460,7 @@ pub enum TopCommand {
     )]
     Usage(UsageArgs),
     /// Inspect and update the provider CLIs the background service uses.
+    #[command(alias = "providers")]
     Provider {
         #[command(subcommand)]
         command: ProviderCommand,
@@ -464,11 +473,12 @@ pub enum TopCommand {
         command: GhCommand,
     },
     /// Link this computer to saved devices and choose whether agents here may use them.
+    #[command(alias = "devices")]
     Device {
         #[command(subcommand)]
         command: devices::DeviceCommand,
     },
-    /// Set up optional phone notifications for agent attention.
+    /// Manage paired phones and optional phone notifications.
     Mobile {
         #[command(subcommand)]
         command: mobile_notify::MobileCommand,
@@ -883,6 +893,7 @@ pub enum DaemonCommand {
 #[command(defer = true)]
 pub enum TerminalCommand {
     /// List running terminals with their observed state and title.
+    #[command(alias = "ls")]
     List {
         /// Include retained terminals that are not running.
         #[arg(long, conflicts_with = "exited")]
@@ -959,6 +970,7 @@ pub enum ProjectCommand {
         path: Option<PathBuf>,
     },
     /// List shared projects in the order the sidebar shows them.
+    #[command(alias = "ls")]
     List,
     /// Move a project in every window's sidebar: before or after another
     /// open project, or to the top or bottom. A person's later drag replaces
@@ -1006,8 +1018,9 @@ pub enum ChannelCommand {
     /// pane.
     #[command(group(clap::ArgGroup::new("destination").required(true).args(["to", "new"])))]
     Move {
-        /// Full pane ID, session or agent ID or unique prefix, or unique agent
-        /// name. A cagents terminal leaves it out to move its own pane.
+        /// Pane ID or unique prefix, session or agent ID or unique prefix, or
+        /// unique agent name. A cagents terminal leaves it out to move its own
+        /// pane.
         target: Option<String>,
         /// Destination channel, in any open project: its title, its ID or at
         /// least four characters of that (`channel list` shows them).
@@ -1039,6 +1052,7 @@ pub enum ChannelCommand {
         checkout: Option<PathBuf>,
     },
     /// List shared channels, newest first.
+    #[command(alias = "ls")]
     List {
         /// Only list channels in this repository, or in the project named by
         /// a key `project list` prints.
@@ -1113,6 +1127,19 @@ pub enum ChannelCommand {
 #[derive(Debug, Subcommand)]
 #[command(defer = true)]
 pub enum PaneCommand {
+    /// List shared panes across channels and worktrees, in strip order.
+    #[command(alias = "ls")]
+    List {
+        /// Only list panes in this channel, by its title, its ID or at least
+        /// four characters of that (`channel list` shows them).
+        #[arg(long, conflicts_with = "all")]
+        channel: Option<Handle<ChannelId>>,
+        /// Include panes in internal automation channels as well.
+        #[arg(long)]
+        all: bool,
+        #[arg(long, value_name = "N", help = LIMIT_HELP)]
+        limit: Option<usize>,
+    },
     /// Name a pane in every window. From a cagents terminal with no pane
     /// named, this names that terminal's own pane.
     Rename {
@@ -1123,8 +1150,9 @@ pub enum PaneCommand {
             value_parser = parse_given_name
         )]
         name: Option<String>,
-        /// Full pane ID, session or agent ID or unique prefix, or unique agent
-        /// name. A cagents terminal leaves it out to name its own pane.
+        /// Pane ID or unique prefix, session or agent ID or unique prefix, or
+        /// unique agent name. A cagents terminal leaves it out to name its own
+        /// pane.
         #[arg(long)]
         pane: Option<String>,
         /// Remove the name you gave. The pane then shows any other name it
@@ -1142,8 +1170,9 @@ pub enum PaneCommand {
     /// person's later drag replaces it.
     #[command(group(clap::ArgGroup::new("place").required(true).args(["before", "after", "first", "last"])))]
     Order {
-        /// Full pane ID, session or agent ID or unique prefix, or unique agent
-        /// name. A cagents terminal leaves it out to move its own pane.
+        /// Pane ID or unique prefix, session or agent ID or unique prefix, or
+        /// unique agent name. A cagents terminal leaves it out to move its own
+        /// pane.
         #[arg(long)]
         pane: Option<String>,
         /// Put it just before this pane, named the same ways.
@@ -1167,8 +1196,9 @@ pub enum PaneCommand {
         /// The share of the strip: `0.5`, `50%` or `1/2`.
         #[arg(value_parser = crate::workspace_model::arrange::parse_width)]
         width: f32,
-        /// Full pane ID, session or agent ID or unique prefix, or unique agent
-        /// name. A cagents terminal leaves it out to size its own pane.
+        /// Pane ID or unique prefix, session or agent ID or unique prefix, or
+        /// unique agent name. A cagents terminal leaves it out to size its own
+        /// pane.
         #[arg(long)]
         pane: Option<String>,
     },
@@ -1285,6 +1315,7 @@ pub enum ArtifactCommand {
         title: Option<String>,
     },
     /// Remove a kept page that no chat needs anymore.
+    #[command(alias = "rm")]
     Remove {
         /// The full ID printed by artifact show.
         id: uuid::Uuid,
@@ -1361,6 +1392,35 @@ mod tests {
             } if timeout == 0.5
         ));
         Cli::command().debug_assert();
+    }
+
+    /// Listings show a plain shell by a short ID, so whatever takes one takes
+    /// that.
+    #[test]
+    fn every_terminal_command_takes_a_short_id() {
+        for (verb, rest) in [
+            ("show", &[][..]),
+            ("write", &["ls"][..]),
+            ("close", &[][..]),
+            ("snapshot", &[][..]),
+            ("wait", &["--text", "ready"][..]),
+        ] {
+            let cli =
+                Cli::try_parse_from(["cagents", "terminal", verb, "9f005968"].iter().chain(rest))
+                    .unwrap();
+            let TopCommand::Terminal {
+                command:
+                    TerminalCommand::Show { terminal_id }
+                    | TerminalCommand::Write { terminal_id, .. }
+                    | TerminalCommand::Close { terminal_id }
+                    | TerminalCommand::Snapshot { terminal_id }
+                    | TerminalCommand::Wait { terminal_id, .. },
+            } = cli.command
+            else {
+                panic!("{verb} names no terminal");
+            };
+            assert_eq!(terminal_id, Handle::Named("9f005968".into()), "{verb}");
+        }
     }
 
     /// Every later version is started this way by this one, so it stays.
@@ -1959,5 +2019,34 @@ mod tests {
             invalid.contains("active, started (or in-progress), in-review, landed, stale"),
             "{invalid}"
         );
+    }
+
+    #[test]
+    fn mobile_and_pane_help_and_agent_list_limit_parse_cleanly() {
+        let top_help = Cli::parse_arguments(["cagents", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            top_help.contains("Manage paired phones and optional phone notifications"),
+            "{top_help}"
+        );
+        let pane_help = Cli::parse_arguments(["cagents", "pane", "--help"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            pane_help.contains("`cagents pane list` lists them"),
+            "{pane_help}"
+        );
+        assert!(
+            !pane_help.contains("`cagents ls` lists them"),
+            "{pane_help}"
+        );
+        let agent_ls = Cli::parse_arguments(["cagents", "agent", "ls", "--limit", "5"]).unwrap();
+        assert!(matches!(
+            agent_ls.command,
+            TopCommand::Agent {
+                command: AgentCommand::List { limit: Some(5), .. }
+            }
+        ));
     }
 }

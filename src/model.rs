@@ -2362,6 +2362,9 @@ pub struct UnsentText {
     /// put in again.
     #[serde(default)]
     pub chat_picture: Option<String>,
+    /// The messages being written in the boxes of the window's pages, by page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_chats: BTreeMap<String, UnsentChat>,
 }
 
 impl UnsentText {
@@ -2377,6 +2380,7 @@ impl UnsentText {
             && self.automations.is_empty()
             && self.commands.is_empty()
             && self.chat.is_none()
+            && self.page_chats.is_empty()
     }
 }
 
@@ -2486,9 +2490,10 @@ pub struct WorkspaceState {
     pub schema_version: u32,
     pub id: WorkspaceId,
     pub generation: u64,
-    /// How many of the changes this window carries beside its database were
-    /// made before this was captured, which has them all. `None` in a window
-    /// that carries none. Storage notes it with the save.
+    /// The last change this window carries beside its database, places on
+    /// screen aside, that was made before this was captured, which has them
+    /// all. `None` in a window that carries none. Storage notes it with the
+    /// save.
     #[serde(skip)]
     pub carried: Option<u64>,
     pub existence: Existence,

@@ -448,6 +448,7 @@ fn summary_row(
 /// tell their agent and run IDs apart. A project every agent works in is
 /// named once, after the rows, and their directories are shown relative to
 /// it; agents across projects each name theirs and show directories whole.
+#[allow(clippy::too_many_arguments)]
 fn list_human(
     summaries: &[Summary],
     projects: &[ModelProject],
@@ -455,11 +456,17 @@ fn list_human(
     going: &[(AgentId, String)],
     exits: &[(AgentId, String)],
     program: &str,
+    limit: Option<usize>,
+    width: usize,
 ) -> String {
-    use super::format;
+    use super::{budget, format};
     let others = other_stopped(summaries, stopped);
-    // Handles name an agent or a run, so a prefix must tell both apart.
+    // Handles name an agent or a run, so a prefix must tell all of them apart,
+    // including those omitted from the current page.
     let handles = Handles::among(summaries, &[]);
+    let shown_count = budget::rows(limit).min(summaries.len());
+    let omitted = summaries.len() - shown_count;
+    let shown = &summaries[..shown_count];
     let project_of = |summary: &Summary| {
         let repository = &summary.agent.spec.target.repository;
         let root = primary_checkout(repository).to_owned();
@@ -474,7 +481,7 @@ fn list_human(
             .unwrap_or_else(|| root.display().to_string());
         (name, root)
     };
-    let single = match summaries {
+    let single = match shown {
         [first, rest @ ..]
             if rest.iter().all(|summary| {
                 summary.agent.spec.target.repository == first.agent.spec.target.repository
@@ -485,7 +492,7 @@ fn list_human(
         _ => None,
     };
     let root = single.as_ref().map(|(_, root)| root.as_path());
-    let rows = summaries
+    let rows: Vec<[String; 9]> = shown
         .iter()
         .map(|summary| {
             let directory = &summary.agent.spec.target.directory;
@@ -516,7 +523,14 @@ fn list_human(
             ]
         })
         .collect();
-    let mut out = format::sparse_table(
+    let flex = if rows.iter().any(|row| !row[7].is_empty()) {
+        7
+    } else if rows.iter().any(|row| !row[8].is_empty()) {
+        8
+    } else {
+        1
+    };
+    let mut out = budget::fitted_table(
         [
             "AGENT",
             "NAME",
@@ -529,12 +543,18 @@ fn list_human(
             "STILL GOING",
         ],
         rows,
+        budget::Fit { flex, paths: &[6] },
+        width,
         if others.is_empty() {
             "No open agents"
         } else {
             "No open agents started from here"
         },
     );
+    if let Some(more) = budget::more(omitted, ["agent", "agents"], "") {
+        out.push('\n');
+        out.push_str(&more);
+    }
     if let Some((name, root)) = &single {
         let location = format::location(root, None);
         // A project named for its folder is named by the path alone.
@@ -563,15 +583,17 @@ fn list_human(
             })
             .collect();
         out.push_str("\n\nOther agents that stopped:\n");
-        out.push_str(&format::sparse_table(
+        out.push_str(&budget::fitted_table(
             ["AGENT", "NAME", "STOPPED"],
             rows,
+            budget::Fit::flex(2),
+            width,
             "",
         ));
     }
     // One agent is named in its hints; several leave the choice.
     let handle = |wanted: &dyn Fn(&Summary) -> bool| {
-        let mut chosen = summaries.iter().filter(|summary| wanted(summary));
+        let mut chosen = shown.iter().filter(|summary| wanted(summary));
         match (chosen.next(), chosen.next()) {
             (Some(only), None) => Some(handles.name(only.agent.id)),
             (Some(_), Some(_)) => Some("AGENT".to_owned()),
@@ -580,6 +602,9 @@ fn list_human(
     };
     use cagents::agent_execution::State;
     let mut steps = Vec::new();
+    if omitted > 0 {
+        steps.push((format!("{program} agent list --limit 0"), "lists them all"));
+    }
     if let Some(agent) = handle(&|_| true) {
         steps.push((
             format!("{program} agent status {agent}"),
@@ -2692,11 +2717,17 @@ pub(super) fn execute_with_context(
             Ok(output)
         }
         AgentCommand::Status { agents, show } => statuses(&mut session, &agents, show),
-        AgentCommand::List { fields } => {
+        AgentCommand::List { limit, fields } => {
             let summaries = session.summaries()?.to_vec();
+            let json_shown = match limit {
+                Some(_) => super::budget::rows(limit).min(summaries.len()),
+                None => summaries.len(),
+            };
+            let human_shown = super::budget::rows(limit).min(summaries.len());
+            let inspected = &summaries[..human_shown.max(json_shown)];
             // Names make the listing readable; without them the text names
             // each project by its folder, and rows leave it out.
-            let projects = if summaries.is_empty() {
+            let projects = if inspected.is_empty() {
                 Vec::new()
             } else {
                 session
@@ -2711,7 +2742,7 @@ pub(super) fn execute_with_context(
             let stopped = read.unwrap_or_default();
             // A run's state says nothing of what its agent left going.
             let tells = fields.is_empty() || fields.iter().any(|field| field == "background");
-            let members = if tells && !summaries.is_empty() {
+            let members = if tells && !inspected.is_empty() {
                 session.listing()
             } else {
                 Ok(Vec::new())
@@ -2729,7 +2760,7 @@ pub(super) fn execute_with_context(
             // A failed run whose crash was already settled, or happened before
             // the chat reported work, is absent from `stopped`; its own status
             // still carries how its provider ended.
-            let exits: Vec<(AgentId, String)> = summaries
+            let exits: Vec<(AgentId, String)> = inspected
                 .iter()
                 .filter(|summary| {
                     summary.state == State::Failed && exit_note(summary, &stopped, &[]).is_none()
@@ -2750,6 +2781,8 @@ pub(super) fn execute_with_context(
                 &going,
                 &exits,
                 &super::format::program(),
+                limit,
+                super::budget::line_width(),
             );
             if unknown {
                 human = format!("{human}\n{STOPPED_UNKNOWN}");
@@ -2759,7 +2792,7 @@ pub(super) fn execute_with_context(
             }
             // The listing alone doesn't say that a person took an agent over,
             // only the interrupted run's own status does.
-            let taken_over: Vec<AgentId> = summaries
+            let taken_over: Vec<AgentId> = inspected
                 .iter()
                 .filter(|summary| summary.state == State::Interrupted)
                 .map(|summary| summary.agent.id)
@@ -2771,13 +2804,21 @@ pub(super) fn execute_with_context(
                 })
                 .collect();
             let handles = Handles::among(&summaries, &[]);
-            let names: Vec<_> = taken_over.iter().map(|agent| handles.name(agent)).collect();
+            let names: Vec<_> = taken_over
+                .iter()
+                .filter(|agent| {
+                    summaries[..human_shown]
+                        .iter()
+                        .any(|summary| summary.agent.id == **agent)
+                })
+                .map(|agent| handles.name(agent))
+                .collect();
             if let Some(note) = taken_over_note(&names) {
                 human.push_str(&format!("\n\n{note}"));
             }
             // Each agent's whole record is `agent status`'s to print.
             let detail = Detail::of(&fields);
-            let rows = summaries
+            let rows = summaries[..json_shown]
                 .iter()
                 .map(|summary| {
                     let taken_over = taken_over.contains(&summary.agent.id);
@@ -2790,6 +2831,9 @@ pub(super) fn execute_with_context(
                 Detail::Sparse => json!({ "agents": rows }),
                 Detail::Complete => json!({"agents": super::fields::select(rows, &fields)}),
             };
+            if limit.is_some() {
+                data["omitted"] = json!(summaries.len() - json_shown);
+            }
             let others = other_stopped(&summaries, &stopped);
             if !others.is_empty() {
                 data["other_stopped"] = others

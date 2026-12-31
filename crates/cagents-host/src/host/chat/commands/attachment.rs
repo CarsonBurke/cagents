@@ -2,7 +2,88 @@
 
 use super::*;
 
+/// What a requested attachment and the hosted conversation disagree on.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct IdentityDifference {
+    pub(super) provider: bool,
+    pub(super) program: bool,
+    pub(super) arguments: bool,
+    pub(super) folder: bool,
+    pub(super) environment: bool,
+    pub(super) conversation: bool,
+}
+
+impl IdentityDifference {
+    pub(super) fn between(
+        hosted: &chat::Session,
+        hosted_conversation: Option<&str>,
+        requested: &chat::Session,
+    ) -> Self {
+        // Named in full, so that a new part of a recipe is compared too.
+        let crate::model::LaunchRecipe {
+            program,
+            arguments,
+            working_directory,
+            environment,
+            unset_environment,
+        } = &hosted.launch.recipe;
+        let asked = &requested.launch.recipe;
+        Self {
+            provider: hosted.launch.provider != requested.launch.provider,
+            program: *program != asked.program,
+            arguments: *arguments != asked.arguments,
+            folder: *working_directory != asked.working_directory,
+            environment: *environment != asked.environment
+                || *unset_environment != asked.unset_environment,
+            conversation: requested.launch.session_id.is_some()
+                && requested.launch.session_id.as_deref() != hosted_conversation,
+        }
+    }
+
+    pub(super) fn any(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// Names what differed and never its value. A diagnostic report keeps an
+    /// event's name but not its fields, so each has a name of its own.
+    fn log(&self, requested: &chat::Session) {
+        let (chat, provider) = (requested.id, requested.launch.provider);
+        macro_rules! differed {
+            ($field:ident, $name:literal) => {
+                if self.$field {
+                    tracing::warn!(name: $name, %chat, ?provider, "a chat did not open: its saved descriptor differs from the hosted one");
+                }
+            };
+        }
+        differed!(provider, "chat_attach_provider_differs");
+        differed!(program, "chat_attach_program_differs");
+        differed!(arguments, "chat_attach_arguments_differ");
+        differed!(folder, "chat_attach_folder_differs");
+        differed!(environment, "chat_attach_environment_differs");
+        differed!(conversation, "chat_attach_conversation_differs");
+    }
+}
+
 pub(super) fn attach(
+    host: &SharedHost,
+    client: ClientId,
+    session: crate::chat::Session,
+) -> Result<ServerResponse, ProtocolError> {
+    let (chat, provider) = (session.id, session.launch.provider);
+    attach_exact(host, client, session).inspect_err(|refusal| {
+        // Its words can name a folder or an account; its code can't.
+        tracing::warn!(
+            name: "chat_attach_refused",
+            %chat,
+            ?provider,
+            code = ?refusal.code,
+            retryable = refusal.retryable,
+            "a chat did not open"
+        );
+    })
+}
+
+fn attach_exact(
     host: &SharedHost,
     client: ClientId,
     session: crate::chat::Session,
@@ -33,7 +114,14 @@ pub(super) fn attach(
     }
     let missing = !host.chat_presentation().contains(session.id) && {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
-        !state.chats.contains_key(&session.id) && !state.chat_handoffs.contains_key(&session.id)
+        let missing = !state.chats.contains_key(&session.id)
+            && !state.chat_handoffs.contains_key(&session.id);
+        // Its start has reserved it and not published it yet. To say that it
+        // isn't here would tell a window to stop asking for it.
+        if missing && state.chat_spawning.contains_key(&session.id) {
+            return Err(retryable_unavailable(crate::chat::OWNERSHIP_CHANGING));
+        }
+        missing
     };
     if missing && !floor_history::recover_attachment(host, &session).map_err(unavailable)? {
         if let Some(response) = capacity::restore_automation_history(host, client, &session)? {
@@ -76,10 +164,9 @@ pub(super) fn attach(
         unavailable("Exact native chat not found; no replacement process was spawned")
     })?;
     let actual_id = record.handle().session_id();
-    if record.session().launch.provider != session.launch.provider
-        || record.session().launch.recipe != session.launch.recipe
-        || (session.launch.session_id.is_some() && session.launch.session_id != actual_id)
-    {
+    let differs = IdentityDifference::between(&record.session(), actual_id.as_deref(), &session);
+    if differs.any() {
+        differs.log(&session);
         return Err(error(
             "Native chat recovery identity does not match the hosted conversation",
         ));
@@ -244,4 +331,84 @@ pub(super) fn hold_followups(
         crate::host::agent_execution::mailbox::wake(host);
     }
     Ok(ServerResponse::Accepted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_part_of_a_chats_identity_is_compared_by_itself() {
+        let mut hosted = chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            "/project".into(),
+            &crate::account::Account::system(Provider::Claude),
+        )
+        .unwrap();
+        hosted.launch.session_id = Some("conversation".into());
+        let differs = |change: fn(&mut chat::Session)| {
+            let mut asked = hosted.clone();
+            change(&mut asked);
+            IdentityDifference::between(&hosted, Some("conversation"), &asked)
+        };
+        let same = IdentityDifference::default;
+        // A window may not have learned the conversation yet.
+        assert_eq!(differs(|asked| asked.launch.session_id = None), same());
+        assert_eq!(
+            differs(|asked| asked.launch.provider = Provider::Codex),
+            IdentityDifference {
+                provider: true,
+                ..same()
+            }
+        );
+        assert_eq!(
+            differs(|asked| asked.launch.recipe.program = "/other".into()),
+            IdentityDifference {
+                program: true,
+                ..same()
+            }
+        );
+        assert_eq!(
+            differs(|asked| asked.launch.recipe.arguments.push("--other".into())),
+            IdentityDifference {
+                arguments: true,
+                ..same()
+            }
+        );
+        assert_eq!(
+            differs(|asked| asked.launch.recipe.working_directory = "/other".into()),
+            IdentityDifference {
+                folder: true,
+                ..same()
+            }
+        );
+        let environment = IdentityDifference {
+            environment: true,
+            ..same()
+        };
+        assert_eq!(
+            differs(|asked| {
+                asked
+                    .launch
+                    .recipe
+                    .environment
+                    .insert("CAGENTS_AUTO_ACCOUNT".into(), "other".into());
+            }),
+            environment
+        );
+        assert_eq!(
+            differs(|asked| {
+                asked.launch.recipe.unset_environment.insert("OTHER".into());
+            }),
+            environment
+        );
+        assert_eq!(
+            differs(|asked| asked.launch.session_id = Some("other".into())),
+            IdentityDifference {
+                conversation: true,
+                ..same()
+            }
+        );
+    }
 }

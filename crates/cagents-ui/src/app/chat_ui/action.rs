@@ -75,9 +75,6 @@ pub enum Action {
     /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
-    /// Formulas have been rasterized, which drawing the visible
-    /// conversations again shows; see [`math`].
-    MathRendered,
     /// A large patch has been read for its edit card, which drawing the
     /// visible conversations again shows; see [`edit_card::Slot`].
     EditPreviewsRead,
@@ -357,8 +354,9 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
-    /// Folds or unfolds the pinned Plan card above the transcript.
-    TogglePlan(Target),
+    /// Lists the Plan section's finished steps, or folds them back behind
+    /// their count.
+    PlanFinished(Target, bool),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -621,6 +619,9 @@ pub enum Action {
     /// Down or, when true, Up in the `+` menu's search: marks another row for
     /// Enter to take.
     ComposerActionsStep(Target, bool),
+    /// The pointer came over a row of the `+` menu while its search has the
+    /// keyboard: marks that row for Enter to take.
+    ComposerActionsPoint(Target, widget::Id),
     /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
@@ -1060,7 +1061,6 @@ impl Action {
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
@@ -1101,7 +1101,6 @@ impl Action {
             Self::SendAgain(..) => "SendAgain",
             Self::ReopenStopped(..) => "ReopenStopped",
             Self::FlowAvailable => "FlowAvailable",
-            Self::MathRendered => "MathRendered",
             Self::EditPreviewsRead => "EditPreviewsRead",
             Self::FlowRequest(..) => "FlowRequest",
             Self::FlowReady(..) => "FlowReady",
@@ -1223,7 +1222,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
-            Self::TogglePlan(..) => "TogglePlan",
+            Self::PlanFinished(..) => "PlanFinished",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
@@ -1332,6 +1331,7 @@ impl Action {
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
             Self::ComposerActionsStep(..) => "ComposerActionsStep",
+            Self::ComposerActionsPoint(..) => "ComposerActionsPoint",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1556,7 +1556,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
-            | Self::TogglePlan(..)
+            | Self::PlanFinished(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)
             | Self::AgentsMore(..)
@@ -1623,6 +1623,7 @@ impl Action {
             | Self::ComposerActions(..)
             | Self::ComposerActionsQuery(..)
             | Self::ComposerActionsStep(..)
+            | Self::ComposerActionsPoint(..)
             | Self::ComposerActionsSubmit(..)
             | Self::ComposerName(..)
             | Self::BranchPicker(..)
@@ -1724,7 +1725,6 @@ impl Action {
             | Self::ReattachDue(..)
             | Self::UpdateRecoveryReady
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FlowRequest(..)
             | Self::FlowReady(..)
@@ -1919,6 +1919,16 @@ impl Action {
             Self::Submit(target, _)
             | Self::SubmitControl(target, _)
             | Self::SubmitDraftWithPermission(target, ..) => Some(*target),
+            _ => None,
+        }
+    }
+
+    /// The draft this sends, and how.
+    pub(super) fn submission(&self) -> Option<(Target, PromptMode)> {
+        match self {
+            Self::Submit(target, mode)
+            | Self::SubmitControl(target, mode)
+            | Self::SubmitDraftWithPermission(target, mode, ..) => Some((*target, *mode)),
             _ => None,
         }
     }

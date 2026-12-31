@@ -25,9 +25,9 @@ pub mod codex;
 pub use codex::rollout as codex_rollout;
 #[cfg(feature = "host")]
 pub use codex::{
-    HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
-    archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
-    rollout_files as codex_rollout_files,
+    HistoryBase as CodexHistoryBase, MISSING as CODEX_ROLLOUT_MISSING,
+    RolloutHead as CodexRolloutHead, archived_rollout as codex_archived_rollout,
+    base_rollout as codex_base_rollout, rollout_files as codex_rollout_files,
 };
 pub mod antigravity;
 #[cfg(feature = "host")]
@@ -878,8 +878,9 @@ impl Provider {
             // Antigravity's bypass is a switch of its launch, which a spec
             // names by its meaning.
             || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
-            // Claude Code's read-only mode is options of its launch too.
+            // Claude Code's and Muse's read-only modes are options of their launch too.
             || self == Self::Claude && mode == claude::READ_ONLY
+            || self == Self::Muse && mode == muse::READ_ONLY
         {
             return Ok(());
         }

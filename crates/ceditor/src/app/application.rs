@@ -437,7 +437,7 @@ impl Application for Editor {
                 return Task::none();
             }
             match message {
-                Message::MarkdownFencesReady => Task::none(),
+                Message::MarkdownFencesReady | Message::FormulasDrawn => Task::none(),
                 Message::Notification(action) => self.notification_action(action),
                 Message::StartupWindowOpened => {
                     cagents::diagnostics::record(cagents::diagnostics::Event::Ready);
@@ -2256,6 +2256,7 @@ impl Application for Editor {
                 | Message::GoToLine
                 | Message::QuickOpenQueryChanged(_)
                 | Message::QuickOpenStep(_)
+                | Message::QuickOpenPointed(_)
                 | Message::QuickOpenActivate
                 | Message::QuickOpenPick(_)
                 | Message::QuickOpenListed { .. }
@@ -2715,6 +2716,7 @@ impl Application for Editor {
             review_requests,
             Subscription::run(cagents_ui_kit::code_fence::updates)
                 .map(|()| Message::MarkdownFencesReady),
+            Subscription::run(cagents_ui_kit::math::updates).map(|()| Message::FormulasDrawn),
             self.document_tone_subscription(),
             Subscription::batch(
                 self.tabs

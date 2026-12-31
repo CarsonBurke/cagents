@@ -704,6 +704,10 @@ pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
 
+pub(super) fn notice_reopen_window_id(id: u64) -> String {
+    format!("chrome.notices.reopen-window.{id}")
+}
+
 pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
@@ -895,6 +899,12 @@ impl Cagents {
                     matches!(health.health, SessionSaveHealth::Recovered { .. })
                 }) {
                     ring.push(Cow::Borrowed("session-save.acknowledge-recovery"));
+                }
+                if health.is_some_and(|health| {
+                    matches!(health.health, SessionSaveHealth::WriterUnavailable)
+                }) && !self.is_reopening_window()
+                {
+                    ring.push(Cow::Borrowed("session-save.reopen"));
                 }
                 if health.is_some_and(SaveHealthState::offers_retry) {
                     ring.push(Cow::Borrowed("session-save.retry"));
@@ -1655,6 +1665,7 @@ impl Cagents {
     pub(super) fn popup_opened_for(&self) -> Option<CardId> {
         self.chrome_ui.opened_for.filter(|card| {
             self.quick_chat.shown_card() == Some(*card)
+                || self.page_box_on_screen(*card)
                 || self.workspace.shown().any(|shown| shown == *card)
         })
     }
@@ -2292,6 +2303,7 @@ impl Cagents {
                         .map(|card| self.card_display_title(card))
                 },
                 self.session_recovery_action(),
+                self.is_reopening_window(),
             ));
         }
         notices.extend(self.refused_view_seeds_notice());

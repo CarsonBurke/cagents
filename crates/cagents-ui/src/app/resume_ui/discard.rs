@@ -9,7 +9,7 @@ use crate::model::KeptChatDraft;
 pub(super) struct Discarded {
     /// The row that listed it.
     row: CardId,
-    unsent: unsent::Unsent,
+    unsent: Box<unsent::Unsent>,
     /// Each closed pane that keeps some of it, with what it kept.
     drafts: Vec<(CardId, KeptChatDraft)>,
 }

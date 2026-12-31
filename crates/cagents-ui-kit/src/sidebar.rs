@@ -135,9 +135,9 @@ use worktree_panel::{
 };
 #[cfg(test)]
 use worktree_panel::{
-    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
-    history_section, push_label, row_commands, source_control_header, source_control_header_parts,
-    tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
+    change_row_mark, file_row_page, group_commands, history_notice, history_section, push_label,
+    row_commands, source_control_header, source_control_header_parts, tree_git_mark,
+    upload_control, visible_change_rows, visible_file_rows,
 };
 pub use worktree_panel::{is_folded, toggle_folded};
 
@@ -233,10 +233,6 @@ const PANEL_ROW_HEIGHT: f32 = design::DENSE_ROW_HEIGHT;
 /// is explicit - the section says how many rows it withheld and the quick
 /// filter narrows to them - rather than a silent truncation.
 pub(crate) const MAX_VISIBLE_FILE_ROWS: usize = 400;
-/// How many change rows one `Changes` group renders at once, bounded for the
-/// same reason as the file tree. "Stage all" and "Unstage all" act on exactly
-/// the rows that are visible, so the bound is never a hidden side effect.
-const MAX_VISIBLE_CHANGE_ROWS: usize = 200;
 /// How many open pull requests one listing asks `gh` for.
 ///
 /// Defined here, beside the only surfaces that render a number out of the
@@ -1354,6 +1350,8 @@ pub struct SidebarChannel {
     /// as cheap as comparing their other fields.
     pub members: ChannelMembers,
     pub chats: usize,
+    /// The chats that go on in the channel without a tab, beyond `chats`.
+    pub without_a_tab: usize,
     pub has_panes: bool,
     /// The creation rank the shared registry assigned. Carried on the row
     /// because the row is what gets ordered, and the registry's rank is the
@@ -1444,13 +1442,22 @@ impl SidebarChannel {
         self
     }
 
+    /// How many chats go on here without a tab; see [`Self::without_a_tab`].
+    pub fn with_chats_without_a_tab(mut self, count: usize) -> Self {
+        self.without_a_tab = count;
+        self.describe();
+        self
+    }
+
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
     ///
     /// A channel with someone in it is described by who is there, the
     /// members its mark's badge counts, followed by any other chats (#3593).
-    /// A channel with nobody in it says how many chats it holds.
+    /// A channel with nobody in it says how many chats it holds, if any.
+    /// Either says how many chats go on without a tab, which neither the mark
+    /// nor the badge shows.
     fn describe(&mut self) {
         let chats = |count: usize| match count {
             1 => "1 chat".to_owned(),
@@ -1458,12 +1465,16 @@ impl SidebarChannel {
         };
         let mut tooltip = self.title.clone();
         let mut name = format!("Open channel {}", self.title);
+        let without_a_tab = (self.without_a_tab != 0)
+            .then(|| format!("{} without a tab", chats(self.without_a_tab)));
         let members = if self.members.is_empty() {
-            let contents = chats(self.chats);
-            tooltip.push_str(" · ");
-            tooltip.push_str(&contents);
-            name.push_str(", ");
-            name.push_str(&contents);
+            let shown = (self.chats != 0).then(|| chats(self.chats));
+            for contents in shown.iter().chain(&without_a_tab) {
+                tooltip.push_str(" · ");
+                tooltip.push_str(contents);
+                name.push_str(", ");
+                name.push_str(contents);
+            }
             String::new()
         } else {
             let mut members = self.members.description();
@@ -1472,6 +1483,10 @@ impl SidebarChannel {
                 0 => {}
                 1 => members.push_str("; 1 other chat"),
                 count => members.push_str(&format!("; {count} other chats")),
+            }
+            if let Some(without_a_tab) = &without_a_tab {
+                members.push_str("; ");
+                members.push_str(without_a_tab);
             }
             members
         };
@@ -1547,6 +1562,7 @@ impl SidebarChannel {
             branch: None,
             members: ChannelMembers::default(),
             chats,
+            without_a_tab: 0,
             has_panes,
             ordinal,
             deletion: None,
@@ -3300,12 +3316,24 @@ impl PullRequestTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowCount {
     value: usize,
+    at_least: bool,
 }
 
 impl RowCount {
     /// A count of rows this application holds all of.
     const fn exact(value: usize) -> Self {
-        Self { value }
+        Self {
+            value,
+            at_least: false,
+        }
+    }
+
+    /// A lower-bound count when streaming stopped at an output cap (`N+`).
+    const fn at_least(value: usize) -> Self {
+        Self {
+            value,
+            at_least: true,
+        }
     }
 }
 
@@ -3317,7 +3345,11 @@ impl From<usize> for RowCount {
 
 impl std::fmt::Display for RowCount {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.value)
+        if self.at_least {
+            write!(formatter, "{}+", self.value)
+        } else {
+            write!(formatter, "{}", self.value)
+        }
     }
 }
 
@@ -3331,6 +3363,33 @@ pub struct ActiveWorktreeKey {
     pub project_id: ProjectId,
     pub worktree_id: WorktreeId,
     pub canonical_path: PathBuf,
+}
+
+impl ActiveWorktreeKey {
+    /// The project no folder outside Projects has.
+    const NO_PROJECT: ProjectId = ProjectId::from_uuid(uuid::Uuid::nil());
+
+    /// What names `folder`, which Projects doesn't list, so that its files
+    /// are read and shown as a folder project's are. It is this run's alone:
+    /// never save it.
+    pub fn outside_projects(folder: PathBuf) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // Rows are told apart by their worktree's id, so two such folders
+        // open at once need one each.
+        let mut hasher = DefaultHasher::new();
+        folder.hash(&mut hasher);
+        Self {
+            project_id: Self::NO_PROJECT,
+            worktree_id: WorktreeId::from_uuid(uuid::Uuid::from_u64_pair(0, hasher.finish())),
+            canonical_path: folder,
+        }
+    }
+
+    /// Whether this names a folder Projects doesn't list; see
+    /// [`Self::outside_projects`].
+    pub fn is_outside_projects(&self) -> bool {
+        self.project_id == Self::NO_PROJECT
+    }
 }
 
 /// The application's focused card, reduced to what selecting a worktree needs.
@@ -4683,7 +4742,6 @@ struct WorktreeView {
     changes_tab_chosen: bool,
     /// Change review starts open; only folders the user folded are stored.
     collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
     panel_selection: Option<PanelSelection>,
 }
 
@@ -4864,11 +4922,6 @@ pub enum SidebarAction {
     ChangePicked {
         key: ActiveWorktreeKey,
         command: ChangeGroupCommand,
-    },
-    ChangePage {
-        key: ActiveWorktreeKey,
-        scope: ChangeTreeScope,
-        page: usize,
     },
     ActivateRow(navigation::Activation),
     ActivatePaletteWorkspace(navigation::Activation),

@@ -2446,9 +2446,8 @@ pub(super) fn completion_row(
         label.into(),
         detail.into(),
     ]))
-    .class(crate::ui_controls::control_style(
+    .class(crate::sidebar::navigation_row_style(
         index == runtime.language.selected,
-        None,
     ))
     .width(Length::Fill)
     .on_press(RepositoryAction::Language {
@@ -2546,7 +2545,7 @@ fn refactor_popup(card: CardId, popup: &RefactorPopup) -> Element<'_, Repository
                                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                                 .width(Length::Fill),
                         )
-                        .class(crate::ui_controls::control_style(index == *selected, None))
+                        .class(crate::sidebar::navigation_row_style(index == *selected))
                         .width(Length::Fill)
                         .on_press(refactor_action(
                             card,

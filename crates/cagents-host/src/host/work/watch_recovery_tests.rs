@@ -815,12 +815,15 @@ fn removing_a_worktree_reads_no_idle_one_again() {
     assert!(handle.shared().projects[&repository].unwatched.is_none());
     rescan(&mut scanner);
     assert_eq!(listed(), [root.clone(), idle]);
-    assert_eq!(read_again(), [root.clone()]);
+    assert!(
+        read_again().is_empty(),
+        "removing an unrelated linked worktree does not re-read surviving worktrees"
+    );
 
     scanner.configure(&handle);
     coverage(&mut scanner, &handle, project, true);
     rescan(&mut scanner);
-    assert_eq!(read_again(), [root]);
+    assert!(read_again().is_empty());
 }
 
 /// The index names a folder whether or not it is there, so the plan reads the
