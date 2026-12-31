@@ -299,3 +299,11 @@ changes a window's fill state (maximized or full screen) on a platform whose
 toolkit does not report state changes directly, such as X11 `_NET_WM_STATE`
 in `vendor/iced-winit`. Remove this when upstream emits window state changes
 on X11.
+
+## Logical word motions in `text::editor::Motion`
+
+`Motion::PreviousWord` and `Motion::NextWord` move backward and forward by one
+word in logical text order (mapping to `cosmic_text::Motion::PreviousWord` /
+`NextWord`), unlike `WordLeft` / `WordRight` which mirror visually on RTL lines.
+Word deletion chords use these so Ctrl+Backspace / Option+Backspace always delete
+backward in logical text order.

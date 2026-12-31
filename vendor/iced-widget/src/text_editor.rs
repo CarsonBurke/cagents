@@ -1172,6 +1172,32 @@ where
                             Binding::Delete => {
                                 publish(Action::Edit(Edit::Delete));
                             }
+                            Binding::DeleteWordBackward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(
+                                        Motion::PreviousWord,
+                                    ));
+                                }
+                                publish(Action::Edit(Edit::Backspace));
+                            }
+                            Binding::DeleteWordForward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::NextWord));
+                                }
+                                publish(Action::Edit(Edit::Delete));
+                            }
+                            Binding::DeleteLineBackward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::Home));
+                                }
+                                publish(Action::Edit(Edit::Backspace));
+                            }
+                            Binding::DeleteLineForward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::End));
+                                }
+                                publish(Action::Edit(Edit::Delete));
+                            }
                             Binding::Sequence(sequence) => {
                                 for binding in sequence {
                                     apply_binding(
@@ -1454,6 +1480,14 @@ pub enum Binding<Message> {
     Backspace,
     /// Delete the next character.
     Delete,
+    /// Delete the selection, or otherwise the previous word.
+    DeleteWordBackward,
+    /// Delete the selection, or otherwise the next word.
+    DeleteWordForward,
+    /// Delete the selection, or otherwise to the start of the line.
+    DeleteLineBackward,
+    /// Delete the selection, or otherwise to the end of the line.
+    DeleteLineForward,
     /// A sequence of bindings to execute.
     Sequence(Vec<Self>),
     /// Produce the given message.
@@ -1489,6 +1523,31 @@ pub struct KeyPress {
 }
 
 impl<Message> Binding<Message> {
+    /// Whether this binding would change the editor's text.
+    pub fn is_edit(&self) -> bool {
+        match self {
+            Self::Cut
+            | Self::Paste
+            | Self::Insert(_)
+            | Self::Enter
+            | Self::Backspace
+            | Self::Delete
+            | Self::DeleteWordBackward
+            | Self::DeleteWordForward
+            | Self::DeleteLineBackward
+            | Self::DeleteLineForward => true,
+            Self::Sequence(sequence) => sequence.iter().any(Self::is_edit),
+            Self::Unfocus
+            | Self::Copy
+            | Self::Move(_)
+            | Self::Select(_)
+            | Self::SelectWord
+            | Self::SelectLine
+            | Self::SelectAll
+            | Self::Custom(_) => false,
+        }
+    }
+
     /// Returns the default [`Binding`] for the given key press.
     pub fn from_key_press(event: KeyPress) -> Option<Self> {
         let KeyPress {
@@ -1505,6 +1564,8 @@ impl<Message> Binding<Message> {
             return None;
         }
 
+        let held = modifiers.difference(keyboard::Modifiers::CAPS_LOCK);
+
         let combination = match key.to_latin(physical_key) {
             Some('c') if command_only(modifiers) => Some(Self::Copy),
             Some('x') if command_only(modifiers) => Some(Self::Cut),
@@ -1518,13 +1579,19 @@ impl<Message> Binding<Message> {
         }
 
         let alt_clipboard = match key.as_ref() {
-            keyboard::Key::Named(key::Named::Insert) if modifiers.shift() => {
+            keyboard::Key::Named(key::Named::Insert)
+                if held == keyboard::Modifiers::SHIFT =>
+            {
                 Some(Self::Paste)
             }
-            keyboard::Key::Named(key::Named::Insert) if modifiers.command() => {
+            keyboard::Key::Named(key::Named::Insert)
+                if command_only(modifiers) =>
+            {
                 Some(Self::Copy)
             }
-            keyboard::Key::Named(key::Named::Delete) if modifiers.shift() => {
+            keyboard::Key::Named(key::Named::Delete)
+                if held == keyboard::Modifiers::SHIFT =>
+            {
                 Some(Self::Cut)
             }
             _ => None,
@@ -1535,27 +1602,67 @@ impl<Message> Binding<Message> {
         }
 
         #[cfg(target_os = "macos")]
-        let modified_key =
-            convert_macos_shortcut(&key, modifiers).unwrap_or(modified_key);
+        let macos_shortcut = convert_macos_shortcut(&key, modifiers);
+        #[cfg(not(target_os = "macos"))]
+        let macos_shortcut: Option<keyboard::Key> = None;
+
+        let is_macos_shortcut = macos_shortcut.is_some();
+        let modified_key = macos_shortcut.unwrap_or(modified_key);
 
         match modified_key.as_ref() {
-            keyboard::Key::Named(key::Named::Enter) => Some(Self::Enter),
+            keyboard::Key::Named(key::Named::Enter) => {
+                if held.is_empty() || held == keyboard::Modifiers::SHIFT {
+                    Some(Self::Enter)
+                } else {
+                    None
+                }
+            }
             keyboard::Key::Named(key::Named::Backspace) => {
-                Some(Self::Backspace)
+                if is_macos_shortcut
+                    || held.is_empty()
+                    || held == keyboard::Modifiers::SHIFT
+                {
+                    Some(Self::Backspace)
+                } else if word_delete_modifiers(modifiers) {
+                    Some(Self::DeleteWordBackward)
+                } else if line_delete_modifiers(modifiers) {
+                    Some(Self::DeleteLineBackward)
+                } else {
+                    None
+                }
             }
             keyboard::Key::Named(key::Named::Delete)
                 if text.is_none() || text.as_deref() == Some("\u{7f}") =>
             {
-                Some(Self::Delete)
+                if is_macos_shortcut || held.is_empty() {
+                    Some(Self::Delete)
+                } else if word_delete_modifiers(modifiers) {
+                    Some(Self::DeleteWordForward)
+                } else if line_delete_modifiers(modifiers) {
+                    Some(Self::DeleteLineForward)
+                } else {
+                    None
+                }
             }
-            keyboard::Key::Named(key::Named::Escape) => Some(Self::Unfocus),
+            keyboard::Key::Named(key::Named::Escape) => {
+                if held.is_empty() {
+                    Some(Self::Unfocus)
+                } else {
+                    None
+                }
+            }
             _ => {
-                if let Some(text) = text {
+                if !modifiers.control()
+                    && !modifiers.logo()
+                    && let Some(text) = text
+                {
                     let c = text.chars().find(|c| !c.is_control())?;
 
                     Some(Self::Insert(c))
-                } else if let keyboard::Key::Named(named_key) = key.as_ref() {
-                    let motion = motion(named_key)?;
+                } else if let keyboard::Key::Named(named_key) =
+                    modified_key.as_ref()
+                {
+                    let motion = motion(*named_key)?;
 
                     let motion = if modifiers.macos_command() {
                         match motion {
@@ -1863,6 +1970,21 @@ pub(crate) fn paste_modifiers(modifiers: keyboard::Modifiers) -> bool {
         == keyboard::Modifiers::COMMAND
 }
 
+pub(crate) fn word_delete_modifiers(modifiers: keyboard::Modifiers) -> bool {
+    let held = modifiers.difference(keyboard::Modifiers::CAPS_LOCK);
+    if cfg!(target_os = "macos") {
+        held == keyboard::Modifiers::ALT
+    } else {
+        held == keyboard::Modifiers::CTRL
+    }
+}
+
+pub(crate) fn line_delete_modifiers(modifiers: keyboard::Modifiers) -> bool {
+    cfg!(target_os = "macos")
+        && modifiers.difference(keyboard::Modifiers::CAPS_LOCK)
+            == keyboard::Modifiers::LOGO
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn convert_macos_shortcut(
     key: &keyboard::Key,
@@ -2040,5 +2162,96 @@ mod tests {
             )),
             None,
         );
+    }
+
+    #[test]
+    fn word_and_line_deletions_and_exact_modifiers_work_by_default() {
+        use keyboard::Modifiers;
+
+        let named = |key: key::Named, modifiers: Modifiers| KeyPress {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: key::Physical::Unidentified(
+                key::NativeCode::Unidentified,
+            ),
+            modifiers,
+            text: None,
+            status: Status::Focused { is_hovered: false },
+            repeat: false,
+            composing: false,
+        };
+
+        let word = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        assert_eq!(
+            Binding::<()>::from_key_press(named(key::Named::Backspace, word)),
+            Some(Binding::DeleteWordBackward),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Backspace,
+                word | Modifiers::CAPS_LOCK,
+            )),
+            Some(Binding::DeleteWordBackward),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(key::Named::Delete, word)),
+            Some(Binding::DeleteWordForward),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Backspace,
+                word | Modifiers::SHIFT,
+            )),
+            None,
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Backspace,
+                Modifiers::empty(),
+            )),
+            Some(Binding::Backspace),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Delete,
+                Modifiers::SHIFT,
+            )),
+            Some(Binding::Cut),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Delete,
+                Modifiers::CTRL | Modifiers::SHIFT,
+            )),
+            None,
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Enter,
+                Modifiers::CTRL,
+            )),
+            None,
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Enter,
+                Modifiers::SHIFT,
+            )),
+            Some(Binding::Enter),
+        );
+        assert_eq!(
+            Binding::<()>::from_key_press(named(
+                key::Named::Escape,
+                Modifiers::CTRL,
+            )),
+            None,
+        );
+        assert!(Binding::<()>::DeleteWordBackward.is_edit());
+        assert!(Binding::<()>::DeleteWordForward.is_edit());
+        assert!(!Binding::<()>::Copy.is_edit());
     }
 }

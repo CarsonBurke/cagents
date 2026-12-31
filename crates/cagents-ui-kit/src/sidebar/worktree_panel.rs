@@ -6198,13 +6198,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::WordLeft),
-                    Binding::Backspace,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteWordBackward));
         }
 
         for binding in [
@@ -6223,13 +6217,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::Home),
-                    Binding::Backspace,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteLineBackward));
         }
 
         for binding in [
@@ -6248,13 +6236,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::End),
-                    Binding::Delete,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteLineForward));
         }
 
         assert_eq!(
@@ -6265,7 +6247,7 @@ mod commit_editor_key_binding_tests {
                 true,
                 true,
             ),
-            Some(Binding::Backspace),
+            Some(Binding::DeleteWordBackward),
         );
         assert_eq!(
             commit_description_key_binding_for(
@@ -6275,10 +6257,7 @@ mod commit_editor_key_binding_tests {
                 false,
                 false,
             ),
-            Some(Binding::Sequence(vec![
-                Binding::Select(Motion::WordLeft),
-                Binding::Backspace,
-            ])),
+            Some(Binding::DeleteWordBackward),
         );
         assert_eq!(
             commit_subject_key_binding_for(

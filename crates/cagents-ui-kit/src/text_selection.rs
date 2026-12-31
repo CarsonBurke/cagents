@@ -2049,11 +2049,11 @@ pub mod markdown_blocks {
 }
 
 /// How far a modified Backspace or Delete reaches: the platform's chord
-/// for the adjacent word, or on macOS also Command for the rest of the line.
+/// for the adjacent word (in logical text order), or on macOS also Command
+/// for the rest of the line.
 ///
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
-/// own text fields do; iced's editor treats any modified Backspace as a
-/// single character.
+/// own text fields do.
 pub(crate) fn deletion_motion_for(
     modifiers: keyboard::Modifiers,
     key: &keyboard::Key,
@@ -2069,14 +2069,14 @@ pub(crate) fn deletion_motion_for(
     let held = modifiers.difference(Modifiers::CAPS_LOCK);
     let (backward, ahead) = if macos {
         if held == Modifiers::ALT {
-            (Motion::WordLeft, Motion::WordRight)
+            (Motion::PreviousWord, Motion::NextWord)
         } else if held == Modifiers::LOGO {
             (Motion::Home, Motion::End)
         } else {
             return None;
         }
     } else if held == Modifiers::CTRL {
-        (Motion::WordLeft, Motion::WordRight)
+        (Motion::PreviousWord, Motion::NextWord)
     } else {
         return None;
     };
@@ -2084,26 +2084,27 @@ pub(crate) fn deletion_motion_for(
 }
 
 /// What Backspace or Delete does with the platform's word or line modifier in
-/// a focused text editor, whose text is `selected` or not; `None` for any
-/// other press.
+/// a focused text editor; `None` for any other press.
+///
+/// The returned `Delete*` binding checks the editor's live selection when
+/// applied, so an existing selection deletes only itself even when selection
+/// changed since the last `view()`.
 pub fn deletion_for<Message>(
     press: &cosmic::iced::widget::text_editor::KeyPress,
-    selected: bool,
+    _selected: bool,
     macos: bool,
 ) -> Option<cosmic::iced::widget::text_editor::Binding<Message>> {
-    use cosmic::iced::widget::text_editor::{Binding, Status};
+    use cosmic::iced::widget::text_editor::{Binding, Motion, Status};
     if !matches!(press.status, Status::Focused { .. }) {
         return None;
     }
     let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
-    let delete = match press.key {
-        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
-        _ => Binding::Backspace,
-    };
-    Some(if selected {
-        delete
-    } else {
-        Binding::Sequence(vec![Binding::Select(motion), delete])
+    Some(match motion {
+        Motion::PreviousWord => Binding::DeleteWordBackward,
+        Motion::NextWord => Binding::DeleteWordForward,
+        Motion::Home => Binding::DeleteLineBackward,
+        Motion::End => Binding::DeleteLineForward,
+        _ => return None,
     })
 }
 
