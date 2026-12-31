@@ -335,7 +335,10 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                 onPair = pair,
                 onSetUpByHand = { navigator.push(HandSetupRoute) },
                 onComputer = { navigator.push(ComputerRoute(it)) },
-                onLicenses = { navigator.push(LicensesRoute()) },
+                onLicenses = {
+                    val route = LicensesRoute()
+                    if (navigator.top != route) navigator.push(route)
+                },
             )
         }
         entry<LicensesRoute>(clazzContentKey = { "licenses/${it.library.orEmpty()}" }) { route ->
@@ -343,7 +346,10 @@ fun CagentsApp(lock: AppLock, app: AppViewModel = viewModel(), escape: EscapeKey
                 library = route.library,
                 snackbar = snackbar,
                 onBack = navigator::back,
-                onOpen = { navigator.push(LicensesRoute(it)) },
+                onOpen = {
+                    val next = LicensesRoute(it)
+                    if (navigator.top != next) navigator.push(next)
+                },
             )
         }
         entry<ComputerRoute>(clazzContentKey = { "computer/${it.computer}" }) { route ->
