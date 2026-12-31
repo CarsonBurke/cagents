@@ -1677,31 +1677,30 @@ notice a loss while nothing passes through the connection. The checkout's next
 build then takes the place once the host has heard nothing for three minutes.
 
 A build with `CAGENTS_BUILD_IDLE=queued` can wait: each build without it that
-comes up to two hours later still gets a slot first, and so does a merge
-train's (below) up to three hours later. One that comes later than that does
-not, so a build that can wait always gets its turn. Set it for what nobody is
-waiting for. The mark counts only while waiting for a slot. A build that has
-one takes the host's memory shares in turn like any other, and only its
-separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`, for a
-build in the background of every other, gives way in line in the same way. To move a waiting build up,
-stop it and run it again without the setting: it goes by when it first got in
-line.
+comes up to two hours later still gets a slot first, and so does a merge train's
+(below) up to three hours later, and a quick one up to four. One that comes
+later than that does not, so a build that can wait always gets its turn. Set it
+for what nobody is waiting for. The mark counts only while waiting for a slot. A
+build that has one takes the host's memory shares in turn like any other, and
+only its separate test phase runs at a lower priority. `CAGENTS_BUILD_IDLE=1`,
+for a build in the background of every other, gives way in line in the same way.
+To move a waiting build up, stop it and run it again without the setting: it
+goes by when it first got in line.
 
 A quick build goes ahead of longer ones that came up to two hours before it, and
-of none that has waited longer, so those always get their turn. Quick is a kind
-of command whose latest runs held their slots for less than five minutes, by the
-median of those among the last 400 leases, once there are five. On December 30
-these were mostly a single `clippy` or `build`, and the CLI lane's tests.
-`check:cli`, `check:host`, `check:ui` and `test:lib` without arguments were not:
-checking all targets and then the libraries held a slot for 25 minutes. To learn
-soon whether a change compiles, check one target, as in
-`mise run check:host -- --bin cagentsd`.
+of those that can wait that came up to four hours before it. It passes none that
+has waited longer, so those always get their turn. `check:cli`, `check:host` and
+`check:ui` without arguments are quick: on December 30 they held a slot for six
+minutes at the median. So is any other kind of command whose latest runs held
+theirs for less than five minutes, by the median of those among the last 400
+leases, once there are five: mostly a single `clippy` or `build`, and the CLI
+lane's tests.
 
 While it waits, a build says how many are ahead of it, and again every five
 minutes if that has changed, with why any that came after it went first:
 
 ```text
-cargo-gate: still waiting for a build slot on fw16 after 20 minutes, behind 12 other builds; went ahead of this one: 2 quick, as builds like it take less than 5 minutes, 1 back in the place it had
+cargo-gate: still waiting for a build slot on fw16 after 20 minutes, behind 12 other builds; went ahead of this one: 2 quick, which usually take a few minutes, 1 back in the place it had
 ```
 
 A lane that [`scripts/merge-train`](#testing-ready-pull-requests-together) runs
@@ -1798,8 +1797,9 @@ field still records only own-slot wait in seconds. A missing `queue_ms`
 value in older records means the duration is unknown. Requests cancelled
 before a grant are outside this population. `returned` in `leases.log` marks a
 build that took over the place in line of its checkout's earlier one; its
-`queue_ms` counts only its own wait. `train` marks a merge train's, `quick` a quick one,
-and `yields` one that let later builds go first.
+`queue_ms` counts only its own wait. `train` marks a merge train's, `quick` a
+quick one, and `yields` one that let later builds go first. The `kind` of the
+checks of a whole lane is `hold:checks`.
 
 For an offloaded `build`, `check`, `clippy` or `test` lease, and for a
 `cargo-gate exec --hold` or `test-lib` hold, `holds.log` can also carry

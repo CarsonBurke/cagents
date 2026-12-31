@@ -1837,6 +1837,37 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 101, result.stderr)
         self.assertNotIn(kept, result.stderr)
 
+    def test_a_lanes_checks_are_quick_and_keep_their_place_on_a_warning(self):
+        tools = self.gate.parent
+        for name in ("cargo-lane", "cargo_tests.py", "cargo_warnings.py"):
+            shutil.copy2(ROOT / "scripts" / name, tools / name)
+        with open(self.crate / "src/main.rs", "a") as main:
+            main.write("fn unused() {}\n")
+        kept = "takes its place"
+        # As `check:*` runs it without arguments.
+        result = self.scope.run([str(tools / "cargo-lane"), "--then", "check --bins", "check", "--all-targets"],
+                                cwd=self.crate, env=self.remote_env(), capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("1 warning from the workspace's crates", result.stderr)
+        self.assertIn(kept, result.stderr)
+        # As the development runner builds, whose later step failed.
+        result = self.gate_run("exec", "--hold", "sh", "-c", "cargo check && exit 1", "build-products",
+                               str(tools / "cargo-lane"), env=self.remote_env())
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertNotIn(kept, result.stderr)
+        log = self.host_home / ".cache/cagents-offload/crate/leases.log"
+        self.assertEqual([(lease["kind"], lease["quick"], lease["returned"])
+                          for lease in map(json.loads, log.read_text().splitlines())],
+                         [(offload.CHECKS, True, False), ("hold:cargo-lane", False, True)])
+
+    def test_only_one_build_takes_the_place_of_a_lost_hold(self):
+        lock = self.root / "lock"
+        lock.touch()
+        held = json.dumps({"host": "stand-in", "base": "base", "lock": str(lock), "since": 5})
+        builds = [offload.Offload("stand-in", None, {offload.HELD: held}) for _ in range(2)]
+        self.assertEqual([build.held("base") for build in builds], [None, None])
+        self.assertEqual([build.since for build in builds], [5, None])
+
     def test_a_held_exec_builds_all_its_cargo_commands_in_one_lease(self):
         log = self.root / "requests"
         env = self.remote_env() | {"STAND_IN_LOG": str(log)}
@@ -3983,13 +4014,14 @@ class RemoteRun(unittest.TestCase):
         ran = ("run_started_ns", 5), ("run_finished_ns", 9)
         for kind, events, kept in (
                 ("test:1:run", [("status", 101)], True),
-                ("hold:cargo-lane", [("status", 0)], True),  # its warnings failed it
+                (offload.CHECKS, [("status", 0)], True),  # its warnings failed it
+                ("hold:cargo-lane", [("status", 0)], False),  # the development runner's
                 ("hold:test-lib", [("status", 0), *ran, ("status", 101)], False),
                 ("test:1:run", [*ran, ("status", 101)], False),
                 ("hold:sh", [], False),  # no Cargo command ran
                 ("hold:sh", [("status", 0), ("status", 101)], True),
                 ("hold:sh", [("status", 0)], False),  # what failed came after its build
-                ("hold:cargo-lane", [("status", 0), ("status", 137)], False),  # killed, as for its memory
+                (offload.CHECKS, [("status", 0), ("status", 137)], False),  # killed, as for its memory
                 ("test:1", [("combined_ms", 5), ("status", 101)], False),  # documentation tests
                 ("run:1", [("status", 101)], False)):  # not known what ran
             with self.subTest(kind=kind, events=events), self.slots() as base:
@@ -4200,7 +4232,7 @@ class RemoteRun(unittest.TestCase):
             # Not the one that was there before.
             self.assertEqual(passed, ["back=1", "quick=1", "train=1"])
             self.assertEqual(offload.went_ahead(passed),
-                             "; went ahead of this one: 1 quick, as builds like it take less than 5 minutes, "
+                             "; went ahead of this one: 1 quick, which usually take a few minutes, "
                              "1 back in the place it had, 1 testing several pull requests at once")
             self.assertEqual(offload.went_ahead([]), "")
             for one in (before, mine, back, quick, train):
