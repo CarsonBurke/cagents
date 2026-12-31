@@ -2779,7 +2779,14 @@ pub(super) mod tests {
                     make_attempt(&mut app, card);
                 }
                 let out = app.chat_ui.attempt(card).expect("an attempt is out");
-                assert_eq!(out.intent, chat::Intent::RestoreExisting);
+                // Sending asks to join it at once. The message waits by the
+                // next, which may start the agent.
+                let asked = if number == 0 {
+                    chat::Intent::RestoreExisting
+                } else {
+                    chat::Intent::Restore
+                };
+                assert_eq!(out.intent, asked, "attempt {number}");
                 if arrives && number == 1 {
                     break;
                 }
@@ -2940,7 +2947,12 @@ pub(super) mod tests {
                 assert_eq!(runtime.send_refusal(false), None, "{case}");
                 let said = visible_text(&app, card);
                 let place = |text: &str| said.iter().position(|said| said == text);
-                assert!(place(stopped::JOIN_REFUSED).is_some(), "{case}: {said:?}");
+                // What was sent meanwhile is said to be kept behind it.
+                assert!(
+                    said.iter()
+                        .any(|said| said.starts_with(stopped::JOIN_REFUSED)),
+                    "{case}: {said:?}"
+                );
                 assert!(place("Retry").is_some(), "{case}: {said:?}");
                 assert!(place("Details").is_some(), "{case}: {said:?}");
                 let headline = format!("{} didn't connect", provider.label());
