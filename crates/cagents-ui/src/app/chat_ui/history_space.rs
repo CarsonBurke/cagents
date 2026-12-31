@@ -503,7 +503,8 @@ impl Runtime {
     /// The error the provider last reported about the chat, leaving out why
     /// earlier messages didn't come.
     pub(super) fn provider_error(&self) -> Option<&str> {
-        (self.snapshot.error.as_deref()).filter(|error| self.page_refusal.as_deref() != Some(*error))
+        (self.snapshot.error.as_deref())
+            .filter(|error| self.page_refusal.as_deref() != Some(*error))
     }
 
     /// The page whose space the reader sees, as the loaded window was last
