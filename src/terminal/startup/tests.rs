@@ -1537,6 +1537,10 @@ fn a_daemon_that_needs_a_newer_version_is_left_alone_for_a_while() {
     });
     assert!(matches!(left, Err(HostedTerminalStartError::NewerStore)));
     pause.launch(ended + NEWER_STORE_PAUSE, || Ok(())).unwrap();
+    pause.allow();
+    pause
+        .launch(ended + Duration::from_secs(2), || Ok(()))
+        .expect("a person asked");
 }
 
 /// Chats that come back together make one start between them, however often

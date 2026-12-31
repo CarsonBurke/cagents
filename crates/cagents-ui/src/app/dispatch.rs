@@ -2567,7 +2567,10 @@ impl Cagents {
             Message::BrowserView(card, action) => self.update_browser_view(card, action),
             #[cfg(target_os = "linux")]
             Message::BrowserDialog(card, action) => self.update_browser_dialog(card, action),
-            Message::RetryCard(card) => self.retry_card(card),
+            Message::RetryCard(card) => {
+                crate::terminal::allow_restore_start();
+                self.retry_card(card)
+            }
             Message::RelaunchFromEndedScreen(card) => self.relaunch_from_ended_screen(card),
             #[cfg(target_os = "linux")]
             Message::BrowserAddressChanged { card, value } => {

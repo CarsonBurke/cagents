@@ -907,7 +907,11 @@ impl Cagents {
         let joins = refused.is_some() && !unreached && self.card_never_attached(card);
         let joined_before = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if self.agent_outlives_daemon(card, &runtime.session));
-        let waited_for = self.reader_waits_for_agent(card);
+        // Where a message can't start the agent, it is given back at once.
+        let waited_for = self.reader_waits_for_agent(card)
+            && matches!(self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore);
         let mut restores = false;
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;

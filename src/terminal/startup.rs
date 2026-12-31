@@ -350,6 +350,10 @@ struct NewerStorePause(Mutex<Option<Instant>>);
 static NEWER_STORE: NewerStorePause = NewerStorePause(Mutex::new(None));
 
 impl NewerStorePause {
+    fn allow(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// What `launch` returns, unless a launch within [`NEWER_STORE_PAUSE`] of
     /// `now` already ended for that reason.
     fn launch<T>(
@@ -422,10 +426,12 @@ pub fn connect_ready_daemon_for_restore_at(
     Ok(ReadyDaemon { socket, client })
 }
 
-/// A person asked for a chat, so the next one brought back may start the daemon
-/// even right after a start that failed.
+/// A person pressed Retry or Reconnect, or sent a message: what an earlier start
+/// failed for may be over, so the next one is made afresh. Everything they do to
+/// bring a chat back calls this first.
 pub fn allow_restore_start() {
     RESTORE_START.allow();
+    NEWER_STORE.allow();
 }
 
 static RESTORE_START: RestoreStart = RestoreStart::new();

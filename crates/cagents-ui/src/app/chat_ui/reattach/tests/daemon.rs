@@ -418,6 +418,37 @@ fn saved_chats_share_one_start_of_their_daemon() {
     drop(app.update(Message::ChatUi(Action::Reconnect(target))));
     assert!(connect(&mut app, cards[0]).1.is_some());
     assert_eq!(starts(), 2);
+    drop(app.update(Message::RetryCard(cards[1])));
+    assert!(connect(&mut app, cards[1]).1.is_some());
+    assert_eq!(starts(), 3);
+}
+
+/// Where the window may only join, as for an agent the daemon manages, nothing
+/// starts one for a message. It comes back as soon as the chat is said not to
+/// run.
+#[test]
+fn a_message_comes_back_at_once_where_the_window_may_only_join() {
+    let mut app = test_app();
+    let card = live_chat_for_provider(&mut app, Provider::Claude, Some(THREAD));
+    let target = chat_runtime(&app, card).target;
+    app.chat_runtime_mut(target)
+        .unwrap()
+        .session
+        .native_continuity = chat::NativeContinuity::RetainedClaudeActor {
+        protocol: chat::NativeContinuity::RETAINED_ACTOR_PROTOCOL,
+    };
+    let agent = crate::app::channel_ui::close_tests::agent(&chat_runtime(&app, card).session);
+    app.workspace_model.agents.push(agent);
+    lose_quietly(&mut app, card, Instant::now());
+    make_attempt(&mut app, card);
+    write(&mut app, card, "Go on.");
+    submit(&mut app, card);
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+    refuse_as(&mut app, card, NOT_RUNNING);
+    assert!(attempt(&app, card).is_none());
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.composer.text().trim(), "Go on.");
+    assert!(!runtime.rejoin.follows() && !runtime.holds_until_connected());
 }
 
 /// A message sent while the window quietly reconnects asks for the agent, so
