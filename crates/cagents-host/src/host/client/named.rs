@@ -20,19 +20,19 @@ use crate::terminal_ipc::named::{
     ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
     ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
     DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
-    DevicePrompts, DevicePromptsReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
-    PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat,
-    RestartHostedChatReply, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
-    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
-    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
-    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
-    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
-    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
-    WorktreeCreation,
+    DevicePrompts, DevicePromptsReply, FindInTranscript, HostedChat, InterruptAgent,
+    LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
+    MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
+    ResolveExistingChat, RestartHostedChat, RestartHostedChatReply, RoutingUsage, SearchFiles,
+    SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
+    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
+    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
+    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
+    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
+    WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -384,6 +384,9 @@ fn dispatch(
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
         Some(SessionListingV2::CAPABILITY) => {
             agents::list_sessions_v2(host, client_id, frame, proof)
+        }
+        Some(FindInTranscript::CAPABILITY) => {
+            agents::find_in_transcript(host, client_id, frame, proof)
         }
         Some(UsageReport::CAPABILITY) => usage::report(host, client_id, frame, proof),
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),

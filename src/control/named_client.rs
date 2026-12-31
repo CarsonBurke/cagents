@@ -812,6 +812,26 @@ impl ControlClient {
         })
     }
 
+    /// The part of a conversation that `wanted` asks for; see
+    /// [`crate::terminal_ipc::named::FindInTranscript`]. `Ok(None)` from a
+    /// daemon that predates it, which is sent nothing.
+    pub fn find_in_transcript(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        wanted: crate::agent_execution::transcript::search::Wanted,
+    ) -> Result<Option<crate::agent_execution::transcript::search::Found>, ControlError> {
+        use crate::terminal_ipc::named::FindInTranscript;
+        if !self.supports(FindInTranscript::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let found = self.request_named_until(
+            FindInTranscript { authority, wanted },
+            Instant::now() + super::TRANSCRIPT_TIMEOUT,
+        )?;
+        Ok(found.map(|found| found.0))
+    }
+
     /// The sessions on the devices agents on the daemon's computer may use;
     /// see [`crate::device_trust::Sessions::Elsewhere`]. `Ok(None)` from a
     /// daemon that predates this read, which is sent nothing.
