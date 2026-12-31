@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
-use super::{BotOptions, CommandChoice, Definition, PromptScope, SessionMode, When, schedule};
+use super::{
+    BotOptions, CommandChoice, Definition, KeepsChat, PromptScope, SessionMode, When, schedule,
+};
 use crate::{
     agent::Provider,
     agent_execution::{Spec, Surface, Target},
@@ -112,6 +114,9 @@ struct Precheck {
 struct Reuse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle_minutes: Option<u32>,
+    /// Until the provider's cache of it expires, instead of `idle_minutes`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    until_cache_expires: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -366,8 +371,15 @@ impl Shared {
             effort: spec.reasoning_effort.clone(),
             permission_mode: spec.permission_mode.clone(),
             terminal: spec.surface == Surface::Terminal,
-            reuse_chat: (definition.session_mode == SessionMode::Reuse).then_some(Reuse {
-                idle_minutes: definition.reuse_minutes,
+            reuse_chat: match definition.keeps_chat() {
+                KeepsChat::Never => None,
+                KeepsChat::Always => Some((None, false)),
+                KeepsChat::Minutes(minutes) => Some((Some(minutes), false)),
+                KeepsChat::UntilCacheExpires => Some((None, true)),
+            }
+            .map(|(idle_minutes, until_cache_expires)| Reuse {
+                idle_minutes,
+                until_cache_expires,
             }),
         }
     }
@@ -379,7 +391,7 @@ impl Shared {
     pub fn definition(&self, target: Target) -> Definition {
         let project_agnostic = self.project.is_none();
         let mut triggers = self.triggers.iter().map(When::from);
-        Definition {
+        let mut definition = Definition {
             name: self.name.clone(),
             prompt: self.instructions.clone(),
             agent: Spec {
@@ -400,15 +412,8 @@ impl Shared {
                 reasoning_effort: self.effort.clone(),
             },
             when: triggers.next().expect("a file is read with its triggers"),
-            session_mode: if self.reuse_chat.is_some() {
-                SessionMode::Reuse
-            } else {
-                SessionMode::Fresh
-            },
-            reuse_minutes: self
-                .reuse_chat
-                .as_ref()
-                .and_then(|reuse| reuse.idle_minutes),
+            session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             account_chosen: false,
             command: None,
             precheck: self.precheck.as_ref().map(|precheck| super::Precheck {
@@ -423,7 +428,15 @@ impl Shared {
                 extra_triggers: triggers.collect(),
                 ..Default::default()
             },
-        }
+        };
+        definition.keep_chat(match &self.reuse_chat {
+            None => KeepsChat::Never,
+            Some(reuse) if reuse.until_cache_expires => KeepsChat::UntilCacheExpires,
+            Some(reuse) => reuse
+                .idle_minutes
+                .map_or(KeepsChat::Always, KeepsChat::Minutes),
+        });
+        definition
     }
 
     /// The choice of the saved `command` for it to follow, as it did where it
@@ -490,6 +503,13 @@ impl Shared {
             });
         }
         definition.validate()?;
+        if self
+            .reuse_chat
+            .as_ref()
+            .is_some_and(|reuse| reuse.until_cache_expires && reuse.idle_minutes.is_some())
+        {
+            return Err("it keeps its chat until the cache expires and for a time".into());
+        }
         let now = crate::chat::now_ms().unwrap_or_default();
         for schedule in definition.all_triggers().filter_map(When::schedule) {
             schedule::Compiled::new(schedule)?.next_after(now)?;

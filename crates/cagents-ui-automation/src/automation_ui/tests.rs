@@ -82,7 +82,7 @@ fn an_automation_on_the_steward_queue_edits_and_saves_as_one() {
     for (project, scope) in WATCHED {
         let (mut state, _) = editing(None, None);
         // Neither has a place in a run about one item in its own worktree.
-        state.update(Action::Keep(REUSE_TIMES.len()));
+        state.update(Action::Keep(REUSE_TIMES.len() + 1));
         state.update(Action::Precheck(true));
         start_only_on(&mut state, STEWARD_QUEUE);
         edit_first(&mut state, TriggerEdit::Scope(project));
@@ -154,7 +154,7 @@ fn what_was_written_in_an_automation_comes_back_with_its_form() {
         state.update(Action::Field(Field::Name, "Morning review".into()));
         edit_first(state, TriggerEdit::Schedule(3));
         edit_first(state, TriggerEdit::Weekday(4));
-        state.update(Action::Keep(REUSE_TIMES.len()));
+        state.update(Action::Keep(REUSE_TIMES.len() + 1));
     };
     let mut state = State::default();
     state.update(Action::New);
@@ -3710,7 +3710,7 @@ fn a_new_automation_shows_every_setting() {
         "Account",
         "Model",
         "Permissions",
-        "Keep the same chat for",
+        "Keep the same chat",
         "If it fails, the agent isn’t started.",
     ] {
         assert!(shows(&state, label), "{label}");
@@ -3722,7 +3722,7 @@ fn a_new_automation_shows_every_setting() {
     // No command decides whether one answers prompts.
     start_only_on(&mut state, PERMISSION_PROMPT);
     assert_eq!(chosen(&state, "Projects"), ["Fixture"]);
-    for label in ["Permissions", "Keep the same chat for"] {
+    for label in ["Permissions", "Keep the same chat"] {
         assert!(shows(&state, label), "{label}");
     }
     for label in [
@@ -3852,9 +3852,9 @@ fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
             .definition(&state.models, &[])
             .unwrap();
         assert_eq!(definition.name, "Permission reviewer");
-        definition.reuse_minutes
+        definition.keeps_chat()
     };
-    let default = Some(builtin::REVIEWER_REUSE_MINUTES);
+    let default = KeepsChat::UntilCacheExpires;
     // One from before built-ins had a reuse time takes the default.
     assert_eq!(restored(&mut state, 1, &|_| {}), default);
     // As does one switched to a fresh agent each run.
@@ -3867,12 +3867,70 @@ fn restoring_a_built_in_keeps_only_a_reuse_time_the_person_chose() {
     assert_eq!(
         restored(&mut state, 2, &|definition| definition.reuse_minutes =
             Some(5)),
-        Some(5)
+        KeepsChat::Minutes(5)
     );
     assert_eq!(
         restored(&mut state, 2, &|definition| definition.reuse_minutes = None),
-        None
+        KeepsChat::Always
     );
+    let half_an_hour = KeepsChat::Minutes(30);
+    assert_eq!(
+        restored(&mut state, 2, &|definition| definition
+            .keep_chat(half_an_hour)),
+        half_an_hour
+    );
+}
+
+#[test]
+fn a_new_bot_keeps_its_chat_until_the_cache_expires() {
+    let (mut state, _) = editing(None, None);
+    state.update(Action::CancelEdit);
+    state.update(Action::New);
+    let mut draft = state.draft.take().unwrap();
+    assert_eq!(draft.keep_choices()[0], KeepsChat::UntilCacheExpires);
+    draft.name = "Morning review".into();
+    draft.prompt = text_editor::Content::with_text("Read the failed checks.");
+    draft.target = Some(0);
+    let made = draft.definition(&state.models, &[]).unwrap();
+    assert_eq!(made.keeps_chat(), KeepsChat::UntilCacheExpires);
+    // What a version from before it goes by.
+    assert_eq!(made.session_mode, SessionMode::Reuse);
+    assert_eq!(made.reuse_minutes, Some(30));
+}
+
+/// Nobody changed a reviewer by opening it, however its record says it.
+#[test]
+fn a_reviewer_with_the_built_in_time_opens_with_the_cache_and_unchanged() {
+    let (mut state, existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    let mut reviewer = existing.clone();
+    reviewer.definition = builtin::default(
+        builtin::PERMISSION_REVIEWER,
+        existing.definition.agent.target.clone(),
+    )
+    .unwrap();
+    // Edited in another way.
+    reviewer.definition.prompt.push_str(" Never approve rm.");
+    assert_eq!(reviewer.definition.bot.until_cache_expires, None);
+    state.selected = Some(reviewer.clone());
+    state.update(Action::Edit);
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.keeps, KeepsChat::UntilCacheExpires);
+    assert!(!state.draft_dirty());
+    let sent = draft.definition(&state.models, &[]).unwrap();
+    assert!(sent.saved_as(&reviewer.definition));
+
+    let index = |state: &State, keeps| {
+        let choices = state.draft.as_ref().unwrap().keep_choices();
+        choices.iter().position(|choice| *choice == keeps).unwrap()
+    };
+    let half_an_hour = KeepsChat::Minutes(30);
+    state.update(Action::Keep(index(&state, half_an_hour)));
+    assert!(state.draft_dirty());
+    let sent = state.draft.as_ref().unwrap();
+    let sent = sent.definition(&state.models, &[]).unwrap();
+    assert_eq!(sent.keeps_chat(), half_an_hour);
+    assert!(sent.only_looks_unlike(&reviewer.definition));
 }
 
 #[test]
@@ -3890,18 +3948,20 @@ fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
     existing.definition.reuse_minutes = Some(45);
     state.selected = Some(existing.clone());
     state.update(Action::Edit);
-    let times = state.draft.as_ref().unwrap().reuse_times();
+    let choices = state.draft.as_ref().unwrap().keep_choices();
     assert_eq!(
-        times,
+        choices,
         [
-            Some(15),
-            Some(30),
-            Some(45),
-            Some(60),
-            Some(240),
-            Some(1440),
-            Some(10080),
-            None
+            KeepsChat::UntilCacheExpires,
+            KeepsChat::Minutes(15),
+            KeepsChat::Minutes(30),
+            KeepsChat::Minutes(45),
+            KeepsChat::Minutes(60),
+            KeepsChat::Minutes(240),
+            KeepsChat::Minutes(1440),
+            KeepsChat::Minutes(10080),
+            KeepsChat::Always,
+            KeepsChat::Never,
         ]
     );
     assert!(!state.draft_dirty());
@@ -3909,12 +3969,11 @@ fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
     // Choosing another keeps the saved one offered, to choose again.
     state.update(Action::Keep(2));
     assert!(state.draft_dirty());
-    assert_eq!(state.draft.as_ref().unwrap().reuse_times(), times);
+    assert_eq!(state.draft.as_ref().unwrap().keep_choices(), choices);
     state.update(Action::Keep(3));
     assert!(!state.draft_dirty());
-    state.update(Action::Keep(2));
-    // A fresh agent each run has no reuse time to save.
-    state.update(Action::Keep(0));
+    // A new chat each run has no reuse time to save.
+    state.update(Action::Keep(9));
     let draft = state.draft.as_ref().unwrap();
     assert_eq!(
         draft.definition(&state.models, &[]).unwrap().reuse_minutes,
@@ -3928,7 +3987,7 @@ fn a_reuse_time_is_offered_with_a_saved_one_and_saves_only_while_reusing() {
     else {
         panic!("the reuse time should save: {:?}", state.error);
     };
-    assert_eq!(definition.reuse_minutes, Some(30));
+    assert_eq!(definition.keeps_chat(), KeepsChat::Minutes(30));
     assert!(definition.same_execution_as(&existing.definition));
 }
 
@@ -9383,7 +9442,10 @@ fn restoring_a_built_in_keeps_a_folder_of_its_own() {
         .definition(&state.models, &[])
         .unwrap();
     assert_eq!(restored.name, "Permission reviewer");
-    assert_eq!(restored.bot, saved.definition.bot);
+    // Its chat is kept as the default says.
+    let mut own = saved.definition.bot.clone();
+    own.until_cache_expires = Some(true);
+    assert_eq!(restored.bot, own);
     assert_eq!(restored.agent.target, saved.definition.agent.target);
 }
 

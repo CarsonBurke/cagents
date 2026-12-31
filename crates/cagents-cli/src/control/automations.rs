@@ -3,7 +3,8 @@
 use super::*;
 use cagents::agent_execution::Surface;
 use cagents::automations::{
-    Automation, Definition, HistoryCursor, Request, Response, SessionMode, StartProblem, Visibility,
+    Automation, CACHE_FALLBACK_MINUTES, Definition, HistoryCursor, KeepsChat, Request, Response,
+    SessionMode, StartProblem, Visibility,
 };
 use cagents::hidden_text;
 use std::borrow::Cow;
@@ -1399,15 +1400,13 @@ fn read_new_definition(path: &Path) -> Result<Definition, AppError> {
     })
 }
 
-/// Has the agent of a new `definition` work in `here`, in a chat, and each run
-/// in a new one, as far as it says nothing else.
+/// Has the agent of a new `definition` work in `here`, in a chat its runs share
+/// until its cache expires, as far as it says nothing else.
 fn fill_in(definition: &mut Value, here: Option<&str>) {
     let Some(fields) = definition.as_object_mut() else {
         return;
     };
-    fields
-        .entry("session_mode")
-        .or_insert_with(|| json!(SessionMode::Fresh));
+    fill_in_chat(fields);
     let project_agnostic = fields
         .get("project_agnostic")
         .and_then(Value::as_bool)
@@ -1445,6 +1444,32 @@ fn fill_in(definition: &mut Value, here: Option<&str>) {
     }
 }
 
+/// Which chat its runs go to. Each item of the steward queue has one of its own.
+fn fill_in_chat(fields: &mut serde_json::Map<String, Value>) {
+    let steward = |trigger: &Value| trigger.get("steward_queue").is_some();
+    let takes_items = fields.contains_key("steward_queue")
+        || fields
+            .get("extra_triggers")
+            .and_then(Value::as_array)
+            .is_some_and(|extras| extras.iter().any(steward));
+    let reuses = json!(SessionMode::Reuse);
+    if !fields.contains_key("session_mode") {
+        if takes_items {
+            fields.insert("session_mode".into(), json!(SessionMode::Fresh));
+            return;
+        }
+        fields.insert("session_mode".into(), reuses.clone());
+        if !fields.contains_key("reuse_minutes") {
+            fields.entry("until_cache_expires").or_insert(json!(true));
+        }
+    }
+    if fields["session_mode"] == reuses && fields.get("until_cache_expires") == Some(&json!(true)) {
+        fields
+            .entry("reuse_minutes")
+            .or_insert(json!(CACHE_FALLBACK_MINUTES));
+    }
+}
+
 /// The automation definition in the file at `path`, with what `complete` fills
 /// in, refusing a field automations don't have: a misspelled `precheck` would
 /// otherwise be dropped and every occurrence would run without one.
@@ -1478,6 +1503,7 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
             "extra_triggers",
             "trigger_ids",
             "last_trigger_id",
+            "until_cache_expires",
         ] {
             if known.get(field).is_none() {
                 known[field] = Value::Null;
@@ -1506,6 +1532,16 @@ fn read_definition(path: &Path, complete: impl FnOnce(&mut Value)) -> Result<Def
         definition
             .validate()
             .map_err(|e| AppError::new("automation_definition", e))?;
+        if definition.bot.until_cache_expires == Some(true)
+            && definition.keeps_chat() != KeepsChat::UntilCacheExpires
+        {
+            return Err(AppError::new(
+                "automation_definition",
+                format!(
+                    "\"until_cache_expires\" goes with \"session_mode\": \"reuse\" and \"reuse_minutes\": {CACHE_FALLBACK_MINUTES}. For another time, leave it out"
+                ),
+            ));
+        }
         Ok(definition)
     };
     read().map_err(|error| in_definition(path, error))
@@ -2420,7 +2456,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_definition_works_here_in_new_chats_unless_it_says_otherwise() {
+    fn a_new_definition_works_here_in_one_chat_while_cached_unless_it_says_otherwise() {
         let mut written: Value =
             serde_json::from_str(&definition_in_help(&["automation", "propose"])).unwrap();
         let read = |written: &Value| -> Definition {
@@ -2438,7 +2474,31 @@ mod tests {
         let definition = read(&written);
         assert_eq!(folders(&definition), ("/here".into(), "/here".into()));
         assert_eq!(definition.agent.surface, Surface::Chat);
-        assert_eq!(definition.session_mode, SessionMode::Fresh);
+        assert_eq!(definition.keeps_chat(), KeepsChat::UntilCacheExpires);
+        for (said, keeps) in [
+            (json!({"reuse_minutes": 45}), KeepsChat::Minutes(45)),
+            (
+                json!({"session_mode": "reuse", "until_cache_expires": true}),
+                KeepsChat::UntilCacheExpires,
+            ),
+            (json!({"session_mode": "reuse"}), KeepsChat::Always),
+            (
+                json!({"session_mode": "reuse", "reuse_minutes": 30}),
+                KeepsChat::Minutes(30),
+            ),
+            (json!({"session_mode": "fresh"}), KeepsChat::Never),
+            (
+                json!({"extra_triggers": [
+                    {"steward_queue": {"scope": "project", "at_once": 1}}
+                ]}),
+                KeepsChat::Never,
+            ),
+        ] {
+            let mut written = written.clone();
+            let fields = written.as_object_mut().unwrap();
+            fields.extend(said.as_object().unwrap().clone());
+            assert_eq!(read(&written).keeps_chat(), keeps, "{said}");
+        }
 
         written["agent"]["surface"] = json!("Terminal");
         written["agent"]["target"] = json!({"repository": "/there"});
@@ -2489,9 +2549,19 @@ mod tests {
         whole["visibility"] = json!("headless");
         whole["builtin"] = Value::Null;
         whole["precheck"] = Value::Null;
-        let read = read(&whole).unwrap();
-        assert_eq!(read.reuse_minutes, Some(30));
-        assert_eq!(read.visibility, Some(Visibility::Headless));
+        let kept = read(&whole).unwrap();
+        assert_eq!(kept.reuse_minutes, Some(30));
+        assert_eq!(kept.visibility, Some(Visibility::Headless));
+
+        // Two ways of saying how long, of which one would be lost.
+        whole["until_cache_expires"] = json!(true);
+        whole["reuse_minutes"] = json!(45);
+        let error = read(&whole).unwrap_err();
+        assert!(
+            error.message.contains("For another time, leave it out"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]

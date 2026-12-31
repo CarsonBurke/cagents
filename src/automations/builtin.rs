@@ -12,7 +12,10 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{Definition, PromptScope, SessionMode, Visibility, When};
+use super::{
+    BotOptions, CACHE_FALLBACK_MINUTES, Definition, KeepsChat, PromptScope, SessionMode,
+    Visibility, When,
+};
 use crate::{
     agent::Provider,
     agent_execution::{self, permission::PortablePermission},
@@ -45,11 +48,6 @@ pub const KEYS: &[&str] = &[PERMISSION_REVIEWER, MERGED_WORKTREES];
 
 const REVIEWER_MODEL: &str = "gpt-6-luna";
 const REVIEWER_REASONING_EFFORT: &str = "low";
-/// How long the Permission reviewer's conversation takes the next prompts
-/// after its last answer, from version 2: long enough to keep a burst of
-/// prompts in one conversation, short enough that old prompts don't sway
-/// later decisions or cost more with each turn.
-pub const REVIEWER_REUSE_MINUTES: u32 = 30;
 
 /// The mode of a built-in that never stops to ask, since nobody would answer
 /// it, and only reads: the Merged worktree check's, and the Permission
@@ -192,9 +190,10 @@ pub fn default_at(key: &str, version: u32, target: agent_execution::Target) -> O
             // one conversation rather than one each. Version 1 kept it for
             // as long as it stayed open; version 2 starts over once it has
             // been idle a while, as the reviewer did before it was a
-            // built-in.
+            // built-in, which is once its cache expired since; see
+            // `keeps_chat_until_cache_expires`.
             session_mode: SessionMode::Reuse,
-            reuse_minutes: (version >= 2).then_some(REVIEWER_REUSE_MINUTES),
+            reuse_minutes: (version >= 2).then_some(CACHE_FALLBACK_MINUTES),
             account_chosen: false,
             command: None,
             precheck: None,
@@ -311,15 +310,11 @@ fn follow(definition: &Definition, mut upgraded: Definition) -> Option<Definitio
         upgraded.when = definition.when.clone();
         upgraded.bot = definition.bot.clone();
     }
+    let keeps = definition.keeps_chat();
     if upgraded.session_mode == SessionMode::Reuse
-        && chose_reuse_time(
-            reference,
-            definition.agent.target.clone(),
-            definition.session_mode == SessionMode::Reuse,
-            definition.reuse_minutes,
-        )
+        && chose_reuse_time(reference, definition.agent.target.clone(), keeps)
     {
-        upgraded.reuse_minutes = definition.reuse_minutes;
+        upgraded.keep_chat(keeps);
     }
     upgraded.validate().is_ok().then_some(upgraded)
 }
@@ -354,27 +349,39 @@ pub fn stays_on(saved: &Definition, definition: &Definition) -> bool {
         (reference.key == PERMISSION_REVIEWER && same_apart_from_triggers(&default, definition))
             .then_some(reference.version)
     };
+    // How long it keeps its chat changes nothing it may do.
+    let same_bot = BotOptions {
+        until_cache_expires: definition.bot.until_cache_expires,
+        ..saved.bot.clone()
+    } == definition.bot;
     matches!(at(saved), Some(1..=4))
         && at(definition) == Some(5)
         && saved.agent.account == definition.agent.account
         && saved.agent.target == definition.agent.target
         && saved.when == definition.when
-        && saved.bot == definition.bot
+        && same_bot
         && (unedited(saved) || saved.agent.permission_mode == definition.agent.permission_mode)
 }
 
-/// Whether a built-in at `reference` that reuses its agent (`reusing`) for
-/// `minutes` has a reuse time the person chose, rather than the one its
-/// version came with. A newer default keeps a chosen one.
+/// Whether a built-in at `reference` that reuses its agent as `keeps` says does
+/// so for a time the person chose, rather than the one its version came with. A
+/// newer default keeps a chosen one.
 pub fn chose_reuse_time(
     reference: &Reference,
     target: agent_execution::Target,
-    reusing: bool,
-    minutes: Option<u32>,
+    keeps: KeepsChat,
 ) -> bool {
-    reusing
+    keeps != KeepsChat::Never
         && default_at(&reference.key, reference.version, target)
-            .is_some_and(|came_with| came_with.reuse_minutes != minutes)
+            .is_some_and(|came_with| came_with.keeps_chat() != keeps)
+}
+
+/// Whether 30 minutes are the reuse time that a bot which began as `reference`
+/// came with, as the Permission reviewer did before it kept its chat until the
+/// cache expires. It does that now, also where the person edited the rest.
+pub fn keeps_chat_until_cache_expires(reference: Option<&Reference>) -> bool {
+    reference
+        .is_some_and(|reference| reference.key == PERMISSION_REVIEWER && reference.version >= 2)
 }
 
 /// Checks a definition that says it is a built-in: the key must be one
@@ -442,7 +449,7 @@ mod tests {
         let next = upgraded(&first).unwrap();
         // A folder of its own stays its own, and a pin stays.
         assert_eq!(next.bot, first.bot);
-        assert_eq!(next.reuse_minutes, Some(REVIEWER_REUSE_MINUTES));
+        assert_eq!(next.reuse_minutes, Some(CACHE_FALLBACK_MINUTES));
         assert_eq!(next.builtin.as_ref().unwrap().version, 5);
         assert_eq!(next.agent.account, first.agent.account);
         assert_eq!(next.visibility, first.visibility);
@@ -458,6 +465,17 @@ mod tests {
         let next = upgraded(&first).unwrap();
         assert_eq!(next.reuse_minutes, Some(5));
         assert!(unedited(&next));
+
+        // So are 30 minutes, though they are also what a default says that
+        // keeps its chat until the cache expires.
+        for version in 2..=5 {
+            let mut reviewer = default_at(PERMISSION_REVIEWER, version, target()).unwrap();
+            assert_eq!(reviewer.keeps_chat(), KeepsChat::UntilCacheExpires);
+            reviewer.keep_chat(KeepsChat::Minutes(30));
+            let next = upgraded(&reviewer).unwrap_or_else(|| reviewer.clone());
+            assert_eq!(next.keeps_chat(), KeepsChat::Minutes(30));
+            assert!(version == 5 || stays_on(&reviewer, &next));
+        }
     }
 
     #[test]
@@ -557,7 +575,7 @@ mod tests {
             assert_eq!(next.when, changed.when);
             assert_eq!(next.bot, changed.bot);
             assert_eq!(next.prompt, later.prompt);
-            assert_eq!(next.reuse_minutes, Some(REVIEWER_REUSE_MINUTES));
+            assert_eq!(next.reuse_minutes, Some(CACHE_FALLBACK_MINUTES));
 
             // Its instructions are the person's as soon as they change them.
             let mut told = changed;

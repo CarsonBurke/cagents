@@ -35,8 +35,8 @@ pub(super) fn migrate_history(tx: &Transaction<'_>) -> Result<(), String> {
 use crate::automations::LifecycleCause;
 use crate::automations::{
     AccountReason, Automation, CommandChoice, Definition, Firing, FiringState, HistoryCursor,
-    HistoryPage, MAX_HISTORY_PAGE, Occurrence, RunAccount, SUBAGENTS_AT_WORK, SessionMode,
-    StartProblem, Summary, Trigger, TriggerId, Visibility, WAITED_FOR_ANSWER, When,
+    HistoryPage, KeepsChat, MAX_HISTORY_PAGE, Occurrence, RunAccount, SUBAGENTS_AT_WORK,
+    SessionMode, StartProblem, Summary, Trigger, TriggerId, Visibility, WAITED_FOR_ANSWER, When,
     schedule::Compiled,
 };
 use crate::host::automations::target::Identity as TargetIdentity;
@@ -675,6 +675,16 @@ fn automation_removed(
         |row| row.get(0),
     )
     .map_err(|error| error.to_string())
+}
+
+/// What the provider of a chat an automation keeps last did there, as far as it
+/// is known.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LiveChat {
+    /// When the provider's cache of it expires.
+    pub(crate) cache_expires_at: Option<u64>,
+    /// Whether the provider would soon compact it.
+    pub(crate) nearly_full: bool,
 }
 
 fn ensure_automation_pane(
@@ -2132,10 +2142,13 @@ impl Registry {
     /// its last run is unfinished or ended uncertainly: those aren't idle.
     /// One whose records can't be read is left out too, so it doesn't hold
     /// up the others.
+    ///
+    /// `live` says of a chat what its provider last did.
     pub(crate) fn expired_reuse_agents(
         &self,
         only: Option<Uuid>,
         now_ms: u64,
+        live: &dyn Fn(crate::model::TerminalId) -> LiveChat,
     ) -> Result<(Vec<(Uuid, crate::agent_execution::Run)>, Option<u64>), String> {
         let mut query = self
             .db
@@ -2157,7 +2170,7 @@ impl Registry {
             .map_err(|error| error.to_string())?;
         let (mut expired, mut next) = (Vec::new(), None::<u64>);
         for record in records {
-            let Ok(Some((automation, run, expires))) = self.reuse_expiry(&record) else {
+            let Ok(Some((automation, run, expires))) = self.reuse_expiry(&record, live) else {
                 continue;
             };
             if expires <= now_ms {
@@ -2175,6 +2188,7 @@ impl Registry {
     fn reuse_expiry(
         &self,
         record: &str,
+        live: &dyn Fn(crate::model::TerminalId) -> LiveChat,
     ) -> Result<Option<(Uuid, crate::agent_execution::Run, u64)>, String> {
         use crate::agent_execution::State;
         let automation: Automation = decode(record)?;
@@ -2208,7 +2222,18 @@ impl Registry {
             return Ok(None);
         };
         let last = used.map_or(finished, |used| used.max(finished));
-        let expires = last.saturating_add(u64::from(minutes) * 60_000);
+        let mut expires = last.saturating_add(u64::from(minutes) * 60_000);
+        if automation.definition.keeps_chat() == KeepsChat::UntilCacheExpires
+            && let Some(crate::agent_execution::HostedSession::Chat(chat)) = &kept.session
+        {
+            let live = live(chat.id);
+            if used.is_none() && live.nearly_full {
+                return Ok(Some((automation.id, run, 0)));
+            }
+            if let Some(expiry) = live.cache_expires_at {
+                expires = expiry.max(last);
+            }
+        }
         Ok(Some((automation.id, run, expires)))
     }
 
@@ -2972,6 +2997,7 @@ impl Registry {
         definition.visibility = definition.visibility.or(automation.definition.visibility);
         definition.settle_account(Some(&automation.definition));
         definition.settle_triggers(Some(&automation.definition));
+        definition.settle_chat(Some(&automation.definition));
         settle_question(&tx, &mut definition, Some(&automation.definition));
         fill_in_command(&tx, &mut definition, Some(&automation.definition))?;
         // What only looks different runs nothing, so it needs no open project.
@@ -3586,6 +3612,7 @@ pub(super) fn create_automation_with_id(
     definition.validate()?;
     crate::automations::builtin::check(&definition)?;
     definition.settle_triggers(None);
+    definition.settle_chat(None);
     settle_question(tx, &mut definition, None);
     fill_in_command(tx, &mut definition, None)?;
     definition.visibility.get_or_insert(Visibility::Headfull);

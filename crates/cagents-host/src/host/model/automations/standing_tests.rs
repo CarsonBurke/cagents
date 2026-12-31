@@ -78,7 +78,9 @@ fn answer(registry: &mut Registry, accepted: &Accepted, with: bool, now: u64) {
 /// Ends the chats that have waited long enough, as the broker does before each
 /// run. Whether there was one.
 fn retire(registry: &mut Registry) -> bool {
-    let (expired, _) = registry.expired_reuse_agents(None, 0).unwrap();
+    let (expired, _) = registry
+        .expired_reuse_agents(None, 0, &|_| LiveChat::default())
+        .unwrap();
     for (automation, run) in &expired {
         registry
             .release_expired_reuse(*automation, run.agent)
@@ -264,7 +266,9 @@ fn an_edit_leaves_a_chat_that_could_not_be_ended() {
     answer(&mut registry, &first, true, 205);
 
     edit(&mut registry, automation.id, "Refuse every push", 300);
-    let (expired, _) = registry.expired_reuse_agents(None, 0).unwrap();
+    let (expired, _) = registry
+        .expired_reuse_agents(None, 0, &|_| LiveChat::default())
+        .unwrap();
     assert_eq!(expired.len(), 1, "it is to be ended first");
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);
@@ -282,7 +286,9 @@ fn an_edit_to_rules_too_long_for_a_launch_starts_a_chat() {
 
     let long = "Refuse. ".repeat(instructions::MAX_BYTES / 8 + 2);
     edit(&mut registry, automation.id, &long, 300);
-    let (expired, _) = registry.expired_reuse_agents(None, 0).unwrap();
+    let (expired, _) = registry
+        .expired_reuse_agents(None, 0, &|_| LiveChat::default())
+        .unwrap();
     assert_eq!(expired.len(), 1, "it is to be ended first");
     let next = claim(&mut registry, automation.id, 400);
     assert_ne!(next.agent.id, first.agent.id);

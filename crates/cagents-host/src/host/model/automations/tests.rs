@@ -3662,7 +3662,9 @@ fn a_reused_agent_expires_once_idle_for_its_automations_reuse_time() {
     let late = u64::MAX / 2;
     // Its run is still being released, so it isn't idle yet.
     assert_eq!(
-        registry.expired_reuse_agents(None, late).unwrap(),
+        registry
+            .expired_reuse_agents(None, late, &|_| LiveChat::default())
+            .unwrap(),
         (vec![], None)
     );
     registry
@@ -3671,18 +3673,20 @@ fn a_reused_agent_expires_once_idle_for_its_automations_reuse_time() {
     let run = registry.latest_agent_run(agent.id).unwrap();
     let expires = run.finished_ms.unwrap() + 60_000;
     assert_eq!(
-        registry.expired_reuse_agents(None, expires - 1).unwrap(),
+        registry
+            .expired_reuse_agents(None, expires - 1, &|_| LiveChat::default())
+            .unwrap(),
         (vec![], Some(expires))
     );
     assert_eq!(
         registry
-            .expired_reuse_agents(Some(automation.id), expires)
+            .expired_reuse_agents(Some(automation.id), expires, &|_| LiveChat::default())
             .unwrap(),
         (vec![(automation.id, run)], None)
     );
     assert_eq!(
         registry
-            .expired_reuse_agents(Some(Uuid::new_v4()), expires)
+            .expired_reuse_agents(Some(Uuid::new_v4()), expires, &|_| LiveChat::default())
             .unwrap(),
         (vec![], None)
     );
@@ -3698,7 +3702,9 @@ fn a_reused_agent_expires_once_idle_for_its_automations_reuse_time() {
     assert_eq!(edited.reuse_agent, Some(agent.id));
     assert_eq!(edited.execution_revision, current.execution_revision);
     assert_eq!(
-        registry.expired_reuse_agents(None, late).unwrap(),
+        registry
+            .expired_reuse_agents(None, late, &|_| LiveChat::default())
+            .unwrap(),
         (vec![], None)
     );
 
@@ -3709,14 +3715,202 @@ fn a_reused_agent_expires_once_idle_for_its_automations_reuse_time() {
         .edit_automation(edited.id, edited.revision, limited, 310, test_identity())
         .unwrap();
     assert_eq!(
-        registry.expired_reuse_agents(None, late).unwrap().0.len(),
+        registry
+            .expired_reuse_agents(None, late, &|_| LiveChat::default())
+            .unwrap()
+            .0
+            .len(),
         1
     );
     registry.close_agent(&agent.origin, agent.id).unwrap();
     assert_eq!(
-        registry.expired_reuse_agents(None, late).unwrap(),
+        registry
+            .expired_reuse_agents(None, late, &|_| LiveChat::default())
+            .unwrap(),
         (vec![], None)
     );
+}
+
+/// What its provider says of the chat decides, and 30 minutes where it says
+/// nothing.
+#[test]
+fn a_chat_kept_until_its_cache_expires_goes_with_the_cache_or_once_nearly_full() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.keep_chat(KeepsChat::UntilCacheExpires);
+    let (automation, firing, agent) = completed_run(&mut registry, definition);
+    registry
+        .finish_automation_release(firing.id, &agent, 230)
+        .unwrap();
+    let Some(crate::agent_execution::HostedSession::Chat(chat)) = &agent.session else {
+        panic!("it has a chat");
+    };
+    let chat = chat.id;
+    let run = registry.latest_agent_run(agent.id).unwrap();
+    let finished = run.finished_ms.unwrap();
+    let at = |registry: &Registry, now, live: LiveChat| {
+        registry
+            .expired_reuse_agents(None, now, &|asked| {
+                assert_eq!(asked, chat);
+                live
+            })
+            .unwrap()
+    };
+    let expired = (vec![(automation.id, run.clone())], None);
+
+    let unknown = LiveChat::default();
+    let fallback = finished + 30 * 60_000;
+    assert_eq!(
+        at(&registry, fallback - 1, unknown),
+        (vec![], Some(fallback))
+    );
+    assert_eq!(at(&registry, fallback, unknown), expired);
+
+    // Sooner than that or later, as the provider keeps it.
+    for ttl in [5 * 60_000, 60 * 60_000] {
+        let cached = LiveChat {
+            cache_expires_at: Some(finished + ttl),
+            nearly_full: false,
+        };
+        assert_eq!(
+            at(&registry, finished + ttl - 1, cached),
+            (vec![], Some(finished + ttl))
+        );
+        assert_eq!(at(&registry, finished + ttl, cached), expired);
+    }
+    let full = LiveChat {
+        cache_expires_at: Some(finished + 60 * 60_000),
+        nearly_full: true,
+    };
+    assert_eq!(at(&registry, finished, full), expired);
+
+    // A time the person chose goes by nothing else, not even the same 30
+    // minutes.
+    for minutes in [30, 45] {
+        let current = registry.automation(automation.id).unwrap();
+        let mut chosen = current.definition.clone();
+        chosen.keep_chat(KeepsChat::Minutes(minutes));
+        let edited = registry
+            .edit_automation(current.id, current.revision, chosen, 300, test_identity())
+            .unwrap();
+        assert_eq!(edited.definition.keeps_chat(), KeepsChat::Minutes(minutes));
+        assert_eq!(edited.reuse_agent, Some(agent.id));
+        assert_eq!(edited.execution_revision, automation.execution_revision);
+        let expires = finished + u64::from(minutes) * 60_000;
+        assert_eq!(
+            registry
+                .expired_reuse_agents(None, finished, &|_| full)
+                .unwrap(),
+            (vec![], Some(expires))
+        );
+    }
+}
+
+/// An edit from a window of 0.2.25, which knows only the minutes.
+#[test]
+fn an_edit_that_says_only_minutes_keeps_a_chat_until_its_cache_expires() {
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.keep_chat(KeepsChat::UntilCacheExpires);
+    let saved = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let mut edit = |change: &dyn Fn(&mut Definition)| {
+        let current = registry.automation(saved.id).unwrap();
+        let mut json = serde_json::to_value(&current.definition).unwrap();
+        json.as_object_mut().unwrap().remove("until_cache_expires");
+        let mut sent: Definition = serde_json::from_value(json).unwrap();
+        change(&mut sent);
+        registry
+            .edit_automation(current.id, current.revision, sent, 300, test_identity())
+            .unwrap()
+            .definition
+            .keeps_chat()
+    };
+    assert_eq!(edit(&|_| ()), KeepsChat::UntilCacheExpires);
+    assert_eq!(
+        edit(&|sent| sent.prompt.push_str(" Twice.")),
+        KeepsChat::UntilCacheExpires
+    );
+    assert_eq!(
+        edit(&|sent| sent.reuse_minutes = Some(60)),
+        KeepsChat::Minutes(60)
+    );
+    assert_eq!(
+        edit(&|sent| sent.reuse_minutes = Some(30)),
+        KeepsChat::Minutes(30)
+    );
+    assert_eq!(edit(&|_| ()), KeepsChat::Minutes(30));
+    assert_eq!(edit(&|sent| sent.reuse_minutes = None), KeepsChat::Always);
+}
+
+/// However often its cache expires, a bot shows its latest chat alone.
+#[test]
+fn a_chat_that_expired_gives_its_pane_to_the_next_ones() {
+    use crate::model::CardId;
+    let (mut registry, _directory, mut definition) = fixture();
+    definition.visibility = Some(Visibility::Headfull);
+    definition.keep_chat(KeepsChat::UntilCacheExpires);
+    let automation = registry
+        .create_automation(definition, 100, test_identity())
+        .unwrap();
+    let mut chats = Vec::new();
+    for index in 0..12_u64 {
+        let now = 1_000 * (index + 1);
+        let accepted = registry
+            .claim_automation(
+                automation.id,
+                automation.execution_revision,
+                None,
+                crate::automations::Trigger::Manual {
+                    request: Uuid::new_v4(),
+                },
+                None,
+                true,
+                None,
+                now,
+            )
+            .unwrap()
+            .accepted
+            .unwrap();
+        let agent = if chats.contains(&accepted.agent.id) {
+            accepted.agent.clone()
+        } else {
+            chats.push(accepted.agent.id);
+            bind_fixture_agent(&mut registry, &accepted.agent)
+        };
+        registry
+            .publish_automation_dispatch(agent.id, accepted.run.id)
+            .unwrap();
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        let view = registry.pane_view(card).unwrap().unwrap();
+        assert_eq!(
+            view.panes.iter().map(|pane| pane.id).collect::<Vec<_>>(),
+            [card],
+            "after run {index}"
+        );
+        let firing = finish_run(&mut registry, &accepted.run, now + 5);
+        registry
+            .finish_automation_release(firing.id, &agent, now + 20)
+            .unwrap();
+        // Two runs, then its cache expires before the third.
+        if index % 2 == 1 {
+            let (expired, _) = registry
+                .expired_reuse_agents(None, now + 500, &|_| LiveChat {
+                    cache_expires_at: Some(now + 500),
+                    nearly_full: false,
+                })
+                .unwrap();
+            assert_eq!(expired.len(), 1);
+            registry
+                .stop_agent_process(agent.session.as_ref().unwrap(), now + 501)
+                .unwrap();
+            registry
+                .release_expired_reuse(automation.id, agent.id)
+                .unwrap();
+            // It can still be read until then.
+            assert!(registry.pane_view(card).unwrap().is_some());
+        }
+    }
+    assert_eq!(chats.len(), 6);
 }
 
 #[test]

@@ -6,7 +6,9 @@ use uuid::Uuid;
 
 use crate::{
     automations::{Automation, Definition, StartProblem},
-    host::{agent_execution, model::Registry, state::SharedHost},
+    host::{
+        agent_execution, chat::capacity::provider_retirement, model::Registry, state::SharedHost,
+    },
 };
 
 use super::{schedule::Compiled, target};
@@ -780,7 +782,8 @@ pub(in crate::host) struct ReuseRetirement {
 }
 
 /// Stops the idle agents automations keep for their next run once they
-/// have waited longer than their automation's reuse time, as a fresh run's
+/// have waited longer than their automation's reuse time, or their provider's
+/// cache of the chat has expired where that is what it goes by, as a fresh run's
 /// agent is stopped, so that next run starts a new conversation. A chat that a
 /// person used becomes theirs instead, once nothing is under way there. `only`
 /// narrows it to one automation. The caller holds shared control admission.
@@ -794,7 +797,9 @@ pub(in crate::host) fn retire_expired_reuse(
     let (expired, next) = registry
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .expired_reuse_agents(only, now_ms)?;
+        .expired_reuse_agents(only, now_ms, &|chat| {
+            provider_retirement::live_chat(&host.lock().unwrap_or_else(|p| p.into_inner()), chat)
+        })?;
     let mut done = ReuseRetirement {
         next,
         ..Default::default()

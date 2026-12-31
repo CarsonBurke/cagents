@@ -2610,7 +2610,7 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
     {
         return;
     }
-    use crate::host::automations::service;
+    use crate::{automations::CACHE_FALLBACK_MINUTES, host::automations::service};
     let (host, request, _) = fixture();
     let Destination::New(spec) = request.destination.clone() else {
         unreachable!()
@@ -2626,10 +2626,13 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
                 timezone: "UTC".into(),
             }),
             builtin: None,
-            bot: Default::default(),
+            bot: crate::automations::BotOptions {
+                until_cache_expires: Some(true),
+                ..Default::default()
+            },
             visibility: None,
             session_mode: crate::automations::SessionMode::Reuse,
-            reuse_minutes: Some(1),
+            reuse_minutes: Some(CACHE_FALLBACK_MINUTES),
             account_chosen: false,
             command: None,
             precheck: None,
@@ -2672,7 +2675,8 @@ fn a_reused_agent_idle_past_its_reuse_time_stops_and_the_next_run_starts_anew() 
             .reuse_agent
     };
     assert_eq!(reused(), Some(first.agent));
-    let expires = first.finished_ms.unwrap() + 60_000;
+    // Its provider says nothing of its cache.
+    let expires = first.finished_ms.unwrap() + u64::from(CACHE_FALLBACK_MINUTES) * 60_000;
 
     let early =
         service::retire_expired_reuse(&host, &registry(&host).unwrap(), None, expires - 1).unwrap();

@@ -99,6 +99,13 @@ pub struct BotOptions {
     /// more: another one never gets it.
     #[serde(default, skip_serializing_if = "is_no_trigger")]
     pub last_trigger_id: TriggerId,
+    /// With [`CACHE_FALLBACK_MINUTES`] as [`Definition::reuse_minutes`],
+    /// whether they stand for [`KeepsChat::UntilCacheExpires`] or are a time
+    /// someone chose. A reader from before this keeps the chat for those
+    /// minutes. A writer that says nothing, as one from then, leaves it as it
+    /// was: the daemon [settles it](Definition::settle_chat) as it saves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_cache_expires: Option<bool>,
 }
 
 /// Names one trigger of a bot, for as long as it has it: what a trigger keeps,
@@ -111,7 +118,8 @@ fn is_no_trigger(id: &TriggerId) -> bool {
 }
 
 impl BotOptions {
-    /// Whether it has none of these options. Which trigger is which isn't one.
+    /// Whether it has none of these options. Which trigger is which isn't one,
+    /// and neither is what its reuse time stands for.
     pub fn is_default(&self) -> bool {
         !self.pinned && !self.project_agnostic && self.extra_triggers.is_empty()
     }
@@ -140,6 +148,52 @@ pub const SUBAGENTS_AT_WORK: &str =
 pub const MISFIRE_GRACE_MS: u64 = 15 * 60 * 1000;
 /// The longest [`Definition::reuse_minutes`]: thirty days.
 pub const MAX_REUSE_MINUTES: u32 = 30 * 24 * 60;
+/// How long a bot that keeps its chat [until its cache
+/// expires](KeepsChat::UntilCacheExpires) keeps one whose provider says nothing
+/// of its cache.
+pub const CACHE_FALLBACK_MINUTES: u32 = 30;
+
+/// Which runs of a bot go on in the chat of the last one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeepsChat {
+    /// None: each starts a new one.
+    Never,
+    /// Those that start while the provider still has the chat cached, so that
+    /// going on costs less than starting over, and before it is so long that
+    /// the provider would compact it.
+    #[default]
+    UntilCacheExpires,
+    /// Those that start within this many minutes of the last one's end.
+    Minutes(u32),
+    /// All, for as long as it stays open.
+    Always,
+}
+
+impl KeepsChat {
+    /// What a mode and a reuse time say, `until_cache_expires` being whether
+    /// [`CACHE_FALLBACK_MINUTES`] stand for that.
+    pub fn new(mode: SessionMode, minutes: Option<u32>, until_cache_expires: bool) -> Self {
+        match (mode, minutes) {
+            (SessionMode::Fresh, _) => Self::Never,
+            (SessionMode::Reuse, None) => Self::Always,
+            (SessionMode::Reuse, Some(CACHE_FALLBACK_MINUTES)) if until_cache_expires => {
+                Self::UntilCacheExpires
+            }
+            (SessionMode::Reuse, Some(minutes)) => Self::Minutes(minutes),
+        }
+    }
+
+    /// The mode and the reuse time that say this to a version from before
+    /// [`Self::UntilCacheExpires`] too.
+    pub fn mode_and_minutes(self) -> (SessionMode, Option<u32>) {
+        match self {
+            Self::Never => (SessionMode::Fresh, None),
+            Self::Always => (SessionMode::Reuse, None),
+            Self::UntilCacheExpires => (SessionMode::Reuse, Some(CACHE_FALLBACK_MINUTES)),
+            Self::Minutes(minutes) => (SessionMode::Reuse, Some(minutes)),
+        }
+    }
+}
 
 /// Active schedule management requires user authority. Hosted conversations
 /// may inspect their own project and prepare immutable requests for approval.
@@ -1226,6 +1280,9 @@ pub struct UnsentAutomation {
     pub visibility: Visibility,
     pub reuse: bool,
     pub reuse_minutes: Option<u32>,
+    /// As [`BotOptions::until_cache_expires`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_cache_expires: Option<bool>,
     /// Whether a command decides if it runs, which, and for how long at most.
     pub precheck: bool,
     pub shell: String,
@@ -1649,14 +1706,63 @@ impl Definition {
         self.bot.project_agnostic
     }
 
+    /// Which of its runs go on in the last one's chat.
+    pub fn keeps_chat(&self) -> KeepsChat {
+        KeepsChat::new(
+            self.session_mode,
+            self.reuse_minutes,
+            self.bot
+                .until_cache_expires
+                .unwrap_or_else(|| builtin::keeps_chat_until_cache_expires(self.builtin.as_ref())),
+        )
+    }
+
+    pub fn keep_chat(&mut self, keeps: KeepsChat) {
+        (self.session_mode, self.reuse_minutes) = keeps.mode_and_minutes();
+        // Only those minutes need telling which of the two they are.
+        self.bot.until_cache_expires = (self.reuse_minutes == Some(CACHE_FALLBACK_MINUTES))
+            .then_some(keeps == KeepsChat::UntilCacheExpires);
+    }
+
+    /// Settles, as this is saved in place of `saved`, what its reuse time
+    /// stands for. A writer that says nothing of it changed it only if it
+    /// changed the time, and not where that came with another version of a
+    /// built-in.
+    pub fn settle_chat(&mut self, saved: Option<&Self>) {
+        let Some(minutes) = self.reuse_minutes else {
+            self.bot.until_cache_expires = None;
+            return;
+        };
+        if minutes != CACHE_FALLBACK_MINUTES {
+            self.bot.until_cache_expires = None;
+        } else if let Some(saved) = saved {
+            if self.bot.until_cache_expires.is_none() {
+                self.bot.until_cache_expires = if self.session_mode == saved.session_mode
+                    && self.reuse_minutes == saved.reuse_minutes
+                {
+                    saved.bot.until_cache_expires
+                } else if self.builtin == saved.builtin {
+                    Some(false)
+                } else {
+                    None
+                };
+            } else if self.keeps_chat() == saved.keeps_chat() {
+                self.bot.until_cache_expires = saved.bot.until_cache_expires;
+            }
+        }
+    }
+
     /// Which chat each run goes to, as whoever approves it reads.
     pub fn each_run(&self) -> String {
-        match (self.session_mode, self.reuse_minutes) {
-            (SessionMode::Fresh, _) => "Starts a new chat".into(),
-            (SessionMode::Reuse, None) => "Continues the same chat".into(),
-            (SessionMode::Reuse, minutes) => format!(
+        match self.keeps_chat() {
+            KeepsChat::Never => "Starts a new chat".into(),
+            KeepsChat::Always => "Continues the same chat".into(),
+            KeepsChat::UntilCacheExpires => {
+                "Continues the same chat, starting a new one once its cache expires".into()
+            }
+            KeepsChat::Minutes(minutes) => format!(
                 "Continues the same chat, starting a new one after {} idle",
-                reuse_time_label(minutes)
+                reuse_time_label(Some(minutes))
             ),
         }
     }
@@ -1721,12 +1827,14 @@ impl Definition {
 
     /// Whether `saved` is what the daemon kept of this one: it fills in what
     /// a saved command is called and says, a daemon-assigned project-agnostic
-    /// bot workspace, which trigger is which, and a visibility left out.
+    /// bot workspace, which trigger is which, what its reuse time stands for,
+    /// and a visibility left out.
     pub fn saved_as(&self, saved: &Self) -> bool {
         let mut kept = self.clone();
         kept.visibility = kept.visibility.or(saved.visibility);
         kept.bot.trigger_ids = saved.bot.trigger_ids.clone();
         kept.bot.last_trigger_id = saved.bot.last_trigger_id;
+        kept.settle_chat(Some(saved));
         if self.bot.project_agnostic
             && saved.bot.project_agnostic
             && self.agent.target.directory.as_os_str().is_empty()
@@ -2871,6 +2979,60 @@ mod tests {
             serde_json::from_value::<Definition>(saved).unwrap(),
             definition
         );
+    }
+
+    /// 0.2.25 and before read only the mode and the minutes, and a record or a
+    /// message of theirs has nothing else.
+    #[test]
+    fn a_chat_kept_until_its_cache_expires_is_one_kept_30_minutes_to_an_older_version() {
+        let target = agent_execution::Target {
+            repository: "/repo".into(),
+            directory: "/repo".into(),
+            placement: None,
+        };
+        let reviewer = builtin::default(builtin::PERMISSION_REVIEWER, target).unwrap();
+        let mut bot = reviewer.clone();
+        bot.builtin = None;
+        for (keeps, mode, minutes, until) in [
+            (KeepsChat::UntilCacheExpires, "reuse", Some(30), Some(true)),
+            (KeepsChat::Minutes(30), "reuse", Some(30), Some(false)),
+            (KeepsChat::Minutes(45), "reuse", Some(45), None),
+            (KeepsChat::Always, "reuse", None, None),
+            (KeepsChat::Never, "fresh", None, None),
+        ] {
+            bot.keep_chat(keeps);
+            assert_eq!(bot.keeps_chat(), keeps);
+            bot.validate().unwrap();
+            let mut json = serde_json::to_value(&bot).unwrap();
+            assert_eq!(json["session_mode"], mode);
+            let said = |field: &str| json.get(field).cloned().unwrap_or_default();
+            assert_eq!(said("reuse_minutes"), serde_json::json!(minutes));
+            assert_eq!(said("until_cache_expires"), serde_json::json!(until));
+            let read: Definition = serde_json::from_value(json.clone()).unwrap();
+            assert_eq!(read, bot);
+
+            // Sent back by one of them, it is as it was.
+            json.as_object_mut().unwrap().remove("until_cache_expires");
+            let mut sent: Definition = serde_json::from_value(json).unwrap();
+            assert!(sent.saved_as(&bot));
+            sent.settle_chat(Some(&bot));
+            assert_eq!(sent, bot);
+        }
+
+        // What it says of another time than it goes with means nothing, as
+        // after someone chose one there.
+        bot.keep_chat(KeepsChat::UntilCacheExpires);
+        bot.reuse_minutes = Some(60);
+        assert_eq!(bot.keeps_chat(), KeepsChat::Minutes(60));
+        bot.reuse_minutes = None;
+        assert_eq!(bot.keeps_chat(), KeepsChat::Always);
+
+        // Only the reviewer came with 30 minutes nobody chose.
+        assert_eq!(reviewer.bot.until_cache_expires, None);
+        assert_eq!(reviewer.keeps_chat(), KeepsChat::UntilCacheExpires);
+        let mut another = reviewer;
+        another.builtin = None;
+        assert_eq!(another.keeps_chat(), KeepsChat::Minutes(30));
     }
 
     #[test]

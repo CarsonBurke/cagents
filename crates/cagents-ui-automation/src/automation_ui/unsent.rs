@@ -189,6 +189,7 @@ impl Draft {
     fn unsent(&self) -> UnsentAutomation {
         let FirstAndOthers { first, others, ids } =
             FirstAndOthers::of(&self.triggers, self.saved.as_deref());
+        let (mode, reuse_minutes) = self.keeps.mode_and_minutes();
         UnsentAutomation {
             base: self.base,
             saved: self
@@ -242,8 +243,9 @@ impl Draft {
             cron: first.cron,
             weekday: first.weekday,
             visibility: Default::default(),
-            reuse: self.reuse,
-            reuse_minutes: self.reuse_minutes,
+            reuse: mode == SessionMode::Reuse,
+            reuse_minutes,
+            until_cache_expires: Some(self.keeps == KeepsChat::UntilCacheExpires),
             precheck: self.precheck,
             shell: self.shell.text(),
             timeout: self.timeout.clone(),
@@ -328,8 +330,17 @@ impl Draft {
                 .iter()
                 .position(|choice| choice.target == written)
         });
-        self.reuse = unsent.reuse;
-        self.reuse_minutes = unsent.reuse_minutes;
+        self.keeps = KeepsChat::new(
+            if unsent.reuse {
+                SessionMode::Reuse
+            } else {
+                SessionMode::Fresh
+            },
+            unsent.reuse_minutes,
+            unsent
+                .until_cache_expires
+                .unwrap_or_else(|| builtin::keeps_chat_until_cache_expires(self.builtin.as_ref())),
+        );
         self.precheck = unsent.precheck;
         self.shell = text_editor::Content::with_text(&unsent.shell);
         self.timeout = unsent.timeout;
@@ -482,6 +493,7 @@ mod tests {
             })
         };
         let mut written = from_0_2_24();
+        written["until_cache_expires"] = false.into();
         let mut triggers = [
             one(2, "On a schedule"),
             one(5, "When a command trigger succeeds"),

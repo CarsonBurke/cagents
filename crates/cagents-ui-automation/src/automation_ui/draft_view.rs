@@ -610,27 +610,28 @@ impl Draft {
             Action::Permission,
         ));
         if !self.stewards() {
-            let times = self.reuse_times();
+            let choices = self.keep_choices();
             rows.push(select_row(
                 match self.surface {
-                    Surface::Chat => "Keep the same chat for",
-                    Surface::Terminal => "Keep the same terminal for",
+                    Surface::Chat => "Keep the same chat",
+                    Surface::Terminal => "Keep the same terminal",
                 },
                 "",
-                std::iter::once("One run".to_owned())
-                    .chain(times.iter().map(|time| match time {
-                        Some(_) => reuse_time_label(*time),
-                        None => "Every run".to_owned(),
-                    }))
+                choices
+                    .iter()
+                    .map(|keeps| match keeps {
+                        KeepsChat::UntilCacheExpires => "Until its cache expires".to_owned(),
+                        KeepsChat::Minutes(minutes) => {
+                            format!("For {}", reuse_time_label(Some(*minutes)))
+                        }
+                        KeepsChat::Always => "Always".to_owned(),
+                        KeepsChat::Never => match self.surface {
+                            Surface::Chat => "New chat each run".to_owned(),
+                            Surface::Terminal => "New terminal each run".to_owned(),
+                        },
+                    })
                     .collect(),
-                if self.reuse {
-                    times
-                        .iter()
-                        .position(|time| *time == self.reuse_minutes)
-                        .map(|index| index + 1)
-                } else {
-                    Some(0)
-                },
+                choices.iter().position(|keeps| *keeps == self.keeps),
                 Action::Keep,
             ));
         }

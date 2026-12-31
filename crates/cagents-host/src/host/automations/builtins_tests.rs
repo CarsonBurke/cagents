@@ -373,7 +373,7 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
     // to date: the earlier reviewer's, or else the default.
     for (file, minutes) in [
         (Some(legacy.as_path()), 45),
-        (None, builtin::REVIEWER_REUSE_MINUTES),
+        (None, crate::automations::CACHE_FALLBACK_MINUTES),
     ] {
         let automation = reviewer();
         let mut first = builtin::default_at(
@@ -388,10 +388,14 @@ fn the_reviewers_reuse_time_carries_over_when_added_or_brought_up_to_date() {
         assert!(seed_from(&host, file));
         let upgraded = reviewer().definition;
         assert_eq!(
-            upgraded.builtin.unwrap().version,
+            upgraded.builtin.as_ref().unwrap().version,
             builtin::latest(PERMISSION_REVIEWER).unwrap()
         );
         assert_eq!(upgraded.reuse_minutes, Some(minutes));
+        assert_eq!(
+            upgraded.keeps_chat() == crate::automations::KeepsChat::UntilCacheExpires,
+            file.is_none()
+        );
     }
 }
 

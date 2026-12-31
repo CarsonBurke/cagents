@@ -7,9 +7,9 @@ use crate::{
     agent::Provider,
     agent_execution::{Agent, Origin, Spec, Surface, Target},
     automations::{
-        Automation, CommandChoice, Definition, Firing, HistoryCursor, PromptScope, Request,
-        Response, RunDetail, Schedule, SchedulePattern, SessionMode, StartProblem, Summary,
-        TriggerId, WEEKDAYS, When, builtin,
+        Automation, CommandChoice, Definition, Firing, HistoryCursor, KeepsChat, PromptScope,
+        Request, Response, RunDetail, Schedule, SchedulePattern, SessionMode, StartProblem,
+        Summary, TriggerId, WEEKDAYS, When, builtin,
         prompts::{self, Decision, Outcome, devices::Devices},
         reuse_time_label,
     },
@@ -120,17 +120,9 @@ const SHELL_COMMAND_TRIGGER: usize = 4;
 const STEWARD_QUEUE: usize = 5;
 /// Why a trigger that starts a bot already can't be given to it again.
 const REPEATS_TRIGGER: &str = "It already has this trigger. Change or remove one of them";
-/// The reuse times the editor offers, in minutes; `None` keeps the agent for
-/// as long as it stays open. A saved time not among them is offered too.
-const REUSE_TIMES: [Option<u32>; 7] = [
-    None,
-    Some(15),
-    Some(30),
-    Some(60),
-    Some(4 * 60),
-    Some(24 * 60),
-    Some(7 * 24 * 60),
-];
+/// The reuse times the editor offers, in minutes. A saved time not among them
+/// is offered too.
+const REUSE_TIMES: [u32; 6] = [15, 30, 60, 4 * 60, 24 * 60, 7 * 24 * 60];
 
 /// The decisions an answering automation's page shows until all are asked
 /// for.
@@ -278,8 +270,7 @@ pub enum Action {
     AddTrigger(usize),
     /// Changes one of its triggers there.
     EditTrigger(TriggerId, TriggerEdit),
-    /// Chooses how long one chat serves its runs: only the run it was made
-    /// for, or, one further on, one of [`Draft::reuse_times`].
+    /// Chooses how long one chat serves its runs, of [`Draft::keep_choices`].
     Keep(usize),
     Precheck(bool),
     /// Shows all of the selected automation's instructions, or only their start.
@@ -845,8 +836,7 @@ struct DraftValues {
     target: Option<usize>,
     own_folder: bool,
     pinned: bool,
-    reuse: bool,
-    reuse_minutes: Option<u32>,
+    keeps: KeepsChat,
     precheck: bool,
     prompt: String,
     command: Option<Uuid>,
@@ -921,9 +911,9 @@ pub struct Draft {
     last_trigger_id: TriggerId,
     /// Whether it shows a built-in's default in place of what was saved.
     restores: bool,
-    reuse: bool,
-    /// How long its agent stays for the next run, when it reuses one.
-    reuse_minutes: Option<u32>,
+    /// Which runs go on in the last one's chat, where they may at all; see
+    /// [`Draft::stewards`].
+    keeps: KeepsChat,
     precheck: bool,
     /// The built-in it began as, which saving keeps.
     builtin: Option<builtin::Reference>,
@@ -989,8 +979,7 @@ impl Draft {
             last_trigger_id: 1,
             restores: false,
             builtin: None,
-            reuse: false,
-            reuse_minutes: None,
+            keeps: KeepsChat::default(),
             precheck: false,
             prompt: text_editor::Content::new(),
             command: None,
@@ -1109,8 +1098,7 @@ impl Draft {
             });
         }
         self.keep_checkout();
-        self.reuse = definition.session_mode == SessionMode::Reuse;
-        self.reuse_minutes = definition.reuse_minutes;
+        self.keeps = definition.keeps_chat();
         self.prompt = text_editor::Content::with_text(&definition.prompt);
         self.command = definition.command.as_ref().map(|command| command.id);
         self.command_name = definition
@@ -1174,9 +1162,7 @@ impl Draft {
             target: self.working_target(),
             own_folder: self.project_agnostic,
             pinned: self.pinned,
-            reuse: self.reuse,
-            // One left from another choice is not saved without it.
-            reuse_minutes: self.reuse_minutes.filter(|_| self.reuse),
+            keeps: self.keeps,
             precheck: self.precheck,
             prompt: self.prompt.text(),
             command: self.command,
@@ -1185,21 +1171,21 @@ impl Draft {
             shell: self.shell.text(),
         }
     }
-    /// The reuse times offered: [`REUSE_TIMES`], with the saved and chosen
-    /// times when neither is among them, shortest first and no limit last.
-    fn reuse_times(&self) -> Vec<Option<u32>> {
-        let mut times = REUSE_TIMES.to_vec();
-        let saved = self
-            .baseline
-            .as_ref()
-            .and_then(|values| values.reuse_minutes);
-        for time in [saved, self.reuse_minutes] {
-            if !times.contains(&time) {
-                times.push(time);
-            }
-        }
-        times.sort_by_key(|time| (time.is_none(), *time));
-        times
+    /// How long it may keep a chat, as offered: [`REUSE_TIMES`] among them,
+    /// with the saved and chosen times when they aren't, shortest first.
+    fn keep_choices(&self) -> Vec<KeepsChat> {
+        let saved = self.baseline.as_ref().map(|values| values.keeps);
+        let own = [saved, Some(self.keeps)].into_iter().flatten();
+        let mut times = BTreeSet::from(REUSE_TIMES);
+        times.extend(own.filter_map(|keeps| match keeps {
+            KeepsChat::Minutes(minutes) => Some(minutes),
+            _ => None,
+        }));
+        let times = times.into_iter().map(KeepsChat::Minutes);
+        std::iter::once(KeepsChat::UntilCacheExpires)
+            .chain(times)
+            .chain([KeepsChat::Always, KeepsChat::Never])
+            .collect()
     }
 
     /// The first target of each project offered, by which the editor lists
@@ -1308,6 +1294,7 @@ impl Draft {
     /// `definition` as the daemon settles it before saving.
     fn settled(&self, mut definition: Definition) -> Definition {
         definition.settle_account(self.saved.as_deref());
+        definition.settle_chat(self.saved.as_deref());
         definition
     }
 
@@ -1468,10 +1455,14 @@ impl Draft {
             .filter(|command| command.id == id)
     }
 
-    /// Whether its runs may go on in one agent. Each item of the steward
+    /// Which runs go on in the last one's chat. Each item of the steward
     /// queue is other work, in another folder.
-    fn reuses(&self) -> bool {
-        self.reuse && !self.stewards()
+    fn keeps_chat(&self) -> KeepsChat {
+        if self.stewards() {
+            KeepsChat::Never
+        } else {
+            self.keeps
+        }
     }
 
     /// Whether a command may decide if a run starts. One would only keep a
@@ -1515,9 +1506,7 @@ impl Draft {
         let Some(mut default) = builtin::default(&reference.key, target.clone()) else {
             return false;
         };
-        let reuse_minutes =
-            builtin::chose_reuse_time(&reference, target, self.reuse, self.reuse_minutes)
-                .then_some(self.reuse_minutes);
+        let keeps = builtin::chose_reuse_time(&reference, target, self.keeps).then_some(self.keeps);
         let (account, chosen) = (self.account, self.account_chosen);
         let provider = self.provider;
         default.bot.pinned = self.pinned;
@@ -1530,10 +1519,10 @@ impl Draft {
             self.account = account;
             self.account_chosen = chosen;
         }
-        if let Some(minutes) = reuse_minutes
-            && self.reuse
+        if let Some(keeps) = keeps
+            && self.keeps != KeepsChat::Never
         {
-            self.reuse_minutes = minutes;
+            self.keeps = keeps;
         }
         true
     }
@@ -1760,12 +1749,8 @@ impl Draft {
             },
             when,
             visibility: None,
-            session_mode: if self.reuses() {
-                SessionMode::Reuse
-            } else {
-                SessionMode::Fresh
-            },
-            reuse_minutes: self.reuse_minutes.filter(|_| self.reuses()),
+            session_mode: SessionMode::Fresh,
+            reuse_minutes: None,
             account_chosen: self.account_chosen,
             command,
             precheck: if self.precheck && self.takes_precheck() {
@@ -1786,9 +1771,11 @@ impl Draft {
                 extra_triggers: whens,
                 trigger_ids,
                 last_trigger_id: self.last_trigger_id,
+                until_cache_expires: None,
             },
         };
         value.settle_triggers(self.saved.as_deref());
+        value.keep_chat(self.keeps_chat());
         value.validate()?;
         Ok(value)
     }
@@ -2489,7 +2476,6 @@ impl State {
         let mut draft = Draft::new(&self.targets, &self.accounts, None);
         draft.project_agnostic = true;
         draft.pinned = true;
-        draft.reuse = true;
         if let Some(index) = AUTOMATION_PROVIDERS
             .iter()
             .position(|provider| !self.turned_off.contains(provider))
@@ -2880,7 +2866,7 @@ impl State {
             Action::Keep(index) => self
                 .draft
                 .as_ref()
-                .is_some_and(|draft| *index <= draft.reuse_times().len()),
+                .is_some_and(|draft| *index < draft.keep_choices().len()),
             Action::Agent(index, _) => self.draft.is_some() && *index < AUTOMATION_PROVIDERS.len(),
             Action::Target(index) => self
                 .draft
@@ -5558,16 +5544,10 @@ impl State {
                 }
             }
             Action::Keep(index) => {
-                if let Some(draft) = &mut self.draft {
-                    match index.checked_sub(1) {
-                        None => draft.reuse = false,
-                        Some(index) => {
-                            if let Some(time) = draft.reuse_times().get(index).copied() {
-                                draft.reuse = true;
-                                draft.reuse_minutes = time;
-                            }
-                        }
-                    }
+                if let Some(draft) = &mut self.draft
+                    && let Some(keeps) = draft.keep_choices().get(index)
+                {
+                    draft.keeps = *keeps;
                 }
             }
             Action::Precheck(value) => {

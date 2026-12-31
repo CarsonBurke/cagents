@@ -1,6 +1,8 @@
 //! Stop idle providers whose next managed prompt can reopen the same conversation.
 use super::*;
-use crate::host::{account_lifecycle, agent_execution, service, state::DeliberateClose};
+use crate::host::{
+    account_lifecycle, agent_execution, model::LiveChat, service, state::DeliberateClose,
+};
 use crate::upgrade::handoff::CloseReason;
 use std::{
     collections::BTreeMap,
@@ -131,6 +133,41 @@ fn codex_due_at(requested_at: Option<u64>) -> Option<u64> {
     requested_at.map(|at| at.saturating_add(CODEX_IDLE.as_millis() as u64))
 }
 
+/// When the cache `provider` has of the chat of `handle` expires, if it says
+/// enough to tell.
+fn cache_expires_at(state: &HostState, provider: Provider, handle: &Handle) -> Option<u64> {
+    if !matches!(provider, Provider::Claude | Provider::Codex) {
+        return None;
+    }
+    let (activity, context_tokens) = handle.prompt_cache();
+    let model = handle.active_model().1.map(|model| model.id);
+    state
+        .services
+        .prompt_cache()
+        .estimate(provider, model.as_deref(), None, activity, context_tokens)
+        .map(|cache| cache.expires_at())
+}
+
+/// What the provider of the chat `id` last did there, for how long an
+/// automation keeps it.
+pub(in crate::host) fn live_chat(state: &HostState, id: TerminalId) -> LiveChat {
+    let Some(record) = state.chats.get(&id) else {
+        return LiveChat::default();
+    };
+    let handle = record.handle();
+    LiveChat {
+        cache_expires_at: cache_expires_at(state, record.session().launch.provider, &handle),
+        nearly_full: nearly_full(&handle.usage()),
+    }
+}
+
+/// Whether the provider would compact the chat within the next fifth of what it
+/// holds, which one more run may well take.
+fn nearly_full(usage: &crate::chat::Usage) -> bool {
+    let budget = usage.context_budget();
+    budget > 0 && usage.context_tokens >= budget - budget / 5
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ImmediateHelperReplacement {
     /// Follow the ordinary prompt-cache idle schedule.
@@ -251,14 +288,7 @@ impl Candidate {
             return true;
         }
         let due_at = match self.provider {
-            Provider::Claude => {
-                let (activity, context_tokens) = self.handle.prompt_cache();
-                state
-                    .services
-                    .prompt_cache()
-                    .estimate(self.provider, None, None, activity, context_tokens)
-                    .map(|cache| cache.expires_at())
-            }
+            Provider::Claude => cache_expires_at(state, self.provider, &self.handle),
             Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
             Provider::Omp | Provider::Antigravity | Provider::Muse => None,
         };
@@ -754,6 +784,21 @@ mod tests {
     use super::*;
     use crate::agent_execution::{Authority, Destination, Start, State, Submit};
     use agent_execution::tests::{confirmed_conversation, fixture, isolated_retained, settled};
+
+    #[test]
+    fn a_chat_is_nearly_full_in_the_last_fifth_before_its_provider_compacts_it() {
+        let usage = |context_tokens, context_limit, compact_limit| crate::chat::Usage {
+            context_tokens,
+            context_limit,
+            compact_limit,
+            ..Default::default()
+        };
+        assert!(!nearly_full(&usage(159_999, 1_000_000, Some(200_000))));
+        assert!(nearly_full(&usage(160_000, 1_000_000, Some(200_000))));
+        assert!(nearly_full(&usage(160_000, 200_000, None)));
+        // Nothing is known of how much it holds.
+        assert!(!nearly_full(&usage(900_000, 0, None)));
+    }
 
     fn lease(host: &SharedHost) -> crate::daemon::HostLease {
         let proof = host.lock().unwrap().proof().clone();

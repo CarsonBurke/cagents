@@ -318,6 +318,44 @@ fn a_run_opens_nothing_elsewhere_and_shows_where_its_bot_is() {
     assert_eq!(app.workspace.focused(), Some(card));
 }
 
+/// However many chats a bot starts, its place has the newest and at most the
+/// one the person is in, which goes with the first run after they leave it.
+#[test]
+fn many_runs_leave_the_newest_chat_and_the_one_in_focus() {
+    let (mut app, mut runs, _, channel) = Runs::new();
+    let bot = runs.bot.id;
+    let mut started = Vec::new();
+    let opened = |app: &Cagents, started: &[CardId]| -> Vec<CardId> {
+        let open = started.iter().copied().filter(|card| open(app, *card));
+        open.collect()
+    };
+    for _ in 0..8 {
+        let card = runs.start(&mut app);
+        started.push(card);
+        assert_eq!(opened(&app, &started), [card]);
+    }
+
+    let focused = *started.last().unwrap();
+    runs.list(&mut app);
+    press(&mut app, bot);
+    drop(app.update(Message::FocusCard(focused)));
+    only_read(&mut app, focused);
+    for _ in 0..8 {
+        let card = runs.start(&mut app);
+        started.push(card);
+        assert_eq!(opened(&app, &started), [focused, card]);
+        assert_eq!(app.workspace.focused(), Some(focused));
+    }
+
+    drop(app.handle_channel_ui(channel_ui::Action::Open(channel)));
+    settle(&mut app);
+    for _ in 0..8 {
+        let card = runs.start(&mut app);
+        started.push(card);
+        assert_eq!(opened(&app, &started), [card]);
+    }
+}
+
 #[test]
 fn panes_from_before_bots_were_places_go_to_their_bot_once() {
     let root = tempfile::tempdir().unwrap();

@@ -1931,12 +1931,18 @@ queue, can.
 
 ### Keep one chat across runs
 
-Each run has a chat of its own, which closes when the run is done, while **Keep the
-same chat for** is **One run**. With a time there, the next run goes on in the last
-one's chat until that long has passed since its last run finished. Then the next run
-starts a new chat, so earlier runs stop costing more with every turn and stop
-swaying later ones. The old chat stays in run history, and in the window while its
-pane is open. **Every run** keeps it for as long as it stays open. Changing the time
+Under **Keep the same chat**, choose which runs go on in the last one's chat:
+
+- **Until its cache expires**, which new automations have: those that start while the
+  provider still has the chat cached, when going on costs less than starting over. For
+  a provider that doesn't say, that is 30 minutes after the last run. A chat that has
+  grown almost as long as the provider lets it get gives way to a new one sooner.
+- A time: those that start within that long of the last run's end.
+- **Always**: all of them, for as long as the chat stays open.
+- **New chat each run**: none. Its chat closes when the run is done.
+
+A new chat stops earlier runs from swaying later ones. The old chat stays in run
+history, and in the window until the next run's chat takes its place. Changing the time
 keeps the automation on. If the chat's agent stops by itself after a run, the next run
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
@@ -1960,7 +1966,7 @@ The chat becomes yours, and the next run starts a new one, when you:
 - write in it, or open it again, after a run was interrupted or while the automation
   is paused over a problem
 - change the automation in a way that needs a new chat, delete it, or let
-  the time under **Keep the same chat for** pass after you used the chat
+  the time under **Keep the same chat** pass after you used the chat
 - write in the chat of an agent cagents can't open again with the automation's
   settings: any but Claude Code, and Codex on Linux
 
@@ -2357,8 +2363,8 @@ left it. Its page notes when a newer default exists, and **Restore default** in 
 the account, the reuse time and where its runs are shown, and removes the triggers you
 added. A removed built-in isn't added back on its own: the Automations list offers
 **Add Permission reviewer** or **Add Merged worktree check**. The Permission
-reviewer answers in one chat until that has been idle for 30 minutes, then starts a
-new one; change that under **Keep the same chat for**.
+reviewer answers in one chat until its cache expires, then starts a new one; change
+that under **Keep the same chat**.
 
 ## Saved commands
 

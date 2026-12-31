@@ -1209,14 +1209,20 @@ this shape (the repository must already be open):
 
 `automation create` and `automation propose` fill in what a definition leaves
 out: `target` is the folder they run in, or the one of `repository` and
-`directory` that is named; `surface` is `"Chat"` and `session_mode` is
-`"fresh"`. Their `--help` shows the shortest definition. With `--device`, name
+`directory` that is named; `surface` is `"Chat"`; and `session_mode` is
+`"reuse"` with `until_cache_expires`, or `"fresh"` for a bot that works through the
+steward queue. Their `--help` shows the shortest definition. With `--device`, name
 the target. `automation edit` replaces the saved definition, so it fills in nothing. A field
 automations don't have is refused, as in a saved command.
 
-With `"session_mode": "reuse"`, `"reuse_minutes": 30` starts a new
-chat once the last run finished 30 minutes ago, from 1 minute to 30
+With `"session_mode": "reuse"`, `"reuse_minutes": 45` starts a new
+chat once the last run finished 45 minutes ago, from 1 minute to 30
 days; leave it out to keep the chat for as long as it stays open.
+`"until_cache_expires": true` starts one once the provider's cache of the chat
+has expired, or once the chat nears the size at which the provider would
+compact it. It is saved with `"reuse_minutes": 30`, which holds where the
+provider says nothing of its cache, and which versions before 0.2.26 go by. To
+have a bot that is saved so keep a chat for 30 minutes instead, set it to `false`.
 If the provider exits with a failure in the middle of a run, the run is `failed`
 and the next one opens the same chat again. After two such runs in a row the
 automation is paused, and `blocked` says why; close the agent and enable it again

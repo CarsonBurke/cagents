@@ -187,19 +187,19 @@ impl State {
         let mut facts = Vec::with_capacity(8);
         facts.extend(self.place_fact(definition));
         facts.extend(self.agent_facts(definition));
-        if definition.session_mode == SessionMode::Reuse {
-            facts.push(Fact::new(
-                "Chat",
-                "Runs continue in the same agent",
-                match definition.reuse_minutes {
-                    None => String::new(),
-                    Some(minutes) => format!(
-                        "A new one starts after {} idle.",
-                        reuse_time_label(Some(minutes))
-                    ),
-                },
-            ));
-        }
+        let new_one = match definition.keeps_chat() {
+            KeepsChat::Never => None,
+            KeepsChat::Always => Some(String::new()),
+            KeepsChat::UntilCacheExpires => {
+                Some("A new one starts once its cache expires.".to_owned())
+            }
+            KeepsChat::Minutes(minutes) => Some(format!(
+                "A new one starts after {} idle.",
+                reuse_time_label(Some(minutes))
+            )),
+        };
+        facts
+            .extend(new_one.map(|when| Fact::new("Chat", "Runs continue in the same agent", when)));
         facts.extend(first_runs_fact(definition));
         if let Some(command) = &definition.command {
             facts.push(Fact::new(

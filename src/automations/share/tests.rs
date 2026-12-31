@@ -232,6 +232,23 @@ fn the_format_stays_as_it_is() {
     assert_eq!(serde_json::to_value(&shared).unwrap(), file);
     assert_eq!(serde_json::from_value::<Shared>(file).unwrap(), shared);
 
+    for (keeps, said) in [
+        (KeepsChat::Never, json!(null)),
+        (KeepsChat::Always, json!({})),
+        (KeepsChat::Minutes(30), json!({ "idle_minutes": 30 })),
+        (
+            KeepsChat::UntilCacheExpires,
+            json!({ "until_cache_expires": true }),
+        ),
+    ] {
+        definition.keep_chat(keeps);
+        let shared = Shared::new(&definition, Some(web()));
+        let file = serde_json::to_value(&shared).unwrap();
+        assert_eq!(file.get("reuse_chat").cloned().unwrap_or_default(), said);
+        let target = definition.agent.target.clone();
+        assert_eq!(shared.definition(target).keeps_chat(), keeps);
+    }
+
     let providers = Provider::ALL.map(|provider| {
         definition.agent.provider = provider;
         let file = serde_json::to_value(Shared::new(&definition, None)).unwrap();
