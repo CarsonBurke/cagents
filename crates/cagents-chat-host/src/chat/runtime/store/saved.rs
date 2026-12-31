@@ -30,6 +30,30 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
+    /// The IDs of up to `most` items next to the one `row` shows, the nearest
+    /// first. `None` where that one is not here.
+    pub(in crate::chat::runtime) fn beside(
+        &self,
+        row: &str,
+        turn: Turn,
+        most: usize,
+    ) -> Result<Option<Vec<String>>, String> {
+        let Some((ordinal, _)) = self.place(row)? else {
+            return Ok(None);
+        };
+        let ids = || {
+            let mut ids = self.db.prepare_cached(match turn {
+                Turn::Earlier => {
+                    "SELECT id FROM items WHERE ordinal<?1 ORDER BY ordinal DESC LIMIT ?2"
+                }
+                Turn::Later => "SELECT id FROM items WHERE ordinal>?1 ORDER BY ordinal LIMIT ?2",
+            })?;
+            ids.query_map((ordinal, most as i64), |row| row.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()
+        };
+        ids().map(Some).map_err(|error| error.to_string())
+    }
+
     pub(in crate::chat::runtime) fn holds_any<'a>(
         &self,
         mut rows: impl Iterator<Item = &'a str>,

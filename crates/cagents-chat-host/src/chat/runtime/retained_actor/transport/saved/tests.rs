@@ -373,6 +373,79 @@ fn a_paused_antigravity_chat_is_read_to_its_start_and_back() {
     reads_back_and_forth(&Saved::antigravity(200));
 }
 
+/// Counts what the person wrote as an agent did that showed three things more
+/// than it saved.
+fn counted_otherwise(window: &mut Snapshot) {
+    for item in &mut window.items {
+        if let Some(counted) = item.id.strip_prefix("acp:") {
+            let shifted = counted.parse::<u64>().unwrap() + 3;
+            Arc::make_mut(item).id = format!("acp:{shifted}");
+        }
+    }
+}
+/// What the person wrote in `window`: each row's place, ID and text.
+fn written(window: &Snapshot) -> Vec<(usize, String, String)> {
+    let rows = window.items.iter().enumerate();
+    rows.filter(|(_, item)| item.id.starts_with("acp:"))
+        .map(|(at, item)| match &item.content {
+            chat::ItemContent::Text { text, .. } => (at, item.id.clone(), text.clone()),
+            other => panic!("{other:?}"),
+        })
+        .collect()
+}
+
+/// The messages are of equal length, so another one's text would do as well.
+#[test]
+fn messages_that_were_counted_otherwise_are_copied_found_and_read_from() {
+    let saved = Saved::antigravity(200);
+    let (mut last, mut end, all) = left(&saved, 290);
+    counted_otherwise(&mut last);
+    counted_otherwise(&mut end);
+    let chat = saved.ended(last.clone(), Some(end.clone()));
+    for window in [&last, &end] {
+        let written = written(window);
+        assert!(written.len() > 5);
+        for (at, _, text) in &written {
+            let source = window.text_copy_sources.conversation[*at].clone().unwrap();
+            assert_eq!(chat.actor.text_copy(&source, 0).unwrap().text, *text);
+        }
+    }
+
+    let (_, id, text) = &written(&last)[2];
+    let mut from = Start::Newest;
+    let found = loop {
+        let request = search(text, Some(id), from);
+        let found = answer(|| chat.actor.find(&request)).unwrap();
+        if !found.matches.is_empty() {
+            break found;
+        }
+        from = Start::Before(found.next);
+    };
+    assert_eq!(found.matches[0].item, *id);
+    assert_eq!(found.known, Some(found.matches[0].index));
+
+    let own = |from: Option<&String>, before: Option<&String>| {
+        let ask = Ask {
+            rows: 20,
+            from: from.cloned(),
+            before: before.cloned(),
+            ..phone(&saved)
+        };
+        own_window(&chat, &ask).1
+    };
+    let (at, id, _) = &written(&end)[3];
+    let back = own(Some(id), None);
+    assert_eq!(back.items[0], end.items[*at]);
+    assert_eq!(ids(&back)[..20], ids(&end)[*at..at + 20]);
+    let back = own(None, Some(id));
+    assert_eq!(back.items.last(), end.items.get(at - 1));
+    // Further back they are as they were saved.
+    let first = &written(&end)[0].1;
+    let back = ids(&own(None, Some(first)));
+    let shown = all.iter().position(|id| *id == back[0]).unwrap();
+    assert_eq!(back, all[shown..shown + back.len()]);
+}
+
 /// What the person wrote is only counted, together with things that the agent
 /// showed while it ran and didn't save.
 #[test]
@@ -380,12 +453,8 @@ fn messages_that_were_counted_otherwise_while_the_agent_ran_keep_their_place() {
     let saved = Saved::antigravity(200);
     let (mut last, mut end, all) = left(&saved, 290);
     let before = last.history.before;
-    for item in last.items.iter_mut().chain(&mut end.items) {
-        if let Some(counted) = item.id.strip_prefix("acp:") {
-            let shifted = counted.parse::<u64>().unwrap() + 3;
-            Arc::make_mut(item).id = format!("acp:{shifted}");
-        }
-    }
+    counted_otherwise(&mut last);
+    counted_otherwise(&mut end);
     let chat = saved.ended(last, Some(end));
     let mut from = before as usize;
     while chat.shown().has_earlier {
@@ -491,22 +560,13 @@ fn a_phone_goes_back_from_the_end_the_agent_left() {
     let chat = saved.ended(last, Some(end.clone()));
     let ask = |rows, from: Option<String>, before: Option<String>| {
         let ask = Ask {
-            chat: saved.source.id,
             rows,
             from,
             before,
-            after: None,
             more: rows > 128,
-            held: None,
+            ..phone(&saved)
         };
-        let (scope, response) = answer(|| chat.actor.own_window(&ask));
-        match response.decode().unwrap() {
-            ServerResponse::ChatSnapshot {
-                snapshot: Some(snapshot),
-                ..
-            } => (scope, snapshot),
-            other => panic!("{other:?}"),
-        }
+        own_window(&chat, &ask)
     };
     let (scope, opened) = ask(128, None, None);
     assert!(matches!(scope, Scope::Own { full: false, .. }));
@@ -624,9 +684,9 @@ fn with_a_notice(mut end: Snapshot) -> Snapshot {
     end
 }
 
-/// The window a phone opens on.
-fn opened(saved: &Saved, chat: &Ended) -> Snapshot {
-    let ask = Ask {
+/// What a phone asks for as it opens the chat.
+fn phone(saved: &Saved) -> Ask {
+    Ask {
         chat: saved.source.id,
         rows: 128,
         from: None,
@@ -634,15 +694,20 @@ fn opened(saved: &Saved, chat: &Ended) -> Snapshot {
         after: None,
         more: false,
         held: None,
-    };
-    let (_, response) = answer(|| chat.actor.own_window(&ask));
+    }
+}
+fn own_window(chat: &Ended, ask: &Ask) -> (Scope, Snapshot) {
+    let (scope, response) = answer(|| chat.actor.own_window(ask));
     match response.decode().unwrap() {
         ServerResponse::ChatSnapshot {
             snapshot: Some(snapshot),
             ..
-        } => snapshot,
+        } => (scope, snapshot),
         other => panic!("{other:?}"),
     }
+}
+fn opened(saved: &Saved, chat: &Ended) -> Snapshot {
+    own_window(chat, &phone(saved)).1
 }
 
 /// Most chats are paused with their window at the end, which is then all
@@ -694,6 +759,37 @@ fn a_chat_paused_at_its_end_keeps_it_once_its_reader_scrolls_back() {
             }
         }
     }
+}
+
+/// Its last message was refused, and counted otherwise than in the file.
+#[test]
+fn an_antigravity_chat_paused_after_a_refused_message_keeps_its_end() {
+    let saved = Saved::antigravity(200);
+    let (kind, payload) = saved_antigravity::asks("Go on");
+    let agent = saved_antigravity::agent(&saved.file);
+    saved_antigravity::write(&agent, [(800, kind, payload)]);
+    drop(agent);
+    let mut end = newest(&mut saved.agent(1));
+    assert!(end.items.last().unwrap().id.starts_with("acp:"));
+    counted_otherwise(&mut end);
+    let end = with_a_notice(end);
+    let chat = saved.ended(end.clone(), None);
+    let shown = chat.go(Command::LoadEarlier);
+    let all = saved.all();
+    let start = all.iter().position(|id| *id == ids(&shown)[0]).unwrap();
+    let after = shown.items.len() as u64 + shown.history.after;
+    assert_eq!(
+        after,
+        (all.len() - start) as u64 + 1,
+        "each is counted once"
+    );
+    while chat.shown().has_later {
+        chat.go(Command::LoadLater);
+    }
+    assert_eq!(ids(&chat.shown()), ids(&end));
+    chat.go(Command::LoadEarlier);
+    assert_eq!(chat.go(Command::Refresh).items, end.items);
+    assert_eq!(opened(&saved, &chat).items, end.items);
 }
 
 #[test]

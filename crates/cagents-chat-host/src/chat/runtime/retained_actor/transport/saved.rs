@@ -784,16 +784,26 @@ struct Ending {
 impl Ending {
     /// `None` where the file has none of them, as far as it was read.
     fn of(left: &Snapshot, store: &Store) -> Result<Option<Self>, Failure> {
+        let mut asked = 0;
         for ((row, index), apart) in item_indexes(left).into_iter().rev().zip(0..) {
             if !names_one(row) {
+                asked += 1;
                 continue;
             }
             if let Some(saved) = store.index_of(row)? {
+                // What the person wrote after it is in both, under another ID.
+                let both = store
+                    .beside(row, Turn::Later, asked as usize + ASTRAY as usize)?
+                    .into_iter()
+                    .flatten()
+                    .filter(|id| !names_one(id) || id.starts_with(PICTURE))
+                    .count() as u64;
+                let both = both.min(asked);
                 return Ok(Some(Self {
                     saved,
                     shown: left.history.before + index,
-                    apart,
-                    added: store.len().saturating_sub(saved + 1),
+                    apart: apart - both,
+                    added: store.len().saturating_sub(saved + 1 + both),
                 }));
             }
         }
@@ -927,9 +937,16 @@ impl Reader {
         if !open.store.has_provider_earlier() {
             return Ok(false);
         }
-        if !open.earlier()? {
-            let read = open.ending;
-            self.reopen(read)?;
+        let read = open.ending;
+        match open.earlier() {
+            Ok(true) => {}
+            Ok(false) => self.reopen(read)?,
+            // Its parser is past the page that its store may lack, so whoever
+            // asks again has it read anew.
+            Err(failure) => {
+                self.open = None;
+                return Err(failure);
+            }
         }
         Ok(true)
     }
@@ -1169,8 +1186,21 @@ impl Reader {
             (remote.0.notify)(Update::Presentation);
             shift = self.shift(&*self.shown()?, None)?;
         }
-        let reader = self.reading()?.store.reader().map_err(String::from)?;
-        let mut found = reader.find(request)?;
+        let shown = self.shown()?;
+        let left = self.left(&shown)?;
+        let store = &mut self.reading()?.store;
+        let rows = saved_as(&shown, store)?;
+        let mut request = request.clone();
+        if let Some(known) = &mut request.known
+            && !names_one(known)
+        {
+            let saved = match (saved_row(&rows, known), &left) {
+                (None, Some(left)) => saved_row(&saved_as(left, store)?, known),
+                (saved, _) => saved,
+            };
+            *known = saved.unwrap_or_else(|| known.clone());
+        }
+        let mut found = store.reader().map_err(String::from)?.find(&request)?;
         let ahead = (-shift.0).max(0) as u64;
         found.start += ahead;
         found.end += ahead;
@@ -1179,6 +1209,10 @@ impl Reader {
         }
         for found in &mut found.matches {
             found.index += ahead;
+            // The window looks for it among the rows it shows.
+            if let Some((shown, _)) = rows.iter().find(|(_, saved)| *saved == found.item) {
+                found.item.clone_from(shown);
+            }
         }
         let later = match request.message {
             Some(side) => side == Side::Later,
@@ -1196,9 +1230,36 @@ impl Reader {
         let until = Instant::now() + READ_WAIT / 2;
         self.opened(false)?;
         let shown = self.shown()?;
+        let left = self.left(&shown)?;
         loop {
             let mut snapshot = shown.as_ref().clone();
-            let (full, earlier) = self.reading()?.store.own_into(&mut snapshot, ask, true)?;
+            // Whoever reads apart from the window opened on the rows that the
+            // helper left, and holds them under its IDs.
+            let store = &mut self.reading()?.store;
+            let (rows, added) = match &left {
+                Some(left) => (
+                    saved_as(left, store)?,
+                    Ending::of(left, store)?.is_some_and(|ending| ending.added > 0),
+                ),
+                None => Default::default(),
+            };
+            let mut ask = ask.clone();
+            for row in [&mut ask.from, &mut ask.before].into_iter().flatten() {
+                if let Some(saved) = saved_row(&rows, row) {
+                    *row = saved;
+                }
+            }
+            let (full, earlier) = store.own_into(&mut snapshot, &ask, true)?;
+            // They stay so, except beside newer ones that may have the same.
+            if !added {
+                for item in &mut snapshot.items {
+                    let id = whole(&item.id);
+                    if let Some((left, _)) = rows.iter().find(|(_, saved)| saved == id) {
+                        let id = format!("{left}{}", &item.id[id.len()..]);
+                        Arc::make_mut(item).id = id;
+                    }
+                }
+            }
             snapshot.text_copy_sources.conversation_revision =
                 shown.text_copy_sources.conversation_revision;
             // A row further back than was read yet reads as one that is gone.
@@ -1232,22 +1293,32 @@ impl Reader {
         let windows = [Some(shown.as_ref().clone()), self.left(&shown)?];
         // The one that gave the text may have ended since. Its row says what
         // it was of.
-        let row = windows.iter().flatten().find_map(|window| {
+        let held = windows.iter().flatten().find_map(|window| {
             window
                 .items
                 .iter()
                 .zip(&window.text_copy_sources.conversation)
                 .find(|(_, held)| held.as_ref() == Some(source))
-                .map(|(item, _)| item.id.clone())
+                .map(|(item, _)| (window, item.id.as_str()))
         });
         let reader = |open: &Open, source: &TextCopySource| {
             open.store.text_copy(source, offset).map_err(Failure::from)
         };
-        let Some(row) = row else {
+        let Some((window, row)) = held else {
             return reader(self.reading()?, source);
         };
         loop {
-            if let Some(own) = self.reading()?.store.copy_source_of(&row)? {
+            let store = &self.reading()?.store;
+            let saved = if names_one(row) {
+                Some(row.to_owned())
+            } else {
+                saved_row(&saved_as(window, store)?, row)
+            };
+            let own = match saved {
+                Some(saved) => store.copy_source_of(&saved)?,
+                None => None,
+            };
+            if let Some(own) = own {
                 if own.bytes != source.bytes {
                     return Err(chat::TEXT_COPY_CHANGED.to_owned().into());
                 }
@@ -1321,6 +1392,79 @@ fn item_indexes(window: &Snapshot) -> Vec<(&str, u64)> {
 /// agent that ran counted more than its saved conversation has.
 fn names_one(row: &str) -> bool {
     !row.starts_with("acp:")
+}
+/// How the ID of a picture the person sent begins in a saved conversation. The
+/// running chat counts it with what they wrote.
+const PICTURE: &str = "acp-image:";
+
+/// The IDs of what the person wrote in `window`, each with the one it has in
+/// the saved conversation. They are told by their order between the rows that
+/// have the same ID in both, and by their length.
+fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, Failure> {
+    let sources = &window.text_copy_sources.conversation;
+    let rows: Vec<_> = item_starts(&window.items)
+        .map(|at| (&window.items[at], sources.get(at).and_then(Option::as_ref)))
+        .collect();
+    let mut pairs = Vec::new();
+    if rows.iter().all(|(item, _)| names_one(&item.id)) {
+        return Ok(pairs);
+    }
+    let mut both = Vec::new();
+    for (at, (item, _)) in rows.iter().enumerate() {
+        if names_one(&item.id) && store.beside(&item.id, Turn::Later, 0)?.is_some() {
+            both.push(at);
+        }
+    }
+    let Some(&first) = both.first() else {
+        return Ok(pairs);
+    };
+    let ends = both.iter().skip(1).copied().chain([rows.len()]);
+    let after = both
+        .iter()
+        .zip(ends)
+        .map(|(&from, to)| (from, Turn::Later, (from + 1..to).collect::<Vec<_>>()));
+    let before = (first, Turn::Earlier, (0..first).rev().collect());
+    for (from, turn, between) in std::iter::once(before).chain(after) {
+        let written: Vec<_> = between
+            .iter()
+            .map(|&at| rows[at])
+            .filter(|(item, _)| {
+                !names_one(&item.id) && matches!(item.content, chat::ItemContent::Text { .. })
+            })
+            .collect();
+        if written.is_empty() {
+            continue;
+        }
+        let most = between.len() + ASTRAY as usize;
+        let beside = store.beside(&rows[from].0.id, turn, most)?;
+        let mut saved = beside
+            .into_iter()
+            .flatten()
+            .take_while(|id| !both.iter().any(|&at| whole(&rows[at].0.id) == id))
+            .filter(|id| !names_one(id))
+            .peekable();
+        for (item, source) in written {
+            let Some(id) = saved.peek() else {
+                break;
+            };
+            // One that was refused may not be saved.
+            let own = store.copy_source_of(id)?;
+            if let (Some(source), Some(own)) = (source, own)
+                && source.bytes != own.bytes
+            {
+                continue;
+            }
+            pairs.push((whole(&item.id).to_owned(), id.clone()));
+            saved.next();
+        }
+    }
+    Ok(pairs)
+}
+/// The ID `row` has in the saved conversation.
+fn saved_row(rows: &[(String, String)], row: &str) -> Option<String> {
+    let item = whole(row);
+    let (_, saved) = rows.iter().find(|(shown, _)| shown == item)?;
+    Some(format!("{saved}{}", &row[item.len()..]))
 }
 
 #[cfg(test)]
