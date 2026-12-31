@@ -1010,10 +1010,6 @@ impl Reader {
             };
         }
         let mut shift = self.shift(&shown, Some(page))?;
-        let rows = || {
-            let rows = shown.items.iter().map(|item| item.id.as_str());
-            rows.filter(|row| names_one(row))
-        };
         match command {
             Command::Seek { index } => {
                 loop {
@@ -1040,7 +1036,7 @@ impl Reader {
             Command::LoadEarlier => {
                 loop {
                     let store = &self.reading()?.store;
-                    let first = match rows().next() {
+                    let first = match saved_rows(&shown, store)?.first() {
                         Some(row) => store.index_of(row)?,
                         None => None,
                     };
@@ -1053,6 +1049,8 @@ impl Reader {
                     shift = self.shift(&shown, Some(page))?;
                 }
                 let store = &mut self.reading()?.store;
+                let rows = saved_rows(&shown, store)?;
+                let rows = || rows.iter().map(String::as_str);
                 match store.page_from(rows(), Turn::Earlier)? {
                     Some(window) => self.place(&shown, window, shift, true),
                     None if !store.holds_any(rows())? => {
@@ -1075,15 +1073,20 @@ impl Reader {
                 }
             }
             Command::LoadLater => {
-                let mut later = self.reading()?.store.page_from(rows(), Turn::Later)?;
-                if later.as_ref().is_none_or(|window| !window.has_later) {
+                let later = |store: &mut Store| {
+                    let rows = saved_rows(&shown, store)?;
+                    let rows = rows.iter().map(String::as_str);
+                    store.page_from(rows, Turn::Later).map_err(Failure::from)
+                };
+                let mut window = later(&mut self.reading()?.store)?;
+                if window.as_ref().is_none_or(|window| !window.has_later) {
                     // What was added since is read once they come to it, not
                     // for every page of a conversation that is written to.
                     self.opened(true)?;
                     shift = self.shift(&shown, Some(page))?;
-                    later = self.reading()?.store.page_from(rows(), Turn::Later)?;
+                    window = later(&mut self.reading()?.store)?;
                 }
-                if let Some(window) = later {
+                if let Some(window) = window {
                     return self.place(&shown, window, shift, false);
                 }
                 // Only the helper had what comes after this, unless the file
@@ -1459,6 +1462,21 @@ fn saved_as(window: &Snapshot, store: &Store) -> Result<Vec<(String, String)>, F
         }
     }
     Ok(pairs)
+}
+/// The IDs that the rows of `window` have in the saved conversation. What the
+/// person wrote is left out where it can't be told which it is.
+fn saved_rows(window: &Snapshot, store: &Store) -> Result<Vec<String>, Failure> {
+    let written = saved_as(window, store)?;
+    let rows = window.items.iter().map(|item| item.id.as_str());
+    Ok(rows
+        .filter_map(|row| {
+            if names_one(row) {
+                Some(row.to_owned())
+            } else {
+                saved_row(&written, row)
+            }
+        })
+        .collect())
 }
 /// Whether the text that `row` shows and the one of `saved` begin alike, as far
 /// as a page of each goes.

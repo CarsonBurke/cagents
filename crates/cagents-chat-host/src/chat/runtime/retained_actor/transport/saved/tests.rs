@@ -419,6 +419,10 @@ fn messages_that_were_counted_otherwise_are_copied_found_and_read_from() {
         if !found.matches.is_empty() {
             break found;
         }
+        assert!(
+            !found.done || found.earlier == Earlier::Loading,
+            "not found"
+        );
         from = Start::Before(found.next);
     };
     assert_eq!(found.matches[0].item, *id);
@@ -817,8 +821,11 @@ fn an_antigravity_chat_paused_after_a_refused_message_keeps_its_end() {
         (all.len() - start) as u64 + 1,
         "each is counted once"
     );
+    let mut pages = 0;
     while chat.shown().has_later {
         chat.go(Command::LoadLater);
+        pages += 1;
+        assert!(pages < 20, "the end is never reached");
     }
     assert_eq!(ids(&chat.shown()), ids(&end));
     chat.go(Command::LoadEarlier);
