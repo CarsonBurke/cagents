@@ -3,7 +3,11 @@
 use super::Registry;
 use crate::agent::Provider;
 use rusqlite::Connection;
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::PathBuf,
+};
+use uuid::Uuid;
 
 /// A provider's conversation that a chat, open or closed, ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +60,28 @@ pub(super) fn conversations_ran(db: &Connection) -> Result<Vec<Ran>, String> {
         .collect())
 }
 
+/// The human name of every automation recorded in the registry (including
+/// recently deleted ones still present in the table), keyed by automation ID.
+pub(super) fn automation_names(db: &Connection) -> Result<HashMap<Uuid, String>, String> {
+    let mut statement = db
+        .prepare_cached("SELECT id, record ->> '$.definition.name' FROM automations")
+        .map_err(|error| error.to_string())?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(|error| error.to_string())?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, name)| {
+            let id = Uuid::parse_str(&id).ok()?;
+            let name = crate::names::normalize_card_name(name.as_deref()?)?;
+            Some((id, name))
+        })
+        .collect())
+}
+
 impl Registry {
     /// Every directory a Claude chat may have run in, a project's as its key.
     /// An agent's is kept with it. A chat the person started leaves nothing
@@ -86,5 +112,45 @@ impl Registry {
     #[cfg(test)]
     pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<Ran>, String> {
         conversations_ran(&self.db)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_names_reads_live_and_deleted_bot_names_and_skips_blank_entries() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE automations (id TEXT PRIMARY KEY, record TEXT NOT NULL, deleted_ms INTEGER)",
+            [],
+        )
+        .unwrap();
+        let reviewer = Uuid::parse_str("11111111-1111-4111-8111-111111111111").unwrap();
+        let deleted = Uuid::parse_str("22222222-2222-4222-8222-222222222222").unwrap();
+        let blank = Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap();
+        for (id, name, deleted_ms) in [
+            (reviewer, "Permission reviewer", None),
+            (deleted, "  Nightly\ttriage  ", Some(1_000i64)),
+            (blank, "   ", None),
+        ] {
+            let record = serde_json::json!({ "definition": { "name": name } }).to_string();
+            db.execute(
+                "INSERT INTO automations(id, record, deleted_ms) VALUES(?1, ?2, ?3)",
+                rusqlite::params![id.to_string(), record, deleted_ms],
+            )
+            .unwrap();
+        }
+        let names = automation_names(&db).unwrap();
+        assert_eq!(
+            names.get(&reviewer).map(String::as_str),
+            Some("Permission reviewer")
+        );
+        assert_eq!(
+            names.get(&deleted).map(String::as_str),
+            Some("Nightly triage")
+        );
+        assert!(!names.contains_key(&blank));
     }
 }
