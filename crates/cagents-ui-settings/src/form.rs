@@ -495,11 +495,7 @@ impl SettingsField {
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => {
                 "Closing a terminal that is running something"
             }
-            Self::Confirm(settings::Confirmation::DeleteChannel) => "Deleting a channel",
             Self::Confirm(settings::Confirmation::RemoveProject) => "Removing a project",
-            Self::Confirm(settings::Confirmation::DeleteSidebarSelection) => {
-                "Deleting several at once"
-            }
             Self::UseProvider(provider) => provider.label(),
             Self::Experiment(experiment) => experiment.title(),
             Self::FocusFollowsMouse => "Pointing at a pane selects it",

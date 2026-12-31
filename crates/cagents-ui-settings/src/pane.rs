@@ -571,15 +571,7 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
             "",
             "confirm closing active processes active_processes terminal",
         ),
-        settings::Confirmation::DeleteChannel => (
-            "Files with unsaved changes always ask.",
-            "confirm deleting a channel delete_channel",
-        ),
         settings::Confirmation::RemoveProject => ("", "confirm removing a project remove_project"),
-        settings::Confirmation::DeleteSidebarSelection => (
-            "Deleting worktrees always asks.",
-            "confirm deleting several at once delete_selection channels projects",
-        ),
     };
     let field = SettingsField::Confirm(kind);
     toggle(field, detail, asks).keywords(keywords)
@@ -4432,7 +4424,7 @@ mod keyboard_table_tests {
                 SettingsField::CreditCagentsInCommits,
             ),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
-            ("Confirmations", confirm(Confirmation::DeleteChannel)),
+            ("Confirmations", confirm(Confirmation::StopWorkingChat)),
             (
                 "Confirm closing a working chat",
                 confirm(Confirmation::StopWorkingChat),
@@ -4442,16 +4434,8 @@ mod keyboard_table_tests {
                 confirm(Confirmation::CloseActiveTerminal),
             ),
             (
-                "Confirm deleting a channel",
-                confirm(Confirmation::DeleteChannel),
-            ),
-            (
                 "Confirm removing a project",
                 confirm(Confirmation::RemoveProject),
-            ),
-            (
-                "Confirm deleting several at once",
-                confirm(Confirmation::DeleteSidebarSelection),
             ),
             ("Enter sends a chat message", SettingsField::ChatEnterSends),
             ("Chat send key", SettingsField::ChatEnterSends),

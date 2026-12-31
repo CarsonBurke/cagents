@@ -3336,6 +3336,8 @@ impl SidebarState {
             | SidebarAction::ToggleProjects
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
+            | SidebarAction::NewChannelChat(_)
+            | SidebarAction::NewChannelTerminal(_)
             | SidebarAction::MarkChannelRead(_)
             | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)
