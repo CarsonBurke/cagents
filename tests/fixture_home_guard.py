@@ -99,6 +99,7 @@ CASES = (
 
 SCENES = (
     "account-continue-scene.sh",
+    "account-move-scene.sh",
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
