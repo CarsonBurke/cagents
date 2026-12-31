@@ -2215,7 +2215,7 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
         // Its home has been asked already, so the terminal has ended and
         // there is nothing left to finish in it: the wait is for the next ask.
         LoginPhase::Waiting if login.attempts > 0 => "Checking which account signed in…",
-        LoginPhase::Waiting => "Finish signing in in the terminal. Closing it cancels.",
+        LoginPhase::Waiting => "Finish in the terminal. Closing it cancels.",
         LoginPhase::Verifying => "Checking which account signed in…",
         LoginPhase::Settling | LoginPhase::SaveWaiting => "Saving…",
         LoginPhase::Unfinished => "The sign-in didn't finish. Try again from its tab.",
@@ -2231,8 +2231,10 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
 
 const USE_CODE: &str = "Use a code instead";
 
-/// Room for a pending sign-in's Use a code instead and Dismiss.
-pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 192.0;
+/// Room for a pending sign-in's Try again and Dismiss.
+const LOGIN_ACTIONS_WIDTH: f32 = 120.0;
+/// Room for Use a code instead and Dismiss.
+const LOGIN_CODE_ACTIONS_WIDTH: f32 = 192.0;
 
 /// The row of a sign-in that isn't an account yet. One that waits on Codex's
 /// page `by_browser` can go on with a code, on whichever computer has one.
@@ -2274,6 +2276,7 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
     .width(Length::Fill)
     .into();
     let cancel = || Message::AccountUi(Action::CancelLogin(login.key));
+    let offers_code = by_browser && login.can_use_code();
     let action: Element<'a, Message> = if login.phase.can_dismiss_blocked() {
         let use_code = (login.phase == LoginPhase::CallbackBlocked).then(|| {
             Message::AccountUi(if crate::device::is_remote() {
@@ -2295,6 +2298,7 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
                 .on_press(cancel())
                 .into(),
         ])
+        .align_y(Alignment::Center)
         .into()
     } else if login.phase == LoginPhase::DiscardFailed {
         crate::ui_controls::icon_button(Icon::Refresh, "Retry discard")
@@ -2314,9 +2318,10 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
                 .on_press(cancel())
                 .into(),
         ])
+        .align_y(Alignment::Center)
         .into()
     } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
-        let use_code = (by_browser && login.can_use_code()).then(|| {
+        let use_code = offers_code.then(|| {
             crate::ui_controls::button::quiet(USE_CODE)
                 .on_press(Message::AccountUi(Action::UseCodeInstead(login.key)))
                 .into()
@@ -2325,7 +2330,9 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
             .compact()
             .on_press(cancel())
             .into();
-        widget::row::with_children(use_code.into_iter().chain([cancel])).into()
+        widget::row::with_children(use_code.into_iter().chain([cancel]))
+            .align_y(Alignment::Center)
+            .into()
     } else {
         iced::widget::Space::new().into()
     };
@@ -2334,7 +2341,11 @@ pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, M
         account,
         Vec::new(),
         action,
-        LOGIN_ACTIONS_WIDTH,
+        if offers_code || login.phase.can_dismiss_blocked() {
+            LOGIN_CODE_ACTIONS_WIDTH
+        } else {
+            LOGIN_ACTIONS_WIDTH
+        },
         ROW_HEIGHT,
     )
 }
