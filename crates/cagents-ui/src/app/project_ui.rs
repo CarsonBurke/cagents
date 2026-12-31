@@ -153,7 +153,7 @@ pub struct State {
     pub(super) held_repository_publications: HashMap<ProjectId, (uuid::Uuid, PathBuf)>,
     /// Deletions the user has confirmed, by worktree, until each resolves. A
     /// failed one stays so its row can say why and offer to run it again.
-    deletions: HashMap<WorktreeId, Deletion>,
+    deletions: BTreeMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
@@ -3550,11 +3550,22 @@ impl Cagents {
         if by_row && let Some(id) = target.worktree {
             self.resolve_notice(NoticeKey::WorktreeDelete(id));
         } else if !batched || saved {
-            self.report_status_notice();
-            self.status = Some(worktree_deletion::with_retrieval(
+            let mut notice = worktree_deletion::with_retrieval(
                 deletion_notice(target, &failure),
                 &worktree_restore::saved(&self.project_ui.saved_work),
-            ));
+            );
+            // An immediate sidebar retry can fail with the exact same words
+            // in one update. Vary the message so the status live region still
+            // announces the new refusal.
+            if self
+                .status
+                .as_ref()
+                .is_some_and(|prior| prior.message == notice.message)
+            {
+                notice.message = format!("Tried again. {}", notice.message);
+            }
+            self.report_status_notice();
+            self.status = Some(notice);
         }
         if let Some(deletion) = target
             .worktree

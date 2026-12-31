@@ -4826,23 +4826,55 @@ fn a_retry_before_the_end_of_a_batch_retires_the_old_reason() {
     app.worktree_deletion_failed(&second, Failure::reconfirm(saved));
     drop(app.settle_worktree_batch());
     let report = app.status.as_ref().unwrap();
-    assert_eq!(report.message, "Kept 1 worktree.");
+    assert!(
+        report.message.contains(saved),
+        "saved-work notice must stay visible on top: {}",
+        report.message
+    );
     assert!(report.details.is_none());
     let notices: Vec<_> = app
         .notices
         .recent()
         .map(|entry| entry.notice.message.as_str())
         .collect();
-    assert_eq!(
-        notices.iter().filter(|words| words.contains(saved)).count(),
-        1
-    );
+    assert!(!notices.iter().any(|words| words.contains(saved)));
     assert!(!notices.iter().any(|words| words.contains("Old refusal")));
     assert!(
         notices
             .iter()
             .any(|words| words.contains("Could not delete first"))
     );
+}
+
+/// Immediate sidebar retries (when Candidates isn't showing the row) vary the
+/// status message so screen readers re-announce repeat refusals.
+#[test]
+fn immediate_sidebar_retries_vary_the_status_notice_each_time() {
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let project = app.sidebar_model.projects[0].id;
+    let first = worktrees[0].id;
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first),
+        command: ProjectCommand::Delete,
+    }));
+    app.project_ui.answer_deletion_check(first, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    let target = app.project_ui.deletions[&first].target.clone();
+    app.worktree_deletion_failed(&target, Failure::retry("Old refusal."));
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let first_msg = app.status.as_ref().unwrap().message.clone();
+    assert!(!first_msg.starts_with("Tried again. "), "{first_msg}");
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let second_msg = app.status.as_ref().unwrap().message.clone();
+    assert_eq!(second_msg, format!("Tried again. {first_msg}"));
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let third_msg = app.status.as_ref().unwrap().message.clone();
+    assert_eq!(third_msg, first_msg);
 }
 
 /// A failed deletion the user decides to live with is put away from its

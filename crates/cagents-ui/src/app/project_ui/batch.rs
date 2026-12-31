@@ -52,13 +52,18 @@ impl Batch {
 
     /// Quote one reason the person can't see, keeping the rest of those in
     /// Details. A row can still say what went wrong on an earlier attempt.
-    fn report(&self, app: &Cagents) -> TransientNotice {
+    /// Returns `None` when nothing was deleted and every kept worktree already
+    /// raised its own standalone saved-work notice.
+    fn report(&self, app: &Cagents) -> Option<TransientNotice> {
         let count = candidates_selection_ui::worktrees;
         if self.kept.is_empty() {
-            return TransientNotice::success(
+            return Some(TransientNotice::success(
                 Raised::Asked,
                 format!("Deleted {}", count(self.gone)),
-            );
+            ));
+        }
+        if self.gone == 0 && self.kept.iter().all(|kept| kept.why.is_none()) {
+            return None;
         }
         let kept = count(self.kept.len());
         let mut summary = if self.gone == 0 {
@@ -83,24 +88,23 @@ impl Batch {
             (!shown).then_some(reason)
         });
         let Some(first) = hidden.next() else {
-            if self.kept.iter().all(|kept| kept.why.is_some()) {
-                summary.push_str(if self.kept.len() == 1 {
-                    " Its row says why."
-                } else {
-                    " Their rows say why."
-                });
+            let on_rows = self.kept.iter().filter(|kept| kept.why.is_some()).count();
+            if on_rows == 1 {
+                summary.push_str(" Its row says why.");
+            } else if on_rows > 1 {
+                summary.push_str(" Their rows say why.");
             }
-            return TransientNotice::warning(Raised::Asked, summary);
+            return Some(TransientNotice::warning(Raised::Asked, summary));
         };
         summary.push(' ');
         summary.push_str(first);
         let notice = TransientNotice::warning(Raised::Asked, summary);
         let details: Vec<_> = hidden.collect();
-        if details.is_empty() {
+        Some(if details.is_empty() {
             notice
         } else {
             notice.with_details(details.join("\n"))
-        }
+        })
     }
 }
 
@@ -243,10 +247,11 @@ impl Cagents {
             return Task::none();
         }
         let batch = std::mem::take(&mut self.project_ui.batch);
-        if batch.gone > 0 || !batch.kept.is_empty() {
+        if (batch.gone > 0 || !batch.kept.is_empty())
+            && let Some(report) = batch.report(self)
+        {
             // What was told of the last one, such as where its work went,
             // stands beside the report.
-            let report = batch.report(self);
             if let Some(told) = self.status.replace(report) {
                 self.notices.record(told);
             }
