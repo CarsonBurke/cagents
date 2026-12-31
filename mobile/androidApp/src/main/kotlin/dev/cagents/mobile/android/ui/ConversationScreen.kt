@@ -750,7 +750,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    queue.timing(queued)?.let { "$it · $said" } ?: said,
+                    listOfNotNull(queue.timing(queued), said.ifEmpty { null }).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
                     color = muted,
                     maxLines = 2,

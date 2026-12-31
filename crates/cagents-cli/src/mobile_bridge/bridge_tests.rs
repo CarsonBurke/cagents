@@ -935,6 +935,14 @@ fn a_steer_can_wait_for_compaction_or_be_taken_back_by_stop() {
     assert_eq!(when(&snapshot), Some(QueueTiming::Held));
     snapshot.capabilities.queue_holds = false;
     assert_eq!(when(&snapshot), Some(QueueTiming::NextStep));
+    snapshot.queued_messages[0].delivery = chat::QueueDelivery::NextTurn;
+    snapshot.busy = true;
+    snapshot.compacting = true;
+    assert_eq!(when(&snapshot), Some(QueueTiming::NextTurn));
+    snapshot.queued_messages[0].delivery = chat::QueueDelivery::WithAgent;
+    snapshot.detail = chat::TURN_STOPPING.into();
+    snapshot.capabilities.queue_holds = true;
+    assert_eq!(when(&snapshot), Some(QueueTiming::NextStep));
 }
 
 /// A message already with the agent can't be removed from the phone, and

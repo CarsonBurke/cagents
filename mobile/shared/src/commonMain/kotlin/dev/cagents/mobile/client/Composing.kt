@@ -167,9 +167,8 @@ class QueueSummary(state: ConversationState) {
     }
 
     /** An older computer says only whether the agent already has the message. */
-    private fun schedule(message: QueuedMessage): QueueTiming = when {
+    private fun schedule(message: QueuedMessage): QueueTiming = message.timing ?: when {
         message.withAgent -> QueueTiming.NextStep
-        message.timing != null -> message.timing
         busy -> QueueTiming.NextTurn
         else -> QueueTiming.Held
     }

@@ -225,5 +225,10 @@ class ComposingTest {
         val held = summary(listOf(withdrawn, handedOff), busy = false)
         assertEquals("Waiting for you", held.timing(withdrawn))
         assertEquals("Next step", held.timing(handedOff))
+        val future = QueuedMessage("future", timing = QueueTiming.Unknown)
+        val mixedFuture = summary(listOf(steer, future), busy = true)
+        assertEquals("2 queued", mixedFuture.title)
+        assertEquals("Next step", mixedFuture.timing(steer))
+        assertNull(mixedFuture.timing(future))
     }
 }
