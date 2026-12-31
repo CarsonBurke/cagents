@@ -1061,12 +1061,50 @@ fn lock_wakers(state: &CancellationState) -> MutexGuard<'_, Vec<(u64, Cancellati
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Whether a streaming stdout consumer wants more chunks or is done.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamControl {
+    Continue,
+    Stop,
+}
+
+/// Result of executing a command whose stdout was consumed incrementally.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StreamedProcessOutput {
+    /// Process exit details and captured stderr; `stdout` is empty because
+    /// bytes were handed directly to the streaming callback.
+    pub output: ProcessOutput,
+    /// True when the streaming callback returned [`StreamControl::Stop`] and
+    /// the child was terminated early without error.
+    pub stopped_early: bool,
+}
+
 pub trait ProcessExecutor: Send + Sync {
     fn execute(
         &self,
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure>;
+
+    /// Executes `command`, feeding stdout chunks incrementally into `on_stdout`
+    /// without buffering stdout in memory. Returning [`StreamControl::Stop`]
+    /// ends the child cleanly and returns `Ok` with `stopped_early == true`.
+    fn execute_streaming_stdout(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+        on_stdout: &mut dyn FnMut(&[u8]) -> StreamControl,
+    ) -> Result<StreamedProcessOutput, ProcessFailure> {
+        let output = self.execute(command, cancellation)?;
+        let stopped_early = matches!(on_stdout(&output.stdout), StreamControl::Stop);
+        Ok(StreamedProcessOutput {
+            output: ProcessOutput {
+                stdout: Vec::new(),
+                ..output
+            },
+            stopped_early,
+        })
+    }
 }
 
 /// Runs commands as real child processes.
@@ -1085,6 +1123,32 @@ impl ProcessExecutor for SystemProcessExecutor {
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
         self.execute_with_output_peer(spec, cancellation, None)
+    }
+
+    fn execute_streaming_stdout(
+        &self,
+        spec: &CommandSpec,
+        cancellation: &CancellationToken,
+        on_stdout: &mut dyn FnMut(&[u8]) -> StreamControl,
+    ) -> Result<StreamedProcessOutput, ProcessFailure> {
+        #[cfg(feature = "ui")]
+        if crate::device_selection::is_remote() {
+            return Err(process_failure(
+                spec,
+                ProcessFailureKind::Spawn,
+                "remote commands must run through the selected daemon",
+                false,
+            ));
+        }
+        if cancellation.is_cancelled() {
+            return Err(process_failure(
+                spec,
+                ProcessFailureKind::Cancelled,
+                "operation was cancelled before launch",
+                false,
+            ));
+        }
+        poll::execute_streaming(spec, cancellation, None, on_stdout)
     }
 }
 
