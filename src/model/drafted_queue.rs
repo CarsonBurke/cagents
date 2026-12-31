@@ -65,8 +65,15 @@ impl DraftedQueue {
         }
     }
 
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 256
+    }
+
     /// The caller has already checked that the window hasn't taken this ID.
     pub fn remember(&mut self, id: String) {
+        if !Self::valid_id(&id) || self.ids.iter().any(|existing| existing == &id) {
+            return;
+        }
         if self.ids.len() == Self::LIMIT {
             self.ids.remove(0);
         }

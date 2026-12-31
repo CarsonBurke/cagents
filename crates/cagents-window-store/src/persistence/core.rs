@@ -2787,12 +2787,29 @@ impl StateStore {
             }
         }
         // Only this workspace can vouch for the individual messages that
-        // reached its drafts. A missing or unreadable proof settles nothing.
-        let mut drafted = metadata(&transaction, &drafted_queues_key(&id.to_string()))?
-            .and_then(|json| {
-                serde_json::from_str::<HashMap<CardId, crate::model::SavedDraftedQueue>>(&json).ok()
-            })
-            .unwrap_or_default();
+        // reached its drafts. A missing or unreadable entry settles nothing
+        // without discarding other cards' valid proofs.
+        let mut drafted: HashMap<CardId, crate::model::SavedDraftedQueue> =
+            metadata(&transaction, &drafted_queues_key(&id.to_string()))?
+                .and_then(|json| {
+                    serde_json::from_str::<HashMap<String, serde_json::Value>>(&json).ok()
+                })
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .filter_map(|(card_key, value)| {
+                            let card = serde_json::from_value::<CardId>(serde_json::Value::String(
+                                card_key,
+                            ))
+                            .ok()?;
+                            let saved =
+                                serde_json::from_value::<crate::model::SavedDraftedQueue>(value)
+                                    .ok()?;
+                            Some((card, saved))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
         // Resume lists history from every workspace. Load the compact
         // checkpoints along with that window's local draft state.

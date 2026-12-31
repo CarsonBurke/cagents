@@ -1164,10 +1164,14 @@ impl Runtime {
         messages: Vec<chat::QueuedMessage>,
         returned: &mut ReturnedQueueMessages,
     ) {
+        let mut source = self.session.clone();
+        if source.launch.session_id.is_none() {
+            source.launch.session_id = self.snapshot.session_id.clone();
+        }
         if let Some((text, attachments, notice)) = RestoredWaiting::collect_queues(
-            &[QueueForDraft::of(&self.session, &messages)],
+            &[QueueForDraft::of(&source, &messages)],
             RecoveredDelivery::Uncertain,
-            returned,
+            Some((self.target.card, returned)),
             |_| true,
         ) {
             if !text.is_empty() || !attachments.is_empty() {

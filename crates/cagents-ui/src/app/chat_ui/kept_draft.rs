@@ -41,7 +41,7 @@ impl ReturnedQueueMessages {
         conversation: &QueueConversation,
         id: &str,
     ) -> bool {
-        if !conversation.follows_account_moves() {
+        if !conversation.follows_account_moves() || !DraftedQueue::valid_id(id) {
             return true;
         }
         if !self
