@@ -4,12 +4,12 @@ use super::*;
 use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
-    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots, AgentSlotsReply,
-    AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
-    AutomationDiscardFound, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountOwnSettings,
+    AccountReport, AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots,
+    AgentSlotsReply, AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost,
+    AgentsLostReply, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide,
+    AttendedSideReply, AutomationDiscardFound, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, BranchAsk, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
@@ -322,6 +322,9 @@ fn dispatch(
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
+        Some(AccountOwnSettings::CAPABILITY) => {
+            accounts::own_settings(host, client_id, frame, proof)
+        }
         Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
         Some(ModelCatalog::CAPABILITY) => accounts::model_catalog(host, client_id, frame, proof),

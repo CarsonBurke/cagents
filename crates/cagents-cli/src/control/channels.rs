@@ -698,7 +698,7 @@ fn live_terminal(client: &mut ControlClient, target: &str) -> Result<Option<Term
 }
 
 /// The one ID among `ids` that starts with `target`; `what` they identify.
-fn only_id(
+pub(super) fn only_id(
     ids: impl Iterator<Item = TerminalId>,
     target: &str,
     what: &str,

@@ -26,6 +26,8 @@ use iced::advanced as core;
 use iced::advanced::widget::Operation as _;
 use iced::advanced::{Widget, widget::operation};
 use iced::{Element, Length, Size, Vector, window};
+use std::cell::Cell;
+use std::rc::Rc;
 
 use cagents_ui_kit::input_trace::Press;
 
@@ -129,13 +131,54 @@ where
     )
 }
 
-/// [`over_pinned`] for a row that fills its width and fades its words where
-/// they don't fit: while `top` shows, `base` ends before it, so it covers
-/// none of them. A `base` that would take more lines for that keeps its width,
-/// as nothing beneath it may move.
-pub fn over_end<'a, Message, Theme, Renderer>(
+/// What a row and the actions over it share, for [`over_room`]: how much of
+/// its words' cell the actions take, and where that cell is.
+#[derive(Debug)]
+pub struct Room {
+    /// How far within the row the cell starts.
+    start: f32,
+    width: Cell<f32>,
+    taken: Cell<f32>,
+}
+
+impl Room {
+    /// In a cell that starts this far within its row, with `taken` of its end
+    /// already kept free.
+    pub fn new(start: f32, taken: f32) -> Rc<Self> {
+        Rc::new(Self {
+            start,
+            width: Cell::new(0.0),
+            taken: Cell::new(taken),
+        })
+    }
+
+    pub fn start(&self) -> f32 {
+        self.start
+    }
+
+    /// How much of the cell's end its words leave free.
+    pub fn taken(&self) -> f32 {
+        self.taken.get()
+    }
+
+    /// How wide the cell is, with what is taken of it.
+    pub fn width(&self) -> f32 {
+        self.width.get()
+    }
+
+    pub fn set_width(&self, width: f32) {
+        self.width.set(width);
+    }
+}
+
+/// [`over_pinned`] for a row that fades its words where they don't fit: `top`
+/// goes at the end of the words' cell, and while it shows, the words end
+/// before it. What follows the cell, such as a time, and the row itself stay
+/// where they are.
+pub fn over_room<'a, Message, Theme, Renderer>(
     base: impl Into<Element<'a, Message, Theme, Renderer>>,
     top: impl Into<Element<'a, Message, Theme, Renderer>>,
+    room: Rc<Room>,
     pinned: bool,
 ) -> Element<'a, Message, Theme, Renderer>
 where
@@ -147,7 +190,7 @@ where
         base.into(),
         top.into(),
         pinned,
-        Fit::End,
+        Fit::Room(room),
         Reveal::OnFocusInTop,
     )
 }
@@ -176,7 +219,8 @@ pub enum Place {
 pub enum Otherwise {
     /// Over the lower corner of a `base` whose last line is blank there.
     Corner(f32),
-    /// Above it, or beneath it while its top is out of view.
+    /// Above it, or over its lower edge while there is no room in view: on
+    /// the blank beneath its last line and the gap that follows.
     Above(f32),
 }
 
@@ -248,14 +292,14 @@ where
 }
 
 /// How `top` is laid out over `base`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 enum Fit {
     /// Within `base`'s bounds, as iced does.
     Within,
     /// At its own width, both at this part of the wider of the two.
     Natural(iced::Alignment),
-    /// At its own width at the end of `base`, which makes room for it.
-    End,
+    /// At its own width in this room, which `base` makes for it.
+    Room(Rc<Room>),
 }
 
 /// Which keyboard focus, besides the pointer, shows `top`.
@@ -326,7 +370,7 @@ where
         is_base_focused: bool,
         is_top_overlay_active: bool,
         is_hovered: bool,
-        /// `base` ends before `top`, for [`Fit::End`].
+        /// `base`'s words end before `top`, for [`Fit::Room`].
         makes_room: bool,
     }
 
@@ -389,10 +433,31 @@ where
             renderer: &Renderer,
             limits: &layout::Limits,
         ) -> layout::Node {
+            // The room is taken before `base` is laid out around it.
+            let in_room = if let Fit::Room(room) = &self.fit {
+                let top = self.top.as_widget_mut().layout(
+                    &mut tree.children[1],
+                    renderer,
+                    &layout::Limits::new(Size::ZERO, limits.max()),
+                );
+                let makes_room = tree.state.downcast_ref::<State>().makes_room;
+                room.taken
+                    .set(if makes_room { top.size().width } else { 0.0 });
+                Some((top, room))
+            } else {
+                None
+            };
             let base = self
                 .base
                 .as_widget_mut()
                 .layout(&mut tree.children[0], renderer, limits);
+            if let Some((top, room)) = in_room {
+                let x = (room.start + room.width.get() - top.size().width).max(0.0);
+                return layout::Node::with_children(
+                    base.size(),
+                    vec![base, top.move_to(iced::Point::new(x, 0.0))],
+                );
+            }
             let align_x = match self.fit {
                 Fit::Within => {
                     let top = self.top.as_widget_mut().layout(
@@ -402,32 +467,7 @@ where
                     );
                     return layout::Node::with_children(base.size(), vec![base, top]);
                 }
-                Fit::End => {
-                    let size = base.size();
-                    let top = self.top.as_widget_mut().layout(
-                        &mut tree.children[1],
-                        renderer,
-                        &layout::Limits::new(Size::ZERO, size),
-                    );
-                    let before = size.width - top.size().width;
-                    let mut lay_out_base = |limits: &layout::Limits| {
-                        self.base
-                            .as_widget_mut()
-                            .layout(&mut tree.children[0], renderer, limits)
-                    };
-                    let base = if tree.state.downcast_ref::<State>().makes_room {
-                        let short = lay_out_base(&limits.max_width(before));
-                        if short.size().height == size.height {
-                            short
-                        } else {
-                            lay_out_base(limits)
-                        }
-                    } else {
-                        base
-                    };
-                    let top = top.move_to(iced::Point::new(before, 0.0));
-                    return layout::Node::with_children(size, vec![base, top]);
-                }
+                Fit::Room(_) => unreachable!("laid out above"),
                 Fit::Natural(align_x) => align_x,
             };
             let height = base.size().height;
@@ -619,7 +659,7 @@ where
 
             let state = tree.state.downcast_mut::<State>();
             let is_visible = is_hovered || state.is_revealed(self.pinned);
-            if self.fit == Fit::End && is_visible != state.makes_room {
+            if matches!(self.fit, Fit::Room(_)) && is_visible != state.makes_room {
                 state.makes_room = is_visible;
                 shell.invalidate_layout();
             }
@@ -898,10 +938,11 @@ where
             let max_x = (self.clip.x + self.clip.width - size.width).max(min_x);
             let clip_bottom = self.clip.y + self.clip.height;
             let is_above = raw.y + size.height <= self.anchor.y;
-            let raw = if is_above && raw.y < self.clip.y {
-                Point::new(raw.x, self.anchor.y + self.anchor.height + self.gap)
-            } else {
-                raw
+            let raw = match self.place {
+                Place::Before { foot, .. } if is_above && raw.y < self.clip.y => {
+                    Point::new(raw.x, self.anchor.y + self.anchor.height - foot)
+                }
+                _ => raw,
             };
             let (x, y) = if raw.y + size.height <= clip_bottom {
                 (raw.x, raw.y)
@@ -2026,34 +2067,60 @@ mod tests {
         assert_eq!(at(400.0, 36.0, above), Vector::new(266.0, -26.0));
     }
 
-    /// The words of a row end before its actions while they show, and the row
-    /// keeps its height; one that would need more lines isn't narrowed.
+    /// While they show, the actions of a row take their room from its words'
+    /// cell before the row is laid out, and stand at the end of that cell. The
+    /// row keeps its size.
     #[test]
-    fn a_row_makes_room_for_the_actions_at_its_end() {
-        use iced::widget::{Space, row};
+    fn a_row_makes_room_for_its_actions_among_its_words() {
+        use iced::widget::Space;
+
+        /// The words' cell: what is left of the row before 60 px of time.
+        struct Words(Rc<Room>);
+        impl Widget<(), cosmic::Theme, cosmic::Renderer> for Words {
+            fn size(&self) -> Size<iced::Length> {
+                Size::new(iced::Length::Fill, iced::Length::Fixed(20.0))
+            }
+            fn layout(
+                &mut self,
+                _: &mut Tree,
+                _: &cosmic::Renderer,
+                limits: &Limits,
+            ) -> iced::advanced::layout::Node {
+                self.0.set_width(limits.max().width - self.0.start() - 60.0);
+                iced::advanced::layout::Node::new(Size::new(limits.max().width, 20.0))
+            }
+            fn draw(
+                &self,
+                _: &Tree,
+                _: &mut cosmic::Renderer,
+                _: &cosmic::Theme,
+                _: &iced::advanced::renderer::Style,
+                _: Layout<'_>,
+                _: mouse::Cursor,
+                _: &iced::Rectangle,
+            ) {
+            }
+        }
 
         let renderer = headless_renderer();
         let viewport = iced::Rectangle::with_size(Size::new(400.0, 400.0));
         let limits = Limits::new(Size::ZERO, viewport.size());
-        let base_width = |wraps: bool, hovered: bool| {
-            let base: Element<'_, (), cosmic::Theme, cosmic::Renderer> = if wraps {
-                row![
-                    Space::new().width(200.0).height(20.0),
-                    Space::new().width(200.0).height(20.0),
-                ]
-                .wrap()
-                .into()
-            } else {
-                Space::new().width(iced::Length::Fill).height(20.0).into()
-            };
-            let mut element = over_end(base, Space::new().width(100.0).height(20.0), false);
-            let mut tree = Tree::new(element.as_widget());
-            let mut node = element
-                .as_widget_mut()
-                .layout(&mut tree, &renderer, &limits);
-            let position = Point::new(20.0, if hovered { 10.0 } else { 300.0 });
+        let room = Room::new(30.0, 0.0);
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_room(
+            Element::new(Words(room.clone())),
+            Space::new().width(100.0).height(20.0),
+            room.clone(),
+            false,
+        );
+        let mut tree = Tree::new(element.as_widget());
+        let mut node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        for (y, shown) in [(300.0, false), (10.0, true), (12.0, true), (300.0, false)] {
+            let position = Point::new(50.0, y);
             let mut messages = Vec::new();
             let mut shell = iced::advanced::Shell::new(&mut messages);
+            let was = room.taken() > 0.0;
             element.as_widget_mut().update(
                 &mut tree,
                 &iced::Event::Mouse(mouse::Event::CursorMoved { position }),
@@ -2064,19 +2131,59 @@ mod tests {
                 &mut shell,
                 &viewport,
             );
-            assert_eq!(shell.is_layout_invalid(), hovered);
-            if hovered {
-                node = element
-                    .as_widget_mut()
-                    .layout(&mut tree, &renderer, &limits);
-            }
+            // Moving along the row lays nothing out again.
+            assert_eq!(shell.is_layout_invalid(), shown != was, "at {y}");
+            node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            assert_eq!(room.taken(), if shown { 100.0 } else { 0.0 }, "at {y}");
             assert_eq!(node.size(), Size::new(400.0, 20.0));
-            assert_eq!(node.children()[1].bounds().x, 300.0);
-            node.children()[0].size().width
+            assert_eq!(node.children()[1].bounds().x, 240.0);
+        }
+    }
+
+    /// With no room above it in view, the actions go over the message's lower
+    /// edge, not over what follows it.
+    #[test]
+    fn actions_with_no_room_above_go_over_the_lower_edge() {
+        use iced::widget::Space;
+
+        let place = Place::Before {
+            foot: 8.0,
+            otherwise: Otherwise::Above(34.0),
         };
-        assert_eq!(base_width(false, false), 400.0);
-        assert_eq!(base_width(false, true), 300.0);
-        assert_eq!(base_width(true, true), 400.0);
+        let mut element: Element<'_, (), cosmic::Theme, cosmic::Renderer> = over_under(
+            Space::new().width(350.0).height(40.0),
+            Space::new().width(100.0).height(24.0),
+            true,
+            place,
+            2.0,
+        );
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(element.as_widget());
+        let window = Size::new(400.0, 400.0);
+        let node =
+            element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &Limits::new(Size::ZERO, window));
+        for (down, expected) in [(60.0, 34.0), (26.0, 0.0), (25.0, 57.0), (0.0, 32.0)] {
+            let mut overlay = element
+                .as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::with_offset(Vector::new(50.0, down), &node),
+                    &renderer,
+                    &iced::Rectangle::with_size(window),
+                    Vector::ZERO,
+                )
+                .expect("pinned actions show");
+            let placed = overlay.as_overlay_mut().layout(&renderer, window);
+            assert_eq!(
+                placed.bounds().position(),
+                Point::new(266.0, expected),
+                "{down} down"
+            );
+        }
     }
 
     /// A selection can come to a message only drawn since the button went
@@ -2353,10 +2460,10 @@ mod tests {
         assert!(above_it(&[(300.0, 80.0), (300.0, 58.0), (300.0, 40.0)]));
         assert!(above_it(&[(120.0, 70.0), (160.0, 58.0), (300.0, 40.0)]));
         assert!(!above_it(&[(300.0, 80.0), (300.0, 40.0), (300.0, 20.0)]));
-        // With its top at the edge of the view they are beneath it, from 44 to
-        // 68 down.
+        // With its top at the edge of the view they are over its lower edge,
+        // from 32 to 56 down.
         let at_the_edge = |way: &[(f32, f32)]| shown_from(0.0, above, 350.0, way);
-        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 60.0)]));
+        assert!(at_the_edge(&[(300.0, 20.0), (300.0, 42.0), (300.0, 52.0)]));
 
         let shown_after = |way: &[(f32, f32)]| shown_after(Place::Beside, 350.0, way);
         // They are from 250 to 350 across, and from 44 to 68 down.

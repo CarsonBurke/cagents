@@ -326,6 +326,68 @@ fn a_codex_failure_is_told_without_the_code_above_its_words() {
     assert_eq!(text, &report);
 }
 
+/// The item gives way to the error on the phone, which knows it by its words.
+#[test]
+fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
+    use cagents::agent::Provider;
+    let said = |provider, words: &str, error: &str| {
+        let mut item = text("failed", words);
+        assert!(chat::failure::mark_provider_error(provider, &mut item));
+        let mut failed = snapshot(vec![item]);
+        failed.error = Some(error.into());
+        let update = Mirror::new(provider, place(), true)
+            .update("s", &failed, true)
+            .unwrap();
+        let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+            panic!("a report")
+        };
+        (update.state.error.unwrap(), body.clone())
+    };
+    for (provider, words, shown) in [
+        (
+            Provider::Codex,
+            "stream disconnected before completion: Request blocked.",
+            "Codex's service refused to answer.",
+        ),
+        (
+            Provider::Codex,
+            "This request has been flagged for possible cybersecurity risk.",
+            "Codex's service refused to answer. This request has been flagged for possible cybersecurity risk.",
+        ),
+        (Provider::Codex, "", "Codex stopped with an error"),
+        (
+            Provider::Codex,
+            "Unhandled frame 0x1f in decoder",
+            "Codex stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Omp,
+            "Unhandled frame 0x1f in decoder",
+            "Oh My Pi stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Claude,
+            "The model declined this one.",
+            "The model declined this one.",
+        ),
+    ] {
+        let both = (shown.to_owned(), shown.to_owned());
+        assert_eq!(said(provider, words, words), both);
+        // What the daemon says of the permission mode stays below it.
+        let notice = chat::failure::MODE_UNTAKEN;
+        let (error, item) = said(provider, words, &format!("{words}\n{notice}"));
+        assert_eq!(error, format!("{shown}\n{notice}"));
+        assert_eq!(item, shown);
+    }
+    // One about something else keeps its own words.
+    let (error, _) = said(
+        Provider::Codex,
+        "Unhandled frame",
+        "Couldn't rename the chat",
+    );
+    assert_eq!(error, "Couldn't rename the chat");
+}
+
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);

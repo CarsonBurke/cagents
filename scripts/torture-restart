@@ -374,7 +374,7 @@ INITIAL_START_STEPS_TIMEOUT = 15.0
 MAX_SLOW_LOG_ENTRY_BYTES = 256 * 1024
 MAX_SLOW_LOG_TOTAL_BYTES = 4 * 1024 * 1024
 _START_STEPS_PARTS_RE = re.compile(r'parts_ms="([^"]+)"')
-_START_STEPS_INT_RE = re.compile(r"\b(answering_ms|ready_ms)=(\d+)\b")
+_START_STEPS_INT_RE = re.compile(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms)=(\d+)\b")
 
 
 def _format_head_tail_bytes(head_buf, tail_buf, total_bytes, max_bytes):

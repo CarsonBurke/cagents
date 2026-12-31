@@ -1346,37 +1346,6 @@ fn the_grid_pitch_is_a_whole_number_of_physical_pixels() {
     }
 }
 
-/// Startup leaves only faces that can be shaped, in time that does not
-/// hold up the first frame on a desktop with many fonts installed.
-#[test]
-fn startup_leaves_the_font_database_only_faces_that_can_be_shaped() {
-    // The installed fonts load on first use; only the check is timed.
-    drop(font_system().read());
-    let started = std::time::Instant::now();
-    let dropped = drop_faces_without_advances();
-    let elapsed = started.elapsed();
-    let guard = font_system()
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let faces = guard.db().faces().count();
-    assert!(
-        guard
-            .db()
-            .faces()
-            .all(|face| face_has_advances(guard.db(), face.id))
-    );
-    drop(guard);
-    eprintln!(
-        "checked {} faces, dropped {dropped}, in {elapsed:?}",
-        faces + dropped
-    );
-    assert_eq!(
-        drop_faces_without_advances(),
-        dropped,
-        "startup's second call reports the first one's work"
-    );
-}
-
 /// Every installed family whose faces `fontdb` flags as `monospaced` or
 /// not, interned and deduplicated.
 ///
@@ -1392,7 +1361,7 @@ fn installed_families(monospaced: bool) -> Vec<&'static str> {
         .db()
         .faces()
         .filter(|face| face.monospaced == monospaced)
-        .filter(|face| face_has_advances(guard.db(), face.id))
+        .filter(|face| declares_advances(guard.db(), face.id))
         .filter_map(|face| face.families.first())
         .map(|(name, _)| intern_family(name))
         .collect();
@@ -1400,6 +1369,23 @@ fn installed_families(monospaced: bool) -> Vec<&'static str> {
     names.sort_unstable();
     names.dedup();
     names
+}
+
+/// Whether `face` says how wide its glyphs are. One that doesn't can't be
+/// shaped, and the application leaves it out.
+fn declares_advances(
+    database: &cosmic_text::fontdb::Database,
+    face: cosmic_text::fontdb::ID,
+) -> bool {
+    use cosmic_text::skrifa::{FontRef, raw::TableProvider};
+
+    database
+        .with_face_data(face, |data, index| {
+            FontRef::from_index(data, index)
+                .and_then(|font| font.hhea())
+                .is_ok_and(|hhea| hhea.number_of_h_metrics() > 0)
+        })
+        .unwrap_or(false)
 }
 
 /// Whether every face of `family` measures fixed-pitch, which is what
@@ -1410,58 +1396,6 @@ fn family_is_fixed_pitch(font_size: f32, family: &'static str) -> bool {
         advance(ADVANCE_SAMPLE, font_size, family, key)
             .is_none_or(|base| is_fixed_pitch(font_size, family, key, base))
     })
-}
-
-/// An OpenType table directory holding one `hhea` table, alone or as the
-/// second face of a collection.
-fn font_with_metric_count(count: u16, collection: bool) -> Vec<u8> {
-    let directory = if collection { 20 } else { 0 };
-    let table = directory + 12 + 16;
-    let mut data = Vec::new();
-    if collection {
-        data.extend(b"ttcf");
-        data.extend([0, 1, 0, 0]);
-        data.extend(2u32.to_be_bytes());
-        data.extend(0u32.to_be_bytes());
-        data.extend((directory as u32).to_be_bytes());
-    }
-    data.extend([0, 1, 0, 0]);
-    data.extend(1u16.to_be_bytes());
-    data.extend([0; 6]);
-    data.extend(b"hhea");
-    data.extend([0; 4]);
-    data.extend((table as u32).to_be_bytes());
-    data.extend(36u32.to_be_bytes());
-    data.extend([0; 34]);
-    data.extend(count.to_be_bytes());
-    data
-}
-
-#[test]
-fn a_face_without_horizontal_metrics_is_recognized() {
-    assert_eq!(
-        horizontal_metric_count(&font_with_metric_count(0, false), 0),
-        Some(0)
-    );
-    assert_eq!(
-        horizontal_metric_count(&font_with_metric_count(7, false), 0),
-        Some(7)
-    );
-    assert_eq!(
-        horizontal_metric_count(&font_with_metric_count(7, true), 1),
-        Some(7)
-    );
-    // A single font has no second face, and a truncated one no table.
-    assert_eq!(
-        horizontal_metric_count(&font_with_metric_count(7, false), 1),
-        None
-    );
-    let truncated = font_with_metric_count(7, false);
-    assert_eq!(
-        horizontal_metric_count(&truncated[..truncated.len() - 1], 0),
-        None
-    );
-    assert_eq!(horizontal_metric_count(b"", 0), None);
 }
 
 #[test]

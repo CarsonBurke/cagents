@@ -615,6 +615,28 @@ esac
         self.assertEqual([task["task_id"] for task in level["tasks"]], ["follow"])
         peer.finish()
 
+    def test_a_running_call_asked_into_the_background_releases_its_frames(self):
+        self.frames({"type": "assistant", "uuid": "call", "message": {
+                        "id": "call", "role": "assistant", "content": [
+                            {"type": "tool_use", "id": "build", "name": "Bash",
+                             "input": {"command": "make"}}]}},
+                    {"_await": "backgrounded-build"},
+                    {"type": "user", "uuid": "moved", "message": {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "build", "content": "Moved"}]}},
+                    {"type": "result", "uuid": "result-@TURN@", "subtype": "success",
+                     "is_error": False},
+                    {"_end": True})
+        peer = self.start_peer()
+        peer.send(prompt(1))
+        peer.until(lambda frame: frame.get("uuid") == "call")
+        for call, moves in (("other", False), ("build", True)):
+            peer.send(control("background_tasks", f"move-{call}", tool_use_id=call))
+            self.assertEqual(peer.response(f"move-{call}")["response"]["response"],
+                             {"backgrounded": moves})
+        peer.until(lambda frame: frame.get("uuid") == "moved")
+        peer.result()
+        peer.finish()
+
     def test_a_stop_for_a_working_scene_agent_still_reports_it_stopped(self):
         (self.config / "fixture-subagents").touch()
         stop = {"type": "control_request", "request_id": "stop-1",

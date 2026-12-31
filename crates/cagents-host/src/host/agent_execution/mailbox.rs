@@ -2580,6 +2580,15 @@ impl Drop for Courier {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Nothing dispatches these any more, and each holds its conversation.
+        // One replaced meanwhile would keep the daemon from ending, as others
+        // still have this courier's handle.
+        let compactions = std::mem::take(
+            &mut (self.handle.0.state.lock())
+                .unwrap_or_else(|p| p.into_inner())
+                .compactions,
+        );
+        drop(compactions);
     }
 }
 

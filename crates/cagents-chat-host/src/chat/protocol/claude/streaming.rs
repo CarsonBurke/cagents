@@ -212,6 +212,11 @@ impl ActiveMessages {
         }))
     }
 
+    /// Whether `parent`'s message is still being written.
+    pub(super) fn is_open(&self, parent: &str) -> bool {
+        self.by_parent.contains_key(parent)
+    }
+
     /// Ends `parent`'s message, returning the tool calls it began that
     /// nothing settled.
     #[must_use]

@@ -1592,7 +1592,7 @@ class StartStepsAndSlowLogTests(unittest.TestCase):
     def test_parse_start_steps_variants_and_edge_cases(self):
         line1 = (
             '2026-12-25T13:21:31Z  INFO cagents_host::host: cagents daemon is ready '
-            'instance="development-torture" answering_ms=11 ready_ms=250 '
+            'instance="development-torture" answering_ms=11 ready_ms=250 helpers=2 slowest_helper_ms=7 '
             'parts_ms="lease 0.4, own records 12.5, Work board 23.2, bundled CLI 3.1, other services 4.0"\n'
         )
         parsed = torture.parse_start_steps(line1)
@@ -1601,6 +1601,8 @@ class StartStepsAndSlowLogTests(unittest.TestCase):
             {
                 "answering_ms": 11,
                 "ready_ms": 250,
+                "helpers": 2,
+                "slowest_helper_ms": 7,
                 "parts_ms": {
                     "lease": 0.4,
                     "own records": 12.5,

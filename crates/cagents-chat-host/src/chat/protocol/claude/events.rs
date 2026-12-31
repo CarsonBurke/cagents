@@ -14,6 +14,7 @@ impl Claude {
     pub(super) fn task_ended(&mut self, task: &str, status: ToolStatus) {
         if status != ToolStatus::Waiting {
             self.started_tasks.retain(|known| known != task);
+            self.moved_commands.retain(|known| known != task);
         }
     }
 
@@ -25,7 +26,7 @@ impl Claude {
             .started_tasks
             .iter()
             .chain(&self.tasks)
-            .filter(|task| !self.foreground_tasks.contains(task))
+            .filter(|task| !self.in_foreground(task))
             .collect::<HashSet<_>>();
         self.launches.len() + tasks.len()
     }
@@ -92,7 +93,11 @@ impl Claude {
             .retain(|id| self.background_agents.contains(id));
         self.stranded_agents
             .retain(|id, _| self.background_agents.contains(id));
-        let foreground: HashSet<String> = self.foreground_tasks.iter().cloned().collect();
+        let foreground: HashSet<String> = self
+            .foreground_tasks
+            .iter()
+            .map(|command| command.task.clone())
+            .collect();
         let dead_task = |task: &String| -> bool {
             if foreground.contains(task) {
                 return true;
@@ -255,6 +260,7 @@ impl Claude {
                 async_input,
                 side_questions,
                 spares_background,
+                moves_commands,
                 send_now_advertised,
                 saved_root,
                 saved_source,
@@ -417,6 +423,7 @@ impl Claude {
                 agent_order,
                 report_tasks,
                 foreground_tasks,
+                moved_commands,
                 task_outcomes,
                 history_outcomes,
                 evicted_launches,
@@ -1777,11 +1784,11 @@ impl Claude {
                         // Claude Code holds the courier's message from here
                         // on: it runs in this turn, or after it if none is
                         // left. The courier hears as it starts.
-                        message.admitted = true;
+                        message.admit();
                     }
                     if state == "queued" {
                         if let Some(message) = self.submissions.get_mut(id) {
-                            message.admitted = true;
+                            message.admit();
                             if !message.courier
                                 && message.deferred.is_some()
                                 && !self.queued.iter().any(|queued| queued.id == id)

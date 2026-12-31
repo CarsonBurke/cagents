@@ -359,9 +359,12 @@ impl Cagents {
             }
             return Task::batch([given_up, self.observe_update_resume_advance(target.card)]);
         }
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) else {
             return Task::none();
         };
+        if runtime.target != target {
+            return Task::none();
+        }
         // Wakes come only from a live connection.
         let Some(handle) = runtime.handle().cloned() else {
             return Task::none();
@@ -426,7 +429,8 @@ impl Cagents {
                     );
                 // What the provider holds is saved as it changes, so a
                 // queue outlives a provider that goes with the computer.
-                let restored_waiting = runtime.restore_exited_queue();
+                let restored_waiting =
+                    runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
                 let ended = runtime.snapshot.exited || runtime.disconnected;
                 let takes_commands = !ended && runtime.snapshot.ready;
