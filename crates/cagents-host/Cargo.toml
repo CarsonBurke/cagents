@@ -68,6 +68,7 @@ libc.workspace = true
 memchr.workspace = true
 notify.workspace = true
 postcard = { workspace = true, features = ["use-std"] }
+regex.workspace = true
 rusqlite.workspace = true
 rustix = { workspace = true, features = ["fs"] }
 serde = { workspace = true, features = ["derive", "rc"] }

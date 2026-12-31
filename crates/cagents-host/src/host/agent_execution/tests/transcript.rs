@@ -3,7 +3,10 @@ use super::*;
 use crate::agent_execution::{
     Lineage, Placement,
     directory::{Directory, Members, Scope, Surface as DirectorySurface},
-    transcript::{Content, Page, Query},
+    transcript::{
+        Content, MAX_PAGE_BYTES, Page, Query,
+        search::{Found, Pattern, Sender, Wanted},
+    },
 };
 use crate::model::{ChannelId, TerminalId};
 use serde_json::json;
@@ -24,6 +27,11 @@ fn read(host: &SharedHost, authority: &Authority, query: Query) -> Result<Page, 
         Reply::Transcript(page) => Ok(page),
         reply => panic!("unexpected reply {reply:?}"),
     }
+}
+
+fn find(host: &SharedHost, wanted: &Wanted) -> Result<Found, String> {
+    super::super::locate_transcript(host, &Authority::default(), &wanted.session)?
+        .find(host, wanted)
 }
 
 fn members(
@@ -190,7 +198,35 @@ fn an_acp_transcript_pages_through_a_saved_pane_without_starting_its_provider() 
             matches!(&last.entries[..], [entry] if matches!(&entry.content, Content::Assistant { text, .. } if text.text == "The fixture is ready."))
         );
 
-        // So does an ID given out for a session that nothing lists any more.
+        // Both messages name the fixture, and one of them is the person's.
+        let mut wanted = Wanted {
+            session: session.clone(),
+            find: Some(Pattern {
+                text: "FIXTURE( is|$)".into(),
+                regex: true,
+            }),
+            limit: 20,
+            bytes: MAX_PAGE_BYTES,
+            ..Wanted::default()
+        };
+        let found = find(&host, &wanted).unwrap();
+        assert_eq!(found.page.session, last.session);
+        assert_eq!(found.page.entries.len(), 2);
+        assert_eq!(found.page.entries[1].id, last.entries[0].id);
+        assert!(found.marks.iter().all(|mark| mark.matched));
+        assert_eq!((found.page.earlier, found.later), (None, None));
+        wanted.from = Some(Sender::Person);
+        assert_eq!(find(&host, &wanted).unwrap().page.entries.len(), 1);
+        wanted.find.as_mut().unwrap().regex = false;
+        assert!(find(&host, &wanted).unwrap().page.entries.is_empty());
+        wanted.find = Some(Pattern {
+            text: "(".into(),
+            regex: true,
+        });
+        let refused = find(&host, &wanted).unwrap_err();
+        assert!(refused.starts_with("Cannot search for"), "{refused}");
+
+        // An ID given out for a session that nothing lists any more reads it too.
         let earlier = TerminalId::new();
         drop(
             model
