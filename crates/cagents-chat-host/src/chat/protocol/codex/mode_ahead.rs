@@ -75,7 +75,9 @@ impl ChildTurn {
     fn reported(status: &Value) -> Option<Self> {
         match super::agent_status(status) {
             Some(chat::ToolStatus::Running) => Some(Self::Unconfirmed),
-            Some(chat::ToolStatus::Succeeded | chat::ToolStatus::Stopped) => Some(Self::Ended),
+            Some(
+                chat::ToolStatus::Succeeded | chat::ToolStatus::Stopped | chat::ToolStatus::Failed,
+            ) => Some(Self::Ended),
             _ => None,
         }
     }
@@ -179,12 +181,21 @@ impl Codex {
     /// named turn has its own parser to order them. Leave removal to
     /// `follow_ahead`, which compares modes and publishes the change.
     pub(super) fn observe_given_child(&mut self, id: &str, method: &str, params: &Value) {
-        if self.given.is_empty()
-            || self
-                .children
-                .get(id)
-                .is_some_and(|child| child.turn().is_some())
-        {
+        if self.given.is_empty() {
+            return;
+        }
+        if let Some(active_turn) = self.children.get(id).and_then(|child| child.turn()) {
+            for given in self
+                .given
+                .iter_mut()
+                .filter(|given| given.thread == id && given.child != ChildTurn::Ended)
+            {
+                given.child = if active_turn == given.turn {
+                    ChildTurn::Following
+                } else {
+                    ChildTurn::Ended
+                };
+            }
             return;
         }
         let turn = params["turn"]["id"]

@@ -603,7 +603,9 @@ fn a_subagent_with_more_access_is_awaited_by_a_new_connection() {
     for listed in [false, true] {
         for end in [
             child_status("idle"),
+            child_status("systemError"),
             json!({"method":"thread/closed","params":{"threadId":"child"}}),
+            json!({"method":"thread/deleted","params":{"threadId":"child"}}),
             json!({"method":"turn/completed","params":{"threadId":"child",
                 "turn":{"id":"child-turn","status":"completed","items":[]}}}),
             json!({"method":"turn/started","params":{"threadId":"child",
@@ -668,23 +670,42 @@ fn a_reply_about_a_child_does_not_undo_live_activity() {
     }
 
     // The child's initial read predates the frames buffered behind it.
-    for running in [false, true] {
-        let (mut next, id) = looking_for_child(&left, true);
-        if running {
-            next.receive(same_turn_started()).unwrap();
-        }
-        let read = next
-            .receive(json!({"id":id,"result":{
-                "thread":{"id":"child","status":{"type":"idle"}},
-                "initialTurnsPage":{"data":[],"nextCursor":null}
-            }}))
-            .unwrap();
-        if running {
-            still_waiting(&next, &read, &left);
-        } else {
-            assert_eq!(modes(&read), (Some(Some("readOnly")), Some(None)));
+    for status in ["idle", "systemError"] {
+        for running in [false, true] {
+            let (mut next, id) = looking_for_child(&left, true);
+            if running {
+                next.receive(same_turn_started()).unwrap();
+            }
+            let read = next
+                .receive(json!({"id":id,"result":{
+                    "thread":{"id":"child","status":{"type":status}},
+                    "initialTurnsPage":{"data":[],"nextCursor":null}
+                }}))
+                .unwrap();
+            if running {
+                still_waiting(&next, &read, &left);
+            } else {
+                assert_eq!(modes(&read), (Some(Some("readOnly")), Some(None)));
+            }
         }
     }
+}
+
+#[test]
+fn an_adopted_child_turn_clears_unconfirmed_access_when_it_ends() {
+    let left = given_to_child();
+    let (mut next, id) = looking_for_child(&left, true);
+    next.receive(unavailable(id)).unwrap();
+    // Simulate a promoted unloaded child whose turn was adopted before its
+    // read failed and before `still_runs` reconciled `given`.
+    next.children
+        .get_mut("child")
+        .unwrap()
+        .adopt_turn("child-turn".into(), &mut Step::default());
+    let ended = child_boundary(&mut next, "turn/completed", "child-turn");
+    assert_eq!(modes(&ended), (Some(Some("readOnly")), Some(None)));
+    assert_eq!(told(&next), (Some("readOnly"), None));
+    assert!(next.left_told.is_empty());
 }
 
 #[test]
