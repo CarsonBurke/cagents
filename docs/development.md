@@ -1651,25 +1651,25 @@ within 15 minutes takes its place in line again, whatever the command. So a
 caller with a time limit of its own can run the command again without going to
 the back. The build host also takes a waiting build out of the line when
 nothing has come from its caller for three minutes, as after a power cut.
-The gate of a native evidence build runs on the build host itself, and so
-leaves the line only once the connection to it closes. A build that already has
-its slot ends with its caller. If that is because the connection was lost, its
-place in line is kept in the same way, for 15 minutes from when the build host
-last heard from the caller or noticed the loss. The next build inside the same
-`exec --hold` takes it at once. The slot itself is free for
-another build only once the lost command has ended there.
+The gate of a native evidence build runs on the build host itself, and so leaves
+the line only once the connection to it closes. A build that already has its
+slot ends with its caller. If that is because the connection was lost, its place
+in line is kept in the same way, for 15 minutes from when the build host last
+heard from the caller or noticed the loss. The next build inside the same
+`exec --hold` takes it at once. The slot itself is free for another build only
+once the lost command has ended there.
 
-A build that fails before any test ran, because something doesn't compile, leaves its
-place for 15 minutes too, and says so. The
-checkout's next build takes it, whether or not it is the same command, so repair
-it and build again rather than start over at the end of the line. A place is kept
-after two such failures and given up at the third, so a checkout that never
-compiles can't hold the front. A build next in line keeps its turn: the one that
-comes back goes right after it. A warning alone counts only for the checks that run
-two commands in one turn, such as `check:cli`, `check:host` and `check:ui` without arguments.
-After a single command the build host is done before the lane counts the warnings.
-A failing documentation test, a build that ran out of memory or a script that fails
-after its builds passed keeps no place.
+A build that fails before any test ran, because something doesn't compile,
+leaves its place for 15 minutes too, and says so. The checkout's next build
+takes it, whether or not it is the same command, so repair it and build again
+rather than start over at the end of the line. A place is kept after two such
+failures and given up at the third, so a checkout that never compiles can't hold
+the front. A build next in line keeps its turn: the one that comes back goes
+right after it. A warning alone counts only for the checks that run two commands
+in one turn, such as `check:cli`, `check:host` and `check:ui` without arguments.
+After a single command the build host is done before the lane counts the
+warnings. A failing documentation test, a build that ran out of memory or a
+script that fails after its builds passed keeps no place.
 
 A build that finishes, fails later or is cancelled keeps no place. One whose client is killed with SIGKILL
 does: the build host can't tell that from a lost connection. The host may not
@@ -1691,10 +1691,11 @@ A quick build goes ahead of longer ones that came up to two hours before it, and
 of none that has waited longer, so those always get their turn. Quick is a kind
 of command whose latest runs held their slots for less than five minutes, by the
 median of those among the last 400 leases, once there are five. On December 30
-these were mostly a single `clippy` or `build`, and the CLI lane's tests. `check:cli`,
-`check:host`, `check:ui` and `test:lib` without arguments were not: checking all
-targets and then the libraries held a slot for 25 minutes. To learn soon whether
-a change compiles, check one target, as in `mise run check:host -- --bin cagentsd`.
+these were mostly a single `clippy` or `build`, and the CLI lane's tests.
+`check:cli`, `check:host`, `check:ui` and `test:lib` without arguments were not:
+checking all targets and then the libraries held a slot for 25 minutes. To learn
+soon whether a change compiles, check one target, as in
+`mise run check:host -- --bin cagentsd`.
 
 While it waits, a build says how many are ahead of it, and again every five
 minutes if that has changed, with why any that came after it went first:
