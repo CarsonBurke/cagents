@@ -1624,6 +1624,10 @@ fn opens_and_continues_after(how: Ended, updates: usize) {
             ProtocolErrorCode::TerminalNotFound,
             "{refusal:?}"
         );
+        assert!(
+            refusal.retryable,
+            "a window asks to continue only such a chat"
+        );
         saved.clone()
     };
     continues_once(&fixture, how, &saved, &shown);
