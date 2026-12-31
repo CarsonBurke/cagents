@@ -27139,6 +27139,204 @@ fn a_press_stays_with_its_bot_and_paused_is_a_button_of_its_own() {
     );
 }
 
+/// The texts and controls of a bot's row in Bot Mode, `width` wide, with the
+/// pointer over it or not.
+fn bot_row_layout(
+    bot: &SidebarBot,
+    width: f32,
+    hovered: bool,
+) -> (Vec<(String, Rectangle)>, Vec<(Id, Rectangle)>) {
+    use cosmic::iced::{
+        Event, Point,
+        advanced::{Shell, clipboard},
+        mouse,
+    };
+    let mut element = bots::bot_row(bot, "", false, true, false);
+    let renderer = headless_renderer();
+    let mut tree = Tree::new(&element);
+    let size = Size::new(width, WORKTREE_ROW_HEIGHT);
+    let limits = layout::Limits::new(Size::ZERO, size);
+    let row = element.as_widget_mut();
+    let mut node = row.layout(&mut tree, &renderer, &limits);
+    if hovered {
+        let at = Point::new(8.0, WORKTREE_ROW_HEIGHT / 2.0);
+        row.update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &Rectangle::with_size(size),
+        );
+        node = row.layout(&mut tree, &renderer, &limits);
+    }
+    let mut collect = TextsAndControls::default();
+    row.operate(&mut tree, Layout::new(&node), &renderer, &mut collect);
+    (collect.texts, collect.controls)
+}
+
+/// The pin lies over the end of a long name, and nothing in the row moves for
+/// it. What the row says at its end stays in sight beside it.
+#[test]
+fn a_bots_pin_stands_before_what_its_row_says() {
+    use crate::bot::End;
+    let name = "Investigate why switching channels stalls with many agents open";
+    let ends = [
+        (None, None),
+        (Some(End::Failed), Some("Failed")),
+        (Some(End::WaitsForInput), Some("Waiting")),
+        (Some(End::WaitsItsTurn), Some("Waiting")),
+        (Some(End::Paused), Some("Paused")),
+        (Some(End::Off), Some("Off")),
+    ];
+    for (end, says) in ends {
+        for (working, unread) in [(false, false), (true, false), (false, true)] {
+            let bot = SidebarBot {
+                id: uuid::Uuid::from_u128(41),
+                name: name.into(),
+                end,
+                working,
+                unread,
+                ..SidebarBot::default()
+            };
+            for width in [200.0, 260.0, 360.0] {
+                let case = format!("{end:?} {working} {unread} at {width}");
+                let (texts, controls) = bot_row_layout(&bot, width, true);
+                assert_eq!(texts, bot_row_layout(&bot, width, false).0, "{case}");
+                let pin = bots::pin_focus_id(bot.id);
+                let pin = controls.iter().find(|(id, _)| *id == pin).unwrap().1;
+                let title = texts.iter().find(|(text, _)| text == name).unwrap().1;
+                assert!(pin.x < title.x + title.width, "{case}: {pin:?} {title:?}");
+
+                let title_at = title.x + 1.0;
+                let said: Vec<_> = texts.iter().filter(|(_, at)| at.x > title_at).collect();
+                if let Some(says) = says.filter(|_| !said.is_empty()) {
+                    // The words, and the room the pin leaves for them.
+                    let [(first, words), (second, room)] = said[..] else {
+                        panic!("{case}: {said:?}");
+                    };
+                    assert_eq!((first.as_str(), second.as_str()), (says, says), "{case}");
+                    assert!((words.x - room.x).abs() < 0.5, "{case}: {words:?} {room:?}");
+                    assert!(pin.x + pin.width <= words.x, "{case}: {pin:?} {words:?}");
+                } else if end.is_none() && !working && !unread {
+                    assert!((pin.x + pin.width - width).abs() < 0.5, "{case}: {pin:?}");
+                } else {
+                    let mark = width - ROW_GUTTER - f32::from(crate::design::ROW_ICON_SIZE);
+                    assert!(pin.x + pin.width <= mark, "{case}: {pin:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The keyboard brings the pin up on a row that isn't highlighted, where its
+/// ground must not show as a block in the middle of the row.
+#[test]
+fn what_a_bots_pin_stands_on_can_not_be_told_from_its_row() {
+    use cosmic::iced::{
+        Color, Event, Point,
+        advanced::{
+            Shell, clipboard,
+            renderer::{Headless as _, Style},
+            widget::operation,
+        },
+        mouse,
+    };
+    let bot = SidebarBot {
+        name: "Bot".into(),
+        ..paused_bot()
+    };
+    let size = Size::new(260.0, WORKTREE_ROW_HEIGHT);
+    let viewport = Rectangle::with_size(size);
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        for selected in [false, true] {
+            for by_pointer in [false, true] {
+                let bot = SidebarBot {
+                    selected,
+                    ..bot.clone()
+                };
+                let mut element = bots::bot_row(&bot, "", false, true, false);
+                let mut renderer = headless_renderer();
+                let mut tree = Tree::new(&element);
+                let row = element.as_widget_mut();
+                let node = row.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+                let at = Point::new(8.0, size.height / 2.0);
+                let cursor = if by_pointer {
+                    row.update(
+                        &mut tree,
+                        &Event::Mouse(mouse::Event::CursorMoved { position: at }),
+                        Layout::new(&node),
+                        mouse::Cursor::Available(at),
+                        &renderer,
+                        &mut clipboard::Null,
+                        &mut Shell::new(&mut Vec::new()),
+                        &viewport,
+                    );
+                    mouse::Cursor::Available(at)
+                } else {
+                    let mut focus = operation::focusable::focus::<()>(bots::pin_focus_id(bot.id));
+                    row.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+                    mouse::Cursor::Unavailable
+                };
+                let mut found = TextsAndControls::default();
+                row.operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+                let pin = bots::pin_focus_id(bot.id);
+                let pin = found.controls.iter().find(|(id, _)| *id == pin).unwrap().1;
+                row.draw(
+                    &tree,
+                    &mut renderer,
+                    &theme,
+                    &Style::default(),
+                    Layout::new(&node),
+                    cursor,
+                    &viewport,
+                );
+                let ground: Color = theme.cosmic().primary(false).base.into();
+                let image = renderer.screenshot(
+                    Size::new(size.width as u32, size.height as u32),
+                    1.0,
+                    ground,
+                );
+                let pixel = |x: f32| {
+                    let at = (size.height as usize / 2 * size.width as usize + x as usize) * 4;
+                    [image[at], image[at + 1], image[at + 2]]
+                };
+                // Clear of the ring around the pin, and of the ground.
+                let (under, beside) = (pixel(pin.x - 4.0), pixel(pin.x - 40.0));
+                let case = format!("selected {selected}, by pointer {by_pointer}");
+                for (under, beside) in under.into_iter().zip(beside) {
+                    assert!(under.abs_diff(beside) <= 1, "{case}: {under} {beside}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bots_pin_pins_it_and_a_pinned_one_is_unpinned() {
+    for (pinned, name) in [(false, "Pin Weekly digest"), (true, "Unpin Weekly digest")] {
+        let mut bot = paused_bot();
+        bot.pinned = pinned;
+        let id = bot.id;
+        let list = BotList {
+            loaded: true,
+            ..BotList::default()
+        };
+        let (model, state) = bot_mode(vec![bot], list);
+        crate::interaction::outwait_double_click();
+        let sent = bot_mode_presses([(&model, name), (&model, name)], &state);
+        assert_eq!(
+            sent,
+            [SidebarAction::TogglePinBot {
+                id,
+                pinned: !pinned
+            }]
+        );
+    }
+}
+
 /// A bot or a page of all bots opens as its row is pressed, as a channel does,
 /// wherever the button is let go.
 #[test]

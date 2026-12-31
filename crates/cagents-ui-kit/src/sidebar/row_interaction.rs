@@ -71,6 +71,22 @@ impl StickyViewport {
     }
 }
 
+/// Whether the pointer is over a row, for what its actions are drawn on: they
+/// show for the keyboard too, over a row that isn't highlighted then.
+/// Refreshed before each draw of them.
+#[derive(Clone, Default)]
+pub(super) struct RowPointed(Rc<Cell<bool>>);
+
+impl RowPointed {
+    pub(super) fn pointer(&self) -> crate::design::Pointer {
+        if self.0.get() {
+            crate::design::Pointer::Over
+        } else {
+            crate::design::Pointer::Away
+        }
+    }
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HeaderPass {
@@ -172,6 +188,7 @@ enum Kind {
     /// over the row instead of beside it.
     Actions {
         reserve: f32,
+        pointed: RowPointed,
     },
     /// One control of a list whose rows keep the keyboard as others come and
     /// go.
@@ -567,7 +584,26 @@ impl<'a> RowInteraction<'a> {
     ) -> Element<'a, SidebarAction> {
         Element::new(Self {
             children: vec![base, actions],
-            kind: Kind::Actions { reserve },
+            kind: Kind::Actions {
+                reserve,
+                pointed: RowPointed::default(),
+            },
+        })
+    }
+
+    /// [`Self::actions`] that cover the row's end with a ground of their own,
+    /// drawn for the pointer `pointed` tells of.
+    pub(super) fn actions_on_ground(
+        base: Element<'a, SidebarAction>,
+        actions: Element<'a, SidebarAction>,
+        pointed: RowPointed,
+    ) -> Element<'a, SidebarAction> {
+        Element::new(Self {
+            children: vec![base, actions],
+            kind: Kind::Actions {
+                reserve: 0.0,
+                pointed,
+            },
         })
     }
 
@@ -818,7 +854,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         // cover. Every other frame the title is measured against the whole
         // row, which is what keeps a reservation out of the resting state.
         let reserve = match self.kind {
-            Kind::Actions { reserve } if reserve > 0.0 => {
+            Kind::Actions { reserve, .. } if reserve > 0.0 => {
                 let state = tree.state.downcast_mut::<State>();
                 state.revealed = state.hovered || state.focused;
                 if state.revealed { reserve } else { 0.0 }
@@ -1007,7 +1043,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         {
             sticky.0.set(viewport.y);
         }
-        let reserves = matches!(self.kind, Kind::Actions { reserve } if reserve > 0.0);
+        let reserves = matches!(self.kind, Kind::Actions { reserve, .. } if reserve > 0.0);
         let state = tree.state.downcast_mut::<State>();
         // A focus operation moves focus without a shell to ask for the
         // relayout that reveals the actions, so lay out what the last
@@ -1656,6 +1692,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 continue;
             }
             if index == 1 {
+                if let Kind::Actions { pointed, .. } = &self.kind {
+                    pointed.0.set(state.hovered);
+                }
                 // A separate renderer layer paints the opaque action strip
                 // after base-row text instead of batching its quad below it.
                 renderer.with_layer(*viewport, |renderer| {
