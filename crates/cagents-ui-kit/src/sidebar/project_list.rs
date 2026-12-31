@@ -9,6 +9,8 @@ pub(super) use super::context_menus::{
     FileMenus, ProjectMenus, context_controls, file_context_controls,
 };
 use super::context_menus::{RowOffers, RunAction, context_controls_with_display};
+use std::rc::Rc;
+
 /// Whether opening search can reveal a focusable input. Compact navigation
 /// uses a popover so the rail never squeezes a text input into its icon width.
 pub fn search_is_reachable(model: &SidebarModel, _mode: SidebarMode) -> bool {
@@ -1314,6 +1316,8 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
             .chain(unavailable.into_iter().map(ListedRow::Unavailable))
             .collect()
     };
+    let list = (searching && !compact).then(|| Rc::new(props.clone()));
+    let mut top = RowGrid::list_padding(compact).top;
     for row in rows {
         match row {
             ListedRow::Project(project) => {
@@ -1325,8 +1329,12 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
                     selection,
                     modal_open,
                     sticky_viewport.clone(),
+                    list.as_ref().map(|props| FoundIn { props, top }),
                 ));
                 ids.push(Some(project_id));
+                let members =
+                    project.channels.len() + project.worktrees.len() + project.cards.len();
+                top += PROJECT_HEADER_HEIGHT + members as f32 * WORKTREE_ROW_HEIGHT + space::S;
             }
             ListedRow::Unavailable(row) => {
                 column = column.push(unavailable_project(
@@ -2886,13 +2894,189 @@ pub(super) fn ordered_members<T>(
     }
 }
 
-fn member_rows(
-    members: Vec<(SelectionRow, Element<'static, SidebarAction>)>,
-    project: &SidebarProject,
-    nav: &NavigationListState,
+/// One of the rows drawn under a project's heading, by its place in the
+/// project.
+#[derive(Clone, Copy)]
+enum Member {
+    Channel(usize),
+    Worktree(usize),
+    Card(usize),
+}
+
+impl Member {
+    /// The rows `listed` has, one kind after another.
+    fn all(listed: &FilteredProject<'_>) -> Vec<Self> {
+        /// Where `item` is in the slice it was borrowed from.
+        fn place<T>(items: &[T], item: &T) -> usize {
+            let offset = std::ptr::from_ref(item).addr() - items.as_ptr().addr();
+            let place = offset / size_of::<T>();
+            debug_assert!(std::ptr::eq(&items[place], item));
+            place
+        }
+        let project = listed.project;
+        let channels = listed.channels.iter();
+        let worktrees = listed.worktrees.iter();
+        let cards = listed.cards.iter();
+        channels
+            .map(|channel| Self::Channel(place(&project.channels, channel)))
+            .chain(worktrees.map(|row| Self::Worktree(place(&project.worktrees, row))))
+            .chain(cards.map(|card| Self::Card(place(&project.panes, card))))
+            .collect()
+    }
+
+    fn row(self, project: &SidebarProject) -> SelectionRow {
+        match self {
+            Self::Channel(at) => SelectionRow::Channel(project.channels[at].id),
+            Self::Worktree(at) => SelectionRow::Worktree(project.id, project.worktrees[at].id),
+            Self::Card(at) => SelectionRow::Card(project.panes[at].id),
+        }
+    }
+}
+
+/// What a project's rows are drawn from.
+#[derive(Clone, Copy)]
+struct MemberViews<'a> {
+    project: &'a SidebarProject,
+    nav: &'a NavigationListState,
+    menus: ProjectMenus<'a>,
+    /// What the list shows as current, as [`header_selection`] has it.
+    selection: Option<SidebarSelection>,
+    drawn_followed_card: Option<CardId>,
     modal_open: bool,
+}
+
+impl MemberViews<'_> {
+    fn view(&self, member: Member) -> Element<'static, SidebarAction> {
+        let Self {
+            project,
+            nav,
+            menus,
+            selection,
+            drawn_followed_card,
+            modal_open,
+        } = *self;
+        let row = member.row(project);
+        let selected = nav.rows.group_size(row);
+        let (content, deletion) = match member {
+            Member::Channel(at) => {
+                let channel = &project.channels[at];
+                let content = channel_view(
+                    project,
+                    channel,
+                    nav.channel_listing(channel),
+                    nav.shown_attention(channel.attention),
+                    modal_open,
+                    false,
+                    selected,
+                    &nav.query,
+                    nav.channel_offers(channel.id),
+                );
+                (content, &channel.deletion)
+            }
+            Member::Worktree(at) => {
+                let worktree = &project.worktrees[at];
+                let content = worktree_view(
+                    project,
+                    worktree,
+                    project.is_primary_worktree(&worktree.path),
+                    selection,
+                    modal_open,
+                    project.github_offer(),
+                    menus,
+                    nav.worktree_row_state(project.id, worktree.id),
+                    false,
+                    selected,
+                    &nav.query,
+                    !nav.hide_worktree_changes_icons,
+                );
+                (content, &worktree.deletion)
+            }
+            Member::Card(at) => {
+                let card = &project.panes[at];
+                return card_view(
+                    Some(project),
+                    card,
+                    nav,
+                    drawn_followed_card,
+                    modal_open,
+                    false,
+                );
+            }
+        };
+        let enabled = !modal_open && *deletion != Some(RowDeletion::Deleting);
+        RowInteraction::selectable(content, row, nav, enabled)
+    }
+}
+
+/// The list a search's rows are part of. It can find thousands, so only those
+/// near the view are built, from the inputs of the list itself.
+#[derive(Clone, Copy)]
+pub(super) struct FoundIn<'a> {
+    props: &'a Rc<SidebarProjectsProps>,
+    /// About how far down the list the project begins.
+    top: f32,
+}
+
+fn found_rows(
+    members: Vec<Member>,
+    views: &MemberViews<'_>,
+    list: FoundIn<'_>,
 ) -> Element<'static, SidebarAction> {
-    let ids = members.iter().map(|(row, _)| *row).collect();
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let MemberViews {
+        project,
+        selection,
+        modal_open,
+        ..
+    } = *views;
+    let selected_undeletable = views.menus.selected_undeletable;
+    let rows: Vec<_> = members.iter().map(|member| member.row(project)).collect();
+    let keys = rows.iter().map(|row| {
+        let mut hasher = DefaultHasher::new();
+        row.hash(&mut hasher);
+        hasher.finish()
+    });
+    let props = Rc::clone(list.props);
+    let project = props
+        .projects
+        .projects
+        .iter()
+        .position(|listed| listed.id == project.id)
+        .expect("the project is one of the list's");
+    let column = crate::ui_controls::culled_column(keys.collect(), move |at| {
+        MemberViews {
+            project: &props.projects.projects[project],
+            nav: &props.nav,
+            menus: ProjectMenus {
+                selected_undeletable,
+                ..props.project_menus()
+            },
+            selection,
+            drawn_followed_card: props.drawn_followed_card,
+            modal_open,
+        }
+        .view(members[at])
+    })
+    .estimate(WORKTREE_ROW_HEIGHT)
+    .section(list.top + PROJECT_HEADER_HEIGHT);
+    // Under a dialog no row takes the keyboard.
+    if modal_open {
+        column.into()
+    } else {
+        column
+            .controls(move |at| selection_row_focus_id(rows[at]))
+            .into()
+    }
+}
+
+fn member_rows(members: Vec<Member>, views: &MemberViews<'_>) -> Element<'static, SidebarAction> {
+    let MemberViews {
+        project,
+        nav,
+        modal_open,
+        ..
+    } = *views;
+    let ids = members.iter().map(|member| member.row(project)).collect();
     let disabled = project
         .channels
         .iter()
@@ -2909,8 +3093,9 @@ fn member_rows(
         // the project's order.
         .chain(project.panes.iter().map(|card| SelectionRow::Card(card.id)))
         .collect();
-    let content = widget::column::with_children(members.into_iter().map(|(_, element)| element))
-        .width(Length::Fill);
+    let content =
+        widget::column::with_children(members.into_iter().map(|member| views.view(member)))
+            .width(Length::Fill);
     RowInteraction::members(
         content.into(),
         project.id,
@@ -2965,6 +3150,7 @@ pub(super) fn undrawn_attention<'a>(
     nav.project_attention(project).without(drawn)
 }
 
+/// `found` is the list this is part of while a search is what it lists.
 pub(super) fn project_view<'a>(
     project: &FilteredProject<'a>,
     expanded: bool,
@@ -2972,6 +3158,7 @@ pub(super) fn project_view<'a>(
     selection: Option<SidebarSelection>,
     modal_open: bool,
     sticky_viewport: row_interaction::StickyViewport,
+    found: Option<FoundIn<'_>>,
 ) -> Element<'static, SidebarAction> {
     let entity = project.project;
     let nav = project.nav;
@@ -3197,77 +3384,30 @@ pub(super) fn project_view<'a>(
     }
 
     if expanded {
-        let mut members = Vec::new();
-        for channel in &project.channels {
-            members.push((
-                SelectionRow::Channel(channel.id),
-                RowInteraction::selectable(
-                    channel_view(
-                        entity,
-                        channel,
-                        nav.channel_listing(channel),
-                        nav.shown_attention(channel.attention),
-                        modal_open,
-                        false,
-                        nav.rows.group_size(SelectionRow::Channel(channel.id)),
-                        &nav.query,
-                        nav.channel_offers(channel.id),
-                    ),
-                    SelectionRow::Channel(channel.id),
-                    nav,
-                    !modal_open && channel.deletion != Some(RowDeletion::Deleting),
-                ),
-            ));
-        }
-        for &worktree in &project.worktrees {
-            members.push((
-                SelectionRow::Worktree(project_id, worktree.id),
-                RowInteraction::selectable(
-                    worktree_view(
-                        entity,
-                        worktree,
-                        entity.is_primary_worktree(&worktree.path),
-                        selection,
-                        modal_open,
-                        entity.github_offer(),
-                        project.menus,
-                        nav.worktree_row_state(project_id, worktree.id),
-                        false,
-                        nav.rows
-                            .group_size(SelectionRow::Worktree(project_id, worktree.id)),
-                        &nav.query,
-                        !nav.hide_worktree_changes_icons,
-                    ),
-                    SelectionRow::Worktree(project_id, worktree.id),
-                    nav,
-                    !modal_open && worktree.deletion != Some(RowDeletion::Deleting),
-                ),
-            ));
-        }
-        for card in &project.cards {
-            members.push((
-                SelectionRow::Card(card.id),
-                card_view(
-                    Some(entity),
-                    card,
-                    nav,
-                    project.drawn_followed_card,
-                    modal_open,
-                    false,
-                ),
-            ));
-        }
-        ordered_members(&mut members, entity, nav, false, |(row, _)| *row);
-        if has_worktree_group(entity, nav) {
+        let views = MemberViews {
+            project: entity,
+            nav,
+            menus: project.menus,
+            selection,
+            drawn_followed_card: project.drawn_followed_card,
+            modal_open,
+        };
+        let mut members = Member::all(project);
+        ordered_members(&mut members, entity, nav, false, |member| {
+            member.row(entity)
+        });
+        if let Some(found) = found {
+            column = column.push(found_rows(members, &views, found));
+        } else if has_worktree_group(entity, nav) {
             let primary = primary_worktree_id(entity);
             let (grouped, top): (Vec<_>, Vec<_>) = members
                 .into_iter()
-                .partition(|(row, _)| member_is_grouped(primary, *row));
-            column = column.push(member_rows(top, entity, nav, modal_open));
+                .partition(|member| member_is_grouped(primary, member.row(entity)));
+            column = column.push(member_rows(top, &views));
             column = column.push(worktree_group_row(entity, nav, false, modal_open));
-            column = column.push(member_rows(grouped, entity, nav, modal_open));
+            column = column.push(member_rows(grouped, &views));
         } else {
-            column = column.push(member_rows(members, entity, nav, modal_open));
+            column = column.push(member_rows(members, &views));
         }
     }
 

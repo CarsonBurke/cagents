@@ -66,6 +66,7 @@ const BUDGETS: &[Budget] = &[
     Budget::of("an agent in another channel changes", 20.8, 16.9),
     Budget::of("the pointer moves down a sidebar row", 8.8, 4.9),
     Budget::of("scroll a long chat up and down again", 24.3, 9.0),
+    Budget::of("type a letter in the sidebar's search", 37.1, 34.2),
     Budget::of("a chat starts and stops beside scheduled ones", 48.3, 15.6),
     Budget::of("open the resume picker on 2,000 chats", 130.0, 15.0),
     Budget::of("type a key in the resume picker", 23.0, 8.2),
@@ -796,6 +797,23 @@ fn the_window_stays_within_its_budget() {
             }
         },
     ));
+
+    // Either finds every worktree of the largest project.
+    let find = |window: &mut Window, query: &str| {
+        let query = query.to_owned();
+        window.update(Message::Sidebar(SidebarAction::SearchChanged(query)));
+        window.settle();
+    };
+    results.push(window.scene(
+        "type a letter in the sidebar's search",
+        |window, _| find(window, "w"),
+        |window, _| find(window, "wt"),
+    ));
+    assert!(
+        !window.places("Open worktree feature/wt-").is_empty(),
+        "the search lists worktrees"
+    );
+    find(&mut window, "");
 
     // The provider of every resting chat, and of some no channel holds, will
     // run it again by itself, which the sidebar's rows say. After the scenes
