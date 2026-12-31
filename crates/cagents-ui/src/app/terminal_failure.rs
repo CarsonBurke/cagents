@@ -644,9 +644,11 @@ struct Probe {
     session: TerminalSession,
     saved_context: Option<(uuid::Uuid, PathBuf)>,
     available: bool,
-    /// Whether the last probe couldn't reach the device the transcript is on.
+    /// Whether the last probe to end couldn't reach the device the transcript
+    /// is on.
     unreachable: bool,
-    /// Whether the last probe reached the device, which didn't answer in time.
+    /// Whether the last probe to end reached the device, which didn't answer in
+    /// time.
     /// The transcript may well be there, so the person may try to open it.
     unanswered: bool,
     pending: bool,
@@ -662,8 +664,8 @@ const PROBE_RETRY_MAX: Duration = Duration::from_secs(5 * 60);
 /// another full update, so an idle app with a lost transcript goes quiet.
 const PROBE_RETRY_TIMERS: u32 = 5;
 /// How long a device has to say whether it has a transcript, from connecting
-/// to its answer. The pane reads "Checking transcript…" meanwhile, and a link
-/// that hangs would keep it there for as long as any other request may take.
+/// to its answer. The pane has no button for the folder meanwhile, and a link
+/// that hangs would keep it without one for as long as any other request takes.
 const DEVICE_CHECK_LIMIT: Duration = Duration::from_secs(10);
 impl Probe {
     /// Records what `result` says about the device the transcript is on.
@@ -1019,10 +1021,9 @@ fn fresh_transcript(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TerminalDiagnosticsProps {
     pub(super) diagnostic: Option<DiagnosticIntent>,
-    pub(super) no_transcript: bool,
-    pub(super) probe_pending: bool,
-    pub(super) unreachable: bool,
     pub(super) unanswered: bool,
+    /// What keeps the device that has the transcript from saying more of it.
+    pub(super) device: Option<String>,
     pub(super) transcript: Option<TranscriptIntent>,
 }
 
@@ -1030,45 +1031,77 @@ pub(super) struct TerminalDiagnosticsProps {
 /// whether it has the transcript.
 const TRY_UNANSWERED: &str = "No answer in time. Try again";
 
-/// What stands in the transcript folder's place while its device is away.
-fn unreachable_device() -> String {
-    let name = crate::device::selected().map_or("the device", |device| device.name.as_str());
-    format!("Can't reach {name}")
+/// Opens the folder of `card`'s transcript. A pane without one to open draws
+/// no button for it.
+fn transcript_folder(
+    card: CardId,
+    intent: Option<Box<TranscriptIntent>>,
+    unanswered: bool,
+    message: impl FnOnce(Box<TranscriptIntent>) -> Message,
+) -> Option<Element<'static, Message>> {
+    let intent = intent?;
+    let label = if unanswered {
+        TRY_UNANSWERED
+    } else {
+        "Open transcript folder"
+    };
+    Some(crate::ui_controls::owned(
+        intent.clone(),
+        crate::ui_controls::icon_button(Icon::Folder, label)
+            .id(card_control_id(card, "failure.folder"))
+            .on_press(message(intent)),
+    ))
 }
 
+/// What a card says of a device that is away, or that `unanswered` when asked
+/// for the transcript.
+fn device_without_transcript(unanswered: bool) -> String {
+    let name = crate::device::selected().map(|device| device.name.as_str());
+    if unanswered {
+        let name = name.unwrap_or("The device");
+        format!("{name} took too long to look for the transcript.")
+    } else {
+        let name = name.unwrap_or("the device");
+        format!("Can't reach {name} to find the transcript.")
+    }
+}
+
+/// Which end of its row a pane's diagnostics are held at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiagnosticsEnd {
+    Leading,
+    Trailing,
+}
+
+/// What a pane offers about how its terminal ended. The folder stands at the
+/// end that moves, so finding a transcript shifts no button.
 pub(super) fn terminal_diagnostic_controls_view(
     card: CardId,
     props: &TerminalDiagnosticsProps,
+    held: DiagnosticsEnd,
 ) -> Element<'static, Message> {
     let intent = props.diagnostic.clone().map(Box::new);
-    let copy = crate::ui_controls::button::secondary("Copy details")
+    let copy = crate::ui_controls::icon_button(Icon::Copy, "Copy details")
         .id(card_control_id(card, "failure.copy"))
         .on_press_maybe(
             intent
                 .clone()
                 .map(|intent| Message::TerminalFailure(Action::Copy(intent))),
         );
-    let transcript = props.transcript.clone().map(Box::new);
-    let available = transcript.is_some();
-    let folder = crate::ui_controls::button::secondary("Open transcript folder")
-        .instead("No transcript created", props.no_transcript)
-        .instead("Checking transcript…", props.probe_pending)
-        .instead(unreachable_device(), props.unreachable && !available)
-        .instead(TRY_UNANSWERED, props.unanswered)
-        .instead("Transcript unavailable", !available)
-        .id(card_control_id(card, "failure.folder"));
-    let transcript_control = crate::ui_controls::owned(
-        transcript.clone(),
-        folder.on_press_maybe(
-            transcript.map(|intent| Message::TerminalFailure(Action::Reveal(intent))),
-        ),
+    let copy = crate::ui_controls::owned(intent, copy);
+    let folder = transcript_folder(
+        card,
+        props.transcript.clone().map(Box::new),
+        props.unanswered,
+        |intent| Message::TerminalFailure(Action::Reveal(intent)),
     );
-    widget::row::with_children(vec![
-        crate::ui_controls::owned(intent, copy),
-        transcript_control,
-    ])
-    .spacing(space::S)
-    .wrap()
+    let row = widget::row::with_capacity(2);
+    match held {
+        DiagnosticsEnd::Leading => row.push(copy).push_maybe(folder),
+        DiagnosticsEnd::Trailing => row.push_maybe(folder).push(copy),
+    }
+    .spacing(space::XXS)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -1336,20 +1369,23 @@ impl Cagents {
             }
             let session = session.clone();
             let operation = uuid::Uuid::new_v4();
-            // A retry keeps counting the failures before it, and the folder of
-            // a device that was too slow stays open to try.
-            let (failures, unanswered) = self
+            // A retry keeps counting the failures before it. What is known of
+            // the device stands until it ends, so its line on the card doesn't
+            // come and go, and the folder of a slow one stays open to try.
+            let (failures, unreachable, unanswered) = self
                 .terminal_failure
                 .probes
                 .get(&card)
-                .map_or((0, false), |probe| (probe.failures, probe.unanswered));
+                .map_or((0, false, false), |probe| {
+                    (probe.failures, probe.unreachable, probe.unanswered)
+                });
             let probe = Probe {
                 activation: None,
                 operation,
                 session: session.clone(),
                 saved_context: saved_context.clone(),
                 available: false,
-                unreachable: false,
+                unreachable,
                 unanswered,
                 pending: true,
                 retry_at: Instant::now(),
@@ -1377,49 +1413,43 @@ impl Cagents {
         }
         Task::batch(tasks)
     }
-    pub(super) fn terminal_diagnostic_summary(&self, card: CardId) -> Element<'_, Message> {
-        let Some(details) = self.terminal_details(card) else {
-            return iced::widget::Space::new().into();
-        };
+    pub(super) fn terminal_diagnostic_summary(&self, card: CardId) -> Option<Element<'_, Message>> {
+        let details = self.terminal_details(card)?;
         let next = details
             .retry_refusal
             .clone()
             .unwrap_or_else(|| details.consequence.to_string());
         // The failure's code and the terminal's and worktree's IDs are for a
         // report, so Copy details carries them; the pane shows where it ran.
-        widget::column![
-            design::body(next),
-            design::caption(format!("Directory: {}", details.cwd)),
-        ]
-        .spacing(space::XS)
-        .into()
+        Some(
+            widget::column![
+                design::body(next),
+                design::caption(format!("Directory: {}", details.cwd)),
+            ]
+            .spacing(space::XS)
+            .into(),
+        )
     }
     pub(super) fn terminal_diagnostics_props(&self, card: CardId) -> TerminalDiagnosticsProps {
-        let no_transcript = self.terminal_creation_without_transcript(card);
-        let probe_pending = self
-            .terminal_failure
-            .probes
-            .get(&card)
-            .is_some_and(Probe::checking);
-        let transcript = (!no_transcript)
-            .then(|| self.transcript_intent(card))
-            .flatten();
         TerminalDiagnosticsProps {
             diagnostic: self.diagnostic_intent(card),
-            no_transcript,
-            probe_pending,
-            unreachable: self
-                .terminal_failure
-                .probes
-                .get(&card)
-                .is_some_and(|probe| probe.unreachable),
             unanswered: self
                 .terminal_failure
                 .probes
                 .get(&card)
                 .is_some_and(|probe| probe.unanswered),
-            transcript,
+            device: self.transcript_device_notice(card),
+            transcript: self.located_transcript(card),
         }
+    }
+
+    /// Why `card` offers no transcript, or only to try for it: its device can't
+    /// be reached, or didn't answer in time.
+    pub(super) fn transcript_device_notice(&self, card: CardId) -> Option<String> {
+        let probe = self.terminal_failure.probes.get(&card)?;
+        ((probe.unreachable || probe.unanswered)
+            && !self.terminal_creation_without_transcript(card))
+        .then(|| device_without_transcript(probe.unanswered))
     }
 
     #[cfg(test)]
@@ -1453,32 +1483,34 @@ impl Cagents {
     }
 
     pub(super) fn terminal_diagnostic_controls(&self, card: CardId) -> Element<'static, Message> {
-        terminal_diagnostic_controls_view(card, &self.terminal_diagnostics_props(card))
+        terminal_diagnostic_controls_view(
+            card,
+            &self.terminal_diagnostics_props(card),
+            DiagnosticsEnd::Leading,
+        )
+    }
+
+    /// The transcript `card` can open, unless its terminal never ran.
+    fn located_transcript(&self, card: CardId) -> Option<TranscriptIntent> {
+        (!self.terminal_creation_without_transcript(card))
+            .then(|| self.transcript_intent(card))
+            .flatten()
     }
 
     pub(super) fn terminal_transcript_control(
         &self,
         card: CardId,
         message: impl FnOnce(Box<TranscriptIntent>) -> Message,
-    ) -> Element<'static, Message> {
-        let probe = self.terminal_failure.probes.get(&card);
-        let no_transcript = self.terminal_creation_without_transcript(card);
-        let intent = (!no_transcript)
-            .then(|| self.transcript_intent(card))
-            .flatten()
-            .map(Box::new);
-        let available = intent.is_some();
-        let folder = crate::ui_controls::button::secondary("Open transcript folder")
-            .instead("No transcript created", no_transcript)
-            .instead("Checking transcript…", probe.is_some_and(Probe::checking))
-            .instead(
-                unreachable_device(),
-                !available && probe.is_some_and(|probe| probe.unreachable),
-            )
-            .instead(TRY_UNANSWERED, probe.is_some_and(|probe| probe.unanswered))
-            .instead("Transcript unavailable", !available)
-            .id(card_control_id(card, "failure.folder"));
-        crate::ui_controls::owned(intent.clone(), folder.on_press_maybe(intent.map(message)))
+    ) -> Option<Element<'static, Message>> {
+        transcript_folder(
+            card,
+            self.located_transcript(card).map(Box::new),
+            self.terminal_failure
+                .probes
+                .get(&card)
+                .is_some_and(|probe| probe.unanswered),
+            message,
+        )
     }
 
     pub(super) fn terminal_runtime_claims(&self, terminal: TerminalId) -> bool {
@@ -1597,7 +1629,10 @@ impl Cagents {
         ];
         // Copy details leaves the reason out, so Tab stops on it.
         rows.extend(reason.map(|reason| wrapped(format!("Why it disconnected: {reason}"), true)));
-        rows.push(self.terminal_diagnostic_controls(card));
+        rows.extend(
+            self.transcript_device_notice(card)
+                .map(|reason| design::caption(reason).into()),
+        );
         let takes_press = self.close_control_enabled(card);
         rows.push(
             widget::row::with_children(vec![
@@ -1614,17 +1649,18 @@ impl Cagents {
                     .id(card_control_id(card, "failed.close"))
                     .on_press_maybe(takes_press.then_some(Message::CloseCard(card)))
                     .into(),
+                self.terminal_diagnostic_controls(card),
             ])
             .spacing(space::S)
+            .align_y(Alignment::Center)
+            .wrap()
             .into(),
         );
         Some(
-            widget::container(
-                widget::container(widget::column::with_children(rows).spacing(space::L))
-                    .class(cosmic::theme::Container::Secondary)
-                    .max_width(520)
-                    .padding(space::XL),
-            )
+            widget::container(super::notices::pane_card(
+                widget::column::with_children(rows).spacing(space::L),
+                super::notices::FAILED_SURFACE_MAX_WIDTH,
+            ))
             .center(Length::Fill)
             .into(),
         )

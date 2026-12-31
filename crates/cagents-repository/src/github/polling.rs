@@ -65,7 +65,7 @@ pub(crate) fn bind_scope(host: &str, scope: &str) {
     }
 }
 
-fn budget_key(host: &str) -> String {
+pub(super) fn budget_key(host: &str) -> String {
     SCOPE.with(|scope| match scope.borrow().as_deref() {
         Some(scope) => format!("{}:{scope}", host.to_ascii_lowercase()),
         None => {

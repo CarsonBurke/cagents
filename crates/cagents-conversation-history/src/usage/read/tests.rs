@@ -431,7 +431,8 @@ fn a_response_made_later_than_asked_for_is_left_for_the_next_read() {
         Some(1_796_119_201_500),
     );
     assert_eq!(first.used.len(), 1);
-    assert!(first.held && !first.more);
+    assert_eq!(first.held_at_ms, Some(1_796_119_202_000));
+    assert!(!first.more);
     let second = read(Provider::Claude, &path, &first.place, None);
     assert_eq!(second.used.len(), 1);
     assert_eq!(second.used[0].tokens.output, 6);
@@ -780,7 +781,7 @@ fn muse_retained_frame_preserves_all_model_completed_children() {
         Some(1_798_667_015_000),
     );
     assert!(held.used.is_empty());
-    assert!(held.held);
+    assert_eq!(held.held_at_ms, Some(1_798_667_020_000));
 
     let used = all(Provider::Muse, &path);
     assert_eq!(used.len(), 2);

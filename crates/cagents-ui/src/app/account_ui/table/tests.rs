@@ -1647,9 +1647,13 @@ pub(in crate::app) fn linked_home(app: &mut Cagents) -> (AccountId, tempfile::Te
     (Account::linked(Provider::Codex, key, home).id(), directory)
 }
 
-/// The menu of the account asked about forgetting, while one is.
+/// The menu of the account a question is asked about, while one is.
 pub(in crate::app) fn asking_menu(app: &Cagents) -> Option<Element<'_, Message>> {
-    let id = app.account_ui.table.confirm_remove.as_ref()?;
+    let table = &app.account_ui.table;
+    let id = table
+        .confirm_remove
+        .as_ref()
+        .or(table.confirm_shared.as_ref())?;
     Some(menu(app, app.account_ui.account(id)?, None, None))
 }
 
@@ -1752,9 +1756,12 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
     let (account, _home) = linked_home(&mut app);
     drop(app.update(Message::AccountUi(Action::Menu(Some(account.clone())))));
     drop(app.update(Message::AccountUi(Action::Remove(account.clone()))));
-    assert!(app.account_forget_asked());
+    assert!(app.account_menu_asks().is_some());
     escape_through_the_menu(&mut app, &account, Some(forget_cancel_id(&account)));
-    assert!(!app.account_forget_asked(), "the question is withdrawn");
+    assert!(
+        app.account_menu_asks().is_none(),
+        "the question is withdrawn"
+    );
     assert_eq!(
         app.account_ui.table.menu.as_ref(),
         Some(&account),
@@ -3256,7 +3263,6 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         now,
         forecast::ChartRange::ThreeDays,
     ));
-    let unavailable = "Usage history isn't available from this device.".to_owned();
     let texts = |app: &Cagents, width: f32| {
         let (_, layout) = table_layout(&app.account_ui, width);
         rendered_texts(
@@ -3268,10 +3274,21 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         let state = &app.account_ui;
         state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
-    // With no history to show, it takes no room until asked for.
-    let shown = texts(&app, 1_400.0);
-    assert!(!shown.contains(&unavailable), "{shown:?}");
-    assert!(shown.contains(&account_name(&app)), "{shown:?}");
+    // With no history to show, it takes no room, and its control offers none.
+    for width in [1_400.0, 560.0] {
+        let shown = texts(&app, width);
+        assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        assert!(
+            !shown.iter().any(|text| text.contains("istory")
+                || text.contains("Nothing")
+                || text.contains("No pace yet")
+                || text == "7 days"),
+            "width {width}: {shown:?}"
+        );
+    }
+    app.settings
+        .set_usage_history_shown(Provider::Claude, Some(true));
+    assert!(!app.shows_usage_history(Provider::Claude));
     // The heading's controls, its history toggle among them, all fit in
     // the heading, apart.
     let size = iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0);
@@ -3300,22 +3317,6 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         (menu.x + menu.width - (account_actions.x + account_actions.width)).abs() < 1.0,
         "{menu:?} {account_actions:?}"
     );
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    for width in [1_400.0, 560.0] {
-        let shown = texts(&app, width);
-        assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
-        assert!(
-            !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("No pace yet")
-                || text.contains("too soon to tell")
-                || text.contains("Weekly forecast")),
-            "width {width}: {shown:?}"
-        );
-    }
-    assert_eq!(
-        app.settings.usage_history_shown(Provider::Claude),
-        Some(true)
-    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -3324,13 +3325,8 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         "{folded:?}"
     );
     assert!(!folded.contains(&account_name(&app)), "{folded:?}");
-    assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
-    // Putting an empty history away is no choice to hide what comes later.
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    assert!(!texts(&app, 1_400.0).contains(&unavailable));
-    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
 }
 
 /// A summary of several accounts leads with what they have left together. One
@@ -3460,7 +3456,7 @@ fn usage_history_shows_by_default_until_hidden() {
     );
     for forecast in forecasts.providers.values_mut() {
         forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
@@ -3473,7 +3469,7 @@ fn usage_history_shows_by_default_until_hidden() {
         );
         texts
             .iter()
-            .any(|text| text.contains("Nothing to chart from the last"))
+            .any(|text| text == "Nothing from the last 3 days")
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
@@ -3520,4 +3516,88 @@ fn usage_history_shows_by_default_until_hidden() {
 
     drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
     assert!(shows(&app, Provider::Claude));
+}
+
+/// A managed Codex account whose own settings differ from the shared ones,
+/// its menu open and the person having asked for the shared ones.
+pub(in crate::app) fn own_settings_kept(app: &mut Cagents) -> (AccountId, Task<Message>) {
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let task = app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: true,
+            differs: true,
+        })),
+    }));
+    (account, task)
+}
+
+#[test]
+fn only_a_codex_account_that_cagents_made_has_its_own_settings_to_choose() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let codex = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let claude = app.account_ui.add_managed_fixture(Provider::Claude, 72);
+    let (linked, _home) = linked_home(&mut app);
+    let offered =
+        |id: &AccountId| own_settings_key(&app.account_ui.account(id).unwrap().account).is_some();
+    assert!(offered(&codex));
+    assert!(!offered(&claude));
+    assert!(!offered(&linked));
+    assert!(!offered(&Account::system(Provider::Codex).id()));
+}
+
+#[test]
+fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let kept = crate::account::home::OwnSettings {
+        own: true,
+        differs: true,
+    };
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(Some(kept)),
+    })));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(kept)),
+    })));
+    assert_eq!(app.account_ui.table.own_settings, None);
+    assert_eq!(app.account_ui.table.confirm_shared, None);
+
+    let (account, _) = own_settings_kept(&mut app);
+    assert_eq!(app.account_ui.table.confirm_shared, Some(account.clone()));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account,
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: false,
+            differs: false,
+        })),
+    })));
+    assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
+}
+
+#[test]
+fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let offered = |app: &Cagents| {
+        accessible(open_menu(app).unwrap(), iced::Size::new(400.0, 600.0))
+            .iter()
+            .any(|(name, _, _)| name == "Own settings")
+    };
+    assert!(
+        offered(&app),
+        "it has its place while the answer is on its way"
+    );
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(None),
+    })));
+    assert!(!offered(&app));
 }

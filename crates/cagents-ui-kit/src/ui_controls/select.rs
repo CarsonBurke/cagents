@@ -1276,14 +1276,10 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 let is_selected = self.selected == Some(index);
                 let is_highlighted = self.state.highlighted == Some(index);
 
-                let fill = match (is_selected, is_highlighted) {
-                    (true, true) => Some(design::selected_option_hover_fill(theme)),
-                    (true, false) => Some(design::selected_option_fill(theme)),
-                    (false, true) => Some(design::option_hover_fill(theme)),
-                    (false, false) => None,
-                };
-                if let Some(fill) = fill {
-                    let border = if is_highlighted && high_contrast {
+                // The pointer and the keys move the one highlighted row; the
+                // current choice is said by its check mark.
+                if is_highlighted {
+                    let border = if high_contrast {
                         Border {
                             color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH * 1.5,
@@ -1302,7 +1298,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                             shadow: Shadow::default(),
                             snap: true,
                         },
-                        fill,
+                        design::chosen_fill(theme),
                     );
                 }
 

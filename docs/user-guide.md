@@ -165,6 +165,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   terminals launch a separate process, chats start a separate
   chat, and browser and repository panes open at the same location.
   Clones never share the original process or chat.
+- A pull request pane's tab says where it is: the pull request or issue you are
+  reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
   use their agent's mark. Antigravity (`agy`) and Muse run as chats
@@ -504,6 +506,10 @@ floats over the side. The sidebar's edge works the same way.
   terminal or an editor the section opens by default, and folding it there folds
   it in that pane until cagents restarts. A folder that is not a Git worktree
   lists its files without tabs, and a window of another computer has no search.
+- **Plan** leads a chat's inspector while its agent works to a plan: the step in
+  hand, what is left, and one line that shows the finished steps. While the
+  inspector is closed, a line under the inspector button fills as steps finish,
+  and its tooltip names the step in hand.
 - **Work** lists what the focused chat worked on (see
   [A chat's work](#a-chats-work)). It appears once there is
   something to list.
@@ -688,9 +694,8 @@ Your own open pull requests are in [Candidates](#candidates). For all of a
 GitHub project's, including those with no local worktree, choose **Pull
 requests** in the project's menu in the sidebar, which says how many wait for
 your review, or **Pull requests in** the project in the command palette. The
-**pull request pane** shows open pull requests on the left, and the selected
-one's changed files with their GitHub **viewed** marks under a header that shows
-progress and links to GitHub. To open one that has merged or closed, search for
+**pull request pane** lists the open ones, and the one you choose takes the
+pane's whole width, with a button back to the list. To open one that has merged or closed, search for
 its number, such as `#123`, and choose **Open #123**. **Alt+PageDown** and
 **Alt+PageUp** open the next and the previous one in the list, as it is
 filtered, from anywhere in the pane. Going back to the list returns to the row
@@ -699,17 +704,42 @@ the next one listed there instead, whichever project it is in, and Candidates
 keeps its order meanwhile. There, `Enter` sends what you write to the agent that
 made it.
 
-A pull request opens on its description. Its start is shown whole, and so are the
+**Issues**, above the list, shows the project's issues there instead, open or
+closed, and finds them by title or `@author`. Choosing one shows it with its
+conversation, where you can comment on it, close it as completed or as not
+planned, or reopen it. **Ask an agent** puts what you wrote in a chat instead,
+beneath the issue's address, for you to send. A link to an issue of a project you have open leads here
+too, such as one a pull request closes. A comment you haven't posted is kept
+while cagents runs, and closing or updating it waits until you post or clear it.
+Closing the window also offers to discard it.
+
+A pull request's title, state and branches stay at the top, with **Merge** and
+**Review**, over three tabs: **Conversation**, **Checks** and **Files**.
+
+It opens on **Conversation**: its description, then the comments, reviews and
+commits, oldest first. Comments on lines of the code follow the review they were
+part of. Press a file's name over them to go to that line in **Files**. Beside them, where the pane is wide enough, are its
+reviewers, who it is assigned to, its labels and the issues it closes. The
+description's start is shown whole, and so are the
 section that says what changes, under a heading such as **What changes** or
 **Summary**, and any of a few lines of text. A longer one is a single line, the
 heading and the first sentence, which opens in place when you press it. **Expand
-all sections**, above the description or, with the files hidden, in the **…**
-menu, opens them all, and descriptions you read later start the way you left it. Choosing a
-file shows its diff instead; **Description**, above the files, leads back.
-Pictures are links, and a description with parts written in HTML, which aren't
+all sections** in the **…** menu opens them all, and descriptions you read later start the way you
+left it. Pictures are links, and a description with parts written in HTML, which aren't
 shown, says so and links to GitHub.
 
-The box beneath a description takes a comment, or what an agent should do. Once
+**Checks** says how many are failing or running, and lists them all, those first,
+with how long each took. Press one to open it on GitHub. A GitHub Actions check
+that failed opens in place instead, with the part of its log that says why; when
+it is the only one, it is open already. **Re-run failed jobs** has GitHub try
+them again, and **Ask an agent** takes along what failed, with the logs that are
+open.
+
+**Files** goes to the first change you haven't viewed, with the changed files and
+their GitHub **viewed** marks beside it. Comments on lines of the code are beside
+those lines, in each file's diff.
+
+The box beneath the conversation takes a comment, or what an agent should do. Once
 the pull request has loaded, typing while the pane is focused goes into it, so
 nothing needs pressing first. **Ask an
 agent**, or `Ctrl+Enter` (`Cmd+Enter` on macOS), puts the text in a chat, where you send it, and
@@ -765,12 +795,8 @@ or submit a review until GitHub answers again.
   it on.
 - **Open pull request** in a worktree's menu opens that worktree's pull request
   here.
-- Settings → Browser & links → **Open pull requests in** switches rows and that
-  menu back to plain links.
-
-The header names the pull request and holds its whole-PR controls; the title,
-author, and branches read in full beneath it, with the viewed progress beside
-the review control.
+- Settings → Browser & links → **Open pull requests in** switches rows, links to
+  issues and that menu back to plain links.
 
 ### Comment, approve or request changes
 
@@ -783,7 +809,7 @@ Comment where the feedback belongs:
   which the Menu key or **Shift+F10** opens.
 - **A file:** use the comment button in the file toolbar. The discussion opens
   above the file's first diff row.
-- **The pull request:** open **Review** under the title and write a comment
+- **The pull request:** open **Review** beside the title and write a comment
   there.
 
 **Comment** posts a line or file comment to GitHub at once, and so does
@@ -826,11 +852,10 @@ ceditor's Pull requests panel.
 ### Merge a pull request
 
 Press **Merge** on an open pull request's page, or choose **Merge pull request** in
-its Work row's menu in the inspector. The page shows what stands against merging: a reviewer who asked for
-changes, and whether commits came since, and checks that failed or are still
-running. When GitHub hasn't said whether it can be merged, the page says that.
-**Ask about these** under the failed checks quotes their results and links in
-the same way. It doesn't fetch their logs.
+its Work row's menu in the inspector. What stands against merging is on the page:
+beneath the title, a reviewer who asked for changes and whether commits came
+since, and under **Checks**, those that failed or are still running. When GitHub hasn't said whether it can be
+merged, the page says that.
 
 Merging asks first. The question names the branch, the commit and everything
 that stands against it, and shows the commit message, which you can edit. Lines
@@ -2940,6 +2965,13 @@ works where the agent can read a message midway and waits for the turn to end
 otherwise, and `Ctrl+Shift+Enter` sends
 the other way. Claude Code reads messages midway from version 2.1.286; with an
 older one they wait and are sent together when the turn ends.
+
+From Claude Code 2.1.354, a message sent this way doesn't wait for one long shell
+command either: after a few seconds the command goes on in the background, Claude
+reads the message, and it hears when the command ends. **Stop** during that turn ends
+the command too, and Claude Code stops one that runs in the background for 30 minutes.
+In a run, such as a bot's or the first task of an agent another agent started, the
+command stays where it is and the message waits.
 
 Everything waiting is listed in the queue above the composer, one line per
 message: its pictures, the start of its text, how many other files it carries and

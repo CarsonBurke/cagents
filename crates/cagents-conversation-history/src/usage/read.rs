@@ -17,9 +17,13 @@ use std::sync::atomic::AtomicBool;
 /// each of its parts, so one that is a huge file being written is still
 /// counted from the others.
 const LONGEST: usize = 16 << 20;
-const CHUNK: usize = 1 << 20;
-/// Files larger than this leave the page cache once read; see
-/// [`scan::uncache`].
+/// Read buffer size. Small enough that stopping early on a held record reads
+/// at most 64 KiB instead of 1 MiB, while kernel readahead keeps sequential
+/// scans fast.
+const CHUNK: usize = 64 << 10;
+/// Steps that read at least this much cold history drop their consumed pages
+/// from the page cache; smaller incremental reads on active transcripts stay
+/// warm.
 const UNCACHE: u64 = 1 << 20;
 /// The longest pause between the records Codex copies into a new thread from
 /// the one it came from. It writes them at once, while a model takes longer
@@ -85,8 +89,9 @@ pub struct Step {
     pub place: Place,
     /// Whether anything is left to read for now.
     pub more: bool,
-    /// Whether it stopped before a response made after the given moment.
-    pub held: bool,
+    /// Timestamp of the first response past `until_ms` that stopped this step,
+    /// if any. Callers need not re-read the file until `until_ms` reaches this.
+    pub held_at_ms: Option<i64>,
     pub bytes: u64,
 }
 
@@ -112,15 +117,16 @@ pub fn step(
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
     let mut place = place.clone();
-    if place.offset > len
-        || place.offset > 0 && scan::tail_hash(&mut file, place.offset) != Some(place.tail)
-    {
+    let verified_tail = place.offset > 0
+        && place.offset <= len
+        && scan::tail_hash(&mut file, place.offset) == Some(place.tail);
+    if place.offset > len || (place.offset > 0 && !verified_tail) {
         place = Place::default();
     }
-    if len >= UNCACHE {
+    let (start, whole) = (place.offset, place.whole);
+    if len.saturating_sub(start) >= UNCACHE {
         scan::read_uncached(&file);
     }
-    let (start, whole) = (place.offset, place.whole);
     file.seek(SeekFrom::Start(start)).ok()?;
     let mut records = Records {
         parser: Parser::new(provider, path)?,
@@ -128,7 +134,7 @@ pub fn step(
         state: place.state,
         used: Vec::new(),
         until_ms,
-        held: false,
+        held_at_ms: None,
     };
     let more = scan::read_records(
         &mut file,
@@ -136,20 +142,33 @@ pub fn step(
         (start, len),
         (CHUNK, LONGEST),
         cancel,
-        |records| records.held || records.offset - start >= budget,
+        |records| records.held_at_ms.is_some() || records.offset - start >= budget,
     )?;
     let Records {
         offset,
         state,
         used,
-        held,
+        held_at_ms,
         ..
     } = records;
-    let tail = scan::tail_hash(&mut file, offset)?;
-    if len >= UNCACHE {
-        scan::uncache(&file);
+    let tail = if offset == start && verified_tail {
+        place.tail
+    } else {
+        scan::tail_hash(&mut file, offset)?
+    };
+    let advanced = offset.saturating_sub(start);
+    if held_at_ms.is_none() && advanced >= UNCACHE {
+        // Drop only the cold page-aligned interior already parsed, keeping the
+        // tail boundary for the next step's `tail_hash` and any unread bytes
+        // warm in page cache.
+        const PAGE: u64 = 4096;
+        let drop_start = start.next_multiple_of(PAGE);
+        let drop_end = offset.saturating_sub(scan::BOUNDARY_BYTES) & !(PAGE - 1);
+        if drop_end > drop_start {
+            scan::uncache_range(&file, drop_start, drop_end - drop_start);
+        }
     }
-    let more = more && !held && offset < len;
+    let more = more && held_at_ms.is_none() && offset < len;
     Some(Step {
         used,
         place: Place {
@@ -159,8 +178,8 @@ pub fn step(
             state,
         },
         more,
-        held,
-        bytes: offset - start,
+        held_at_ms,
+        bytes: advanced,
     })
 }
 
@@ -170,8 +189,8 @@ struct Records {
     state: State,
     used: Vec<Used>,
     until_ms: Option<i64>,
-    /// Whether the last record is left for later.
-    held: bool,
+    /// Timestamp of the held record that stopped reading, if any.
+    held_at_ms: Option<i64>,
 }
 
 impl Reader for Records {
@@ -180,16 +199,20 @@ impl Reader for Records {
         let start = self.used.len();
         self.parser.record(&mut self.state, line, &mut self.used);
         if let Some((until_ms, before)) = self.until_ms.zip(before)
-            && self.used[start..].iter().any(|used| used.at_ms > until_ms)
+            && let Some(held_at_ms) = self.used[start..]
+                .iter()
+                .filter(|used| used.at_ms > until_ms)
+                .map(|used| used.at_ms)
+                .min()
         {
             self.used.truncate(start);
             self.state = before;
-            self.held = true;
+            self.held_at_ms = Some(held_at_ms);
         }
     }
 
     fn reached(&mut self, offset: u64) {
-        if !self.held {
+        if self.held_at_ms.is_none() {
             self.offset = offset;
         }
     }

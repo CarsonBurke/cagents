@@ -104,37 +104,6 @@ impl Runtime {
         )
     }
 
-    /// The plan the conversation is working to, or nothing where the provider
-    /// has published none.
-    ///
-    /// Only the newest plan is drawn, and only as its steps' current state:
-    /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. It is a card of its own, headed by how far along it is;
-    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
-    /// cannot take the pane from the conversation it is about.
-    ///
-    /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
-        let working = self.plan_shown()?;
-        Some(plan_card_in(
-            &self.snapshot.plan,
-            working,
-            self.plan_collapsed,
-            plan_ceiling(pane_height),
-            Some(Action::TogglePlan(self.target)),
-        ))
-    }
-
-    /// Whether the pinned plan is drawn, and if so whether the agent is at
-    /// work on its step in hand; see [`Self::plan_view`].
-    pub(in crate::app::chat_ui) fn plan_shown(&self) -> Option<bool> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        self.snapshot.pinned_plan(self.plan_turn)
-    }
-
     /// The submit modes the send controls expose, in the order the keyboard
     /// reaches them: the first is Ctrl+Enter, the second Ctrl+Shift+Enter.
     /// A message just sent is about to start a turn, so what is written
@@ -981,6 +950,12 @@ impl Runtime {
                 );
                 divided = true;
             }
+            let current = chosen.map_or(RowCurrent::Menu, |chosen| RowCurrent::Searched {
+                enter: chosen == index,
+            });
+            // The pointer moves the row Enter takes, as the arrows do.
+            let marks = (enabled && chosen.is_some_and(|chosen| chosen != index))
+                .then(|| action(Action::ComposerActionsPoint(target, control.clone())));
             let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
                     saw_action = true;
@@ -1053,9 +1028,6 @@ impl Runtime {
                                 Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
-                    let current = RowCurrent::Menu {
-                        enter: chosen == Some(index),
-                    };
                     let mut button = menu_row(
                         Some(icon),
                         label.clone(),
@@ -1082,9 +1054,7 @@ impl Runtime {
                         name.description,
                         crate::ui_controls::FadeEdge::End,
                         badge,
-                        RowCurrent::Menu {
-                            enter: chosen == Some(index),
-                        },
+                        current,
                     )
                     .name(format!("{kind}: {}", name.label()))
                     .id(control)
@@ -1095,7 +1065,7 @@ impl Runtime {
                 }
             };
             rows.push(crate::ui_controls::listbox::option(
-                row_element,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }

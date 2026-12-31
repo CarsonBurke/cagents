@@ -648,9 +648,12 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 332 appends `next_permission_mode`, `refused_permission_mode`,
 /// `left_to_do` and `fork_made` to `chat::Snapshot`; see
 /// `NEXT_PERMISSION_MODE`.
-pub const PROTOCOL_VERSION: u16 = 332;
-/// The oldest protocol whose clients this daemon serves in full, each in its
-/// own number.
+/// Version 333 was withdrawn. Its removal plan had an incompatible layout.
+/// Version 334 distinguishes a chat whose owner cannot be checked until
+/// the next boot from one whose process may end in this boot.
+pub const PROTOCOL_VERSION: u16 = 334;
+/// The first protocol of the range served in full, apart from withdrawn
+/// numbers (see [`speaks_protocol`]).
 ///
 /// Raise it along with `PROTOCOL_VERSION` only as long as no release speaks
 /// it. Once one does, it stays until that release is no longer one people
@@ -660,11 +663,18 @@ pub const PROTOCOL_VERSION: u16 = 332;
 /// and an added field is left out for an older peer (see `peer_encoding`).
 pub const OLDEST_PROTOCOL: u16 = 332;
 
+/// The short-lived development build of 333 spoke only that incompatible
+/// layout. Neither end of a connection can negotiate it, even as a fallback.
+pub fn speaks_protocol(protocol: u16) -> bool {
+    (OLDEST_PROTOCOL..=PROTOCOL_VERSION).contains(&protocol) && protocol != 333
+}
+
 /// Whether this version and one whose service answers `theirs` understand each
 /// other, whichever of them is the client: the newer one speaks the number of
 /// the older.
 pub fn shares_a_protocol(theirs: &std::ops::RangeInclusive<u32>) -> bool {
-    *theirs.start() <= u32::from(PROTOCOL_VERSION) && u32::from(OLDEST_PROTOCOL) <= *theirs.end()
+    (OLDEST_PROTOCOL..=PROTOCOL_VERSION)
+        .any(|protocol| speaks_protocol(protocol) && theirs.contains(&u32::from(protocol)))
 }
 
 const TERMINAL_COPY_ERRORS: u16 = 297;

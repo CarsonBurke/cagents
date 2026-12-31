@@ -551,7 +551,16 @@ pub(super) fn ended_terminal_footer_view<'a>(
         .spacing(space::M)
         .align_y(Alignment::Center);
 
-    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(3);
+    let mut actions: Vec<Element<'a, Message>> = Vec::with_capacity(4);
+    // The pane's own controls draw the same named diagnostics; drawn
+    // twice in one tree, their state would be shared between both.
+    if let Some(action_props) = &props.actions {
+        actions.push(super::terminal_failure::terminal_diagnostic_controls_view(
+            card,
+            &action_props.diagnostics,
+            super::terminal_failure::DiagnosticsEnd::Trailing,
+        ));
+    }
     if let Some(intent) = props.output_intent.clone().map(Box::new) {
         actions.push(crate::ui_controls::owned(
             intent.clone(),
@@ -586,21 +595,23 @@ pub(super) fn ended_terminal_footer_view<'a>(
         ));
     }
 
+    // Beside a summary they would cut short, the actions go beneath it, and on
+    // more than one line where they need to. The main one, the last, is whole.
     let mut rows: Vec<Element<'a, Message>> = vec![
-        widget::row::with_children(vec![
-            widget::container(summary)
-                .width(Length::Fill)
-                .clip(true)
-                .into(),
-            widget::row::with_children(actions)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        ])
-        .spacing(space::L)
-        .align_y(Alignment::Center)
-        .into(),
+        crate::ui_controls::labeled_controls(widget::container(summary).clip(true), actions)
+            .min_label(f32::INFINITY)
+            .spacing(space::S)
+            .label_gap(space::L)
+            .stacked_gap(space::S)
+            .into(),
     ];
+    if let Some(reason) = props
+        .actions
+        .as_ref()
+        .and_then(|actions| actions.diagnostics.device.clone())
+    {
+        rows.push(design::caption(reason).into());
+    }
     if props.left_running {
         rows.push(
             design::caption(format!(
@@ -609,14 +620,6 @@ pub(super) fn ended_terminal_footer_view<'a>(
             ))
             .into(),
         );
-    }
-    // The pane's own controls draw the same named diagnostics; drawn
-    // twice in one tree, their state would be shared between both.
-    if let Some(action_props) = &props.actions {
-        rows.push(super::terminal_failure::terminal_diagnostic_controls_view(
-            card,
-            &action_props.diagnostics,
-        ));
     }
 
     footer_surface(widget::column::with_children(rows).spacing(space::S).into())
@@ -670,8 +673,8 @@ fn footer_surface(content: Element<'_, Message>) -> Element<'_, Message> {
     widget::container(content)
         .padding([space::S, space::L])
         .width(Length::Fill)
-        // A narrow card gives the summary up first, then clips the actions
-        // rather than spilling them over its neighbour.
+        // What a very narrow card has no room for is clipped rather than
+        // spilled over its neighbour.
         .clip(true)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {

@@ -106,7 +106,7 @@ impl Cagents {
             }
         }
         if retitled {
-            self.persist();
+            self.persist_reconstructible();
         }
     }
 

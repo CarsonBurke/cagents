@@ -250,6 +250,10 @@ cagents 0.2.25 or later on both computers, and about 18 MB of memory on each for
 every session. With an older version at either end only SSH's own compression is
 left, which looks back 32 KB.
 
+What a connection says first travels with the request to open it on the device,
+so that opening one costs no round trip of its own. This needs 0.2.26 or later
+on both.
+
 A session outlasts an update of the device. Its background service is replaced
 behind it, and what the window opens next reaches the new one. The device's end
 of the session then becomes the installed cagents too, with its connections

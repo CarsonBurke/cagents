@@ -6,6 +6,11 @@ use super::*;
 #[serde(default)]
 pub(in crate::app) struct KeptResume {
     query: String,
+    /// Compact persisted scope when the picker opened from a known directory:
+    /// `(reach, directory)` instead of every worktree root.
+    scope_at: Option<(Reach, PathBuf)>,
+    /// Full scope fallback for older carried records or scopes without an
+    /// origin directory.
     scope: Option<Scope>,
     chosen: Option<Chosen>,
     replace: Option<CardId>,
@@ -82,16 +87,34 @@ impl Cagents {
     /// The open picker, for the window's next process.
     pub(in crate::app) fn kept_resume(&self) -> Option<KeptResume> {
         let state = &self.resume_ui;
+        if !state.open {
+            return None;
+        }
         // JSON names no other path.
-        let named = (state.scope.as_ref()).is_none_or(|scope| {
-            let worktree = scope.worktree.iter();
-            (scope.roots.iter())
-                .chain(worktree.flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)))
-                .all(|path| path.to_str().is_some())
-        });
-        (state.open && named).then(|| KeptResume {
+        let (named, scope_at, scope) = match &state.scope {
+            None => (true, None, None),
+            Some(scope) => match &scope.origin {
+                Some(origin) => (
+                    origin.to_str().is_some(),
+                    Some((scope.reach, origin.clone())),
+                    None,
+                ),
+                None => {
+                    let worktree = scope.worktree.iter();
+                    let named = (scope.roots.iter())
+                        .chain(
+                            worktree
+                                .flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)),
+                        )
+                        .all(|path| path.to_str().is_some());
+                    (named, None, Some(scope.clone()))
+                }
+            },
+        };
+        named.then(|| KeptResume {
             query: state.query.clone(),
-            scope: state.scope.clone(),
+            scope_at,
+            scope,
             chosen: state.chosen(),
             replace: state.replace,
             asked_from: state.asked_from,
@@ -105,43 +128,61 @@ impl Cagents {
             false.hash(state);
             return;
         }
-        let named = (resume.scope.as_ref()).is_none_or(|scope| {
-            let worktree = scope.worktree.iter();
-            (scope.roots.iter())
-                .chain(worktree.flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)))
-                .all(|path| path.to_str().is_some())
-        });
-        if !named {
-            false.hash(state);
-            return;
-        }
-        true.hash(state);
-        resume.query.hash(state);
         match &resume.scope {
-            None => false.hash(state),
-            Some(scope) => {
-                true.hash(state);
-                scope.reach.hash(state);
-                scope.project.hash(state);
-                scope.roots.len().hash(state);
-                for path in &scope.roots {
-                    path.as_os_str().hash(state);
+            Some(scope) => match &scope.origin {
+                Some(origin) => {
+                    if origin.to_str().is_none() {
+                        false.hash(state);
+                        return;
+                    }
+                    true.hash(state);
+                    resume.query.hash(state);
+                    1u8.hash(state);
+                    scope.reach.hash(state);
+                    origin.as_os_str().hash(state);
                 }
-                match &scope.worktree {
-                    None => false.hash(state),
-                    Some(worktree) => {
-                        true.hash(state);
-                        worktree.label.hash(state);
-                        worktree.roots.len().hash(state);
-                        for path in &worktree.roots {
-                            path.as_os_str().hash(state);
-                        }
-                        worktree.nested.len().hash(state);
-                        for path in &worktree.nested {
-                            path.as_os_str().hash(state);
+                None => {
+                    let worktree = scope.worktree.iter();
+                    let named = (scope.roots.iter())
+                        .chain(
+                            worktree
+                                .flat_map(|worktree| worktree.roots.iter().chain(&worktree.nested)),
+                        )
+                        .all(|path| path.to_str().is_some());
+                    if !named {
+                        false.hash(state);
+                        return;
+                    }
+                    true.hash(state);
+                    resume.query.hash(state);
+                    2u8.hash(state);
+                    scope.reach.hash(state);
+                    scope.project.hash(state);
+                    scope.roots.len().hash(state);
+                    for path in &scope.roots {
+                        path.as_os_str().hash(state);
+                    }
+                    match &scope.worktree {
+                        None => false.hash(state),
+                        Some(worktree) => {
+                            true.hash(state);
+                            worktree.label.hash(state);
+                            worktree.roots.len().hash(state);
+                            for path in &worktree.roots {
+                                path.as_os_str().hash(state);
+                            }
+                            worktree.nested.len().hash(state);
+                            for path in &worktree.nested {
+                                path.as_os_str().hash(state);
+                            }
                         }
                     }
                 }
+            },
+            None => {
+                true.hash(state);
+                resume.query.hash(state);
+                0u8.hash(state);
             }
         }
         resume.hash_chosen(state);
@@ -153,7 +194,22 @@ impl Cagents {
         if self.workspace_inputs_blocked() {
             return Task::none();
         }
-        match self.open_resume(kept.scope.clone()) {
+        let scope = match &kept.scope_at {
+            Some((reach, directory)) => {
+                let mut scope = self.resume_scope(directory).unwrap_or_else(|| Scope {
+                    reach: *reach,
+                    project: folder_name(directory),
+                    roots: vec![directory.clone()],
+                    worktree: None,
+                    origin: Some(directory.clone()),
+                    places: Arc::default(),
+                });
+                scope.reach = *reach;
+                Some(scope)
+            }
+            None => kept.scope.clone(),
+        };
+        match self.open_resume(scope) {
             Some(opened) => Task::batch([opened, self.take_up_resume(kept)]),
             None => Task::none(),
         }
@@ -204,8 +260,9 @@ impl Cagents {
             return None;
         }
         self.resume_ui.accounts_unread = false;
+        let scope = self.resume_ui.scope.clone();
         let kept = self.kept_resume()?;
-        let listing = self.list_conversations(kept.scope.clone());
+        let listing = self.list_conversations(scope);
         Some(Task::batch([listing, self.take_up_resume(kept)]))
     }
 }

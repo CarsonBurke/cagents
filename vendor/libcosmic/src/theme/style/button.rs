@@ -230,29 +230,42 @@ pub fn appearance(
 }
 
 /// How strongly a menu row the pointer or keyboard is on, the one a click or
-/// Enter takes, is tinted with the accent over the menu's own hover or
-/// pressed state (cagents: `design::CURRENT_ROW_ACCENT`, which the
-/// application's own menus and lists use over their neutral selected fill).
-/// COSMIC's neutral hover alone sat, in a light theme, a shade from a plain
-/// row and from a row hovered elsewhere.
-const MENU_CURRENT_ROW_ACCENT: f32 = 0.12;
+/// Enter takes, is tinted with the menu's ink, and one held down, in a dark
+/// theme and in a light one (cagents: `design::chosen_tint` and
+/// `design::pressed_tint`, which the application's own menus and lists use).
+const MENU_ROW_TINT: [f32; 2] = [0.115, 0.105];
+const MENU_ROW_PRESSED_TINT: [f32; 2] = [0.2, 0.18];
 
-/// `state`, one of a menu's component states, under the accent at
-/// [`MENU_CURRENT_ROW_ACCENT`], for the row a click or Enter takes.
-pub(crate) fn menu_row_tint(theme: &crate::Theme, state: impl Into<Color>) -> Color {
-    let state: Color = state.into();
-    let accent = Color::from(theme.cosmic().accent.base);
-    let mix = |under: f32, over: f32| under + (over - under) * MENU_CURRENT_ROW_ACCENT;
+/// `component`'s surface tinted with its ink, for the row a click or Enter
+/// takes.
+fn menu_row_tint(theme: &crate::Theme, component: &Component, shares: [f32; 2]) -> Color {
+    let [dark, light] = shares;
+    let share = if theme.cosmic().is_dark { dark } else { light };
+    let (base, ink) = (Color::from(component.base), Color::from(component.on));
+    let mix = |under: f32, over: f32| under + (over - under) * share;
     Color {
-        r: mix(state.r, accent.r),
-        g: mix(state.g, accent.g),
-        b: mix(state.b, accent.b),
-        a: state.a,
+        r: mix(base.r, ink.r),
+        g: mix(base.g, ink.g),
+        b: mix(base.b, ink.b),
+        a: base.a,
     }
+}
+
+/// [`menu_row_tint`] of the row the pointer or keyboard is on.
+pub(crate) fn menu_row_fill(theme: &crate::Theme, component: &Component) -> Color {
+    menu_row_tint(theme, component, MENU_ROW_TINT)
 }
 
 fn is_menu_row(style: &Button) -> bool {
     matches!(style, Button::MenuItem | Button::MenuFolder)
+}
+
+impl crate::Theme {
+    /// Whether the menu row the pointer is on is ringed as well as filled, as
+    /// the keyboard's is: a high-contrast theme asks for an edge around it.
+    fn edges_menu_row(&self, style: &Button) -> bool {
+        is_menu_row(style) && self.theme_type.is_high_contrast()
+    }
 }
 
 impl Catalog for crate::Theme {
@@ -310,7 +323,7 @@ impl Catalog for crate::Theme {
 
         appearance(
             self,
-            focused || matches!(style, Button::Image),
+            focused || matches!(style, Button::Image) || self.edges_menu_row(style),
             selected,
             false,
             style,
@@ -326,7 +339,7 @@ impl Catalog for crate::Theme {
                 };
 
                 let background = if is_menu_row(style) {
-                    menu_row_tint(self, component.hover)
+                    menu_row_fill(self, component)
                 } else {
                     component.hover.into()
                 };
@@ -352,7 +365,7 @@ impl Catalog for crate::Theme {
             };
 
             let background = if is_menu_row(style) {
-                menu_row_tint(self, component.pressed)
+                menu_row_tint(self, component, MENU_ROW_PRESSED_TINT)
             } else {
                 component.pressed.into()
             };

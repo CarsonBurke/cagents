@@ -2431,6 +2431,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_issue_link_opens_it_here_and_its_page_on_github_opens_there() {
+        use super::super::chat_ui::Action;
+        use crate::pull_request_review::{self, issues};
+
+        let url = "https://github.com/o/r/issues/9";
+        let (mut app, _project, target, opened) = pull_request_link_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        drop(app.handle_chat_ui(Action::OpenDocumentFrom(
+            target,
+            Some(PathBuf::from("/repo/.chat")),
+            url.into(),
+        )));
+        let card = app
+            .pull_requests_card(Path::new("/repo"))
+            .expect("the project's pane opens");
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("expected the project's pane");
+        };
+        assert_eq!(pane.review.open_issue(), Some(9));
+        assert!(opened.lock().unwrap().is_empty());
+
+        let task = app.apply_pull_request_review(
+            card,
+            pull_request_review::Action::Issues(issues::Action::OnGitHub),
+        );
+        settle(&mut app, task).await;
+        assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+    }
+
+    #[tokio::test]
     async fn chat_links_for_unknown_remote_non_pr_or_subpage_fall_back_to_external_url() {
         use super::super::chat_ui::Action;
 
@@ -2439,7 +2469,8 @@ mod tests {
         app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
         for url in [
             "https://github.com/other/repo/pull/7",
-            "https://github.com/o/r/issues/7",
+            "https://github.com/other/repo/issues/7",
+            "https://github.com/o/r/issues/7#issuecomment-1",
             "https://github.com/o/r",
             "https://github.com/o/r/pull/7/files",
             "https://github.com/o/r/pull/7/checks",

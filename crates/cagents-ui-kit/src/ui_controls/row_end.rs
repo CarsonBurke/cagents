@@ -52,10 +52,11 @@ impl RowFill {
     /// row shows over its ground, opaque: at rest, `hovered` by the pointer,
     /// or `pressed` by it.
     pub fn color(self, theme: &Theme, hovered: bool, pressed: bool) -> Color {
+        use crate::design::Pointer;
         let pointer = match (hovered, pressed) {
-            (false, _) => 0.0,
-            (true, false) => crate::sidebar::HOVERED_ROW_ALPHA,
-            (true, true) => crate::sidebar::PRESSED_ROW_ALPHA,
+            (false, _) => Pointer::Away,
+            (true, false) => Pointer::Over,
+            (true, true) => Pointer::Down,
         };
         crate::sidebar::opaque_row_fill(theme, (self.ground)(theme), pointer, self.selected)
     }
@@ -85,15 +86,14 @@ impl CoverFill {
                 ..
             } => {
                 let ground = crate::design::base(theme);
-                let ink: Color = theme.current_container().on.into();
-                let share = if selected {
-                    crate::design::SELECTED_TINT
+                let fill = if selected {
+                    crate::ui_controls::selected_fill(theme)
                 } else if tab_hovered {
-                    crate::design::HOVERED_TINT
+                    crate::ui_controls::hover_fill(theme)
                 } else {
-                    0.0
+                    return ground;
                 };
-                crate::design::mix(ground, ink, ink.a * share)
+                crate::design::mix(ground, fill, fill.a)
             }
         }
     }

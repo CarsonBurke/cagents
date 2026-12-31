@@ -20,7 +20,11 @@ impl LocalHandle {
         session_id: Option<String>,
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        Self::start_inner(spec, adapter, initial, store, session_id, None, notify)
+        static WORKERS: std::sync::LazyLock<LocalWorkers> =
+            std::sync::LazyLock::new(LocalWorkers::default);
+        Self::start_inner(
+            &WORKERS, spec, adapter, initial, store, session_id, None, notify,
+        )
     }
 
     /// Retain an actual native holder after closing the fixture's local actor.
@@ -32,7 +36,7 @@ impl LocalHandle {
         reason: String,
     ) {
         assert!(self.is_completed(), "fixture requires a closed actor");
-        assert!(self.0.worker.lock().unwrap().is_none());
+        assert!(self.0.worker.lock().unwrap().thread.is_none());
         let mut retained = self.0.retained_native.lock().unwrap();
         assert!(retained.is_none());
         *retained = Some(holder);
@@ -42,6 +46,7 @@ impl LocalHandle {
     }
 
     pub(crate) fn start_owned(
+        workers: &LocalWorkers,
         spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -53,6 +58,7 @@ impl LocalHandle {
     ) -> Result<Self, String> {
         let id = source.launch.session_id.clone();
         Self::start_inner(
+            workers,
             spec,
             adapter,
             initial,
@@ -68,6 +74,7 @@ impl LocalHandle {
     }
 
     pub(crate) fn start_adopted(
+        workers: &LocalWorkers,
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -81,6 +88,7 @@ impl LocalHandle {
             .ok_or("Missing retained app-server process identity")?;
         spec.environment = recovery.execution_environment.0;
         Self::start_inner(
+            workers,
             spec,
             adapter,
             initial,
@@ -92,6 +100,7 @@ impl LocalHandle {
     }
 
     pub(super) fn start_inner(
+        workers: &LocalWorkers,
         spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -101,6 +110,7 @@ impl LocalHandle {
         notify: impl Fn(Update) + Send + Sync + 'static,
     ) -> Result<Self, String> {
         Self::start_with_scope(
+            Some(workers),
             spec,
             adapter,
             initial,
@@ -139,6 +149,7 @@ impl LocalHandle {
         let confirmed_session = Arc::new(Mutex::new(None));
         let followed = confirmed_session.clone();
         Self::start_with_scope(
+            None,
             spec,
             adapter,
             initial,
@@ -156,6 +167,7 @@ impl LocalHandle {
     }
 
     pub(super) fn start_with_scope(
+        workers: Option<&LocalWorkers>,
         mut spec: ProcessSpec,
         adapter: Box<dyn Adapter>,
         initial: Step,
@@ -188,6 +200,12 @@ impl LocalHandle {
         {
             context.verify_directory(&spec.working_directory)?;
         }
+        // Admit cleanup before a holder or a child can be spawned. A helper
+        // with its own retained observer owns its worker until process exit.
+        let reads_only = matches!(spec.transport, TransportSpec::History);
+        let ready = workers
+            .map(|workers| workers.reserve(reads_only))
+            .transpose()?;
         let mut owned_socket = None;
         if let TransportSpec::OwnedUnixWebSocket { socket } = &spec.transport {
             use std::os::unix::fs::DirBuilderExt;
@@ -334,7 +352,7 @@ impl LocalHandle {
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref(), &spec)));
-        let cache_reader = store.reader();
+        let cache = store.shared();
         let mut receipt_retries = ReceiptRetries::default();
         receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
         let store = Arc::new(Mutex::new(store));
@@ -380,7 +398,7 @@ impl LocalHandle {
             });
             notify(update, turn);
         });
-        let inner = Arc::new(Inner {
+        let actor = Box::new(LocalActor {
             commands,
             wake: Mutex::new(wake),
             state: state.clone(),
@@ -408,9 +426,9 @@ impl LocalHandle {
             server_gone: server_gone.clone(),
             draining: draining.clone(),
             failure: failure.clone(),
-            worker: Mutex::new(None),
+            worker: Mutex::default(),
             store: store.clone(),
-            cache_reader,
+            cache,
             notify: notify.clone(),
             execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(
                 spec.environment.clone(),
@@ -442,6 +460,11 @@ impl LocalHandle {
             #[cfg(any(test, feature = "test-support"))]
             idle_frame_buffer_capacity: idle_frame_buffer_capacity.clone(),
         });
+        let ending = ready.clone().map(joins::Body);
+        let inner = Arc::new(Inner {
+            actor: Some(actor),
+            ready,
+        });
         let launch_context = spec.execution.clone();
         let listed_commands = super::listed_commands::ListedCommands::of(adapter.provider(), &spec);
         let scoped_antigravity = crate::agent::Provider::from_program(&spec.program)
@@ -453,6 +476,8 @@ impl LocalHandle {
         let worker = thread::Builder::new()
             .name("cagents-chat".into())
             .spawn(move || {
+                // First local, so this also signals after the actor unwinds.
+                let body = ending;
                 let _owned_socket = owned_socket;
                 let mut actor = Actor {
                     mode_refused,
@@ -953,6 +978,14 @@ impl LocalHandle {
                 {
                     tracing::warn!(%error, "a settings change lost at exit could not be noted");
                 }
+                if let Err(error) = actor
+                    .store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_gathering()
+                {
+                    tracing::warn!(%error, "the end of the transcript could not be written");
+                }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
                 });
@@ -992,6 +1025,13 @@ impl LocalHandle {
                 *unanswered_mode.lock().unwrap_or_else(|p| p.into_inner()) =
                     actor.adapter.unanswered_permission_mode();
                 completed.store(native_closed && direct_closed, Ordering::Release);
+                // A holder that remains can still prove its provider's end.
+                if native_closed
+                    && !direct_closed
+                    && let Some(body) = &body
+                {
+                    body.unconfirmed();
+                }
                 if native_closed && direct_closed {
                     // Completion can leave a detached daemon with no other
                     // event. Publish once after the ownership flag, even when
@@ -1008,8 +1048,19 @@ impl LocalHandle {
                     crate::daemon::wake();
                 }
             })
-            .map_err(|e| e.to_string())?;
-        *inner.worker.lock().unwrap_or_else(|p| p.into_inner()) = Some(worker);
+            .map_err(|error| {
+                // Spawn dropped the closure and its holder. No worker will
+                // be installed, separately from a failed explicit close.
+                if let Some(ready) = &inner.ready {
+                    ready.settled(true);
+                }
+                error.to_string()
+            })?;
+        inner
+            .worker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .thread = Some(worker);
         let handle = Self(inner);
         if !adopted_native && let Some(context) = &launch_context {
             context.claim_owner(Arc::new(handle.clone()));
@@ -1775,11 +1826,14 @@ impl LocalHandle {
         state.generation = state.generation.max(generation).saturating_add(1);
         store.presented_generation = None;
     }
+    fn cache_reader(&self) -> Result<store::CacheReader, String> {
+        self.0.cache.reader(&self.0.store).map_err(String::from)
+    }
     pub(crate) fn file_query(
         &self,
         command: &Command,
     ) -> Result<Option<super::super::FileChangeReply>, String> {
-        self.0.cache_reader.file_query(command)
+        self.cache_reader()?.file_query(command)
     }
     /// Whether the actor still gives earlier messages: from its provider, or
     /// from the saved conversation it reads.
@@ -1795,12 +1849,12 @@ impl LocalHandle {
     ) -> Result<crate::chat::find::Found, String> {
         use crate::chat::find::{Earlier, Side, Start};
         let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let had_earlier = {
+        let (had_earlier, reader) = {
             let mut store = store();
             store.flush_pending()?;
-            store.has_provider_earlier()
+            (store.has_provider_earlier(), store.reader()?)
         };
-        let mut found = self.0.cache_reader.find(request)?;
+        let mut found = reader.find(request)?;
         let later = match request.message {
             Some(side) => side == Side::Later,
             None => matches!(request.from, Start::After(_)),
@@ -1821,13 +1875,11 @@ impl LocalHandle {
     /// the actor and its store.
     pub(crate) fn asked(&self, since: u64) -> Result<crate::chat::asked::Asked, String> {
         // Read first: a page that arrives meanwhile only makes this say less.
-        let earlier = self
-            .0
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .has_provider_earlier();
-        let mut asked = self.0.cache_reader.asked(since)?;
+        let (earlier, reader) = {
+            let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+            (store.has_provider_earlier(), store.reader()?)
+        };
+        let mut asked = reader.asked(since)?;
         asked.opening &= !earlier;
         Ok(asked)
     }
@@ -1839,9 +1891,10 @@ impl LocalHandle {
         offset: u64,
     ) -> Option<Result<super::super::TextCopyPage, String>> {
         match &source.scope {
-            super::super::TextCopyScope::Conversation => {
-                Some(self.0.cache_reader.text_copy(source, offset))
-            }
+            super::super::TextCopyScope::Conversation => Some(
+                self.cache_reader()
+                    .and_then(|reader| reader.text_copy(source, offset)),
+            ),
             super::super::TextCopyScope::Subagent { id } => {
                 let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
                 if diagnostic_copy_item(&state, id, source).is_some() {
@@ -2407,7 +2460,7 @@ impl LocalHandle {
         if !self.native_exit_pending() {
             return NativeExit::Unobservable;
         }
-        if !worker.as_ref().is_some_and(JoinHandle::is_finished) {
+        if !worker.thread.as_ref().is_some_and(JoinHandle::is_finished) {
             return NativeExit::Pending;
         }
         let mut retained = self
@@ -2455,7 +2508,7 @@ impl LocalHandle {
     #[cfg(target_os = "linux")]
     fn publish_lost_exit(
         &self,
-        worker: std::sync::MutexGuard<'_, Option<JoinHandle<()>>>,
+        worker: std::sync::MutexGuard<'_, LocalWorker>,
         ended: Option<(String, String)>,
     ) {
         // However it was found: a release whose answer was lost counts too.
@@ -3032,15 +3085,18 @@ impl LocalHandle {
             return Err("This native provider has no verified durable owner".into());
         }
         if self.0.completed.load(Ordering::Acquire)
-            && self
+            && (self
                 .0
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .provider_parked
+                || self.0.release_native.load(Ordering::Acquire))
         {
-            // A timed park has already settled the provider for shutdown.
-            return Ok(());
+            // A timed park or an explicit close settled the provider, but the
+            // worker can still be publishing that fact. Join it before handing
+            // the chat over.
+            return self.close_inner(true);
         }
         if self.0.release_native.load(Ordering::Acquire) {
             return Err("Native provider has already been explicitly closed".into());
@@ -3122,19 +3178,35 @@ impl LocalHandle {
         // still useful diagnostic history, but it must not prevent retiring an
         // actor whose process teardown has subsequently completed.
         let mut worker = self.0.worker.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(worker) = worker.take()
-            && worker.join().is_err()
+        const PANICKED: &str =
+            "Native chat worker did not shut down cleanly; provider state is unconfirmed";
+        if worker
+            .thread
+            .take()
+            .is_some_and(|worker| worker.join().is_err())
         {
-            let error =
-                "Native chat worker did not shut down cleanly; provider state is unconfirmed"
-                    .to_owned();
-            // Even if the panic happened after the completion publication,
-            // repeated closes must preserve the uncertain teardown outcome.
-            self.0.provider_stopped.store(false, Ordering::Release);
-            self.0.completed.store(false, Ordering::Release);
-            *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(error.clone());
-            return Err(error);
+            if self.0.history_only {
+                // It had no provider to be unsure of, and it has ended. Its
+                // body reported the panic.
+                self.0.completed.store(true, Ordering::Release);
+            } else {
+                worker.panicked = true;
+                self.0.provider_stopped.store(false, Ordering::Release);
+                self.0.completed.store(false, Ordering::Release);
+                *self.0.failure.lock().unwrap_or_else(|p| p.into_inner()) = Some(PANICKED.into());
+            }
         }
+        // A final callback can panic even after the worker put back a holder
+        // for Close. Still close that exact holder, but a receipt can never
+        // undo the failed join, including on a later retry.
+        let panicked = worker.panicked;
+        let holder_error = |error: String| {
+            if panicked {
+                format!("{PANICKED}. {error}")
+            } else {
+                error
+            }
+        };
         let parked_generation = {
             let mut retained = self
                 .0
@@ -3144,13 +3216,16 @@ impl LocalHandle {
             if let Some(holder) = retained.as_mut() {
                 let parked = holder.codex_park_pending()
                     && self.0.detached_work.holder() == DetachedWork::Spare;
-                self.0.detached_work.close_holder(
-                    holder,
-                    self.0.retain_cleanup_receipt.load(Ordering::Acquire),
-                    None,
-                )?;
+                self.0
+                    .detached_work
+                    .close_holder(
+                        holder,
+                        self.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                        None,
+                    )
+                    .map_err(holder_error)?;
                 retained.take();
-                let generation = parked.then(|| {
+                let generation = (parked && !panicked).then(|| {
                     // The actor has already exited. Publish its parked
                     // presentation once the retained receipt proves teardown.
                     self.0
@@ -3163,8 +3238,10 @@ impl LocalHandle {
                     state.generation += 1;
                     state.generation
                 });
-                self.0.provider_stopped.store(true, Ordering::Release);
-                self.0.completed.store(true, Ordering::Release);
+                if !panicked {
+                    self.0.provider_stopped.store(true, Ordering::Release);
+                    self.0.completed.store(true, Ordering::Release);
+                }
                 generation
             } else {
                 None
@@ -3177,12 +3254,16 @@ impl LocalHandle {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             if let Some(owner) = detached.as_ref() {
-                owner.close_with(
-                    self.0.retain_cleanup_receipt.load(Ordering::Acquire),
-                    self.0.detached_work.holder(),
-                )?;
+                owner
+                    .close_with(
+                        self.0.retain_cleanup_receipt.load(Ordering::Acquire),
+                        self.0.detached_work.holder(),
+                    )
+                    .map_err(holder_error)?;
                 detached.take();
-                self.0.provider_stopped.store(true, Ordering::Release);
+                if !panicked {
+                    self.0.provider_stopped.store(true, Ordering::Release);
+                }
             }
         }
         if let Some(generation) = parked_generation {
@@ -3192,7 +3273,17 @@ impl LocalHandle {
                 (self.0.notify)(Update::Presentation);
             }
         }
-        if self.is_completed() {
+        // Failed holder RPCs returned above. Those remain pending for a
+        // retry. A joined worker with no holder left cannot be retried,
+        // even if it could not confirm direct process cleanup.
+        let completed = !panicked && self.is_completed();
+        if let Some(ready) = &self.0.ready {
+            ready.settled(completed);
+        }
+        if panicked {
+            return Err(PANICKED.into());
+        }
+        if completed {
             return Ok(());
         }
         match self

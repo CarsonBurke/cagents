@@ -167,7 +167,7 @@ impl Reads {
                 return Err("Retained presentation names another chat".into());
             }
             self.check_loss()?;
-            let reset = actor.0.cache_reader.epoch();
+            let reset = actor.0.cache.epoch();
             let previous = self
                 .last_presentation()
                 .filter(|cached| cached.reset == reset && Arc::ptr_eq(&cached.source, &source));
@@ -208,7 +208,7 @@ impl Reads {
                 }
             };
             let current = self.source(request)?;
-            if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache_reader.epoch() {
+            if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache.epoch() {
                 return Ok(Some(Answer::Retry));
             }
             let is_published = self.publications(&current)?;
@@ -287,10 +287,10 @@ impl Reads {
                 return Err("Retained presentation names another chat".into());
             }
             self.check_loss()?;
-            let reset = actor.0.cache_reader.epoch();
+            let reset = actor.0.cache.epoch();
             let (scope, response) = actor.own_window(&ask)?;
             let current = self.source(request)?;
-            if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache_reader.epoch() {
+            if !Arc::ptr_eq(&source, &current) || reset != actor.0.cache.epoch() {
                 return Ok(Some(Answer::Retry));
             }
             let is_published = self.publications(&current)?;

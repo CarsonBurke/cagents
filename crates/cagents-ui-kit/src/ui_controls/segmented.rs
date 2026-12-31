@@ -147,7 +147,7 @@ pub fn segment_button_style(selected: bool) -> cosmic::theme::Button {
             (None, 0.0, iced::Color::TRANSPARENT, on)
         } else if hovered {
             (
-                Some(iced::Background::Color(design::option_hover_fill(theme))),
+                Some(iced::Background::Color(super::hover_fill(theme))),
                 0.0,
                 iced::Color::TRANSPARENT,
                 on,

@@ -70,6 +70,8 @@ use crate::agent::Provider;
 
 mod creation;
 pub use creation::NewHomeCreationReceipt;
+mod own_settings;
+pub use own_settings::OwnSettings;
 mod shared;
 use shared::link_shared;
 #[cfg(feature = "host")]

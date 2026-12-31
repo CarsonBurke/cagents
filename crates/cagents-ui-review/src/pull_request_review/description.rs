@@ -17,7 +17,26 @@ pub(super) enum Landing {
     Changes,
 }
 
+/// What a review shows of its pull request while none of its files is open.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Page {
+    /// What it is for, and all that was said and done since.
+    #[default]
+    Conversation,
+    Checks,
+}
+
+impl Page {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Conversation => "Conversation",
+            Self::Checks => "Checks",
+        }
+    }
+}
+
 pub(super) struct Description {
+    shown: Page,
     article: Article,
     scroll: widget::Id,
     /// The page as what the keyboard scrolls.
@@ -30,11 +49,18 @@ impl Description {
     /// Forgets the pull request it was about.
     pub(super) fn clear(&mut self) {
         self.article.clear();
+        self.shown = Page::default();
         self.scroll = widget::Id::unique();
     }
 
     pub(super) fn name_after(&mut self, pull_request: &str) {
         self.scroll = widget::Id::new(format!("{pull_request}.description"));
+    }
+
+    /// An article for another text about the pull request, shown as this one
+    /// is.
+    pub(super) fn another(&self, theme: crate::settings::SyntaxTheme) -> Article {
+        self.article.another(theme)
     }
 
     pub(super) fn restyle(&mut self, theme: crate::settings::SyntaxTheme) {
@@ -48,6 +74,7 @@ impl State {
     #[must_use]
     pub fn with_descriptions(mut self, open: bool) -> Self {
         self.description = Some(Description {
+            shown: Page::default(),
             article: Article::new(self.syntax_theme, open),
             scroll: widget::Id::unique(),
             page: widget::Id::unique(),
@@ -72,18 +99,54 @@ impl State {
         if let Some(description) = &mut self.description {
             description.article.set_open(open);
         }
+        self.activity.set_open(open);
+        self.issues.set_open(open);
     }
 
-    /// Whether the pane shows a review's description, or is about to: its
-    /// pull request may still be being looked up.
+    /// Whether the pane shows the review's description, or another of its
+    /// [`Page`]s, rather than a file, or is about to: its pull request may
+    /// still be being looked up.
     pub fn shows_description(&self) -> bool {
         self.description.is_some() && self.is_open() && self.selected.is_none()
     }
 
+    /// The page shown while no file is.
+    pub fn shown_page(&self) -> Page {
+        self.description
+            .as_ref()
+            .map_or_else(Page::default, |description| description.shown)
+    }
+
+    /// Shows `page` of the pull request open, from its start.
+    pub(super) fn show_page(&mut self, page: Page) -> ActionTask {
+        use iced::widget::{operation, scrollable::RelativeOffset};
+
+        let Some(description) = &mut self.description else {
+            return ActionTask::none();
+        };
+        if std::mem::replace(&mut description.shown, page) == page {
+            return ActionTask::none();
+        }
+        let start = operation::snap_to(description.scroll.clone(), RelativeOffset::START);
+        ActionTask::batch([start, self.show_only_failure()])
+    }
+
+    /// Scrolls the conversation, where it shows, to its end.
+    pub(super) fn show_latest(&self) -> ActionTask {
+        match &self.description {
+            Some(description) if description.shown == Page::Conversation => {
+                iced::widget::operation::snap_to_end(description.scroll.clone())
+            }
+            _ => ActionTask::none(),
+        }
+    }
+
     /// The comment box, while it is on the page, takes text and has nothing
-    /// open over it.
+    /// open over it. Only the conversation has one, unless a list is gone
+    /// through.
     pub fn answer_id(&self) -> Option<&widget::Id> {
-        self.triage_id().filter(|_| self.can_write_comment())
+        self.triage_id()
+            .filter(|_| self.shown_page() == Page::Conversation && self.can_write_comment())
     }
 
     /// The comment box, while it is on the page and has nothing open over it.
@@ -151,10 +214,12 @@ impl State {
         self.subject().is_some_and(|(_, open)| open == number)
     }
 
-    pub(super) fn show_description(&mut self, number: u64) {
-        if self.is_on(number) {
-            self.leave_file();
+    pub(super) fn show_page_of(&mut self, number: u64, page: Page) -> ActionTask {
+        if !self.is_on(number) {
+            return ActionTask::none();
         }
+        self.leave_file();
+        self.show_page(page)
     }
 
     /// Shows no file, and goes on to none.
@@ -210,59 +275,43 @@ impl State {
         }
     }
 
-    /// The review's description on a page `width` wide, beneath `above`, with
-    /// the box to answer it in at the foot of the page. With `files`, the
-    /// changed files follow it, for a page whose side panel is hidden.
+    /// The review's [`Page`] shown, `width` wide. The conversation has the box
+    /// to answer the pull request in at its foot, as has every page while a
+    /// list is gone through, whose keys go to that box.
     pub fn description_page<'a>(
         &'a self,
-        above: Option<Element<'a, Action>>,
         width: f32,
         answering: Answering<'_>,
-        files: bool,
     ) -> Element<'a, Action> {
         let Some(description) = &self.description else {
             return widget::Space::new().into();
         };
-        let text: Element<'a, Action> = if description.article.is_blank() {
-            widget::container(
-                design::transcript("No description")
-                    .class(cosmic::theme::Text::Custom(design::muted_text)),
-            )
-            .padding([0.0, space::S])
-            .into()
-        } else {
-            description
-                .article
-                .view(width - 2.0 * space::XS)
-                .map(Action::Description)
+        let in_list = answering.list.is_some();
+        let details = (description.shown == Page::Conversation)
+            .then(|| self.details())
+            .flatten();
+        // The box is as wide as what it answers.
+        let room = page_header::room(width, details.is_some());
+        let text = match description.shown {
+            Page::Conversation => page_header::with_details(width, details, |width, beside| {
+                self.conversation_page(description, width, beside, in_list)
+            }),
+            Page::Checks => page_header::with_details(width, None, |_, _| self.checks_page()),
         };
-        let mut text = widget::column::with_capacity(3)
-            .push(text)
-            .spacing(space::M)
-            .padding([space::M, space::XS]);
-        if description.article.leaves_out() {
-            text = text.push(self.left_out());
-        }
-        if files {
-            text = text.push_maybe(self.changed_files());
-        }
-        let answer = self
-            .comment_box(description.answer.clone(), answering)
+        let answer = (in_list || description.shown == Page::Conversation)
+            .then(|| self.comment_box(description.answer.clone(), answering))
+            .flatten()
             .map(|answer| {
                 widget::container(answer)
                     .width(Length::Fill)
-                    .max_width(design::READABLE_MEASURE + 2.0 * space::S)
-                    .padding([space::S, space::S + space::XS])
+                    .max_width(room + 2.0 * space::M)
+                    .padding([space::S, space::M])
             });
         let page = crate::interaction::overflow_fade_y(
             widget::scrollable(
-                widget::container(
-                    widget::column::with_capacity(2)
-                        .push_maybe(above)
-                        .push(text)
-                        .width(Length::Fill),
-                )
-                .padding(design::with_vertical_rail(Padding::ZERO)),
+                widget::container(text)
+                    .width(Length::Fill)
+                    .padding(design::with_vertical_rail(Padding::ZERO)),
             )
             .id(description.scroll.clone())
             .class(cosmic::style::iced::Scrollable::Minimal)
@@ -273,7 +322,7 @@ impl State {
         let page = crate::ui_controls::keyboard_scroll::keyboard_page(
             page,
             description.page.clone(),
-            "Description",
+            description.shown.label(),
         );
         let answer_section = answer.map(|answer| {
             widget::column::with_capacity(2)
@@ -285,6 +334,37 @@ impl State {
             .push(page)
             .push_maybe(answer_section)
             .height(Length::Fill)
+            .into()
+    }
+
+    /// The description and then what was said and done since, oldest first, on
+    /// a page `width` wide, with what is known of the pull request `beside`
+    /// it, or else above. In a list its files come between the two.
+    fn conversation_page<'a>(
+        &'a self,
+        description: &'a Description,
+        width: f32,
+        beside: bool,
+        in_list: bool,
+    ) -> Element<'a, Action> {
+        let text: Element<'a, Action> = if description.article.is_blank() {
+            widget::container(
+                design::transcript("No description")
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .padding([0.0, space::S])
+            .into()
+        } else {
+            description.article.view(width).map(Action::Description)
+        };
+        widget::column::with_capacity(6)
+            .push_maybe((!beside).then(|| self.facts()))
+            .push(text)
+            .push_maybe(description.article.leaves_out().then(|| self.left_out()))
+            .push_maybe(in_list.then(|| self.changed_files()).flatten())
+            .push(design::horizontal_rule())
+            .push(self.timeline(width))
+            .spacing(space::L)
             .into()
     }
 
@@ -359,58 +439,15 @@ impl State {
         said.wrap().into()
     }
 
-    /// Opens or folds every section, where the description shown has any.
-    pub fn description_control(&self, modal_open: bool) -> Option<Element<'_, Action>> {
-        let open = self.sections_open()?;
-        let (icon, label) = sections_label(open);
-        Some(
-            icon_button(icon, label)
-                .on_press_maybe((!modal_open).then_some(Action::SetDescriptionsOpen(!open)))
-                .into(),
-        )
-    }
-
     /// Whether every section of the description shown is open, where it has
     /// any that fold.
-    pub(super) fn sections_open(&self) -> Option<bool> {
+    pub fn sections_open(&self) -> Option<bool> {
         let article = &self
             .description
             .as_ref()
-            .filter(|_| self.shows_description())?
+            .filter(|shown| shown.shown == Page::Conversation && self.shows_description())?
             .article;
         article.has_folds().then(|| article.is_open())
-    }
-
-    /// The row above a review's files that leads to its description.
-    pub(super) fn description_row(&self, modal_open: bool) -> Option<Element<'_, Action>> {
-        self.description.as_ref()?;
-        let (_, number) = self.subject()?;
-        let selected = self.selected.is_none();
-        let row = button::custom(
-            widget::row::with_children(vec![
-                widget::container(widget::icon(Icon::TextFile.into()).size(ROW_ICON_SIZE))
-                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                    .into(),
-                crate::ui_controls::fade_text("Description")
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .height(Length::Fill),
-        )
-        .class(sidebar_button_style(selected))
-        .name("Description")
-        .selected(selected)
-        .padding([0.0, space::XS])
-        .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
-        .width(Length::Fill)
-        .on_press_maybe((!modal_open).then_some(Action::ShowDescription(number)));
-        Some(
-            widget::container(row)
-                .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
-                .into(),
-        )
     }
 }
 
@@ -432,9 +469,7 @@ mod tests {
         tests::{element_texts, press_named, settle},
     };
     use super::*;
-    use crate::{
-        github::PullRequestFilePage, repository::ChangeKind, shortcut_hints::EditorChords,
-    };
+    use crate::{github::PullRequestFilePage, repository::ChangeKind};
 
     const LONG: &str =
         "Reads it once.\n\n## Testing\n\nRan it. Twice.\n\n```sh\nmise run test\n```";
@@ -545,18 +580,6 @@ mod tests {
     /// asked of it meanwhile holds once it is found.
     #[test]
     fn a_pull_request_being_looked_up_has_the_descriptions_place() {
-        let list = |state: &State| {
-            press_named(
-                || {
-                    state.file_list(
-                        false,
-                        crate::repository_widget::CommentRoom::Shown,
-                        &EditorChords::default(),
-                    )
-                },
-                "Description",
-            )
-        };
         for (number, first) in [(1, Some("b.rs")), (2, None)] {
             let mut state = pane();
             drop(state.set_source(Some(ReviewSource {
@@ -566,15 +589,7 @@ mod tests {
             drop(state.update(Action::OpenNumber(1)));
             drop(state.update(Action::ReviewChanges(number)));
             assert!(state.shows_description() && state.target().is_none());
-            assert_eq!(
-                element_texts(state.opening_page(false, false).unwrap()),
-                ["Loading #1"]
-            );
-            assert!(matches!(
-                list(&state).as_deref(),
-                Some([Action::ShowDescription(1)])
-            ));
-
+            assert_eq!(element_texts(state.opening_page().unwrap()), ["Loading #1"]);
             drop(state.update(Action::TargetLoaded {
                 generation: state.generation,
                 number: 1,
@@ -683,7 +698,7 @@ mod tests {
         settle(&mut state, task);
         assert!(
             press_named(
-                || state.description_page(None, 900.0, Answering::default(), false),
+                || state.description_page(900.0, Answering::default()),
                 "Expand Testing"
             )
             .is_some()
@@ -695,7 +710,7 @@ mod tests {
         let mut state = opened();
         state.describe_now(LONG);
         let pressed = press_named(
-            || state.description_page(None, 900.0, Answering::default(), false),
+            || state.description_page(900.0, Answering::default()),
             "Expand Testing",
         );
         let Some([Action::Description(turn)]) = pressed.as_deref() else {
@@ -704,7 +719,7 @@ mod tests {
         drop(state.update(Action::Description(turn.clone())));
         assert!(
             press_named(
-                || state.description_page(None, 900.0, Answering::default(), false),
+                || state.description_page(900.0, Answering::default()),
                 "Collapse Testing"
             )
             .is_some()
@@ -787,7 +802,7 @@ mod tests {
             let description = state.description.as_ref().unwrap();
             let (page, scroll) = (description.page.clone(), description.scroll.clone());
             let mut ui = UserInterface::build(
-                state.description_page(None, 900.0, Answering::default(), false),
+                state.description_page(900.0, Answering::default()),
                 Size::new(900.0, 400.0),
                 Cache::default(),
                 &mut renderer,
@@ -837,7 +852,7 @@ mod tests {
         let mut state = opened();
         let github = |state: &State| {
             press_named(
-                || state.description_page(None, 900.0, Answering::default(), false),
+                || state.description_page(900.0, Answering::default()),
                 "Open on GitHub",
             )
         };
@@ -854,28 +869,21 @@ mod tests {
     fn one_press_opens_every_section_and_the_shell_can_remember_it() {
         let mut state = opened();
         state.describe_now("Reads it once.");
-        assert!(state.description_control(false).is_none(), "nothing folds");
+        assert!(state.sections_open().is_none(), "nothing folds");
         state.describe_now(LONG);
         drop(state.take_effects());
         for (name, open) in [
             ("Expand all sections", true),
             ("Collapse all sections", false),
         ] {
-            let control = || state.description_control(false).expect("a section folds");
-            let pressed = press_named(control, name);
-            assert!(matches!(
-                pressed.as_deref(),
-                Some([Action::SetDescriptionsOpen(asked)]) if *asked == open
-            ));
+            let was = state.sections_open().expect("a section folds");
+            assert_eq!((sections_label(was).1, !was), (name, open));
             drop(state.update(Action::SetDescriptionsOpen(open)));
             assert_eq!(state.take_effects(), [Effect::DescriptionsOpen(open)]);
         }
         finish_load(&mut state, changes(&[("a.rs", false)]));
         drop(state.update(Action::SelectFile(path("a.rs"))));
-        assert!(
-            state.description_control(false).is_none(),
-            "a file is on the page"
-        );
+        assert!(state.sections_open().is_none(), "a file is on the page");
     }
 
     #[test]
@@ -893,19 +901,20 @@ mod tests {
             drop(state.update(step));
             assert_eq!(state.selected, selected.map(path));
         }
-        let pressed = press_named(
-            || {
-                state.file_list(
-                    false,
-                    crate::repository_widget::CommentRoom::Shown,
-                    &EditorChords::default(),
-                )
-            },
-            "Description",
-        );
+        let tab =
+            |state: &State, name| press_named(|| state.page_header(900.0, false, false), name);
+        drop(state.update(Action::NextFile));
         assert!(matches!(
-            pressed.as_deref(),
-            Some([Action::ShowDescription(1)])
+            tab(&state, "Conversation").as_deref(),
+            Some([Action::ShowPage(1, Page::Conversation)])
+        ));
+        drop(state.update(Action::ShowPage(1, Page::Checks)));
+        assert_eq!(state.answer_id(), None, "it has no box to type into");
+        drop(state.update(Action::ShowPage(1, Page::Conversation)));
+        assert!(state.answer_id().is_some());
+        assert!(matches!(
+            tab(&state, "Files: 2").as_deref(),
+            Some([Action::ReviewChanges(1)])
         ));
 
         // A shell that shows none has no way to one either.
@@ -914,13 +923,6 @@ mod tests {
         finish_load(&mut state, changes(&files));
         drop(state.update(Action::PreviousFile));
         assert_eq!(state.selected, Some(path("b.rs")), "the last one");
-        let list = || {
-            state.file_list(
-                false,
-                crate::repository_widget::CommentRoom::Shown,
-                &EditorChords::default(),
-            )
-        };
-        assert!(press_named(list, "Description").is_none());
+        assert!(tab(&state, "Conversation").is_none());
     }
 }

@@ -1461,13 +1461,15 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
     assert!(natural("feat") >= natural("") - 0.5);
     for width in [55.0, 105.0, 170.0] {
         let texts = drawn_texts(
-            search_label(
+            search_text(
                 label,
                 "feat",
                 child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
-            ),
+            )
+            .width(Length::Fill)
+            .into(),
             width,
         );
         assert_eq!(texts.len(), 1, "{texts:?}");
@@ -1547,6 +1549,8 @@ use cosmic::iced::{
     advanced::{Layout, layout, widget::Tree},
 };
 use uuid::Uuid;
+
+mod found_rows;
 
 #[test]
 fn navigation_cache_invalidates_attention_query_and_disclosure_but_reuses_identical_views() {
@@ -5080,6 +5084,47 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// A row's tip leaves out the name the row shows, and says it where the row
+/// has no room for all of it.
+#[test]
+fn a_rows_tip_says_only_what_the_row_leaves_out() {
+    let lay_out = |width: f32| {
+        let shown = NameShown::default();
+        let mut label: Element<'static, SidebarAction> = shown
+            .text(search_text(
+                "Weekly dependency check",
+                "",
+                14.0,
+                theme::Text::Default,
+                TitleWeight::Row,
+            ))
+            .width(Length::Fill)
+            .into();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(&label);
+        label.as_widget_mut().layout(
+            &mut tree,
+            &headless_renderer(),
+            &cosmic::iced::advanced::layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(width, 32.0),
+            ),
+        );
+        shown
+    };
+    let name = "Weekly dependency check";
+    let roomy = lay_out(400.0);
+    let tip = format!("{name} · Every project");
+    assert_eq!(roomy.beyond(&tip, name), "Every project");
+    assert_eq!(roomy.beyond(&format!("{name}\nOn main"), name), "On main");
+    assert_eq!(roomy.beyond(name, name), "");
+    assert_eq!(
+        roomy.beyond("Weekly dependency checks", name),
+        "Weekly dependency checks"
+    );
+    assert_eq!(lay_out(60.0).beyond(&tip, name), tip);
+    assert_eq!(NameShown::none().beyond(&tip, name), tip);
+}
+
 /// Resting on one of a row's actions opens that action's tooltip alone.
 /// Beside it, the row's own opens.
 #[test]
@@ -5973,6 +6018,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                None,
             ),
             width,
         )
@@ -6031,7 +6077,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         ..
-    } = row_button_style::<false, false, SIDEBAR_FILL>(false)
+    } = row_button_style::<false, false, false>(false)
     else {
         unreachable!();
     };
@@ -6056,7 +6102,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         disabled,
-    } = row_button_style::<true, false, SIDEBAR_FILL>(true)
+    } = row_button_style::<true, false, false>(true)
     else {
         unreachable!();
     };
@@ -6087,7 +6133,7 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     // unselected ones use the neutral focus fill (plus an inner neutral edge
     // in high contrast). Never an outer outline or accent color.
     for (style, selected) in [
-        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (row_button_style::<false, false, true>(false), false),
         (pinning_row_style(false), false),
         (pinning_row_style(true), true),
     ] {
@@ -13509,6 +13555,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        None,
     )
 }
 
@@ -14625,7 +14672,14 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     let width = natural + 40.0;
     for query in ["", "review"] {
         let texts = drawn_texts(
-            titled_label(title, Some(place), query, RowInk::Full, TitleWeight::Row),
+            titled_label(
+                title,
+                Some(place),
+                query,
+                RowInk::Full,
+                TitleWeight::Row,
+                &NameShown::default(),
+            ),
             width,
         );
         let (_, bounds) = texts
