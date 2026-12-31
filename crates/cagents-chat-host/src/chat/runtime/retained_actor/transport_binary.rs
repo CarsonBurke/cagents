@@ -81,6 +81,190 @@ impl RemoteActor {
     ) -> Result<PreparedResponse, ReadFailure> {
         self.presentation_by(id, after, Instant::now() + READ_WAIT)
     }
+
+    pub(in crate::chat::runtime) fn seed_lean_cache(
+        &self,
+        generation: u64,
+        order: Vec<String>,
+        summaries: Vec<(
+            crate::chat::lean::SubagentSummary,
+            Option<String>,
+            Option<String>,
+        )>,
+    ) {
+        let mut cache = self.0.lean_cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.0 = summaries
+            .into_iter()
+            .map(|(summary, first, last)| (summary.id.clone(), (summary, first, last)))
+            .collect();
+        cache.1 = Some((generation, order));
+    }
+
+    pub(in crate::chat::runtime) fn convert_lean_response(
+        &self,
+        provider: crate::agent::Provider,
+        response: PreparedResponse,
+        ask: &crate::chat::lean::ReadAsk,
+    ) -> Result<crate::chat::lean::ReadReply, ReadFailure> {
+        use crate::chat::lean::{self, LeanDelta, ReadReply};
+        let decoded = match response {
+            PreparedResponse::Decoded(response) => response,
+            PreparedResponse::EncodedChat { bytes, .. } => {
+                postcard::from_bytes::<ServerResponse>(&bytes).map_err(|error| {
+                    ReadFailure::from(format!("Cannot decode retained chat reply: {error}"))
+                })?
+            }
+        };
+        let mut cache = self.0.lean_cache.lock().unwrap_or_else(|p| p.into_inner());
+        match decoded {
+            ServerResponse::ChatSnapshot { snapshot: None, .. } => {
+                drop(cache);
+                if let Some(focused) = &ask.focused_subagent
+                    && !ask.has_focused_items
+                    && let Some(snapshot) = self.snapshot(None)
+                    && let Some(agent) = snapshot.subagents.iter().find(|a| a.id == *focused)
+                    && !agent.items.is_empty()
+                {
+                    return Ok(ReadReply::Subagent {
+                        generation: snapshot.generation,
+                        id: agent.id.clone(),
+                        items: agent.items.clone(),
+                    });
+                }
+                Ok(ReadReply::Unchanged)
+            }
+            ServerResponse::ChatSnapshot {
+                snapshot: Some(mut snapshot),
+                ..
+            } => {
+                let edges: Vec<(Option<String>, Option<String>)> = snapshot
+                    .subagents
+                    .iter()
+                    .map(|agent| {
+                        (
+                            agent.items.first().map(|item| item.id.clone()),
+                            agent.items.last().map(|item| item.id.clone()),
+                        )
+                    })
+                    .collect();
+                cache.1 = Some((
+                    snapshot.generation,
+                    snapshot.items.iter().map(|i| i.id.clone()).collect(),
+                ));
+                let (summaries, sections, focused_child) =
+                    lean::strip_snapshot(provider, &mut snapshot, ask.focused_subagent.as_deref());
+                cache.0 = summaries
+                    .iter()
+                    .zip(edges)
+                    .map(|(summary, (first, last))| {
+                        (summary.id.clone(), (summary.clone(), first, last))
+                    })
+                    .collect();
+                Ok(ReadReply::Snapshot {
+                    snapshot: Box::new(snapshot),
+                    subagents: summaries,
+                    sections,
+                    focused_child,
+                })
+            }
+            ServerResponse::ChatUpdate { update, .. } => {
+                let needs_focused_full = ask.focused_subagent.is_some() && !ask.has_focused_items;
+                let needs_seed = cache.1.is_none();
+                let needs_edge_refresh = update.children.iter().any(|child| {
+                    if child.order.is_empty() {
+                        return false;
+                    }
+                    let first = child.order.first().map(String::as_str);
+                    let last = child.order.last().map(String::as_str);
+                    let (prev_first, prev_last) = cache
+                        .0
+                        .get(&child.id)
+                        .map_or((None, None), |(_, f, l)| (f.as_deref(), l.as_deref()));
+                    let has_change = |target: Option<&str>| {
+                        target.is_some_and(|id| {
+                            child.changes.iter().any(|change| {
+                                let (crate::chat::presentation::ItemChange::Replace(item)
+                                | crate::chat::presentation::ItemChange::Append {
+                                    item, ..
+                                }) = change;
+                                item.id == id
+                            })
+                        })
+                    };
+                    let has_diagnostic_append = child.changes.iter().any(|change| {
+                        matches!(
+                            change,
+                            crate::chat::presentation::ItemChange::Append { item, suffix, .. }
+                                if !suffix.is_empty()
+                                    && (lean::may_be_diagnostic_append(item)
+                                        || cache.0.get(&child.id).is_some_and(|(summary, _, _)| {
+                                            summary.error_items.iter().any(|e| e.id == item.id)
+                                        }))
+                        )
+                    });
+                    (first != prev_first && !has_change(first))
+                        || (last != prev_last && !has_change(last))
+                        || has_diagnostic_append
+                });
+                drop(cache);
+                let seeded = (needs_focused_full || needs_seed || needs_edge_refresh)
+                    .then(|| self.snapshot(None))
+                    .flatten();
+                let focused_full_items = ask.focused_subagent.as_deref().and_then(|focused| {
+                    seeded
+                        .as_ref()?
+                        .subagents
+                        .iter()
+                        .find(|a| a.id == focused && !a.items.is_empty())
+                        .map(|a| a.items.clone())
+                });
+                let fresh_summaries = seeded.as_ref().map(|snapshot| {
+                    snapshot
+                        .subagents
+                        .iter()
+                        .map(|agent| {
+                            (
+                                agent.id.clone(),
+                                (
+                                    lean::SubagentSummary::from_subagent(provider, agent),
+                                    agent.items.first().map(|item| item.id.clone()),
+                                    agent.items.last().map(|item| item.id.clone()),
+                                ),
+                            )
+                        })
+                        .collect::<std::collections::HashMap<_, _>>()
+                });
+                let mut cache = self.0.lean_cache.lock().unwrap_or_else(|p| p.into_inner());
+                if cache.1.is_none()
+                    && let Some(fresh) = fresh_summaries.as_ref()
+                {
+                    cache.0 = fresh.clone();
+                }
+                let next_gen = update.metadata.generation;
+                let base_gen = update.base_generation;
+                let next_order = update.order.clone();
+                let (ref mut summaries, ref prev_entry) = *cache;
+                let prev_order = prev_entry
+                    .as_ref()
+                    .filter(|(cached_gen, _)| *cached_gen == base_gen)
+                    .map(|(_, order)| order.as_slice());
+                let delta = LeanDelta::from_presentation(
+                    provider,
+                    update,
+                    ask,
+                    summaries,
+                    prev_order,
+                    focused_full_items,
+                    fresh_summaries.as_ref(),
+                );
+                cache.1 = Some((next_gen, next_order));
+                Ok(ReadReply::Delta(Box::new(delta)))
+            }
+            _ => Err(ReadFailure::from(
+                "Unexpected retained chat presentation reply".to_owned(),
+            )),
+        }
+    }
     pub(super) fn presentation_by(
         &self,
         id: crate::model::TerminalId,

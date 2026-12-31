@@ -361,8 +361,8 @@ pub(super) fn connect_handshake(
 ) -> Result<(DaemonRun, Capabilities), HandshakeError> {
     use ipc::capabilities::{Capability, Hello};
     use ipc::named::{
-        ChatBranchBefore, ChatFind, ChatResumesAfterStop, ChatStop, ChatTaskStop,
-        ResolveExistingChat,
+        ChatAttachLean, ChatBranchBefore, ChatFind, ChatReadLean, ChatResumesAfterStop, ChatStop,
+        ChatTaskStop, ResolveExistingChat,
     };
 
     let remote = crate::device::remote_handshake(stream);
@@ -386,7 +386,9 @@ pub(super) fn connect_handshake(
         .with(ChatResumesAfterStop::CAPABILITY)
         .with(Capability::ChatClaudeSettings)
         .with(Capability::DaemonLeaving)
-        .with(ChatBranchBefore::CAPABILITY);
+        .with(ChatBranchBefore::CAPABILITY)
+        .with(ChatAttachLean::CAPABILITY)
+        .with(ChatReadLean::CAPABILITY);
     if remote.is_some() || local.is_some() {
         capabilities = capabilities.with(Capability::DeviceIdentity);
     }
@@ -495,6 +497,7 @@ pub(super) fn chat_handshake(
             codec.speak(protocol);
             if intent == Intent::OpenHistory
                 && !capabilities.contains(ipc::named::ChatOpenHistory::CAPABILITY)
+                && !capabilities.contains(ipc::named::ChatAttachLean::CAPABILITY)
             {
                 return Err(
                     "Update this device's daemon to open this saved conversation read-only.".into(),
@@ -522,6 +525,28 @@ pub(super) fn read_history_attachment(
         |ChatOpenHistoryReply { session, snapshot }| ServerResponse::ChatAttached {
             session,
             snapshot,
+        },
+    )
+}
+
+pub(super) fn read_lean_attachment(
+    bytes: &[u8],
+    request_id: u64,
+    sections_out: &mut Option<crate::chat::lean::SectionDigests>,
+) -> Result<ServerEnvelope, ipc::FrameError> {
+    use ipc::named::{ChatAttachLean, ChatAttachLeanReply};
+    read_named_chat_reply::<ChatAttachLean>(
+        bytes,
+        request_id,
+        |ChatAttachLeanReply {
+             session,
+             mut snapshot,
+             subagents,
+             sections,
+         }| {
+            crate::chat::lean::install_stripped_snapshot(&mut snapshot, subagents, None, None);
+            *sections_out = Some(sections);
+            ServerResponse::ChatAttached { session, snapshot }
         },
     )
 }

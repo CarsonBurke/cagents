@@ -4716,6 +4716,9 @@ impl Runtime {
                 self.look_away();
             }
             self.selected_subagent = selected;
+            if let Some(handle) = self.handle() {
+                let _ = handle.focus_subagent(self.selected_subagent.clone());
+            }
             self.look_back();
             self.row_owners.clear();
             self.dirty_transcript_items.borrow_mut().mark_all();

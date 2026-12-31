@@ -2179,3 +2179,249 @@ fn older_device_worktree_removal_falls_back_when_unbound_and_refuses_when_bound(
     drop(client);
     peer.join().unwrap();
 }
+
+#[test]
+fn chat_attach_lean_and_read_lean_strip_subagents_and_fetch_on_focus() {
+    use crate::{
+        agent::Provider,
+        chat::{
+            self, Item, ItemContent, Phase, Role, Snapshot, Subagent, ToolStatus,
+            lean::{ReadAsk, ReadReply},
+        },
+        terminal_ipc::{
+            ClientEnvelope, FrameCodec, MAX_FRAME_BYTES, PROTOCOL_VERSION, ServerEnvelope,
+            ServerMessage, ServerResponse,
+            capabilities::Capabilities,
+            named::{
+                ChatAttachLean, ChatAttachLeanReply, ChatReadLean, Frame, NamedEnvelope, Operation,
+            },
+            read_frame, write_frame,
+        },
+    };
+    use std::{os::unix::net::UnixStream, thread};
+
+    let host = fixture();
+    let proof = host.lock().unwrap().proof().clone();
+    let mut snapshot = Snapshot {
+        generation: 7,
+        items: vec![Arc::new(Item {
+            id: "parent-1".into(),
+            role: Role::Assistant,
+            started_at: Some(1_000),
+            at: Some(1_050),
+            content: ItemContent::Text {
+                text: "parent answer".into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+        })],
+        ..Snapshot::default()
+    };
+    for idx in 0..32 {
+        snapshot.subagents.push(Subagent {
+            id: format!("sub-{idx:02}"),
+            kind: "Explore".into(),
+            description: format!("Task {idx}"),
+            status: ToolStatus::Succeeded,
+            model: Some("claude-sonnet".into()),
+            waiting: false,
+            detail: String::new(),
+            background: false,
+            items: (0..24)
+                .map(|j| {
+                    Arc::new(Item {
+                        id: format!("sub-{idx:02}-item-{j:02}"),
+                        role: Role::Assistant,
+                        started_at: Some(2_000 + idx * 100 + j),
+                        at: Some(2_000 + idx * 100 + j),
+                        content: ItemContent::Text {
+                            text: "x".repeat(1024),
+                            thinking: false,
+                            phase: Phase::Final,
+                        },
+                    })
+                })
+                .collect(),
+        });
+    }
+    let full_bytes = postcard::to_stdvec(&snapshot).unwrap().len();
+    let handle = chat::runtime::Handle::fixture_ended_showing(snapshot, None);
+    let chat_id = handle.fixture_chat();
+    let mut session = chat::fresh_session(
+        Provider::Claude,
+        chat_id,
+        std::path::PathBuf::from("/tmp"),
+        &crate::account::Account::system(Provider::Claude),
+    )
+    .unwrap();
+    session.proof = Some(proof.clone());
+    let stream_record = crate::host::chat::presentation::ChatStream::shared(
+        handle,
+        uuid::Uuid::new_v4(),
+        &session,
+        Default::default(),
+        Default::default(),
+    );
+    host.lock().unwrap().chats.insert(
+        chat_id,
+        crate::host::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: true,
+            stream: stream_record,
+        },
+    );
+
+    let (mut stream, peer) = UnixStream::pair().unwrap();
+    stream
+        .set_read_timeout(Some(super::HANDSHAKE_TIMEOUT))
+        .unwrap();
+    let daemon = Arc::clone(&host);
+    let server = thread::spawn(move || super::serve(peer, 42, daemon));
+    let connect = ClientEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: 1,
+        proof: None,
+        request: ClientRequest::Connect {
+            expected_host: Some(proof.clone()),
+            resume: Vec::new(),
+        },
+    };
+    write_frame(&mut stream, &Capabilities::supported().with_frame(connect)).unwrap();
+    let connected: ServerEnvelope = read_frame(&mut stream).unwrap().unwrap();
+    assert!(matches!(
+        connected.message,
+        ServerMessage::Response {
+            response: ServerResponse::Connected { .. }
+        }
+    ));
+
+    let attach = NamedEnvelope::new(
+        connected.version,
+        2,
+        proof.clone(),
+        ChatAttachLean::CAPABILITY,
+        ChatAttachLean {
+            session: session.clone(),
+            open_history: false,
+        },
+    )
+    .unwrap();
+    write_frame(&mut stream, &attach.wire()).unwrap();
+    let mut codec = FrameCodec::new(MAX_FRAME_BYTES);
+    let read_named = |codec: &mut FrameCodec, stream: &mut UnixStream| loop {
+        match codec
+            .read_decoding(stream, Frame::<ServerEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        {
+            Frame::Named(env) => return env,
+            Frame::Baseline(env) if env.request_id.is_none() => continue,
+            Frame::Baseline(env) => {
+                panic!("expected named reply, got baseline {:?}", env.message);
+            }
+        }
+    };
+    let attach_reply_env = read_named(&mut codec, &mut stream);
+    let attach_wire_bytes = postcard::to_stdvec(&attach_reply_env.wire()).unwrap().len();
+    let attach_reply: ChatAttachLeanReply = attach_reply_env.decode_payload().unwrap();
+    assert!(
+        full_bytes > 750_000,
+        "fixture snapshot should exceed 750 KB, got {full_bytes}"
+    );
+    assert!(
+        attach_wire_bytes < 40_000,
+        "ChatAttachLeanReply should strip subagent transcripts, got {attach_wire_bytes} vs {full_bytes}"
+    );
+    assert_eq!(attach_reply.snapshot.subagents.len(), 32);
+    assert!(
+        attach_reply
+            .snapshot
+            .subagents
+            .iter()
+            .all(|agent| agent.items.is_empty())
+    );
+    assert_eq!(attach_reply.subagents.len(), 32);
+    assert!(
+        attach_reply
+            .subagents
+            .iter()
+            .all(|summary| summary.has_items)
+    );
+
+    // Mark visible, then ask ChatReadLean at the current generation.
+    write_frame(
+        &mut stream,
+        &ClientEnvelope {
+            version: connected.version,
+            request_id: 3,
+            proof: Some(proof.clone()),
+            request: ClientRequest::ChatVisibility {
+                chat_id,
+                visible: true,
+            },
+        },
+    )
+    .unwrap();
+    // Drain any attachment extras until we see the ChatVisible response.
+    loop {
+        let frame = codec
+            .read_decoding(&mut stream, Frame::<ServerEnvelope>::decode)
+            .unwrap()
+            .unwrap();
+        if let Frame::Baseline(env) = frame
+            && env.request_id == Some(3)
+        {
+            break;
+        }
+    }
+
+    let read_unchanged = NamedEnvelope::new(
+        connected.version,
+        4,
+        proof.clone(),
+        ChatReadLean::CAPABILITY,
+        ChatReadLean(ReadAsk {
+            chat_id,
+            after_generation: Some(attach_reply.snapshot.generation),
+            sections: attach_reply.sections,
+            focused_subagent: None,
+            has_focused_items: false,
+        }),
+    )
+    .unwrap();
+    write_frame(&mut stream, &read_unchanged.wire()).unwrap();
+    let reply_env = read_named(&mut codec, &mut stream);
+    assert_eq!(
+        reply_env.decode_payload::<ReadReply>().unwrap(),
+        ReadReply::Unchanged
+    );
+
+    // Focus sub-07 with has_focused_items=false -> fetches sub-07's 24 items in 1 RTT.
+    let read_focused = NamedEnvelope::new(
+        connected.version,
+        5,
+        proof,
+        ChatReadLean::CAPABILITY,
+        ChatReadLean(ReadAsk {
+            chat_id,
+            after_generation: Some(attach_reply.snapshot.generation),
+            sections: attach_reply.sections,
+            focused_subagent: Some("sub-07".into()),
+            has_focused_items: false,
+        }),
+    )
+    .unwrap();
+    write_frame(&mut stream, &read_focused.wire()).unwrap();
+    let reply_env = read_named(&mut codec, &mut stream);
+    let ReadReply::Subagent { id, items, .. } = reply_env.decode_payload::<ReadReply>().unwrap()
+    else {
+        panic!("expected ReadReply::Subagent for focused sub-07");
+    };
+    assert_eq!(id, "sub-07");
+    assert_eq!(items.len(), 24);
+
+    drop(stream);
+    server.join().unwrap();
+}

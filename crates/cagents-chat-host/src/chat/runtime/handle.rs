@@ -1418,6 +1418,110 @@ impl Handle {
             Owner::Remote(remote) => remote.presentation_wire(chat_id, after),
         }
     }
+
+    pub fn read_lean_local(
+        &self,
+        provider: crate::agent::Provider,
+        ask: &crate::chat::lean::ReadAsk,
+    ) -> Option<crate::chat::lean::ReadReply> {
+        match &self.0 {
+            Owner::Local(local) => Some(local.read_lean(provider, ask)),
+            Owner::Remote(_) => None,
+        }
+    }
+
+    pub fn seed_lean_cache(
+        &self,
+        generation: u64,
+        order: Vec<String>,
+        summaries: Vec<(
+            crate::chat::lean::SubagentSummary,
+            Option<String>,
+            Option<String>,
+        )>,
+    ) {
+        if let Owner::Remote(remote) = &self.0 {
+            remote.seed_lean_cache(generation, order, summaries);
+        }
+    }
+
+    pub fn convert_lean_response(
+        &self,
+        provider: crate::agent::Provider,
+        response: crate::terminal_ipc::PreparedResponse,
+        ask: &crate::chat::lean::ReadAsk,
+    ) -> Result<crate::chat::lean::ReadReply, ReadFailure> {
+        match &self.0 {
+            Owner::Remote(remote) => remote.convert_lean_response(provider, response, ask),
+            Owner::Local(local) => {
+                use crate::chat::lean::{self, LeanDelta, ReadReply};
+                let decoded = match response {
+                    crate::terminal_ipc::PreparedResponse::Decoded(response) => response,
+                    crate::terminal_ipc::PreparedResponse::EncodedChat { bytes, .. } => {
+                        postcard::from_bytes(&bytes).map_err(|error| {
+                            ReadFailure::from(format!("Cannot decode chat reply: {error}"))
+                        })?
+                    }
+                };
+                match decoded {
+                    crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                        snapshot: None, ..
+                    } => {
+                        if let Some(focused) = &ask.focused_subagent
+                            && !ask.has_focused_items
+                            && let Some((generation, items)) = local.focused_subagent_items(focused)
+                        {
+                            return Ok(ReadReply::Subagent {
+                                generation,
+                                id: focused.clone(),
+                                items,
+                            });
+                        }
+                        Ok(ReadReply::Unchanged)
+                    }
+                    crate::terminal_ipc::ServerResponse::ChatSnapshot {
+                        snapshot: Some(mut snapshot),
+                        ..
+                    } => {
+                        let (summaries, sections, focused_child) = lean::strip_snapshot(
+                            provider,
+                            &mut snapshot,
+                            ask.focused_subagent.as_deref(),
+                        );
+                        Ok(ReadReply::Snapshot {
+                            snapshot: Box::new(snapshot),
+                            subagents: summaries,
+                            sections,
+                            focused_child,
+                        })
+                    }
+                    crate::terminal_ipc::ServerResponse::ChatUpdate { update, .. } => {
+                        let mut summaries = local.subagent_summaries(provider);
+                        let fresh = summaries.clone();
+                        let focused_full_items =
+                            ask.focused_subagent.as_deref().and_then(|focused| {
+                                (!ask.has_focused_items)
+                                    .then(|| local.focused_subagent_items(focused).map(|(_, i)| i))
+                                    .flatten()
+                            });
+                        let delta = LeanDelta::from_presentation(
+                            provider,
+                            update,
+                            ask,
+                            &mut summaries,
+                            None,
+                            focused_full_items,
+                            Some(&fresh),
+                        );
+                        Ok(ReadReply::Delta(Box::new(delta)))
+                    }
+                    _ => Err(ReadFailure::from(
+                        "Unexpected chat presentation reply".to_owned(),
+                    )),
+                }
+            }
+        }
+    }
     pub fn session_id(&self) -> Option<String> {
         match &self.0 {
             Owner::Local(local) => local.session_id(),

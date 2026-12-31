@@ -11,28 +11,29 @@ use crate::terminal_ipc::named::{
     AttendedSideReply, AutomationDiscardFound, AutomationJson, AutomationOpenPane,
     AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, BranchAsk, CandidateItems, CandidateItemsReply, CandidateList,
-    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
-    ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
-    ChatFind, ChatFindReply, ChatLatest, ChatLatestReply, ChatOpenHistory, ChatOpenHistoryReply,
-    ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply, ChatReopens, ChatRequestTime,
-    ChatRequestTimes, ChatRequestTimesReply, ChatResumesAfterStop, ChatResumesAfterStopReply,
-    ChatRunningCommands, ChatRunningCommandsReply, ChatSent, ChatSentReply, ChatSettle, ChatStop,
-    ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
-    ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
-    DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
-    DevicePrompts, DevicePromptsReply, FindInTranscript, HostedChat, InterruptAgent,
-    LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
-    MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
-    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
-    PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RestartHostedChat, RestartHostedChatReply, RoutingUsage, SearchFiles,
-    SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
-    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
-    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply, ChatAttachLean,
+    ChatAttachLeanReply, ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren,
+    ChatContinueOn, ChatFind, ChatFindReply, ChatLatest, ChatLatestReply, ChatOpenHistory,
+    ChatOpenHistoryReply, ChatOwnWindow, ChatPendingRequests, ChatPendingRequestsReply,
+    ChatReadLean, ChatReopens, ChatRequestTime, ChatRequestTimes, ChatRequestTimesReply,
+    ChatResumesAfterStop, ChatResumesAfterStopReply, ChatRunningCommands, ChatRunningCommandsReply,
+    ChatSent, ChatSentReply, ChatSettle, ChatStop, ChatStopReply, ChatTaskStop, ChatTaskStopReply,
+    ChatUnfinished, ChatUnfinishedReply, ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel,
+    CommandJson, CommandJsonReply, DaemonShutdownWaiting, DaemonShutdownWaitingReply,
+    DeviceAnswerers, DeviceAnswerersReply, DevicePrompts, DevicePromptsReply, FindInTranscript,
+    HostedChat, InterruptAgent, LimitWaitChange, LimitWaits, MergePullRequest,
+    MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2, ModelCatalog,
+    ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
+    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
+    PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
+    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat,
+    RestartHostedChatReply, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -110,9 +111,11 @@ pub(super) fn serve(
             Err(error) => push_error(delivery, host, frame.request_id, error).is_ok(),
         };
     }
-    let replay =
-        (capability == Some(AttachCheckedTerminal::CAPABILITY)).then(|| delivery.replay_hold());
+    let replay = (capability == Some(AttachCheckedTerminal::CAPABILITY)
+        || capability == Some(ChatAttachLean::CAPABILITY))
+    .then(|| delivery.replay_hold());
     let _custody_reply = if capability == Some(ChatOpenHistory::CAPABILITY)
+        || capability == Some(ChatAttachLean::CAPABILITY)
         || capability == Some(crate::device_service::worktree_removal::Request::CAPABILITY)
         || capability == Some(crate::worktree_deletion::Request::CAPABILITY)
         || capability == Some(crate::work::Restore::CAPABILITY)
@@ -347,6 +350,8 @@ fn dispatch(
         Some(ChatSent::CAPABILITY) => chats::sent(host, client_id, frame, proof),
         Some(ChatFind::CAPABILITY) => chats::find(host, client_id, frame, proof),
         Some(ChatOwnWindow::CAPABILITY) => chats::own_window(host, client_id, frame, proof),
+        Some(ChatAttachLean::CAPABILITY) => chats::attach_lean(host, client_id, frame, proof),
+        Some(ChatReadLean::CAPABILITY) => chats::read_lean(host, client_id, frame, proof),
         Some(HostedChat::CAPABILITY) => chats::hosted(host, client_id, frame, proof),
         Some(RestartHostedChat::CAPABILITY) => chats::restart_hosted(host, client_id, frame, proof),
         Some(terminals::EndCodexForChat::CAPABILITY) => {

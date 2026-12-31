@@ -1833,6 +1833,45 @@ impl Operation for ChatOpenHistory {
     }
 }
 
+/// Attaches to an existing chat, stripping unviewed subagent transcripts and
+/// sending compact [`crate::chat::lean::SubagentSummary`] records instead.
+#[derive(Serialize, Deserialize)]
+pub struct ChatAttachLean {
+    pub session: crate::chat::Session,
+    pub open_history: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ChatAttachLeanReply {
+    pub session: crate::chat::Session,
+    pub snapshot: crate::chat::Snapshot,
+    pub subagents: Vec<crate::chat::lean::SubagentSummary>,
+    pub sections: crate::chat::lean::SectionDigests,
+}
+
+impl Operation for ChatAttachLean {
+    const CAPABILITY: Capability = Capability::ChatAttachLean;
+    type Reply = ChatAttachLeanReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
+/// Reads a visible chat using section-versioned deltas ([`crate::chat::lean::LeanDelta`])
+/// and lazy subagent transcripts.
+#[derive(Serialize, Deserialize)]
+pub struct ChatReadLean(pub crate::chat::lean::ReadAsk);
+
+impl Operation for ChatReadLean {
+    const CAPABILITY: Capability = Capability::ChatReadLean;
+    type Reply = crate::chat::lean::ReadReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Here
+    }
+}
+
 /// Resolves an authenticated conversation across daemon proofs without
 /// starting a provider. Its result can be attached on the same connection.
 #[derive(Serialize, Deserialize)]

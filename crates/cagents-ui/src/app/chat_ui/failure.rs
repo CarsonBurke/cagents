@@ -1203,14 +1203,16 @@ impl State {
                     chat::failure::provider_error_carrier(provider, item).unwrap_or(&item.id);
                 format!("{child_context}:child:{}:error:{carrier}", child.id)
             };
+            let child_items = runtime.snapshot.subagent_error_items(child);
+            let child_last_id = runtime.snapshot.subagent_last_item_id(child);
             let causes = Self::carrier_causes(
                 runtime,
-                &child.items,
+                child_items,
                 |item| Source::ChildItem(child.id.clone(), item.id.clone()),
                 item_context,
             );
             let mut latest = None;
-            for item in &child.items {
+            for item in child_items {
                 if let Some(text) = provider_item_text(provider, item) {
                     let carrier =
                         chat::failure::provider_error_carrier(provider, item).unwrap_or(&item.id);
@@ -1238,7 +1240,7 @@ impl State {
             // error may be read as a report of that historical incident.
             let reported = latest.as_ref().filter(|(_, body, id)| {
                 child.detail.ends_with(*body)
-                    || (child.items.last().is_some_and(|last| last.id == *id)
+                    || (child_last_id == Some(*id)
                         && detail_failure.as_ref().is_some_and(|detail| {
                             detail.kind == FailureKind::AccountLimit
                                 && detail.reset.is_some()
@@ -1278,7 +1280,7 @@ impl State {
             // its own. While the latest proven error is still the child's
             // last item, nothing after it can be that cause: one failure.
             let explained = latest.as_ref().and_then(|(_, _, id)| {
-                (detail_failure.is_none() && child.items.last().is_some_and(|last| last.id == *id))
+                (detail_failure.is_none() && child_last_id == Some(*id))
                     .then(|| Source::ChildItem(child.id.clone(), (*id).to_owned()))
             });
             if let Some(cause) = explained

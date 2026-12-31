@@ -1030,6 +1030,7 @@ fn transmit(
 struct Reads {
     publication: Arc<Publications>,
     body_requested: Arc<AtomicBool>,
+    can_read_lean: bool,
     /// Taken after the wire's lock, and never held across socket IO.
     state: Mutex<ReadState>,
 }
@@ -1045,6 +1046,11 @@ struct ReadState {
     ahead: Ahead,
     /// Whether the chat was hidden since the last answer taken in sight.
     behind: bool,
+    /// Digests of static sections currently held by the publication, for
+    /// section-versioned lean deltas.
+    sections: super::lean::SectionDigests,
+    /// The subagent currently viewed in the UI, if any.
+    focused_subagent: Option<String>,
 }
 /// One read made while the chat is hidden, for when it is shown. The daemon
 /// is told the chat is visible for just that long, as it answers no other
@@ -1063,12 +1069,33 @@ impl ReadState {
     }
 }
 impl Reads {
-    fn new(publication: Arc<Publications>, body_requested: Arc<AtomicBool>) -> Self {
+    fn new(
+        publication: Arc<Publications>,
+        body_requested: Arc<AtomicBool>,
+        can_read_lean: bool,
+        sections: super::lean::SectionDigests,
+    ) -> Self {
         Self {
             publication,
             body_requested,
-            state: Mutex::default(),
+            can_read_lean,
+            state: Mutex::new(ReadState {
+                sections,
+                ..ReadState::default()
+            }),
         }
+    }
+    fn set_sections(&self, sections: super::lean::SectionDigests) {
+        self.state().sections = sections;
+    }
+    fn sections(&self) -> super::lean::SectionDigests {
+        self.state().sections
+    }
+    fn focused_subagent(&self) -> Option<String> {
+        self.state().focused_subagent.clone()
+    }
+    fn set_focused_subagent(&self, subagent: Option<String>) {
+        self.state().focused_subagent = subagent;
     }
     fn state(&self) -> std::sync::MutexGuard<'_, ReadState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
@@ -1145,7 +1172,7 @@ impl Reads {
         if !wire.announced {
             return Ok(());
         }
-        let (id, after_generation) = {
+        let (id, after_generation, lean_ask) = {
             let mut state = self.state();
             if !state.sendable() {
                 return Ok(());
@@ -1162,8 +1189,42 @@ impl Reads {
             let held = self.publication.current.load();
             let follows =
                 !state.resync && (held.resident || !self.body_requested.load(Ordering::Acquire));
-            (id, follows.then_some(held.snapshot.generation))
+            let after_generation = follows.then_some(held.snapshot.generation);
+            let lean_ask = self.can_read_lean.then(|| {
+                let focused_subagent = state.focused_subagent.clone();
+                let has_focused_items = focused_subagent.as_deref().is_some_and(|subagent_id| {
+                    held.snapshot
+                        .subagents
+                        .iter()
+                        .any(|agent| agent.id == subagent_id && !agent.items.is_empty())
+                });
+                super::lean::ReadAsk {
+                    chat_id,
+                    after_generation,
+                    sections: if after_generation.is_some() {
+                        state.sections
+                    } else {
+                        super::lean::SectionDigests::default()
+                    },
+                    focused_subagent,
+                    has_focused_items,
+                }
+            });
+            (id, after_generation, lean_ask)
         };
+        if let Some(ask) = lean_ask {
+            let frame = ipc::named::NamedEnvelope::new(
+                wire.codec.protocol(),
+                id,
+                proof.clone(),
+                ipc::named::ChatReadLean::CAPABILITY,
+                ipc::named::ChatReadLean(ask),
+            )
+            .map_err(|error| error.to_string())?;
+            return wire
+                .write_frame(&frame.wire())
+                .map_err(|error| error.to_string());
+        }
         write_request(
             &mut wire,
             proof,
@@ -1417,7 +1478,12 @@ impl ClientHandle {
                         waiting_finds: Vec::new(),
                     })),
                     cancel,
-                    reads: Arc::new(Reads::new(publication.clone(), body_requested.clone())),
+                    reads: Arc::new(Reads::new(
+                        publication.clone(),
+                        body_requested.clone(),
+                        false,
+                        super::lean::SectionDigests::default(),
+                    )),
                     publication,
                     body_requested,
                     user_item_seen: Arc::new(AtomicBool::new(user_item_seen)),
@@ -2460,6 +2526,7 @@ impl ClientHandle {
         enum AttachRequest {
             Baseline(Box<ClientRequest>),
             History(ipc::named::NamedEnvelope),
+            Lean(ipc::named::NamedEnvelope),
         }
         impl AttachRequest {
             fn baseline(request: ClientRequest) -> Self {
@@ -2467,16 +2534,32 @@ impl ClientHandle {
             }
         }
         let request = if open_history {
-            AttachRequest::History(
-                ipc::named::NamedEnvelope::new(
-                    codec.protocol(),
-                    attach_request,
-                    proof.clone(),
-                    ipc::named::ChatOpenHistory::CAPABILITY,
-                    ipc::named::ChatOpenHistory { session },
+            if capabilities.contains(ipc::named::ChatAttachLean::CAPABILITY) {
+                AttachRequest::Lean(
+                    ipc::named::NamedEnvelope::new(
+                        codec.protocol(),
+                        attach_request,
+                        proof.clone(),
+                        ipc::named::ChatAttachLean::CAPABILITY,
+                        ipc::named::ChatAttachLean {
+                            session,
+                            open_history: true,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?,
                 )
-                .map_err(|error| error.to_string())?,
-            )
+            } else {
+                AttachRequest::History(
+                    ipc::named::NamedEnvelope::new(
+                        codec.protocol(),
+                        attach_request,
+                        proof.clone(),
+                        ipc::named::ChatOpenHistory::CAPABILITY,
+                        ipc::named::ChatOpenHistory { session },
+                    )
+                    .map_err(|error| error.to_string())?,
+                )
+            }
         } else if exact_attachment {
             AttachRequest::baseline(ClientRequest::ChatAttach { session })
         } else if let Some(AttachmentTarget::Upgrade(expected)) = attachment {
@@ -2660,9 +2743,34 @@ impl ClientHandle {
                 allow_window_environment,
             )?)
         };
+        let request = match request {
+            AttachRequest::Baseline(inner)
+                if capabilities.contains(ipc::named::ChatAttachLean::CAPABILITY)
+                    && matches!(*inner, ClientRequest::ChatAttach { .. }) =>
+            {
+                let ClientRequest::ChatAttach { session } = *inner else {
+                    unreachable!();
+                };
+                AttachRequest::Lean(
+                    ipc::named::NamedEnvelope::new(
+                        codec.protocol(),
+                        attach_request,
+                        proof.clone(),
+                        ipc::named::ChatAttachLean::CAPABILITY,
+                        ipc::named::ChatAttachLean {
+                            session,
+                            open_history: false,
+                        },
+                    )
+                    .map_err(|error| error.to_string())?,
+                )
+            }
+            other => other,
+        };
+        let is_lean_attach = matches!(request, AttachRequest::Lean(_));
         let baseline = match &request {
             AttachRequest::Baseline(request) => Some(request.as_ref()),
-            AttachRequest::History(_) => None,
+            AttachRequest::History(_) | AttachRequest::Lean(_) => None,
         };
         if (endpoint.is_remote() || crate::device::is_bridge_stream(&stream))
             && let Some(request) = baseline
@@ -2707,7 +2815,9 @@ impl ClientHandle {
                     request: *request,
                 },
             ),
-            AttachRequest::History(history) => codec.write(&mut writer, &history.wire()),
+            AttachRequest::History(history) | AttachRequest::Lean(history) => {
+                codec.write(&mut writer, &history.wire())
+            }
         };
         sent.map_err(|error| {
             // Cancelling closed the write side under the request, so
@@ -2735,12 +2845,15 @@ impl ClientHandle {
         let mut ended_queues = VecDeque::new();
         let mut seen_queue_executions = [None; 2];
         let mut attach_deadline = Instant::now() + CHAT_ATTACH_TIMEOUT;
+        let mut lean_sections: Option<super::lean::SectionDigests> = None;
         let (session, mut initial) = loop {
             #[cfg(feature = "ui")]
             let health_request = crate::daemon_health::begin();
             let mut reader = DeadlineReader::new(&mut stream, attach_deadline);
             let frame = codec.read_decoding(&mut reader, |payload| {
-                if open_history {
+                if is_lean_attach {
+                    read_lean_attachment(payload, attach_request, &mut lean_sections)
+                } else if open_history {
                     read_history_attachment(payload, attach_request)
                 } else {
                     ipc::named::Frame::decode(payload)?.baseline()
@@ -3002,12 +3115,27 @@ impl ClientHandle {
                 .any(|item| item.role == super::Role::User),
         ));
         let prompt_accepted = Arc::new(AtomicBool::new(false));
+        let initial_sections = lean_sections.unwrap_or_else(|| {
+            let summaries: Vec<_> = initial
+                .subagents
+                .iter()
+                .map(|agent| {
+                    super::lean::SubagentSummary::from_subagent(session.launch.provider, agent)
+                })
+                .collect();
+            super::lean::SectionDigests::of(&initial, &summaries)
+        });
         let publication = Arc::new(Publications::new(initial));
         let next = Arc::new(AtomicU64::new(attach_request + 1));
         let alive = Arc::new(AtomicBool::new(true));
         let left = Arc::new(AtomicBool::new(false));
         let visible = Arc::new(AtomicBool::new(false));
-        let reads = Arc::new(Reads::new(publication.clone(), body_requested.clone()));
+        let reads = Arc::new(Reads::new(
+            publication.clone(),
+            body_requested.clone(),
+            capabilities.contains(ipc::named::ChatReadLean::CAPABILITY),
+            initial_sections,
+        ));
         let pending: Pending = Arc::new(Mutex::new(BTreeMap::new()));
         let file_pending: FilePending = Arc::new(Mutex::new(BTreeMap::new()));
         let find_pending = FindPending::default();
@@ -3189,6 +3317,198 @@ impl ClientHandle {
                         if ipc::named::Leaving::is_said_by(&answer) {
                             left.store(true, Ordering::Release);
                             break "Chat daemon is shutting down".into();
+                        }
+                        if answer.capability() == Some(ipc::named::ChatReadLean::CAPABILITY)
+                            && reads.pending().is_some_and(|pending| pending.id == answer.request_id)
+                        {
+                            unanswered = None;
+                            match answer.decode_payload::<super::lean::ReadReply>() {
+                                Ok(super::lean::ReadReply::Unchanged) => {
+                                    if body_requested.load(Ordering::Acquire)
+                                        && !publication.current.load().resident
+                                    {
+                                        reads.resync();
+                                    } else if reads.catch_up(&visible) {
+                                        wake(Wake::Changed);
+                                    }
+                                    answered(false);
+                                }
+                                Ok(super::lean::ReadReply::Subagent {
+                                    generation,
+                                    id: subagent_id,
+                                    items,
+                                }) => {
+                                    let (base, revision) = publication.capture();
+                                    let mut published = false;
+                                    if base.resident && base.snapshot.generation == generation {
+                                        let mut next = (*base.snapshot).clone();
+                                        if let Some(agent) = next
+                                            .subagents
+                                            .iter_mut()
+                                            .find(|agent| agent.id == subagent_id)
+                                        {
+                                            agent.items = items;
+                                        }
+                                        let full = Publication::next(
+                                            &base,
+                                            next,
+                                            true,
+                                            base.lineage.clone(),
+                                        );
+                                        let metadata = full.hidden.as_ref().unwrap().clone();
+                                        published = publication
+                                            .publish(
+                                                &base,
+                                                revision,
+                                                &body_requested,
+                                                Some(full),
+                                                metadata,
+                                                false,
+                                            )
+                                            .is_some();
+                                        if published && shown() {
+                                            wake(Wake::Changed);
+                                        }
+                                    }
+                                    if !published {
+                                        if !base.resident && body_requested.load(Ordering::Acquire)
+                                        {
+                                            reads.resync();
+                                        } else {
+                                            reads.mark_due();
+                                        }
+                                    }
+                                    answered(false);
+                                }
+                                Ok(super::lean::ReadReply::Snapshot {
+                                    snapshot,
+                                    subagents,
+                                    sections,
+                                    focused_child,
+                                }) => {
+                                    let mut update = *snapshot;
+                                    let prev_snap = publication.current.load();
+                                    super::lean::install_stripped_snapshot(
+                                        &mut update,
+                                        subagents,
+                                        focused_child,
+                                        Some(&prev_snap.snapshot),
+                                    );
+                                    reads.set_sections(sections);
+                                    reads.state().resync = false;
+                                    user_item_seen.fetch_or(
+                                        update.items.iter().any(|item| item.role == super::Role::User),
+                                        Ordering::AcqRel,
+                                    );
+                                    let previous_bytes = prev_snap.body_bytes;
+                                    let resident =
+                                        publication.replace(update, &body_requested, true, false);
+                                    let state = publication.current.load();
+                                    if resident != Some(true)
+                                        && body_requested.load(Ordering::Acquire)
+                                    {
+                                        reads.resync();
+                                    }
+                                    if shown() {
+                                        reads.catch_up(&visible);
+                                        wake(Wake::Changed);
+                                    } else if state.body_bytes > previous_bytes {
+                                        wake(Wake::HiddenBodyGrew);
+                                    }
+                                    answered(false);
+                                }
+                                Ok(super::lean::ReadReply::Delta(update)) => {
+                                    let (base, revision) = publication.capture();
+                                    let prev_sections = reads.sections();
+                                    let focused_subagent = reads.focused_subagent();
+                                    let observed_user = update.changes.iter().any(|change| {
+                                        let (super::presentation::ItemChange::Replace(item)
+                                        | super::presentation::ItemChange::Append { item, .. }) =
+                                            change;
+                                        item.role == super::Role::User
+                                    });
+                                    let retain_body =
+                                        body_requested.load(Ordering::Acquire) && base.resident;
+                                    let derived = if retain_body {
+                                        let candidates =
+                                            append::Lineage::candidates_lean(&update, &base.snapshot);
+                                        update
+                                            .apply(
+                                                &base.snapshot,
+                                                &prev_sections,
+                                                focused_subagent.as_deref(),
+                                            )
+                                            .map(|(next, next_sections)| {
+                                                let mut lineage = base.lineage.clone();
+                                                lineage.record(candidates, &base.snapshot, &next);
+                                                let full =
+                                                    Publication::next(&base, next, true, lineage);
+                                                let metadata =
+                                                    full.hidden.as_ref().unwrap().clone();
+                                                (Some(full), metadata, next_sections)
+                                            },
+                                        )
+                                    } else {
+                                        update.metadata_for(&base.snapshot, &prev_sections).map(
+                                            |(mut metadata, next_sections)| {
+                                                metadata.evict_transcript();
+                                                (
+                                                    None,
+                                                    Publication::next(
+                                                        &base,
+                                                        metadata,
+                                                        false,
+                                                        append::Lineage::default(),
+                                                    ),
+                                                    next_sections,
+                                                )
+                                            },
+                                        )
+                                    };
+                                    let committed = derived.map(|(full, metadata, next_sections)| {
+                                        #[cfg(test)]
+                                        if full.is_some() {
+                                            tests::pause_before_publication(id);
+                                        }
+                                        let published = publication.publish(
+                                            &base,
+                                            revision,
+                                            &body_requested,
+                                            full,
+                                            metadata,
+                                            false,
+                                        );
+                                        if published.is_some() {
+                                            reads.set_sections(next_sections);
+                                        }
+                                        published
+                                    });
+                                    let accepted = matches!(committed, Ok(Some(_)));
+                                    user_item_seen
+                                        .fetch_or(accepted && observed_user, Ordering::AcqRel);
+                                    let state = publication.current.load();
+                                    if !accepted
+                                        || (body_requested.load(Ordering::Acquire)
+                                            && !state.resident)
+                                    {
+                                        reads.resync();
+                                    } else if shown() {
+                                        reads.catch_up(&visible);
+                                        wake(Wake::Changed);
+                                    } else if state.body_bytes > base.body_bytes {
+                                        wake(Wake::HiddenBodyGrew);
+                                    }
+                                    answered(false);
+                                }
+                                Err(_) => {
+                                    reads.resync();
+                                    answered(true);
+                                }
+                            }
+                            if reading() {
+                                let _ = reads.send_due(&wire, &proof, &next, id);
+                            }
+                            continue;
                         }
                         if let Some(reply) = find_pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&answer.request_id) {
                             let found = answer.decode_payload::<ipc::named::ChatFindReply>();
@@ -4384,6 +4704,37 @@ impl ClientHandle {
     /// shown. Only growth wakes the surface to recheck its budget. Nothing
     /// happens for a chat that is followed already, keeps no body, or keeps one
     /// from since its agent last reported what it does.
+    /// Tells the stream which subagent the reader is currently viewing so
+    /// deferred transcripts are fetched on demand and streamed only while
+    /// focused.
+    pub fn focus_subagent(&self, subagent: Option<String>) -> Result<(), String> {
+        self.inner.reads.set_focused_subagent(subagent.clone());
+        if !self.inner.reads.can_read_lean || !self.inner.alive.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(subagent_id) = subagent else {
+            return Ok(());
+        };
+        let needs_fetch = {
+            let current = self.inner.publication.current.load();
+            current.snapshot.subagents.iter().any(|agent| {
+                agent.id == subagent_id
+                    && agent.items.is_empty()
+                    && (current.snapshot.subagent_has_items(agent) || agent.is_live())
+            })
+        };
+        if needs_fetch && self.inner.visible.load(Ordering::Acquire) {
+            self.inner.reads.mark_due();
+            self.inner.reads.send_due(
+                &self.inner.wire,
+                &self.inner.proof,
+                &self.inner.next,
+                self.inner.id,
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn read_ahead(&self) -> Result<(), String> {
         if self.inner.visible.load(Ordering::Acquire)
             || !self.inner.body_requested.load(Ordering::Acquire)

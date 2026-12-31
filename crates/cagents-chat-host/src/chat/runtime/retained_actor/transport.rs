@@ -866,6 +866,19 @@ struct Remote {
     receipt_presentation: Mutex<Arc<binary::ReceiptPresentation>>,
     /// The same for the windows of readers' own.
     receipt_own_window: Mutex<Arc<binary::ReceiptPresentation>>,
+    /// Cached summaries (with edge item IDs) and last `(generation, order)` for
+    /// lean delta reads against a retained helper.
+    lean_cache: Mutex<(
+        std::collections::HashMap<
+            String,
+            (
+                crate::chat::lean::SubagentSummary,
+                Option<String>,
+                Option<String>,
+            ),
+        >,
+        Option<(u64, Vec<String>)>,
+    )>,
     /// The newest generation a snapshot read from the helper carried, which
     /// can be ahead of the last published state.
     presented_generation: std::sync::atomic::AtomicU64,
@@ -1329,6 +1342,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
+            lean_cache: Mutex::default(),
             presented_generation: Default::default(),
             record_reads: Mutex::default(),
         }))
@@ -2447,6 +2461,7 @@ impl RemoteActor {
             reread_at: Mutex::new(None),
             receipt_presentation: Mutex::default(),
             receipt_own_window: Mutex::default(),
+            lean_cache: Mutex::default(),
             presented_generation: Default::default(),
             record_reads: Mutex::default(),
         }));

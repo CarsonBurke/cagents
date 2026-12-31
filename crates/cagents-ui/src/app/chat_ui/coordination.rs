@@ -3304,7 +3304,9 @@ impl Runtime {
             ToolStatus::Failed | ToolStatus::Stopped => {
                 listed.is_none() && self.reached_no_agent(reading)
             }
-            ToolStatus::Denied => listed.is_none_or(|agent| agent.items.is_empty()),
+            ToolStatus::Denied => {
+                listed.is_none_or(|agent| !self.snapshot.subagent_has_items(agent))
+            }
             _ => false,
         };
         // An agent that never started runs on nothing.
@@ -3460,9 +3462,9 @@ impl Runtime {
             runs_on: runs_on.join(" · "),
             state,
             // A started agent's time, not its launch's, or none at all.
-            elapsed: listed
-                .filter(|_| !unstarted)
-                .map(|agent| view::agent_elapsed(agent, &self.shared_source_clock)),
+            elapsed: listed.filter(|_| !unstarted).map(|agent| {
+                view::snapshot_agent_elapsed(&self.snapshot, agent, &self.shared_source_clock)
+            }),
             several: open.is_none() && self.listed_subagents(step).nth(1).is_some(),
             open,
             copy: if spawn

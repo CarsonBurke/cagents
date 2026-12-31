@@ -3888,6 +3888,124 @@ pub(super) fn read_presentation(
     .map(|(_, response)| response)
 }
 
+/// Reads a visible chat using section-versioned deltas and lazy subagent
+/// transcripts, obeying the same attachment, visibility, and sandbox-approval
+/// fences as [`read_presentation`].
+pub(super) fn read_lean(
+    host: &SharedHost,
+    client: ClientId,
+    ask: &chat::lean::ReadAsk,
+) -> Result<chat::lean::ReadReply, ProtocolError> {
+    use chat::lean::{self, ReadReply};
+    let (handle, provider) = match host
+        .chat_presentation()
+        .read_handle_with_provider(client, ask.chat_id)
+    {
+        Some(result) => result?,
+        None => {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(receipt) = state.chat_handoffs.get(&ask.chat_id) {
+                receipt.require_attached(client)?;
+                if !receipt.subscribers.get(&client).copied().unwrap_or(false) {
+                    return Err(error(
+                        "Hidden chat has no presentation stream; make it visible before reading",
+                    ));
+                }
+                if ask
+                    .after_generation
+                    .is_some_and(|generation| generation >= receipt.generation)
+                {
+                    if let Some(focused) = &ask.focused_subagent
+                        && !ask.has_focused_items
+                    {
+                        let snapshot = receipt.snapshot();
+                        if let Some(agent) = snapshot.subagents.iter().find(|a| a.id == *focused)
+                            && !agent.items.is_empty()
+                        {
+                            return Ok(ReadReply::Subagent {
+                                generation: snapshot.generation,
+                                id: agent.id.clone(),
+                                items: agent.items.clone(),
+                            });
+                        }
+                    }
+                    return Ok(ReadReply::Unchanged);
+                }
+                let mut snapshot = receipt.snapshot();
+                let provider = receipt.source.launch.provider;
+                let (summaries, sections, focused_child) =
+                    lean::strip_snapshot(provider, &mut snapshot, ask.focused_subagent.as_deref());
+                return Ok(ReadReply::Snapshot {
+                    snapshot: Box::new(snapshot),
+                    subagents: summaries,
+                    sections,
+                    focused_child,
+                });
+            }
+            let record = attached(&state, client, ask.chat_id)?;
+            if !record.stream().is_visible_to(client) {
+                return Err(error(
+                    "Hidden chat has no presentation stream; make it visible before reading",
+                ));
+            }
+            (record.handle(), record.session().launch.provider)
+        }
+    };
+    let approvals = host.services().sandbox_approvals();
+    let plan = approvals.prepare_read(client, ask.chat_id, ask.after_generation);
+    let reply = if plan.overlay_gen().is_none()
+        && let Some(local_reply) = handle.read_lean_local(provider, ask)
+    {
+        local_reply
+    } else {
+        let response = handle
+            .presentation_wire(ask.chat_id, plan.actor_after())
+            .map_err(read_failure)?;
+        let (response, applied) =
+            super::sandbox_approvals::SandboxApprovals::apply_to_response(&plan, response);
+        let reply = handle
+            .convert_lean_response(provider, response, ask)
+            .map_err(read_failure)?;
+        require_current_read_attachment(
+            host,
+            client,
+            ask.chat_id,
+            &handle,
+            "Chat attachment changed while preparing its transcript",
+        )?;
+        if applied && let Some(overlay_gen) = plan.overlay_gen() {
+            approvals.record_served(client, ask.chat_id, overlay_gen);
+        }
+        return Ok(reply);
+    };
+    require_current_read_attachment(
+        host,
+        client,
+        ask.chat_id,
+        &handle,
+        "Chat attachment changed while preparing its transcript",
+    )?;
+    Ok(reply)
+}
+
+pub(super) fn seed_lean_cache(
+    host: &SharedHost,
+    chat_id: TerminalId,
+    snapshot: &chat::Snapshot,
+    summaries: Vec<(chat::lean::SubagentSummary, Option<String>, Option<String>)>,
+) {
+    let handle = host
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .chats
+        .get(&chat_id)
+        .map(|record| record.handle());
+    if let Some(handle) = handle {
+        let order = snapshot.items.iter().map(|item| item.id.clone()).collect();
+        handle.seed_lean_cache(snapshot.generation, order, summaries);
+    }
+}
+
 /// What `client` wants to be shown of a chat it has attached and shown.
 pub(super) fn own_window(
     host: &SharedHost,

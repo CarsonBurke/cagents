@@ -294,6 +294,119 @@ pub(super) fn own_window(
     reply::<ChatOwnWindow>(frame, proof, window, Vec::new())
 }
 
+/// Attaches to an existing chat with subagent transcripts stripped to compact
+/// summaries so the initial reply stays small.
+pub(super) fn attach_lean(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatAttachLean {
+        session,
+        open_history,
+    } = payload::<ChatAttachLean>(frame)?;
+    let (response, extras) = if open_history {
+        let admission = ClientRequest::ChatStart {
+            session: session.clone(),
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        };
+        ensure_request_open(host, &admission)?;
+        ensure_startup_recovery_request(host, &admission)?;
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        ensure_request_open(host, &admission)?;
+        ensure_startup_recovery_request(host, &admission)?;
+        crate::host::agent_execution::terminals::admit(host, client_id, &admission)?;
+        crate::host::account_lifecycle::ensure_idle(host)?;
+        crate::host::worktree_removal::admit(host, &admission)?;
+        (
+            crate::host::chat::open_saved_history(host, client_id, session)?,
+            Vec::new(),
+        )
+    } else {
+        let request = ClientRequest::ChatAttach { session };
+        ensure_request_open(host, &request)?;
+        ensure_startup_recovery_request(host, &request)?;
+        let gate = control_gate(host);
+        let mut shared = Some(gate.shared());
+        ensure_request_open(host, &request)?;
+        ensure_startup_recovery_request(host, &request)?;
+        admit_shared_request(host, client_id, &request)?;
+        let response = crate::host::chat::process_admitted(host, client_id, request, &mut shared)?;
+        let extras = super::super::dispatch::chat_attachment_extras(host, &response);
+        (response, extras)
+    };
+    let ServerResponse::ChatAttached {
+        session,
+        mut snapshot,
+    } = response
+    else {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::Internal,
+            "lean attach request returned an unexpected reply",
+            false,
+        ));
+    };
+    let edges: Vec<(Option<String>, Option<String>)> = snapshot
+        .subagents
+        .iter()
+        .map(|agent| {
+            (
+                agent.items.first().map(|item| item.id.clone()),
+                agent.items.last().map(|item| item.id.clone()),
+            )
+        })
+        .collect();
+    let (subagents, sections, _) =
+        crate::chat::lean::strip_snapshot(session.launch.provider, &mut snapshot, None);
+    let seeded = subagents
+        .iter()
+        .cloned()
+        .zip(edges)
+        .map(|(summary, (first, last))| (summary, first, last))
+        .collect();
+    crate::host::chat::seed_lean_cache(host, session.id, &snapshot, seeded);
+    reply::<ChatAttachLean>(
+        frame,
+        proof,
+        ChatAttachLeanReply {
+            session,
+            snapshot,
+            subagents,
+            sections,
+        },
+        extras,
+    )
+}
+
+/// Reads a visible chat using section-versioned deltas and lazy subagent
+/// transcripts.
+pub(super) fn read_lean(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let ChatReadLean(ask) = payload::<ChatReadLean>(frame)?;
+    {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::ChatRead {
+                chat_id: ask.chat_id,
+                after_generation: ask.after_generation,
+            },
+        )?;
+    }
+    let answer = crate::host::chat::read_lean(host, client_id, &ask)?;
+    reply::<ChatReadLean>(frame, proof, answer, Vec::new())
+}
+
 pub(super) fn stop(
     host: &SharedHost,
     client_id: ClientId,

@@ -117,7 +117,7 @@ impl ItemChange {
     }
 }
 
-fn apply_items(
+pub(crate) fn apply_items(
     previous: &[std::sync::Arc<Item>],
     order: Vec<String>,
     changes: Vec<ItemChange>,

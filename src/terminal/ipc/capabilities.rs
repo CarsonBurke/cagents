@@ -154,6 +154,8 @@ pub enum Capability {
     PromptDevices,
     DeviceDraftCommands,
     DeviceAnswerers,
+    ChatAttachLean,
+    ChatReadLean,
 }
 
 impl Capability {
@@ -273,6 +275,8 @@ impl Capability {
         Self::PromptDevices,
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
+        Self::ChatAttachLean,
+        Self::ChatReadLean,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -396,6 +400,8 @@ impl Capability {
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
+            Self::ChatAttachLean => "chat.attach.lean.v1",
+            Self::ChatReadLean => "chat.read.lean.v1",
         }
     }
 

@@ -323,13 +323,19 @@ impl Runtime {
         let status = self.native_child_status(agent);
         let ended_by_its_last_step = match agent.status {
             chat::ToolStatus::Succeeded => true,
-            chat::ToolStatus::Failed => agent.items.last().is_some_and(|item| {
-                chat::failure::provider_error_text(self.session.launch.provider, item).is_some()
-            }),
+            chat::ToolStatus::Failed => self
+                .snapshot
+                .subagent_error_items(agent)
+                .last()
+                .is_some_and(|item| {
+                    self.snapshot.subagent_last_item_id(agent) == Some(item.id.as_str())
+                        && chat::failure::provider_error_text(self.session.launch.provider, item)
+                            .is_some()
+                }),
             _ => false,
         };
         let elapsed = ended_by_its_last_step
-            .then(|| agent_elapsed_ms(agent, None))
+            .then(|| snapshot_agent_elapsed_ms(&self.snapshot, agent, None))
             .flatten()
             .and_then(disclosure::shown_duration);
         match elapsed {
@@ -2754,7 +2760,9 @@ impl Runtime {
                         .into(),
                 );
             }
-            if let Some(placeholder) = child_placeholder(agent, child_has_activity) {
+            if let Some(placeholder) =
+                snapshot_child_placeholder(&self.snapshot, agent, child_has_activity)
+            {
                 transcript.push(transcript_body(placeholder, target));
             }
             let mut gallery_rest = 0;

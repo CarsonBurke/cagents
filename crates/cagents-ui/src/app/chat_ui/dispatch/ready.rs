@@ -537,6 +537,9 @@ impl Cagents {
                     }
                     runtime.retarget(target);
                     runtime.changes.reconnected();
+                    if runtime.selected_subagent.is_some() {
+                        let _ = handle.focus_subagent(runtime.selected_subagent.clone());
+                    }
                     runtime.connection = Connection::Live(handle);
                     runtime.close_start_pickers();
                     if runtime.session.id != session.id {

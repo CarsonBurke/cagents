@@ -932,11 +932,11 @@ impl Runtime {
         // While live, the row's elapsed widget reads the shared clock directly;
         // once settled, the fixed duration is hashed.
         if agent.is_live() {
-            (true, agent_start_ms(agent)).hash(hasher);
+            (true, snapshot_agent_start_ms(&self.snapshot, agent)).hash(hasher);
         } else {
             (
                 false,
-                agent_elapsed_ms(agent, None).map(|millis| millis / 1_000),
+                snapshot_agent_elapsed_ms(&self.snapshot, agent, None).map(|millis| millis / 1_000),
             )
                 .hash(hasher);
         }
@@ -3211,7 +3211,9 @@ impl Runtime {
         let elapsed = report
             .then(|| self.subagent(sender))
             .flatten()
-            .and_then(|agent| agent_elapsed(agent, &self.shared_source_clock))
+            .and_then(|agent| {
+                snapshot_agent_elapsed(&self.snapshot, agent, &self.shared_source_clock)
+            })
             // A request says when it came, to be found by it.
             .or_else(|| request.and_then(|_| request_time(item)));
         // The row's name says what the row shows, the start of what was

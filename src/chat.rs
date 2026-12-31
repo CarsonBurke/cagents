@@ -24,6 +24,7 @@ pub mod harness;
 pub mod instructions;
 pub mod latest;
 pub mod launch_permission;
+pub mod lean;
 pub mod managed_permission;
 pub mod notification;
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -1508,6 +1509,11 @@ pub struct Snapshot {
     /// Child conversations associated with this exact parent conversation.
     #[serde(default)]
     pub subagents: Vec<Subagent>,
+    /// Compact per-subagent summaries received when full subagent transcripts
+    /// are deferred until a subagent is opened. Off the legacy wire layout.
+    #[serde(skip)]
+    pub subagent_summaries:
+        std::sync::Arc<std::collections::HashMap<String, lean::SubagentSummary>>,
     /// How many background tasks the provider last reported live, of every
     /// kind: shells, monitors and the agents above. They run in its process
     /// group, so stopping the provider ends them, and with them whatever
@@ -1678,6 +1684,75 @@ impl Snapshot {
         self.subagents
             .iter()
             .any(|agent| agent.status == ToolStatus::Running)
+    }
+
+    /// Whether `agent` has any transcript items on the daemon, even when its
+    /// items have not been fetched yet.
+    pub fn subagent_has_items(&self, agent: &Subagent) -> bool {
+        !agent.items.is_empty()
+            || self
+                .subagent_summaries
+                .get(&agent.id)
+                .is_some_and(|summary| summary.has_items)
+    }
+
+    /// First item timestamp of `agent`, from loaded items or its lazy summary.
+    pub fn subagent_started_at(&self, agent: &Subagent) -> Option<u64> {
+        agent
+            .items
+            .first()
+            .and_then(|item| item.started_at.or(item.at))
+            .or_else(|| {
+                self.subagent_summaries
+                    .get(&agent.id)
+                    .and_then(|summary| summary.started_at)
+            })
+    }
+
+    /// Last item timestamp of `agent`, from loaded items or its lazy summary.
+    pub fn subagent_last_at(&self, agent: &Subagent) -> Option<u64> {
+        agent
+            .items
+            .iter()
+            .rev()
+            .find_map(|item| item.at.or(item.started_at))
+            .or_else(|| {
+                self.subagent_summaries
+                    .get(&agent.id)
+                    .and_then(|summary| summary.last_at)
+            })
+    }
+
+    /// Running activity phrase for `agent`, from loaded items or its lazy summary.
+    pub fn subagent_running_activity(&self, agent: &Subagent) -> &'static str {
+        if !agent.items.is_empty() {
+            lean::SubagentActivity::from_items(&agent.items).label()
+        } else {
+            self.subagent_summaries
+                .get(&agent.id)
+                .map_or("Working", |summary| summary.running_activity.label())
+        }
+    }
+
+    /// Items of `agent` that carry provider errors or stop notices, from loaded
+    /// items or its lazy summary.
+    pub fn subagent_error_items<'a>(&'a self, agent: &'a Subagent) -> &'a [std::sync::Arc<Item>] {
+        if !agent.items.is_empty() {
+            &agent.items
+        } else {
+            self.subagent_summaries
+                .get(&agent.id)
+                .map_or(&[][..], |summary| summary.error_items.as_slice())
+        }
+    }
+
+    /// ID of the last item of `agent`, from loaded items or its lazy summary.
+    pub fn subagent_last_item_id<'a>(&'a self, agent: &'a Subagent) -> Option<&'a str> {
+        agent.items.last().map(|item| item.id.as_str()).or_else(|| {
+            self.subagent_summaries
+                .get(&agent.id)
+                .and_then(|summary| summary.last_item_id.as_deref())
+        })
     }
 }
 

@@ -79,43 +79,65 @@ impl Lineage {
     }
 
     pub fn candidates(update: &Presentation, previous: &Snapshot) -> Vec<Candidate> {
-        let collect = |child: Option<&str>, changes: &[ItemChange]| {
-            changes
-                .iter()
-                .filter_map(|change| {
-                    let ItemChange::Append {
-                        item: next, suffix, ..
-                    } = change
-                    else {
-                        return None;
-                    };
-                    let (old_index, old) = item(previous, child, &next.id)?;
-                    // The UI markdown cache only consumes Text append proofs.
-                    let text_append = matches!(
-                        (&old.content, &next.content),
-                        (ItemContent::Text { .. }, ItemContent::Text { .. })
-                    );
-                    let timestamp_only = suffix.is_empty()
-                        && old.at != next.at
-                        && old.started_at == next.started_at
-                        && old.role == next.role
-                        && TranscriptPart::parse(&next.id).is_none();
-                    (text_append || timestamp_only).then(|| Candidate {
-                        old: Arc::downgrade(old),
-                        old_index,
-                        child: child.map(str::to_owned),
-                        id: next.id.clone(),
-                        text_append,
-                        timestamp_only,
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-        let mut candidates = collect(None, &update.changes);
+        let mut candidates = Self::collect_changes(None, &update.changes, previous);
         for child in &update.children {
-            candidates.extend(collect(Some(&child.id), &child.changes));
+            candidates.extend(Self::collect_changes(
+                Some(&child.id),
+                &child.changes,
+                previous,
+            ));
         }
         candidates
+    }
+
+    pub fn candidates_lean(
+        update: &super::super::lean::LeanDelta,
+        previous: &Snapshot,
+    ) -> Vec<Candidate> {
+        let mut candidates = Self::collect_changes(None, &update.changes, previous);
+        if let Some(super::super::lean::ChildDelta::Update { id, changes, .. }) =
+            &update.focused_child
+        {
+            candidates.extend(Self::collect_changes(Some(id), changes, previous));
+        }
+        candidates
+    }
+
+    fn collect_changes(
+        child: Option<&str>,
+        changes: &[ItemChange],
+        previous: &Snapshot,
+    ) -> Vec<Candidate> {
+        changes
+            .iter()
+            .filter_map(|change| {
+                let ItemChange::Append {
+                    item: next, suffix, ..
+                } = change
+                else {
+                    return None;
+                };
+                let (old_index, old) = item(previous, child, &next.id)?;
+                // The UI markdown cache only consumes Text append proofs.
+                let text_append = matches!(
+                    (&old.content, &next.content),
+                    (ItemContent::Text { .. }, ItemContent::Text { .. })
+                );
+                let timestamp_only = suffix.is_empty()
+                    && old.at != next.at
+                    && old.started_at == next.started_at
+                    && old.role == next.role
+                    && TranscriptPart::parse(&next.id).is_none();
+                (text_append || timestamp_only).then(|| Candidate {
+                    old: Arc::downgrade(old),
+                    old_index,
+                    child: child.map(str::to_owned),
+                    id: next.id.clone(),
+                    text_append,
+                    timestamp_only,
+                })
+            })
+            .collect()
     }
 
     /// Call only after Presentation::apply accepted the complete transaction.

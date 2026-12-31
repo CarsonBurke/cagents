@@ -1825,6 +1825,7 @@ impl LocalHandle {
         let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation = state.generation.max(generation).saturating_add(1);
         store.presented_generation = None;
+        store.lean = None;
     }
     fn cache_reader(&self) -> Result<store::CacheReader, String> {
         self.0.cache.reader(&self.0.store).map_err(String::from)
@@ -2136,11 +2137,13 @@ impl LocalHandle {
         if refresh_publication {
             store.publish_copy_sources(&mut state);
             store.presented_generation = Some(state.generation);
+            store.lean = None;
             store.presented_file_changes = Some((
                 state.file_changes.revision,
                 state.file_changes.coverage.clone(),
             ));
             store.presentation = None;
+            store.lean = None;
             store.presented_children = state
                 .subagents
                 .iter()
@@ -2362,6 +2365,7 @@ impl LocalHandle {
                     }
                 });
             store.presented_generation = Some(state.generation);
+            store.lean = None;
             store.presented_file_changes = Some((
                 state.file_changes.revision,
                 state.file_changes.coverage.clone(),
@@ -2395,6 +2399,172 @@ impl LocalHandle {
             self.wake();
         }
         Some(response)
+    }
+
+    /// Reads a visible chat using section-versioned deltas and lazy subagent
+    /// transcripts, avoiding legacy `Presentation` cloning and 32-subagent
+    /// order allocations on every tick.
+    pub(crate) fn read_lean(
+        &self,
+        provider: crate::agent::Provider,
+        ask: &crate::chat::lean::ReadAsk,
+    ) -> crate::chat::lean::ReadReply {
+        use crate::chat::lean::{self, LeanDelta, ReadReply};
+        let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        if ask.after_generation == Some(state.generation) && !store.dirty {
+            if let Some(focused) = &ask.focused_subagent
+                && !ask.has_focused_items
+                && let Some(agent) = state.subagents.iter().find(|agent| agent.id == *focused)
+                && !agent.items.is_empty()
+            {
+                return ReadReply::Subagent {
+                    generation: state.generation,
+                    id: agent.id.clone(),
+                    items: agent.items.clone(),
+                };
+            }
+            return ReadReply::Unchanged;
+        }
+        let mut fill = false;
+        if store.presented_generation != Some(state.generation) || store.dirty {
+            if let Err(error) = store.publish_files(&mut state) {
+                state.error = Some(format!("Cannot read reported edits: {error}"));
+            }
+            let baseline = store.presented_generation;
+            let previous_items = state.items.clone();
+            let previous_children = std::mem::take(&mut store.presented_children);
+            let changes = if store.dirty {
+                match store.window_reusing(&mut state.items) {
+                    Ok(window) => {
+                        state.items = window.items;
+                        state.has_earlier = window.has_earlier;
+                        state.has_later = window.has_later;
+                        fill = store.wants_fill();
+                        state.history = window.history;
+                        window.changes
+                    }
+                    Err(error) => {
+                        state.error = Some(format!("Cannot page owned transcript cache: {error}"));
+                        Vec::new()
+                    }
+                }
+            } else {
+                Vec::new()
+            };
+            store.publish_copy_sources(&mut state);
+            store.presentation = None;
+            store.lean = baseline
+                .filter(|generation| *generation < state.generation)
+                .map(|base_generation| super::store::LeanPublication {
+                    base_generation,
+                    previous_items,
+                    changes,
+                    previous_children,
+                });
+            store.presented_generation = Some(state.generation);
+            store.presented_file_changes = Some((
+                state.file_changes.revision,
+                state.file_changes.coverage.clone(),
+            ));
+            store.presented_children = state
+                .subagents
+                .iter()
+                .map(|agent| (agent.id.clone(), agent.items.clone()))
+                .collect();
+        }
+        let reply = if let Some(lean) = store
+            .lean
+            .as_ref()
+            .filter(|lean| ask.after_generation == Some(lean.base_generation))
+        {
+            let mut delta = LeanDelta::from_state(
+                provider,
+                lean.base_generation,
+                &state,
+                &lean.previous_items,
+                lean.changes.clone(),
+                &lean.previous_children,
+                ask,
+            );
+            delta.dynamic.sampled_at = observed_at();
+            ReadReply::Delta(Box::new(delta))
+        } else {
+            // Strip subagent items before cloning `state` so full snapshots
+            // never copy megabytes of unviewed subagent transcripts.
+            let summaries: Vec<lean::SubagentSummary> = state
+                .subagents
+                .iter()
+                .map(|agent| lean::SubagentSummary::from_subagent(provider, agent))
+                .collect();
+            let focused_child = ask.focused_subagent.as_deref().and_then(|focused| {
+                state
+                    .subagents
+                    .iter()
+                    .find(|agent| agent.id == focused)
+                    .map(|agent| (agent.id.clone(), agent.items.clone()))
+            });
+            let child_items: Vec<_> = state
+                .subagents
+                .iter_mut()
+                .map(|agent| std::mem::take(&mut agent.items))
+                .collect();
+            let mut snapshot = state.clone();
+            for (agent, items) in state.subagents.iter_mut().zip(child_items) {
+                agent.items = items;
+            }
+            snapshot.sampled_at = observed_at();
+            let sections = lean::SectionDigests::of(&snapshot, &summaries);
+            ReadReply::Snapshot {
+                snapshot: Box::new(snapshot),
+                subagents: summaries,
+                sections,
+                focused_child,
+            }
+        };
+        drop(state);
+        drop(store);
+        if fill && self.0.visible.load(Ordering::Acquire) {
+            self.wake();
+        }
+        reply
+    }
+
+    pub(crate) fn focused_subagent_items(
+        &self,
+        id: &str,
+    ) -> Option<(u64, Vec<Arc<crate::chat::Item>>)> {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let agent = state.subagents.iter().find(|agent| agent.id == id)?;
+        (!agent.items.is_empty()).then(|| (state.generation, agent.items.clone()))
+    }
+
+    pub(crate) fn subagent_summaries(
+        &self,
+        provider: crate::agent::Provider,
+    ) -> std::collections::HashMap<
+        String,
+        (
+            crate::chat::lean::SubagentSummary,
+            Option<String>,
+            Option<String>,
+        ),
+    > {
+        let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .subagents
+            .iter()
+            .map(|agent| {
+                (
+                    agent.id.clone(),
+                    (
+                        crate::chat::lean::SubagentSummary::from_subagent(provider, agent),
+                        agent.items.first().map(|item| item.id.clone()),
+                        agent.items.last().map(|item| item.id.clone()),
+                    ),
+                )
+            })
+            .collect()
     }
     pub fn session_id(&self) -> Option<String> {
         self.0

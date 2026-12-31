@@ -969,6 +969,15 @@ impl SharedChatPresentation {
         client: ClientId,
         chat_id: TerminalId,
     ) -> Option<Result<Handle, ProtocolError>> {
+        self.read_handle_with_provider(client, chat_id)
+            .map(|result| result.map(|(handle, _)| handle))
+    }
+
+    pub(super) fn read_handle_with_provider(
+        &self,
+        client: ClientId,
+        chat_id: TerminalId,
+    ) -> Option<Result<(Handle, Provider), ProtocolError>> {
         let stream = self.stream(chat_id)?;
         let guard = stream.lock();
         if let Err(err) = guard.require_attached(client) {
@@ -979,7 +988,7 @@ impl SharedChatPresentation {
                 "Hidden chat has no presentation stream; make it visible before reading",
             )));
         }
-        Some(Ok(guard.handle.clone()))
+        Some(Ok((guard.handle.clone(), guard.session.launch.provider)))
     }
 
     /// Returns `None` only when `chat_id` is not a live chat so the caller can

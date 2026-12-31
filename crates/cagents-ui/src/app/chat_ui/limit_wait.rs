@@ -503,7 +503,7 @@ impl Runtime {
         if !summary.contains(" · resets ") {
             return summary;
         }
-        let reported = child.items.last().and_then(|item| item.at);
+        let reported = self.snapshot.subagent_last_at(child);
         let name = limit_name(&summary);
         match self.limit_resets(
             &summary,

@@ -1401,7 +1401,10 @@ impl Runtime {
             return (self.child_failure_words(child, error), false);
         }
         if child.is_running() {
-            return (view::items_activity(&child.items).to_owned(), false);
+            return (
+                self.snapshot.subagent_running_activity(child).to_owned(),
+                false,
+            );
         }
         if child.is_live() {
             return (self.native_child_status(child).to_owned(), false);
@@ -1453,7 +1456,7 @@ impl Runtime {
         // While the subagent waits on the reader, what it waits for takes
         // the room its time would.
         let elapsed = (child.is_live() && !asks)
-            .then(|| view::agent_elapsed(child, &self.shared_source_clock))
+            .then(|| view::snapshot_agent_elapsed(&self.snapshot, child, &self.shared_source_clock))
             .flatten();
 
         // The way back leads: where a reader looks for it, and away from the

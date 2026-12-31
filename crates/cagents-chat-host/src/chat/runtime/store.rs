@@ -560,6 +560,7 @@ pub struct Store {
     pub presented_generation: Option<u64>,
     pub presentation: Option<crate::chat::presentation::Presentation>,
     pub presented_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
+    pub lean: Option<LeanPublication>,
     pending: Option<Pending>,
     /// A reader can flush a delta. The next successful apply publishes its warning.
     pending_warning: Option<String>,
@@ -572,6 +573,15 @@ pub struct Store {
     pub(super) startup_receipt_retries: HashSet<String>,
     #[cfg(test)]
     after_history_item: Option<Box<dyn FnMut() + Send>>,
+}
+
+/// Cached base state for building [`crate::chat::lean::LeanDelta`] without
+/// cloning static metadata or unviewed subagent transcripts on every tick.
+pub struct LeanPublication {
+    pub base_generation: u64,
+    pub previous_items: Vec<std::sync::Arc<Item>>,
+    pub changes: Vec<crate::chat::presentation::ItemChange>,
+    pub previous_children: std::collections::HashMap<String, Vec<std::sync::Arc<Item>>>,
 }
 
 /// A reader of the live cache with a connection of its own. Each request sees
@@ -1079,6 +1089,7 @@ impl Store {
                 presented_generation: None,
                 presentation: None,
                 presented_children: Default::default(),
+                lean: None,
                 pending: None,
                 pending_warning: None,
                 naming_session: None,

@@ -5877,6 +5877,8 @@ fn a_chat_shown_again_is_behind_until_a_read_is_answered_in_sight() {
     let reads = Reads::new(
         Arc::new(Publications::new(Snapshot::default())),
         Arc::new(AtomicBool::new(true)),
+        false,
+        crate::chat::lean::SectionDigests::default(),
     );
     let visible = AtomicBool::new(false);
     assert!(!reads.left_behind());
@@ -11094,7 +11096,9 @@ fn a_local_chat_handshake_offers_the_identity_only_once_asked() {
         .with(Capability::ChatClaudeSettings)
         .with(Capability::ChatResumesAfterStop)
         .with(Capability::DaemonLeaving)
-        .with(Capability::ChatBranchBefore);
+        .with(Capability::ChatBranchBefore)
+        .with(Capability::ChatAttachLean)
+        .with(Capability::ChatReadLean);
 
     assert_eq!(handshake(&socket), (today, None));
     assert_eq!(DeviceEndpoint::LOCAL.device_id(), None);
@@ -11262,5 +11266,433 @@ fn attach_accepts_early_side_answer_before_attached_reply() {
     );
     drop(handle);
     let _ = release_tx.send(());
+    peer.join().unwrap();
+}
+
+#[test]
+fn lean_attach_and_read_defer_subagents_and_fetch_on_focus() {
+    use crate::agent::Provider;
+    use crate::chat::{
+        Item, ItemContent, Phase, Role, Skill, SlashCommand, Subagent, ToolStatus,
+        lean::{self, LeanDelta, OrderDelta, ReadReply},
+        presentation::ItemChange,
+    };
+    use ipc::capabilities::Capabilities;
+    use ipc::named::{
+        ChatAttachLean, ChatAttachLeanReply, ChatReadLean, Frame, NamedEnvelope, Operation as _,
+    };
+
+    let proof = host_proof("lean");
+    let mut session = omp_card(Some(CONVERSATION), Some(proof.clone()));
+    session.launch.provider = Provider::Claude;
+    let chat_id = session.id;
+    let item = |id: &str, text: &str, at: u64| {
+        Arc::new(Item {
+            id: id.into(),
+            role: Role::Assistant,
+            started_at: Some(at),
+            at: Some(at),
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+        })
+    };
+    let mut full = Snapshot {
+        generation: 1,
+        session_id: Some(CONVERSATION.into()),
+        ready: true,
+        busy: true,
+        commands: (0..20)
+            .map(|i| SlashCommand {
+                name: format!("cmd-{i}"),
+                description: "Repeated command description".into(),
+            })
+            .collect(),
+        skills: (0..15)
+            .map(|i| Skill {
+                name: format!("skill-{i}"),
+                description: "Repeated skill description".into(),
+                invocation: format!("/skill-{i}"),
+            })
+            .collect(),
+        items: vec![item("p-0", "hello", 1000)],
+        subagents: (0..8)
+            .map(|c| Subagent {
+                id: format!("sub-{c}"),
+                kind: "Explore".into(),
+                description: format!("Task {c}"),
+                status: if c == 7 {
+                    ToolStatus::Running
+                } else {
+                    ToolStatus::Succeeded
+                },
+                model: None,
+                waiting: false,
+                detail: String::new(),
+                background: false,
+                items: vec![item(&format!("c-{c}-0"), &"z".repeat(4096), 2000 + c)],
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut full_gen2 = full.clone();
+    full_gen2.generation = 2;
+    full_gen2.items = vec![item("p-0", "hello world", 1005)];
+    let expected_sub3_items = full_gen2.subagents[3].items.clone();
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server_proof = proof.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let hello =
+            ipc::capabilities::read_hello::<ClientEnvelope>(&mut server, ipc::MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+        let offered = hello.capabilities.unwrap().unwrap();
+        assert!(offered.contains(ChatAttachLean::CAPABILITY));
+        assert!(offered.contains(ChatReadLean::CAPABILITY));
+        let answered =
+            Capabilities::only(ChatAttachLean::CAPABILITY).with(ChatReadLean::CAPABILITY);
+        codec
+            .write(
+                &mut server,
+                &answered.with_frame(ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: server_proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: server_proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+        // Expect ChatAttachLean instead of baseline ChatAttach.
+        let Frame::Named(attach) = codec
+            .read_decoding(&mut server, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Named ChatAttachLean");
+        };
+        assert_eq!(attach.capability(), Some(ChatAttachLean::CAPABILITY));
+        let ChatAttachLean {
+            session,
+            open_history,
+        } = attach.decode_payload().unwrap();
+        assert!(!open_history);
+        let (summaries, sections, _) =
+            lean::strip_snapshot(session.launch.provider, &mut full, None);
+        let attach_reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            attach.request_id,
+            server_proof.clone(),
+            ChatAttachLean::CAPABILITY,
+            ChatAttachLeanReply {
+                session,
+                snapshot: full.clone(),
+                subagents: summaries,
+                sections,
+            },
+        )
+        .unwrap();
+        codec.write(&mut server, &attach_reply.wire()).unwrap();
+
+        // Expect visibility=true, then send ChatChanged, then serve ChatReadLean delta.
+        let mut served_delta = false;
+        let mut served_subagent = false;
+        loop {
+            match codec.read_decoding(&mut server, Frame::<ClientEnvelope>::decode) {
+                Ok(Some(Frame::Baseline(envelope))) => {
+                    if let ClientRequest::ChatVisibility { visible: true, .. } = envelope.request {
+                        codec
+                            .write(
+                                &mut server,
+                                &ServerEnvelope {
+                                    version: PROTOCOL_VERSION,
+                                    request_id: Some(envelope.request_id),
+                                    proof: server_proof.clone(),
+                                    message: ServerMessage::Response {
+                                        response: ServerResponse::Accepted,
+                                    },
+                                },
+                            )
+                            .unwrap();
+                        codec
+                            .write(
+                                &mut server,
+                                &ServerEnvelope {
+                                    version: PROTOCOL_VERSION,
+                                    request_id: None,
+                                    proof: server_proof.clone(),
+                                    message: ServerMessage::ChatChanged { chat_id },
+                                },
+                            )
+                            .unwrap();
+                    }
+                }
+                Ok(Some(Frame::Named(named)))
+                    if named.capability() == Some(ChatReadLean::CAPABILITY) =>
+                {
+                    let ChatReadLean(ask) = named.decode_payload().unwrap();
+                    let reply = if !served_delta {
+                        served_delta = true;
+                        assert_eq!(ask.after_generation, Some(1));
+                        assert_eq!(ask.focused_subagent, None);
+                        let change = ItemChange::between(
+                            Some(full.items[0].as_ref()),
+                            full_gen2.items[0].as_ref(),
+                        );
+                        let delta = LeanDelta::from_state(
+                            Provider::Claude,
+                            1,
+                            &full_gen2,
+                            &full.items,
+                            vec![change],
+                            &Default::default(),
+                            &ask,
+                        );
+                        assert_eq!(delta.order, OrderDelta::Unchanged);
+                        assert!(delta.commands.is_none());
+                        assert!(delta.skills.is_none());
+                        assert!(delta.focused_child.is_none());
+                        ReadReply::Delta(Box::new(delta))
+                    } else {
+                        served_subagent = true;
+                        assert_eq!(ask.focused_subagent.as_deref(), Some("sub-3"));
+                        assert!(!ask.has_focused_items);
+                        ReadReply::Subagent {
+                            generation: 2,
+                            id: "sub-3".into(),
+                            items: full_gen2.subagents[3].items.clone(),
+                        }
+                    };
+                    let envelope = NamedEnvelope::new(
+                        PROTOCOL_VERSION,
+                        named.request_id,
+                        server_proof.clone(),
+                        ChatReadLean::CAPABILITY,
+                        reply,
+                    )
+                    .unwrap();
+                    codec.write(&mut server, &envelope.wire()).unwrap();
+                    if served_subagent {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+    });
+
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        session,
+        Intent::RestoreExisting,
+        None,
+        false,
+        None,
+        Some(AttachmentTarget::Exact),
+        move |wake| {
+            let _ = wake_tx.send(wake);
+        },
+    )
+    .expect("lean attach succeeds");
+
+    // Initial snapshot has deferred subagent transcripts + intact summaries.
+    let initial = handle.snapshot();
+    assert!(initial.subagents.iter().all(|a| a.items.is_empty()));
+    assert!(initial.subagent_has_items(&initial.subagents[3]));
+    assert_eq!(
+        initial.subagent_started_at(&initial.subagents[3]),
+        Some(2003)
+    );
+    assert_eq!(
+        initial.subagent_running_activity(&initial.subagents[7]),
+        "Responding"
+    );
+
+    // Show the chat -> receives LeanDelta for generation 2.
+    handle.set_visible(true).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot().generation < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for lean delta"
+        );
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+    let gen2 = handle.snapshot();
+    assert_eq!(gen2.generation, 2);
+    assert!(matches!(
+        &gen2.items[0].content,
+        ItemContent::Text { text, .. } if text == "hello world"
+    ));
+    assert!(gen2.subagents[3].items.is_empty());
+
+    // Focus sub-3 -> fetches ONLY sub-3's transcript on demand.
+    handle.focus_subagent(Some("sub-3".into())).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while handle.snapshot().subagents[3].items.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for focused subagent items"
+        );
+        let _ = wake_rx.recv_timeout(Duration::from_millis(50));
+    }
+    let loaded = handle.snapshot();
+    assert_eq!(loaded.subagents[3].items, expected_sub3_items);
+    // Other subagents remain unloaded.
+    assert!(loaded.subagents[0].items.is_empty());
+
+    drop(handle);
+    peer.join().unwrap();
+}
+
+#[test]
+fn lean_open_history_strips_subagents() {
+    use crate::agent::Provider;
+    use crate::chat::{Item, ItemContent, Phase, Role, Subagent, ToolStatus, lean};
+    use ipc::capabilities::Capabilities;
+    use ipc::named::{
+        ChatAttachLean, ChatAttachLeanReply, ChatOpenHistory, ChatReadLean, Frame, NamedEnvelope,
+        Operation as _,
+    };
+
+    let proof = host_proof("lean-history");
+    let mut session = omp_card(Some(CONVERSATION), None);
+    session.launch.provider = Provider::Claude;
+    let item = |id: &str, text: &str, at: u64| {
+        Arc::new(Item {
+            id: id.into(),
+            role: Role::Assistant,
+            started_at: Some(at),
+            at: Some(at),
+            content: ItemContent::Text {
+                text: text.into(),
+                thinking: false,
+                phase: Phase::Final,
+            },
+        })
+    };
+    let mut full = Snapshot {
+        generation: 1,
+        session_id: Some(CONVERSATION.into()),
+        ready: true,
+        items: vec![item("p-0", "saved answer", 1000)],
+        subagents: vec![Subagent {
+            id: "sub-0".into(),
+            kind: "Explore".into(),
+            description: "Saved subagent".into(),
+            status: ToolStatus::Succeeded,
+            model: None,
+            waiting: false,
+            detail: String::new(),
+            background: false,
+            items: vec![item("c-0", &"z".repeat(4096), 2000)],
+        }],
+        ..Default::default()
+    };
+
+    let (client, mut server) = UnixStream::pair().unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    server
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let server_proof = proof.clone();
+    let peer = thread::spawn(move || {
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let hello =
+            ipc::capabilities::read_hello::<ClientEnvelope>(&mut server, ipc::MAX_FRAME_BYTES)
+                .unwrap()
+                .unwrap();
+        let answered = Capabilities::only(ChatOpenHistory::CAPABILITY)
+            .with(ChatAttachLean::CAPABILITY)
+            .with(ChatReadLean::CAPABILITY);
+        codec
+            .write(
+                &mut server,
+                &answered.with_frame(ServerEnvelope {
+                    version: PROTOCOL_VERSION,
+                    request_id: Some(hello.envelope.request_id),
+                    proof: server_proof.clone(),
+                    message: ServerMessage::Response {
+                        response: ServerResponse::Connected {
+                            proof: server_proof.clone(),
+                            resumed: Vec::new(),
+                        },
+                    },
+                }),
+            )
+            .unwrap();
+        let Frame::Named(attach) = codec
+            .read_decoding(&mut server, Frame::<ClientEnvelope>::decode)
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected Named ChatAttachLean for Intent::OpenHistory");
+        };
+        assert_eq!(attach.capability(), Some(ChatAttachLean::CAPABILITY));
+        let ChatAttachLean {
+            mut session,
+            open_history,
+        } = attach.decode_payload().unwrap();
+        assert!(open_history);
+        session.proof = Some(server_proof.clone());
+        let (summaries, sections, _) =
+            lean::strip_snapshot(session.launch.provider, &mut full, None);
+        let attach_reply = NamedEnvelope::new(
+            PROTOCOL_VERSION,
+            attach.request_id,
+            server_proof,
+            ChatAttachLean::CAPABILITY,
+            ChatAttachLeanReply {
+                session,
+                snapshot: full,
+                subagents: summaries,
+                sections,
+            },
+        )
+        .unwrap();
+        codec.write(&mut server, &attach_reply.wire()).unwrap();
+    });
+
+    let handle = ClientHandle::connect_on(
+        crate::device::registry().primary(),
+        client,
+        session,
+        Intent::OpenHistory,
+        None,
+        false,
+        None,
+        None,
+        |_| {},
+    )
+    .expect("lean open_history succeeds");
+
+    let initial = handle.snapshot();
+    assert_eq!(initial.items.len(), 1);
+    assert!(initial.subagents[0].items.is_empty());
+    assert!(initial.subagent_has_items(&initial.subagents[0]));
+    assert_eq!(
+        initial.subagent_started_at(&initial.subagents[0]),
+        Some(2000)
+    );
+
+    drop(handle);
     peer.join().unwrap();
 }

@@ -4834,6 +4834,7 @@ pub(super) fn agent_mark(
 
 /// When `agent` began working, or `None` where its transcript is unloaded or
 /// carries no times.
+#[cfg(test)]
 fn agent_start_ms(agent: &chat::Subagent) -> Option<u64> {
     if agent.unloaded().is_some() {
         return None;
@@ -4842,8 +4843,16 @@ fn agent_start_ms(agent: &chat::Subagent) -> Option<u64> {
     first.started_at.or(first.at)
 }
 
+fn snapshot_agent_start_ms(snapshot: &chat::Snapshot, agent: &chat::Subagent) -> Option<u64> {
+    if agent.unloaded().is_some() {
+        return None;
+    }
+    snapshot.subagent_started_at(agent)
+}
+
 /// How long `agent` has worked: from its first step to its last, or to now
 /// while it has yet to end. `None` where its transcript carries no times.
+#[cfg(test)]
 pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Option<u64> {
     let start = agent_start_ms(agent)?;
     let end = if agent.is_live() {
@@ -4858,16 +4867,32 @@ pub(super) fn agent_elapsed_ms(agent: &chat::Subagent, now: Option<u64>) -> Opti
     Some(end.saturating_sub(start))
 }
 
+pub(super) fn snapshot_agent_elapsed_ms(
+    snapshot: &chat::Snapshot,
+    agent: &chat::Subagent,
+    now: Option<u64>,
+) -> Option<u64> {
+    let start = snapshot_agent_start_ms(snapshot, agent)?;
+    let end = if agent.is_live() {
+        now?
+    } else {
+        snapshot.subagent_last_at(agent)?
+    };
+    Some(end.saturating_sub(start))
+}
+
 /// Trailing elapsed time for `agent`: live while it works or waits, fixed once
 /// it has settled.
-pub(super) fn agent_elapsed(
+pub(super) fn snapshot_agent_elapsed(
+    snapshot: &chat::Snapshot,
     agent: &chat::Subagent,
     clock: &disclosure::SharedSourceClock,
 ) -> Option<disclosure::Elapsed> {
     if agent.is_live() {
-        agent_start_ms(agent).map(|start_ms| disclosure::Elapsed::live(start_ms, clock.clone()))
+        snapshot_agent_start_ms(snapshot, agent)
+            .map(|start_ms| disclosure::Elapsed::live(start_ms, clock.clone()))
     } else {
-        agent_elapsed_ms(agent, None)
+        snapshot_agent_elapsed_ms(snapshot, agent, None)
             .and_then(disclosure::shown_duration)
             .map(disclosure::Elapsed::Static)
     }
@@ -5021,6 +5046,17 @@ pub(super) const ANTIGRAVITY_CHILD_STEPS: &str =
 /// One that ended without its record, such as an older agent of a large
 /// team or one whose file is gone, says so, however it ended: that it failed
 /// tells nothing of what it did.
+fn snapshot_child_placeholder(
+    snapshot: &chat::Snapshot,
+    agent: &chat::Subagent,
+    closing: bool,
+) -> Option<&'static str> {
+    if agent.items.is_empty() && snapshot.subagent_has_items(agent) {
+        return Some("Loading subagent transcript…");
+    }
+    child_placeholder(agent, closing)
+}
+
 fn child_placeholder(agent: &chat::Subagent, closing: bool) -> Option<&'static str> {
     let shown = agent
         .items

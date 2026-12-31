@@ -141,6 +141,33 @@ fn a_subagent_that_has_only_thought_is_said_to_work_once() {
         child_placeholder(&agent, false),
         Some("No record of this subagent's work can be read here.")
     );
+    // A deferred subagent whose items are still being fetched shows loading
+    // copy instead of the missing-record fallback.
+    let mut deferred = chat::Subagent {
+        items: Vec::new(),
+        status: chat::ToolStatus::Succeeded,
+        ..super::tests::native_child_fixture()
+    };
+    let mut snapshot = chat::Snapshot::default();
+    let mut summaries = std::collections::HashMap::new();
+    summaries.insert(
+        deferred.id.clone(),
+        chat::lean::SubagentSummary {
+            id: deferred.id.clone(),
+            has_items: true,
+            ..chat::lean::SubagentSummary::default()
+        },
+    );
+    snapshot.subagent_summaries = Arc::new(summaries);
+    assert_eq!(
+        snapshot_child_placeholder(&snapshot, &deferred, false),
+        Some("Loading subagent transcript…")
+    );
+    deferred.status = chat::ToolStatus::Running;
+    assert_eq!(
+        snapshot_child_placeholder(&snapshot, &deferred, false),
+        Some("Loading subagent transcript…")
+    );
 }
 
 #[test]

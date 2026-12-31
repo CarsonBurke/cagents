@@ -382,7 +382,7 @@ impl Runtime {
     /// Whether `agent` has a transcript to show.
     fn lists_agent(&self, agent: &str) -> bool {
         (self.snapshot.subagents.iter())
-            .any(|listed| listed.id == agent && !listed.items.is_empty())
+            .any(|listed| listed.id == agent && self.snapshot.subagent_has_items(listed))
     }
 
     /// Whether the agent has said something after the loaded item at `index`.
