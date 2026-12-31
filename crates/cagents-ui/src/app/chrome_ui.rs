@@ -1665,6 +1665,7 @@ impl Cagents {
     pub(super) fn popup_opened_for(&self) -> Option<CardId> {
         self.chrome_ui.opened_for.filter(|card| {
             self.quick_chat.shown_card() == Some(*card)
+                || self.page_box_on_screen(*card)
                 || self.workspace.shown().any(|shown| shown == *card)
         })
     }

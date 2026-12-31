@@ -15,6 +15,7 @@ pub enum Message {
     Phone(phone_ui::Action),
     Start(start_ui::Action),
     QuickChat(chat_ui::composer_box::BoxAction),
+    SelectionChat(chat_ui::selection_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,

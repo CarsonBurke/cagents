@@ -4293,6 +4293,10 @@ impl Cagents {
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }
+        self.note_box_used(&action);
+        if let Some(sent) = self.send_page_box(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -4310,6 +4314,10 @@ impl Cagents {
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
             self.note_draft_stand_ins(Some(target.card));
+        }
+        if self.page_boxes.awaits_starts() {
+            let settled = self.settle_page_boxes();
+            return Task::batch([task, settled]);
         }
         task
     }

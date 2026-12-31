@@ -3649,6 +3649,7 @@ mod tests {
                 vec![],
                 None,
                 1.0,
+                None,
             )
         }
 

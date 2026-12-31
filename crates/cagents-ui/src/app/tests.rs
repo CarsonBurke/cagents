@@ -20000,6 +20000,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         palette: palette_ui::State::default(),
         quick_chat: Default::default(),
+        page_boxes: Default::default(),
+        selection_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),

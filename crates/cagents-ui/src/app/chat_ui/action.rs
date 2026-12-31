@@ -1923,6 +1923,16 @@ impl Action {
         }
     }
 
+    /// The draft this sends, and how.
+    pub(super) fn submission(&self) -> Option<(Target, PromptMode)> {
+        match self {
+            Self::Submit(target, mode)
+            | Self::SubmitControl(target, mode)
+            | Self::SubmitDraftWithPermission(target, mode, ..) => Some((*target, *mode)),
+            _ => None,
+        }
+    }
+
     /// Whether this only reads the conversation or answers what it asks, of
     /// the actions [`Self::mutation_target`] names. The chat of an
     /// automation's run stays the automation's through them.
