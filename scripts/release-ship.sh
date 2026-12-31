@@ -729,13 +729,20 @@ read_draft() {
 
 # Runs the jobs of the tag's run RUN_ID again. While what it signed is kept, only
 # those that failed: signing again would take the summary main has by then, and
-# a draft made of the first notes is refused with others.
+# a draft made of the first notes is refused with others. But they publish the
+# complete bundle of SHA that was the newest at the signing, so all jobs run if
+# that is gone, and none if there is no other either.
 rerun_release() {
-    local signed
+    local signed bundle
     local -a only=()
     signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" -F per_page=100 \
-        | jq -e '[.artifacts[] | select((.name | startswith("signed-release-")) and .expired == false)] | length') || return
-    [[ $signed == 0 ]] || only=(--failed)
+        | jq -e '[.artifacts[] | select((.name | startswith("signed-release-")) and .expired == false) | .id] | max // 0') || return
+    if ((signed > 0)); then
+        bundle=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY GITHUB_OUTPUT=/dev/stdout \
+            "$ROOT_DIR/scripts/release-actions" complete-bundle "$1" | sed -n 's/^artifact_id=//p') || return
+        # GitHub numbers artifacts in the order they were made.
+        ((bundle > signed)) || only=(--failed)
+    fi
     gh run rerun "$RUN_ID" "${only[@]}" -R "$GITHUB_REPOSITORY" >/dev/null
 }
 
@@ -748,7 +755,7 @@ ship_draft() {
         || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
     read_draft
     if [[ -n $DRAFT_REASON ]]; then
-        rerun_release || fail "$DRAFT_REASON"
+        rerun_release "$1" || fail "$DRAFT_REASON"
         printf 'Running the release workflow again.\n'
         await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
         read_draft

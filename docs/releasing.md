@@ -1323,7 +1323,8 @@ a qualification runs the other jobs:
   `qualified-release-N` artifact first. If the summary on main changed after a draft
   was begun, rerunning all jobs signs other notes and **publish** refuses that draft:
   delete the draft on GitHub, and rerun the failed jobs. `ship` avoids this: while
-  what the run signed is kept, for a day, it reruns only the jobs that failed.
+  what the run signed is kept, for a day, it reruns only the jobs that failed, unless
+  the bundle they would publish is gone.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.

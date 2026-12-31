@@ -621,6 +621,12 @@ class ReleaseMetadata(unittest.TestCase):
             strict = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1", "--strict", check=False)
             self.assertEqual((strict.returncode != 0, strict.stdout), (True, ""))
             self.assertIn("cannot have their curated summary", strict.stderr)
+            # The publish job reads the list by itself, and prints why it can't.
+            alone = subprocess.run(
+                ["python3", "-I", str(SCRIPT), "summary", "--releases", str(path), "--version", "1.0.1"],
+                text=True, capture_output=True, check=False, env={**os.environ, "GITHUB_ACTIONS": "true"})
+            self.assertEqual((alone.returncode, alone.stdout), (1, ""))
+            self.assertEqual(len(alone.stderr.splitlines()), 1, alone.stderr)
         # One that leaves no room for the changes is refused before anything is tagged.
         path.write_text(json.dumps([{"tag": "v1.0.1", "date": "2026-01-02", "headline": "x" * metadata.NOTES_LIMIT, "new": ["One."]}]))
         git("add", "website/releases.json")

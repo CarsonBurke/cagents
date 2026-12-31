@@ -1123,11 +1123,12 @@ cut_release() {
     if [[ $ACTIONS == true ]]; then
         [[ $qualified_selected == true ]] || require_fw16_verdict "$sha" >/dev/null
         unpin_bundle
+        local summaries notes
+        summaries=$(signed_summaries "$sha")
+        notes=$(cut_notes "$sha" "$summaries") || fail "$TAG is not made: fix website/releases.json on main, and run this again"
         tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
-        local summaries
-        summaries=$(signed_summaries "$sha")
-        cut_notes "$sha" "$summaries" | sed 's/^/  /'
+        sed 's/^/  /' <<< "$notes"
         [[ $summaries == "$MAIN" ]] \
             || printf '\nTheir summary is the one in that commit: its release workflow is from before summaries were taken from main.\n'
         if [[ $qualified_selected == false ]] \
