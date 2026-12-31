@@ -683,7 +683,7 @@ mod tests {
         assert_eq!(read(&change, &now).unwrap(), bot);
         change.turned_off = true;
         assert_eq!(read(&change, &now).unwrap().did, "Changed and turned off");
-        change.saved = Box::new(now.clone());
+        *change.saved = now.clone();
         let bot = read(&change, &now).unwrap();
         assert_eq!(
             (bot.did.as_str(), bot.settings.as_str()),

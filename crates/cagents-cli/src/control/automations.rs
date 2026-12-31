@@ -584,7 +584,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         several => lines.push(format!("Active runs: {}", several.join(", "))),
     }
     if let Some(change) = &automation.changed_by {
-        lines.push(transcript_output::changed_bot_line(
+        lines.push(cagents::control::transcript_output::changed_bot_line(
             change,
             &automation.definition,
             &super::format::relative_time(change.at_ms, now_ms),

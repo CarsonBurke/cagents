@@ -839,7 +839,7 @@ fn serve_connection_inner<R: Into<Answer>>(
 
         if let ClientRequest::Automation { operation, .. } = &envelope.request
             && let Err(error) =
-                named::automations::refuse_unknown_change(&host, operation, Capabilities::empty())
+                named::automations::refuse_unknown_change(&host, operation, Capabilities::default())
         {
             if push_error(&delivery, &host, envelope.request_id, error).is_err() {
                 break;
@@ -996,7 +996,7 @@ fn serve_connection_inner<R: Into<Answer>>(
                     crate::terminal_ipc::PreparedResponse::Decoded(ServerResponse::Automation(
                         reply,
                     )) => {
-                        match named::automations::changes_known_to(Capabilities::empty(), reply) {
+                        match named::automations::changes_known_to(Capabilities::default(), reply) {
                             Ok(reply) => ServerResponse::Automation(reply).into(),
                             Err(error) => {
                                 if push_error(&delivery, &host, request_id, error).is_err()

@@ -2433,8 +2433,10 @@ fn a_changed_bot_is_a_row_that_opens_what_changed() {
     let output = format!(
         "{id}\t2\tOn\nDaily review\nChanged by the agent “Tidy” just now: instructions, model\n"
     );
-    let input = r#"{"command":"cagents automation edit 3 --definition edit.json"}"#;
-    let item = tool("Bash", input, &output, ToolStatus::Succeeded);
+    let input = format!(
+        r#"{{"command":"cagents automation edit {id} --revision 1 --definition edit.json"}}"#
+    );
+    let item = tool("Bash", &input, &output, ToolStatus::Succeeded);
     let reading = chat::coordination::recognize(&item, Provider::Claude);
     let row = only_row(&runtime, &item, reading);
     assert_eq!(

@@ -177,7 +177,7 @@ pub(super) fn with_visibility(
     })?;
     crate::host::automations::service::keep_what_older_peers_lack(host, &mut operation);
     let (response, extras) = automation_response(host, client_id, stream, authority, operation)?;
-    let response = changes_known_to(Capabilities::empty(), response)?;
+    let response = changes_known_to(Capabilities::default(), response)?;
     if carries_event_definition(&response) {
         return Err(needs_newer_peer());
     }
