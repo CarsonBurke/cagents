@@ -21,7 +21,7 @@ const MAX_RECORD_BYTES: usize = 32 << 20;
 /// How much of one part of a message is read.
 const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
-const BOUNDARY_BYTES: u64 = 256;
+pub(crate) const BOUNDARY_BYTES: u64 = 256;
 /// How much of a prompt or reply is kept for the preview.
 const EXCERPT_CHARS: usize = 600;
 /// How much of everything the user asked is kept for search.
@@ -509,10 +509,21 @@ pub(crate) fn read_uncached(file: &std::fs::File) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn uncache(file: &std::fs::File) {
+    uncache_range(file, 0, 0);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn uncache_range(file: &std::fs::File, offset: u64, len: u64) {
     use std::os::fd::AsRawFd;
+    let Ok(offset) = libc::off_t::try_from(offset) else {
+        return;
+    };
+    let Ok(len) = libc::off_t::try_from(len) else {
+        return;
+    };
     // SAFETY: advisory only, on a descriptor this function borrows.
     unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
     }
 }
 
@@ -520,12 +531,21 @@ pub(crate) fn uncache(file: &std::fs::File) {
 #[cfg(target_os = "macos")]
 pub(crate) fn uncache(_file: &std::fs::File) {}
 
+/// See [`read_uncached`]: Darwin read it without caching it.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub(crate) fn uncache_range(_file: &std::fs::File, _offset: u64, _len: u64) {}
+
 /// Reads records into a scan.
 struct Records<'a> {
     provider: Provider,
     /// What Claude names the transcript by: the conversation's ID, in the
     /// folder named for the directory it resumes in.
     claude: Option<(Option<String>, String)>,
+    /// What Muse names the session folder by, when its path is `<uuid>/session.jsonl`.
+    muse_session: Option<String>,
+    /// The last Muse `run_id` whose prompt was counted, so `started` and
+    /// `user_prompt_display` for one run do not double-count.
+    muse_prompt_run: Option<String>,
     scan: &'a mut Scan,
     /// The newest reply record, parsed only once the scan ends.
     reply: Option<Vec<u8>>,
@@ -575,6 +595,11 @@ struct Finders {
     omp_session: Field,
     omp_user: Field,
     omp_assistant: Field,
+    muse_meta: memmem::Finder<'static>,
+    muse_intake: memmem::Finder<'static>,
+    muse_name: memmem::Finder<'static>,
+    muse_run: memmem::Finder<'static>,
+    muse_retained: memmem::Finder<'static>,
 }
 
 impl Finders {
@@ -604,6 +629,11 @@ impl Finders {
             omp_session: Field::new("type", "session"),
             omp_user: Field::new("role", "user"),
             omp_assistant: Field::new("role", "assistant"),
+            muse_meta: memmem::Finder::new(b"\"runtime.session.metadata\""),
+            muse_intake: memmem::Finder::new(b"\"session_start_intake"),
+            muse_name: memmem::Finder::new(b"\"session.name.changed\""),
+            muse_run: memmem::Finder::new(b"\"runtime.session\""),
+            muse_retained: memmem::Finder::new(b"\"retained_frame\""),
         }
     }
 }
@@ -628,9 +658,14 @@ impl<'a> Records<'a> {
                 name(path.parent().and_then(Path::file_name)).unwrap_or_default(),
             )
         });
+        let muse_session = (provider == Provider::Muse)
+            .then(|| name(path.parent().and_then(Path::file_name)).filter(|id| valid_id(id)))
+            .flatten();
         Self {
             provider,
             claude,
+            muse_session,
+            muse_prompt_run: None,
             scan,
             reply: None,
             newest_prompt: None,
@@ -747,8 +782,142 @@ impl<'a> Records<'a> {
                     _ => {}
                 }
             }
-            // The catalog lists no transcript of theirs to read.
-            Provider::Antigravity | Provider::Muse => {}
+            Provider::Muse => {
+                if !(has(&self.finder.muse_retained)
+                    || has(&self.finder.muse_meta)
+                    || has(&self.finder.muse_intake)
+                    || has(&self.finder.muse_name)
+                    || has(&self.finder.muse_run))
+                {
+                    return;
+                }
+                let Ok(value) = serde_json::from_slice::<Value>(line) else {
+                    return;
+                };
+                if value["retained_frame"].is_string() {
+                    for child in value["children"].as_array().into_iter().flatten() {
+                        if let Some(record) = child["record_json"]
+                            .as_str()
+                            .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                        {
+                            self.muse(&record);
+                        }
+                    }
+                } else {
+                    self.muse(&value);
+                }
+            }
+            // The catalog lists no transcript of other ACP providers to read.
+            _ => {}
+        }
+    }
+
+    fn muse(&mut self, value: &Value) {
+        if value["record_type"] != "event" || value["stream"]["kind"] != "session" {
+            return;
+        }
+        let Some(stream_id) = value["stream"]["id"].as_str().filter(|id| valid_id(id)) else {
+            return;
+        };
+        if let Some(expected) = &self.muse_session
+            && !stream_id.eq_ignore_ascii_case(expected)
+        {
+            return;
+        }
+        let payload = &value["payload"];
+        match value["payload_type"].as_str() {
+            Some("runtime.session.metadata") if payload["kind"] == "metadata" => {
+                let record = &payload["record"];
+                if self.scan.identity.is_none() {
+                    let is_child = record["parent_session_id"]
+                        .as_str()
+                        .is_some_and(|parent| !parent.trim().is_empty());
+                    if is_child {
+                        self.scan.identity = Some(None);
+                        return;
+                    }
+                    if let Some(dir) = record["workspace_root"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                    {
+                        self.scan.identity = Some(Some((stream_id.to_owned(), dir)));
+                    }
+                }
+                if let Some(model) = text(&record["model_id"]) {
+                    self.scan.found.model = Some(model);
+                }
+                if let Some(branch) = text(&record["git_branch"]) {
+                    self.scan.found.branch = Some(branch);
+                }
+            }
+            Some("runtime.session")
+                if payload["kind"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("session_start_intake")) =>
+            {
+                let meta = &payload["payload"]["session_metadata"];
+                if self.scan.identity.is_none()
+                    && let Some(dir) = meta["workspace_root"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                {
+                    self.scan.identity = Some(Some((stream_id.to_owned(), dir)));
+                }
+                if let Some(model) = text(&meta["model_id"]) {
+                    self.scan.found.model = Some(model);
+                }
+            }
+            Some("session.name.changed") if payload["source"] != "automatic" => {
+                self.scan.custom = payload["new_name"]
+                    .as_str()
+                    .and_then(crate::workspace_model::channel_title)
+                    .or_else(|| self.scan.custom.take());
+            }
+            Some("runtime.session") if payload["kind"] == "run" => {
+                if self.scan.identity.is_none() {
+                    return;
+                }
+                let event = &payload["event"];
+                match event["kind"].as_str() {
+                    Some("started" | "user_prompt_display") => {
+                        let run_id = payload["run_id"].as_str();
+                        if run_id.is_some() && self.muse_prompt_run.as_deref() == run_id {
+                            return;
+                        }
+                        if let Some(prompt) = event["prompt"].as_str()
+                            && let Some(cleaned) = clean_prompt(Provider::Muse, prompt)
+                        {
+                            self.muse_prompt_run = run_id.map(str::to_owned);
+                            self.prompt(cleaned, false);
+                        } else if self.scan.found.prompts == 0 && self.scan.found.task.is_none() {
+                            self.scan.found.task = task(&event["prompt"]);
+                        }
+                    }
+                    Some("assistant_message_committed") => {
+                        if let Some(reply) = text(&event["text"]) {
+                            self.scan.found.replies += 1;
+                            self.hear(false, &reply);
+                            self.scan.found.last_reply = Some(excerpt(&reply));
+                        }
+                    }
+                    Some(
+                        "model_request_configured"
+                        | "provider_request_options_configured"
+                        | "model_response_created"
+                        | "model_completed",
+                    ) => {
+                        if let Some(model) =
+                            text(&event["model"]).or_else(|| text(&event["model_id"]))
+                        {
+                            self.scan.found.model = Some(model);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
         }
     }
 
@@ -2062,5 +2231,139 @@ mod tests {
             clean_prompt(Provider::Claude, "Review <this> diff").as_deref(),
             Some("Review <this> diff")
         );
+        assert_eq!(
+            clean_prompt(
+                Provider::Muse,
+                "<subagent_result subagent_id=\"sub-1\">done</subagent_result>"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_muse_transcript_summarizes_prompts_replies_models_and_user_titles() {
+        let directory = tempfile::tempdir().unwrap();
+        let session_dir = directory.path().join(ID);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let path = session_dir.join("session.jsonl");
+        let envelope = |seq: u64, payload_type: &str, payload: Value| {
+            json!({
+                "schema_version": 1,
+                "id": format!("01a2c8e9-0000-7000-8000-{seq:012}"),
+                "stream": {"kind": "session", "id": ID},
+                "sequence": seq,
+                "recorded_at": 1_798_667_068_000_000i64 + (seq as i64) * 1_000,
+                "record_type": "event",
+                "durability": "durable",
+                "payload_type": payload_type,
+                "payload_schema_version": 1,
+                "payload": payload,
+            })
+        };
+        let wrapped_meta = envelope(
+            1,
+            "runtime.session.metadata",
+            json!({
+                "kind": "metadata",
+                "record": {
+                    "workspace_root": "/work/muse-app",
+                    "provider_id": "meta",
+                    "model_id": "muse-spark-1.2",
+                    "git_branch": "feat/muse"
+                }
+            }),
+        );
+        write(
+            &path,
+            &[
+                json!({
+                    "retained_frame": "session_bootstrap",
+                    "children": [{"child_index": 0, "record_json": wrapped_meta.to_string()}]
+                }),
+                // Automatic Muse name is ignored as custom title.
+                envelope(
+                    2,
+                    "session.name.changed",
+                    json!({"source": "automatic", "new_name": "cool-canis"}),
+                ),
+                // Both started and user_prompt_display for one run count once.
+                envelope(
+                    3,
+                    "runtime.session",
+                    json!({
+                        "kind": "run",
+                        "run_id": "run-1",
+                        "event": {"kind": "started", "prompt": "Fix the ACP parser"}
+                    }),
+                ),
+                envelope(
+                    4,
+                    "runtime.session",
+                    json!({
+                        "kind": "run",
+                        "run_id": "run-1",
+                        "event": {"kind": "user_prompt_display", "prompt": "Fix the ACP parser"}
+                    }),
+                ),
+                envelope(
+                    5,
+                    "runtime.session",
+                    json!({
+                        "kind": "run",
+                        "run_id": "run-1",
+                        "event": {"kind": "assistant_message_committed", "text": "Patched the parser."}
+                    }),
+                ),
+                // A pushed subagent_result is not a user prompt.
+                envelope(
+                    6,
+                    "runtime.session",
+                    json!({
+                        "kind": "run",
+                        "run_id": "run-2",
+                        "event": {"kind": "started", "prompt": "<subagent_result subagent_id=\"sub-1\">ok</subagent_result>"}
+                    }),
+                ),
+            ],
+        );
+
+        let first = read(Provider::Muse, &path, None);
+        let summary = first.summary().unwrap();
+        assert_eq!(summary.id, ID);
+        assert_eq!(summary.directory, Path::new("/work/muse-app"));
+        assert_eq!(summary.branch.as_deref(), Some("feat/muse"));
+        assert_eq!(summary.model.as_deref(), Some("muse-spark-1.2"));
+        assert_eq!(summary.name, None);
+        assert_eq!(summary.first_prompt.as_deref(), Some("Fix the ACP parser"));
+        assert_eq!(summary.last_reply.as_deref(), Some("Patched the parser."));
+        assert_eq!((summary.prompts, summary.replies), (1, 1));
+        assert_eq!(summary.title().as_deref(), Some("Fix the ACP parser"));
+
+        // User-chosen rename + incremental growth.
+        write(
+            &path,
+            &[
+                envelope(
+                    7,
+                    "session.name.changed",
+                    json!({"source": "user", "new_name": "ACP parser fix"}),
+                ),
+                envelope(
+                    8,
+                    "runtime.session",
+                    json!({
+                        "kind": "run",
+                        "run_id": "run-3",
+                        "event": {"kind": "started", "prompt": "Add tests too"}
+                    }),
+                ),
+            ],
+        );
+        let grown = read(Provider::Muse, &path, Some(&first));
+        let summary = grown.summary().unwrap();
+        assert_eq!(summary.name.as_deref(), Some("ACP parser fix"));
+        assert_eq!(summary.title().as_deref(), Some("ACP parser fix"));
+        assert_eq!(summary.prompts, 2);
+        assert_eq!(summary.last_prompt.as_deref(), Some("Add tests too"));
     }
 }

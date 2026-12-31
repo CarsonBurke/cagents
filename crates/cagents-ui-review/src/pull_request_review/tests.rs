@@ -966,6 +966,20 @@ fn returning_to_a_stale_review_reads_it_through_the_shared_pacing() {
     assert!(!state.refreshing);
 }
 
+/// A failure outranks a review the row waits for, wherever each stands.
+#[test]
+fn a_browser_row_colors_only_its_most_pressing_fact() {
+    let fact = |label: &'static str, tone| (Cow::Borrowed(label), tone);
+    let facts = [
+        fact("#48", None),
+        fact("Changes requested", Some(FactTone::Waits)),
+        fact("Checks failing", Some(FactTone::Failed)),
+    ];
+    assert_eq!(colored_fact(&facts), Some(2));
+    assert_eq!(colored_fact(&facts[..2]), Some(1));
+    assert_eq!(colored_fact(&facts[..1]), None);
+}
+
 /// The review and the browser keep themselves current, so neither has a
 /// control for reading them again; a list that fails offers Try again.
 #[test]
@@ -1475,6 +1489,69 @@ fn texts_within(mut element: Element<'_, Action>, width: f32) -> Vec<(String, f3
     texts.0
 }
 
+/// The review is refused once both the header and the speculative fetch
+/// have been sent. Neither answers until the window hangs up.
+#[test]
+fn a_refused_device_review_gives_up_the_header_and_fetch() {
+    use crate::repository::{
+        RemoteRecord, RepositoryReply, RepositoryRequest, ReviewAnswer, ReviewFailure,
+        ReviewOperation,
+    };
+    use std::sync::{Mutex, mpsc};
+
+    let host = "refused-device-review.invalid";
+    let mut target = target(1);
+    target.repository = GitHubRepoKey::new(host, None, "o", "r").unwrap();
+    Arc::make_mut(&mut target.pull_request).base_ref_oid = Some("b".repeat(40));
+    let (sent, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let device = cagents_source_control::DeviceReview::with_transport(
+        target.worktree.clone(),
+        Some("refused-review".into()),
+        Arc::new(move |request, cancel| {
+            let RepositoryRequest::Review { operation, .. } = request else {
+                panic!("expected a review request");
+            };
+            let wait = Duration::from_secs(10);
+            match operation {
+                ReviewOperation::Remotes => {
+                    Ok(RepositoryReply::Review(Ok(ReviewAnswer::Remotes(vec![
+                        RemoteRecord {
+                            name: "origin".into(),
+                            fetch_url: Some(format!("https://{host}/o/r.git")),
+                            push_url: None,
+                            gh_resolved: None,
+                        },
+                    ]))))
+                }
+                ReviewOperation::PullRequest(_) | ReviewOperation::FetchRange(_) => {
+                    let cancel = cancel.expect("the window can hang up a read");
+                    let (wake, woken) = mpsc::sync_channel(1);
+                    let _guard = cancel.register_signal(wake);
+                    sent.send(()).unwrap();
+                    woken.recv_timeout(wait).expect("the read was abandoned");
+                    Err("connection closed".into())
+                }
+                ReviewOperation::Refresh(_) => {
+                    let waiting = waiting.lock().unwrap();
+                    waiting.recv_timeout(wait).unwrap();
+                    waiting.recv_timeout(wait).unwrap();
+                    Ok(RepositoryReply::Review(Err(ReviewFailure::Refused(
+                        "Could not resolve to a PullRequest".into(),
+                    ))))
+                }
+                other => panic!("{other:?}"),
+            }
+        }),
+    );
+
+    let cancellation = CancellationToken::new();
+    let result = load_review(&device, &device, &target, None, &cancellation);
+    assert_eq!(result.err().as_deref(), Some(PULL_REQUEST_MISSING));
+    assert!(!cancellation.is_cancelled());
+    assert!(device.polling_ready(host, false));
+}
+
 /// A device too old to answer a review tells the pane so, in those
 /// words, rather than as a gh that isn't installed.
 #[test]
@@ -1485,7 +1562,7 @@ fn an_older_device_tells_the_pane_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1539,7 +1616,7 @@ fn an_older_device_tells_the_list_to_update_it() {
     let device = Arc::new(cagents_source_control::DeviceReview::with_transport(
         "/srv/demo".into(),
         Some("studio".into()),
-        Arc::new(|_| {
+        Arc::new(|_, _| {
             Err(format!(
                 "{}: unknown variant `Review`",
                 cagents_source_control::UNREADABLE_REQUEST
@@ -1623,7 +1700,7 @@ fn a_devices_rate_limit_pauses_its_pull_requests() {
         Some("rate-limited-pane-studio".into()),
         Arc::new({
             let asked = asked.clone();
-            move |_| {
+            move |_, _| {
                 asked.fetch_add(1, Ordering::SeqCst);
                 Ok(crate::repository::RepositoryReply::Review(Err(
                     crate::repository::ReviewFailure::RateLimited(
@@ -1678,7 +1755,7 @@ fn a_devices_rate_limit_replaces_the_selected_review_load_error_on_retry() {
         Arc::new({
             let asked = asked.clone();
             let limit = limit.clone();
-            move |request| {
+            move |request, _| {
                 let RepositoryRequest::Review { operation, .. } = request else {
                     panic!("expected a review request");
                 };
@@ -1731,6 +1808,9 @@ fn an_untracked_pane_does_not_wait_for_review_requests() {
         worktree: "/repo".into(),
     });
     let checking = "Checking review requests…".to_owned();
+    // Another list doesn't wait for them, and isn't moved by saying so.
+    assert!(!browser_texts(&state).contains(&checking));
+    state.browser_filter = BrowserFilter::NeedsReview;
     let texts = browser_texts(&state);
     assert!(texts.contains(&checking), "{texts:?}");
     state.set_review_requests_tracked(false);
@@ -1801,7 +1881,9 @@ fn request_only_rows_count_toward_the_matching_caption() {
     assert_eq!(state.request_only_rows().len(), 2);
     // The caption the reader sees counts the two request rows it shows.
     assert!(
-        browser_texts(&state).contains(&"2 matching · 1 loaded".to_owned()),
+        browser_texts(&state)
+            .iter()
+            .any(|text| text.starts_with("2 matching · 1 loaded")),
         "{:?}",
         browser_texts(&state)
     );
@@ -2659,30 +2741,22 @@ fn a_missing_pull_request_says_so_and_offers_no_review() {
     assert!(!notice.contains("Couldn’t load"), "{notice}");
 }
 
-/// With the side panel hidden, the pane's main area is all there is to say
-/// which pull request is opening, and why one didn't.
+/// While one is looked up the pane says which, and why it didn't open.
 #[test]
-fn the_main_area_says_what_is_opening_and_why_it_failed() {
+fn the_pane_says_what_is_opening_and_why_it_failed() {
     let (mut state, _) = state();
     let repository = target(35).repository;
     drop(state.set_source(Some(ReviewSource {
         repository: repository.clone(),
         worktree: "/repo".into(),
     })));
-    let says = |state: &State, hidden| {
-        state
-            .opening_page(hidden, false)
-            .map(element_texts)
-            .unwrap_or_default()
-            .join(" ")
-    };
-    let page = |state: &State, name| press_named(|| state.opening_page(true, false).unwrap(), name);
     let on_github = Url::parse(&repository.pull_request_url(35)).unwrap();
-    assert_eq!(says(&state, true), "");
+    assert!(state.opening_page().is_none());
 
     drop(state.update(Action::OpenNumber(35)));
-    assert!(says(&state, false).contains("Loading #35"));
-    let header = press_named(|| state.header(false, false), "Open on GitHub").unwrap();
+    let page = element_texts(state.opening_page().unwrap());
+    assert_eq!(page, ["Loading #35"]);
+    let header = press_named(|| state.page_header(900.0, false, false), "Open on GitHub").unwrap();
     assert!(
         matches!(header.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
         "{header:?}"
@@ -2692,28 +2766,17 @@ fn the_main_area_says_what_is_opening_and_why_it_failed() {
         number: 35,
         result: Err("Not found.".into()),
     }));
-    assert_eq!(says(&state, false), "", "the side panel says so");
-    let failed = says(&state, true);
+    assert!(state.opening_page().is_none() && !state.is_open());
+    let failed = element_texts(state.browser(false)).join(" ");
     assert!(
         failed.contains("Couldn’t open #35") && failed.contains("Not found."),
         "{failed}"
     );
-    let elsewhere = page(&state, "Open on GitHub").unwrap();
+    let elsewhere = press_named(|| state.browser(false), "Open on GitHub").unwrap();
     assert!(
         matches!(elsewhere.as_slice(), [Action::OpenUrl(url)] if *url == on_github),
         "{elsewhere:?}"
     );
-    for action in page(&state, "Try again").unwrap() {
-        drop(state.update(action));
-    }
-    assert!(state.shows(&repository, 35));
-
-    drop(state.update(Action::TargetLoaded {
-        generation: state.generation,
-        number: 35,
-        result: Ok(target(35)),
-    }));
-    assert_eq!(says(&state, true), "", "its description takes over");
 }
 
 #[test]

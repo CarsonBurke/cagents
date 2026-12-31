@@ -319,6 +319,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
         state
             .validate_upgrade_capability(&capability, Instant::now())
             .map_err(upgrade_error)?;
+        confirm_ended_providers(&state).map_err(upgrade_error)?;
         // A receipt is retained so a window that has not saved its replacement
         // can still replay it, which is worth refusing an upgrade for while the
         // window can still act. Nothing ever released a receipt whose window
@@ -624,6 +625,7 @@ pub(super) fn prepare_upgrade_with_carry_policy(
     state
         .validate_upgrade_capability(&capability, Instant::now())
         .map_err(upgrade_error)?;
+    confirm_ended_providers(&state).map_err(upgrade_error)?;
     let continuing = if require_continuity {
         checkpoint
             .carried
@@ -829,6 +831,16 @@ pub(super) fn upgrade_recipe(
     crate::upgrade::checkpoint_recipe(source, relaunches).map(Some)
 }
 
+/// Refuses an update after a chat's worker failed to prove that its provider
+/// stopped. Handing over would fail on it, but only once this daemon can no
+/// longer go on, with its terminals ending for it.
+pub(super) fn confirm_ended_providers(state: &HostState) -> Result<(), String> {
+    state.services.chat_workers().confirmed().map_err(|error| {
+        tracing::warn!(%error, "an update cannot hand over this daemon's chats");
+        "A chat's agent could not be confirmed stopped, so no update can hand its conversation over. Nothing was changed. The update can install once the background service has stopped, which ends its running terminals".into()
+    })
+}
+
 /// Refuses `store` holding a checkpoint an earlier update left unresolved,
 /// which preparing would overwrite: another daemon's, or one past Prepared.
 pub(in crate::host) fn unresolved_checkpoint(
@@ -907,8 +919,16 @@ pub(in crate::host) fn loses_carried_terminal(
     })
 }
 
-/// Provider close must succeed before Ready can authorize another writer.
+#[cfg(test)]
 pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
+    finish_upgrade_until(host, Instant::now() + crate::host::CHAT_JOIN_WAIT)
+}
+
+/// Provider close must succeed before Ready can authorize another writer.
+pub(in crate::host) fn finish_upgrade_until(
+    host: &SharedHost,
+    deadline: Instant,
+) -> Result<(), String> {
     let Some(PreparedUpgrade {
         store,
         mut checkpoint,
@@ -925,6 +945,8 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
     else {
         return Ok(());
     };
+    let workers = host.services().chat_workers();
+    workers.seal();
     let require_continuity = checkpoint.preserve_carried;
     let result = (|| {
         // Completed workers have already cached their final screen in their holder.
@@ -998,6 +1020,29 @@ pub(in crate::host) fn finish_upgrade(host: &SharedHost) -> Result<(), String> {
             )?;
             }
         }
+        // Saved readers and ended providers are absent from the checkpoint.
+        // Their workers can still be paging or publishing a final update.
+        // Stop these before waiting for every local join, including those
+        // whose last handle was dropped outside the inventory.
+        let included: BTreeSet<_> = checkpoint.chats.iter().map(|chat| chat.source.id).collect();
+        let others = {
+            let state = host.lock().unwrap_or_else(|p| p.into_inner());
+            state
+                .chats
+                .iter()
+                .filter(|(id, _)| !included.contains(*id))
+                .map(|(_, record)| record.handle())
+                .filter(|handle| !handle.is_remote())
+                .collect::<Vec<_>>()
+        };
+        for handle in others {
+            if handle.native_continuity().retains_provider() {
+                handle.preserve_for_restart()?;
+            } else {
+                handle.close()?;
+            }
+        }
+        workers.wait_until(deadline)?;
         // Carried last: a holder left waiting by an upgrade that then fails
         // outlives its daemon for nothing, and only the final save follows this.
         if let Some(holders) = &holders {
@@ -3527,7 +3572,11 @@ pub(super) fn close_failed_restore(
             return Err("Failed restore still has unconfirmed terminal processes".into());
         }
     }
-    Ok(())
+    // Recovery may start again on this daemon. Wait for this attempt's
+    // workers without sealing admission for the next one.
+    host.services()
+        .chat_workers()
+        .wait_until(Instant::now() + crate::host::CHAT_JOIN_WAIT)
 }
 
 #[cfg(test)]

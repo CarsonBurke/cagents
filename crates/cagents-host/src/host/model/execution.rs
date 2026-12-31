@@ -15,7 +15,10 @@ pub(super) use admission::{
 pub(super) use limits::choose_mode;
 pub(in crate::host) use limits::{Cause, CutRun, HeldRun, PromptAtRisk};
 
-use super::super::chat::{CodexListenerRoots, replays};
+use super::super::{
+    chat::{CodexListenerRoots, replays},
+    steps,
+};
 use super::{
     Registry,
     native_actor_retirement::names_unknown_provider,
@@ -6246,7 +6249,7 @@ impl Registry {
                 .as_ref()
                 .filter(|proof| proof.is_complete())
         {
-            self.recover_staged_claims(None, current_proof, retained)?;
+            steps::saving(|| self.recover_staged_claims(None, current_proof, retained))?;
         }
         let runs: Vec<Run> = {
             let mut query = self
@@ -6322,12 +6325,15 @@ impl Registry {
             {
                 continue;
             }
-            self.settle_lost_run(
-                &run,
-                retained_actor.is_none_or(|source| retained.actors.contains(source)),
-                "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
-                now_ms,
-            )?;
+            steps::saving(|| {
+                self.settle_lost_run(
+                    &run,
+                    retained_actor.is_none_or(|source| retained.actors.contains(source)),
+                    "The daemon restarted without proof of this prompt's final outcome. Its effects may have occurred; inspect the conversation before sending more work.",
+                    now_ms,
+                )
+            })?;
+            steps::settled(|settling| settling.runs += 1);
         }
         Ok(())
     }

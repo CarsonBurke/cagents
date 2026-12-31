@@ -469,6 +469,9 @@ pub struct Cagents {
     lifecycle_sweep: lifecycle_reconcile::SweepState,
     /// A save of navigation alone is scheduled; see [`NAVIGATION_SAVE_DELAY`].
     navigation_save: Option<DeferredSave>,
+    /// Whether the scheduled deferred save carries user-authored state that
+    /// must be flushed to disk for power-loss durability.
+    navigation_save_durable: bool,
     replica_capture: ReplicaCapture,
     /// Which timer is the scheduled save's: one armed for a burst that a save
     /// already wrote must not cut the next burst short.
@@ -1582,14 +1585,6 @@ impl Application for Cagents {
                 "Could not enable opt-in chat stage measurements");
         }
         std::thread::spawn(chat_ui::prune_pasted_images);
-        // Before anything is shaped: no text may select a face swash cannot shape.
-        let unusable_faces = cagents_ui_terminal::drop_faces_without_advances();
-        if unusable_faces > 0 {
-            tracing::info!(
-                unusable_faces,
-                "Left out installed fonts that declare no advances"
-            );
-        }
         crate::ui_trace::startup("application begins");
         crate::ui_trace::opening("first conversations shown");
         core.window.show_headerbar = false;
@@ -1951,6 +1946,7 @@ impl Application for Cagents {
             status: None,
             lifecycle_sweep: lifecycle_reconcile::SweepState::default(),
             navigation_save: None,
+            navigation_save_durable: false,
             replica_capture: ReplicaCapture::default(),
             navigation_save_generation: 0,
             pending_repository_reconciliation: Vec::new(),
@@ -2725,6 +2721,7 @@ impl Application for Cagents {
         let places_page = (self.dispatching == 0 && !moves_only_camera)
             .then(|| self.places_page_if_owed())
             .flatten();
+        let strip = self.workspace_view_generation;
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2746,6 +2743,11 @@ impl Application for Cagents {
                 Task::batch([task, slots])
             }
             None => task,
+        };
+        let task = if self.dispatching == 0 && self.workspace_view_generation != strip {
+            Task::batch([task, self.rest_new_strip()])
+        } else {
+            task
         };
         if let Some(before) = places_page
             && self

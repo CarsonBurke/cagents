@@ -54,9 +54,21 @@ val Choice.stake: Stake
         else -> Stake.Once
     }
 
-/** Whether the label goes on to name the rule it keeps, so all of it has to be read. */
-private val Choice.namesRule: Boolean
-    get() = listOf(ALLOW_AND_REMEMBER, DENY_AND_REMEMBER).any { label.startsWith("$it ") }
+/** The action before a command or host. Its button must show the entire rule. */
+val Choice.ruleAction: String?
+    get() = when {
+        label.startsWith("$ALLOW_AND_REMEMBER ") -> ALLOW_AND_REMEMBER
+        label.startsWith("$DENY_AND_REMEMBER ") -> DENY_AND_REMEMBER
+        else -> null
+    }
+
+/** Name the answer beside its terms, without printing the same host or command twice in a row. */
+val Choice.termsLabel: String
+    get() {
+        val action = ruleAction ?: return label.ifBlank { id }
+        val rule = label.removePrefix("$action ").removeSurrounding("“", "”")
+        return if (rule.isNotBlank() && rule in description) action else label
+    }
 
 /**
  * The rows [actions] are shown in, in their order: two to a row, except that
@@ -64,7 +76,7 @@ private val Choice.namesRule: Boolean
  */
 fun buttonRows(actions: List<Choice>): List<List<Choice>> =
     actions.fold(emptyList()) { rows, action ->
-        val open = rows.lastOrNull()?.singleOrNull()?.takeUnless { it.namesRule || action.namesRule }
+        val open = rows.lastOrNull()?.singleOrNull()?.takeUnless { it.ruleAction != null || action.ruleAction != null }
         if (open == null) rows + listOf(listOf(action)) else rows.dropLast(1) + listOf(listOf(open, action))
     }
 

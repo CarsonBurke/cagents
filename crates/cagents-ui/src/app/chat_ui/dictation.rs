@@ -1955,7 +1955,7 @@ impl Cagents {
                 DictationTarget::Chat(chat) => {
                     if let Some(runtime) = self.chat_runtime_mut(chat) {
                         runtime.dictation_insert(id, &text);
-                        return self.save_snapshot_soon();
+                        return self.save_durable_snapshot_soon();
                     }
                 }
                 DictationTarget::PullRequestBody => {

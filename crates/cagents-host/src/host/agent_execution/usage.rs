@@ -250,6 +250,8 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
     let mut swept: Option<Instant> = None;
     // The latest turn taken of each chat.
     let mut taken: HashMap<(TerminalId, String), i64> = HashMap::new();
+    // Sessions already marked hosted in the usage store during this daemon run.
+    let mut hosted_seen: HashSet<(Provider, String)> = HashSet::new();
     let mut lowered = false;
     let mut pass = move |stopping: &AtomicBool| -> Result<Duration, String> {
         if !std::mem::replace(&mut lowered, true) {
@@ -270,9 +272,18 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
             (watched.chats.clone(), watched.ran.take())
         };
         if let Some(ran) = ran {
-            counter
-                .store()
-                .hosted(ran.iter().map(|ran| (ran.provider, ran.session.as_str())))?;
+            let pending_hosted: Vec<_> = ran
+                .into_iter()
+                .filter(|ran| !hosted_seen.contains(&(ran.provider, ran.session.clone())))
+                .collect();
+            if !pending_hosted.is_empty() {
+                let confirmed = counter.store().mark_hosted(
+                    pending_hosted
+                        .iter()
+                        .map(|ran| (ran.provider, ran.session.as_str())),
+                )?;
+                hosted_seen.extend(confirmed);
+            }
         }
         if swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             match find_roots(homes.as_ref()) {
@@ -347,7 +358,9 @@ fn settle(
             account: &chat.account,
             directory: &chat.launch.recipe.working_directory,
             model: &chat.model,
-            counted: !matches!(provider, Provider::Antigravity | Provider::Muse),
+            // Muse keeps durable per-response token usage in `session.jsonl`,
+            // counted by `cagents_conversation_history::usage`.
+            counted: !provider.is_acp() || provider == Provider::Muse,
             since: first.then(|| Live {
                 at_ms: chat.seen.at_ms - SETTLING_MS,
                 ..Live::default()
@@ -369,17 +382,23 @@ fn known_accounts(homes: Option<&Homes>) -> Option<Vec<Account>> {
 /// Where the providers of every account on this computer keep their records,
 /// or `None` while the accounts can't be read.
 fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
+    let environment = |name: &str| std::env::var(name).ok();
     let mut roots: Vec<Root> = known_accounts(homes)?
         .into_iter()
         .filter_map(|account| {
+            // Muse keeps its login in `$XDG_CONFIG_HOME/muse` (`resolved_home`),
+            // while its durable session logs live under `$XDG_DATA_HOME/muse`.
+            let path = match account.provider {
+                Provider::Muse => crate::agent::muse::data_root_in(&environment)?,
+                _ => account.resolved_home()?,
+            };
             Some(Root {
                 provider: account.provider,
                 account: account.cache_key()?.into(),
-                path: canonical(account.resolved_home()?),
+                path: canonical(path),
             })
         })
         .collect();
-    let environment = |name: &str| std::env::var(name).ok();
     if let Some(path) = crate::account::omp::data_root(&environment) {
         roots.push(Root {
             provider: Provider::Omp,
@@ -530,5 +549,105 @@ mod tests {
         assert_eq!(recorded.rows.len(), 1);
         assert!(recorded.rows[0].reported);
         assert_eq!(recorded.reported[0].microusd, 1_000);
+    }
+
+    #[test]
+    fn muse_live_settle_does_not_double_count_session_jsonl_usage() {
+        const CHAT: &str = "22222222-2222-4222-8222-222222222222";
+        let folder = tempfile::tempdir().unwrap();
+        let root = Root {
+            provider: Provider::Muse,
+            account: "muse:/config/muse".into(),
+            path: folder.path().join("data/muse"),
+        };
+        let path = root
+            .path
+            .join(format!("sessions/2026/12/30/{CHAT}/session.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({
+            "schema_version": 1,
+            "id": "01a2c8e9-0001-7000-8000-000000000001",
+            "stream": {"kind": "session", "id": CHAT},
+            "sequence": 1,
+            "recorded_at": (BEGAN + 1_000) * 1_000,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": "runtime.session.metadata",
+            "payload_schema_version": 1,
+            "payload": {
+                "kind": "metadata",
+                "record": {"workspace_root": "/shop", "model_id": "muse-spark-1.2"}
+            }
+        });
+        let completed = serde_json::json!({
+            "schema_version": 1,
+            "id": "01a2c8e9-0002-7000-8000-000000000002",
+            "stream": {"kind": "session", "id": CHAT},
+            "sequence": 2,
+            "recorded_at": (BEGAN + 10_000) * 1_000,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": "runtime.session",
+            "payload_schema_version": 1,
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {
+                    "kind": "model_completed",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 300,
+                        "cached_tokens": 500,
+                        "reasoning_tokens": 50
+                    }
+                }
+            }
+        });
+        std::fs::write(&path, format!("{meta}\n{completed}\n")).unwrap();
+
+        let now_ms = BEGAN + 60_000;
+        let cancel = AtomicBool::new(false);
+        let mut counter = Counter::open(&folder.path().join("usage.sqlite3")).unwrap();
+        let roots = [root];
+        counter
+            .sweep(
+                Sweep {
+                    roots: &roots,
+                    running: HashMap::new(),
+                    now_ms,
+                },
+                &cancel,
+            )
+            .unwrap();
+        while counter.step(now_ms, &cancel).unwrap().is_some() {}
+        // Live turn settlement marks Muse as `counted: true` (matching
+        // `usage::settle`) and passes `None` for `native_history_path`.
+        let turn = Turn {
+            provider: Provider::Muse,
+            session: CHAT,
+            account: "muse:/config/muse",
+            directory: Path::new("/shop"),
+            model: "muse-spark-1.2",
+            counted: true,
+            since: Some(Live {
+                at_ms: BEGAN - SETTLING_MS,
+                ..Live::default()
+            }),
+            now: Live {
+                cost: None,
+                input: 2_000,
+                output: 300,
+                at_ms: BEGAN + 12_000,
+            },
+        };
+        counter.settle(&turn, None, &roots, &cancel).unwrap();
+        let recorded = counter
+            .store()
+            .read(BEGAN - 60 * 60_000, now_ms + 60 * 60_000)
+            .unwrap();
+        assert_eq!(recorded.rows.len(), 1);
+        assert_eq!(recorded.rows[0].tokens.input, 1_500);
+        assert_eq!(recorded.rows[0].tokens.cached, 500);
+        assert_eq!(recorded.rows[0].tokens.output, 300);
     }
 }

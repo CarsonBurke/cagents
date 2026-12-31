@@ -8886,12 +8886,16 @@ fn a_parent_reply_keeps_its_childs_approval_without_answering_it() {
     assert!(step.events.contains(&Event::Waiting(false)));
 }
 
-/// Muse reports no subagents: a call ID with a session ID before its colon
-/// is one of its own steps.
+/// An ACP profile with `subagents: false` keeps every step on the parent,
+/// even when a call ID carries a UUID before a colon.
 #[test]
 fn an_agent_without_subagents_keeps_every_step() {
+    static NO_SUBAGENTS: Profile = Profile {
+        subagents: false,
+        ..TEST_PROFILE_INIT
+    };
     let mut acp = adapter(&[], None);
-    acp.profile = &muse::PROFILE;
+    acp.profile = &NO_SUBAGENTS;
     let session = ready(&mut acp);
     prompt(&mut acp, "Go on.");
     let step = acp
@@ -8903,6 +8907,195 @@ fn an_agent_without_subagents_keeps_every_step() {
     assert!(listed(&step).is_empty());
     assert!(child_steps(&step).is_empty());
     assert_eq!(items(&step)[0].id, format!("tool:{CHILD}:call_1"));
+}
+
+/// Muse's `subagent_spawn` lists the subagent, correlates `subagent_id` to
+/// child steps and follow-up messages, and settles on a pushed `subagent_result`
+/// report delivery.
+#[test]
+fn muse_subagent_spawn_tracks_child_steps_addresses_and_delivers_reports() {
+    let mut acp = adapter(&[], None);
+    acp.profile = &muse::PROFILE;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let _ = acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    let session = acp.session.clone().unwrap();
+    let _turn = prompt(&mut acp, "Delegate verification to a Muse subagent.");
+
+    // 1. Spawn subagent via Muse's `subagent_spawn`.
+    let spawn = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_spawn_1",
+                "name": "subagent_spawn",
+                "title": "Run subagent_spawn",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {
+                    "task_name": "verifier",
+                    "subagent_type": "reviewer",
+                    "objective": "Run the test suite and report."
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&spawn),
+        [(
+            "tool:muse_spawn_1",
+            "reviewer",
+            Some(ToolStatus::Running),
+            Some(false)
+        )]
+    );
+
+    // 2. Completion returns `subagent_id` and `agent_path`.
+    let _ = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "muse_spawn_1",
+                "status": "completed",
+                "rawOutput": {
+                    "subagent_id": CHILD,
+                    "agent_path": "/root/verifier"
+                }
+            }),
+        ))
+        .unwrap();
+
+    // 3. A child step prefixed with `<subagent_id>:<call_id>` routes directly
+    //    to `tool:muse_spawn_1`.
+    let child_step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_9", "cargo test", "in_progress"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&child_step).len(), 1);
+    assert_eq!(child_steps(&child_step)[0].0, "tool:muse_spawn_1");
+
+    // 4. `subagent_send_message` rewrites `subagent_id` to the listed ID.
+    let send = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_msg_1",
+                "name": "subagent_send_message",
+                "title": "Run subagent_send_message",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "subagent_id": CHILD,
+                    "message": "Check edge cases too."
+                }
+            }),
+        ))
+        .unwrap();
+    let send_item = items(&send)[0];
+    let ItemContent::Tool { input, .. } = &send_item.content else {
+        panic!("expected tool item");
+    };
+    let parsed_input: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(parsed_input["subagent_id"], "tool:muse_spawn_1");
+
+    // 5. Pushed `subagent_result` arrives during the live turn, renders as a
+    //    Report delivery correlated to `tool:muse_spawn_1`, and settles it.
+    let report = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("<subagent_result subagent_id=\"{CHILD}\" task_name=\"verifier\"><summary>Tests green</summary><result>All 42 tests passed.</result></subagent_result>")
+                },
+                "_meta": {
+                    "dev.muse": {
+                        "source": "subagent_result",
+                        "subagent_id": CHILD
+                    }
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&report),
+        [(
+            "tool:muse_spawn_1",
+            "",
+            Some(ToolStatus::Succeeded),
+            Some(false)
+        )]
+    );
+    let delivery = items(&report)
+        .into_iter()
+        .find(|item| matches!(item.content, ItemContent::Delivery { .. }))
+        .expect("subagent_result delivery item");
+    assert_eq!(
+        delivery.content,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            from: "verifier".into(),
+            sender: "tool:muse_spawn_1".into(),
+            summary: "Tests green".into(),
+            body: "All 42 tests passed.".into(),
+        }
+    );
+}
+
+#[test]
+fn muse_subagent_cancel_settles_live_subagent() {
+    let mut acp = adapter(&[], None);
+    acp.profile = &muse::PROFILE;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let _ = acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    let session = acp.session.clone().unwrap();
+    let _turn = prompt(&mut acp, "Spawn and cancel a subagent.");
+
+    let _ = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_spawn_2",
+                "name": "subagent_spawn",
+                "status": "completed",
+                "rawInput": {"task_name": "scout", "objective": "Search repo"},
+                "rawOutput": {"subagent_id": CHILD}
+            }),
+        ))
+        .unwrap();
+    let cancelled = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_cancel_1",
+                "name": "subagent_cancel",
+                "status": "completed",
+                "rawInput": {"subagent_id": CHILD, "reason": "Superseded"}
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&cancelled),
+        [(
+            "tool:muse_spawn_2",
+            "",
+            Some(ToolStatus::Stopped),
+            Some(false)
+        )]
+    );
 }
 
 /// A pending `invoke_subagent`, such as one awaiting the reader's approval,
@@ -12540,4 +12733,140 @@ fn a_restored_antigravity_conversation_keeps_when_it_was_last_active() {
             [None, expected]
         );
     }
+}
+
+#[test]
+fn profile_registry_and_adapter_provider_follow_profile_metadata() {
+    use crate::agent::Provider;
+
+    assert!(profile(Provider::Antigravity).is_some_and(|p| p.provider == Provider::Antigravity));
+    assert!(profile(Provider::Muse).is_some_and(|p| p.provider == Provider::Muse));
+    for non_acp in [Provider::Claude, Provider::Codex, Provider::Omp] {
+        assert!(profile(non_acp).is_none(), "{non_acp:?}");
+    }
+
+    // Adapter::provider returns `profile.provider`, never inferring from `profile.label`.
+    static CUSTOM_MUSE_PROFILE: Profile = Profile {
+        provider: Provider::Muse,
+        label: "Custom ACP Label",
+        acp_program: Some("custom-acp"),
+        ..TEST_PROFILE_INIT
+    };
+    let (_, adapter) = create(&CUSTOM_MUSE_PROFILE, &launch(&[], None)).unwrap();
+    assert_eq!(adapter.provider(), Some(Provider::Muse));
+    assert!(matches!(
+        adapter.provider_metadata(),
+        crate::chat::protocol::ProviderMetadata::Acp { .. }
+    ));
+
+    // Separate ACP binary resolution works through Profile::resolve_program.
+    let mut muse_launch = launch(&[], None);
+    muse_launch.recipe.program = "muse".into();
+    assert_eq!(
+        CUSTOM_MUSE_PROFILE.resolve_program(&muse_launch.recipe),
+        "custom-acp"
+    );
+}
+
+#[test]
+fn set_model_refreshes_dynamically_added_and_removed_effort_config_option() {
+    let (_, mut acp) = create(&TEST_PROFILE, &launch(&[], None)).unwrap();
+    let init = acp.initialize().unwrap();
+    let open = acp
+        .receive(reply(only_write(&init), agy_initialize()))
+        .unwrap();
+    // Session opens on a model with no reasoning configOption (OpenCode shape).
+    let open_reply = json!({
+        "sessionId": "session-dynamic-effort",
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    acp.receive(reply(only_write(&open), open_reply)).unwrap();
+
+    // Switching to GPT-5 with desired effort "high": agent reply dynamically adds `id: "effort"`.
+    let set_model = acp
+        .command(Command::SetModel {
+            model: "openai/gpt-5".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    let model_frame = only_write(&set_model);
+    assert_eq!(model_frame["method"], "session/set_config_option");
+    assert_eq!(model_frame["params"]["configId"], "model");
+    assert_eq!(model_frame["params"]["value"], "openai/gpt-5");
+
+    let with_effort = json!({
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "openai/gpt-5",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "minimal",
+             "options": [
+                 {"value": "minimal", "name": "Minimal"},
+                 {"value": "high", "name": "High"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    let follow = acp.receive(reply(model_frame, with_effort)).unwrap();
+    // Adapter immediately chains `session/set_config_option` targeting the newly-advertised `effort` id.
+    let effort_frame = only_write(&follow);
+    assert_eq!(effort_frame["method"], "session/set_config_option");
+    assert_eq!(effort_frame["params"]["configId"], "effort");
+    assert_eq!(effort_frame["params"]["value"], "high");
+
+    let effort_applied = json!({
+        "configOptions": [
+            {"id": "model", "category": "model", "type": "select", "currentValue": "openai/gpt-5",
+             "options": [
+                 {"value": "opencode/basic", "name": "Basic"},
+                 {"value": "openai/gpt-5", "name": "GPT-5"}
+             ]},
+            {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "high",
+             "options": [
+                 {"value": "minimal", "name": "Minimal"},
+                 {"value": "high", "name": "High"}
+             ]},
+            {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+             "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+        ]
+    });
+    let settled = acp.receive(reply(effort_frame, effort_applied)).unwrap();
+    assert!(settled.events.iter().any(|event| matches!(
+        event,
+        Event::ActiveModel(Some(active)) if active.id == "openai/gpt-5" && active.reasoning.as_deref() == Some("high")
+    )));
+
+    // A subsequent `config_option_update` removing `effort` clears reasoning.
+    let removed = acp
+        .receive(update(
+            "session-dynamic-effort",
+            json!({
+                "sessionUpdate": "config_option_update",
+                "configOptions": [
+                    {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+                     "options": [
+                         {"value": "opencode/basic", "name": "Basic"},
+                         {"value": "openai/gpt-5", "name": "GPT-5"}
+                     ]},
+                    {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                     "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+                ]
+            }),
+        ))
+        .unwrap();
+    assert!(removed.events.iter().any(|event| matches!(
+        event,
+        Event::ActiveModel(Some(active)) if active.id == "opencode/basic" && active.reasoning.is_none()
+    )));
 }

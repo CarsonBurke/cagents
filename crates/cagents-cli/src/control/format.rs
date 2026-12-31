@@ -160,8 +160,7 @@ fn render(headers: &[&str], rows: Vec<Vec<String>>, empty: &str) -> String {
 /// The fewest characters a listed session or agent ID is shown by. Eight
 /// hexadecimal digits keep a prefix unique among the few hundred sessions
 /// and agents one daemon hosts, and the commands that name them, such as
-/// `send`, `transcript` and `agent`, accept a unique prefix. `terminal`
-/// commands take a full ID, so a plain shell's is listed whole.
+/// `send`, `transcript`, `agent` and `terminal`, accept a unique prefix.
 pub(super) const MIN_ABBREVIATION: usize = 8;
 
 /// The shortest prefix length, at least [`MIN_ABBREVIATION`], that tells

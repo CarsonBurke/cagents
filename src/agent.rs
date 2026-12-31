@@ -414,6 +414,22 @@ struct ProviderAdapter {
     /// What cagents knows of a provider whose native chat is the Agent
     /// Client Protocol, for one that serves it.
     acp: Option<Acp>,
+    /// The tab title a native chat starts with before the conversation names itself.
+    chat_title: &'static str,
+    /// What this provider is called where its models are listed.
+    family_label: &'static str,
+    /// Lowercased names and maker aliases a picker or settings search matches.
+    search_aliases: &'static [&'static str],
+    /// CLI arguments for interactive sign-in, if the provider supports one.
+    login_args: Option<&'static [&'static str]>,
+    /// CLI arguments for device-code sign-in when different from [`Self::login_args`].
+    device_login_args: Option<&'static [&'static str]>,
+    /// Environment variable that selects a managed account home, if any.
+    home_variable: Option<&'static str>,
+    /// Case-insensitive environment variable prefixes preserved as provider settings.
+    preserved_env_prefixes: &'static [&'static str],
+    /// Ambient environment variables consulted when resolving a terminal's session root.
+    ambient_root_env_vars: &'static [&'static str],
     #[cfg(feature = "host")]
     forwards_to_native_child: bool,
 }
@@ -426,6 +442,13 @@ struct ProviderAdapter {
 /// these options from it to configure the session it opens.
 #[derive(Debug, Clone, Copy)]
 pub struct Acp {
+    /// Separate executable that serves ACP when it is not the provider's
+    /// terminal executable (for example, `vibe-acp` beside `vibe`). `None`
+    /// means the provider's own executable serves ACP with [`Self::acp_args`].
+    pub acp_program: Option<&'static str>,
+    /// Default arguments that start the ACP server (for example,
+    /// `&["acp", "--disable-telemetry"]` or `&[]` for a dedicated binary).
+    pub acp_args: &'static [&'static str],
     /// The option naming the permission mode, such as agy's `--mode`.
     pub mode_option: &'static str,
     /// The option naming the reasoning effort, such as agy's `--effort`.
@@ -440,6 +463,23 @@ pub struct Acp {
 }
 
 impl Acp {
+    /// The executable basename that serves ACP for `provider`.
+    pub fn server_program(self, provider: Provider) -> &'static str {
+        self.acp_program.unwrap_or_else(|| provider.executable())
+    }
+
+    /// Resolves the executable that runs `provider`'s ACP server for a launch
+    /// recipe whose terminal program is `program`.
+    pub fn resolve_program(
+        self,
+        provider: Provider,
+        program: &str,
+        directory: &Path,
+        path: &str,
+    ) -> String {
+        resolve_acp_program(provider, self.acp_program, program, directory, path)
+    }
+
     /// The cagents name for the agent's mode `mode`.
     pub fn mode_meaning(self, mode: &str) -> &str {
         self.modes
@@ -460,6 +500,44 @@ impl Acp {
     pub fn mode_meanings(self) -> impl Iterator<Item = &'static str> {
         self.modes.iter().map(|(_, meaning)| *meaning)
     }
+}
+
+/// Resolves the ACP server executable for `provider` from a terminal launch's
+/// `program`. When `acp_program` names a separate binary (for example,
+/// `vibe-acp` for `vibe`), an invocation of `provider`'s own executable resolves
+/// to a sibling `acp_program` when present beside an explicit path, or to bare
+/// `acp_program` otherwise. Non-provider paths (such as test fixtures) and
+/// invocations already naming `acp_program` are kept unchanged.
+pub fn resolve_acp_program(
+    provider: Provider,
+    acp_program: Option<&str>,
+    program: &str,
+    directory: &Path,
+    path: &str,
+) -> String {
+    let Some(server_bin) = acp_program else {
+        return provider.subcommand_program(program, directory, path);
+    };
+    let named = Path::new(program);
+    let Some(file_name) = named.file_name().and_then(|name| name.to_str()) else {
+        return program.to_owned();
+    };
+    if file_name == server_bin || !provider.programs().any(|known| known == file_name) {
+        return program.to_owned();
+    }
+    if program.contains('/') {
+        let beside = named.with_file_name(server_bin);
+        let runnable = {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::metadata(directory.join(&beside)).is_ok_and(|metadata| {
+                metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+            })
+        };
+        if runnable {
+            return beside.to_string_lossy().into_owned();
+        }
+    }
+    server_bin.to_owned()
 }
 
 const ADAPTERS: [ProviderAdapter; 5] = [
@@ -587,6 +665,32 @@ impl Provider {
         Self::Muse,
     ];
 
+    /// Every provider in canonical display order (primary providers first,
+    /// Oh My Pi last), shared by accounts reporting and saved-launch pickers.
+    pub const DISPLAY_ORDER: [Self; Self::ALL.len()] = [
+        Self::Claude,
+        Self::Codex,
+        Self::Antigravity,
+        Self::Muse,
+        Self::Omp,
+    ];
+
+    /// Canonical order for the chat draft model picker, which lists Codex
+    /// before Claude while keeping every other provider in [`Self::DISPLAY_ORDER`].
+    pub const MODEL_FAMILY_ORDER: [Self; Self::ALL.len()] = {
+        let mut order = Self::DISPLAY_ORDER;
+        let mut i = 0;
+        while i + 1 < order.len() {
+            if matches!(order[i], Self::Claude) && matches!(order[i + 1], Self::Codex) {
+                order[i] = Self::Codex;
+                order[i + 1] = Self::Claude;
+                break;
+            }
+            i += 1;
+        }
+        order
+    };
+
     pub fn executable(self) -> &'static str {
         self.adapter().executable
     }
@@ -599,13 +703,43 @@ impl Provider {
     /// a bare "Native chat" left the reader unable to tell which agent a tab
     /// was talking to.
     pub fn chat_title(self) -> &'static str {
-        match self {
-            Self::Omp => "OMP chat",
-            Self::Claude => "Claude chat",
-            Self::Codex => "Codex chat",
-            Self::Antigravity => "Antigravity chat",
-            Self::Muse => "Muse chat",
+        self.adapter().chat_title
+    }
+
+    /// What this provider is called where its models are listed.
+    pub fn family_label(self) -> &'static str {
+        self.adapter().family_label
+    }
+
+    /// Lowercased names and maker aliases that match this provider in search.
+    pub fn search_aliases(self) -> &'static [&'static str] {
+        self.adapter().search_aliases
+    }
+
+    /// CLI arguments that run this provider's interactive sign-in, or device-code
+    /// sign-in when `device` is true and the provider offers a separate flow.
+    pub fn login_args(self, device: bool) -> Option<&'static [&'static str]> {
+        let adapter = self.adapter();
+        if device {
+            adapter.device_login_args.or(adapter.login_args)
+        } else {
+            adapter.login_args
         }
+    }
+
+    /// The environment variable this provider's CLI reads its account home from.
+    pub fn home_variable(self) -> Option<&'static str> {
+        self.adapter().home_variable
+    }
+
+    /// Case-insensitive environment variable prefixes preserved for this provider.
+    pub fn preserved_env_prefixes(self) -> &'static [&'static str] {
+        self.adapter().preserved_env_prefixes
+    }
+
+    /// Ambient environment variables consulted when resolving a terminal's session root.
+    pub fn ambient_root_env_vars(self) -> &'static [&'static str] {
+        self.adapter().ambient_root_env_vars
     }
 
     /// A variable that every command a session of this provider runs has, and
@@ -744,8 +878,9 @@ impl Provider {
             // Antigravity's bypass is a switch of its launch, which a spec
             // names by its meaning.
             || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
-            // Claude Code's read-only mode is options of its launch too.
+            // Claude Code's and Muse's read-only modes are options of their launch too.
             || self == Self::Claude && mode == claude::READ_ONLY
+            || self == Self::Muse && mode == muse::READ_ONLY
         {
             return Ok(());
         }
@@ -765,9 +900,14 @@ impl Provider {
         self.adapter().acp
     }
 
+    /// Whether this provider's native chat speaks the Agent Client Protocol.
+    pub fn is_acp(self) -> bool {
+        self.acp().is_some()
+    }
+
     /// Whether this provider's native chat is the Agent Client Protocol.
     pub fn speaks_acp(self) -> bool {
-        self.adapter().acp.is_some()
+        self.is_acp()
     }
 
     /// Why a native conversation with this provider cannot start, for a
@@ -988,13 +1128,9 @@ impl Provider {
                 rest[rest.chars().next()?.len_utf8()..].trim()
             }
             Self::Codex => codex_title_without_status(title).trim(),
-            // Claude exposes names through its PID-scoped inventory. Arbitrary
-            // OSC titles are not an alternative to that authoritative source;
-            // they only label the agent, through `terminal_title`.
-            Self::Claude => return None,
-            // Neither has a title grammar that separates a conversation's
-            // name from the rest of its terminal title.
-            Self::Antigravity | Self::Muse => return None,
+            // Claude exposes names through its PID-scoped inventory, and ACP
+            // providers have no title grammar separating a conversation name.
+            _ => return None,
         };
         let directory = cwd.file_name().and_then(|name| name.to_str());
         // Codex's default title ends in the project name, separated from the
@@ -1566,5 +1702,126 @@ mod tests {
                 postcard::to_allocvec(&provider).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn provider_order_and_capabilities_are_canonical() {
+        assert_eq!(
+            Provider::DISPLAY_ORDER,
+            [
+                Provider::Claude,
+                Provider::Codex,
+                Provider::Antigravity,
+                Provider::Muse,
+                Provider::Omp,
+            ]
+        );
+        assert_eq!(
+            Provider::MODEL_FAMILY_ORDER,
+            [
+                Provider::Codex,
+                Provider::Claude,
+                Provider::Antigravity,
+                Provider::Muse,
+                Provider::Omp,
+            ]
+        );
+        for order in [Provider::DISPLAY_ORDER, Provider::MODEL_FAMILY_ORDER] {
+            let mut sorted = order;
+            sorted.sort();
+            let mut all = Provider::ALL;
+            all.sort();
+            assert_eq!(sorted, all);
+        }
+        for provider in Provider::ALL {
+            assert_eq!(provider.is_acp(), provider.acp().is_some());
+            assert_eq!(provider.is_acp(), provider.speaks_acp());
+            assert!(!provider.family_label().is_empty());
+            assert!(!provider.search_aliases().is_empty());
+        }
+        assert!(Provider::Antigravity.is_acp());
+        assert!(Provider::Muse.is_acp());
+        assert!(!Provider::Claude.is_acp());
+        assert!(!Provider::Codex.is_acp());
+        assert!(!Provider::Omp.is_acp());
+    }
+
+    #[test]
+    fn resolve_acp_program_handles_separate_acp_binaries_and_fixtures() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let tui = dir.path().join("agy");
+        let server = dir.path().join("agy-acp");
+        std::fs::write(&tui, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&tui, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Bare provider executable resolves to the separate ACP server binary.
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                Some("agy-acp"),
+                "agy",
+                dir.path(),
+                ""
+            ),
+            "agy-acp"
+        );
+        // Without a sibling executable beside an explicit TUI path, falls back to bare server name.
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                Some("agy-acp"),
+                tui.to_str().unwrap(),
+                dir.path(),
+                ""
+            ),
+            "agy-acp"
+        );
+        // With a runnable sibling executable beside the explicit TUI path, uses the sibling path.
+        std::fs::write(&server, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                Some("agy-acp"),
+                tui.to_str().unwrap(),
+                dir.path(),
+                ""
+            ),
+            server.to_str().unwrap()
+        );
+        // Already pointing at the ACP binary or a custom test fixture is preserved unchanged.
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                Some("agy-acp"),
+                server.to_str().unwrap(),
+                dir.path(),
+                ""
+            ),
+            server.to_str().unwrap()
+        );
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                Some("agy-acp"),
+                "/opt/fake-acp-agent",
+                dir.path(),
+                ""
+            ),
+            "/opt/fake-acp-agent"
+        );
+        // With `acp_program: None`, delegates to `subcommand_program`.
+        assert_eq!(
+            resolve_acp_program(
+                Provider::Antigravity,
+                None,
+                tui.to_str().unwrap(),
+                dir.path(),
+                ""
+            ),
+            tui.to_str().unwrap()
+        );
     }
 }

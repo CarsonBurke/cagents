@@ -88,6 +88,18 @@ impl Codex {
         }
     }
 
+    /// `turn` failed, and what it failed on says why, so the row that was
+    /// still waiting for the model would only say it a second time.
+    pub(super) fn outage_failed(&mut self, turn: &str, step: &mut Step) {
+        if let Some(outage) = self.outage.take_if(|outage| outage.turn == turn)
+            && outage.reconnecting.is_some()
+        {
+            step.events.push(Event::ItemsRemoved {
+                ids: vec![outage.id],
+            });
+        }
+    }
+
     /// `turn` ended, or with none the whole thread did, so nothing in it is
     /// reconnecting any more, and the model didn't answer.
     pub(super) fn outage_unanswered(&mut self, turn: Option<&str>, step: &mut Step) {

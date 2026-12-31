@@ -40,6 +40,7 @@ impl Claude {
             self.async_input = supports_async_input(version);
             self.side_questions = supports_side_questions(version);
             self.spares_background = spares_background(version);
+            self.moves_commands = waiting_command::moves_commands(version);
         }
         if let Some(models) = data["models"].as_array() {
             self.models = models.iter().filter_map(Model::from_claude).collect();
@@ -1276,7 +1277,7 @@ impl Claude {
                         }
                         let background_settled =
                             if let Some(task) = structured["backgroundTaskId"].as_str() {
-                                self.foreground_tasks.retain(|known| known != task);
+                                self.left_foreground(task);
                                 let settled =
                                     self.background_launch(&tool_id, history, &mut item.content);
                                 if item.content.status() == Some(ToolStatus::Running) {

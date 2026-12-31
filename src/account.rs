@@ -33,6 +33,8 @@ pub mod claude;
 pub mod claude_settings;
 pub mod codex;
 pub mod codex_settings;
+#[cfg(any(feature = "ui", test))]
+pub mod folder;
 pub mod forecasts;
 pub mod history;
 pub mod home;
@@ -248,11 +250,7 @@ fn muse_config(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> 
 
 /// The environment variable a provider's CLI reads its home from.
 pub fn home_variable(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
-        Provider::Codex => Some("CODEX_HOME"),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
-    }
+    provider.home_variable()
 }
 
 /// Whether a provider reports its accounts' usage limits. One that does not
@@ -822,13 +820,7 @@ impl Account {
     pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
-    pub const REPORTED: [Provider; 5] = [
-        Provider::Claude,
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::Muse,
-        Provider::Omp,
-    ];
+    pub const REPORTED: [Provider; Provider::DISPLAY_ORDER.len()] = Provider::DISPLAY_ORDER;
 
     pub fn id(&self) -> AccountId {
         let provider = self.provider.executable();

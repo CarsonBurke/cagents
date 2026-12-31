@@ -537,8 +537,9 @@ pub fn checkout_removed(root: &Path) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Interest {
     /// Its untracked files are on screen, as in a Changes panel: a path the
-    /// index does not track that changes beside tracked ones is reported in
-    /// [`Change::untracked`]. Otherwise watched as [`Self::Active`].
+    /// index does not track that changes beside tracked ones is reported right
+    /// away in [`Change::untracked`] rather than paced at [`UNTRACKED_PACE`].
+    /// Otherwise watched as [`Self::Active`].
     Inspected,
     /// Someone works in it now.
     Active,

@@ -61,7 +61,7 @@ pub enum Operation {
         page: Page,
     },
     /// List issues with optional team, state, assignee, and priority filters.
-    #[command(visible_alias = "list-issues")]
+    #[command(visible_alias = "list-issues", alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,
@@ -161,6 +161,7 @@ pub enum KeyCommand {
     )]
     Set,
     /// Remove the saved key.
+    #[command(alias = "rm")]
     Remove,
 }
 #[derive(Debug, Args)]
@@ -214,6 +215,7 @@ pub fn priority(value: &str) -> Result<u8, String> {
 #[command(defer = true)]
 pub enum TeamCommand {
     /// List teams in the selected workspace.
+    #[command(alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,
@@ -244,6 +246,7 @@ pub enum TeamCommand {
 #[command(defer = true)]
 pub enum ProjectCommand {
     /// List projects in the selected workspace.
+    #[command(alias = "ls")]
     List {
         #[command(flatten)]
         page: Page,
@@ -353,6 +356,7 @@ pub enum LabelCommand {
         labels: Vec<String>,
     },
     /// Remove the named labels from an issue.
+    #[command(alias = "rm")]
     Remove {
         #[command(flatten)]
         target: Target,
@@ -391,6 +395,7 @@ pub enum RelationCommand {
         request_id: Option<uuid::Uuid>,
     },
     /// Remove by the relation UUID shown by issue --full.
+    #[command(alias = "rm")]
     Remove {
         /// The stable resource ID.
         id: uuid::Uuid,

@@ -323,6 +323,14 @@ impl SharedWatchers {
         );
     }
 
+    pub(in crate::host) fn mobile_follows(&self, chat: TerminalId) -> bool {
+        self.inner
+            .lock()
+            .mobile_watchers
+            .values()
+            .any(|watch| watch.topic == MobileWatch::Conversation(chat))
+    }
+
     /// Rearm before taking the snapshot. A change racing that read is either
     /// visible in its result or advances the next snapshot.
     pub(in crate::host) fn mobile_snapshot_started(&self, client: ClientId, topic: MobileWatch) {

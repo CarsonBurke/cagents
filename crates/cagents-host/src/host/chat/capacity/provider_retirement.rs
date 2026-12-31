@@ -12,6 +12,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const IMMEDIATE_REPLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
+/// How long after its latest request an idle Codex stops. Its cache doesn't
+/// matter here: OpenAI keeps it, and a resumed thread sends the same
+/// instructions, history and cache key, so it still reads it.
+const CODEX_IDLE: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(target_os = "macos")]
 static WAKE: std::sync::LazyLock<(Mutex<u64>, Condvar)> =
@@ -114,11 +118,17 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     Ok(())
 }
 
-fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
-    cache_expires_at.map_or_else(
+/// When a provider idle since `finished_at` stops: at `due_at`, where its
+/// latest request says, but never before it finished.
+fn deadline(finished_at: u64, due_at: Option<u64>) -> u64 {
+    due_at.map_or_else(
         || finished_at.saturating_add(UNKNOWN_CACHE_IDLE.as_millis() as u64),
-        |expiry| expiry.max(finished_at),
+        |due_at| due_at.max(finished_at),
     )
+}
+
+fn codex_due_at(requested_at: Option<u64>) -> Option<u64> {
+    requested_at.map(|at| at.saturating_add(CODEX_IDLE.as_millis() as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +241,8 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
-    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// Whether the provider has been idle past its prompt cache, or Codex for
+    /// [`CODEX_IDLE`]. A helper from
     /// another version waits as long as any other: after an update every helper
     /// is one, and stopping them all then would have every chat start its
     /// provider again for its next prompt.
@@ -239,20 +250,19 @@ impl Candidate {
         if self.replace_immediately {
             return true;
         }
-        let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
-            let (activity, context_tokens) = self.handle.prompt_cache();
-            state
-                .services
-                .prompt_cache()
-                .estimate(self.provider, None, activity, context_tokens)
-                .map(|cache| cache.expires_at())
-        } else {
-            None
+        let due_at = match self.provider {
+            Provider::Claude => {
+                let (activity, context_tokens) = self.handle.prompt_cache();
+                state
+                    .services
+                    .prompt_cache()
+                    .estimate(self.provider, None, None, activity, context_tokens)
+                    .map(|cache| cache.expires_at())
+            }
+            Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
+            Provider::Omp | Provider::Antigravity | Provider::Muse => None,
         };
-        now >= deadline(
-            self.finished_at.unwrap_or(observed_idle_at),
-            cache_expires_at,
-        )
+        now >= deadline(self.finished_at.unwrap_or(observed_idle_at), due_at)
     }
 }
 
@@ -847,6 +857,12 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_codex_stops_five_minutes_after_its_latest_request() {
+        assert_eq!(codex_due_at(Some(60_000)), Some(360_000));
+        assert_eq!(codex_due_at(None), None);
+    }
+
+    #[test]
     fn completion_wait_ends_promptly_when_stopped_or_finished() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1135,6 +1151,65 @@ mod tests {
             std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
             "prompt\nprompt\n",
         );
+
+        // The next time this ordinary pane stops, a failed phone start leaves
+        // its watch in place. A window can then resume it without leaving the
+        // stopped record behind.
+        send(successor, "EXIT_NOW").unwrap();
+        agent_execution::tests::eventually(
+            || replacement.is_completed(),
+            "the ordinary pane's agent never ended",
+        );
+        let ended = host.lock().unwrap().chats[&successor].current_session();
+        let phone = 21;
+        let _watcher = host.lock().unwrap().register_client(phone);
+        crate::host::chat::process(
+            &host,
+            phone,
+            ClientRequest::ChatAttach {
+                session: ended.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(
+                phone,
+                crate::terminal_ipc::MobileWatch::Conversation(successor),
+            )
+            .unwrap();
+        let refusal = path.parent().unwrap().join("refuse-start-once");
+        std::fs::write(&refusal, "").unwrap();
+        assert!(
+            agent_execution::resume_ended(
+                &host,
+                successor,
+                ended.launch.session_id.as_deref().unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            !refusal.exists(),
+            "the start must have reached the provider"
+        );
+        assert!(host.watchers().mobile_follows(successor));
+        let ServerResponse::ChatResumePrepared { session } =
+            call(ClientRequest::ChatPrepareResume { source: ended }).unwrap()
+        else {
+            panic!("the window could not prepare the stopped chat");
+        };
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("the window could not reopen the stopped chat");
+        };
+        assert_ne!(session.id, successor);
+        assert!(!host.lock().unwrap().chats.contains_key(&successor));
+        assert!(!host.watchers().mobile_follows(successor));
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
@@ -1637,6 +1712,8 @@ mod tests {
             Some(codex_thread())
         );
         assert_eq!(resumed(), format!("{}\n", codex_thread()));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1850,6 +1927,8 @@ mod tests {
         };
         assert!(!snapshot.exited);
         assert_eq!(snapshot.permission_mode.as_deref(), Some("workspaceWrite"));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2056,6 +2135,8 @@ mod tests {
         assert!(!home.join("fixture-queue-ran.json").exists());
         // The window may end before it has saved its draft.
         assert_eq!(kept_messages(&host, source.id), ["Then update the docs"]);
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2184,6 +2265,7 @@ mod tests {
         }
 
         // No window has shown it when it crashes again with others queued.
+        drop(handle);
         let handle = host.lock().unwrap().chats[&source.id].handle();
         let later = ["Then update the changelog"];
         queue_messages(&handle, root, &later);
@@ -2203,6 +2285,8 @@ mod tests {
                 .count(),
             1
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -3091,6 +3175,9 @@ mod tests {
         assert!(running.is_ready() && running.provider_running());
         assert_ne!(resumed.id, source.id);
         assert!(ended(control.hosted_chat(source.id, false)));
+        // A message that was on its way as it was resumed goes there too.
+        let late = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_eq!(late.id, resumed.id);
         // Asked again, it answers with what already runs.
         let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
         assert_eq!(again.id, resumed.id);
@@ -3104,6 +3191,189 @@ mod tests {
                 "{file}"
             );
         }
+        drop(control);
+        server.join().unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_phone_lists_an_ended_chat_while_a_pane_shows_it_and_resumes_it_by_name() {
+        use crate::{
+            agent_execution::Placement,
+            control::{ControlClient, ControlError},
+            model::{CardId, CardKind, ChannelId},
+            terminal_ipc::MobileWatch,
+            workspace_model::{ModelEdit, views::Pane},
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let project = path.parent().unwrap().join("project");
+        let accepted =
+            agent_execution::submit(&host, &Authority::default(), request.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let exiting = agent_execution::submit(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "EXIT_NOW".into(),
+                idempotency_key: "exit".into(),
+                ..request
+            },
+        )
+        .unwrap();
+        settled(&host, exiting.run.id);
+        agent_execution::tests::eventually(|| handle.is_completed(), "the provider never exited");
+        assert!(!handle.provider_parked());
+
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = Arc::clone(&host);
+        let server =
+            std::thread::spawn(move || crate::host::client::serve_fixture_user(peer, 19, shared));
+        let mut control = ControlClient::from_stream(stream).unwrap();
+        let listed = || {
+            agent_execution::sessions_for_phone(&host, &Authority::default())
+                .unwrap()
+                .into_iter()
+                .find(|member| member.session.id == source.id)
+        };
+
+        // No pane shows it, so it has ended for the phone too.
+        assert_eq!(listed(), None);
+        for resume in [false, true] {
+            assert!(matches!(
+                control.hosted_chat(source.id, resume),
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    ..
+                })
+            ));
+        }
+
+        let channel = ChannelId::new();
+        {
+            let model = agent_execution::registry(&host).unwrap();
+            let mut model = model.lock().unwrap();
+            model
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: project.clone(),
+                    title: "Login".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+            model
+                .apply(&ModelEdit::SeedView {
+                    scope: Placement::Channel(channel),
+                    closed: vec![],
+                    panes: vec![Pane {
+                        id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+                        title: "Worker".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: CardKind::Chat(source.clone()),
+                        scope: Some(project),
+                    }],
+                })
+                .unwrap();
+        }
+        let member = listed().expect("a pane shows the ended chat");
+        assert!(!member.exited, "a message goes on with it: {member:?}");
+        let found = control.hosted_chat(source.id, false).unwrap().unwrap();
+        assert_eq!(found.id, source.id);
+        let watching = 17;
+        let _phone = host.lock().unwrap().register_client(watching);
+        crate::host::chat::process(
+            &host,
+            watching,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(watching, MobileWatch::Conversation(source.id))
+            .expect("an ended chat can be opened on the phone");
+        assert!(
+            handle.is_completed(),
+            "listing and opening a chat must not start its agent"
+        );
+
+        // A stale view of a parked chat cannot authorize a fresh start.
+        assert!(matches!(
+            control.hosted_chat(source.id, true),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            control.restart_hosted_chat(source.id, "unrelated"),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+
+        // The first replacement exits before confirming the conversation.
+        // The watch still names the original chat and can send again.
+        std::fs::write(path.parent().unwrap().join("refuse-start-once"), "").unwrap();
+        let refusal = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::NotAdmitted,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        assert!(listed().is_some_and(|member| !member.exited));
+        assert!(host.watchers().mobile_follows(source.id));
+        assert_eq!(
+            control.hosted_chat(source.id, false).unwrap().unwrap().id,
+            source.id
+        );
+        let resumed = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap()
+            .unwrap()
+            .session;
+        assert_ne!(resumed.id, source.id);
+        assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+        assert!(!host.watchers().mobile_follows(source.id));
+        assert_eq!(listed(), None);
+        assert_eq!(
+            resumed.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        let running = host.lock().unwrap().chats[&resumed.id].handle();
+        assert!(running.is_ready() && running.provider_running());
+        assert_eq!(
+            std::fs::read_to_string(path.parent().unwrap().join("spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
         drop(control);
         server.join().unwrap();
         crate::host::finish_chat_shutdown(&host).unwrap();
@@ -3736,6 +4006,9 @@ mod tests {
             || reopened_after_stop.permission_mode().as_deref() == Some("readOnly"),
             "resumed stopped Codex chat did not keep settings changed while running",
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
+        drop(reopened);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);

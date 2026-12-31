@@ -344,12 +344,13 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
         let Some(root) = provider.session_root(&seed.recipe) else {
             continue;
         };
-        let (root, depth) = match provider {
-            Provider::Claude => (root.join("projects"), 2),
-            Provider::Codex => (root.join("sessions"), 4),
-            Provider::Omp => (root.join("sessions"), 3),
-            // They keep no transcript files this list reads.
-            Provider::Antigravity | Provider::Muse => continue,
+        let (root, depth, file_name) = match provider {
+            Provider::Claude => (root.join("projects"), 2, None),
+            Provider::Codex => (root.join("sessions"), 4, None),
+            Provider::Omp => (root.join("sessions"), 3, None),
+            Provider::Muse => (root.join("sessions"), 5, Some("session.jsonl")),
+            // Other ACP agents keep no transcript files this list reads.
+            _ => continue,
         };
         let root = root.canonicalize().unwrap_or(root);
         if !roots.insert((provider, root.clone())) {
@@ -357,7 +358,7 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
         }
         let mut files = Vec::new();
         let mut budget = ENTRY_LIMIT;
-        collect(&root, depth, &mut budget, cancel, &mut files);
+        collect(&root, depth, file_name, &mut budget, cancel, &mut files);
         for (path, metadata) in files {
             if !paths.insert(path.clone()) {
                 continue;
@@ -382,6 +383,7 @@ pub fn candidates(seeds: &[chat::Launch], cancel: &AtomicBool) -> Vec<Candidate>
 fn collect(
     root: &Path,
     depth: usize,
+    file_name: Option<&str>,
     budget: &mut usize,
     cancel: &AtomicBool,
     files: &mut Vec<(PathBuf, std::fs::Metadata)>,
@@ -403,9 +405,12 @@ fn collect(
         };
         let path = entry.path();
         if kind.is_dir() && path.file_name().is_none_or(|name| name != "subagents") {
-            collect(&path, depth - 1, budget, cancel, files);
+            collect(&path, depth - 1, file_name, budget, cancel, files);
         } else if kind.is_file()
-            && path.extension().is_some_and(|ext| ext == "jsonl")
+            && match file_name {
+                Some(expected) => path.file_name().and_then(|name| name.to_str()) == Some(expected),
+                None => path.extension().is_some_and(|ext| ext == "jsonl"),
+            }
             && let Ok(metadata) = entry.metadata()
         {
             files.push((path, metadata));
@@ -823,7 +828,7 @@ mod tests {
                     json!({"type":"session","id":id,"cwd":root.path()}),
                     json!({"type":"message","message":{"role":"user","content":"Restore me"}}),
                 ],
-                Provider::Antigravity | Provider::Muse => unreachable!("not listed"),
+                _ => unreachable!("not listed"),
             };
             std::fs::write(
                 directory.join(format!("{id}.jsonl")),
@@ -852,6 +857,93 @@ mod tests {
     }
 
     #[test]
+    fn discovers_muse_sessions_under_isolated_xdg_data_home() {
+        let root = tempfile::tempdir().unwrap();
+        let xdg_data = root.path().join("xdg-data");
+        let work = root.path().join("workspace");
+        std::fs::create_dir_all(&work).unwrap();
+        let id = "01a2c8e9-62ed-7d02-8ad3-b8fdcd86f1ff";
+        let account = crate::account::Account::system(Provider::Muse);
+        let mut seed =
+            chat::fresh_session(Provider::Muse, TerminalId::new(), work.clone(), &account).unwrap();
+        seed.launch.recipe.environment.insert(
+            "XDG_DATA_HOME".into(),
+            xdg_data.to_string_lossy().into_owned(),
+        );
+        let session_dir = xdg_data
+            .join("muse")
+            .join("sessions")
+            .join("2026/12/30")
+            .join(id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let records = [
+            json!({
+                "schema_version": 1,
+                "stream": {"kind": "session", "id": id},
+                "record_type": "event",
+                "durability": "durable",
+                "sequence": 7,
+                "recorded_at": 1_798_667_068_100_000i64,
+                "payload_type": "runtime.session.metadata",
+                "payload_schema_version": 1,
+                "payload": {
+                    "kind": "metadata",
+                    "record": {
+                        "workspace_root": work,
+                        "provider_id": "meta",
+                        "model_id": "muse-spark-1.2"
+                    }
+                }
+            }),
+            json!({
+                "schema_version": 1,
+                "stream": {"kind": "session", "id": id},
+                "record_type": "event",
+                "durability": "durable",
+                "sequence": 16,
+                "recorded_at": 1_798_667_068_452_509i64,
+                "payload_type": "session.name.changed",
+                "payload_schema_version": 1,
+                "payload": {"source": "automatic", "new_name": "cool-canis"}
+            }),
+            json!({
+                "schema_version": 1,
+                "stream": {"kind": "session", "id": id},
+                "record_type": "event",
+                "durability": "durable",
+                "sequence": 23,
+                "recorded_at": 1_798_667_068_589_904i64,
+                "payload_type": "runtime.session",
+                "payload_schema_version": 1,
+                "payload": {
+                    "kind": "run",
+                    "run_id": "01a2c8e9-648a-74d2-b3a3-74db90583ff5",
+                    "event": {"kind": "started", "prompt": "Audit Muse permissions"}
+                }
+            }),
+        ];
+        std::fs::write(
+            session_dir.join("session.jsonl"),
+            records
+                .iter()
+                .map(|record| format!("{record}\n"))
+                .collect::<String>(),
+        )
+        .unwrap();
+        // Stray non-session JSONL files are ignored for Muse.
+        std::fs::write(session_dir.join("trace.jsonl"), "{}\n").unwrap();
+
+        let entries = discover(&[seed]);
+        assert_eq!(entries.len(), 1);
+        let (found, resumed_session) = &entries[0];
+        assert_eq!(found.id(), id);
+        assert_eq!(found.title, "Audit Muse permissions");
+        assert_eq!(found.summary.model.as_deref(), Some("muse-spark-1.2"));
+        assert_eq!(resumed_session.launch.session_id.as_deref(), Some(id));
+        assert_eq!(resumed_session.launch.recipe.working_directory, work);
+    }
+
+    #[test]
     fn directory_budget_bounds_empty_trees_and_excludes_child_transcripts() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("subagents")).unwrap();
@@ -864,6 +956,7 @@ mod tests {
         collect(
             root.path(),
             3,
+            None,
             &mut budget,
             &AtomicBool::new(false),
             &mut files,
