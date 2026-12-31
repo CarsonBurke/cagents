@@ -242,9 +242,10 @@ if [ "${1:-}" = paused ]; then
     press 'Open channel Repeat the steps'
     sleep 3
     shot paused-end
-    for _ in 1 2 3; do back -60; done
+    # Far past the messages that its agent left.
+    for _ in $(seq 8); do back -60; done
     shot paused-end-up
-    for _ in 1 2 3 4; do back 60; done
+    for _ in $(seq 10); do back 60; done
     shot paused-end-down
     exit
 fi
