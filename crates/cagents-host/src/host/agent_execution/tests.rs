@@ -44,7 +44,7 @@ use std::{os::unix::fs::PermissionsExt, path::Path};
 // Environment isolation also proves the service does not depend on any user's
 // account, project, provider installation, or running daemon.
 pub(in crate::host) fn isolated(name: &str) -> Option<tempfile::TempDir> {
-    isolated_child(name, false, false)
+    isolated_child(name, false, false, false)
 }
 
 /// The console CLI [`isolated_with_console_cli`] names, which prints nothing
@@ -85,17 +85,48 @@ exec /usr/bin/python3 -I "{}" "$@" 2>>"$CAGENTS_TOOL_ROWS_FIXTURE_ROOT/codex.std
 /// Give Linux census fixtures a real procfs containing only their own processes.
 /// Other platforms use the ordinary private fixture environment.
 pub(in crate::host) fn isolated_with_private_linux_proc(name: &str) -> Option<tempfile::TempDir> {
-    isolated_child(name, cfg!(target_os = "linux"), false)
+    isolated_child(name, cfg!(target_os = "linux"), false, false)
 }
 
 /// Also points the matched console CLI at `console/cagents` in the fixture
 /// root, which the test installs. Other fixtures keep the real lookup, which
 /// finds no CLI beside the test executable.
 pub(in crate::host) fn isolated_with_console_cli(name: &str) -> Option<tempfile::TempDir> {
-    isolated_child(name, false, true)
+    isolated_child(name, false, true, false)
 }
 
-fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<tempfile::TempDir> {
+/// Finds programs only in the fixture's own folders, before and after it asks
+/// the person's shell. A test that takes its provider away from there needs
+/// this: otherwise the person's own could start, with their sign-in.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn isolated_with_own_programs(name: &str) -> Option<tempfile::TempDir> {
+    isolated_child(name, false, false, true)
+}
+
+/// Has every shell started in the fixture `root` set `PATH` to `folders`
+/// there, whatever this computer's own startup files put in it.
+#[cfg(target_os = "linux")]
+pub(in crate::host) fn set_shell_path(root: &Path, folders: &[&str]) {
+    let folders: Vec<_> = folders
+        .iter()
+        .map(|folder| root.join(folder).to_str().unwrap().to_owned())
+        .collect();
+    let fish = root.join("config/fish");
+    std::fs::create_dir_all(&fish).unwrap();
+    let line = format!("set -gx PATH {}\n", folders.join(" "));
+    std::fs::write(fish.join("config.fish"), line).unwrap();
+    let line = format!("export PATH={}\n", folders.join(":"));
+    for profile in [".profile", ".bash_profile", ".bashrc", ".zshrc"] {
+        std::fs::write(root.join("home").join(profile), &line).unwrap();
+    }
+}
+
+fn isolated_child(
+    name: &str,
+    private_proc: bool,
+    console_cli: bool,
+    own_programs: bool,
+) -> Option<tempfile::TempDir> {
     const OUTER_PID_NAMESPACE: &str = "CAGENTS_EXECUTION_OUTER_PID_NAMESPACE";
     const CHILD: &str = "CAGENTS_EXECUTION_SERVICE_TEST";
     const INHERITED_SCOPE: &str = "CAGENTS_EXECUTION_TEST_AUTHORITY_PRESENCE";
@@ -212,9 +243,24 @@ fn isolated_child(name: &str, private_proc: bool, console_cli: bool) -> Option<t
         .env("TMPDIR", root.join("tmp"))
         .env(
             "PATH",
-            format!("{}:/usr/bin:/bin", root.join("bin").display()),
+            if own_programs {
+                format!("{0}/bin:{0}/tools", root.display())
+            } else {
+                format!("{}:/usr/bin:/bin", root.join("bin").display())
+            },
         )
         .timeout(std::time::Duration::from_secs(120));
+    #[cfg(target_os = "linux")]
+    if own_programs {
+        let tools = root.join("tools");
+        std::fs::create_dir(&tools).unwrap();
+        // What the fixture's launcher and the daemon need of the computer's.
+        for name in ["dirname", "git", "env", "sh"] {
+            let system = Path::new("/usr/bin").join(name);
+            std::os::unix::fs::symlink(system, tools.join(name)).unwrap();
+        }
+        set_shell_path(root, &["bin", "tools"]);
+    }
     let output = fixture_test::run(&command);
     print!("{}", String::from_utf8_lossy(&output.stdout));
     eprint!("{}", String::from_utf8_lossy(&output.stderr));

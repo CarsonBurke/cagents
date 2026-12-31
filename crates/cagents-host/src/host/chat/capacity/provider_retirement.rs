@@ -2435,7 +2435,7 @@ mod tests {
             host::chat::{CrashResume, lost_codex_owner_close_tests::CodexProcess},
         };
 
-        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_codex_chat_that_ended_before_its_daemon_was_replaced_continues_when_asked").is_some() {
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_that_ended_before_its_daemon_was_replaced_continues_when_asked").is_some() {
             return;
         }
         let (host, request, path) = fixture();
@@ -2486,7 +2486,7 @@ mod tests {
     fn a_codex_chat_whose_helper_cannot_be_reached_waits_until_that_has_ended() {
         use crate::daemon::holder_registry::{self as registry, Kind, Process};
 
-        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_codex_chat_whose_helper_cannot_be_reached_waits_until_that_has_ended").is_some() {
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_whose_helper_cannot_be_reached_waits_until_that_has_ended").is_some() {
             return;
         }
         let (host, request, path) = fixture();
@@ -2562,28 +2562,29 @@ mod tests {
         drop((broker, host_lease));
     }
 
-    /// Moves Codex to a folder that only the person's shell knows of, as a
-    /// version manager does with an update.
+    /// Moves Codex to a folder that only the shell knows of, as a version
+    /// manager does with an update. The test runs with its own programs only.
     #[cfg(target_os = "linux")]
     fn move_codex(root: &std::path::Path) -> std::path::PathBuf {
-        let folder = root.join("next-version");
-        std::fs::create_dir(&folder).unwrap();
-        let moved = folder.join("codex");
+        use crate::account::probe::find_executable;
+
+        let moved = root.join("next-version/codex");
+        std::fs::create_dir(moved.parent().unwrap()).unwrap();
         std::fs::rename(root.join("bin/codex"), &moved).unwrap();
-        let home = root.join("home");
-        let config = std::env::var_os("XDG_CONFIG_HOME")
-            .map_or_else(|| home.join(".config"), std::path::PathBuf::from);
-        std::fs::create_dir_all(config.join("fish")).unwrap();
-        let folder = folder.display();
-        std::fs::write(
-            config.join("fish/config.fish"),
-            format!("set -gx PATH $PATH {folder}\n"),
-        )
-        .unwrap();
-        for profile in [".profile", ".bash_profile", ".bashrc", ".zshrc"] {
-            let line = format!("export PATH=\"$PATH:{folder}\"\n");
-            std::fs::write(home.join(profile), line).unwrap();
+        agent_execution::tests::set_shell_path(root, &["bin", "tools", "next-version"]);
+        let own = std::env::var_os("PATH").unwrap();
+        let shell = crate::host::chat::daemon_shell_search_path(None, true).unwrap();
+        for folder in std::env::split_paths(&own).chain(std::env::split_paths(&shell)) {
+            assert!(
+                folder.starts_with(root),
+                "a Codex outside the fixture could start: {folder:?}"
+            );
         }
+        assert_eq!(find_executable("codex", Some(own.as_os_str())), None);
+        assert_eq!(
+            find_executable("codex", Some(shell.as_os_str())),
+            Some(moved.clone())
+        );
         moved
     }
 
@@ -2628,7 +2629,7 @@ mod tests {
         };
         const GATEWAY: (&str, &str) = ("OPENAI_BASE_URL", "https://example.invalid");
 
-        if agent_execution::tests::isolated("host::chat::capacity::provider_retirement::tests::a_codex_chat_without_an_agent_that_was_killed_continues_from_its_pane").is_some() {
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_without_an_agent_that_was_killed_continues_from_its_pane").is_some() {
             return;
         }
         let (host, request, path) = fixture();
@@ -2637,6 +2638,14 @@ mod tests {
         let root = path.parent().unwrap();
         let home = root.join("home/.codex");
         install_idle_codex(root);
+        let turns = home.join("fixture-turn-audit.json");
+        std::fs::write(&turns, "[]").unwrap();
+        let turns = || {
+            let turns = std::fs::read_to_string(&turns).unwrap();
+            serde_json::from_str::<Vec<serde_json::Value>>(&turns)
+                .unwrap()
+                .len()
+        };
         host.lock().unwrap().register_client(SavedWindow::CLIENT);
         let Destination::New(spec) = request.destination else {
             unreachable!();
@@ -2713,6 +2722,7 @@ mod tests {
             "the first turn did not finish",
         );
         long_turn(&handle, root);
+        assert_eq!(turns(), 2);
         let source = current();
         // The window saves what it is attached to.
         let view = registry
@@ -2763,6 +2773,7 @@ mod tests {
         };
         let successor = window.assert_continues_when_asked();
         assert_says_interrupted(&successor);
+        assert_eq!(turns(), 2, "the unfinished work was sent again");
         let settings = successor.recovery_environment();
         assert_eq!(settings.get(name).map(String::as_str), Some(value));
         crate::host::finish_chat_shutdown(&host).unwrap();
@@ -2778,7 +2789,7 @@ mod tests {
         let network = meanwhile == Meanwhile::ProjectWithNetworkOff;
         let turn_off = network || meanwhile == Meanwhile::ProjectOff;
         let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
-        if agent_execution::tests::isolated(&exact).is_some() {
+        if agent_execution::tests::isolated_with_own_programs(&exact).is_some() {
             return;
         }
         let (mut host, request, path) = fixture();
@@ -2962,6 +2973,7 @@ mod tests {
                 host::chat::codex_reconnect::CONFIRMING,
                 upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
             };
+            move_codex(root);
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,

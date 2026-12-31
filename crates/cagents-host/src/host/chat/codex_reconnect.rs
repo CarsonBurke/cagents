@@ -483,11 +483,11 @@ impl Reconnect {
     }
 
     /// Whether its next server looks up the shell's PATH again, as any other
-    /// start does: Codex can have moved since it ended. A parked one has to
-    /// find the settings it recorded.
+    /// start does: Codex can have moved since it stopped. The settings a parked
+    /// one recorded leave that lookup out.
     #[cfg(target_os = "linux")]
     pub(super) fn refreshes_path(&self) -> bool {
-        matches!(self.stopped, Some(Stopped::Ended))
+        self.stopped.is_some()
     }
 
     pub(super) fn parked_previous(&self) -> Option<&Session> {
