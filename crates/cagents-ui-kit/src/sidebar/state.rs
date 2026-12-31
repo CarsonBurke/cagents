@@ -2998,7 +2998,6 @@ impl SidebarState {
                 innermost,
                 ..
             } => {
-                self.worktree_view.change_pages.remove(scope);
                 let collapsed = self
                     .worktree_view
                     .collapsed_change_directories
@@ -3116,9 +3115,6 @@ impl SidebarState {
                     }
                     _ => {}
                 }
-            }
-            SidebarAction::ChangePage { scope, page, .. } => {
-                self.worktree_view.change_pages.insert(*scope, *page);
             }
             SidebarAction::ClearPickedChanges { key } => {
                 self.change_selection

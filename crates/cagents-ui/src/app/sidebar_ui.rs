@@ -367,7 +367,6 @@ impl Cagents {
                 | SidebarAction::ToggleSection { key, .. }
                 | SidebarAction::SetChangeListMode { key, .. }
                 | SidebarAction::ToggleChangeDirectory { key, .. }
-                | SidebarAction::ChangePage { key, .. }
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
@@ -952,7 +951,6 @@ impl Cagents {
             | SidebarAction::SetChangesTab { .. }
             | SidebarAction::ToggleSourceControlPanel { .. }
             | SidebarAction::SetChangeListMode { .. }
-            | SidebarAction::ChangePage { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::SelectChanges { .. }
             | SidebarAction::ClearPickedChanges { .. }

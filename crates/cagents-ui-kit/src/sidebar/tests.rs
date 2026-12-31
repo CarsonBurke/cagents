@@ -8024,6 +8024,12 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
         bounds: cosmic::iced::Rectangle,
         state: &mut dyn std::any::Any,
     ) {
+        if let Some(lookup) = state.downcast_mut::<crate::interaction::RowLookup>() {
+            if let Some(target) = self.target {
+                lookup.wanted.push(target);
+            }
+            return;
+        }
         if let (Some(mark), Some((view, offset))) = (
             state.downcast_ref::<crate::interaction::RowMark>(),
             self.view,
@@ -19936,19 +19942,19 @@ fn ignored_files_and_folders_are_muted_without_affecting_change_review() {
 }
 
 #[test]
-fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
+fn change_list_reaches_every_file_without_paging_and_bulk_commands_cover_the_entire_group() {
     let paths: Vec<_> = (0..501)
         .map(|index| repo_path(&format!("file-{index:04}.rs")))
         .collect();
     let tree = file_rows(&paths);
-    let mut visited = Vec::new();
-    for page in 0..3 {
-        let (rows, total) = change_row_page(&tree, None, true, page);
-        assert_eq!(total, 501);
-        assert!(rows.len() <= MAX_VISIBLE_CHANGE_ROWS);
-        visited.extend(rows.into_iter().map(|row| row.path.clone()));
-    }
-    assert_eq!(visited, paths);
+    let (rows, total) = visible_change_rows(&tree, None, true);
+    assert_eq!(total, 501);
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>(),
+        paths
+    );
     let mut source = source_control();
     let group = ChangeGroup::new(
         source.key.worktree_id,
@@ -19979,6 +19985,136 @@ fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
     };
     assert_eq!(selection.len(), 501);
     assert_eq!(selection.last().unwrap().path, paths[500]);
+
+    // Virtualized rendering mounts only the visible viewport slice and shows
+    // no pager controls even when a group holds far more than 200 changes.
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    let body = git_inspector_panel(&model, &state, false).body;
+    let names = accessible_names(&renderer, body);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
+        "virtualized changes must not show a pager: {names:?}"
+    );
+    let file_buttons = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("file-"))
+        .count();
+    assert!(
+        file_buttons > 10 && file_buttons < 120,
+        "expected only visible + overscan change rows built, got {file_buttons}"
+    );
+}
+
+#[test]
+fn large_40k_change_group_virtualizes_and_focuses_last_file() {
+    use cosmic::iced::{
+        advanced::widget::operation::Outcome,
+        futures::{FutureExt, StreamExt},
+    };
+
+    let count = 40_000usize;
+    let prefix = "some/deeply/nested/directory/structure/for/a/realistic/monorepo/package";
+    let mut source = source_control();
+    let changes: Vec<ChangeRow> = (0..count)
+        .map(|index| {
+            let path = repo_path(&format!("{prefix}/module_file_number_{index}.ts"));
+            ChangeRow::new(
+                source.key.worktree_id,
+                &changed(path, ChangeArea::Unstaged, ChangeKind::Modified, None),
+            )
+        })
+        .collect();
+    source.groups = vec![ChangeGroup::new(
+        source.key.worktree_id,
+        ChangeArea::Unstaged,
+        changes,
+    )];
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+
+    let renderer = headless_renderer();
+    let panel = Id::new("inspector-40k");
+    let mut element: Element<'_, SidebarAction> =
+        widget::scrollable(git_inspector_panel(&model, &state, false).body)
+            .id(panel.clone())
+            .height(300.0)
+            .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(380.0, 300.0)),
+    );
+    // The scrollable content carries the full 40k-row height while mounting
+    // only a screenful of widgets.
+    let content_height = node.children()[0].size().height;
+    assert!(
+        content_height > count as f32 * PANEL_ROW_HEIGHT,
+        "content height must span all 40k rows: {content_height}"
+    );
+    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    let mounted_files = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("module_file_number_"))
+        .count();
+    assert!(
+        mounted_files > 10 && mounted_files < 120,
+        "40k-change group must only mount visible + overscan rows, got {mounted_files}"
+    );
+
+    // Jumping to file #39,999 locates the unmounted row through RowLookup and
+    // scrolls it into view.
+    let last_path = repo_path(&format!("{prefix}/module_file_number_{}.ts", count - 1));
+    let task: cosmic::iced::Task<()> = focus_review_row(
+        panel.clone(),
+        &main_key(),
+        &ReviewScope::Changes(ChangeArea::Unstaged),
+        &last_path,
+    );
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) = actions.next().now_or_never()
+    else {
+        panic!("focus_review_row must emit a widget operation");
+    };
+    loop {
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, walk.as_mut());
+        match walk.finish() {
+            Outcome::Chain(next) => walk = next,
+            _ => break,
+        }
+    }
+    let mut found = MarkedControls::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+    let focused = found
+        .focused
+        .map(|index| found.controls[index])
+        .expect("unmounted row 39,999 must become focused");
+    assert_eq!(focused.mark.kind, crate::interaction::RowKind::Item);
+    assert_eq!(
+        focused.mark,
+        change_row_mark(
+            &main_key(),
+            PanelSection::Unstaged,
+            crate::interaction::RowKind::Item,
+            &last_path,
+        )
+    );
 }
 
 #[test]
