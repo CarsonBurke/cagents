@@ -272,6 +272,48 @@ impl Store {
         tx.commit().map_err(failed)
     }
 
+    /// Marks conversations cagents ran and returns those already present in the
+    /// store (whether newly marked or previously marked), so callers need not
+    /// re-send them on later sweeps while still retrying sessions whose
+    /// transcripts have not yet been indexed.
+    pub fn mark_hosted<'a>(
+        &mut self,
+        sessions: impl IntoIterator<Item = (Provider, &'a str)>,
+    ) -> Result<Vec<(Provider, String)>, String> {
+        self.flush()?;
+        let tx = self.db.transaction().map_err(failed)?;
+        let mut confirmed = Vec::new();
+        for (provider, session) in sessions {
+            let existing: Option<bool> = tx
+                .prepare_cached(
+                    "SELECT hosted FROM conversations WHERE provider = ?1 AND session = ?2",
+                )
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(params![provider.executable(), session], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(failed)?;
+            match existing {
+                Some(true) => confirmed.push((provider, session.to_owned())),
+                Some(false) => {
+                    tx.prepare_cached(
+                        "UPDATE conversations SET hosted = 1
+                         WHERE provider = ?1 AND session = ?2 AND hosted = 0",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![provider.executable(), session])
+                    })
+                    .map_err(failed)?;
+                    confirmed.push((provider, session.to_owned()));
+                }
+                None => {}
+            }
+        }
+        tx.commit().map_err(failed)?;
+        Ok(confirmed)
+    }
+
     /// Takes the totals a live conversation reports at the end of a turn.
     ///
     /// The part of its cost that is new since the last ones covers the
