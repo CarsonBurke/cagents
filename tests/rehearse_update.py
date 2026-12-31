@@ -251,6 +251,30 @@ else:sys.exit(2)
                 self.assertIn("matching root marker", result.stderr)
                 self.assertTrue(self.root.exists())
 
+    @unittest.skipIf(sys.platform == "darwin", "only Linux has a runtime directory in memory")
+    def test_a_runtime_directory_that_another_root_has_taken_is_left_alone(self):
+        runtime = Path("/dev/shm", f"{self.root.name}-rt")
+        self.addCleanup(shutil.rmtree, runtime, True)
+        self.assertEqual(self.call("init", "--runtime-in-memory").returncode, 0)
+        shutil.rmtree(runtime)  # by a reboot
+        runtime.mkdir(mode=0o700)
+        (runtime / ".rehearse-update").write_text(f"/tmp/{self.root.name}\n")
+        for option in ((), ("--runtime-in-memory",)):
+            refused = self.call("init", *option)
+            self.assertEqual(refused.returncode, 2, refused.stderr)
+            self.assertIn("another root has taken", refused.stderr)
+        require_user_manager(self)
+        theirs = subprocess.Popen(["sleep", HELPER_LIFETIME], env={"XDG_RUNTIME_DIR": str(runtime)})
+        self.addCleanup(theirs.wait)
+        self.addCleanup(theirs.kill)
+        result = self.call("cleanup")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIsNone(theirs.poll())
+        self.assertTrue((runtime / ".rehearse-update").exists())
+        self.assertFalse(self.root.exists())
+        self.root.mkdir()  # for the test's own cleanup
+
+    @unittest.skipIf(sys.platform == "darwin", "only Linux has a runtime directory in memory")
     def test_a_runtime_directory_in_memory_is_private_and_goes_with_its_root(self):
         runtime = Path("/dev/shm", f"{self.root.name}-rt")
         self.addCleanup(shutil.rmtree, runtime, True)
