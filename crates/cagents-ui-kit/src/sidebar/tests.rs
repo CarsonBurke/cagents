@@ -27359,7 +27359,15 @@ fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
         true,
         1,
     );
-    let picked_row = SelectionRow::Channel(channel.id);
+    let picked_channel = SelectionRow::Channel(channel.id);
+    // A merged one, whose row offers to delete it.
+    let project = project();
+    let mut merged = worktree(3, "fix", false);
+    let mut pr = project.pull_requests[0].clone();
+    pr.state = Some(WorktreePullRequestState::Merged);
+    merged.set_pull_request(pr);
+    let picked_worktree = SelectionRow::Worktree(project.id, merged.id);
+    let delete_worktree = worktree_row_id("worktree.delete", project.id, merged.id);
     for (look, theme) in [
         ("dark", cosmic::Theme::dark()),
         ("light", cosmic::Theme::light()),
@@ -27382,16 +27390,18 @@ fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
             channel.selected = selected;
             for picked in [false, true] {
                 let mut state = SidebarState::default();
-                if picked {
-                    state.apply(&SidebarAction::SelectRows {
-                        row: picked_row,
-                        intent: SelectionIntent::Toggle,
-                    });
+                for row in [picked_channel, picked_worktree] {
+                    if picked {
+                        state.apply(&SidebarAction::SelectRows {
+                            row,
+                            intent: SelectionIntent::Toggle,
+                        });
+                    }
                 }
                 assert_eq!(state.nav.channel_offers(channel.id).picked, picked);
                 for on in states(&channel.open_id, &channel.delete_id) {
                     let row = channel_view(
-                        &project(),
+                        &project,
                         &channel,
                         Listing::Live,
                         channel.attention,
@@ -27401,10 +27411,38 @@ fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
                         "",
                         state.nav.channel_offers(channel.id),
                     );
-                    let row = RowInteraction::selectable(row, picked_row, &state.nav, true);
+                    let row = RowInteraction::selectable(row, picked_channel, &state.nav, true);
                     same(
                         row_and_ground(row, &channel.delete_id, &on, &theme),
                         &format!("channel, {look}, selected {selected}, picked {picked}, {on:?}"),
+                    );
+                }
+
+                let row_state = state.nav.worktree_row_state(project.id, merged.id);
+                assert_eq!(row_state.picked, picked);
+                let open = selection_row_focus_id(picked_worktree);
+                for on in states(&open, &delete_worktree) {
+                    let row = worktree_view(
+                        &project,
+                        &merged,
+                        false,
+                        selected.then_some(SidebarSelection::Worktree {
+                            project_id: project.id,
+                            worktree_id: merged.id,
+                        }),
+                        false,
+                        GitHubOffer::Ready,
+                        ProjectMenus::default(),
+                        row_state.clone(),
+                        false,
+                        Some(1),
+                        "",
+                        true,
+                    );
+                    let row = RowInteraction::selectable(row, picked_worktree, &state.nav, true);
+                    same(
+                        row_and_ground(row, &delete_worktree, &on, &theme),
+                        &format!("worktree, {look}, selected {selected}, picked {picked}, {on:?}"),
                     );
                 }
             }
