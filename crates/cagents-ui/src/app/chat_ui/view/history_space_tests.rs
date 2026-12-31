@@ -86,6 +86,20 @@ impl Conversation {
         conversation
     }
 
+    /// The provider added earlier items to the cache without moving this window.
+    fn read_ahead(&mut self) {
+        let mut older: Vec<_> = (0..100)
+            .map(|n| chat::Item {
+                id: format!("older{n}"),
+                ..ran_command(n)
+            })
+            .collect();
+        older.append(&mut self.items);
+        self.items = older;
+        self.start += 100;
+        self.show();
+    }
+
     /// Publishes the window as it is.
     fn show(&mut self) {
         let (start, end) = (self.start, self.start + WINDOW);
@@ -623,6 +637,64 @@ fn home_stops_after_two_lost_pages() {
         assert!(chat.asking());
         chat.pump();
         assert_eq!(chat.start, 0);
+    }
+}
+
+/// A short window has no automatic fill. Losing the page the wheel or
+/// Retry asked for must still leave a way to read on.
+#[test]
+fn a_short_window_watches_the_page_the_reader_asked_for() {
+    for end in ENDS {
+        let mut chat = Conversation::folded(64);
+        chat.start -= WINDOW;
+        chat.show();
+        chat.reader.runtime_mut().history_space = Default::default();
+        let height = chat.reader.frame().read().viewport.height;
+        chat.look_at(end, height * 0.5);
+        let scroll = chat.reader.runtime().parent_scroll();
+        assert!(scroll.loaded() < height && scroll.shows_space(end));
+        chat.time_passes();
+        assert!(!chat.asking() && !chat.offers_retry(), "{}", chat.state());
+        chat.wheel(if end == Page::Earlier { 48.0 } else { -48.0 });
+        for attempt in 0..2 {
+            assert!(chat.asking(), "{end:?} {attempt}: {}", chat.state());
+            assert_eq!(chat.reader.runtime().parent_scroll().unfilled(), None);
+            if attempt == 0 {
+                // The answer can come while a newer layout is still due.
+                chat.items.push(ran_command(chat.items.len()));
+                chat.show();
+            }
+            chat.settle(Ok(()));
+            chat.step();
+            assert!(!chat.offers_retry());
+            if attempt == 1 {
+                // Even new cached history is no answer to Retry until
+                // its rows actually enter the window.
+                chat.read_ahead();
+                chat.step();
+            }
+            chat.time_passes();
+            chat.step();
+            assert!(
+                chat.offers_retry() && !chat.asking(),
+                "{end:?} {attempt}: {}",
+                chat.state()
+            );
+            assert_eq!(chat.reader.runtime().page_failure().unwrap().page, end);
+            chat.press_notice();
+        }
+        let start = chat.start;
+        chat.pump();
+        assert!(!chat.offers_retry() && !chat.asking(), "{}", chat.state());
+        assert!(if end == Page::Earlier {
+            chat.start < start
+        } else {
+            chat.start > start
+        });
+        // The two lost requests do not make another window's next move ours.
+        chat.start = 0;
+        chat.show();
+        assert!(chat.reader.runtime().window_taken(), "{}", chat.state());
     }
 }
 
@@ -1205,16 +1277,7 @@ impl Conversation {
 fn older_messages_read_ahead_are_not_the_page_asked_for() {
     let mut chat = Conversation::asking_for_earlier();
     chat.settle(Ok(()));
-    let mut older: Vec<_> = (0..100)
-        .map(|n| chat::Item {
-            id: format!("older{n}"),
-            ..ran_command(n)
-        })
-        .collect();
-    older.append(&mut chat.items);
-    chat.items = older;
-    chat.start += 100;
-    chat.show();
+    chat.read_ahead();
     chat.start -= WINDOW / 2;
     chat.show();
     assert!(!chat.reader.runtime().window_taken(), "{}", chat.state());
