@@ -52,6 +52,11 @@ const MENU_WIDTH: f32 = 280.0;
 /// Room for the title of most pull requests, which is what tells them apart.
 const REVIEWS_WIDTH: f32 = 440.0;
 
+/// The least from the middle of a row's icon to that of its checkbox, which is
+/// as large as a row's icon, for a gap between them.
+const CHECK_BELOW_ICON: f32 =
+    (design::LEADING_ICON_SIZE + design::ROW_ICON_SIZE) as f32 / 2.0 + 1.0;
+
 /// The least a row is tall, which holds its lines at the default text size.
 const ROW_MIN_HEIGHT: f32 = 48.0;
 const ROW_TOP: f32 = 5.0;
@@ -68,10 +73,11 @@ fn title_center() -> f32 {
     ROW_TOP + design::line_body() / 2.0
 }
 
-/// From a row's top to the middle of the first line about it, where the
-/// checkbox is.
-fn about_center() -> f32 {
-    ROW_TOP + design::line_body() + space::XXS + design::line_caption() / 2.0
+/// From a row's top to the middle of its checkbox: that of the first line about
+/// it, or a little lower where small text would have it touch the icon.
+fn check_center() -> f32 {
+    let about = ROW_TOP + design::line_body() + space::XXS + design::line_caption() / 2.0;
+    about.max(title_center() + CHECK_BELOW_ICON)
 }
 
 /// The line that names a project over its rows.
@@ -906,7 +912,7 @@ impl<'a> View<'a> {
         let button = widget::button::custom(
             widget::row::with_children(vec![
                 row_mark(selected, format!("Select {}", row.title))
-                    .beneath(entry.glyph(), title_center(), about_center())
+                    .beneath(entry.glyph(), title_center(), check_center())
                     .region(&hover)
                     .shown(!state.selection.is_empty())
                     .width(MARK_WIDTH)
