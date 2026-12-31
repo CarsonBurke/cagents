@@ -352,12 +352,8 @@ fn a_chat_whose_account_was_removed_goes_on_with_its_next_message() {
     assert!(!chat.asks());
     let runtime = chat_runtime(&chat.app, chat.card);
     assert_eq!(runtime.error, None);
-    let shown = chat
-        .app
-        .composer_accounts(runtime)
-        .and_then(|accounts| accounts.choices.into_iter().find(|choice| choice.selected))
-        .map(|choice| choice.id.clone());
-    assert_eq!(shown.as_ref(), Some(&chat.system));
+    let next = runtime.next_account.as_ref().expect("somewhere to go");
+    assert_eq!(next.account.id(), chat.system);
     assert!(
         !chat.app.chat_account_move_pending(chat.card),
         "it stays as it is until then"
@@ -371,8 +367,8 @@ fn a_chat_whose_account_was_removed_goes_on_with_its_next_message() {
     assert_eq!(moved.launch.session_id, chat.source.launch.session_id);
     assert_eq!(
         Hold::recorded(&moved.launch.recipe),
-        Some(Hold::Preferred),
-        "nobody picked this account"
+        Some(Hold::Pinned),
+        "a chat that someone keeps on one account stays that way"
     );
     let task = chat.app.update(Message::ChatUi(Action::Ready(
         attempt,

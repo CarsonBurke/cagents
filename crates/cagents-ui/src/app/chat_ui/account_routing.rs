@@ -2676,8 +2676,7 @@ impl Cagents {
         use account::routing::Hold;
         if chosen {
             Hold::Pinned.record(&mut replacement.launch.recipe);
-        } else if submit.is_none() || Hold::recorded(&replacement.launch.recipe).is_none() {
-            // What held it to a removed account went with that.
+        } else if Hold::recorded(&replacement.launch.recipe).is_none() {
             // A conversation from before cagents kept how firmly it holds to
             // its account was free to move because it was on the default. It
             // is no longer, so from here on it says so itself.

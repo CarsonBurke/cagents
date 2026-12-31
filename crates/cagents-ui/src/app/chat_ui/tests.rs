@@ -36066,6 +36066,8 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
 #[test]
 fn a_chat_whose_account_was_removed_can_still_be_read() {
     let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    // No pane is on screen until the window has a size.
+    drop(app.workspace.resize_viewport(1_600.0));
     let session = chat_runtime(&app, card).session.clone();
     app.chat_forget(card);
     app.cards.insert(card, CardRuntime::Loading);

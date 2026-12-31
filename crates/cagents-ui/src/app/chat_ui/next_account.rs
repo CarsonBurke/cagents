@@ -29,11 +29,10 @@ impl NextAccount {
         bind_chat_account(&mut session.launch.recipe, &account)
             .map_err(|error| format!("Couldn’t move this chat to that account. {error}"))?;
         if chosen {
-            Hold::Pinned
-        } else {
-            Hold::Preferred
+            Hold::Pinned.record(&mut session.launch.recipe);
+        } else if Hold::recorded(&session.launch.recipe).is_none() {
+            Hold::Preferred.record(&mut session.launch.recipe);
         }
-        .record(&mut session.launch.recipe);
         if !chat::is_account_recovery(&runtime.session, &session) {
             return Err(
                 "This chat can’t move to that account while keeping its launch settings.".into(),
