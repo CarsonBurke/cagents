@@ -611,7 +611,7 @@ fn a_command_form_asks_for_the_models_of_each_agent() {
     let draft = state.draft.as_ref().unwrap();
     let launch = &draft.variants[0].launch;
     let (offered, _, selected) = launch.model_options(&[], |id| id.into());
-    assert_eq!(offered, ["Default", "some-model", "Another model…"]);
+    assert_eq!(offered, ["Default", "some-model", "Another model"]);
     assert_eq!(selected, 1);
     let kept = draft.definition(&state.models, &state.accounts).unwrap();
     assert_eq!(kept.variants, saved.definition.variants);
@@ -1039,8 +1039,8 @@ fn drawn(state: &State, width: f32, height: f32) -> Drawn {
     drawn
 }
 
-/// Save is at the foot of a form that scrolls, so why it was refused stands
-/// above the form, whole, however long the form is.
+/// A form scrolls under its heading, so why a save was refused stands above
+/// the form, whole, however long the form is.
 #[test]
 fn a_refused_save_says_why_above_the_form_that_scrolls() {
     let mut state = State::default();
@@ -1244,7 +1244,7 @@ fn the_form_that_was_open_opens_again_with_what_was_written() {
 fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
     fn focused(effect: Option<Effect>) -> Option<widget::Id> {
         match effect {
-            Some(Effect::Focus(id)) => Some(id),
+            Some(Effect::Focus(id) | Effect::Return { focus: id, .. }) => Some(id),
             _ => None,
         }
     }
@@ -1269,7 +1269,80 @@ fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
     );
     assert_eq!(focused(state.update(Action::DiscardDraft)), Some(edit_id()));
 
-    // Cancelling a new command opened while a saved command is open returns to New command.
+    // A saved command's page has no New command, so cancelling one started
+    // over it, as the palette can, returns to the page's first control.
     assert_eq!(focused(state.update(Action::New)), Some(name_id()));
-    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(back_id()));
+}
+
+/// A command opens in the list's place, so going back finds the list as it
+/// was left, on the command's row, once a changed draft was asked about.
+#[test]
+fn going_back_returns_to_the_command_s_row_where_the_list_was_left() {
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let id = saved.id;
+    state.update(Action::Scrolled(240.0));
+    open(&mut state, saved);
+    for changed in [false, true] {
+        if changed {
+            open(&mut state, command("Review PR", 3));
+            state.update(Action::Edit);
+            type_name(&mut state, "Changed");
+        }
+        let mut left = state.update(Action::Browse);
+        if changed {
+            assert!(matches!(left, Some(Effect::Focus(id)) if id == keep_editing_id()));
+            left = state.update(Action::DiscardDraft);
+        }
+        assert!(
+            matches!(
+                left,
+                Some(Effect::Return { ref focus, offset }) if *focus == row_id(id) && offset == 240.0
+            ),
+            "{changed}"
+        );
+        assert!(!state.is_open());
+    }
+}
+
+/// The list and an open command take each other's place at every width, and
+/// an open command has one way back.
+#[test]
+fn an_open_command_takes_the_list_s_place() {
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let summary = Summary {
+        description: "Lists what could break".into(),
+        accepts: Accepts::PullRequest,
+        ..summary(&saved)
+    };
+    state.set_catalog(std::slice::from_ref(&summary), Catalog::Read);
+    for width in [400.0, 1_200.0] {
+        let texts = texts(&state, width);
+        assert!(
+            texts.contains(&"Lists what could break".into()),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.contains(&"Pull request".into()),
+            width >= TARGET_MIN_WIDTH,
+            "{texts:?}"
+        );
+    }
+    open(&mut state, saved);
+    for width in [400.0, 1_200.0] {
+        let texts = texts(&state, width);
+        assert!(texts.contains(&"Review PR".into()), "{texts:?}");
+        assert!(!texts.contains(&"Commands".into()), "{texts:?}");
+    }
+    let names = names(&state);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| *name == "Back to commands")
+            .count(),
+        1,
+        "{names:?}"
+    );
 }

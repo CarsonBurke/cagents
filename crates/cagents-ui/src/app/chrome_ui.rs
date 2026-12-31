@@ -3802,7 +3802,7 @@ impl Cagents {
             .is_some_and(|card| card.kind.is_utility());
         let mut entries: Vec<widget::menu::Item<PaneMenu, String>> =
             vec![widget::menu::Item::Button(
-                "Rename…".into(),
+                "Rename".into(),
                 Some(Icon::Rename.handle()),
                 PaneMenu(id, PaneMenuCommand::Rename),
             )];
@@ -3835,7 +3835,7 @@ impl Cagents {
         }
         if let Some(target) = self.chat_fork_target(id) {
             entries.push(widget::menu::Item::Button(
-                "Fork chat…".into(),
+                "Fork chat".into(),
                 None,
                 PaneMenu(id, PaneMenuCommand::Fork(target)),
             ));
@@ -3882,14 +3882,14 @@ impl Cagents {
             }));
             if !elsewhere.is_empty() {
                 entries.push(widget::menu::Item::Button(
-                    "Move to another project's channel…".into(),
+                    "Move to another project's channel".into(),
                     None,
                     PaneMenu(id, PaneMenuCommand::MoveToAnotherProject),
                 ));
             }
         } else {
             entries.push(widget::menu::Item::Button(
-                "Move to channel…".into(),
+                "Move to channel".into(),
                 None,
                 PaneMenu(id, PaneMenuCommand::MoveToChannel),
             ));
@@ -3900,7 +3900,7 @@ impl Cagents {
         // with.
         if self.is_workspace_slot(id) {
             entries.push(widget::menu::Item::Button(
-                "Choose another pane\u{2026}".into(),
+                "Choose another pane".into(),
                 Some(Icon::Repeat.handle()),
                 PaneMenu(id, PaneMenuCommand::PickSlotPane),
             ));

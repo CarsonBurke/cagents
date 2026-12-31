@@ -132,8 +132,8 @@ the up arrow at the top of the same place pushes it.
 
 - **Work on several things at once.** Give each its own worktree, a second copy of
   the project on its own branch, so agents don't edit the same files. Right-click
-  the project and choose **New worktree…**. When the work is good,
-  right-click its worktree and choose **Open or create pull request…**, which
+  the project and choose **New worktree**. When the work is good,
+  right-click its worktree and choose **Open or create pull request**, which
   publishes the branch for you, or ask the agent to merge it into your main branch
   if you don't use GitHub.
   See [Worktrees](user-guide.md#worktrees).

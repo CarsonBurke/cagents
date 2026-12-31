@@ -409,7 +409,7 @@ impl ModelSelection {
             labels.push(if taken { chosen.to_owned() } else { label });
             choices.push(ModelChoice::Listed(chosen.to_owned()));
         }
-        labels.push("Another model…".to_owned());
+        labels.push("Another model".to_owned());
         choices.push(ModelChoice::Custom);
         let selected = if self.custom {
             choices.len() - 1

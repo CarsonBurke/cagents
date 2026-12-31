@@ -1852,7 +1852,7 @@ impl Runtime {
                     timing => timing,
                 },
                 text: preview.as_ref().map_or_else(
-                    || Cow::Borrowed("Message…"),
+                    || Cow::Borrowed("Message"),
                     |preview| Cow::Owned(preview.preview.to_string()),
                 ),
                 full: if preview.is_some() { &queued.text } else { "" },

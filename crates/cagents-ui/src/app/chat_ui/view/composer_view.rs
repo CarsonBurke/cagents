@@ -108,37 +108,6 @@ impl Runtime {
         )
     }
 
-    /// The plan the conversation is working to, or nothing where the provider
-    /// has published none.
-    ///
-    /// Only the newest plan is drawn, and only as its steps' current state:
-    /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. It is a card of its own, headed by how far along it is;
-    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
-    /// cannot take the pane from the conversation it is about.
-    ///
-    /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
-        let working = self.plan_shown()?;
-        Some(plan_card_in(
-            &self.snapshot.plan,
-            working,
-            self.plan_collapsed,
-            plan_ceiling(pane_height),
-            Some(Action::TogglePlan(self.target)),
-        ))
-    }
-
-    /// Whether the pinned plan is drawn, and if so whether the agent is at
-    /// work on its step in hand; see [`Self::plan_view`].
-    pub(in crate::app::chat_ui) fn plan_shown(&self) -> Option<bool> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        self.snapshot.pinned_plan(self.plan_turn)
-    }
-
     /// The submit modes the send controls expose, in the order the keyboard
     /// reaches them: the first is Ctrl+Enter, the second Ctrl+Shift+Enter.
     /// A message just sent is about to start a turn, so what is written
@@ -993,7 +962,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1046,7 +1015,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1415,7 +1384,7 @@ impl Runtime {
             }
             let (words, tone) = gauge?.shorter_warning.as_ref()?;
             let text =
-                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.text_class());
             Some(if fit == FooterFit::Wide {
                 text.into()
             } else {
@@ -1635,7 +1604,7 @@ impl Runtime {
                             match shorter.take_if(|_| outlook.shorter) {
                                 Some(limit) => widget::row::with_children(vec![
                                     design::caption(limit.figure())
-                                        .class(limit.tone.alert_class())
+                                        .class(limit.tone.text_class())
                                         .into(),
                                     time.into(),
                                 ])
@@ -1658,7 +1627,7 @@ impl Runtime {
                     if let Some(shorter) = shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
-                                .class(shorter.tone.alert_class())
+                                .class(shorter.tone.text_class())
                                 .into(),
                         );
                     }
@@ -1752,7 +1721,7 @@ impl Runtime {
                 );
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])

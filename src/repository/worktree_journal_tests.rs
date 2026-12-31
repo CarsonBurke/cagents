@@ -873,7 +873,7 @@ fn a_worktree_being_deleted_is_not_to_be_unlocked_for_its_branch() {
     let refusal = fixture.refusal("foo", &missing.with_file_name("elsewhere"));
     assert!(refusal.contains("still deleting or restoring"), "{refusal}");
     assert!(!refusal.contains("git worktree"), "{refusal}");
-    assert!(refusal.contains("choose Delete worktree…"), "{refusal}");
+    assert!(refusal.contains("choose “Delete worktree”"), "{refusal}");
 }
 
 /// Nothing ever ends a lock that somebody gave a reason like cagents' own.

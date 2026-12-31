@@ -1,7 +1,13 @@
 use super::*;
 
-/// The first of a provider's choices of account: leaving it to cagents.
-pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a, Message> {
+/// The first of a provider's choices of account: leaving it to cagents, which
+/// then has what they have `left` this week together.
+pub(super) fn automatic_row<'a>(
+    provider: Provider,
+    chosen: bool,
+    layout: &Layout,
+    left: Option<UsageFigure>,
+) -> Element<'a, Message> {
     let radio = crate::interaction::tooltip(
         crate::ui_controls::choice_radio(
             if chosen {
@@ -14,10 +20,31 @@ pub(super) fn automatic_row<'a>(provider: Provider, chosen: bool) -> Element<'a,
         ),
         "cagents picks the account for each new chat by what every account has left",
     );
+    let cells = left.map_or_else(Vec::new, |left| {
+        let mut figure = Some(crate::interaction::tooltip(
+            crate::ui_controls::labelled(
+                design::body(percentage(&left).to_owned())
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                format!("Week: {} across all accounts", left.text),
+            ),
+            format!("{} this week across all accounts", left.text),
+        ));
+        layout
+            .columns
+            .iter()
+            .map(|column| {
+                let figure = (*column == Column::Weekly).then(|| figure.take()).flatten();
+                (
+                    column.width(layout.meter),
+                    figure.unwrap_or_else(|| iced::widget::Space::new().into()),
+                )
+            })
+            .collect()
+    });
     line(
         radio,
         design::body("Auto").into(),
-        Vec::new(),
+        cells,
         iced::widget::Space::new().into(),
         ACTIONS_WIDTH,
         AUTOMATIC_ROW_HEIGHT,
@@ -471,7 +498,7 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
             .size(design::COMPACT_ICON_SIZE + 2)
             .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
                 iced::widget::svg::Style {
-                    color: Some(design::warning_color(theme)),
+                    color: Some(design::muted_color(theme)),
                 }
             })))
             .into()
@@ -542,25 +569,18 @@ pub(super) fn meter<'a>(
         Err(reason) => return titled(dash(reason)),
     };
     let figure = usage_figure(window.used, mode);
-    let percent = match mode {
-        AccountUsageDisplay::Left => figure
-            .text
-            .strip_suffix(" left")
-            .unwrap_or(&figure.text)
-            .to_owned(),
-        AccountUsageDisplay::Used => figure.text.clone(),
-    };
-    let mut percent = design::body(percent).wrapping(cosmic::iced::widget::text::Wrapping::None);
+    let mut percent = design::body(percentage(&figure).to_owned())
+        .wrapping(cosmic::iced::widget::text::Wrapping::None);
     if dim {
         percent = percent.class(cosmic::theme::Text::Custom(design::faint_text));
     }
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
-    // "Running low" (warning glyph, warning badge, and accessible label) goes
-    // by the leading window (the main week, or the longest main limit where a
-    // provider reports no week). A shorter limit colours only its own words
-    // when critical or out, and special allowances never show a "Running low"
-    // badge.
+    // "Running low" (the glyph and the accessible label) goes by the leading
+    // window (the main week, or the longest main limit where a provider
+    // reports no week). A shorter limit only has its own words in ordinary
+    // ink when critical or out. None of it is yellow: nothing here waits for
+    // the reader.
     let is_lead = account.is_none_or(|account| {
         account.headline(now).is_some_and(|lead| {
             if !lead.key.is_empty() && !window.key.is_empty() {
@@ -579,6 +599,8 @@ pub(super) fn meter<'a>(
                 ChipTone::Low | ChipTone::Exhausted
             )
         });
+    let may_run_out = is_lead
+        && forecast.is_some_and(|forecast| matches!(forecast.verdict, Verdict::MayRunOut { .. }));
     let (warning, running_low) = if is_lead {
         match forecast.map(|forecast| forecast.verdict) {
             Some(Verdict::RunsOut { at, .. }) if at <= now_seconds => {
@@ -602,8 +624,8 @@ pub(super) fn meter<'a>(
     } else {
         (None, false)
     };
-    // When the window resets, which the glyph's tone warns of by itself. A
-    // window with no reset to give has only the word.
+    // When the window resets, which the glyph warns of by itself. A window
+    // with no reset to give has only the word.
     let warning = if running_low {
         Some(match &countdown {
             // Beside "out 3h" elsewhere, a bare time would read as one.
@@ -624,23 +646,15 @@ pub(super) fn meter<'a>(
         })
     };
     let end: Element<'a, Message> = match warning {
-        Some(words) => widget::row::with_children(vec![
-            widget::icon(Icon::Warning.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                    iced::widget::svg::Style {
-                        color: Some(design::warning_color(theme)),
-                    }
-                })))
-                .into(),
+        // Possible, not expected: stated, and not warned of.
+        Some(words) if may_run_out => design::caption(words)
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
+        Some(words) => runs_out(
             design::caption(words)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into(),
+                .class(cosmic::theme::Text::Default)
+                .wrapping(cosmic::iced::widget::text::Wrapping::None),
+        ),
         None if !is_lead && !account::is_special_allowance(window) && !dim && !reset_passed => {
             let ordinary_allowed = account
                 .and_then(|account| account.usage().snapshot.as_ref())
@@ -652,12 +666,12 @@ pub(super) fn meter<'a>(
                     None => "out".to_owned(),
                 };
                 design::caption(words)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text))
+                    .class(cosmic::theme::Text::Default)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into()
             } else if window.used > account::CRITICAL_FRACTION {
                 design::caption(countdown.unwrap_or_else(|| "low".to_owned()))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .class(cosmic::theme::Text::Default)
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into()
             } else {
@@ -734,6 +748,22 @@ pub(super) fn meter<'a>(
         tip.push_str(note);
     }
     crate::interaction::tooltip(crate::ui_controls::labelled(shown, label), tip)
+}
+
+/// `figure` without the word that a column under a title has no need of.
+fn percentage(figure: &UsageFigure) -> &str {
+    figure.text.strip_suffix(" left").unwrap_or(&figure.text)
+}
+
+/// `words` about something that runs out, after the glyph that marks them.
+fn runs_out<'a>(words: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    widget::row::with_children(vec![
+        crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+        words.into(),
+    ])
+    .spacing(space::XS)
+    .align_y(Alignment::Center)
+    .into()
 }
 
 /// What an account has in extra usage, as a cell.
@@ -1494,88 +1524,86 @@ pub(super) fn archived_row<'a>(
 /// How tall a provider's pooled chart is, axis labels included.
 pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 
-/// What a provider's accounts have left this week together, how fast it
-/// drains and what runs out first, and the chart of both. One account's row
-/// already says what it has left and when it runs out, so above a single
-/// account only the pace and the chart remain. Shown above the
-/// accounts while the heading's history control is on, as
+/// What a provider's accounts have left this week together, where there are
+/// several measured: one account's row already says it.
+pub(super) fn pool_left(app: &Cagents, provider: Provider) -> Option<UsageFigure> {
+    let forecast = app.account_ui.forecasts.providers.get(&provider)?;
+    several_measured(forecast).then(|| {
+        usage_figure(
+            1.0 - forecast.pool.left as f32,
+            app.settings.account_usage_display,
+        )
+    })
+}
+
+/// Whether more than one account counts toward `forecast`, which names its
+/// unmeasured ones too.
+fn several_measured(forecast: &forecast::ProviderForecast) -> bool {
+    forecast
+        .accounts
+        .len()
+        .saturating_sub(forecast.pool.unmeasured)
+        > 1
+}
+
+/// What runs out first of a provider's accounts, where that is near, for a
+/// heading whose accounts are folded away.
+pub(super) fn runs_out_first<'a>(
+    state: &State,
+    provider: Provider,
+) -> Option<Element<'a, Message>> {
+    let forecast = state.forecasts.providers.get(&provider)?;
+    let now = unix_seconds(state.now_ms) as u64;
+    let verdict = forecast::pool_outlook(forecast, now, |id| {
+        state.account(id).map(|account| state.name(account, false))
+    })
+    .filter(|outlook| outlook.warning)?
+    .verdict?;
+    Some(runs_out(
+        crate::ui_controls::FadeText::caption(verdict).class(cosmic::theme::Text::Default),
+    ))
+}
+
+/// How fast a provider's accounts drain together, and the chart of what they
+/// have `left`, which it leads with where no row beneath says it. Shown above
+/// the accounts while the heading's history control is on, as
 /// [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
     app: &'a Cagents,
     provider: Provider,
+    left: Option<UsageFigure>,
 ) -> Option<Element<'a, Message>> {
     let state = &app.account_ui;
     let forecast = state.forecasts.providers.get(&provider)?;
-    let pool = &forecast.pool;
     let now = unix_seconds(state.now_ms) as u64;
-    // The pool names its unmeasured accounts too.
-    let together = forecast.accounts.len().saturating_sub(pool.unmeasured) > 1;
     let outlook = forecast::pool_outlook(forecast, now, |id| {
         state.account(id).map(|account| state.name(account, false))
     });
     let mut headline: Vec<Element<'a, Message>> = Vec::new();
-    if together {
-        let figure = usage_figure(1.0 - pool.left as f32, app.settings.account_usage_display);
+    if let Some(figure) = left {
         headline.push(
             design::heading(figure.text)
                 .wrapping(cosmic::iced::widget::text::Wrapping::None)
                 .into(),
         );
     }
-    let mut words: Vec<String> = Vec::new();
     // Where there is no chart, its place says that the history has yet to
     // fill in, so the pace isn't said to wait for it as well.
-    if let Some(pace) = outlook.as_ref().and_then(|outlook| outlook.pace.clone())
+    if let Some(pace) = outlook.and_then(|outlook| outlook.pace)
         && (forecast.chart.is_some() || forecast.pace.is_some())
     {
-        words.push(pace);
-    }
-    if pool.unmeasured > 0 {
-        words.push(format!("{} not measured", pool.unmeasured));
-    }
-    if !words.is_empty() {
-        headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
+        headline.push(crate::ui_controls::FadeText::caption(pace).into());
     }
     // Older readings may fall within the other range, so the choice stays
-    // wherever there are any.
-    if forecast.has_history() {
-        headline.push(iced::widget::Space::new().width(Length::Fill).into());
-        headline.push(chart_range(state.table.range));
-    }
-    let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    if !headline.is_empty() {
-        parts.push(
-            widget::row::with_children(headline)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-        );
-    }
-    // What runs out first, where it warns; a verdict that all is well is
-    // what the chart already shows.
-    if let Some(verdict) = outlook
-        .filter(|outlook| together && outlook.warning)
-        .and_then(|outlook| outlook.verdict)
-    {
-        parts.push(
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        iced::widget::svg::Style {
-                            color: Some(design::warning_color(theme)),
-                        }
-                    })))
-                    .into(),
-                design::caption(verdict)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .into(),
-            ])
-            .spacing(space::XS)
+    // with the chart or without it.
+    headline.push(iced::widget::Space::new().width(Length::Fill).into());
+    headline.push(chart_range(state.table.range));
+    let mut parts: Vec<Element<'a, Message>> = vec![
+        widget::row::with_children(headline)
+            .spacing(space::S)
             .align_y(Alignment::Center)
             .into(),
-        );
-    }
+    ];
     match &forecast.chart {
         Some(chart) => parts.push(
             widget::container(crate::ui_controls::usage_chart(
@@ -1585,19 +1613,12 @@ pub(super) fn pool_summary<'a>(
             .padding([space::S, 0.0, 0.0, 0.0])
             .into(),
         ),
+        // An old history is not a new one: only its chart is empty.
         None => {
-            // An old history is not a new one: only its chart is empty.
-            let caption = if state.forecasts.history_unavailable {
-                "Usage history isn't available from this device.".to_owned()
-            } else if forecast.latest_reading.is_some() {
-                format!(
-                    "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.days(),
-                )
-            } else {
-                "History starts now. The chart fills in as cagents checks these accounts."
-                    .to_owned()
-            };
+            let caption = format!(
+                "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
+                state.forecasts.range.days(),
+            );
             parts.push(
                 design::caption(caption)
                     .wrapping(cosmic::iced::widget::text::Wrapping::Word)
@@ -1698,163 +1719,209 @@ pub(in crate::app) fn forget_item_id(account: &AccountId) -> widget::Id {
     widget::Id::new(format!("account-forget/{account}/ask"))
 }
 
-/// What removing an account does to the cards open on it.
-pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Message> {
-    match cards {
-        0 => iced::widget::Space::new().into(),
-        count => design::caption(if linked {
-            format!(
-                "{count} open {} this home. It can't be removed while in use.",
-                if count == 1 { "card uses" } else { "cards use" }
-            )
-        } else {
-            let (panes, them) = if count == 1 {
-                ("pane uses", "it")
-            } else {
-                ("panes use", "them")
-            };
-            format!("{count} open {panes} this account. Close {them} first.")
-        })
-        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-        .into(),
-    }
+/// The most open panes the question names at once. The next one shows as one
+/// of them closes.
+const NAMED_PANES: usize = 4;
+
+/// A line of the question that has to be read whole.
+fn asked_line<'a>(text: impl Into<Cow<'a, str>>) -> Element<'a, Message> {
+    design::caption(text)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
 }
 
-/// Says which new chats use the account being removed or forgotten, and what
-/// they will use instead.
-fn default_warning<'a>(
-    state: &'a State,
-    account: &'a AccountState,
-    project: Option<(&'a str, &'a Path)>,
-) -> Option<Element<'a, Message>> {
-    let provider = account.account.provider;
-    let is_default =
-        !state.registry.automatic(provider) && state.registry.is_default(&account.account);
-    let current_project = project
-        .filter(|(_, repo)| state.registry.is_project_default(repo, &account.account))
-        .map(|(name, _)| name);
-    let total_projects = state.registry.project_default_count(&account.account);
-    let other_projects = total_projects.saturating_sub(usize::from(current_project.is_some()));
-    if !is_default && total_projects == 0 {
-        return None;
-    }
-    let scope = (current_project.is_some() || other_projects > 0).then(|| {
-        match (current_project, other_projects) {
-            (Some(name), 0) => name.to_owned(),
-            (Some(name), 1) => format!("{name} and 1 other project"),
-            (Some(name), count) => format!("{name} and {count} other projects"),
-            (None, 1) => "1 project".to_owned(),
-            (None, count) => format!("{count} projects"),
-        }
-    });
-    let warning = if is_default {
-        let remaining: Vec<&AccountState> = state
-            .of(provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
-            .collect();
-        let next = match remaining.as_slice() {
-            [only] => format!(" They will use {} instead.", state.referred_name(only)),
-            [] => String::new(),
-            _ => " They will go back to Auto, which picks one of your other accounts.".to_owned(),
-        };
-        let also = scope
-            .map(|scope| format!(", and {scope} is set to it"))
-            .unwrap_or_default();
-        format!(
-            "New {} chats use this account{also}.{next}",
-            provider.label()
-        )
+/// The panes that keep an account from being removed, each going to its pane
+/// and with a button that closes it.
+fn panes_in_the_way<'a>(app: &'a Cagents, cards: &[CardId]) -> Element<'a, Message> {
+    let mut rows = vec![asked_line(if cards.len() == 1 {
+        "Close this first:"
     } else {
-        let scope = scope?;
-        format!(
-            "New chats in {scope} use this account. They will start where those of your other projects do instead."
-        )
-    };
-    Some(
-        design::caption(warning)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-    )
-}
-
-/// Where the saved chats of a managed account being removed go.
-fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, Message> {
-    let caption = |text: String| -> Element<'a, Message> {
-        design::caption(text)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into()
-    };
-    let count = match &state.table.confirm_chats {
-        SavedChats::Counting => return caption("Counting its saved chats…".into()),
-        SavedChats::Unavailable(reason) => {
-            let reason = reason.trim().trim_end_matches('.');
-            let message = if reason.is_empty() {
-                "Its saved chats couldn't be counted. They stay with it.".to_owned()
-            } else {
-                format!("Its saved chats couldn't be counted: {reason}. They stay with it.")
-            };
-            return caption(message);
-        }
-        SavedChats::Counted(0) => return caption("It has no saved chats.".into()),
-        SavedChats::Counted(count) => *count,
-    };
-    let chats = if count == 1 {
-        "1 saved chat".to_owned()
-    } else {
-        format!("{count} saved chats")
-    };
-    let choices: Vec<_> = state.copy_targets(account).collect();
-    let chosen = state.table.confirm_copy_to.as_ref();
-    if choices.is_empty() && chosen.is_none() {
-        return caption(format!(
-            "Its {chats} {} with it, and can't go on until you restore it.",
-            if count == 1 { "stays" } else { "stay" }
-        ));
-    }
-    let choice = |label: String, target: Option<AccountId>| -> Element<'a, Message> {
-        let press = Message::AccountUi(Action::RemoveCopyTo(target.clone()));
-        let mark = if chosen == target.as_ref() {
-            crate::ui_controls::Choice::Chosen
-        } else {
-            crate::ui_controls::Choice::Off
-        };
+        "Close these first:"
+    })];
+    rows.extend(cards.iter().take(NAMED_PANES).map(|card| {
+        let title = app
+            .card_state(*card)
+            .map(|state| app.repository_chrome(state).trim().to_owned())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "Unnamed pane".to_owned());
         widget::row::with_children(vec![
-            crate::ui_controls::choice_radio(mark, label.clone(), Some(press.clone())),
-            widget::mouse_area(
-                widget::container(crate::ui_controls::fade_text(label)).width(Length::Fill),
+            widget::container(
+                crate::ui_controls::button::quiet(title.clone())
+                    .icon(app.card_icon(*card))
+                    .lines(3)
+                    .outdent()
+                    .name(format!("Go to {title}"))
+                    .on_press(Message::AccountUi(Action::RemovalPane(*card))),
             )
-            .on_press(press)
+            .width(Length::Fill)
             .into(),
+            crate::ui_controls::button::secondary("Close")
+                .compact()
+                .name(format!("Close {title}"))
+                .on_press(Message::EndCard(*card))
+                .into(),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .into()
-    };
-    let mut rows = vec![
-        caption(format!(
-            "It has {chats}. To go on with them, copy them to another account."
-        )),
-        choice("Leave them with it".into(), None),
-    ];
-    rows.extend(choices.iter().map(|target| {
-        choice(
-            format!("Copy to {}", state.referred_name(target)),
-            Some(target.id.clone()),
-        )
     }));
-    if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
-        rows.push(caption(format!(
-            "Close the chats and terminals that use {} first, plain shells too.",
-            state.referred_name(target)
-        )));
-    } else if chosen.is_some() {
-        rows.push(caption(
-            "The account you chose is gone. Choose again.".into(),
-        ));
+    if let Some(more) = cards
+        .len()
+        .checked_sub(NAMED_PANES)
+        .filter(|more| *more > 0)
+    {
+        rows.push(asked_line(format!("And {more} more.")));
     }
     widget::column::with_children(rows)
         .spacing(space::XXS)
         .into()
+}
+
+/// Copying the saved chats of an account being removed to another one, folded
+/// away until it is wanted: they are kept either way.
+fn copy_chats<'a>(state: &'a State, account: &'a AccountState) -> Option<Element<'a, Message>> {
+    let choices: Vec<_> = state.copy_targets(account).collect();
+    let chosen = state.table.confirm_copy_to.as_ref();
+    if choices.is_empty() && chosen.is_none() {
+        return None;
+    }
+    match &state.table.confirm_chats {
+        SavedChats::Counting | SavedChats::Counted(0) => return None,
+        SavedChats::Unavailable(reason) => {
+            let reason = reason.trim().trim_end_matches('.');
+            return Some(asked_line(format!(
+                "Its chats can't be copied to another account: {reason}."
+            )));
+        }
+        SavedChats::Counted(_) => {}
+    }
+    let open = state.table.confirm_copying;
+    let mut rows = vec![
+        crate::ui_controls::button::disclosure(
+            "Copy its chats to another account",
+            "Don't copy its chats",
+            open,
+        )
+        .outdent()
+        .on_press(Message::AccountUi(Action::RemoveCopying(!open)))
+        .into(),
+    ];
+    if open {
+        rows.extend(choices.iter().map(|target| {
+            let name = state.plain_name(target);
+            let press = Message::AccountUi(Action::RemoveCopyTo(target.id.clone()));
+            let mark = if chosen == Some(&target.id) {
+                crate::ui_controls::Choice::Chosen
+            } else {
+                crate::ui_controls::Choice::Off
+            };
+            widget::row::with_children(vec![
+                crate::ui_controls::choice_radio(mark, name.clone(), Some(press.clone())),
+                widget::mouse_area(
+                    widget::container(
+                        design::body(name)
+                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
+                    )
+                    .width(Length::Fill),
+                )
+                .on_press(press)
+                .into(),
+            ])
+            .spacing(space::XS)
+            .align_y(Alignment::Center)
+            .into()
+        }));
+        if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
+            rows.push(asked_line(format!(
+                "Close what is open on {} first, shells too.",
+                state.plain_name(target)
+            )));
+        } else if chosen.is_some() {
+            rows.push(asked_line("The account you chose is gone. Choose again."));
+        }
+    }
+    Some(
+        widget::column::with_children(rows)
+            .spacing(space::XXS)
+            .into(),
+    )
+}
+
+/// The question whether to remove `account`, or to forget it where its files
+/// aren't cagents' to sign out.
+fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<'a, Message> {
+    let state = &app.account_ui;
+    let action = |action| Message::AccountUi(action);
+    let id = &account.id;
+    let forget = account.account.can_forget();
+    let name = state.plain_name(account);
+    // The account chosen for the chats may have gone meanwhile. Leaving them
+    // instead is for the person to choose.
+    let copying_to = state.table.confirm_copy_to.as_ref();
+    let settled = copying_to.is_none_or(|chosen| {
+        state
+            .copy_targets(account)
+            .any(|target| target.id == *chosen)
+    });
+    let in_the_way = app.cards_on_account(id);
+    let verb = if forget { "Forget" } else { "Remove" };
+    let mut rows = vec![
+        design::body(format!("{verb} {name}?"))
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        asked_line(if forget {
+            "Its login and files stay where they are."
+        } else if state.table.confirm_chats == SavedChats::Counted(0) || copying_to.is_some() {
+            "You can restore it later by signing in again."
+        } else {
+            "You can restore it later by signing in again. Until then, its chats can only be read."
+        }),
+    ];
+    if !in_the_way.is_empty() {
+        rows.push(panes_in_the_way(app, &in_the_way));
+    }
+    if !forget {
+        rows.extend(copy_chats(state, account));
+    }
+    rows.push(
+        widget::row::with_children(vec![
+            iced::widget::Space::new().width(Length::Fill).into(),
+            crate::ui_controls::button::secondary("Cancel")
+                .id(forget_cancel_id(id))
+                .on_press(action(Action::RemoveCancel))
+                .into(),
+            crate::ui_controls::button::destructive(verb)
+                .id(forget_confirm_id(id))
+                .name(format!("{verb} {name}"))
+                .on_press_maybe(
+                    (settled && in_the_way.is_empty())
+                        .then(|| action(Action::RemoveConfirm(id.clone()))),
+                )
+                .into(),
+        ])
+        .spacing(space::S)
+        .into(),
+    );
+    crate::app::dialog_ui::inline_question(
+        crate::app::dialog_ui::Question::ForgetHome,
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .padding(space::S),
+    )
+}
+
+/// The answers of the question whether to delete `account`'s own settings.
+pub(in crate::app) fn own_settings_cancel_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/cancel"))
+}
+
+pub(in crate::app) fn own_settings_confirm_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/confirm"))
+}
+
+/// The menu item that asks it, where the keyboard returns.
+pub(in crate::app) fn own_settings_item_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/toggle"))
 }
 
 pub(super) fn menu<'a>(
@@ -1867,74 +1934,31 @@ pub(super) fn menu<'a>(
     let action = |action| Message::AccountUi(action);
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
-        let forget = account.account.can_forget();
-        // The account chosen for the chats may have gone meanwhile. Leaving
-        // them instead is for the person to choose.
-        let settled = state.table.confirm_copy_to.as_ref().is_none_or(|chosen| {
-            state
-                .copy_targets(account)
-                .any(|target| target.id == *chosen)
-        });
-        let mut rows = vec![
-            design::body(if forget {
-                format!("Forget {}?", state.display_name(account))
-            } else {
-                format!("Remove {}?", state.display_name(account))
-            })
-            .into(),
-            design::caption(if forget {
-                format!(
-                    "This only removes the {} from cagents. Its login, sessions and files stay where they are.",
-                    forget_noun(&account.account)
-                )
-            } else {
-                format!(
-                    "It is signed out and moves to Archived. Its files stay on {} computer, where you can restore it and sign in again.",
-                    if crate::device::is_remote() { "that" } else { "this" }
-                )
-            })
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-        ];
-        if let Some(warning) = default_warning(
-            state,
-            account,
-            project.map(|(_, name, repository)| (name, repository)),
-        ) {
-            rows.push(warning);
-        }
-        if !forget {
-            rows.push(saved_chats(state, account));
-        }
-        rows.push(in_use_warning(state.table.confirm_in_use, forget));
-        rows.push(
-            widget::row::with_children(vec![
-                iced::widget::Space::new().width(Length::Fill).into(),
-                crate::ui_controls::button::secondary("Cancel")
-                    .id(forget_cancel_id(id))
-                    .on_press(action(Action::RemoveCancel))
+        removal_question(app, account)
+    } else if state.table.confirm_shared.as_ref() == Some(id) {
+        crate::app::dialog_ui::inline_question(
+            crate::app::dialog_ui::Question::DeleteOwnSettings,
+            widget::column::with_children(vec![
+                design::body("Use the shared Codex settings?").into(),
+                design::caption("This account's own settings differ and will be deleted.")
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
                     .into(),
-                crate::ui_controls::button::destructive(if forget {
-                    forget_label(&account.account)
-                } else {
-                    "Remove account"
-                })
-                .id(forget_confirm_id(id))
-                .on_press_maybe(
-                    (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
-                        .then(|| action(Action::RemoveConfirm(id.clone()))),
-                )
+                widget::row::with_children(vec![
+                    iced::widget::Space::new().width(Length::Fill).into(),
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(own_settings_cancel_id(id))
+                        .on_press(action(Action::OwnSettingsCancel))
+                        .into(),
+                    crate::ui_controls::button::destructive("Delete own settings")
+                        .id(own_settings_confirm_id(id))
+                        .on_press(action(Action::OwnSettingsDiscard(id.clone())))
+                        .into(),
+                ])
+                .spacing(space::S)
                 .into(),
             ])
             .spacing(space::S)
-            .into(),
-        );
-        let question = widget::column::with_children(rows)
-            .spacing(space::S)
-            .padding(space::S);
-        crate::app::dialog_ui::inline_question(
-            crate::app::dialog_ui::Question::ForgetHome,
-            question,
+            .padding(space::S),
         )
     } else {
         let binds_shells = account::home_variable(account.account.provider).is_some();
@@ -2012,6 +2036,30 @@ pub(super) fn menu<'a>(
             )
             .into(),
         );
+        // `None` until the device has answered, a moment after the menu opens,
+        // and `Some(None)` from one too old to say, which can't change it.
+        let own_settings = state
+            .table
+            .own_settings
+            .as_ref()
+            .filter(|(read, _)| read == id)
+            .map(|(_, settings)| settings);
+        if own_settings_key(&account.account).is_some() && own_settings != Some(&None) {
+            let own = own_settings.copied().flatten().map(|settings| settings.own);
+            let press = action(Action::OwnSettings(id.clone(), own != Some(true)));
+            manage.push(
+                crate::ui_controls::popover_choice(
+                    Icon::Settings,
+                    "Own settings",
+                    "",
+                    own == Some(true),
+                    press.clone(),
+                )
+                .id(own_settings_item_id(id))
+                .on_press_maybe(own.map(|_| press))
+                .into(),
+            );
+        }
         // Codex deletes a stored key as its sign-in starts, finished or not.
         let replaces_key = account.account.provider == Provider::Codex
             && account
@@ -2067,9 +2115,9 @@ pub(super) fn menu<'a>(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
                     if account.account.can_forget() {
-                        format!("{}…", forget_label(&account.account))
+                        forget_label(&account.account).to_owned()
                     } else {
-                        "Remove account…".to_owned()
+                        "Remove account".to_owned()
                     },
                     String::new(),
                     action(Action::Remove(id.clone())),
@@ -2105,16 +2153,16 @@ pub(super) fn menu<'a>(
         .into()
 }
 
-/// What forgetting `account` removes from cagents: a linked home, or, for an
-/// account cagents made, the account.
-pub(super) fn forget_noun(account: &Account) -> &'static str {
-    if account.is_linked() {
-        "home"
-    } else {
-        "account"
-    }
+/// The key of a Codex account whose home cagents made, which can read the
+/// shared `config.toml` or have one of its own.
+pub(in crate::app) fn own_settings_key(account: &Account) -> Option<uuid::Uuid> {
+    account
+        .registry_key()
+        .filter(|_| account.provider == Provider::Codex && !account.is_linked())
 }
 
+/// What the menu calls forgetting `account`: a linked home, or, for one
+/// cagents made, the account.
 pub(super) fn forget_label(account: &Account) -> &'static str {
     if account.is_linked() {
         "Forget home"
@@ -2143,10 +2191,14 @@ pub(super) fn login_caption(login: &Login) -> &'static str {
     }
 }
 
-/// Room for a pending sign-in's Use code and Dismiss.
-pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 120.0;
+const USE_CODE: &str = "Use a code instead";
 
-pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
+/// Room for a pending sign-in's Use a code instead and Dismiss.
+pub(super) const LOGIN_ACTIONS_WIDTH: f32 = 192.0;
+
+/// The row of a sign-in that isn't an account yet. One that waits on Codex's
+/// page `by_browser` can go on with a code, on whichever computer has one.
+pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, Message> {
     let phase = login_caption(login);
     let glyph: Element<'a, Message> = if matches!(
         login.phase,
@@ -2195,9 +2247,9 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
                 Action::UseCodeForBlockedLogin(login.key)
             })
         });
-        // Keep Dismiss in place when Use code is disabled under the pointer.
+        // Keep Dismiss in place when the code is disabled under the pointer.
         widget::row::with_children(vec![
-            crate::ui_controls::button::quiet("Use code")
+            crate::ui_controls::button::quiet(USE_CODE)
                 .on_press_maybe(use_code)
                 .into(),
             crate::ui_controls::icon_button(Icon::Close, "Dismiss failed sign-in")
@@ -2226,10 +2278,16 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
         ])
         .into()
     } else if matches!(login.phase, LoginPhase::Waiting | LoginPhase::Unfinished) {
-        crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
+        let use_code = (by_browser && login.can_use_code()).then(|| {
+            crate::ui_controls::button::quiet(USE_CODE)
+                .on_press(Message::AccountUi(Action::UseCodeInstead(login.key)))
+                .into()
+        });
+        let cancel = crate::ui_controls::icon_button(Icon::Close, "Cancel sign-in")
             .compact()
             .on_press(cancel())
-            .into()
+            .into();
+        widget::row::with_children(use_code.into_iter().chain([cancel])).into()
     } else {
         iced::widget::Space::new().into()
     };

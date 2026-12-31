@@ -99,7 +99,7 @@ fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
         1
     );
     assert!(
-        buttons.contains(&"Clone a repository…".to_owned()),
+        buttons.contains(&"Clone a repository".to_owned()),
         "{buttons:?}"
     );
     assert!(
@@ -344,7 +344,7 @@ fn a_repository_can_be_cloned_beside_the_projects_there_are() {
     let mut view = app.start_page_view(Page::Choose);
     let size = iced::Size::new(900.0, 1_600.0);
     let nodes = accessible_nodes(&mut view, &headless_renderer(), size);
-    for button in ["Open another folder…", "Clone a repository…"] {
+    for button in ["Open another folder", "Clone a repository"] {
         assert!(
             nodes.iter().any(|node| node.node().label() == Some(button)),
             "{button}"
@@ -1018,7 +1018,7 @@ fn a_window_that_could_not_read_its_layout_says_so() {
         texts.iter().any(|text| text.contains("Restart cagents")),
         "{texts:?}"
     );
-    assert!(buttons.iter().any(|name| name == "Open folder…"));
+    assert!(buttons.iter().any(|name| name == "Open folder"));
 }
 
 /// An agent whose home was never created is signed out to a new chat as it
@@ -1121,7 +1121,7 @@ fn a_second_press_of_check_again_starts_nothing() {
 }
 
 /// Pressing Escape or Cancel closes the inline clone form on the start page
-/// and returns keyboard focus to the "Clone a repository…" button.
+/// and returns keyboard focus to the "Clone a repository" button.
 #[test]
 fn clone_form_closes_on_escape_and_returns_focus_to_opener() {
     let mut app = app_with(&[(Provider::Claude, UsageStatus::Ok)]);

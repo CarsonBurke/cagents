@@ -22,7 +22,7 @@ provider credential files to your desktop.
 
 Use the current-device control at the bottom right of the status bar. Its menu
 lists **This computer** and your saved devices, with a check beside the one this
-window works on. Choose **Connect to a device…** below the list to
+window works on. Choose **Connect to a device** below the list to
 enter its SSH address, which is `user@host` or a host alias from your SSH
 configuration, and a name to list it by. **Location of cagents on that device**
 stays `~/.local/bin/cagents`, where the installer links it, unless it was
@@ -130,7 +130,7 @@ accounts.
 
 Files and Git work in a device window as they do on this computer: a file opens
 in an editor tab, which edits text up to 8 MiB, and **Source control** commits,
-pulls and pushes on the device. **Browse device files…** in the device menu
+pulls and pushes on the device. **Browse device files** in the device menu
 browses any folder there, edits UTF-8 text files up to 512 KiB, and runs Git
 status, unstaged/staged diff, stage, unstage, and commit. It can also list
 worktrees and remove a clean one without forcing deletion.
@@ -159,7 +159,7 @@ opens the pull request's worktree on the device the same way. A device too old f
 this opens its own simpler worktree tools instead, and says to run
 `cagents device update NAME`.
 **Open project folder** (the sidebar's Projects **+** or the command palette;
-**Open folder on NAME…** in an empty window) chooses a folder on the device:
+**Open folder on NAME** in an empty window) chooses a folder on the device:
 pick it, or type its path, and choose the **Open** button, which names the
 folder. The project is published to the remote daemon and the window enters its
 checkout, as a local open does. In the file browser, the folder button beside
@@ -184,7 +184,7 @@ an open file, has **Changes** and **Files** read again every few seconds
 instead, and has a filter search at most its first 500 folders.
 
 If a file changes on the device while you have unsaved edits, its editor tab
-offers **Reload**, **Compare** and **Keep mine**. **Browse device files…**
+offers **Reload**, **Compare** and **Keep mine**. **Browse device files**
 refuses the save instead, and you reload the file first. If the replacement is
 published but syncing its directory fails, the editor reports that the file was
 saved with unconfirmed durability. The new content becomes the saved baseline;
@@ -383,7 +383,7 @@ does have, with that agent's own model and permission mode, and says so.
 Attached files stay on the device they were attached on, so remove them before
 changing device.
 
-**Connect to a device…** in the same list saves a device, then opens the chat
+**Connect to a device** in the same list saves a device, then opens the chat
 on it. The first one is saved from the device menu in the status bar, or from
 this list while the status bar is hidden.
 
@@ -470,7 +470,7 @@ command looks on the device's SSH PATH first, then tries
 
 The device's `gh` reads each project's GitHub
 repository and pull requests, so the sidebar shows a checkout's pull request
-and checks as a local window does, and **Open or create pull request…**
+and checks as a local window does, and **Open or create pull request**
 creates one with the device's `gh`, after publishing the branch with the
 device's Git. Reviewing one reads it with the device's `gh` and Git. A device whose cagents predates this says to update it. Every
 checkout's row shows its changes and its commits ahead and behind. They are

@@ -24055,7 +24055,7 @@ fn deleting_a_worktree_says_what_closes_only_when_a_terminal_would() {
     }
 }
 
-/// "Delete worktree…" is a request for a confirmation, and a confirmation
+/// "Delete worktree" is a request for a confirmation, and a confirmation
 /// nobody can answer is the same as no command at all: the dialog the
 /// runtime mounts has to carry the question and its confirming button,
 /// and answering it has to start the deletion.

@@ -63,6 +63,16 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Reads or changes whether a Codex account has settings of its own; see
+    /// [`crate::terminal_ipc::named::AccountOwnSettings`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn account_own_settings(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountOwnSettings,
+    ) -> Result<Option<crate::account::home::OwnSettings>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::DEVICE_OPERATION_DEADLINE)
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(

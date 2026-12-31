@@ -2888,7 +2888,7 @@ fn stashes_view<'a>(
                     STASH_DELETE,
                     panel_icon_action(
                         Icon::Delete,
-                        format!("Delete {}…", stash.message),
+                        format!("Delete {}", stash.message),
                         gated(
                             SidebarAction::RequestDropStash {
                                 key: source.key.clone(),
@@ -3431,9 +3431,9 @@ pub(super) fn change_menu(
     for command in row_commands_scoped(source, area, row, picked, false, PanelScope::Standalone) {
         let (label, shown) = match (command.key, area) {
             (Some(DISCARD_KEY), _) if picked.discard > 1 => {
-                (format!("{}…", command.name), ChangeKey::Delete)
+                (command.name.into_owned(), ChangeKey::Delete)
             }
-            (Some(DISCARD_KEY), _) => ("Discard changes…".to_owned(), ChangeKey::Delete),
+            (Some(DISCARD_KEY), _) => ("Discard changes".to_owned(), ChangeKey::Delete),
             _ if picked.index > 1 => (command.name.into_owned(), ChangeKey::Space),
             (_, ChangeArea::Staged) => ("Unstage".to_owned(), ChangeKey::Space),
             (_, ChangeArea::Conflict) => ("Mark resolved".to_owned(), ChangeKey::Space),
@@ -4282,7 +4282,7 @@ fn upload_control_scoped<'a>(
         None if !source.upstream_reported() => Some(
             scale(crate::ui_controls::icon_button(
                 Icon::Push,
-                format!("Publish {}… Choose a remote and upstream", branch.as_str()),
+                format!("Publish {}: choose a remote and upstream", branch.as_str()),
             ))
             .on_press_maybe((source.can_publish() && !modal_open).then(|| {
                 SidebarAction::OpenPublish {
@@ -4362,7 +4362,7 @@ fn download_control<'a>(
             if ahead > 0 {
                 (
                     Icon::Download,
-                    format!("{label}…"),
+                    label,
                     SidebarAction::TogglePullChoice { key: key.clone() },
                 )
             } else {
@@ -5330,7 +5330,7 @@ pub(super) fn commit_menu(key: &ActiveWorktreeKey, oid: &Oid) -> Vec<ChangeEntry
         entry("Copy message", Icon::Copy, CommitCommand::CopyMessage),
         None,
         entry(
-            "New worktree from here…",
+            "New worktree from here",
             Icon::WorktreeAdd,
             CommitCommand::NewWorktree,
         ),

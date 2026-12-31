@@ -238,7 +238,7 @@ impl Runtime {
 
     /// Whether reading the saved conversation would show more than the page
     /// does.
-    fn wants_saved_view(&self) -> bool {
+    pub(super) fn wants_saved_view(&self) -> bool {
         let unread = match &self.saved_view {
             None => true,
             // The daemon it read from has gone.

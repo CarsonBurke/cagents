@@ -40,6 +40,7 @@ person.
 | An agent at work with prompts another agent queued for it, beside a message of the person's own, and the Stop that leaves them queued | [`tests/fixtures/queued-for-agent-scene.sh`](../tests/fixtures/queued-for-agent-scene.sh), run as the steps file of a `native-evidence pair`; its header lists its shots |
 | A chat whose account runs out in the middle of a turn, then every account, so that it waits | [`tests/fixtures/account-continue-scene.sh`](../tests/fixtures/account-continue-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | A chat that the person moves to another account while its own still has usage | [`tests/fixtures/account-move-scene.sh`](../tests/fixtures/account-move-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
+| Removing an account a chat ran on: the question with the chat open and closed, copying its chats, and the chat read afterwards | [`tests/fixtures/account-remove-scene.sh`](../tests/fixtures/account-remove-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | New Codex chats choosing between two accounts, or leaving a default whose allowance is spent (`SPENT_DEFAULT=1`) | [`tests/fixtures/account-route-scene.sh`](../tests/fixtures/account-route-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | Automations whose account is out of usage: one that names it and waits, one that starts on another account | [`tests/fixtures/automation-account-scene.sh`](../tests/fixtures/automation-account-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up and shoots |
 | An automation's channel deleted while its run waits for usage or for a sign-in | [`tests/fixtures/automation-channel-scene.sh`](../tests/fixtures/automation-channel-scene.sh), run from a `native-evidence pair` steps file after `--codex tool-rows`; its header says what it sets up, checks and shoots |
@@ -528,7 +529,7 @@ its version.
 `localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
-`cagents`, through **Connect to a device…** or in the fixture's
+`cagents`, through **Connect to a device** or in the fixture's
 `devices.json` (under `cagents-development-NAME` for a session started with
 `--instance NAME`), then choose it from the window's device menu:
 
@@ -562,7 +563,7 @@ session with `--ui-trace`. Seed the folder once inside that session:
 evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
 ```
 
-Open the fixture device's window and choose **Browse device files…** from
+Open the fixture device's window and choose **Browse device files** from
 its device menu. Paste the printed directory into **Directory** and press
 Enter. Use the same viewport and scroll gestures for both revisions, then
 compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
@@ -1415,7 +1416,7 @@ evidence cli --json agent spawn --provider codex --surface chat \
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
-evidence drive click 'Attach files or images…' >/dev/null
+evidence drive click 'Attach files or images' >/dev/null
 ```
 
 With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
@@ -2626,7 +2627,7 @@ mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
-that daemon runs shows as not allowed until **Allow…** or
+that daemon runs shows as not allowed until **Allow** or
 `scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
 fingerprint as `cli mobile phones` lists it; one already there when it first
 starts is allowed what it says:

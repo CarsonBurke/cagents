@@ -35941,6 +35941,27 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(session));
 }
 
+/// Its messages are still in the account's folder, so a chat whose account was
+/// removed opens to them, under the ways to go on with it.
+#[test]
+fn a_chat_whose_account_was_removed_can_still_be_read() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let session = chat_runtime(&app, card).session.clone();
+    app.chat_forget(card);
+    app.cards.insert(card, CardRuntime::Loading);
+    let _ = app.open_chat(card, session.clone(), chat::Intent::Restore);
+    let target = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        target,
+        "This Codex account was removed.",
+        chat::Recovery::Account(None),
+    );
+    assert_eq!(chat_runtime(&app, card).session, session);
+    assert!(chat_runtime(&app, card).wants_saved_view());
+    assert!(app.account_recovery_controls(card).is_some());
+}
+
 #[test]
 fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
     let provider = Provider::Antigravity;
@@ -51727,11 +51748,10 @@ fn an_unlisted_retired_or_exited_chat_awaiting_admission_closes_unasked() {
     assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
-/// Claude Code's to-do list is the plan the card above the transcript pins,
-/// so its call draws no row of its own; one that failed changed nothing and
+/// Claude Code's to-do list is the plan the inspector lists, so its call draws no row of its own; one that failed changed nothing and
 /// says so, and another provider's tool of that name is only a tool.
 #[test]
-fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
+fn claude_to_do_list_is_the_plan_instead_of_a_row() {
     let todo = |id: &str, status: chat::ToolStatus| chat::Item {
         id: id.into(),
         role: chat::Role::Assistant,
@@ -51795,7 +51815,7 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
     assert!(failed.contains(&"todo".to_owned()), "{failed:?}");
     let other = placed(Provider::Codex, chat::ToolStatus::Succeeded);
     assert!(other.contains(&"todo".to_owned()), "{other:?}");
-    // Once the card is put away, the turn's row is its record of the plan.
+    // Once the plan is put away, the turn's row is its record of the plan.
     let (mut runtime, handle) = planned(Provider::Claude, chat::ToolStatus::Succeeded);
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.turn_generation = 2;
@@ -51809,10 +51829,9 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
 /// The plan's step in hand spins only in the turn that last changed the
 /// plan; the next turn, which may be about anything else, points at it and
 /// puts it away if it ends without touching it. A finished plan is put away
-/// once a later turn starts, and a subagent's transcript doesn't show the
-/// lead's plan.
+/// once a later turn starts.
 #[test]
-fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
+fn the_shown_plan_belongs_to_the_turn_that_changed_it() {
     use chat::PlanState::{Active, Done, Pending};
     let steps = |states: &[chat::PlanState]| {
         states
@@ -51826,7 +51845,7 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
     };
     let (mut runtime, handle) = live_runtime(Provider::Codex, Vec::new());
     runtime.refresh();
-    assert_eq!(runtime.plan_shown(), None, "no plan, no card");
+    assert_eq!(runtime.plan_shown(), None, "no plan");
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.busy = true;
         snapshot.turn_generation = 1;
@@ -51849,9 +51868,6 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
         Some(true),
         "until it changes the plan"
     );
-    runtime.selected_subagent = Some("child".into());
-    assert_eq!(runtime.plan_shown(), None, "a subagent's transcript");
-    runtime.selected_subagent = None;
     // A finished plan stays through the turn that finished it.
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.plan = steps(&[Done, Done, Done]);
