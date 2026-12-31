@@ -17,6 +17,7 @@ mod end_codex;
 pub(super) use end_codex::end_codex;
 mod commands;
 mod publish;
+mod terminal_origin;
 pub(super) mod trust;
 pub(in crate::host) use publish::recorded_agent_for_resume;
 use publish::*;
