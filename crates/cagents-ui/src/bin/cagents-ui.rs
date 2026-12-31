@@ -222,6 +222,7 @@ pub(crate) fn main_with_before_start(
     if let Some(code) = cagents_ui::document_render::hook() {
         return code;
     }
+    cagents_ui_kit::installed_fonts::install();
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     // The standalone dialogs write their result to stdout and the tray shows
     // that text verbatim. They inherit the launcher handshake variable from
@@ -992,16 +993,7 @@ fn open(
             *gpu_wake.borrow_mut() = cagents_ui::gpu_wake::start();
             cagents_ui::window_scope::start();
         }
-        // The installed fonts can be read during the daemon check and the
-        // workspace read. The application waits for this before it shapes any
-        // text, and reads them itself if the thread can't start.
-        if !first_frame_probe
-            && let Err(error) = std::thread::Builder::new()
-                .name("font-scan".into())
-                .spawn(cagents_ui_terminal::drop_faces_without_advances)
-        {
-            tracing::debug!(%error, "Could not read the fonts ahead");
-        }
+        cagents_ui_kit::installed_fonts::read_ahead();
     };
     let (facts, verified_takeover) = match &mut words {
         Some(words) if takes_over => {
