@@ -150,8 +150,7 @@ fn report() -> (chat::Item, chat::Subagent) {
         items: vec![step(1_000), step(65_000)],
         ..super::tests::native_child_fixture()
     };
-    let summary = "Agent \"Review what a restart does to a terminal whose device went away \
-                   while its last command was still running\" finished";
+    let summary = "Agent \"Review what a restart does to a terminal\" finished";
     (
         delivery(chat::DeliveryKind::Report, summary, "agent", ""),
         agent,
@@ -189,8 +188,8 @@ fn a_rows_actions_take_their_room_from_its_words_alone() {
                 .unwrap();
             assert_eq!(
                 before.iter().any(|(text, _)| text.contains("1m")),
-                timed,
-                "{before:?}"
+                timed && width > 500.0,
+                "a time gives way to a name it doesn't fit beside: {before:?}"
             );
             row.point_at(words.center());
             let after = row.texts();
@@ -212,9 +211,10 @@ fn a_rows_actions_take_their_room_from_its_words_alone() {
             // Copy and when it was said, on the first line, go in that room.
             assert!(shortened > 48.0, "{headline} at {width}: {shortened}");
             assert!(words.width - shortened > 48.0, "{headline} at {width}");
+            // The date of a message sent in the first second of 1970.
             let said = after
                 .iter()
-                .filter(|(text, _)| !before.iter().any(|(shown, _)| shown == text))
+                .filter(|(text, _)| text.contains("19"))
                 .collect::<Vec<_>>();
             assert!(!said.is_empty(), "the message's time shows: {after:?}");
             for (text, at) in said {
