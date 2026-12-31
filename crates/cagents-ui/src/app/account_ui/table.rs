@@ -1061,8 +1061,9 @@ fn heading<'a>(
         .spacing(space::S)
         .align_y(Alignment::Center);
     let mut controls: Vec<Element<'a, Message>> = Vec::new();
+    let has_history = !missing && !collapsed && state.forecasts.providers.contains_key(&provider);
     // Folded, there is no history in view for the control to show or hide.
-    if !missing && !collapsed && state.forecasts.providers.contains_key(&provider) {
+    if has_history {
         let shown = app.shows_usage_history(provider);
         let empty = !app.has_usage_history(provider);
         controls.push(
@@ -1090,6 +1091,11 @@ fn heading<'a>(
     let controls = widget::row::with_children(controls)
         .spacing(design::GRID_UNIT)
         .align_y(Alignment::Center);
+    let actions_width = if has_history {
+        HEADING_ACTIONS_WIDTH
+    } else {
+        ACTIONS_WIDTH
+    };
     let mut cells: Vec<(f32, Element<'a, Message>)> = Vec::new();
     if titled && !collapsed && !layout.stacked {
         cells = layout
@@ -1104,10 +1110,10 @@ fn heading<'a>(
                 )
             })
             .collect();
-        // The heading's controls are wider than a row's, so they take
-        // their room from the last title's cell rather than moving it.
+        // When the heading has a second control, take its extra width from the
+        // last title's cell rather than shifting its left edge.
         if let Some((width, _)) = cells.last_mut() {
-            *width -= HEADING_ACTIONS_WIDTH - ACTIONS_WIDTH;
+            *width = (*width - (actions_width - ACTIONS_WIDTH)).max(0.0);
         }
     }
     line(
@@ -1115,10 +1121,10 @@ fn heading<'a>(
         name.into(),
         cells,
         widget::container(controls)
-            .width(HEADING_ACTIONS_WIDTH)
+            .width(actions_width)
             .align_x(iced::alignment::Horizontal::Right)
             .into(),
-        HEADING_ACTIONS_WIDTH,
+        actions_width,
         design::ROW_HEIGHT,
     )
 }

@@ -2766,6 +2766,14 @@ impl Runtime {
         }
     }
 
+    pub(in crate::app) fn chosen_model_id(&self) -> Option<&str> {
+        self.chosen_model().id
+    }
+
+    pub(in crate::app) fn has_account_switch_hold(&self) -> bool {
+        !self.snapshot.work_hold().subagents().is_empty()
+    }
+
     /// [`Self::chosen_model`], or for a draft nobody chose one for, the
     /// model its provider's settings start it on: what the composer shows.
     /// What is sent still names only a choice.

@@ -644,35 +644,56 @@ fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
     assert!(out[0].starts_with("Out of usage until "), "{out:?}");
 }
 
-/// The popup lists the accounts that are nearly out first, wherever their
-/// agents come, and every other one once under its agent.
+/// The account popup lists accounts that can take work first, followed by
+/// accounts that are out of usage or signed out.
 #[test]
-fn the_popup_lists_the_low_accounts_first() {
+fn the_popup_lists_usable_accounts_before_out_and_signed_out() {
     let mut app = app();
-    let fine = account(&mut app, Provider::Claude, 1, 0.41);
-    let low = account(&mut app, Provider::Codex, 2, 0.9);
-    chat_on(&mut app, &low);
+    let out = account(&mut app, Provider::Claude, 1, 1.0);
+    app.account_ui
+        .account_mut(&out)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .status = UsageStatus::Limited;
+    let signed_out = account(&mut app, Provider::Claude, 2, 0.0);
+    app.account_ui
+        .account_mut(&signed_out)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+    let fine = account(&mut app, Provider::Claude, 3, 0.41);
     chat_on(&mut app, &fine);
     let name = |id: &AccountId| {
         app.account_ui
-            .display_name(app.account_ui.account(id).unwrap())
+            .short_name(app.account_ui.account(id).unwrap())
     };
-    let labels = controls(app.account_popover_content(), 360.0);
+    let labels = controls(app.account_popover_content(), 380.0);
     let at = |id: &AccountId| {
         let name = name(id);
         let rows: Vec<_> = labels
             .iter()
             .enumerate()
-            .filter(|(_, label)| label.contains(&format!("{name}, ")))
+            .filter(|(_, label)| label.starts_with(&format!("{name}, ")))
             .collect();
         assert_eq!(rows.len(), 1, "{labels:?}");
         rows[0]
     };
-    let (low_at, low_row) = at(&low);
     let (fine_at, fine_row) = at(&fine);
-    assert!(low_at < fine_at, "{labels:?}");
-    assert!(low_row.contains("10% left"), "{low_row}");
+    let (out_at, out_row) = at(&out);
+    let (signed_out_at, signed_out_row) = at(&signed_out);
+    assert!(fine_at < out_at, "{labels:?}");
+    assert!(fine_at < signed_out_at, "{labels:?}");
+    assert!(fine_row.contains("59% left"), "{fine_row}");
     assert!(fine_row.contains("this chat"), "{fine_row}");
+    assert!(out_row.contains("Out of usage"), "{out_row}");
+    assert!(signed_out_row.contains("Signed out"), "{signed_out_row}");
+    assert!(
+        labels.iter().any(|l| l == "Manage accounts"),
+        "Manage icon button keeps its accessible name: {labels:?}"
+    );
 }
 
 /// "Running low" and the status bar go by the week of the main models only
@@ -1060,8 +1081,9 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     );
 
     // Popup list: unified "5-hour" (never "Session"), no repeated provider
-    // name, no "Linked account", no competing "Default" / "Used for new chats".
-    let list_labels = controls(app.account_popover_content(), 360.0);
+    // name, no "Linked account", no competing "Default" / "Used for new chats",
+    // and usable accounts appear ahead of out-of-usage accounts.
+    let list_labels = controls(app.account_popover_content(), 380.0);
     assert!(
         list_labels.iter().any(|l| l.starts_with("agy-account-1, ")),
         "{list_labels:?}"
@@ -1071,7 +1093,7 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
         "{list_labels:?}"
     );
     assert!(
-        list_labels.iter().any(|l| l.contains("5-hour: out until ")),
+        list_labels.iter().any(|l| l.contains("Out of usage")),
         "{list_labels:?}"
     );
     assert!(
@@ -1827,26 +1849,69 @@ fn an_account_opens_beside_the_control_that_speaks_for_it() {
     );
 }
 
-/// Only a spent allowance colors the bar's words: a low one has its ring, and
-/// "Signed out" and "No usage available" say what is wrong.
+/// Rings and figures in the account menu stay neutral at every live level;
+/// the status bar takes warning color only when this chat's account can't take
+/// work and nothing will take over.
 #[test]
-fn only_a_spent_allowance_colors_the_bars_words() {
+fn neutral_rings_and_status_bar_colors_only_when_blocked_without_takeover() {
     let theme = cosmic::Theme::dark();
-    let ink = |tone| match bar_figure_class(tone) {
+    for tone in [
+        ChipTone::Current,
+        ChipTone::Low,
+        ChipTone::Exhausted,
+        ChipTone::Attention,
+    ] {
+        assert!(tone.ring_tone().is_none(), "{tone:?} ring stays neutral");
+        assert_eq!(
+            match tone.alert_class() {
+                cosmic::theme::Text::Default => None,
+                cosmic::theme::Text::Custom(style) => style(&theme).color,
+                _ => None,
+            },
+            None,
+            "{tone:?} menu figure stays default ink"
+        );
+    }
+    assert!(
+        ChipTone::Stale.ring_tone().is_some(),
+        "stale ring stays muted"
+    );
+
+    let ink = |highlight_text| match bar_figure_class(highlight_text) {
         cosmic::theme::Text::Custom(style) => style(&theme).color,
         _ => None,
     };
     let muted = crate::design::muted_text(&theme).color;
-    for tone in [
-        ChipTone::Current,
-        ChipTone::Stale,
-        ChipTone::Low,
-        ChipTone::Attention,
-    ] {
-        assert_eq!(ink(tone), muted, "{tone:?}");
-    }
-    assert_eq!(
-        ink(ChipTone::Exhausted),
-        crate::design::destructive_text(&theme).color
-    );
+    assert_eq!(ink(false), muted);
+    assert_eq!(ink(true), crate::design::warning_text(&theme).color);
+
+    // Front chat on a low (10% left) account still takes work -> no color.
+    let mut app = app();
+    let low = account(&mut app, Provider::Claude, 1, 0.90);
+    let low_account = app.account_ui.account(&low).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_default(&low_account));
+    let card = chat_on(&mut app, &low);
+    live_chat_on(&mut app, card, &low);
+    let low_state = app.account_ui.account(&low).unwrap();
+    assert!(!app.bar_needs_action(low_state, NOW));
+
+    // Front chat on an exhausted account with NO alternate -> needs action.
+    let mut solo = app;
+    let solo_snap = solo
+        .account_ui
+        .account_mut(&low)
+        .unwrap()
+        .usage_for_test()
+        .snapshot
+        .as_mut()
+        .unwrap();
+    solo_snap.status = UsageStatus::Limited;
+    solo_snap.windows[0].used = 1.0;
+    let solo_state = solo.account_ui.account(&low).unwrap();
+    assert!(solo.bar_needs_action(solo_state, NOW));
+
+    // Adding a healthy alternate that can take over drops the status bar color.
+    let _backup = account(&mut solo, Provider::Claude, 2, 0.25);
+    let solo_state = solo.account_ui.account(&low).unwrap();
+    assert!(!solo.bar_needs_action(solo_state, NOW));
 }

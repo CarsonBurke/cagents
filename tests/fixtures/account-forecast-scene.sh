@@ -97,7 +97,7 @@ for theme in ${THEMES:-light dark}; do
         await 'Manage' --timeout 10
     fi
     # Manage, at the right end of the menu's title row, opens the pane.
-    "$ne" drive click Manage >/dev/null
+    "$ne" drive click 'Manage accounts' >/dev/null
     await 'Add account' --timeout 15
     sleep 2
     shot pane

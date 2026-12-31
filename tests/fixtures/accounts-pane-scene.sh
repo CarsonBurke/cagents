@@ -98,7 +98,7 @@ open_pane() {
     await 'second@invalid' --timeout 10
     sleep 2
     shot accounts keep-pointer
-    "$ne" drive click Manage >/dev/null
+    "$ne" drive click 'Manage accounts' >/dev/null
     await 'Add account' --timeout 15
     sleep 2
 }

@@ -127,7 +127,7 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
-const POPOVER_WIDTH: f32 = 380.0;
+const POPOVER_WIDTH: f32 = 432.0;
 
 /// The width of an account popover's scrolling body.
 pub(super) fn account_popover_width() -> f32 {
@@ -2866,6 +2866,19 @@ fn updated(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Optio
         })
 }
 
+/// Compact age of a stale window for aligned menu columns, e.g. `40m ago`.
+fn stale_age(snapshot: &UsageSnapshot, window: &UsageWindow, now: Millis) -> Option<String> {
+    if !window_is_stale(snapshot, window, now) {
+        return None;
+    }
+    let observed = snapshot.window_observed_at(window);
+    if observed == 0 {
+        return None;
+    }
+    let age_secs = unix_seconds(now.saturating_sub(observed)).max(60);
+    Some(format!("{} ago", account::format_remaining(age_secs)))
+}
+
 /// One account usage figure: its label and gauge always describe the same
 /// whole percentage, regardless of which display mode the reader chose.
 #[derive(Debug, Clone, PartialEq)]
@@ -2948,6 +2961,7 @@ impl ChipTone {
     }
 
     /// The color the chip's gauge takes, or `None` for the gauges' accent.
+    #[cfg(test)]
     pub(super) fn color(self) -> Option<fn(&cosmic::Theme) -> cosmic::iced::Color> {
         match self {
             Self::Low | Self::Attention => Some(design::warning_color),
@@ -2956,19 +2970,18 @@ impl ChipTone {
         }
     }
 
-    /// The tone of the chip's ring: muted when stale, so an out-of-date
-    /// figure never takes the accent of a live one, even where the ring is
-    /// shown without the chip's text.
+    /// The tone of the chip's ring: neutral at every live usage level, and
+    /// muted when figures are stale so out-of-date readings stay distinct
+    /// without turning yellow or red from percentage alone.
     pub(super) fn ring_tone(self) -> Option<design::Tone> {
         match self {
             Self::Stale => Some(design::Tone::Themed(design::muted_color)),
-            tone => tone.color().map(design::Tone::Themed),
+            Self::Current | Self::Low | Self::Exhausted | Self::Attention => None,
         }
     }
 
-    /// The figure beside the chip's gauge. The gauge carries the tone; the
-    /// figure stays in ordinary ink, because a low allowance said twice, in a
-    /// coloured ring and coloured words, shouted where a glance is enough.
+    /// The figure beside the chip's gauge: ordinary ink for live figures,
+    /// muted when stale.
     pub(super) fn text_class(self) -> cosmic::theme::Text {
         match self {
             Self::Current | Self::Low | Self::Attention | Self::Exhausted => {
@@ -2979,17 +2992,10 @@ impl ChipTone {
         }
     }
 
-    /// A figure where only an account in trouble says so, such as the status
-    /// bar's: there a healthy account is one quiet figure, so the words take
-    /// the warning too and can be read from across the window. A state such as
-    /// "Signed out" says it in words already and stays quiet.
+    /// Neutral figure ink at every usage level: percentage alone never turns
+    /// a figure yellow or red.
     pub(super) fn alert_class(self) -> cosmic::theme::Text {
-        match self {
-            Self::Low => cosmic::theme::Text::Custom(design::warning_text),
-            Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
-            Self::Attention => cosmic::theme::Text::Custom(design::muted_text),
-            Self::Current | Self::Stale => self.text_class(),
-        }
+        self.text_class()
     }
 
     /// Whether the account can't, or soon can't, take work.
@@ -2997,13 +3003,12 @@ impl ChipTone {
         matches!(self, Self::Low | Self::Exhausted | Self::Attention)
     }
 
-    /// Detailed bars retain their accent while current and healthy.
+    /// Detailed bars keep the neutral gauge accent at every live level, and
+    /// mute when figures are stale.
     fn bar_tone(self) -> design::Tone {
         design::Tone::Themed(match self {
-            Self::Current => design::accent_color,
             Self::Stale => design::muted_color,
-            Self::Low | Self::Attention => design::warning_color,
-            Self::Exhausted => design::destructive_color,
+            Self::Current | Self::Low | Self::Attention | Self::Exhausted => design::accent_color,
         })
     }
 }

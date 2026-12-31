@@ -467,11 +467,16 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
             design::muted_color,
         )
     } else {
+        let icon_tone: fn(&cosmic::Theme) -> iced::Color = match problem.icon {
+            Icon::Error => design::destructive_color,
+            Icon::Warning => design::warning_color,
+            _ => design::muted_icon_color,
+        };
         widget::icon(problem.icon.handle())
             .size(design::COMPACT_ICON_SIZE + 2)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
                 iced::widget::svg::Style {
-                    color: Some(design::warning_color(theme)),
+                    color: Some(icon_tone(theme)),
                 }
             })))
             .into()
@@ -556,11 +561,9 @@ pub(super) fn meter<'a>(
     }
     let now_seconds = unix_seconds(now) as u64;
     let countdown = reset_countdown(window, now);
-    // "Running low" (warning glyph, warning badge, and accessible label) goes
-    // by the leading window (the main week, or the longest main limit where a
-    // provider reports no week). A shorter limit colours only its own words
-    // when critical or out, and special allowances never show a "Running low"
-    // badge.
+    // "Running low" (accessible label and reset phrasing) goes by the leading
+    // window (the main week, or the longest main limit where a provider
+    // reports no week). Meters stay neutral at every usage level.
     let is_lead = account.is_none_or(|account| {
         account.headline(now).is_some_and(|lead| {
             if !lead.key.is_empty() && !window.key.is_empty() {
@@ -624,23 +627,14 @@ pub(super) fn meter<'a>(
         })
     };
     let end: Element<'a, Message> = match warning {
-        Some(words) => widget::row::with_children(vec![
-            widget::icon(Icon::Warning.handle())
-                .size(design::COMPACT_ICON_SIZE)
-                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                    iced::widget::svg::Style {
-                        color: Some(design::warning_color(theme)),
-                    }
-                })))
-                .into(),
-            design::caption(words)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .into(),
+        Some(words) => design::caption(words)
+            .class(cosmic::theme::Text::Custom(if running_low {
+                design::faint_text
+            } else {
+                design::muted_text
+            }))
+            .wrapping(cosmic::iced::widget::text::Wrapping::None)
+            .into(),
         None if !is_lead && !account::is_special_allowance(window) && !dim && !reset_passed => {
             let ordinary_allowed = account
                 .and_then(|account| account.usage().snapshot.as_ref())
@@ -652,12 +646,7 @@ pub(super) fn meter<'a>(
                     None => "out".to_owned(),
                 };
                 design::caption(words)
-                    .class(cosmic::theme::Text::Custom(design::destructive_text))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into()
-            } else if window.used > account::CRITICAL_FRACTION {
-                design::caption(countdown.unwrap_or_else(|| "low".to_owned()))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into()
             } else {
@@ -672,9 +661,7 @@ pub(super) fn meter<'a>(
             .wrapping(cosmic::iced::widget::text::Wrapping::None)
             .into(),
     };
-    // The bar keeps the accent however low it runs: the glyph and its words
-    // above say when that matters, which a coloured fill cannot. Old
-    // figures are drawn faint.
+    // The bar keeps the accent however low it runs; old figures are drawn faint.
     let tone = design::Tone::Themed(if dim {
         design::faint_color
     } else {
@@ -1550,29 +1537,16 @@ pub(super) fn pool_summary<'a>(
                 .into(),
         );
     }
-    // What runs out first, where it warns; a verdict that all is well is
-    // what the chart already shows.
+    // What runs out first, where a forecast sees it; a verdict that all is
+    // well is what the chart already shows.
     if let Some(verdict) = outlook
         .filter(|outlook| together && outlook.warning)
         .and_then(|outlook| outlook.verdict)
     {
         parts.push(
-            widget::row::with_children(vec![
-                widget::icon(Icon::Warning.handle())
-                    .size(design::COMPACT_ICON_SIZE)
-                    .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
-                        iced::widget::svg::Style {
-                            color: Some(design::warning_color(theme)),
-                        }
-                    })))
-                    .into(),
-                design::caption(verdict)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into(),
+            design::caption(verdict)
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
         );
     }
     match &forecast.chart {
@@ -1692,7 +1666,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         count => design::caption(if linked {
             format!(
                 "{count} open {} this home. It can't be removed while in use.",
-                if count == 1 { "card uses" } else { "cards use" }
+                if count == 1 { "pane uses" } else { "panes use" }
             )
         } else {
             let (panes, them) = if count == 1 {
@@ -1992,7 +1966,7 @@ pub(super) fn menu<'a>(
         }
         manage.push(
             crate::ui_controls::popover_item(
-                Icon::Changes,
+                Icon::Edit,
                 "Rename",
                 "",
                 action(Action::Rename(id.clone())),
@@ -2052,7 +2026,7 @@ pub(super) fn menu<'a>(
             }
             leave.push(
                 crate::ui_controls::popover_item(
-                    Icon::Minus,
+                    Icon::Delete,
                     if account.account.can_forget() {
                         forget_label(&account.account).to_owned()
                     } else {
@@ -2141,10 +2115,13 @@ pub(super) fn login_row<'a>(login: &'a Login) -> Element<'a, Message> {
             | LoginPhase::Unconfirmed
             | LoginPhase::SaveFailed
             | LoginPhase::CallbackBlocked
-            | LoginPhase::CodeStarted
             | LoginPhase::DiscardFailed
     ) {
         widget::icon(Icon::Warning.handle())
+            .size(design::ROW_ICON_SIZE)
+            .into()
+    } else if login.phase == LoginPhase::CodeStarted {
+        widget::icon(Icon::Terminal.handle())
             .size(design::ROW_ICON_SIZE)
             .into()
     } else {
