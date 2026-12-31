@@ -798,7 +798,9 @@ impl<'a> View<'a> {
             if unfolded { "Hide" } else { "Show" }
         ))
         .id(fold_id(fold))
-        .class(row_style(state.cursor == Some(Cursor::Fold(fold)), false))
+        .class(crate::sidebar::sidebar_button_style(
+            state.cursor == Some(Cursor::Fold(fold)),
+        ))
         .padding(0)
         .width(Length::Fill)
         .height(FOLD_HEIGHT)
@@ -850,7 +852,7 @@ impl<'a> View<'a> {
 
         let mut about = Vec::with_capacity(6);
         if row.fold.is_some()
-            && state.several_projects
+            && state.listing.names_projects
             && state.facts.avatars.contains_key(&row.card.project)
         {
             about.push(tooltip(
@@ -929,7 +931,7 @@ impl<'a> View<'a> {
         )
         .name(name)
         .id(row_id(&row.card))
-        .class(row_style(current, selected))
+        .class(crate::sidebar::sidebar_button_style(current))
         .padding(Padding::ZERO.right(space::S))
         .width(Length::Fill)
         .height(if whole {
@@ -1034,7 +1036,7 @@ impl<'a> View<'a> {
             Choice::new("Copy path", Icon::CopyPath, RowCommand::CopyPath),
         ];
         let delete = vec![Choice::new(
-            "Delete worktree…",
+            "Delete worktree",
             Icon::Delete,
             RowCommand::DeleteWorktree,
         )];
@@ -1065,6 +1067,12 @@ impl<'a> View<'a> {
         let halt = self.state.halt(row).map(|(_, halt)| halt);
         let (said, class) = self.words(&self.entry(row), halt, calendar)?.also?;
         Some((said.into_owned(), class(theme).color?))
+    }
+
+    /// The color of the status mark of `row`.
+    #[cfg(test)]
+    pub(super) fn status_color(&self, row: &'a Row, theme: &Theme) -> Option<iced::Color> {
+        self.entry(row).look().map(|(_, tone)| tone(theme))
     }
 
     /// Everything a row says, looked up.
@@ -1129,6 +1137,14 @@ impl<'a> View<'a> {
         Some((became.label()?.into(), class))
     }
 
+    /// A row under a fold has no project heading. Without a picture, its
+    /// second line names the project, which the accessible name reads too.
+    fn project_in_words(&self, row: &Row) -> bool {
+        row.fold.is_some()
+            && self.state.listing.names_projects
+            && !self.state.facts.avatars.contains_key(&row.card.project)
+    }
+
     /// What a row says beneath its title: what the work is about, and beside
     /// that the one thing that most stands in its way, which is an agent there
     /// that waits for the person, what became of problems sent back to its
@@ -1148,10 +1164,7 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut lead = Vec::new();
-        if row.fold.is_some()
-            && state.several_projects
-            && !state.facts.avatars.contains_key(&row.card.project)
-        {
+        if self.project_in_words(row) {
             lead.push(state.facts.project_name(&row.card.project).into_owned());
         }
         if row.namesake
@@ -1173,7 +1186,8 @@ impl<'a> View<'a> {
             .or_else(|| self.sent_back(entry, halt))
             .or_else(|| {
                 let trouble = entry.trouble().into_iter().next()?;
-                Some((trouble.into(), design::destructive_text as _))
+                // Its status mark has the color.
+                Some((trouble.into(), design::muted_text as _))
             })
             .or_else(|| {
                 let (needs, stopped) = needs?;
@@ -1186,12 +1200,9 @@ impl<'a> View<'a> {
             })
             // Its status mark says so beside any of the others.
             .or_else(|| {
-                let class: TextClass = if entry.left_behind() {
-                    design::warning_text
-                } else {
-                    design::muted_text
-                };
-                entry.unpushed().then(|| (UNPUSHED.into(), class))
+                entry
+                    .unpushed()
+                    .then(|| (UNPUSHED.into(), design::muted_text as _))
             });
         let comment = entry
             .item
@@ -1435,7 +1446,7 @@ impl<'a> View<'a> {
             )),
             None => name.push("local".to_owned()),
         }
-        if state.several_projects {
+        if state.listing.names_projects && !self.project_in_words(row) {
             name.push(state.facts.project_name(&row.card.project).into_owned());
         }
         // What keeps the agent from going on is among the words.
@@ -1570,9 +1581,9 @@ impl<'a> View<'a> {
             );
         } else if dismissable > 0 {
             toolbar = toolbar.push(choice(
-                "Dismiss…",
+                "Dismiss",
                 dismissable,
-                format!("Dismiss {dismissable} filed for review…"),
+                format!("Dismiss {dismissable} filed for review"),
                 Action::DismissSelected,
             ));
         }
@@ -1600,14 +1611,14 @@ impl<'a> View<'a> {
         let clearable = state.clearable().count();
         if clearable > 0 {
             let all = if clearable == 1 {
-                "Delete worktree…"
+                "Delete worktree"
             } else {
-                "Delete worktrees…"
+                "Delete worktrees"
             };
             let some = if clearable == 1 {
-                "Delete 1 worktree…".to_owned()
+                "Delete 1 worktree".to_owned()
             } else {
-                format!("Delete {clearable} worktrees…")
+                format!("Delete {clearable} worktrees")
             };
             toolbar = toolbar.push(choice(all, clearable, some, Action::DeleteSelected));
         }
@@ -1795,7 +1806,20 @@ impl<'a> Entry<'a> {
     /// pushed, changes nobody committed, that GitHub is still checking for
     /// conflicts, or that its checks passed.
     fn status(&self) -> Element<'a, Action> {
-        let look = if !self.blocked().is_empty() {
+        let slot = widget::container(match self.look() {
+            Some((icon, tone)) => tooltip(
+                sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
+                self.said().join("\n"),
+            ),
+            None => widget::Space::new().into(),
+        });
+        slot.center_x(f32::from(design::LEADING_ICON_SIZE)).into()
+    }
+
+    /// The glyph and tone of that mark. It alone has the color of what it
+    /// stands for: the words beside it are quiet.
+    fn look(&self) -> Option<(Icon, Toned)> {
+        if !self.blocked().is_empty() {
             Some((Icon::Warning, design::destructive_color as Toned))
         } else {
             match self.checks_summary().map(|checks| checks.worst) {
@@ -1816,15 +1840,7 @@ impl<'a> Entry<'a> {
                 }
                 worst => worst.map(ui_controls::check_state_look),
             }
-        };
-        let slot = widget::container(match look {
-            Some((icon, tone)) => tooltip(
-                sized_glyph(icon, tone, design::COMPACT_ICON_SIZE),
-                self.said().join("\n"),
-            ),
-            None => widget::Space::new().into(),
-        });
-        slot.center_x(f32::from(design::LEADING_ICON_SIZE)).into()
+        }
     }
 
     /// When it last changed, and what that was.
@@ -2069,58 +2085,6 @@ fn provider_mark<'a>(provider: Provider, size: f32, opacity: f32) -> Element<'a,
         }
     }))
     .into()
-}
-
-/// A line's look: nothing at rest, a little of the surface's ink under the
-/// pointer, more where the keyboard is, and the accent once it is selected.
-fn row_style(current: bool, selected: bool) -> cosmic::theme::Button {
-    fn appearance<const CURRENT: bool, const SELECTED: bool>(
-        theme: &Theme,
-        focused: bool,
-        hovered: bool,
-    ) -> widget::button::Style {
-        let fill = match (SELECTED, CURRENT) {
-            (true, current) => {
-                let mut accent = design::accent_color(theme);
-                accent.a *= if current { 0.24 } else { 0.10 };
-                Some(accent)
-            }
-            (false, true) => Some(design::ink_tint(theme, 0.08)),
-            (false, false) => (hovered
-                && !(focused && !crate::interaction::pointer_pressed_last()))
-            .then(|| design::ink_tint(theme, 0.05)),
-        };
-        ui_controls::focus_ring(
-            widget::button::Style {
-                background: fill.map(iced::Background::Color),
-                border_radius: design::RADIUS_S.into(),
-                text_color: Some(theme.current_container().on.into()),
-                ..design::button_style()
-            },
-            focused,
-            theme,
-        )
-    }
-    fn class<const CURRENT: bool, const SELECTED: bool>() -> cosmic::theme::Button {
-        cosmic::theme::Button::Custom {
-            active: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, false)
-            }),
-            disabled: Box::new(|theme| appearance::<CURRENT, SELECTED>(theme, false, false)),
-            hovered: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, true)
-            }),
-            pressed: Box::new(|focused, theme| {
-                appearance::<CURRENT, SELECTED>(theme, focused, true)
-            }),
-        }
-    }
-    match (current, selected) {
-        (false, false) => class::<false, false>(),
-        (false, true) => class::<false, true>(),
-        (true, false) => class::<true, false>(),
-        (true, true) => class::<true, true>(),
-    }
 }
 
 #[cfg(test)]

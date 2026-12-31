@@ -2,6 +2,8 @@
 //! This observer never signals, waits for, or acquires Child custody.
 use crate::{daemon::holder_registry::Process, pinned_process::PinnedProcess};
 use std::io;
+#[cfg(any(target_os = "linux", test))]
+use std::{collections::HashSet, ops::ControlFlow, path::Path};
 
 pub(super) enum Observation {
     Running { pin: PinnedProcess },
@@ -37,14 +39,56 @@ pub(super) fn identity_absent(expected: &Process) -> Result<bool, String> {
 /// only the provider process itself records.
 pub fn abandoned(holder: &Process, root: &Process) -> Result<bool, String> {
     #[cfg(target_os = "linux")]
-    return abandoned_in(std::path::Path::new("/proc"), holder, root);
+    return abandoned_in(Path::new("/proc"), holder, root);
     #[cfg(target_os = "macos")]
     return observable_survivors(holder, root);
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn abandoned_in(proc: &std::path::Path, holder: &Process, root: &Process) -> Result<bool, String> {
+fn abandoned_in(proc: &Path, holder: &Process, root: &Process) -> Result<bool, String> {
     abandoned_with_policy(proc, [holder, root], false)
+}
+
+/// [`abandoned`] for each of `actors`, a helper with its provider or what
+/// keeps one from being asked about. They share one look at the running
+/// processes: after a daemon was killed with all its agents, the next one asks
+/// about every one of them as it starts.
+pub(super) fn each_abandoned<'a>(
+    actors: impl IntoIterator<Item = Result<(&'a Process, &'a Process), String>>,
+) -> Vec<Result<bool, String>> {
+    #[cfg(target_os = "linux")]
+    return each_abandoned_in(Path::new("/proc"), actors);
+    #[cfg(target_os = "macos")]
+    return actors
+        .into_iter()
+        .map(|actor| actor.and_then(|(holder, root)| observable_survivors(holder, root)))
+        .collect();
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn each_abandoned_in<'a>(
+    proc: &Path,
+    actors: impl IntoIterator<Item = Result<(&'a Process, &'a Process), String>>,
+) -> Vec<Result<bool, String>> {
+    // Every one is found gone before the look, which would miss what a living
+    // one started after it. What is empty by then stays so, since nothing can
+    // join an empty group or session.
+    let left: Vec<_> = actors
+        .into_iter()
+        .map(|actor| actor.and_then(|(holder, root)| groups_left([holder, root], false)))
+        .collect();
+    let mut occupied = None;
+    left.into_iter()
+        .map(|groups| {
+            let Some(groups) = groups? else {
+                return Ok(false);
+            };
+            match occupied.get_or_insert_with(|| occupied_groups(proc)) {
+                Ok(occupied) => Ok(groups.iter().all(|group| !occupied.contains(group))),
+                Err(error) => Err(error.clone()),
+            }
+        })
+        .collect()
 }
 
 /// Codex execution needs a positive survivor tied to the pane. A reused PID
@@ -62,7 +106,7 @@ pub(in crate::chat) fn codex_owner_abandoned(
     let server = server.filter(|&server| server != root);
     #[cfg(target_os = "linux")]
     return abandoned_with_policy(
-        std::path::Path::new("/proc"),
+        Path::new("/proc"),
         [holder, root].into_iter().chain(server),
         true,
     );
@@ -95,24 +139,37 @@ fn observable_survivors(holder: &Process, root: &Process) -> Result<bool, String
 
 #[cfg(any(target_os = "linux", test))]
 fn abandoned_with_policy<'a>(
-    proc: &std::path::Path,
+    proc: &Path,
     processes: impl IntoIterator<Item = &'a Process>,
     exclude_reused: bool,
 ) -> Result<bool, String> {
+    match groups_left(processes, exclude_reused)? {
+        Some(groups) => groups_empty(proc, &groups, false),
+        None => Ok(false),
+    }
+}
+
+/// The process-group and session IDs that `processes` may have left others
+/// in, or `None` while one of them still runs.
+#[cfg(any(target_os = "linux", test))]
+fn groups_left<'a>(
+    processes: impl IntoIterator<Item = &'a Process>,
+    exclude_reused: bool,
+) -> Result<Option<Vec<i32>>, String> {
     let mut groups = Vec::with_capacity(3);
     for expected in processes {
         if expected.pid <= 0 || expected.start == 0 {
             return Err("Invalid retained process absence identity".into());
         }
         match Process::read(expected.pid) {
-            Ok(actual) if actual == *expected => return Ok(false),
+            Ok(actual) if actual == *expected => return Ok(None),
             Ok(_) if exclude_reused => {}
             Ok(_) => groups.push(expected.pid),
             Err(error) if error.kind() == io::ErrorKind::NotFound => groups.push(expected.pid),
             Err(error) => return Err(format!("Cannot establish exact process absence: {error}")),
         }
     }
-    groups_empty(proc, &groups, false)
+    Ok(Some(groups))
 }
 
 /// A local holder that lost its transport has exact identities for its
@@ -140,7 +197,7 @@ pub(in crate::chat) fn native_holder_exit(
         }
         groups.push(process.pid);
     }
-    if groups_empty(std::path::Path::new("/proc"), &groups, true)? {
+    if groups_empty(Path::new("/proc"), &groups, true)? {
         Ok(NativeExit::Exited)
     } else {
         Ok(NativeExit::Pending)
@@ -148,11 +205,37 @@ pub(in crate::chat) fn native_holder_exit(
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn groups_empty(
-    proc: &std::path::Path,
-    groups: &[i32],
-    allow_exited: bool,
-) -> Result<bool, String> {
+fn groups_empty(proc: &Path, groups: &[i32], allow_exited: bool) -> Result<bool, String> {
+    let mut empty = true;
+    each_process(proc, |pid, ids| {
+        if ids.iter().any(|id| groups.contains(id)) && !(allow_exited && group_member_exited(pid)?)
+        {
+            empty = false;
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(empty)
+}
+
+/// Every process-group and session ID that a process has now.
+#[cfg(any(target_os = "linux", test))]
+fn occupied_groups(proc: &Path) -> Result<HashSet<i32>, String> {
+    let mut occupied = HashSet::new();
+    each_process(proc, |_, ids| {
+        occupied.extend(ids);
+        Ok(ControlFlow::Continue(()))
+    })?;
+    Ok(occupied)
+}
+
+/// Shows `look` each process's PID with its process group and session, until
+/// it has seen enough.
+#[cfg(any(target_os = "linux", test))]
+fn each_process(
+    proc: &Path,
+    mut look: impl FnMut(i32, [i32; 2]) -> Result<ControlFlow<()>, String>,
+) -> Result<(), String> {
     let entries = std::fs::read_dir(proc)
         .map_err(|error| format!("Cannot enumerate processes for exact absence: {error}"))?;
     for entry in entries {
@@ -191,13 +274,11 @@ fn groups_empty(
         ) else {
             return Err(format!("Process {pid} has an unreadable group identity"));
         };
-        if [group, session].iter().any(|id| groups.contains(id))
-            && !(allow_exited && group_member_exited(pid)?)
-        {
-            return Ok(false);
+        if look(pid, [group, session])?.is_break() {
+            return Ok(());
         }
     }
-    Ok(true)
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -393,5 +474,138 @@ mod abandonment_tests {
         std::fs::create_dir_all(root.path().join("13")).unwrap();
         std::fs::write(root.path().join("13/stat"), "13 no-close").unwrap();
         assert!(abandoned_in(root.path(), &gone(i32::MAX - 1), &gone(i32::MAX - 2)).is_err());
+    }
+
+    #[test]
+    fn actors_asked_about_together_are_answered_as_each_would_be_alone() {
+        let me = Process::read(std::process::id() as i32).unwrap();
+        let gone = |back| Process {
+            pid: i32::MAX - back,
+            start: 1,
+        };
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        stat(root.path(), 10, 10, 10);
+        // Left in the provider's group, and in the helper's session.
+        stat(root.path(), 11, gone(4).pid, 10);
+        stat(root.path(), 12, 12, gone(5).pid);
+        let actors = [
+            (gone(1), gone(2)),
+            (me.clone(), gone(2)),
+            (gone(1), me),
+            (gone(3), gone(4)),
+            (gone(5), gone(6)),
+            (Process { pid: 0, start: 0 }, gone(1)),
+            (gone(7), gone(8)),
+        ];
+        let compare = || {
+            let alone = actors
+                .iter()
+                .map(|(helper, provider)| abandoned_in(root.path(), helper, provider))
+                .collect::<Vec<_>>();
+            let together = each_abandoned_in(
+                root.path(),
+                actors
+                    .iter()
+                    .map(|(helper, provider)| Ok((helper, provider))),
+            );
+            assert_eq!(together, alone);
+            together
+        };
+        let told = compare();
+        assert_eq!(
+            told.iter()
+                .map(|told| told.as_ref().ok().copied())
+                .collect::<Vec<_>>(),
+            [
+                Some(true),
+                Some(false),
+                Some(false),
+                Some(false),
+                Some(false),
+                None,
+                Some(true)
+            ]
+        );
+        // One that couldn't be asked about keeps its reason, beside the others.
+        assert_eq!(
+            each_abandoned_in(
+                root.path(),
+                [
+                    Err("of another boot".into()),
+                    Ok((&actors[0].0, &actors[0].1))
+                ]
+            ),
+            [Err("of another boot".into()), Ok(true)]
+        );
+        // What can't be read may belong to any that is gone.
+        for pid in ["11", "12"] {
+            std::fs::remove_dir_all(root.path().join(pid)).unwrap();
+        }
+        std::fs::create_dir_all(root.path().join("13")).unwrap();
+        std::fs::write(root.path().join("13/stat"), "13 no-close").unwrap();
+        let told = compare();
+        assert_eq!(told.iter().filter(|told| told.is_err()).count(), 5);
+        assert_eq!(told[1..3], [Ok(false), Ok(false)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "process-scan measurement; run individually with --ignored --nocapture"]
+    fn measure_each_abandoned_vs_per_chat() {
+        fn io_reads() -> (u64, u64) {
+            let text = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let value = |key| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (value("rchar:"), value("syscr:"))
+        }
+        const LOST: usize = 50;
+        let actors: Vec<(Process, Process)> = (0..LOST)
+            .map(|index| {
+                let base = i32::MAX - (index as i32) * 2;
+                (
+                    Process {
+                        pid: base,
+                        start: 1,
+                    },
+                    Process {
+                        pid: base - 1,
+                        start: 1,
+                    },
+                )
+            })
+            .collect();
+        let (r0, s0) = io_reads();
+        let t0 = std::time::Instant::now();
+        let alone: Vec<_> = actors
+            .iter()
+            .map(|(holder, root)| abandoned(holder, root).unwrap())
+            .collect();
+        let before_elapsed = t0.elapsed();
+        let (r1, s1) = io_reads();
+
+        let t1 = std::time::Instant::now();
+        let together: Vec<_> =
+            each_abandoned(actors.iter().map(|(holder, root)| Ok((holder, root))))
+                .into_iter()
+                .map(Result::unwrap)
+                .collect();
+        let after_elapsed = t1.elapsed();
+        let (r2, s2) = io_reads();
+
+        assert_eq!(alone, vec![true; LOST]);
+        assert_eq!(together, alone);
+        eprintln!(
+            "abandoned ({LOST} lost chats): before={before_elapsed:?} (rchar={}, syscr={}) -> after={after_elapsed:?} (rchar={}, syscr={})",
+            r1 - r0,
+            s1 - s0,
+            r2 - r1,
+            s2 - s1
+        );
     }
 }

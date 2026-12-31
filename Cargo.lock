@@ -934,7 +934,7 @@ dependencies = [
 
 [[package]]
 name = "cagents"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-browser"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "ash",
  "base64 0.22.1",
@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-cli"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "base64 0.22.1",
  "cagents",
@@ -1103,6 +1103,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "unicode-properties",
+ "unicode-segmentation",
  "unicode-width",
  "url",
  "uuid",
@@ -1154,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-dictate"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "base16ct",
  "cagents-build-meta",
@@ -1196,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-host"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "aes-gcm",
  "ashpd 0.13.13",
@@ -1443,7 +1444,7 @@ dependencies = [
 
 [[package]]
 name = "cagents-ui"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -1563,7 +1564,9 @@ dependencies = [
  "cagents-source-control",
  "crossbeam-channel",
  "directories",
+ "fancy-regex",
  "foldhash 0.2.0",
+ "fontconfig-parser",
  "glob",
  "hayro",
  "iced_accessibility",
@@ -1810,7 +1813,7 @@ dependencies = [
 
 [[package]]
 name = "ceditor"
-version = "0.2.25"
+version = "0.2.26"
 dependencies = [
  "async-channel",
  "cagents",

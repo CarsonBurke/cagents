@@ -224,7 +224,7 @@ impl Cagents {
             && self.chat_runtime_mut(target).is_some()
             && self.checkpoint_card_recovered_prompts(target.card)
         {
-            Task::batch([task, self.save_snapshot_soon()])
+            Task::batch([task, self.save_durable_snapshot_soon()])
         } else {
             task
         };
@@ -238,9 +238,9 @@ impl Cagents {
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
                 {
-                    self.save_navigation_soon()
+                    self.save_durable_navigation_soon()
                 } else {
-                    self.save_snapshot_soon()
+                    self.save_durable_snapshot_soon()
                 };
                 Task::batch([task, save])
             }
@@ -1588,10 +1588,14 @@ impl Cagents {
                 });
             }
             Action::Reconnect(target)
-                if self
-                    .chat_runtime(target)
-                    .and_then(|runtime| runtime.start_blocked)
-                    .is_some_and(blocked_recovery::Reopen::reopens_on_send) =>
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.start_blocked.is_some_and(|reopen| {
+                        reopen.reopens_on_send_from(
+                            runtime.files_elsewhere.is_some()
+                                || crate::device::selected().is_some(),
+                        )
+                    })
+                }) =>
             {
                 return self.reopen_stopped(target.card);
             }
@@ -2431,18 +2435,14 @@ impl Cagents {
                     runtime.recall(false);
                 }
             }
-            Action::RetryEarlierHistory(target) => {
+            Action::RetryHistory(target) => {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                let Some(sought) = runtime.failed_history_seek() else {
-                    return Task::none();
-                };
-                if !runtime.can_retry_history_seek() {
+                if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
-                runtime.earlier_page_failed = None;
-                return self.follow_into_history(target, sought);
+                return self.retry_history(target);
             }
             Action::Command(target, command) => {
                 let forks = matches!(command, Command::Branch { .. });
@@ -2937,6 +2937,11 @@ impl Cagents {
                     return view::reveal_composer_row(target, row, after_divider);
                 }
             }
+            Action::ComposerActionsPoint(target, control) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer_marked = Some(control);
+                }
+            }
             Action::ComposerActionsSubmit(target) => {
                 let (transitioning, waiting) = self.composer_menu_waits(target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
@@ -3277,6 +3282,15 @@ impl Cagents {
                 let Some(mut pending) = runtime.commands.finish(id) else {
                     return Task::none();
                 };
+                match &result {
+                    Ok(()) if pending.page.is_some() || pending.seeks() => {
+                        runtime.history_space.window_granted();
+                    }
+                    Err(error) if pending.moves_window && !chat::failure::unacknowledged(error) => {
+                        runtime.history_space.window_refused();
+                    }
+                    _ => {}
+                }
                 // Nobody asked for this check. One refused, as when another
                 // window's had already mended the conversation, says nothing.
                 if result.is_err() && runtime.automatic_check_refused(id) {
@@ -3556,13 +3570,14 @@ impl Cagents {
                         None
                     }
                     (Err(error), None) => {
-                        let failed_earlier_page = pending.page == Some(view::Page::Earlier)
-                            && runtime.snapshot.history.unfetched.unwrap_or(0) > 0;
-                        let failed_provider_seek = pending.seeks()
-                            && runtime.deferred_page == Some(HistoryNavigation::ContinueSeek);
-                        if !starting && (failed_earlier_page || failed_provider_seek) {
-                            runtime.earlier_page_failed = Some(error.clone());
+                        let missed = runtime.space_left_by(&pending).filter(|_| !starting);
+                        if let Some(page) = missed {
+                            runtime.page_missed(page, Some(error.clone()));
                         }
+                        // It is asked for once more, or the space left for it
+                        // says that it failed.
+                        let said_in_space =
+                            missed.is_some_and(|page| runtime.parent_scroll().shows_space(page));
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3626,8 +3641,10 @@ impl Cagents {
                         // A page that didn't come leaves a chat as
                         // unconnected as it was, for the reason it was, which
                         // may be yet to be told here, and one cut short by a
-                        // new start is superseded by it.
+                        // new start is superseded by it. The space left on
+                        // screen for one says so itself.
                         } else if !(unasked
+                            || said_in_space
                             || reading
                                 && (starting
                                     || runtime.disconnected
@@ -3812,9 +3829,9 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
-            Action::TogglePlan(target) => {
+            Action::PlanFinished(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.plan_collapsed = !runtime.plan_collapsed;
+                    runtime.plan_finished_shown = shown;
                 }
             }
             Action::ToggleFailure(target, key) => {
@@ -4863,7 +4880,7 @@ impl Cagents {
                         self.remember_chat_model(provider, Some(model), reasoning)
                     });
                     self.replace_chat_conversation(target.card, session);
-                    return Task::batch([self.save_snapshot_soon(), remember, refocus]);
+                    return Task::batch([self.save_durable_snapshot_soon(), remember, refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {
@@ -5078,6 +5095,7 @@ impl Cagents {
                     }
                     let written_in = view::denial_note_id(target, &request);
                     runtime.denial_notes.insert(request);
+                    runtime.request_cards.show_choices(None);
                     // The box moves the answers, and an Enter pressed twice
                     // must not send the note it opened.
                     runtime.request_cards.moved();
@@ -5128,6 +5146,7 @@ impl Cagents {
             }
             Action::FocusRequest(target) => return self.focus_request(target),
             Action::RefuseRequest(target, serial) => return self.refuse_request(target, serial),
+            Action::RequestChoices(target, open) => return self.show_request_choices(target, open),
             Action::RequestKeyboard(target, serial, focus) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
                     runtime.note_request_keyboard(serial, focus);
@@ -5341,12 +5360,15 @@ impl Cagents {
                 return self.continue_card_close(target.card, false);
             }
             Action::HistoryViewportChanged(target) => {
-                if self
-                    .chat_runtime(target)
-                    .is_some_and(Runtime::awaits_history_viewport)
-                {
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.awaits_history_viewport()
+                        || runtime.parent_scroll().unfilled().is_some()
+                }) {
                     return self.resume_history_navigation(target);
                 }
+            }
+            Action::HistorySpaceDue(target, watch) => {
+                return self.history_space_due(target, watch);
             }
             Action::Scrolled(target, subagent, scroll, direction) => {
                 return self.handle_chat_scrolled(target, subagent, scroll, direction);

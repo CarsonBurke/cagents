@@ -125,7 +125,7 @@ internal fun StepBar(next: WorkNext?, merge: MergeButton, mergeUnderWay: Boolean
             if (merge != MergeButton.None) {
                 val alone = steps.isEmpty()
                 val size = (if (alone) Modifier.weight(1f) else Modifier).heightIn(min = 48.dp)
-                val label = @Composable { Text(if (mergeUnderWay) "Merging…" else "Merge…", maxLines = 1) }
+                val label = @Composable { Text(if (mergeUnderWay) "Merging…" else "Merge", maxLines = 1) }
                 when {
                     !alone -> TextButton(onMerge, size, enabled) { label() }
                     merge == MergeButton.Next -> Button(onMerge, size, enabled) { label() }

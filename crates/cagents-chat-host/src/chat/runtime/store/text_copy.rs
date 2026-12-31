@@ -136,7 +136,8 @@ impl Store {
         Ok(())
     }
     pub(super) fn copy_remove(&mut self, ids: &[String]) -> Result<(), StoreError> {
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         let mut invalidated = false;
         for id in ids {
             invalidated |= transaction.execute("DELETE FROM copy_sources WHERE item=?1", [id])? > 0;

@@ -273,7 +273,7 @@ fn npm_prefix(provider: Provider, resolved: &Path) -> Option<&Path> {
             .any(|name| package.starts_with(name)),
             Provider::Claude => package.starts_with("@anthropic-ai/claude-code"),
             Provider::Omp => package.starts_with("@oh-my-pi/pi-coding-agent"),
-            Provider::Antigravity | Provider::Muse => false,
+            _ => false,
         };
         if known {
             return modules.parent()?.parent();

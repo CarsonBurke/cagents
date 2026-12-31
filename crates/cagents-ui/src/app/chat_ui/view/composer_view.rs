@@ -46,68 +46,62 @@ impl Runtime {
             .or(self.snapshot.history_loading.then_some(Page::Earlier))
     }
 
-    pub(super) fn history_retry_view(&self, transitioning: bool) -> Option<Element<'_, Message>> {
-        self.failed_history_seek()?;
-        let notice = if let Some(reason) = self.history_kept_back() {
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Warning,
-                crate::app::notice_body(reason),
-                None,
-            )
-        } else {
-            let retry = widget::button::text("Retry")
-                .id(card_control_id(self.target.card, "retry-earlier-history"))
-                .name("Retry loading earlier history")
+    /// What the space for history that couldn't be loaded says of it.
+    pub(super) fn history_notice(&self, notice: HistoryNotice) -> Element<'static, Message> {
+        let button = |label: &'static str, name: &'static str, enabled: bool| {
+            widget::button::text(label)
+                .id(card_control_id(self.target.card, "retry-history"))
+                .name(name)
                 .class(crate::app::notice_surface_button())
-                .on_press_maybe(
-                    (!transitioning && self.can_retry_history_seek())
-                        .then(|| action(Action::RetryEarlierHistory(self.target))),
-                );
-            crate::app::notice_surface(
-                crate::app::NoticeSeverity::Error,
-                crate::app::notice_body("Could not load earlier history"),
-                Some(retry.into()),
-            )
+                .on_press_maybe(enabled.then(|| action(Action::RetryHistory(self.target))))
+                .into()
         };
-        Some(
-            widget::container(
-                widget::container(notice).max_width(super::super::layout::READING_COLUMN),
-            )
-            .padding(step::GAP_M)
-            .center(Length::Fill)
-            .into(),
+        let (page, cause, retries) = match notice {
+            HistoryNotice::Taken { returns } => {
+                return crate::app::notice_surface_marked(
+                    widget::icon(Icon::Info.handle())
+                        .size(crate::app::NOTICE_ICON_SIZE)
+                        .into(),
+                    crate::app::notice_body("This chat was scrolled in another window."),
+                    Some(button(
+                        "Show here",
+                        "Show these messages in this window",
+                        returns,
+                    )),
+                );
+            }
+            HistoryNotice::NotKept => {
+                return widget::container(
+                    design::transcript("These messages can’t be shown right now.")
+                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                )
+                .center_x(Length::Fill)
+                .into();
+            }
+            HistoryNotice::Failed {
+                page,
+                cause,
+                retries,
+            } => (page, cause, retries),
+        };
+        let retry = button(
+            "Retry",
+            match page {
+                Page::Earlier => "Retry loading earlier messages",
+                Page::Newer | Page::Latest => "Retry loading later messages",
+            },
+            retries,
+        );
+        crate::app::notice_surface(
+            crate::app::NoticeSeverity::Error,
+            crate::app::notice_body(match (page, cause) {
+                (Page::Earlier, Cause::Lost) => "Earlier messages didn’t arrive.",
+                (Page::Earlier, Cause::Refused) => "Earlier messages couldn’t be read.",
+                (Page::Newer | Page::Latest, Cause::Lost) => "Later messages didn’t arrive.",
+                (Page::Newer | Page::Latest, Cause::Refused) => "Later messages couldn’t be read.",
+            }),
+            Some(retry),
         )
-    }
-
-    /// The plan the conversation is working to, or nothing where the provider
-    /// has published none.
-    ///
-    /// Only the newest plan is drawn, and only as its steps' current state:
-    /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. It is a card of its own, headed by how far along it is;
-    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
-    /// cannot take the pane from the conversation it is about.
-    ///
-    /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
-        let working = self.plan_shown()?;
-        Some(plan_card_in(
-            &self.snapshot.plan,
-            working,
-            self.plan_collapsed,
-            plan_ceiling(pane_height),
-            Some(Action::TogglePlan(self.target)),
-        ))
-    }
-
-    /// Whether the pinned plan is drawn, and if so whether the agent is at
-    /// work on its step in hand; see [`Self::plan_view`].
-    pub(in crate::app::chat_ui) fn plan_shown(&self) -> Option<bool> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        self.snapshot.pinned_plan(self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -956,6 +950,12 @@ impl Runtime {
                 );
                 divided = true;
             }
+            let current = chosen.map_or(RowCurrent::Menu, |chosen| RowCurrent::Searched {
+                enter: chosen == index,
+            });
+            // The pointer moves the row Enter takes, as the arrows do.
+            let marks = (enabled && chosen.is_some_and(|chosen| chosen != index))
+                .then(|| action(Action::ComposerActionsPoint(target, control.clone())));
             let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
                     saw_action = true;
@@ -964,7 +964,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1017,7 +1017,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1028,9 +1028,6 @@ impl Runtime {
                                 Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
-                    let current = RowCurrent::Menu {
-                        enter: chosen == Some(index),
-                    };
                     let mut button = menu_row(
                         Some(icon),
                         label.clone(),
@@ -1057,9 +1054,7 @@ impl Runtime {
                         name.description,
                         crate::ui_controls::FadeEdge::End,
                         badge,
-                        RowCurrent::Menu {
-                            enter: chosen == Some(index),
-                        },
+                        current,
                     )
                     .name(format!("{kind}: {}", name.label()))
                     .id(control)
@@ -1070,7 +1065,7 @@ impl Runtime {
                 }
             };
             rows.push(crate::ui_controls::listbox::option(
-                row_element,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }
@@ -1699,7 +1694,7 @@ impl Runtime {
                 rows.extend(listed);
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])

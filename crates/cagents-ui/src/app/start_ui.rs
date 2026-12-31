@@ -547,7 +547,7 @@ impl Cagents {
             section(
                 "1. Open a project folder",
                 Some("Agents read and edit the files in it. A Git repository works best."),
-                self.with_clone(open_folder("Open folder…")),
+                self.with_clone(open_folder("Open folder")),
             ),
             section(
                 "2. Check your agents",
@@ -568,7 +568,7 @@ impl Cagents {
                     "This window works on {device}. Agents run there, with its files and its sign-ins."
                 ),
             ),
-            open_folder(format!("Open folder on {device}…")),
+            open_folder(format!("Open folder on {device}")),
         ];
         content.extend(self.conversations_section());
         content.push(section(
@@ -631,7 +631,7 @@ impl Cagents {
         if !rows.is_empty() {
             content.push(list(rows));
         }
-        let open_folder = button::secondary("Open another folder…")
+        let open_folder = button::secondary("Open another folder")
             .icon(Icon::OpenFolder)
             .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
             .into();
@@ -981,7 +981,7 @@ impl Cagents {
             "Saved chats".to_owned()
         };
         let show_all = || {
-            button::quiet("Show all…")
+            button::quiet("Show all")
                 .name(title.clone())
                 .on_press(Message::ResumeConversation(resume_ui::Action::Open))
         };

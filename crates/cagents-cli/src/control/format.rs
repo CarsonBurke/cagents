@@ -7,6 +7,7 @@ use std::{
 };
 
 use serde_json::Value;
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::CommandOutput;
@@ -159,8 +160,7 @@ fn render(headers: &[&str], rows: Vec<Vec<String>>, empty: &str) -> String {
 /// The fewest characters a listed session or agent ID is shown by. Eight
 /// hexadecimal digits keep a prefix unique among the few hundred sessions
 /// and agents one daemon hosts, and the commands that name them, such as
-/// `send`, `transcript` and `agent`, accept a unique prefix. `terminal`
-/// commands take a full ID, so a plain shell's is listed whole.
+/// `send`, `transcript`, `agent` and `terminal`, accept a unique prefix.
 pub(super) const MIN_ABBREVIATION: usize = 8;
 
 /// The shortest prefix length, at least [`MIN_ABBREVIATION`], that tells
@@ -238,39 +238,43 @@ pub(super) fn prefix(id: &str, length: usize) -> &str {
 
 /// `text` in at most `width` columns, ending in an ellipsis when cut.
 pub(super) fn clip(text: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if text.width() <= width {
         return text.to_owned();
     }
-    let mut clipped = String::new();
+    // A variation selector can widen the preceding character. Count the
+    // whole grapheme, so even the last one fits beside the ellipsis.
+    let mut end = 0;
     let mut used = 0;
-    for character in text.chars() {
-        let size = character.width().unwrap_or(0);
-        if used + size + 1 > width {
+    for grapheme in text.graphemes(true) {
+        used += grapheme.width();
+        if used >= width {
             break;
         }
-        used += size;
-        clipped.push(character);
+        end += grapheme.len();
     }
-    clipped.truncate(clipped.trim_end().len());
-    clipped.push('…');
-    clipped
+    format!("{}…", text[..end].trim_end())
 }
 
 /// `path` in at most `width` columns, starting with an ellipsis when cut,
 /// so it keeps its end: "…/repositories/notes". Where it can, the cut falls
 /// at a `/`, so what is left begins with a whole name.
 pub(super) fn clip_start(path: &str, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
     if path.width() <= width {
         return path.to_owned();
     }
     let mut start = path.len();
     let mut used = 0;
-    for (index, character) in path.char_indices().rev() {
-        let size = character.width().unwrap_or(0);
-        if used + size + 1 > width {
+    for (index, grapheme) in path.grapheme_indices(true).rev() {
+        used += grapheme.width();
+        if used >= width {
             break;
         }
-        used += size;
         start = index;
     }
     let kept = &path[start..];
@@ -825,6 +829,12 @@ mod tests {
         assert_eq!(clip("exactly10!", 10), "exactly10!");
         assert_eq!(clip("one two three", 9), "one two…");
         assert_eq!(clip("界界界界", 5), "界界…");
+        assert_eq!(clip("#\u{fe0f}abc", 2), "…");
+        assert_eq!(clip_start("abc#\u{fe0f}", 2), "…");
+        assert_eq!(clip("👩‍💻abc", 3), "👩‍💻…");
+        assert_eq!(clip_start("abc👩‍💻", 3), "…👩‍💻");
+        assert_eq!(clip("abc", 0), "");
+        assert_eq!(clip_start("abc", 0), "");
     }
 
     #[test]

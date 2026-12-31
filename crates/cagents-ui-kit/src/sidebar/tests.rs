@@ -1461,13 +1461,15 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
     assert!(natural("feat") >= natural("") - 0.5);
     for width in [55.0, 105.0, 170.0] {
         let texts = drawn_texts(
-            search_label(
+            search_text(
                 label,
                 "feat",
                 child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
-            ),
+            )
+            .width(Length::Fill)
+            .into(),
             width,
         );
         assert_eq!(texts.len(), 1, "{texts:?}");
@@ -1547,6 +1549,8 @@ use cosmic::iced::{
     advanced::{Layout, layout, widget::Tree},
 };
 use uuid::Uuid;
+
+mod found_rows;
 
 #[test]
 fn navigation_cache_invalidates_attention_query_and_disclosure_but_reuses_identical_views() {
@@ -5080,6 +5084,47 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// A row's tip leaves out the name the row shows, and says it where the row
+/// has no room for all of it.
+#[test]
+fn a_rows_tip_says_only_what_the_row_leaves_out() {
+    let lay_out = |width: f32| {
+        let shown = NameShown::default();
+        let mut label: Element<'static, SidebarAction> = shown
+            .text(search_text(
+                "Weekly dependency check",
+                "",
+                14.0,
+                theme::Text::Default,
+                TitleWeight::Row,
+            ))
+            .width(Length::Fill)
+            .into();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(&label);
+        label.as_widget_mut().layout(
+            &mut tree,
+            &headless_renderer(),
+            &cosmic::iced::advanced::layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(width, 32.0),
+            ),
+        );
+        shown
+    };
+    let name = "Weekly dependency check";
+    let roomy = lay_out(400.0);
+    let tip = format!("{name} · Every project");
+    assert_eq!(roomy.beyond(&tip, name), "Every project");
+    assert_eq!(roomy.beyond(&format!("{name}\nOn main"), name), "On main");
+    assert_eq!(roomy.beyond(name, name), "");
+    assert_eq!(
+        roomy.beyond("Weekly dependency checks", name),
+        "Weekly dependency checks"
+    );
+    assert_eq!(lay_out(60.0).beyond(&tip, name), tip);
+    assert_eq!(NameShown::none().beyond(&tip, name), tip);
+}
+
 /// Resting on one of a row's actions opens that action's tooltip alone.
 /// Beside it, the row's own opens.
 #[test]
@@ -5973,6 +6018,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                None,
             ),
             width,
         )
@@ -6031,7 +6077,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         ..
-    } = row_button_style::<false, false, SIDEBAR_FILL>(false)
+    } = row_button_style::<false, false, false>(false)
     else {
         unreachable!();
     };
@@ -6056,7 +6102,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         disabled,
-    } = row_button_style::<true, false, SIDEBAR_FILL>(true)
+    } = row_button_style::<true, false, false>(true)
     else {
         unreachable!();
     };
@@ -6087,7 +6133,7 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     // unselected ones use the neutral focus fill (plus an inner neutral edge
     // in high contrast). Never an outer outline or accent color.
     for (style, selected) in [
-        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (row_button_style::<false, false, true>(false), false),
         (pinning_row_style(false), false),
         (pinning_row_style(true), true),
     ] {
@@ -7470,7 +7516,7 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
 
     let diverged = standing(2, 1);
     let (names, actions) = shows(&diverged, &state);
-    assert!(says(&names, "Pull 1 commit from origin/main…"), "{names:?}");
+    assert!(says(&names, "Pull 1 commit from origin/main"), "{names:?}");
     assert_eq!(pulls(&actions), [], "it asks first");
     let ask = actions
         .iter()
@@ -8842,7 +8888,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     let with_paths = |commands: &[&'static str]| [commands, &paths].concat();
     assert_eq!(
         labels(&state, ChangeArea::Unstaged, "a.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&["Open", "Stage", "Discard changes", "Select", "Select all"])
     );
     assert_eq!(
         labels(&state, ChangeArea::Staged, "s.rs"),
@@ -8859,7 +8905,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         labels(&state, ChangeArea::Unstaged, "a.rs"),
         [
             "Stage 3 files",
-            "Discard 3 files…",
+            "Discard 3 files",
             "Deselect",
             "Clear selection"
         ]
@@ -8869,7 +8915,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         with_paths(&[
             "Open",
             "Stage",
-            "Discard changes…",
+            "Discard changes",
             "Add to .gitignore",
             "Select",
             "Select all"
@@ -9866,7 +9912,7 @@ fn only_a_managed_folder_row_offers_new_files_and_folders() {
         new_entry_commands(true, menus(true))
             .map(|(label, _, directory)| (label, directory))
             .collect::<Vec<_>>(),
-        vec![("New file…", false), ("New folder…", true)],
+        vec![("New file", false), ("New folder", true)],
     );
     for (directory, file_management) in [(false, true), (true, false), (false, false)] {
         assert_eq!(
@@ -10021,7 +10067,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         );
     }
     // A selection deletes those of its rows that can go, and counts no other.
-    for (selected, label) in [(2, "Delete 1 worktree…"), (3, "Delete 2 worktrees…")] {
+    for (selected, label) in [(2, "Delete 1 worktree"), (3, "Delete 2 worktrees")] {
         assert_eq!(
             offered(selected, 1),
             [(label.to_owned(), ProjectCommand::Delete)]
@@ -10091,7 +10137,7 @@ fn a_selection_counts_the_checkouts_that_stay() {
                 RowOffers::default(),
             )
         };
-        let label = "Delete 1 worktree…";
+        let label = "Delete 1 worktree";
         assert_eq!(
             chosen_in_menu(menu(), label).and_then(|sent| sent.last().cloned()),
             deletes.then_some(SidebarAction::DeleteSelectedRows),
@@ -10502,7 +10548,7 @@ fn chosen_in_menu(
 /// missing or signed out: greyed, with what to do about it, on which device.
 #[test]
 fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
-    const PULL_REQUEST: &str = "Open or create pull request…";
+    const PULL_REQUEST: &str = "Open or create pull request";
     const REASON: &str = "Sign in with gh auth login";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |has_branch, github, device, known_pull_request| {
@@ -10569,7 +10615,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 /// as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
-    const NEW_WORKTREE: &str = "New worktree from this branch…";
+    const NEW_WORKTREE: &str = "New worktree from this branch";
     const REASON: &str = "Commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
@@ -13509,6 +13555,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        None,
     )
 }
 
@@ -14625,7 +14672,14 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     let width = natural + 40.0;
     for query in ["", "review"] {
         let texts = drawn_texts(
-            titled_label(title, Some(place), query, RowInk::Full, TitleWeight::Row),
+            titled_label(
+                title,
+                Some(place),
+                query,
+                RowInk::Full,
+                TitleWeight::Row,
+                &NameShown::default(),
+            ),
             width,
         );
         let (_, bounds) = texts
@@ -18269,7 +18323,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
     }
 }
 
-/// A dialog disables an unavailable row's Try again and Remove… without
+/// A dialog disables an unavailable row's Try again and Remove without
 /// dropping either, so the row keeps its shape under the dialog (#7465).
 #[test]
 fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
@@ -18286,12 +18340,12 @@ fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
     let state = SidebarState::default();
     let drawn = |modal_open: bool| {
         let mut texts = drawn_texts(project_list(&model, &state, false, modal_open), 320.0);
-        texts.retain(|(text, _)| text == "Try again" || text == "Remove…");
+        texts.retain(|(text, _)| text == "Try again" || text == "Remove");
         texts
     };
     let open = drawn(false);
     assert_eq!(
-        open.iter().filter(|(text, _)| text == "Remove…").count(),
+        open.iter().filter(|(text, _)| text == "Remove").count(),
         2,
         "{open:?}"
     );
@@ -22711,7 +22765,7 @@ fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
             ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
             ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
             (
-                "New worktree from here…".to_owned(),
+                "New worktree from here".to_owned(),
                 run(CommitCommand::NewWorktree)
             ),
         ]
@@ -26910,9 +26964,9 @@ fn a_bots_menu_groups_what_its_row_offers() {
             "-",
             "Pin",
             "Duplicate",
-            "Export…",
+            "Export",
             "-",
-            "Remove…"
+            "Remove"
         ]
     );
     bot.pinned = true;

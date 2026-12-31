@@ -75,44 +75,28 @@ fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
     assert!(app.core.keyboard_nav(), "the reader's choice is restored");
 }
 
-/// The row Enter takes stands off the row under the pointer: it is
-/// tinted with the accent, the hovered row only with the text color, so
-/// the two differ in hue and the hovered one is nearer a plain row, in
-/// the light theme as in the dark, where neutral shades sit close.
+/// One result is highlighted, whichever of the pointer and the keys moved
+/// last: the pointer moves the row Enter takes and draws nothing of its own.
 #[test]
-fn the_selected_row_stands_off_a_hovered_one() {
-    let fill = |style: cosmic::widget::button::Style| match style.background {
-        Some(cosmic::iced::Background::Color(color)) => color,
-        _ => cosmic::iced::Color::TRANSPARENT,
-    };
+fn the_pointer_moves_the_row_enter_takes() {
     for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
-        let cosmic::theme::Button::Custom { active, .. } = palette_row_style(true) else {
+        let cosmic::theme::Button::Custom { hovered, .. } = sidebar::navigation_row_style(false)
+        else {
             unreachable!("palette rows are custom styled");
         };
-        let cosmic::theme::Button::Custom { hovered, .. } = palette_row_style(false) else {
-            unreachable!("palette rows are custom styled");
-        };
-        // Over the palette's surface, as drawn.
-        let ground = crate::design::floating_fill(&theme);
-        let over = |fill: cosmic::iced::Color| crate::design::mix(ground, fill, fill.a);
-        let chroma = |color: cosmic::iced::Color| {
-            color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b)
-        };
-        let plain = over(cosmic::iced::Color::TRANSPARENT);
-        let hovered = over(fill(hovered(false, &theme)));
-        let selected = over(fill(active(false, &theme)));
-        assert!(
-            chroma(selected) > chroma(hovered) + 0.04,
-            "the selected row is tinted, the hovered one neutral: {selected:?}, {hovered:?}"
-        );
-        let distance = |a: cosmic::iced::Color, b: cosmic::iced::Color| {
-            ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
-        };
-        assert!(
-            distance(hovered, plain) < distance(selected, hovered),
-            "plain {plain:?}, hovered {hovered:?}, selected {selected:?}"
-        );
+        assert_eq!(hovered(false, &theme).background, None);
     }
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::Palette(Action::Open)));
+    assert_eq!(app.selected_palette_index(), Some(0));
+    drop(app.update(Message::Palette(Action::Pointed(1))));
+    assert_eq!(app.selected_palette_index(), Some(1));
+    drop(app.step_palette_selection(ListStep::Next));
+    assert_eq!(
+        app.selected_palette_index(),
+        Some(2),
+        "the keys go on from it"
+    );
 }
 
 #[test]
@@ -148,7 +132,7 @@ fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
     for selected in [false, true] {
         let cosmic::theme::Button::Custom {
             active, hovered, ..
-        } = palette_row_style(selected)
+        } = sidebar::navigation_row_style(selected)
         else {
             unreachable!("palette rows are custom styled");
         };
@@ -1308,8 +1292,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("next workspace", "Next channel or worktree"),
         ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
-        ("new worktree", "New worktree…"),
-        ("worktree", "New worktree…"),
+        ("new worktree", "New worktree"),
+        ("worktree", "New worktree"),
         ("browser", super::super::start_ui::NEW_BROWSER),
         ("copy path", "Copy path"),
         ("onboard", "Open channel: New onboarding · cagents"),
@@ -1633,10 +1617,10 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let empty = context_inspector_test_app(false);
     assert!(offers(&empty, NEW_BROWSER), "a page needs nothing open");
     for idle in [
-        "New worktree…",
+        "New worktree",
         "Copy path",
         "Close other panes",
-        "Fork chat…",
+        "Fork chat",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
@@ -1648,7 +1632,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let (_, _, message) = app
         .palette_entries()
         .into_iter()
-        .find(|(label, ..)| label.as_str() == "New worktree…")
+        .find(|(label, ..)| label.as_str() == "New worktree")
         .unwrap();
     assert!(matches!(
         message,
@@ -1656,7 +1640,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
             if project_id == project.id && repository == project.repository
     ));
     app.sidebar_model.projects[0].kind = ProjectKind::Folder;
-    assert!(!offers(&app, "New worktree…"), "a folder has no worktrees");
+    assert!(!offers(&app, "New worktree"), "a folder has no worktrees");
     // An application page works in no folder.
     drop(app.open_utility_card(CardKind::Settings));
     assert!(!offers(&app, "Copy path"));
@@ -1673,11 +1657,11 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
 
     let mut chat = context_inspector_test_app(false);
     let card = draft_chat(&mut chat);
-    assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
+    assert!(!offers(&chat, "Fork chat"), "nothing was said yet");
     set_forkable(&mut chat, card, false);
-    assert!(offers(&chat, "Fork chat…"));
+    assert!(offers(&chat, "Fork chat"));
     set_forkable(&mut chat, card, true);
-    assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
+    assert!(!offers(&chat, "Fork chat"), "a turn is under way");
 }
 
 #[test]

@@ -4717,6 +4717,7 @@ fn a_read_that_fails_gives_no_keyboard_back_later() {
 #[test]
 fn a_refused_submission_keeps_the_keyboard_in_the_popover() {
     use crate::ui_controls::accessibility_probe::keyboard_enters;
+    use iced_accessibility::accesskit::Role;
     let mut state = ready();
     state.target.as_mut().unwrap().repository =
         GitHubRepoKey::new("refused-focus.invalid", None, "o", "r").unwrap();
@@ -4740,7 +4741,7 @@ fn a_refused_submission_keeps_the_keyboard_in_the_popover() {
     let nodes = accessible_nodes(state.review_popup());
     let submit = nodes
         .iter()
-        .find(|node| node.label() == Some("Submit review"));
+        .find(|node| node.role() == Role::Button && node.label() == Some("Submit review"));
     let said = state.discussion.submit_error.as_deref();
     assert!(said.is_some());
     assert_eq!(submit.expect("it can be sent again").description(), said);
@@ -5799,4 +5800,26 @@ fn early_text_belongs_to_whoever_wrote_what_it_goes_on_from() {
         assert_eq!(state.discussion.comment.text().trim_end(), text);
         assert_eq!(state.discussion.comment_by.as_deref(), Some(whose));
     }
+}
+
+/// The editors of the review popover stand on it, not on the pane it covers.
+#[test]
+fn the_review_popovers_editors_fade_into_it() {
+    use crate::ui_controls::accessibility_probe::assert_editors_fade_into_their_surface;
+
+    let mut state = ready();
+    drop(state.update_discussion(Action::Begin(anchor())));
+    let lines = "a line\n".repeat(40);
+    write_draft(&mut state, &lines);
+    drop(state.update_discussion(Action::ToggleReview));
+    state.discussion.summary = text_editor::Content::with_text(&lines);
+    let faded = assert_editors_fade_into_their_surface(
+        || {
+            widget::container(state.review_popup_for_test())
+                .class(design::elevated())
+                .into()
+        },
+        iced::Size::new(700, 1000),
+    );
+    assert_eq!(faded, ["Review summary", "Review comment"]);
 }

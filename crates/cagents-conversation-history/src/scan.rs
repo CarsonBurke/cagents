@@ -21,7 +21,7 @@ const MAX_RECORD_BYTES: usize = 32 << 20;
 /// How much of one part of a message is read.
 const PART_BYTES: usize = 256 * 1024;
 /// Bytes compared before a scan's offset to confirm the file only grew.
-const BOUNDARY_BYTES: u64 = 256;
+pub(crate) const BOUNDARY_BYTES: u64 = 256;
 /// How much of a prompt or reply is kept for the preview.
 const EXCERPT_CHARS: usize = 600;
 /// How much of everything the user asked is kept for search.
@@ -509,16 +509,31 @@ pub(crate) fn read_uncached(file: &std::fs::File) {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn uncache(file: &std::fs::File) {
+    uncache_range(file, 0, 0);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn uncache_range(file: &std::fs::File, offset: u64, len: u64) {
     use std::os::fd::AsRawFd;
+    let Ok(offset) = libc::off_t::try_from(offset) else {
+        return;
+    };
+    let Ok(len) = libc::off_t::try_from(len) else {
+        return;
+    };
     // SAFETY: advisory only, on a descriptor this function borrows.
     unsafe {
-        libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        libc::posix_fadvise(file.as_raw_fd(), offset, len, libc::POSIX_FADV_DONTNEED);
     }
 }
 
 /// See [`read_uncached`]: Darwin read it without caching it.
 #[cfg(target_os = "macos")]
 pub(crate) fn uncache(_file: &std::fs::File) {}
+
+/// See [`read_uncached`]: Darwin read it without caching it.
+#[cfg(all(target_os = "macos", feature = "host"))]
+pub(crate) fn uncache_range(_file: &std::fs::File, _offset: u64, _len: u64) {}
 
 /// Reads records into a scan.
 struct Records<'a> {
@@ -747,8 +762,8 @@ impl<'a> Records<'a> {
                     _ => {}
                 }
             }
-            // The catalog lists no transcript of theirs to read.
-            Provider::Antigravity | Provider::Muse => {}
+            // The catalog lists no transcript of ACP providers to read.
+            _ => {}
         }
     }
 

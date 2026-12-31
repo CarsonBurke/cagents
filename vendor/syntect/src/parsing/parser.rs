@@ -10,9 +10,10 @@
 // See https://github.com/rust-lang/rust/blob/1.54.0/library/core/src/hash/mod.rs#L717-L725
 #![allow(clippy::mutable_key_type)]
 
-use super::plan::{Place, Plan};
+use super::plan::{Place, Plan, Planned};
 use super::regex::Region;
 use super::scope::*;
+use super::spaces::Spaces;
 use super::syntax_definition::*;
 use crate::parsing::syntax_definition::ContextId;
 use crate::parsing::syntax_set::{SyntaxReference, SyntaxSet};
@@ -185,21 +186,29 @@ impl Known {
         self.misses.is_empty() || misses().map_or(true, |misses| misses.until <= at)
     }
 
-    /// Notes that `pattern`, which the engine can search for in one go, doesn't
-    /// match at `at`.
+    /// Notes that `pattern` doesn't match at `at`.
     ///
     /// It may have read the rest of the line to tell. Doing so at every place
     /// of a long line takes time in the square of its length, so there one
-    /// search tells for all places up to the next match.
-    fn missed(&mut self, pattern: &MatchPattern, line: &str, at: usize) {
-        if !self.long {
+    /// miss can rule out a run of spaces. Where the whole pattern is one
+    /// automaton a search tells for all places up to the next match.
+    fn missed(&mut self, pattern: &MatchPattern, planned: &Planned, line: &str, at: usize) {
+        let until = planned.spaces.missed_until(line, at);
+        if until > at + 1 {
+            self.misses_until(pattern, until);
+        }
+        // Even a miss that skipped spaces counts. Otherwise a pattern
+        // that reads far ahead can do so again at every separate run.
+        if !planned.plain {
             return;
         }
         let misses = self.misses.entry(pattern).or_default();
         misses.times += 1;
         if misses.times == Self::OFTEN {
             misses.times = 0;
-            misses.until = pattern.regex().misses_until(line, at, self.ascii);
+            misses.until = misses
+                .until
+                .max(pattern.regex().misses_until(line, at, self.ascii));
         }
     }
 
@@ -615,8 +624,11 @@ impl ParseState {
                     let end = match regex.end_at(line, at, known.ascii) {
                         Ok(Some(end)) => end,
                         Ok(None) => {
-                            if planned.plain {
-                                known.missed(pattern, line, at);
+                            if known.long
+                                && (planned.spaces != Spaces::Never || planned.plain)
+                                && filled.is_none()
+                            {
+                                known.missed(pattern, planned, line, at);
                             }
                             continue;
                         }

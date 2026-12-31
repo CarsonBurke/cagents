@@ -527,7 +527,7 @@ its version.
 `localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
-`cagents`, through **Connect to a device…** or in the fixture's
+`cagents`, through **Connect to a device** or in the fixture's
 `devices.json` (under `cagents-development-NAME` for a session started with
 `--instance NAME`), then choose it from the window's device menu:
 
@@ -561,7 +561,7 @@ session with `--ui-trace`. Seed the folder once inside that session:
 evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
 ```
 
-Open the fixture device's window and choose **Browse device files…** from
+Open the fixture device's window and choose **Browse device files** from
 its device menu. Paste the printed directory into **Directory** and press
 Enter. Use the same viewport and scroll gestures for both revisions, then
 compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
@@ -974,7 +974,9 @@ the project the remote `https://github.com/Octo-Org/Fixture-App` while the
 forge reports `octo-org/fixture-app` as the canonical name. The forge answers
 review context, files, discussion and checkout reads for #57. Git fetches the
 base, pull request head and `fix/cache-key` branch from the fixture's local
-repository.
+repository. Add `--discussed` for comments, a review that asks for changes,
+checks in every state, labels, reviewers, an issue it closes, and other open
+and closed issues to list, read, answer, close and reopen.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
@@ -1399,7 +1401,8 @@ app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, with its `"thinking"`
 streamed word by word meanwhile, and `"tokenUsage"` publishes its context
-counts. Without the file the thread is named `Offline tool rows`. A thread that
+counts. `"failure"` ends the turn on its `"message"` instead of the answer,
+after `"retries"` attempts to reconnect. Without the file the thread is named `Offline tool rows`. A thread that
 `home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
 that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
@@ -1414,7 +1417,7 @@ evidence cli --json agent spawn --provider codex --surface chat \
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
-evidence drive click 'Attach files or images…' >/dev/null
+evidence drive click 'Attach files or images' >/dev/null
 ```
 
 With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
@@ -1723,6 +1726,7 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
+| A long Codex turn that lost its connection and failed, then another message after it, and one that failed on an unknown error | [`tests/fixtures/failed-turn-scene.sh`](../tests/fixtures/failed-turn-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is, with `--codex tool-rows`; its header lists its shots |
 | A chat whose agent is gone, what a message sent there does, one whose start fails, and chats whose daemon aborts under an open window | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
 | Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
@@ -2445,6 +2449,7 @@ These files under `FAKE_ACP_STATE` switch states that last across processes:
 | `signed-out` | every new or loaded session and every prompt answers that sign-in is required |
 | `no-allowance` | every prompt is refused as a login with no usage allowance, and Muse's `usage --json` reports none |
 | `no-images` | `initialize` advertises no inline images, as some ACP agents don't; files still go as links |
+| `permission-options.json` | the array of options for a `permission` prompt. Each option has an `optionId`, a display `name` and a `kind`. Only the kind decides whether the edit goes ahead, even for an `allow_once` named `deny` |
 | `hang-probe` | a session opened by the account probe (`--app-data-dir`) never answers, as one that times out |
 | `keyring-locked` | Antigravity's sign-in is in a desktop keyring left locked by a boot with no graphical login: every new or loaded session and every prompt answers that sign-in is required, unless `AGY_CLI_FORCE_FILE_TOKEN_STORAGE` is set and the reported version is 1.5.18 or later |
 | `keyring-only` | Antigravity's sign-in is in the desktop keyring alone, as it was before cagents kept it in a file: an `agy` that keeps it in a file (the variable set, 1.5.18 or later) answers that sign-in is required until `agy acp --login` with the variable set removes the marker |
@@ -2624,7 +2629,7 @@ mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
-that daemon runs shows as not allowed until **Allow…** or
+that daemon runs shows as not allowed until **Allow** or
 `scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
 fingerprint as `cli mobile phones` lists it; one already there when it first
 starts is allowed what it says:

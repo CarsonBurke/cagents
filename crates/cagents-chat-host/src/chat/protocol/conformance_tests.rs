@@ -916,7 +916,7 @@ impl AcpDriver {
                     session_id: None,
                     draft_model: None,
                 };
-                let (_, adapter) = super::acp::muse::create(&launch, true).unwrap();
+                let (_, adapter) = super::acp::create(&super::acp::muse::PROFILE, &launch).unwrap();
                 (adapter, "01a1f155-1f9e-7081-b35f-88ead0a9187d".into())
             }
             _ => unreachable!("AcpDriver only serves Antigravity and Muse"),

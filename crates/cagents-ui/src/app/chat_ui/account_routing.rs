@@ -298,7 +298,7 @@ impl Cagents {
         self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(
-                |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu()),
+                |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu() || runtime.shows_other_answers()),
             )
     }
 
@@ -944,7 +944,7 @@ impl Cagents {
             remember,
             remember_harness,
             skills,
-            self.save_snapshot_soon(),
+            self.save_durable_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
                 .map(cosmic::Action::App),
         ])

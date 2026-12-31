@@ -2,13 +2,14 @@
 //! asked of the device as a [`ReviewOperation`], which the device's daemon
 //! answers with its own gh and Git in the checkout.
 
-use super::{answer_repository, predates_request};
+use super::{ask_device, predates_request};
 use cagents::chat_pictures::{CommittedPicture, Unread};
 use cagents::github::{
-    AddReviewThreadRequest, GitHubError, GitHubReviewApi, GitHubService, ListPullRequestsRequest,
-    PendingReview, PullRequest, PullRequestComment, PullRequestConversation, PullRequestFilePage,
-    PullRequestFiles, PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest,
-    ReviewContext, ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
+    AddReviewThreadRequest, FailedStep, GitHubError, GitHubReviewApi, GitHubService, IssueDetail,
+    IssuePage, ListPullRequestsRequest, PendingReview, PullRequest, PullRequestActivity,
+    PullRequestComment, PullRequestConversation, PullRequestFilePage, PullRequestFiles,
+    PullRequestPage, PullRequestReviewThread, ReplyToThreadRequest, ReviewContext,
+    ReviewMutationOutcome, ReviewRefresh, SubmitReviewRequest, SubmittedReview,
     polling::{self, RateLimit},
     review_requests,
 };
@@ -30,18 +31,26 @@ macro_rules! answer {
     };
 }
 
-/// How a window reaches its device: one request, one answer.
-pub type Transport =
-    Arc<dyn Fn(RepositoryRequest) -> Result<RepositoryReply, String> + Send + Sync>;
+/// How a window reaches its device. Only a read can give up its connection.
+pub type Transport = Arc<
+    dyn Fn(RepositoryRequest, Option<&CancellationToken>) -> Result<RepositoryReply, String>
+        + Send
+        + Sync,
+>;
 
 /// What a window says when its device's daemon predates reviewing pull
 /// requests, for a device named `device`.
 pub fn review_outdated(device: Option<&str>) -> String {
+    outdated(device, "review pull requests")
+}
+
+/// What a window says when its device's daemon is too old to `act`.
+fn outdated(device: Option<&str>, act: &str) -> String {
     match device {
         Some(device) => {
-            format!("{device} has an older cagents. Update {device} to review pull requests here.")
+            format!("{device} has an older cagents. Update {device} to {act} here.")
         }
-        None => "This device has an older cagents. Update it to review pull requests here.".into(),
+        None => format!("This device has an older cagents. Update it to {act} here."),
     }
 }
 
@@ -75,8 +84,8 @@ pub fn window_picture(
 }
 
 /// A review's [`GitHubReviewApi`] and [`PullRequestGit`] on a device, for
-/// one checkout there. A request it is waiting on runs to its end on the
-/// device; cancelling stops only one not yet sent.
+/// one checkout there. Cancelling a read lets the window stop waiting
+/// even if the device continues working. Changes keep their connection.
 #[derive(Clone)]
 pub struct DeviceReview {
     worktree: PathBuf,
@@ -100,7 +109,14 @@ impl DeviceReview {
         Self::with_transport(
             worktree,
             cagents::device::selected().map(|device| device.name.clone()),
-            Arc::new(|request| answer_repository(request, &CancellationToken::new())),
+            Arc::new(|request, cancel| {
+                ask_device(request, |operation| match cancel {
+                    Some(cancel) => {
+                        cagents::device_service::request_for_reader_unless(operation, cancel)
+                    }
+                    None => cagents::device_service::request_for_reader(operation),
+                })
+            }),
         )
     }
 
@@ -139,6 +155,10 @@ impl DeviceReview {
             | ReviewOperation::AddSingleThread { key, .. } => {
                 Some((key.repository.authority(), "core"))
             }
+            ReviewOperation::FailedLog { repository, .. }
+            | ReviewOperation::RerunFailedJobs { repository, .. } => {
+                Some((repository.authority(), "core"))
+            }
             operation => operation
                 .repository()
                 .map(|repository| (repository.authority(), "graphql")),
@@ -148,11 +168,48 @@ impl DeviceReview {
         {
             return Err(ReviewFailure::RateLimited(limit));
         }
+        // A speculative fetch fills private refs. Its answer, like the
+        // header's, can be abandoned if GitHub refuses the review. A
+        // submitted change must still learn whether it went through.
+        let cancel = matches!(
+            operation,
+            ReviewOperation::Remotes
+                | ReviewOperation::MatchRemote(_)
+                | ReviewOperation::FetchRange(_)
+                | ReviewOperation::RangeEntries { .. }
+                | ReviewOperation::Context(_)
+                | ReviewOperation::Refresh(_)
+                | ReviewOperation::MergeBase { .. }
+                | ReviewOperation::FilePage { .. }
+                | ReviewOperation::Files(_)
+                | ReviewOperation::Conversation(_)
+                | ReviewOperation::PullRequest(_)
+                | ReviewOperation::ListPullRequests(_)
+                | ReviewOperation::SearchPullRequests { .. }
+                | ReviewOperation::PullRequestPage { .. }
+                | ReviewOperation::ReviewRequestPage { .. }
+                | ReviewOperation::ReviewRequestHistoryPage { .. }
+                | ReviewOperation::Picture(_)
+                | ReviewOperation::IssuePage { .. }
+                | ReviewOperation::Issue(_)
+                | ReviewOperation::Activity(..)
+                | ReviewOperation::FailedLog { .. }
+        )
+        .then_some(cancellation);
+        let act = match &operation {
+            ReviewOperation::IssuePage { .. }
+            | ReviewOperation::Issue(_)
+            | ReviewOperation::SetIssueState { .. } => "work on issues",
+            ReviewOperation::Activity(..) => "show checks and the conversation",
+            ReviewOperation::FailedLog { .. } => "show why a check failed",
+            ReviewOperation::RerunFailedJobs { .. } => "run failed jobs again",
+            _ => "review pull requests",
+        };
         let request = RepositoryRequest::Review {
             worktree: worktree.to_path_buf(),
             operation,
         };
-        let answer = self.answer(request);
+        let answer = self.answer(request, cancel, act);
         if let Some((host, resource)) = &budget {
             if let Some(limit) = rate_limit(&answer) {
                 self.paced(|| polling::pause(host, limit.with_resource(resource)));
@@ -165,13 +222,22 @@ impl DeviceReview {
         answer
     }
 
-    fn answer(&self, request: RepositoryRequest) -> Result<ReviewAnswer, ReviewFailure> {
-        match (self.transport)(request).and_then(RepositoryReply::into_review) {
+    fn answer(
+        &self,
+        request: RepositoryRequest,
+        cancel: Option<&CancellationToken>,
+        act: &str,
+    ) -> Result<ReviewAnswer, ReviewFailure> {
+        match (self.transport)(request, cancel).and_then(RepositoryReply::into_review) {
             Ok(answer) => answer,
+            // Hanging up is neither a device outage nor a reason to delay
+            // the next read. Keep any actual answer, including a rate limit.
+            Err(_) if cancel.is_some_and(CancellationToken::is_cancelled) => Err(cancelled_read()),
             // A device that couldn't read the request predates it, so it
             // never ran.
-            Err(error) if predates_request(&error) => Err(ReviewFailure::Refused(review_outdated(
+            Err(error) if predates_request(&error) => Err(ReviewFailure::Refused(outdated(
                 self.device.as_deref(),
+                act,
             ))),
             // Any other unanswered request may have run.
             Err(error) => Err(ReviewFailure::Failed(error)),
@@ -243,6 +309,15 @@ impl DeviceReview {
             .map_err(ReviewFailure::into_repository)?;
         pick(answer).ok_or_else(|| RepositoryError::Device(UNEXPECTED.into()))
     }
+}
+
+fn cancelled_read() -> ReviewFailure {
+    ReviewFailure::Process(cagents::process::process_failure(
+        &cagents::process::CommandSpec::new("cagents"),
+        cagents::process::ProcessFailureKind::Cancelled,
+        "device read cancelled",
+        true,
+    ))
 }
 
 const UNEXPECTED: &str = "The device answered the review with something else";
@@ -362,6 +437,103 @@ impl GitHubReviewApi for DeviceReview {
             ReviewOperation::Conversation(key.clone()),
             cancellation,
             answer!(Conversation),
+        )
+    }
+
+    fn activity(
+        &self,
+        key: &PullRequestKey,
+        cancellation: &CancellationToken,
+    ) -> Result<PullRequestActivity, GitHubError> {
+        self.forge(
+            ReviewOperation::Activity(key.clone()),
+            cancellation,
+            answer!(Activity),
+        )
+        .map(|activity| *activity)
+    }
+
+    fn failed_log(
+        &self,
+        repository: &GitHubRepoKey,
+        job: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Vec<FailedStep>, GitHubError> {
+        self.forge(
+            ReviewOperation::FailedLog {
+                repository: repository.clone(),
+                job,
+            },
+            cancellation,
+            answer!(FailedLog),
+        )
+    }
+
+    fn rerun_failed_jobs(
+        &self,
+        repository: &GitHubRepoKey,
+        run: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change(
+            ReviewOperation::RerunFailedJobs {
+                repository: repository.clone(),
+                run,
+            },
+            cancellation,
+            answer!(Done),
+        )
+    }
+
+    fn issue_page(
+        &self,
+        repository: &GitHubRepoKey,
+        open: bool,
+        search: &str,
+        cursor: Option<&str>,
+        cancellation: &CancellationToken,
+    ) -> Result<IssuePage, GitHubError> {
+        self.forge(
+            ReviewOperation::IssuePage {
+                repository: repository.clone(),
+                open,
+                search: search.into(),
+                cursor: cursor.map(Into::into),
+            },
+            cancellation,
+            answer!(IssuePage),
+        )
+    }
+
+    fn issue(
+        &self,
+        repository: &GitHubRepoKey,
+        number: u64,
+        cancellation: &CancellationToken,
+    ) -> Result<Option<IssueDetail>, GitHubError> {
+        self.forge(
+            ReviewOperation::Issue(PullRequestKey::new(repository.clone(), number)?),
+            cancellation,
+            answer!(Issue),
+        )
+        .map(|issue| issue.map(|issue| *issue))
+    }
+
+    fn set_issue_state(
+        &self,
+        repository: &GitHubRepoKey,
+        id: &str,
+        state: cagents::work::IssueState,
+        cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, GitHubError> {
+        self.change(
+            ReviewOperation::SetIssueState {
+                repository: repository.clone(),
+                issue_id: id.into(),
+                state,
+            },
+            cancellation,
+            answer!(Done),
         )
     }
 
@@ -776,11 +948,17 @@ impl PullRequestGit for DeviceReview {
     fn diff(
         &self,
         request: &DiffRequest,
-        _cancellation: &CancellationToken,
+        cancellation: &CancellationToken,
     ) -> Result<DiffContent, RepositoryError> {
-        (self.transport)(RepositoryRequest::Diff(request.clone()))
+        (self.transport)(RepositoryRequest::Diff(request.clone()), Some(cancellation))
             .and_then(RepositoryReply::into_diff)
-            .map_err(RepositoryError::Device)
+            .map_err(|error| {
+                if cancellation.is_cancelled() {
+                    cancelled_read().into_repository()
+                } else {
+                    RepositoryError::Device(error)
+                }
+            })
     }
 
     fn prune_pull_request_refs(

@@ -41,6 +41,7 @@ mod menu_focus;
 pub mod multi_select;
 mod named_group;
 pub use menu_focus::pointer_moves_focus;
+pub use pointed::pointed;
 pub mod listbox;
 mod option_mark;
 pub use option_mark::option_mark;
@@ -48,6 +49,7 @@ pub mod option_row;
 mod owned;
 mod pane_toolbar;
 mod placeholder;
+mod pointed;
 mod popover;
 mod pull_request_state;
 mod qr_code;
@@ -73,9 +75,10 @@ pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::{yielding, yielding_to};
 
 pub use display::{
-    COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
-    home_folder, on_accent_color, path_from_home, sentence, time_caption,
+    COUNT_BADGE_HEIGHT, CountShape, CountTone, MONOGRAM, badge, bounded_badge, change_counts,
+    comment_card, count_badge, count_badge_width_bound, count_pill, display_path,
+    filter_count_badge, home_folder, monogram, on_accent_color, path_from_home, sentence,
+    time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;
@@ -87,6 +90,7 @@ pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,
     passive_icon, project_icon, provider_artwork, provider_icon, tinted_icon,
 };
+pub(crate) use icon_button::chosen_ring;
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,

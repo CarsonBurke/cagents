@@ -426,6 +426,19 @@ fn a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key(
         )]),
         unset_environment: Default::default(),
     };
+    let recorded = || {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM terminal_conversations", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        recorded(),
+        0,
+        "a refused switch cannot leave an origin marker"
+    );
     // The terminal still runs it, so it may be known to have the daemon's
     // settings, but the shell's must not have been taken down.
     let origin = host.lock().unwrap().terminal_conversation_origin(
@@ -447,6 +460,11 @@ fn a_codex_ended_for_chat_records_its_terminal_environment_over_the_windows_key(
     let (id, handle) = home.run(&host, &[&thread]);
     let hint = end_codex(&host, id, false).unwrap();
     assert!(handle.is_completed());
+    assert_eq!(
+        recorded(),
+        1,
+        "the origin must outlive the verified process"
+    );
     let recipe = crate::model::agent_recovery::recipe_from_hint(&hint).unwrap();
     let origin = host
         .lock()

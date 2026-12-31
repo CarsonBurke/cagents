@@ -2681,9 +2681,10 @@ fn operation_banner<'a>(
             background: Some(cosmic::iced::Background::Color(design::raised(theme))),
             border: cosmic::iced::Border {
                 radius: design::RADIUS_S.into(),
-                width: 1.0,
-                color: design::warning_color(theme),
+                width: design::BORDER_WIDTH,
+                color: design::hairline(theme),
             },
+            // It goes on only once the person says how. The mark says so.
             icon_color: Some(design::warning_color(theme)),
             ..Default::default()
         }
@@ -2888,7 +2889,7 @@ fn stashes_view<'a>(
                     STASH_DELETE,
                     panel_icon_action(
                         Icon::Delete,
-                        format!("Delete {}…", stash.message),
+                        format!("Delete {}", stash.message),
                         gated(
                             SidebarAction::RequestDropStash {
                                 key: source.key.clone(),
@@ -3028,7 +3029,6 @@ fn branch_changes_section<'a>(
         let row = &branch.rows[index];
         let tone = match row.entry.kind {
             ChangeKind::Added => BadgeTone::Success,
-            ChangeKind::Deleted => BadgeTone::Danger,
             _ => BadgeTone::Neutral,
         };
         let button = panel_row(
@@ -3202,7 +3202,7 @@ fn change_row_view<'a>(
     } else {
         match row.entry.kind {
             ChangeKind::Added | ChangeKind::Untracked => BadgeTone::Success,
-            ChangeKind::Deleted | ChangeKind::Unmerged => BadgeTone::Danger,
+            ChangeKind::Unmerged => BadgeTone::Danger,
             _ => BadgeTone::Neutral,
         }
     };
@@ -3387,7 +3387,7 @@ fn change_row_view<'a>(
         .align_y(Alignment::Center)
         .class(theme::Container::Custom(Box::new(move |theme| {
             let base: cosmic::iced::Color = theme.current_container().base.into();
-            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected || is_picked);
+            let fill = opaque_row_fill(theme, base, design::Pointer::Over, selected || is_picked);
             let radius = theme.cosmic().corner_radii.radius_s;
             cosmic::iced::widget::container::Style {
                 background: Some(cosmic::iced::Background::Color(fill)),
@@ -3431,9 +3431,9 @@ pub(super) fn change_menu(
     for command in row_commands_scoped(source, area, row, picked, false, PanelScope::Standalone) {
         let (label, shown) = match (command.key, area) {
             (Some(DISCARD_KEY), _) if picked.discard > 1 => {
-                (format!("{}…", command.name), ChangeKey::Delete)
+                (command.name.into_owned(), ChangeKey::Delete)
             }
-            (Some(DISCARD_KEY), _) => ("Discard changes…".to_owned(), ChangeKey::Delete),
+            (Some(DISCARD_KEY), _) => ("Discard changes".to_owned(), ChangeKey::Delete),
             _ if picked.index > 1 => (command.name.into_owned(), ChangeKey::Space),
             (_, ChangeArea::Staged) => ("Unstage".to_owned(), ChangeKey::Space),
             (_, ChangeArea::Conflict) => ("Mark resolved".to_owned(), ChangeKey::Space),
@@ -4282,7 +4282,7 @@ fn upload_control_scoped<'a>(
         None if !source.upstream_reported() => Some(
             scale(crate::ui_controls::icon_button(
                 Icon::Push,
-                format!("Publish {}… Choose a remote and upstream", branch.as_str()),
+                format!("Publish {}: choose a remote and upstream", branch.as_str()),
             ))
             .on_press_maybe((source.can_publish() && !modal_open).then(|| {
                 SidebarAction::OpenPublish {
@@ -4362,7 +4362,7 @@ fn download_control<'a>(
             if ahead > 0 {
                 (
                     Icon::Download,
-                    format!("{label}…"),
+                    label,
                     SidebarAction::TogglePullChoice { key: key.clone() },
                 )
             } else {
@@ -5145,7 +5145,6 @@ fn commit_changes_section<'a>(
                 );
                 let tone = match entry.kind {
                     ChangeKind::Added => BadgeTone::Success,
-                    ChangeKind::Deleted => BadgeTone::Danger,
                     _ => BadgeTone::Neutral,
                 };
                 let button = panel_row(
@@ -5330,7 +5329,7 @@ pub(super) fn commit_menu(key: &ActiveWorktreeKey, oid: &Oid) -> Vec<ChangeEntry
         entry("Copy message", Icon::Copy, CommitCommand::CopyMessage),
         None,
         entry(
-            "New worktree from here…",
+            "New worktree from here",
             Icon::WorktreeAdd,
             CommitCommand::NewWorktree,
         ),

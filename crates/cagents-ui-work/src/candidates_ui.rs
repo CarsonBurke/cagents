@@ -718,7 +718,6 @@ pub struct State {
     shown: Vec<CardRef>,
     counts: Counts,
     figures: Figures,
-    several_projects: bool,
     /// Which rows folded away are listed, where the person chose. Until then
     /// they are only where the filter leaves nothing else.
     unfolded: HashMap<Fold, bool>,
@@ -2486,7 +2485,6 @@ impl State {
             .unwrap_or_default();
         self.counts = Counts::of(&self.rows, &self.filter, &self.listing);
         self.figures = Figures::of(&self.rows, &self.listing);
-        self.several_projects = self.listing.several_projects(&self.rows);
         self.set_lines();
     }
 

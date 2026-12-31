@@ -6892,6 +6892,8 @@ fn a_seek_supersedes_a_deferred_hold() {
             .commands
             .repeats(&Command::Seek { index: 0 })
     );
+    // The space on screen asks for it once more.
+    settle(&mut app, card, Err("history unavailable".into()));
     settle(&mut app, card, Err("history unavailable".into()));
     assert!(chat_runtime(&app, card).commands.is_idle());
 }
@@ -7155,7 +7157,7 @@ fn earlier_page_arrives(app: &mut Cagents, card: CardId, handle: &ClientHandle, 
 }
 
 /// A seek to the cached start that fails lets the reader go from it, and is
-/// sent again once they move there again.
+/// sent again once they retry it.
 #[test]
 fn a_failed_seek_to_the_start_lets_the_reader_go() {
     let (mut app, card, target, handle) = history_app();
@@ -7173,13 +7175,17 @@ fn a_failed_seek_to_the_start_lets_the_reader_go() {
     scrolled(&mut app, target, top, None);
     assert_eq!(chat_runtime(&app, card).sought, Some(0));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
+    // They look at the space for it, which asks once more.
+    settle(&mut app, card, Err("history unavailable".into()));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_some());
     settle(&mut app, card, Err("history unavailable".into()));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.sought, None);
     assert_eq!(runtime.scroll_memory.edge(None), None);
     assert!(runtime.commands.in_flight().is_none());
     scrolled(&mut app, target, top, None);
-    assert_eq!(chat_runtime(&app, card).sought, Some(0));
+    assert!(chat_runtime(&app, card).commands.in_flight().is_none());
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert!(chat_runtime(&app, card).commands.in_flight().is_some());
 }
 
@@ -7394,7 +7400,7 @@ fn history_a_paused_chat_lacks_says_why_instead_of_offering_a_retry() {
         snapshot.provider_parked = false;
     });
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.failed_history_seek(), Some(view::Sought::Start));
+    assert_eq!(runtime.failed_history_seek(), None);
     assert_eq!(runtime.history_kept_back(), None);
 }
 
@@ -7418,7 +7424,7 @@ fn a_failed_page_pauses_a_history_seek_until_the_reader_retries() {
     scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
     assert!(chat_runtime(&app, card).commands.is_idle());
 
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.failed_history_seek(), None);
     assert_eq!(runtime.deferred_page, Some(HistoryNavigation::ContinueSeek));
@@ -7456,13 +7462,13 @@ fn a_failed_provider_page_offers_retry_only_where_the_reader_is_waiting() {
     );
 
     drag(&mut app, 21_000.0);
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert_eq!(chat_runtime(&app, card).failed_history_seek(), None);
     assert!(chat_runtime(&app, card).commands.is_idle());
 
     drag(&mut app, 10_000.0);
     assert!(chat_runtime(&app, card).commands.is_idle());
-    drop(app.handle_chat_ui(Action::RetryEarlierHistory(target)));
+    drop(app.handle_chat_ui(Action::RetryHistory(target)));
     assert_eq!(
         chat_runtime(&app, card).commands.in_flight().unwrap().page,
         Some(view::Page::Earlier)
@@ -24729,7 +24735,7 @@ fn resuming_or_sending_to_a_saved_chat_preempts_earlier_history_loading() {
         Err("Chat is closing".into()),
     )));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(runtime.earlier_page_failed, None);
+    assert!(runtime.page_failure().is_none());
     assert_eq!(runtime.error, None);
     assert!(runtime.failures.is_empty());
 
@@ -28966,6 +28972,126 @@ fn what_a_crashed_codex_had_queued_returns_to_the_draft_once() {
         runtime.attachments,
         [Attachment::file("/project/notes.txt")]
     );
+}
+
+/// After an account move, an earlier archive can still be offered just
+/// before restarting Codex. It doesn't describe what this process lost.
+#[test]
+fn a_pre_resume_archive_does_not_settle_the_next_crashed_codex_queue() {
+    for replay in [false, true] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        let source = chat_runtime(&app, card).session.clone();
+        assert!(source.owned_codex_listener.is_some());
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+        let first = provider_message("earlier", "Check the links");
+        let next = provider_message("new", "List broken examples");
+        if replay {
+            drop(app.handle_chat_ui(Action::Wake(
+                target,
+                Wake::CompletedQueue {
+                    source: Box::new(source.clone()),
+                    messages: vec![first.clone()],
+                    current: false,
+                },
+            )));
+            let runtime = chat_runtime_mut(&mut app, card);
+            assert_eq!(runtime.composer.text().trim(), first.text);
+            runtime.replace_draft(text_editor::Content::new());
+            // The successor may have only the window's record of what
+            // reached the draft, without the original actor's receipt.
+            runtime.restored_queue = None;
+        }
+        republish(&handle, |snapshot| {
+            snapshot.queued_messages = vec![next.clone()];
+            if replay {
+                snapshot.queued_messages.insert(0, first.clone());
+            }
+            snapshot.exited = true;
+        });
+        chat_runtime_mut(&mut app, card).refresh();
+        drop(app.start_chat(card, source.clone(), chat::Intent::Resume, None, false));
+        let target = chat_runtime_attempt(&app, card);
+        let session = app.chat_ui.attempt(card).unwrap().session.clone();
+        let resumed = Snapshot {
+            ready: true,
+            session_id: Some(KNOWN_THREAD.into()),
+            ..Snapshot::default()
+        };
+        let ready = Ok(Arc::new(ClientHandle::fixture(session.clone(), resumed)));
+        drop(app.handle_chat_ui(Action::ReadyAfterExitedQueue(
+            target,
+            source.id,
+            Arc::new(vec![first.clone()]),
+            Ready(Arc::new(Mutex::new(Some(ready)))),
+        )));
+        let draft = chat_runtime(&app, card).composer.text();
+        assert_eq!(draft.matches(&next.text).count(), 1, "{draft}");
+        assert_eq!(
+            draft.matches(&first.text).count(),
+            usize::from(!replay),
+            "{draft}"
+        );
+
+        let messages = vec![first, next];
+        let key = completed_queue_key(session.id, &messages).unwrap();
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::CompletedQueue {
+                source: Box::new(session),
+                messages,
+                current: false,
+            },
+        )));
+        assert!(app.returned_chat_queue(card, key));
+        assert_eq!(chat_runtime(&app, card).composer.text(), draft);
+    }
+}
+
+#[test]
+fn a_codex_archive_settles_only_its_own_ids_in_a_saved_queue() {
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    app.cards.remove(&card);
+    let first = provider_message("earlier", "Check the links");
+    let next = provider_message("new", "List broken examples");
+    app.chat_ui.waiting.insert(
+        card,
+        SavedQueue {
+            messages: vec![first.clone(), next.clone()],
+            stopped: true,
+            ..SavedQueue::default()
+        },
+    );
+    app.restore_authenticated_chat_exit_queue(card, &source, std::slice::from_ref(&first));
+    assert_eq!(app.held_chat_draft(card), Some(first.text.as_str()));
+    assert_eq!(
+        app.chat_waiting_to_save(card).messages,
+        std::slice::from_ref(&next)
+    );
+
+    // A checkpoint of the whole receipt can include an ID the replacement
+    // still had queued. Its replay doesn't settle that message either.
+    let earlier = [first, next.clone()];
+    app.acknowledge_returned_chat_queue(card, completed_queue_key(source.id, &earlier).unwrap());
+    app.restore_authenticated_chat_exit_queue(card, &source, &earlier);
+    assert_eq!(app.chat_waiting_to_save(card).messages, [next]);
+}
+
+/// Messages restored through `restore_waiting` are recorded in
+/// `returned_queue_messages` so a subsequent completed-queue receipt for the
+/// same conversation cannot put them into the draft a second time.
+#[test]
+fn restore_waiting_records_returned_ids_against_later_completed_queue() {
+    let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    let msg = provider_message("msg-1", "Check the links");
+    if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+        runtime.restore_waiting(vec![msg.clone()], &mut app.chat_ui.returned_queue_messages);
+    }
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), msg.text);
+    // A later exit receipt carrying the same ID must not duplicate it.
+    app.restore_authenticated_chat_exit_queue(card, &source, std::slice::from_ref(&msg));
+    assert_eq!(chat_runtime(&app, card).composer.text().trim(), msg.text);
 }
 
 /// A copy was saved, but Codex kept its queue. It is offered once Codex no
@@ -38627,11 +38753,11 @@ fn nonretryable_start_refusal_keeps_the_saved_card_until_explicit_recovery() {
     assert!(!app.chat_retry_blocked(card));
 }
 
-/// A refusal a restart lifts reads the same at the message box of a chat
-/// being restored and of one being resumed.
+/// A refusal only a restart lifts reads the same at the message box of
+/// a chat being restored and of one being resumed.
 #[test]
 fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
-    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Unread);
+    let reason = chat::unproven_owner_refusal(Provider::Codex, chat::Unproven::Untraceable);
     for intent in [chat::Intent::Restore, chat::Intent::Resume] {
         let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
         let source = chat_runtime(&app, card).session.clone();
@@ -38660,13 +38786,7 @@ fn a_refusal_a_restart_lifts_says_so_at_the_message_box() {
             "{intent:?}: {labels:?}"
         );
         assert!(
-            ["Retry", "Send again"].iter().any(|again| {
-                labels.contains(&blocked_recovery::unproven_guidance(
-                    again,
-                    true,
-                    "this computer",
-                ))
-            }),
+            labels.contains(&"Restart this computer to continue this chat, or start a new chat, which won't know this conversation.".to_owned()),
             "{intent:?}: {labels:?}"
         );
         assert!(
@@ -41173,6 +41293,18 @@ fn composer_menu_names_commands_and_skills_into_the_draft() {
     // Typing there, however the keyboard came back, gives it the key again.
     drop(app.handle_chat_ui(Action::ComposerActionsQuery(target, String::new())));
     assert!(chat_runtime(&app, card).composer_search_focused);
+
+    // The pointer moves the row Enter takes, so one row is highlighted.
+    let choice = |app: &Cagents| {
+        let runtime = chat_runtime(app, card);
+        let entries = runtime.composer_menu(false, false);
+        let controls = runtime.composer_menu_controls(&entries);
+        let choice = runtime.composer_menu_choice(&entries, &controls);
+        (choice, controls)
+    };
+    let (_, controls) = choice(&app);
+    drop(app.handle_chat_ui(Action::ComposerActionsPoint(target, controls[2].clone())));
+    assert_eq!(choice(&app).0, Some(2));
 
     // Enter in the search chooses the first entry it lists: an empty
     // draft takes the command at its head.
@@ -44339,8 +44471,12 @@ fn exercise_retry_selection(f: &mut LiveSharedRecovery, returned: &str) {
     let canonical = f.canonical.clone();
     assert!(f.app.durable.local_only_cards.is_empty());
     if returned == "without a runtime" {
-        f.app
-            .restore_saved_exit_queue(f.card, canonical.id, &queue, RecoveredDelivery::Uncertain);
+        f.app.restore_saved_exit_queue(
+            f.card,
+            canonical.id,
+            &[QueueForDraft::of(&canonical, &queue)],
+            RecoveredDelivery::Uncertain,
+        );
     }
 
     let (socket, peer) = exact_retry_peer(
@@ -47440,13 +47576,13 @@ fn a_retained_provider_exit_returns_the_queue_but_a_disconnected_attachment_does
         let runtime = app.chat_runtime_mut(target).unwrap();
         runtime.session = session;
         runtime.connection = Connection::Live(handle.clone());
-        assert!(!runtime.restore_exited_queue());
+        assert!(!runtime.restore_exited_queue(&mut Default::default()));
         assert!(runtime.composer.text().trim().is_empty());
     }
     republish(&handle, |snapshot| snapshot.exited = true);
     let runtime = app.chat_runtime_mut(target).unwrap();
-    assert!(runtime.restore_exited_queue());
-    assert!(!runtime.restore_exited_queue());
+    assert!(runtime.restore_exited_queue(&mut Default::default()));
+    assert!(!runtime.restore_exited_queue(&mut Default::default()));
     assert_eq!(
         runtime.composer.text().trim(),
         "Then run the tests
@@ -47483,8 +47619,9 @@ fn an_ended_chat_returns_a_message_that_may_not_have_gone() {
         let queue = [provider_message("lost", "Check the figures")];
         runtime.restore_confirmed_queue(
             &snapshot,
-            &queue,
+            &[QueueForDraft::of(&runtime.session, &queue)],
             RecoveredDelivery::for_provider_exit(Provider::Claude),
+            &mut Default::default(),
         );
         if doubted {
             assert_eq!(runtime.composer.text().trim(), "Check the figures");
@@ -47498,8 +47635,9 @@ fn an_ended_chat_returns_a_message_that_may_not_have_gone() {
             // Once is enough.
             assert!(!runtime.restore_confirmed_queue(
                 &snapshot,
-                &queue,
+                &[QueueForDraft::of(&runtime.session, &queue)],
                 RecoveredDelivery::Uncertain,
+                &mut Default::default(),
             ));
         } else {
             assert!(runtime.composer.text().trim().is_empty());
@@ -47535,7 +47673,7 @@ fn retained_exit_queue_replay_restores_only_unseen_messages_after_reopen() {
                 exit.clone(),
             )));
             runtime.replace_draft(text_editor::Content::with_text("typed after"));
-            assert!(runtime.restore_exited_queue());
+            assert!(runtime.restore_exited_queue(&mut Default::default()));
         }
 
         let saved = app.persistent_workspace();
@@ -48075,6 +48213,182 @@ fn a_receipt_merged_by_a_move_returns_only_what_the_draft_has_not_taken() {
         // The service lets go of all of it.
         assert!(app.returned_chat_queue(card, key));
     }
+}
+
+/// After the conversation moves, the daemon can offer its former queue
+/// together with more messages under a new actor and a new fingerprint.
+fn offer_merged_queue(
+    app: &mut Cagents,
+    card: CardId,
+    mut source: chat::Session,
+    messages: Vec<chat::QueuedMessage>,
+) -> String {
+    source.id = TerminalId::new();
+    app.card_state_mut(card).unwrap().kind = CardKind::Chat(source.clone());
+    if let Some(CardRuntime::Chat(runtime)) = app.cards.get_mut(&card) {
+        runtime.session.id = source.id;
+    }
+    let key = completed_queue_key(source.id, &messages).unwrap();
+    let receipt = CompletedChatQueue::new(source, messages, false).unwrap();
+    drop(app.restore_completed_chat_queues(card, vec![receipt], true));
+    assert!(
+        app.returned_chat_queue(card, key),
+        "release the entire receipt"
+    );
+    app.persistent_workspace().chat_drafts[&card]
+        .trim()
+        .to_owned()
+}
+
+#[test]
+fn a_move_after_an_authenticated_exit_returns_the_full_message_behind_a_preview() {
+    for attached in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+        let source = chat_runtime(&app, card).session.clone();
+        if !attached {
+            app.cards.remove(&card);
+        }
+        let taken = provider_message("taken", "Check the layout");
+        let whole = provider_message("preview", "Then check the links");
+        let mut preview = whole.clone();
+        preview.editable = false;
+        preview.text = "Then check…".into();
+        app.restore_authenticated_chat_exit_queue(card, &source, &[taken.clone(), preview]);
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card].trim(),
+            taken.text
+        );
+
+        // Editing the first message doesn't undo having taken it.
+        let edit = "Check the new layout";
+        if attached {
+            chat_runtime_mut(&mut app, card).replace_draft(text_editor::Content::with_text(edit));
+        } else {
+            app.chat_ui.drafts.insert(card, edit.into());
+        }
+        let draft = offer_merged_queue(&mut app, card, source, vec![taken, whole]);
+        assert_eq!(draft.lines().count(), 2, "{draft}");
+        assert!(
+            draft.contains(edit) && draft.contains("Then check the links"),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
+fn a_move_after_a_closed_chat_returns_what_its_recipient_still_had_queued() {
+    for attached in [false, true] {
+        let (mut app, card, _) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+        let recipient = chat_runtime(&app, card).session.clone();
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(recipient.clone());
+        if !attached {
+            app.cards.remove(&card);
+        }
+        let closed = CardId::new();
+        let mut earlier = recipient.clone();
+        earlier.id = TerminalId::new();
+        let taken = provider_message("taken", "Summarize the changes");
+        let waiting = provider_message("waiting", "Run the tests");
+        let queue = chat::ExitedQueue {
+            messages: vec![taken.clone(), waiting.clone()],
+            account_scope: Some([7; 32]),
+            confirmed_session: recipient.launch.session_id.clone(),
+        };
+        assert!(app.keep_reopened_queue(closed, &earlier, &queue));
+        app.chat_ui
+            .waiting
+            .entry(card)
+            .or_default()
+            .messages
+            .push(waiting.clone());
+        assert!(app.restore_attested_reopened_queues(card, &recipient, [7; 32]));
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card].trim(),
+            taken.text
+        );
+
+        app.chat_ui.waiting.remove(&card);
+        // The earlier receipt can be offered again after its checkpoint.
+        // Its fingerprint includes the message the recipient still held.
+        let repeated = CompletedChatQueue::new(recipient.clone(), queue.messages, false).unwrap();
+        drop(app.restore_completed_chat_queues(card, vec![repeated], true));
+        assert_eq!(
+            app.persistent_workspace().chat_drafts[&card].trim(),
+            taken.text
+        );
+        let later = provider_message("later", "List any failures");
+        let draft = offer_merged_queue(&mut app, card, recipient, vec![taken, waiting, later]);
+        assert_eq!(draft.lines().count(), 3, "{draft}");
+        assert!(
+            draft.contains("Run the tests\nList any failures"),
+            "{draft}"
+        );
+    }
+}
+
+#[test]
+fn a_move_after_a_provider_exit_keeps_edits_and_does_not_put_back_a_removed_file() {
+    let (mut app, card, target) = live_app_for(Provider::Claude, Some(KNOWN_THREAD));
+    let source = chat_runtime(&app, card).session.clone();
+    let file = Attachment::file("/project/plan.txt");
+    let mut attachment = provider_message("file", "");
+    attachment.attachments.push(file.clone());
+    let taken = provider_message("mine", "Read the plan");
+    let handle = chat_runtime(&app, card).handle().unwrap().clone();
+    republish(&handle, |snapshot| {
+        snapshot.exited = true;
+        snapshot.items = vec![item("sent", chat::Role::User, text("Already delivered"))];
+        snapshot.queued_messages = vec![
+            taken.clone(),
+            attachment.clone(),
+            provider_message("sent", "Already delivered"),
+            prompt_of_its_owner("agent"),
+        ];
+    });
+    drop(app.handle_chat_ui(Action::Wake(target, Wake::Changed)));
+    let runtime = chat_runtime_mut(&mut app, card);
+    assert_eq!(runtime.composer.text().trim(), taken.text);
+    assert_eq!(runtime.attachments, [file]);
+    runtime.replace_draft(text_editor::Content::with_text("Revised plan"));
+    runtime.replace_attachments(Vec::new());
+    let ids = app
+        .chat_ui
+        .returned_queue_messages
+        .for_conversation(QueueConversation::of(&source))
+        .unwrap();
+    assert_eq!(*ids, HashSet::from(["mine".into(), "file".into()]));
+    let later = provider_message("later", "Now build it");
+    let draft = offer_merged_queue(&mut app, card, source, vec![taken, attachment, later]);
+    assert_eq!(draft.lines().count(), 2, "{draft}");
+    assert!(
+        draft.contains("Revised plan") && draft.contains("Now build it"),
+        "{draft}"
+    );
+    assert!(chat_runtime(&app, card).attachments.is_empty());
+}
+
+#[test]
+fn a_move_after_reclaiming_a_closed_draft_uses_the_confirmed_conversation() {
+    let (mut app, card, _) = live_app_for(Provider::Codex, Some(KNOWN_THREAD));
+    let recipient = chat_runtime(&app, card).session.clone();
+    app.cards.remove(&card);
+    let closed = CardId::new();
+    let mut earlier = recipient.clone();
+    earlier.id = TerminalId::new();
+    earlier.launch.session_id = None;
+    let taken = provider_message("taken", "Read the notes");
+    let queue = chat::ExitedQueue {
+        messages: vec![taken.clone()],
+        account_scope: None,
+        confirmed_session: recipient.launch.session_id.clone(),
+    };
+    assert!(app.keep_reopened_queue(closed, &earlier, &queue));
+    assert!(app.reclaim_kept_draft(closed));
+    app.move_chat_draft(closed, card);
+    assert_eq!(app.held_chat_draft(card), Some(taken.text.as_str()));
+    let later = provider_message("later", "Check the links");
+    let draft = offer_merged_queue(&mut app, card, recipient, vec![taken, later]);
+    assert_eq!(draft, "Check the links\nRead the notes");
 }
 
 /// Another chat's receipt can name the same message IDs: nothing shows that a
@@ -51721,11 +52035,10 @@ fn an_unlisted_retired_or_exited_chat_awaiting_admission_closes_unasked() {
     assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
-/// Claude Code's to-do list is the plan the card above the transcript pins,
-/// so its call draws no row of its own; one that failed changed nothing and
+/// Claude Code's to-do list is the plan the inspector lists, so its call draws no row of its own; one that failed changed nothing and
 /// says so, and another provider's tool of that name is only a tool.
 #[test]
-fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
+fn claude_to_do_list_is_the_plan_instead_of_a_row() {
     let todo = |id: &str, status: chat::ToolStatus| chat::Item {
         id: id.into(),
         role: chat::Role::Assistant,
@@ -51789,7 +52102,7 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
     assert!(failed.contains(&"todo".to_owned()), "{failed:?}");
     let other = placed(Provider::Codex, chat::ToolStatus::Succeeded);
     assert!(other.contains(&"todo".to_owned()), "{other:?}");
-    // Once the card is put away, the turn's row is its record of the plan.
+    // Once the plan is put away, the turn's row is its record of the plan.
     let (mut runtime, handle) = planned(Provider::Claude, chat::ToolStatus::Succeeded);
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.turn_generation = 2;
@@ -51803,10 +52116,9 @@ fn claude_to_do_list_draws_the_plan_card_instead_of_a_row() {
 /// The plan's step in hand spins only in the turn that last changed the
 /// plan; the next turn, which may be about anything else, points at it and
 /// puts it away if it ends without touching it. A finished plan is put away
-/// once a later turn starts, and a subagent's transcript doesn't show the
-/// lead's plan.
+/// once a later turn starts.
 #[test]
-fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
+fn the_shown_plan_belongs_to_the_turn_that_changed_it() {
     use chat::PlanState::{Active, Done, Pending};
     let steps = |states: &[chat::PlanState]| {
         states
@@ -51820,7 +52132,7 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
     };
     let (mut runtime, handle) = live_runtime(Provider::Codex, Vec::new());
     runtime.refresh();
-    assert_eq!(runtime.plan_shown(), None, "no plan, no card");
+    assert_eq!(runtime.plan_shown(), None, "no plan");
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.busy = true;
         snapshot.turn_generation = 1;
@@ -51843,9 +52155,6 @@ fn the_pinned_plan_belongs_to_the_turn_that_changed_it() {
         Some(true),
         "until it changes the plan"
     );
-    runtime.selected_subagent = Some("child".into());
-    assert_eq!(runtime.plan_shown(), None, "a subagent's transcript");
-    runtime.selected_subagent = None;
     // A finished plan stays through the turn that finished it.
     publish_runtime(&mut runtime, &handle, |snapshot| {
         snapshot.plan = steps(&[Done, Done, Done]);

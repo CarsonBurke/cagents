@@ -541,6 +541,11 @@ impl Codex {
         if retired && !(origin == ChildName::Current && reported == Some(ToolStatus::Running)) {
             return Ok(false);
         }
+        // A live activity or collaboration item can name a running child
+        // before the listing does, even if its read fails synchronously.
+        if origin == ChildName::Current && reported == Some(ToolStatus::Running) {
+            self.child_reported_running(id);
+        }
         let unloaded = self.listed_unloaded.get(id);
         // A list page can predate a notification or a child's own read.
         let mut status = match origin {

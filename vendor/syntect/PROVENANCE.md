@@ -29,6 +29,10 @@ grammars in `two-face` are known to do so:
 
 - `src/parsing/plan.rs` (new) works out which patterns of a context can match at
   a place.
+- `src/parsing/spaces.rs` (new) identifies patterns whose first repeat could
+  have taken any preceding spaces or tabs. On long lines a miss of one of
+  those patterns rules out the rest of that run, even when a lookahead
+  prevents the engine from searching for it in linear time.
 - `src/parsing/parser.rs`: `parse_line` goes by it. The published loop remains
   for contexts with `\G` or `\K` in a pattern and, as `parse_line_searching`,
   for tests to compare with.

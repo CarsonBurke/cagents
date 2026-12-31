@@ -144,6 +144,72 @@ pub fn press_field_end<'a, Message: 'a>(
     messages
 }
 
+/// The multiline fields in `view`, by name, once each has been seen to fade
+/// text that runs past its end into the colour beside that text, over the
+/// surface it really stands on: an editor told of another surface than the one
+/// it is on shows a band of the wrong colour there.
+///
+/// Each field needs short lines, and more of them than it shows.
+pub fn assert_editors_fade_into_their_surface<'a, Message: 'a>(
+    view: impl Fn() -> Element<'a, Message>,
+    size: Size<u32>,
+) -> Vec<String> {
+    use cosmic::iced::advanced::{Renderer as _, renderer::Headless};
+    use iced_accessibility::accesskit::Role;
+
+    let window = Rectangle::with_size(Size::new(size.width as f32, size.height as f32));
+    let mut seen = Vec::new();
+    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+        seen.clear();
+        let mut renderer = headless_renderer();
+        let mut element = view();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, window.size()),
+        );
+        let layout = Layout::new(&node);
+        renderer.reset(window);
+        element.as_widget().draw(
+            &tree,
+            &mut renderer,
+            &theme,
+            &renderer::Style::default(),
+            layout,
+            mouse::Cursor::Unavailable,
+            &window,
+        );
+        let pixels = renderer.screenshot(size, 1.0, cosmic::iced::Color::BLACK);
+        let at = |x: f64, y: f64| -> [u8; 3] {
+            let index = 4 * (y as usize * size.width as usize + x as usize);
+            pixels[index..index + 3].try_into().unwrap()
+        };
+        let nodes = element
+            .as_widget()
+            .a11y_nodes(layout, &tree, mouse::Cursor::Unavailable);
+        for node in nodes.root().iter().chain(nodes.children()) {
+            let node = node.node();
+            if node.role() != Role::MultilineTextInput {
+                continue;
+            }
+            let name = node.label().unwrap_or_default().to_owned();
+            let bounds = node.bounds().expect("a field has bounds");
+            for (end, y) in [("top", bounds.y0 + 2.0), ("bottom", bounds.y1 - 3.0)] {
+                // The blank end of a line, and the padding beside it, which
+                // has no fade.
+                let (faded, beside) = (at(bounds.x1 - 20.0, y), at(bounds.x1 - 10.0, y));
+                assert!(
+                    faded.iter().zip(beside).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{name} fades into {faded:?} on {beside:?} at its {end}"
+                );
+            }
+            seen.push(name);
+        }
+    }
+    seen
+}
+
 /// A pane `width` wide with room for any view's height.
 fn tall(width: f32) -> Size {
     Size::new(width, 2000.0)

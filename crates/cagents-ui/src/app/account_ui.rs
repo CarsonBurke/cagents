@@ -70,7 +70,10 @@ pub(super) use readiness::Readiness;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
-pub(super) use table::{forget_cancel_id, forget_confirm_id, forget_item_id};
+pub(super) use table::{
+    forget_cancel_id, forget_confirm_id, forget_item_id, own_settings_cancel_id,
+    own_settings_confirm_id, own_settings_item_id,
+};
 
 use crate::control::{Refusal, RequestError};
 
@@ -2670,6 +2673,21 @@ pub enum Action {
     Menu(Option<AccountId>),
     AddMenu(bool),
     OwnCodexConfig(bool),
+    /// Whether the Codex account whose menu is open has settings of its own.
+    OwnSettingsRead {
+        id: AccountId,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
+    /// Gives an account settings of its own, or the shared ones again.
+    OwnSettings(AccountId, bool),
+    /// Goes back to the shared ones though its own differ.
+    OwnSettingsDiscard(AccountId),
+    OwnSettingsCancel,
+    OwnSettingsChanged {
+        id: AccountId,
+        own: bool,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
     Sort(Sort),
     /// Folds a provider's accounts away under its heading, or unfolds them.
     Collapse(Provider),
@@ -2748,6 +2766,8 @@ impl Action {
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
                 | Self::OwnCodexConfig(_)
+                | Self::OwnSettings(..)
+                | Self::OwnSettingsDiscard(_)
                 | Self::Sort(_)
                 | Self::Collapse(_)
                 | Self::History(_)

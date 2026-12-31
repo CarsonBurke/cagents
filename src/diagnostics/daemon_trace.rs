@@ -182,7 +182,7 @@ fn lock_stall(lock: &'static str, holder: Option<&'static Location<'static>>) ->
 }
 
 /// Runs `work` on its own thread and waits for it at most `limit`.
-fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
+pub(super) fn within(limit: Duration, work: impl FnOnce() + Send + 'static) {
     let (done, finished) = mpsc::sync_channel(1);
     let spawned = thread::Builder::new()
         .name("cagents-last-record".into())
@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn daemon_traces_survive_restart_without_event_values() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("diagnostics/daemon-events");
+        let directory = root.path().join("cagents/diagnostics/daemon-events");
         let secret = "a private conversation prompt".to_owned();
         for level in [Level::WARN, Level::ERROR] {
             let (events, writer) =
@@ -282,7 +282,7 @@ mod tests {
     #[test]
     fn a_lock_stall_names_its_lock_and_holder() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("diagnostics/daemon-events");
+        let directory = root.path().join("cagents/diagnostics/daemon-events");
         let mut recorder = Recorder::open(&directory, Product::Daemon).unwrap();
         recorder
             .append(lock_stall("host_state", Some(Location::caller())))
@@ -299,7 +299,7 @@ mod tests {
     #[test]
     fn a_lock_stall_is_recorded_once_a_slow_writer_unlocks_the_log() {
         let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("diagnostics/daemon-events");
+        let directory = root.path().join("cagents/diagnostics/daemon-events");
         // Creates the log and its lock.
         append_once(&directory, Event::Ready).unwrap();
         let lock = || {

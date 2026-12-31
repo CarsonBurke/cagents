@@ -85,6 +85,7 @@ pub enum Capability {
     ChatLatest,
     DeviceAccountModels,
     AccountCheck,
+    AccountOwnSettings,
     UsageReport,
     AccountReport,
     ChatRunningCommands,
@@ -104,6 +105,7 @@ pub enum Capability {
     ChatContinueOn,
     ChatClaudeSettings,
     HostedChat,
+    RestartHostedChat,
     DeviceFileReplace,
     WorktreeRestore,
     AgentsLost,
@@ -208,6 +210,7 @@ impl Capability {
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::AccountCheck,
+        Self::AccountOwnSettings,
         Self::UsageReport,
         Self::AccountReport,
         Self::ChatRunningCommands,
@@ -227,6 +230,7 @@ impl Capability {
         Self::ChatContinueOn,
         Self::ChatClaudeSettings,
         Self::HostedChat,
+        Self::RestartHostedChat,
         Self::DeviceFileReplace,
         Self::WorktreeRestore,
         Self::AgentsLost,
@@ -324,6 +328,7 @@ impl Capability {
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::AccountCheck => "device.accounts.check.v1",
+            Self::AccountOwnSettings => "device.accounts.own_settings.v1",
             Self::UsageReport => "usage.report.v1",
             Self::AccountReport => "account.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
@@ -345,6 +350,7 @@ impl Capability {
             // names one of `agent_recovery::documented_claude_setting`.
             Self::ChatClaudeSettings => "chat.claude_settings.v1",
             Self::HostedChat => "chat.hosted.v1",
+            Self::RestartHostedChat => "chat.restart_hosted.v1",
             Self::DeviceFileReplace => "device.file.replace.v1",
             Self::WorktreeRestore => "worktree.restore.v1",
             Self::AgentsLost => "agent.lost.v1",
@@ -431,6 +437,10 @@ impl Capabilities {
 
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     pub fn with(self, capability: Capability) -> Self {

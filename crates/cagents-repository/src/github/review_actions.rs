@@ -124,11 +124,16 @@ fn exact_number(text: &str) -> Option<u64> {
 /// remain variables; user text cannot change the repository/open constraints.
 /// `None` when no searchable text remains.
 fn search_query(repository: &GitHubRepoKey, text: &str) -> Option<String> {
+    search_among(repository, text, "is:pr is:open")
+}
+
+/// The same among what `is` names, such as `is:issue is:closed`.
+pub(super) fn search_among(repository: &GitHubRepoKey, text: &str, is: &str) -> Option<String> {
     let text = text.trim();
     // Creation order matches the open list, so a refreshed search keeps its
     // rows and pages in place instead of reordering by relevance.
     let scope = format!(
-        "repo:{}/{} is:pr is:open sort:created-desc",
+        "repo:{}/{} {is} sort:created-desc",
         repository.owner, repository.name
     );
     let author = text.strip_prefix('@').filter(|author| {

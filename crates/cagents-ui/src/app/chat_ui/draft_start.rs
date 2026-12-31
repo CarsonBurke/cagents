@@ -1901,10 +1901,11 @@ impl Cagents {
                     != stopped::Readiness::Cannot
             }
             _ => {
+                let elsewhere = self.card_elsewhere(card) || crate::device::selected().is_some();
                 starting
                     || self
                         .blocked_failure(card)
-                        .is_some_and(|blocked| blocked.reopen.reopens())
+                        .is_some_and(|blocked| blocked.reopen.reopens_from(elsewhere))
             }
         }
     }
@@ -2847,6 +2848,11 @@ impl Cagents {
     }
 
     pub(super) fn resume_history_navigation(&mut self, target: Target) -> Task<Message> {
+        let going = self.go_on_through_history(target);
+        Task::batch([going, self.watch_history_space(target)])
+    }
+
+    fn go_on_through_history(&mut self, target: Target) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -2955,6 +2961,7 @@ impl Cagents {
             // One on the way back to their place is at that end only until
             // the rows below it are prepared.
             None if runtime.window_held
+                && !runtime.window_taken()
                 && runtime.sought.is_none()
                 && runtime.scroll_memory.bound_for().is_none()
                 && scroll.is_some_and(|scroll| {
@@ -2967,7 +2974,7 @@ impl Cagents {
             {
                 return self.chat_send(target, Command::Refresh, false);
             }
-            None => return Task::none(),
+            None => return self.fill_history_space(target),
         };
         match page {
             HistoryNavigation::Latest if edge == Some(scroll::Edge::Latest) => {
@@ -3023,10 +3030,10 @@ impl Cagents {
                 };
                 match sought {
                     Some(sought) => self.follow_into_history(target, sought),
-                    None => Task::none(),
+                    None => self.fill_history_space(target),
                 }
             }
-            _ => Task::none(),
+            _ => self.fill_history_space(target),
         }
     }
 
@@ -3048,7 +3055,11 @@ impl Cagents {
             // page that arrives is followed by the next until it reaches the
             // reader, who waits in the space standing for it.
             view::Sought::Unfetched => {
-                if !runtime.snapshot.has_earlier || runtime.earlier_page_failed.is_some() {
+                if !runtime.snapshot.has_earlier
+                    || runtime
+                        .page_failure()
+                        .is_some_and(|failure| failure.page == view::Page::Earlier)
+                {
                     return Task::none();
                 }
                 runtime.scroll_memory.release(scroll::Edge::Latest);
@@ -3117,7 +3128,14 @@ impl Cagents {
             return Task::none();
         }
         runtime.sought = Some(index);
-        self.chat_send(target, Command::Seek { index }, false)
+        let sent = self.chat_send(target, Command::Seek { index }, false);
+        if let Some(runtime) = self.chat_runtime_mut(target)
+            && runtime.commands.is_idle()
+        {
+            // It was refused, and has to be asked for again.
+            runtime.sought = None;
+        }
+        sent
     }
 
     pub(super) fn chat_send(
@@ -3618,6 +3636,7 @@ impl Cagents {
             _ => {}
         }
         if pending.page.is_some() || pending.seeks() {
+            pending.moves_window = runtime.window_asked(pending.page, pending.sought());
             runtime.deferred_hold = false;
         }
         if let Some(page) = pending.page {
@@ -3635,7 +3654,6 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_page_failed = None;
                     runtime.earlier_asked = Some(runtime.parent_scroll().content())
                 }
                 view::Page::Newer | view::Page::Latest => {
@@ -4061,10 +4079,10 @@ impl Cagents {
             .unwrap_or_default();
 
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
-        let mut messages = Vec::new();
+        let mut queues = Vec::new();
         let mut releases = Vec::new();
         let mut delivery = RecoveredDelivery::Undelivered;
-        for receipt in receipts {
+        for receipt in &receipts {
             let Some(key) = receipt.key else {
                 continue;
             };
@@ -4085,18 +4103,17 @@ impl Cagents {
                 .collect();
             let returned = self.returned_chat_queue(card, key)
                 || self.settle_queue_under_other_ids(card, &receipt.source, key);
-            let unreturned = self.take_unreturned_messages(&receipt.source, receipt.messages);
-            if !returned && !unreturned.is_empty() {
+            if !returned {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
-                messages.extend(unreturned);
+                queues.push(QueueForDraft::of(&receipt.source, &receipt.messages));
             }
             let conversation = kept_draft::QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
-            releases.push((receipt.source, key, ids));
+            releases.push((receipt.source.clone(), key, ids));
         }
 
         let runtime = match self.cards.get_mut(&card) {
@@ -4105,13 +4122,18 @@ impl Cagents {
         };
         if let Some(runtime) = runtime {
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
+            runtime.restore_confirmed_queue(
+                &snapshot,
+                &queues,
+                delivery,
+                &mut self.chat_ui.returned_queue_messages,
+            );
             runtime.complete_exit_queue |= complete_current;
         } else {
-            self.restore_saved_exit_queue(card, source, &messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queues, delivery);
         }
         if complete_current {
-            self.chat_ui.settle_waiting(card, |id| {
+            self.chat_ui.settle_waiting(card, complete_current, |id| {
                 releases
                     .iter()
                     .any(|(_, _, ids)| ids.iter().any(|named| named == id))
@@ -4175,7 +4197,11 @@ impl Cagents {
         let key = completed_queue_key(source, messages);
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
+        // Codex never implements a current-actor recovery queue; any archive
+        // read before restarting Codex belongs to an earlier move.
+        let current = session.launch.provider != Provider::Codex;
         let delivery = RecoveredDelivery::for_provider_exit(session.launch.provider);
+        let queue = [QueueForDraft::of(session, messages)];
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -4186,15 +4212,23 @@ impl Cagents {
             }
             if !returned {
                 let snapshot = runtime.latest_snapshot();
-                runtime.restore_confirmed_queue(&snapshot, messages, delivery);
+                runtime.restore_confirmed_queue(
+                    &snapshot,
+                    &queue,
+                    delivery,
+                    &mut self.chat_ui.returned_queue_messages,
+                );
             }
-            runtime.complete_exit_queue |= complete || returned;
+            runtime.complete_exit_queue |= current && complete;
         } else if !returned {
-            self.restore_saved_exit_queue(card, source, messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queue, delivery);
         }
-        if complete || returned {
-            self.chat_ui
-                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
+        // An old checkpoint can include messages that stayed with the
+        // replacement provider. A replay hasn't taken those into the draft.
+        if complete && (current || !returned) {
+            self.chat_ui.settle_waiting(card, current, |id| {
+                messages.iter().any(|message| message.id == id)
+            });
         }
         if !returned && let Some(key) = key {
             let conversation = kept_draft::QueueConversation::of(session);

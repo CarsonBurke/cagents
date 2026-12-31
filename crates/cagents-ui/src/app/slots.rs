@@ -1446,7 +1446,7 @@ impl Cagents {
                         .width(Length::Fill),
                 )
                 .name(accessible_name)
-                .class(sidebar::highlighted_row_style(false))
+                .class(sidebar::sidebar_button_style(false))
                 .padding([0.0, space::S])
                 .height(Length::Fixed(40.0))
                 .width(Length::Fill)
@@ -1736,24 +1736,6 @@ impl Cagents {
         let state = self.card_state(card)?;
         self.unchanneled_card_worktree(state)
             .map(HomePlace::Checkout)
-    }
-
-    /// The project holding checkout `path`, with the worktree it is, or
-    /// `None` for the project's own folder.
-    fn checkout_project(
-        &self,
-        path: &Path,
-    ) -> Option<(&SidebarProject, Option<&sidebar::SidebarWorktree>)> {
-        self.sidebar_model.projects.iter().find_map(|project| {
-            if project.kind == ProjectKind::Folder && project.repository == path {
-                return Some((project, None));
-            }
-            project
-                .worktrees
-                .iter()
-                .find(|worktree| worktree.path == path)
-                .map(|worktree| (project, Some(worktree)))
-        })
     }
 
     /// The pane menu's way out of the workspace to the slot's own place,

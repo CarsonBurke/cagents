@@ -4753,7 +4753,7 @@ fn any_press_beyond_a_click_away_surface_dismisses_it() {
 #[test]
 fn a_retained_row_words_its_tip_again_each_time_it_opens() {
     let builds = Cell::new(0);
-    let mut tips = Tips::new(tooltip_worded_on_open(
+    let mut tips = Tips::new(tooltip_beside_worded_on_open(
         cosmic::iced::widget::Space::new().width(80).height(20),
         || {
             builds.set(builds.get() + 1);
@@ -5230,6 +5230,20 @@ fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
             ..
         }))
     ));
+}
+
+/// A control taller than what it is shown in takes its key once it fills that,
+/// as it can never be shown whole.
+#[test]
+fn a_control_too_tall_to_show_whole_is_in_view_once_it_fills_the_view() {
+    let view = Rectangle::new(Point::new(0.0, 100.0), Size::new(200.0, 50.0));
+    let tall = |y| Rectangle::new(Point::new(0.0, y), Size::new(200.0, 90.0));
+    assert!(in_view(tall(80.0), &view));
+    assert!(in_view(tall(100.0), &view));
+    assert!(!in_view(tall(110.0), &view), "its start is lower");
+    assert!(!in_view(tall(50.0), &view), "its end is higher");
+    let hidden = Rectangle::new(view.position(), Size::ZERO);
+    assert!(!in_view(tall(80.0), &hidden));
 }
 
 /// A key is taken from a control that is cut off, whether by the scrollable

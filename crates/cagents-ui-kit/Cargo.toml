@@ -102,6 +102,10 @@ shlex = "2.0.1"
 # Named for what the application turns on, as `phf` is.
 wayland-client = { workspace = true, features = ["system"] }
 
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Says where the fonts are; already in the resolved graph through fontdb.
+fontconfig-parser = { version = "0.5.8", default-features = false }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # Moves a file or folder to the Trash; winit already links these versions.
 objc2 = "0.6.4"
@@ -111,6 +115,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+# Tests of the vendored syntect inspect the same expression trees as its parser.
+fancy-regex = "0.22.0"
 # What the vendored syntect says about patterns is checked against it.
 regex-syntax = "0.8"
 tokio = { workspace = true, features = ["test-util"] }

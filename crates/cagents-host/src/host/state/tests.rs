@@ -2601,6 +2601,56 @@ pub(super) fn committed_upgrade_fences_control_and_retains_checkpoint_until_clos
         .unwrap();
 }
 
+/// A daemon that failed after preparing never proved that its chats' agents
+/// ended. The next one starts none of them again, and says what to do.
+#[test]
+fn the_next_daemon_reopens_no_chat_from_an_update_that_was_not_finished() {
+    use crate::upgrade::handoff::{Chat, Checkpoint, Phase, Store};
+    let directory = tempfile::tempdir().unwrap();
+    let old = test_host_with_incarnation("old").proof().clone();
+    let source = crate::chat::Session {
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Omp,
+            recipe: crate::model::LaunchRecipe {
+                unset_environment: Default::default(),
+                program: "omp".into(),
+                arguments: Vec::new(),
+                working_directory: directory.path().to_owned(),
+                environment: BTreeMap::new(),
+            },
+            session_id: Some("12345678-1234-4234-8234-123456789abc".into()),
+            draft_model: None,
+        },
+        proof: Some(old.clone()),
+        terminal: None,
+    };
+    let mut launch = source.launch.clone();
+    launch.recipe = launch.terminal_recipe().unwrap();
+    let chat = Chat {
+        source,
+        previous_sources: Vec::new(),
+        launch,
+    };
+    let store = Store::open(directory.path()).unwrap();
+    store
+        .save(&Checkpoint::new(old, Vec::new(), Vec::new(), vec![chat]))
+        .unwrap();
+    let saved = store.load_for_restore_with_digest(None).unwrap();
+    let next = Arc::new(crate::host::state::HostLock::new(
+        test_host_with_incarnation("next"),
+    ));
+    let refusal = restore_upgrade_checkpoint(&next, store, saved, directory.path(), None, false)
+        .err()
+        .expect("an unfinished update's chats are not reopened");
+    assert!(refusal.contains("abandon-upgrade --yes"), "{refusal}");
+    assert!(next.lock().unwrap().chats.is_empty());
+    let kept = Store::open(directory.path()).unwrap().load().unwrap();
+    assert_eq!(kept.unwrap().phase, Phase::Prepared);
+}
+
 #[test]
 pub(super) fn a_handoff_no_window_can_still_save_stops_refusing_the_upgrade() {
     if !upgrade_fixture_in_fresh_process() {

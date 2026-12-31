@@ -712,12 +712,23 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_sandboxes: &[],
     approves_through_questions: false,
     acp: Some(super::Acp {
+        acp_program: None,
+        // Telemetry stays off for cagents' ACP sessions.
+        acp_args: &["acp", "--disable-telemetry"],
         mode_option: "--mode",
         effort_option: "--effort",
         modes: MODES,
         // `--mode` takes only the other three.
         default_mode: "default",
     }),
+    chat_title: "Antigravity chat",
+    family_label: "Antigravity",
+    search_aliases: &["antigravity", "agy", "gemini", "google"],
+    login_args: Some(&["acp", "--login", "--disable-telemetry"]),
+    device_login_args: None,
+    home_variable: None,
+    preserved_env_prefixes: &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
+    ambient_root_env_vars: &["HOME"],
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
 };

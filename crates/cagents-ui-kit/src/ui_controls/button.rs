@@ -30,9 +30,17 @@ enum Weight {
     Destructive,
     /// A command that should stay out of the way until it is wanted.
     Quiet,
-    /// A command on a raised surface, such as the composer's, lifted off it
-    /// by [`design::soft_lift`] without an edge.
-    Soft,
+}
+
+/// Which half of a split button a button is: the command itself, or the
+/// chevron joined to it that shows other ways to do it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    Command,
+    /// Whether what it shows is open, which it stays pressed for.
+    Others {
+        open: bool,
+    },
 }
 
 pub struct Button<'a, Message> {
@@ -60,6 +68,19 @@ pub struct Button<'a, Message> {
     limit: Option<usize>,
     /// The most lines its label takes; see [`Button::lines`].
     lines: usize,
+    half: Option<Half>,
+}
+
+/// The two halves of a split button, from [`Button::with_others`], as one
+/// control. They part from what is around them together.
+pub fn split<'a, Message: 'a>(
+    command: impl Into<Element<'a, Message>>,
+    others: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![command.into(), others.into()])
+        .spacing(design::BORDER_WIDTH)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -80,13 +101,6 @@ pub fn destructive<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Me
 /// A command without a surface of its own until it is hovered.
 pub fn quiet<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
     Button::new(label, Weight::Quiet)
-}
-
-/// A command on a [`design::raised`] surface, such as the composer's: a
-/// borderless [`design::soft_lift`], shared with the controls and chips
-/// beside it.
-pub fn soft<'a, Message>(label: impl Into<Cow<'a, str>>) -> Button<'a, Message> {
-    Button::new(label, Weight::Soft)
 }
 
 /// A link as [`widget::button::link`] draws one, at its size and with its
@@ -142,7 +156,30 @@ impl<'a, Message> Button<'a, Message> {
             id: None,
             limit: None,
             lines: 1,
+            half: None,
         }
+    }
+
+    /// The button as the first half of a split one, and the chevron that ends
+    /// it, called `name`: it shows and hides other ways to do what the button
+    /// does. Set them side by side in a [`split`]. The two are separate
+    /// controls, each with its own press, ID and tooltip.
+    pub fn with_others(
+        mut self,
+        name: impl Into<Cow<'a, str>>,
+        open: bool,
+    ) -> (Self, Button<'a, Message>) {
+        let mut others = Button::new("", self.weight)
+            .name(name)
+            .icon(if open {
+                super::Icon::ChevronUp
+            } else {
+                super::Icon::ChevronDown
+            })
+            .compact();
+        others.half = Some(Half::Others { open });
+        self.half = Some(Half::Command);
+        (self, others)
     }
 
     /// Shows at most `chars` characters of the label, fading out the last
@@ -292,6 +329,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             id,
             limit,
             lines,
+            half,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -318,6 +356,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .align_y(Alignment::Center);
             if let Some(icon) = &icon {
                 content = content.push(widget::icon(icon.clone()).size(icon_size));
+            }
+            if label.is_empty() {
+                return content.into();
             }
             content
                 // A label longer than the button is wide fades at its end.
@@ -364,7 +405,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             )
         };
         let mut button = widget::button::custom(content)
-            .class(style(weight))
+            .class(joined(weight, half))
             .padding([above, padding])
             .width(width)
             .height(height)
@@ -398,6 +439,12 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
     }
 }
 
+/// How strongly a quiet button is tinted with its surface's ink under the
+/// pointer.
+const QUIET_HOVERED: f32 = 0.08;
+/// And held down by it.
+const QUIET_PRESSED: f32 = 0.12;
+
 /// The fill, edge and ink of one button weight in one interaction state.
 struct Paint {
     fill: Option<iced::Color>,
@@ -416,17 +463,13 @@ enum Status {
 fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
     let cosmic = theme.cosmic();
     let container = theme.current_container();
-    let surface: iced::Color = container.base.into();
     let on: iced::Color = container.on.into();
-    // How far a neutral fill lifts off the surface in each state.
-    let lift = |amount| design::mix(surface, on, amount);
     if matches!(status, Status::Disabled) {
         return Paint {
             fill: match weight {
                 Weight::Quiet => None,
                 // Its surface stays, as the controls beside it keep theirs.
-                Weight::Soft => Some(design::soft_lift(theme)),
-                _ => Some(disabled_fill(theme)),
+                _ => Some(design::lift_disabled(theme)),
             },
             edge: None,
             ink: design::disabled_color(theme),
@@ -456,19 +499,10 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
             edge: None,
             ink: on,
         },
-        Weight::Soft => Paint {
-            fill: Some(match status {
-                Status::Hovered => design::soft_lift_hovered(theme),
-                Status::Pressed => design::soft_lift_pressed(theme),
-                Status::Active | Status::Disabled => design::soft_lift(theme),
-            }),
-            edge: None,
-            ink: on,
-        },
         Weight::Quiet => Paint {
             fill: match status {
-                Status::Hovered => Some(lift(0.08)),
-                Status::Pressed => Some(lift(0.12)),
+                Status::Hovered => Some(design::ink_tint(theme, QUIET_HOVERED)),
+                Status::Pressed => Some(design::ink_tint(theme, QUIET_PRESSED)),
                 Status::Active | Status::Disabled => None,
             },
             edge: None,
@@ -482,25 +516,13 @@ fn paint(weight: Weight, status: Status, theme: &cosmic::Theme) -> Paint {
 /// toolbar read as one family of controls. Keyboard focus is the shared ring
 /// outside the control, never a border of its own.
 pub(crate) fn secondary_fill(theme: &cosmic::Theme, hovered: bool, pressed: bool) -> iced::Color {
-    let container = theme.current_container();
-    design::mix(
-        container.base.into(),
-        container.on.into(),
-        if pressed {
-            0.15
-        } else if hovered {
-            0.11
-        } else {
-            0.07
-        },
-    )
-}
-
-/// The surface of a disabled control: still there, as the controls beside it
-/// keep theirs, but flatter.
-pub(crate) fn disabled_fill(theme: &cosmic::Theme) -> iced::Color {
-    let container = theme.current_container();
-    design::mix(container.base.into(), container.on.into(), 0.05)
+    if pressed {
+        design::lift_pressed(theme)
+    } else if hovered {
+        design::lift_hovered(theme)
+    } else {
+        design::lift(theme)
+    }
 }
 
 /// COSMIC's stock text button, showing `label`, that keeps the room of each
@@ -569,15 +591,26 @@ pub fn secondary_class() -> cosmic::theme::Button {
     style(Weight::Secondary)
 }
 
-/// The soft weight's look for a control with content of its own, such as
-/// a way back that carries a status mark and a key cap beside its label:
-/// [`design::soft_lift`] without an edge, deepening under the pointer.
-pub fn soft_class() -> cosmic::theme::Button {
-    style(Weight::Soft)
+fn style(weight: Weight) -> cosmic::theme::Button {
+    joined(weight, None)
 }
 
-fn style(weight: Weight) -> cosmic::theme::Button {
+/// [`style`], for a button that may be one `half` of a split one: the corners
+/// where the halves meet are square.
+fn joined(weight: Weight, half: Option<Half>) -> cosmic::theme::Button {
+    let round = design::RADIUS_S;
+    let corners = match half {
+        None => [round; 4],
+        Some(Half::Command) => [round, 0.0, 0.0, round],
+        Some(Half::Others { .. }) => [0.0, round, round, 0.0],
+    };
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
+        let status = match status {
+            Status::Active | Status::Hovered if half == Some(Half::Others { open: true }) => {
+                Status::Pressed
+            }
+            status => status,
+        };
         let Paint { fill, edge, ink } = paint(weight, status, theme);
         let show_focus = focused && !crate::interaction::pointer_pressed_last();
         let hc = theme.cosmic().is_high_contrast;
@@ -600,7 +633,7 @@ fn style(weight: Weight) -> cosmic::theme::Button {
         } else {
             let width = match weight {
                 Weight::Primary | Weight::Destructive => 2.0 * design::BORDER_WIDTH,
-                Weight::Secondary | Weight::Quiet | Weight::Soft => {
+                Weight::Secondary | Weight::Quiet => {
                     if hc {
                         2.0 * design::BORDER_WIDTH
                     } else {
@@ -612,7 +645,7 @@ fn style(weight: Weight) -> cosmic::theme::Button {
         };
         widget::button::Style {
             background,
-            border_radius: design::RADIUS_S.into(),
+            border_radius: corners.into(),
             border_width: if edge.is_some() {
                 design::BORDER_WIDTH
             } else {

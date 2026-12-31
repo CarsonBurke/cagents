@@ -997,11 +997,9 @@ impl Cagents {
     }
 
     pub(in crate::app) fn worktree_view_scope(&self, path: &Path) -> Option<Scope> {
+        let owner = self.first_worktree_at(path).map(|(project, _)| project.id);
         let project = self.sidebar_model.projects.iter().find(|project| {
-            project
-                .worktrees
-                .iter()
-                .any(|worktree| worktree.path == path)
+            Some(project.id) == owner
                 || project.repository == path
                 || (project
                     .repository

@@ -344,7 +344,7 @@ impl Server {
         after: Option<u64>,
     ) -> Result<Option<crate::terminal_ipc::ServerResponse>, String> {
         self.check_presentable(id)?;
-        let reset = self.actor.0.cache_reader.epoch();
+        let reset = self.actor.0.cache.epoch();
         let response = self.actor.presentation(id, after);
         if let Some(snapshot) = response.as_ref().and_then(presentation_metadata) {
             self.remember_publication(snapshot.session_id.as_deref(), &snapshot.native_continuity)?;
@@ -1295,7 +1295,7 @@ impl Server {
             }
             "snapshot" => {
                 let (after,) = decode!((Option<u64>,));
-                let reset = self.actor.0.cache_reader.epoch();
+                let reset = self.actor.0.cache.epoch();
                 let mut snapshot = self.actor.snapshot(after);
                 if let Some(snapshot) = &mut snapshot {
                     self.prepare_snapshot(snapshot)?;

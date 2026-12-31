@@ -13,8 +13,12 @@ use cagents_conversation_history::{
     search::{Fit, Keys, LEAD, Query, keep_written, said},
 };
 use cosmic::iced::futures::StreamExt;
+use std::cell::Cell;
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    OnceLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 mod arrive;
 mod discard;
 mod heard;
@@ -64,6 +68,8 @@ pub(super) struct State {
     seed_accounts: Vec<String>,
     /// Where the picker was opened from, and how far beyond it it lists.
     pub(super) scope: Option<Scope>,
+    /// Memoized folder-to-scope membership for the active `PlacesTable`.
+    within_cache: (u64, HashMap<PathBuf, Within>),
     /// Directories conversations ran in that no longer exist.
     pub(super) missing: HashSet<PathBuf>,
     /// The untouched draft `/resume` was asked from, which the resumed
@@ -299,10 +305,12 @@ struct Row {
     summary: Option<Arc<scan::Summary>>,
     bytes: Option<u64>,
     /// What was not sent when it closed, which going back to it puts back.
-    unsent: Option<unsent::Unsent>,
+    unsent: Option<Box<unsent::Unsent>>,
     /// Whether it is off the list, as what it was listed for was thrown away.
     gone: bool,
     keys: Keys,
+    /// Cached scope membership for the `PlacesTable` with this ID.
+    within: Cell<(u64, Within)>,
     /// What makes it the conversation it is, for one cagents saved, so a
     /// listing of the same conversation is matched to it.
     identity: Option<Identity>,
@@ -313,7 +321,7 @@ enum Source {
     /// A conversation cagents saved, with the launch it was saved with.
     Saved(Box<SavedConversation>),
     /// A conversation found in a provider's history.
-    Found(catalog::Found),
+    Found(Box<catalog::Found>),
     /// A conversation an agent listed, by the seed it resumes with.
     Listed { seed: usize, id: String },
 }
@@ -329,9 +337,9 @@ fn shown_title(title: &str, provider: Provider) -> String {
 }
 
 impl Row {
-    fn saved(entry: SavedConversation, account: String, place: String) -> Self {
+    fn saved_unindexed(entry: SavedConversation, account: String, place: String) -> Self {
         let launch = &entry.session.launch;
-        let mut row = Self {
+        Self {
             card: entry.card,
             title: shown_title(&entry.title, launch.provider),
             provider: launch.provider,
@@ -348,15 +356,45 @@ impl Row {
             unsent: None,
             gone: false,
             keys: Keys::default(),
+            within: Cell::new((0, Within::default())),
             identity: None,
             source: Source::Saved(Box::new(entry)),
-        };
+        }
+    }
+
+    #[cfg(test)]
+    fn saved(entry: SavedConversation, account: String, place: String) -> Self {
+        let mut row = Self::saved_unindexed(entry, account, place);
         row.index();
         row
     }
 
     fn found(found: catalog::Found, provider: Provider, account: String, place: String) -> Self {
-        let mut row = Self {
+        let mut row = Self::found_inner(found, provider, account, place, Keys::default());
+        row.index();
+        row
+    }
+
+    fn found_with_keys(
+        found: catalog::Found,
+        provider: Provider,
+        account: String,
+        place: String,
+        mut keys: Keys,
+    ) -> Self {
+        keys.set_place(&place);
+        keys.add_fact(&account);
+        Self::found_inner(found, provider, account, place, keys)
+    }
+
+    fn found_inner(
+        found: catalog::Found,
+        provider: Provider,
+        account: String,
+        place: String,
+        keys: Keys,
+    ) -> Self {
+        Self {
             card: CardId::new(),
             title: found.title.clone(),
             provider,
@@ -372,12 +410,11 @@ impl Row {
             bytes: Some(found.bytes),
             unsent: None,
             gone: false,
-            keys: Keys::default(),
+            keys,
+            within: Cell::new((0, Within::default())),
             identity: None,
-            source: Source::Found(found),
-        };
-        row.index();
-        row
+            source: Source::Found(Box::new(found)),
+        }
     }
 
     fn listed(
@@ -408,6 +445,7 @@ impl Row {
             unsent: None,
             gone: false,
             keys: Keys::default(),
+            within: Cell::new((0, Within::default())),
             identity: None,
             source: Source::Listed {
                 seed,
@@ -488,6 +526,18 @@ impl Reach {
     fn index(self) -> usize {
         self as usize
     }
+
+    /// The sidebar's icons: its worktree glyph for a worktree, a folder for a
+    /// project. The device menu's for a computer.
+    fn icon(self) -> Option<crate::ui_controls::Icon> {
+        use crate::ui_controls::Icon;
+        match self {
+            Self::Worktree => Some(Icon::Worktree),
+            Self::Project => Some(Icon::Folder),
+            Self::Everywhere => Some(Icon::computer(!crate::device::is_remote())),
+            Self::Unsent => None,
+        }
+    }
 }
 
 /// Where the picker was opened from: a project, and the worktree in it.
@@ -501,6 +551,13 @@ pub(super) struct Scope {
     /// providers resolve them.
     pub(super) roots: Vec<PathBuf>,
     pub(super) worktree: Option<WorktreeScope>,
+    /// The single directory this scope was constructed from, so carried open
+    /// state persists `(reach, origin)` instead of every worktree root.
+    #[serde(skip)]
+    pub(super) origin: Option<PathBuf>,
+    /// Cached path lookup table built once from `roots` and `worktree`.
+    #[serde(skip)]
+    places: Arc<OnceLock<PlacesTable>>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -523,10 +580,11 @@ impl Scope {
     }
 
     /// Adds what each directory it looks in resolves to, as the providers
-    /// that ran there recorded it.
-    fn resolve(&mut self, resolved: Vec<(PathBuf, PathBuf)>) {
+    /// that ran there recorded it. Returns whether any new path was added.
+    fn resolve(&mut self, resolved: Vec<(PathBuf, PathBuf)>) -> bool {
         let resolved = resolved.into_iter().collect::<HashMap<_, _>>();
-        let extend = |paths: &mut Vec<PathBuf>| {
+        let mut changed = false;
+        let mut extend = |paths: &mut Vec<PathBuf>| {
             let mut known = paths.iter().collect::<HashSet<_>>();
             let found = paths
                 .iter()
@@ -534,13 +592,24 @@ impl Scope {
                 .filter(|path| known.insert(path))
                 .cloned()
                 .collect::<Vec<_>>();
-            paths.extend(found);
+            if !found.is_empty() {
+                changed = true;
+                paths.extend(found);
+            }
         };
         extend(&mut self.roots);
         if let Some(worktree) = &mut self.worktree {
             extend(&mut worktree.roots);
             extend(&mut worktree.nested);
         }
+        if changed {
+            self.places = Arc::default();
+        }
+        changed
+    }
+
+    fn places_table(&self) -> &PlacesTable {
+        self.places.get_or_init(|| PlacesTable::new(self))
     }
 
     /// The reaches the reader can choose between. `unsent` is whether any
@@ -582,61 +651,114 @@ impl Scope {
 }
 
 /// Which of a [`Scope`]'s directories a folder is, or is inside.
-#[derive(Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct Within {
     project: bool,
     worktree: bool,
     nested: bool,
 }
 
+impl Within {
+    fn reaches(self, unsent: bool) -> [bool; Reach::ALL.len()] {
+        Reach::ALL.map(|reach| match reach {
+            Reach::Worktree => self.worktree && !self.nested,
+            Reach::Project => self.project,
+            Reach::Everywhere => true,
+            Reach::Unsent => unsent,
+        })
+    }
+}
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A [`Scope`]'s directories indexed once by path and cached on [`Scope`].
+#[derive(Debug)]
+struct PlacesTable {
+    id: u64,
+    directories: HashMap<PathBuf, Within>,
+}
+
+impl PlacesTable {
+    fn new(scope: &Scope) -> Self {
+        let capacity = scope.roots.len()
+            + scope
+                .worktree
+                .as_ref()
+                .map_or(0, |worktree| worktree.roots.len() + worktree.nested.len());
+        let mut directories = HashMap::<PathBuf, Within>::with_capacity(capacity);
+        for root in &scope.roots {
+            directories.entry(root.clone()).or_default().project = true;
+        }
+        if let Some(worktree) = &scope.worktree {
+            for root in &worktree.roots {
+                directories.entry(root.clone()).or_default().worktree = true;
+            }
+            for nested in &worktree.nested {
+                directories.entry(nested.clone()).or_default().nested = true;
+            }
+        }
+        Self {
+            id: NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed),
+            directories,
+        }
+    }
+
+    fn lookup(&self, directory: &Path) -> Within {
+        directory
+            .ancestors()
+            .filter_map(|folder| self.directories.get(folder))
+            .fold(Within::default(), |within, directory| Within {
+                project: within.project || directory.project,
+                worktree: within.worktree || directory.worktree,
+                nested: within.nested || directory.nested,
+            })
+    }
+
+    fn row_within(&self, row: &Row, folders: &mut HashMap<PathBuf, Within>) -> Within {
+        let (cached_id, cached) = row.within.get();
+        if cached_id == self.id {
+            return cached;
+        }
+        let within = if let Some(&within) = folders.get(&row.directory) {
+            within
+        } else {
+            let within = self.lookup(&row.directory);
+            folders.insert(row.directory.clone(), within);
+            within
+        };
+        row.within.set((self.id, within));
+        within
+    }
+}
+
 /// A [`Scope`]'s directories by path, to tell which conversations each reach
 /// lists. Thousands can have run in a project of a thousand worktrees, so each
 /// looks up the folder it ran in and those above it, rather than comparing it
 /// with every worktree.
+#[cfg(test)]
 struct Places<'a> {
-    directories: HashMap<&'a Path, Within>,
+    table: &'a PlacesTable,
     /// The folders conversations ran in, each looked up once.
     folders: HashMap<&'a Path, Within>,
 }
 
+#[cfg(test)]
 impl<'a> Places<'a> {
     fn new(scope: &'a Scope) -> Self {
-        let mut directories = HashMap::<&Path, Within>::new();
-        for root in &scope.roots {
-            directories.entry(root).or_default().project = true;
-        }
-        if let Some(worktree) = &scope.worktree {
-            for root in &worktree.roots {
-                directories.entry(root).or_default().worktree = true;
-            }
-            for nested in &worktree.nested {
-                directories.entry(nested).or_default().nested = true;
-            }
-        }
         Self {
-            directories,
+            table: scope.places_table(),
             folders: HashMap::new(),
         }
     }
 
     /// Whether each reach lists `row`, by [`Reach::index`].
     fn reaches(&mut self, row: &'a Row) -> [bool; Reach::ALL.len()] {
-        let directories = &self.directories;
-        let within = *self.folders.entry(&row.directory).or_insert_with(|| {
-            (row.directory.ancestors())
-                .filter_map(|folder| directories.get(folder))
-                .fold(Within::default(), |within, directory| Within {
-                    project: within.project || directory.project,
-                    worktree: within.worktree || directory.worktree,
-                    nested: within.nested || directory.nested,
-                })
-        });
-        Reach::ALL.map(|reach| match reach {
-            Reach::Worktree => within.worktree && !within.nested,
-            Reach::Project => within.project,
-            Reach::Everywhere => true,
-            Reach::Unsent => row.unsent.is_some(),
-        })
+        let table = self.table;
+        let within = *self
+            .folders
+            .entry(&row.directory)
+            .or_insert_with(|| table.lookup(&row.directory));
+        within.reaches(row.unsent.is_some())
     }
 }
 
@@ -836,6 +958,9 @@ pub enum Progress {
     /// those that have one.
     Found {
         conversations: Vec<catalog::Found>,
+        /// Pre-indexed search keys built on the background thread (without
+        /// place or account), parallel to `conversations` when populated.
+        keys: Vec<Keys>,
         titles: Vec<(CardId, String)>,
         matched: Vec<(CardId, catalog::Found)>,
         read: usize,
@@ -1161,6 +1286,7 @@ fn index(
         }
         read = page.read;
         let mut conversations = Vec::new();
+        let mut keys = Vec::new();
         let mut titles = Vec::new();
         let mut matched = Vec::new();
         for found in page.conversations {
@@ -1174,6 +1300,13 @@ fn index(
             )) {
                 std::collections::hash_map::Entry::Vacant(vacant) => {
                     vacant.insert(None);
+                    keys.push(Keys::without_place(
+                        &found.title,
+                        seed.launch.provider,
+                        "",
+                        found.directory(),
+                        Some(&found.summary),
+                    ));
                     conversations.push(found);
                 }
                 // A saved conversation goes by the name its provider gives
@@ -1194,6 +1327,7 @@ fn index(
         }
         if !send(Progress::Found {
             conversations,
+            keys,
             titles,
             matched,
             read,
@@ -1424,30 +1558,30 @@ impl Cagents {
     /// the worktree within it. `None` outside every open project.
     fn resume_scope(&self, directory: &Path) -> Option<Scope> {
         let (project_name, roots) = self.project_roots(directory)?;
-        let project = self.project_holding(directory)?;
-        let worktree = self
-            .project_worktree_holding(project.id, directory)
-            .map(|worktree| WorktreeScope {
-                label: worktree
-                    .branch
-                    .clone()
-                    .unwrap_or_else(|| folder_name(&worktree.path)),
-                roots: vec![worktree.path.clone()],
-                nested: project
-                    .worktrees
-                    .iter()
-                    .filter(|other| {
-                        other.path != worktree.path && other.path.starts_with(&worktree.path)
-                    })
-                    .map(|other| other.path.clone())
-                    .chain([worktree.path.join(".worktrees")])
-                    .collect(),
-            });
+        let (project, worktree) = self.resume_project_and_worktree(directory)?;
+        let worktree = worktree.map(|worktree| WorktreeScope {
+            label: worktree
+                .branch
+                .clone()
+                .unwrap_or_else(|| folder_name(&worktree.path)),
+            roots: vec![worktree.path.clone()],
+            nested: project
+                .worktrees
+                .iter()
+                .filter(|other| {
+                    other.path != worktree.path && other.path.starts_with(&worktree.path)
+                })
+                .map(|other| other.path.clone())
+                .chain([worktree.path.join(".worktrees")])
+                .collect(),
+        });
         Some(Scope {
             reach: Reach::Project,
             project: project_name,
             roots,
             worktree,
+            origin: Some(directory.to_path_buf()),
+            places: Arc::default(),
         })
     }
 
@@ -1483,14 +1617,46 @@ impl Cagents {
         self.resume_scope(&directory)
     }
 
+    /// The project holding `directory` and its deepest worktree holding
+    /// `directory`, reusing a single `listed_worktree_holding` lookup.
+    fn resume_project_and_worktree(
+        &self,
+        directory: &Path,
+    ) -> Option<(&sidebar::SidebarProject, Option<&sidebar::SidebarWorktree>)> {
+        let listed = self.listed_worktree_holding(directory);
+        let project = self
+            .sidebar_model
+            .projects
+            .iter()
+            .filter_map(|project| {
+                let worktree = listed
+                    .filter(|(owner, _)| owner.id == project.id)
+                    .map(|(_, worktree)| worktree.path.as_path());
+                [project.repository.as_path(), project.primary_worktree()]
+                    .into_iter()
+                    .chain(worktree)
+                    .filter(|root| directory.starts_with(root))
+                    .map(|root| root.components().count())
+                    .max()
+                    .map(|depth| (depth, project))
+            })
+            .max_by_key(|(depth, _)| *depth)
+            .map(|(_, project)| project)?;
+        let worktree = match listed {
+            Some((owner, worktree)) if owner.id == project.id => Some(worktree),
+            Some(_) => self.project_worktree_holding(project.id, directory),
+            None => None,
+        };
+        Some((project, worktree))
+    }
+
     /// Where a conversation ran, as the reader knows it: the project, then
     /// the branch it was on or the worktree it ran in; or its folder's name
     /// outside every open project.
     fn resume_place(&self, directory: &Path, branch: Option<&str>) -> String {
-        let Some(project) = self.project_holding(directory) else {
+        let Some((project, worktree)) = self.resume_project_and_worktree(directory) else {
             return folder_name(directory);
         };
-        let worktree = self.project_worktree_holding(project.id, directory);
         // A worktree that was removed is no longer listed, but its
         // directory still says which one it was.
         let removed = directory
@@ -1515,6 +1681,48 @@ impl Cagents {
         }
     }
 
+    /// Like [`Self::resume_place`], memoizing the directory-to-project lookup
+    /// across a batch of rows.
+    fn resume_place_cached(
+        &self,
+        cache: &mut HashMap<PathBuf, CachedPlace>,
+        directory: &Path,
+        branch: Option<&str>,
+    ) -> String {
+        if let Some(cached) = cache.get(directory) {
+            return cached.format(branch);
+        }
+        let cached = match self.resume_project_and_worktree(directory) {
+            None => CachedPlace::Outside(folder_name(directory)),
+            Some((project, worktree)) => {
+                let removed = directory
+                    .strip_prefix(worktree.map_or(&project.repository, |worktree| &worktree.path))
+                    .ok()
+                    .and_then(|rest| {
+                        let mut parts = rest.components();
+                        (parts.next()?.as_os_str() == ".worktrees")
+                            .then(|| parts.next())
+                            .flatten()
+                            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                    });
+                let fallback = removed
+                    .or_else(|| worktree.and_then(|worktree| worktree.branch.clone()))
+                    .or_else(|| worktree.map(|worktree| folder_name(&worktree.path)));
+                let default_place = match fallback {
+                    Some(label) => format!("{} › {label}", project.name),
+                    None => project.name.clone(),
+                };
+                CachedPlace::Inside {
+                    project: project.name.clone(),
+                    default_place,
+                }
+            }
+        };
+        let place = cached.format(branch);
+        cache.insert(directory.to_path_buf(), cached);
+        place
+    }
+
     /// Opens the picker from `card`'s composer, narrowed to its project and
     /// searching for `query`, unless something else holds the window.
     pub(super) fn open_resume_from(
@@ -1537,6 +1745,8 @@ impl Cagents {
                 project: folder_name(&directory),
                 roots: vec![directory.clone()],
                 worktree: None,
+                origin: Some(directory.clone()),
+                places: Arc::default(),
             })
         });
         let task = self.open_resume(scope)?;
@@ -1623,6 +1833,7 @@ impl Cagents {
         state.asking.clear();
         state.hidden = None;
         state.scope = scope;
+        state.within_cache = (0, HashMap::new());
         state.missing.clear();
         state.counts = Default::default();
         state.replace = None;
@@ -1638,7 +1849,7 @@ impl Cagents {
         state.cancel = Arc::default();
         let cancel = state.cancel.clone();
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
-        let current = self.durable.cards.clone();
+        let durable = Arc::clone(&self.durable);
         let mut recovery_rows: Vec<_> = self
             .durable
             .kept_chat_drafts
@@ -1713,6 +1924,9 @@ impl Cagents {
         let spawned = std::thread::Builder::new()
             .name("resume-index".into())
             .spawn(move || {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
                 let mut recovery_rows = recovery_rows;
                 if let Some(store) = &store {
                     recovery_rows.retain(|(row, key)| {
@@ -1726,7 +1940,8 @@ impl Cagents {
                     .map_or(Ok(Vec::new()), |store| store.saved_conversations())
                     .map_err(|error| error.to_string());
                 if let Ok(entries) = &mut saved {
-                    for card in &current {
+                    let current = &durable.cards;
+                    for card in current {
                         if let CardKind::Chat(session) = &card.kind
                             && session.launch.session_id.is_some()
                         {
@@ -1761,6 +1976,9 @@ impl Cagents {
                             || !elsewhere(&row.session)
                     });
                 }
+                // Release the shared workspace snapshot before reading histories
+                // so UI edits do not trigger copy-on-write cloning.
+                drop(durable);
                 let recovery_ids: HashSet<_> =
                     recovery_rows.iter().map(|(row, _)| row.card).collect();
                 let mut unread = None;
@@ -2083,24 +2301,72 @@ impl Cagents {
     /// shared view held by the workspace model, so History rows reflect names
     /// set in another window too (#7854).
     fn resume_pane_given_name(&self, card: CardId) -> Option<&str> {
+        if let Some(title) = self.chrome_ui.user_titles.get(&card) {
+            return Some(title.as_str());
+        }
         let shared = self
             .workspace_model
             .views
             .iter()
             .flat_map(|view| view.panes.iter())
             .find(|pane| pane.id == card);
+        shared
+            .and_then(|pane| pane.user_title.as_deref())
+            .or_else(|| self.chrome_ui.agent_names.get(&card).map(String::as_str))
+            .or_else(|| shared.and_then(|pane| pane.agent_title.as_deref()))
+    }
+
+    /// Indexes cross-window given names once for a batch of rows so lookups do
+    /// not scan every shared view per row.
+    fn shared_pane_given_names(&self) -> HashMap<CardId, (Option<&str>, Option<&str>)> {
+        let mut names = HashMap::new();
+        for pane in self
+            .workspace_model
+            .views
+            .iter()
+            .flat_map(|view| view.panes.iter())
+        {
+            if pane.user_title.is_some() || pane.agent_title.is_some() {
+                names
+                    .entry(pane.id)
+                    .or_insert((pane.user_title.as_deref(), pane.agent_title.as_deref()));
+            }
+        }
+        names
+    }
+
+    fn resume_pane_given_name_with<'a>(
+        &'a self,
+        card: CardId,
+        shared: &HashMap<CardId, (Option<&'a str>, Option<&'a str>)>,
+    ) -> Option<&'a str> {
+        let shared = shared.get(&card).copied();
         self.chrome_ui
             .user_titles
             .get(&card)
             .map(String::as_str)
-            .or_else(|| shared.and_then(|pane| pane.user_title.as_deref()))
+            .or_else(|| shared.and_then(|(user, _)| user))
             .or_else(|| self.chrome_ui.agent_names.get(&card).map(String::as_str))
-            .or_else(|| shared.and_then(|pane| pane.agent_title.as_deref()))
+            .or_else(|| shared.and_then(|(_, agent)| agent))
     }
 
     /// What the row of `card` says once its conversation is titled `own`.
     fn resume_shown_title<'a>(&'a self, card: CardId, own: &'a str) -> &'a str {
         self.resume_pane_given_name(card)
+            .or_else(|| {
+                self.card_state(card)
+                    .map(|card| self.chat_display_title(card, own))
+            })
+            .unwrap_or(own)
+    }
+
+    fn resume_shown_title_with<'a>(
+        &'a self,
+        card: CardId,
+        own: &'a str,
+        shared: &HashMap<CardId, (Option<&'a str>, Option<&'a str>)>,
+    ) -> &'a str {
+        self.resume_pane_given_name_with(card, shared)
             .or_else(|| {
                 self.card_state(card)
                     .map(|card| self.chat_display_title(card, own))
@@ -2262,9 +2528,6 @@ impl Cagents {
     }
 
     fn resume_indexed(&mut self, progress: Progress) -> Task<Message> {
-        self.resume_ui.keep_highlight();
-        let selected = self.resume_ui.selection_to_keep();
-        let mut asking = Task::none();
         match progress {
             Progress::Saved {
                 entries,
@@ -2272,23 +2535,31 @@ impl Cagents {
                 homes,
                 error,
             } => {
+                self.resume_ui.keep_highlight();
+                let selected = self.resume_ui.selection_to_keep();
                 let accounts = seeds
                     .iter()
                     .map(|seed| self.resume_account_label(seed))
                     .collect();
                 self.resume_ui.in_terminals = self.conversations_in_terminals();
                 let asked_from = self.resume_ui.asked_from;
+                let shared_titles = self.shared_pane_given_names();
+                let mut place_cache = HashMap::new();
                 let mut rows = Vec::with_capacity(entries.len());
+                let mut hidden = None;
                 for (entry, identity) in entries {
                     // Where the person already is, unless a pane they closed
                     // left something for it: going to it brings that back.
                     if Some(entry.card) == asked_from && self.unsent_work(&entry).is_none() {
-                        self.resume_ui.hidden = Some(identity);
+                        hidden = Some(identity);
                         continue;
                     }
                     let account = self.resume_account_label(&entry.session);
-                    let place =
-                        self.resume_place(&entry.session.launch.recipe.working_directory, None);
+                    let place = self.resume_place_cached(
+                        &mut place_cache,
+                        &entry.session.launch.recipe.working_directory,
+                        None,
+                    );
                     let elsewhere = self.open_outside_window(&entry);
                     // Choosing a kept queue opens a new draft, not the
                     // conversation the terminal is running.
@@ -2297,25 +2568,26 @@ impl Cagents {
                             &identity,
                             &entry.session.launch.recipe.working_directory,
                         );
-                    let mut row = Row::saved(entry, account, place);
+                    let mut row = Row::saved_unindexed(entry, account, place);
                     row.elsewhere = elsewhere;
                     row.open |= in_terminal;
                     // The store keeps the conversation's own title; show the
                     // pane's display name (including cross-window names and
                     // channel/agent titles) instead (#7854).
-                    let display = self.resume_pane_given_name(row.card).or_else(|| {
-                        let card = self.card_state(row.card)?;
-                        Some(match &card.kind {
-                            CardKind::Chat(_) => self.chat_display_title(card, &row.title),
-                            _ => self.card_display_title(card),
-                        })
-                        .filter(|title| !title.is_empty())
-                    });
+                    let display = self
+                        .resume_pane_given_name_with(row.card, &shared_titles)
+                        .or_else(|| {
+                            let card = self.card_state(row.card)?;
+                            Some(match &card.kind {
+                                CardKind::Chat(_) => self.chat_display_title(card, &row.title),
+                                _ => self.card_display_title(card),
+                            })
+                            .filter(|title| !title.is_empty())
+                        });
                     if let Some(name) = display
                         && name != row.title
                     {
                         row.title = name.to_owned();
-                        row.index();
                     }
                     if let Source::Saved(entry) = &row.source
                         && let Some(unsent) = self.unsent_work(entry)
@@ -2327,38 +2599,65 @@ impl Cagents {
                         {
                             row.title = beginning;
                         }
-                        row.unsent = Some(unsent);
-                        row.index();
+                        row.unsent = Some(Box::new(unsent));
                     }
+                    row.index();
                     // Each chat never started is its own.
                     row.identity = (!row.never_started()).then_some(identity);
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
+                if let Some(hidden) = hidden {
+                    state.hidden = Some(hidden);
+                }
                 state.seeds = seeds;
                 state.seed_accounts = accounts;
                 state.seed_homes = homes;
                 state.error = error;
                 state.rows.extend(rows);
                 // Asking starts each agent, which only the picker is for.
-                if self.resume_ui.open {
-                    asking = self.ask_agents();
+                let asking = if self.resume_ui.open {
+                    self.ask_agents()
+                } else {
+                    Task::none()
+                };
+                let revealed = self.resume_rows_changed_sorted(selected, true);
+                if revealed {
+                    Task::batch([asking, self.reveal_resume_selection()])
+                } else {
+                    asking
                 }
             }
-            Progress::Finished => self.resume_ui.indexing = None,
+            Progress::Finished => {
+                self.resume_ui.indexing = None;
+                self.settle_resume_progress_without_row_changes()
+            }
             Progress::Counted(total) => {
                 let state = &mut self.resume_ui;
                 state.indexing = (total > 0).then_some((0, total));
+                self.settle_resume_progress_without_row_changes()
             }
             Progress::Missing(directories) => {
                 self.resume_ui.missing.extend(directories);
-                return Task::none();
+                Task::none()
             }
             Progress::Resolved(resolved) => {
-                if let Some(scope) = &mut self.resume_ui.scope {
-                    scope.resolve(resolved);
+                let changed = self
+                    .resume_ui
+                    .scope
+                    .as_mut()
+                    .is_some_and(|scope| scope.resolve(resolved));
+                if !changed {
+                    return Task::none();
                 }
                 // The matches are recounted below, keeping the choice.
+                self.resume_ui.keep_highlight();
+                let selected = self.resume_ui.selection_to_keep();
+                if self.resume_rows_changed_sorted(selected, false) {
+                    self.reveal_resume_selection()
+                } else {
+                    Task::none()
+                }
             }
             Progress::Failed(error) => {
                 let state = &mut self.resume_ui;
@@ -2367,63 +2666,101 @@ impl Cagents {
                     None => error,
                 });
                 state.indexing = None;
+                self.settle_resume_progress_without_row_changes()
             }
             Progress::Found {
                 conversations,
+                keys,
                 titles,
                 matched,
                 read,
             } => {
-                let learned_titles = titles
-                    .into_iter()
-                    .map(|(card, title)| {
-                        let shown = self.resume_shown_title(card, &title).to_owned();
-                        (card, (title, shown))
-                    })
-                    .collect::<HashMap<_, _>>();
+                if conversations.is_empty() && titles.is_empty() && matched.is_empty() {
+                    let state = &mut self.resume_ui;
+                    state.indexing = state
+                        .indexing
+                        .map(|(_, total)| (read, total))
+                        .filter(|(read, total)| read < total);
+                    return self.settle_resume_progress_without_row_changes();
+                }
+                self.resume_ui.keep_highlight();
+                let selected = self.resume_ui.selection_to_keep();
+                let learned_titles = if titles.is_empty() {
+                    HashMap::new()
+                } else {
+                    let shared_titles = self.shared_pane_given_names();
+                    titles
+                        .into_iter()
+                        .map(|(card, title)| {
+                            let shown = self
+                                .resume_shown_title_with(card, &title, &shared_titles)
+                                .to_owned();
+                            (card, (title, shown))
+                        })
+                        .collect::<HashMap<_, _>>()
+                };
+                let mut place_cache = HashMap::new();
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
                     .into_iter()
                     .map(|(card, found)| {
-                        let place =
-                            self.resume_place(found.directory(), found.summary.branch.as_deref());
+                        let place = self.resume_place_cached(
+                            &mut place_cache,
+                            found.directory(),
+                            found.summary.branch.as_deref(),
+                        );
                         (card, (found, place))
                     })
                     .collect::<HashMap<_, _>>();
-                for row in &mut self.resume_ui.rows {
-                    let Some((found, place)) = matched.get(&row.card) else {
-                        continue;
-                    };
-                    if let Some((title, shown)) = learned_titles.get(&row.card) {
-                        if let Source::Saved(entry) = &mut row.source {
-                            entry.title.clone_from(title);
+                if !matched.is_empty() {
+                    for row in &mut self.resume_ui.rows {
+                        let Some((found, place)) = matched.get(&row.card) else {
+                            continue;
+                        };
+                        if let Some((title, shown)) = learned_titles.get(&row.card) {
+                            if let Source::Saved(entry) = &mut row.source {
+                                entry.title.clone_from(title);
+                            }
+                            row.title.clone_from(shown);
                         }
-                        row.title.clone_from(shown);
+                        // It may have gone on in a terminal since it was saved.
+                        row.written_at_unix_ms = Some(found.updated_at_unix_ms);
+                        row.updated_at_unix_ms =
+                            row.updated_at_unix_ms.max(found.updated_at_unix_ms);
+                        row.summary = Some(found.summary.clone());
+                        row.bytes = Some(found.bytes);
+                        row.place.clone_from(place);
+                        row.index();
                     }
-                    // It may have gone on in a terminal since it was saved.
-                    row.written_at_unix_ms = Some(found.updated_at_unix_ms);
-                    row.updated_at_unix_ms = row.updated_at_unix_ms.max(found.updated_at_unix_ms);
-                    row.summary = Some(found.summary.clone());
-                    row.bytes = Some(found.bytes);
-                    row.place.clone_from(place);
-                    row.index();
                 }
                 let mut rows = Vec::with_capacity(conversations.len());
+                let mut prebuilt = keys.into_iter();
                 for found in conversations {
+                    let prebuilt_keys = prebuilt.next();
                     let Some(seed) = self.resume_ui.seeds.get(found.seed) else {
                         continue;
                     };
                     let provider = seed.launch.provider;
                     let account = self.resume_ui.seed_accounts[found.seed].clone();
-                    let place =
-                        self.resume_place(found.directory(), found.summary.branch.as_deref());
-                    let identity = (
-                        provider,
-                        Some(found.id().to_owned()),
-                        self.resume_ui.seed_homes[found.seed].1.clone(),
+                    let place = self.resume_place_cached(
+                        &mut place_cache,
+                        found.directory(),
+                        found.summary.branch.as_deref(),
                     );
-                    let mut row = Row::found(found, provider, account, place);
-                    row.open = self.open_in_terminal(&identity, &row.directory);
+                    let open = !self.resume_ui.in_terminals.is_empty()
+                        && self.open_in_terminal(
+                            &(
+                                provider,
+                                Some(found.id().to_owned()),
+                                self.resume_ui.seed_homes[found.seed].1.clone(),
+                            ),
+                            found.directory(),
+                        );
+                    let mut row = match prebuilt_keys {
+                        Some(keys) => Row::found_with_keys(found, provider, account, place, keys),
+                        None => Row::found(found, provider, account, place),
+                    };
+                    row.open = open;
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
@@ -2432,14 +2769,26 @@ impl Cagents {
                     .indexing
                     .map(|(_, total)| (read, total))
                     .filter(|(read, total)| read < total);
+                if self.resume_rows_changed_sorted(selected, true) {
+                    self.reveal_resume_selection()
+                } else {
+                    Task::none()
+                }
             }
         }
-        let revealed = self.resume_rows_changed(selected);
-        if revealed {
-            Task::batch([asking, self.reveal_resume_selection()])
-        } else {
-            asking
+    }
+
+    /// Settles carried-selection fallback when indexing finishes or updates
+    /// without adding or modifying rows.
+    fn settle_resume_progress_without_row_changes(&mut self) -> Task<Message> {
+        let state = &mut self.resume_ui;
+        if state.returning.is_some() && !state.still_listing() {
+            let selected = state.selection_to_keep();
+            if self.resume_rows_changed_sorted(selected, false) {
+                return self.reveal_resume_selection();
+            }
         }
+        Task::none()
     }
 
     /// Asks each agent among the seeds for the conversations it keeps,
@@ -2701,22 +3050,29 @@ impl Cagents {
     /// change. Returns whether a choice carried from the window's last process
     /// was just listed.
     fn resume_rows_changed(&mut self, selected: Option<Selection>) -> bool {
+        self.resume_rows_changed_sorted(selected, true)
+    }
+
+    fn resume_rows_changed_sorted(&mut self, selected: Option<Selection>, sort_rows: bool) -> bool {
         let state = &mut self.resume_ui;
         let highlighted = state.selected_index();
         let was_returning = state.returning.is_some();
         let selected = selected.or_else(|| state.returned_choice());
-        // Stable, so rows already listed keep their order among equals.
-        state
-            .rows
-            .sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
+        if sort_rows {
+            // Stable, so rows already listed keep their order among equals.
+            state
+                .rows
+                .sort_by_key(|row| std::cmp::Reverse(row.updated_at_unix_ms));
+        }
         let chosen = selected
             .as_ref()
             .and_then(|selection| selection.position(state.rows.iter()));
-        let (visible, counts) = resume_matches(
+        let (visible, counts) = resume_matches_cached(
             &state.rows,
             &state.query,
             &state.listening,
             state.scope.as_ref(),
+            &mut state.within_cache,
             chosen,
         );
         state.visible = visible;
@@ -2808,11 +3164,12 @@ impl Cagents {
         state.results.reset();
         state.selected = None;
         state.returning = None;
-        let (visible, counts) = resume_matches(
+        let (visible, counts) = resume_matches_cached(
             &state.rows,
             &state.query,
             &state.listening,
             state.scope.as_ref(),
+            &mut state.within_cache,
             None,
         );
         state.visible = visible;
@@ -4764,6 +5121,7 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.within_cache = (0, HashMap::new());
         state.listening.clear();
         state.selected = None;
         state.returning = None;
@@ -4823,9 +5181,33 @@ fn missing_transcript_withdrawn(title: &str) -> String {
     format!("“{title}” can't be resumed because its saved Claude transcript is missing.")
 }
 
+enum CachedPlace {
+    Outside(String),
+    Inside {
+        project: String,
+        default_place: String,
+    },
+}
+
+impl CachedPlace {
+    fn format(&self, branch: Option<&str>) -> String {
+        match self {
+            Self::Outside(folder) => folder.clone(),
+            Self::Inside {
+                project,
+                default_place,
+            } => match branch {
+                Some(branch) => format!("{project} › {branch}"),
+                None => default_place.clone(),
+            },
+        }
+    }
+}
+
 /// The rows `query` matches by what they keep or what was `heard`, best first,
 /// among those `scope` admits, and how many it matches at each reach. The row
 /// `chosen` stays listed though chats that have the word were found since.
+#[cfg(test)]
 fn resume_matches(
     rows: &[Row],
     query: &str,
@@ -4833,13 +5215,57 @@ fn resume_matches(
     scope: Option<&Scope>,
     chosen: Option<usize>,
 ) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
+    let mut within_cache = (0, HashMap::new());
+    resume_matches_cached(rows, query, heard, scope, &mut within_cache, chosen)
+}
+
+fn resume_matches_cached(
+    rows: &[Row],
+    query: &str,
+    heard: &heard::Listening,
+    scope: Option<&Scope>,
+    within_cache: &mut (u64, HashMap<PathBuf, Within>),
+    chosen: Option<usize>,
+) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
+    let mut counts = [0; Reach::ALL.len()];
+    let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
+    let table = scope.map(Scope::places_table);
+    if let Some(table) = table
+        && within_cache.0 != table.id
+    {
+        within_cache.0 = table.id;
+        within_cache.1.clear();
+    }
+    let folders = &mut within_cache.1;
+    let mut reaches = |row: &Row| match table {
+        Some(table) => table.row_within(row, folders).reaches(row.unsent.is_some()),
+        None => Reach::ALL.map(|reach| reach == Reach::Everywhere),
+    };
+
+    if query.trim().is_empty() {
+        let mut visible = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if row.gone {
+                continue;
+            }
+            let listed = reaches(row);
+            for (count, listed) in counts.iter_mut().zip(listed) {
+                *count += usize::from(listed);
+            }
+            if listed[reach.index()] {
+                visible.push(index);
+            }
+        }
+        return (visible, counts);
+    }
+
     let query = Query::new(query);
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.gone)
         .filter_map(|(index, row)| {
-            let fit = query.fit_told(&row.keys, heard.told(row, &query))?;
+            let fit = query.fit_with(&row.keys, || heard.told(row, &query))?;
             Some((fit, index))
         })
         .collect::<Vec<_>>();
@@ -4851,21 +5277,14 @@ fn resume_matches(
     // to rather than one here that only has its letters.
     keep_written(&mut ranked, |(fit, _)| *fit);
     let kept = chosen.filter(|chosen| !ranked.contains(chosen));
-    let mut counts = [0; Reach::ALL.len()];
-    let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
-    let mut places = scope.map(Places::new);
-    let mut reaches = |index: usize| match &mut places {
-        Some(places) => places.reaches(&rows[index]),
-        None => Reach::ALL.map(|reach| reach == Reach::Everywhere),
-    };
     ranked.retain(|(_, index)| {
-        let listed = reaches(*index);
+        let listed = reaches(&rows[*index]);
         for (count, listed) in counts.iter_mut().zip(listed) {
             *count += usize::from(listed);
         }
         listed[reach.index()]
     });
-    if let Some(kept) = kept.filter(|(_, index)| reaches(*index)[reach.index()]) {
+    if let Some(kept) = kept.filter(|(_, index)| reaches(&rows[*index])[reach.index()]) {
         // Only here: looking elsewhere lists the rows anew, without it.
         counts[reach.index()] += 1;
         ranked.push(kept);

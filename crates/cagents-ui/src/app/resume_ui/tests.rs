@@ -1,4 +1,5 @@
 use super::*;
+use crate::ui_controls::Icon;
 use cagents_conversation_history::{
     remote::Unheard,
     wire::{Heard, Messages, Passage},
@@ -19,6 +20,7 @@ fn climbing_counts_keep_the_reach_segments_in_place() {
             roots: Vec::new(),
             nested: Vec::new(),
         }),
+        ..Scope::default()
     };
     let segments = |unsent: bool, counts: [usize; 4]| {
         let mut bar = resume_reaches(&scope, unsent, &counts);
@@ -301,6 +303,7 @@ fn a_press_held_on_the_start_page_opens_no_chat_that_arrived_meanwhile() {
         generation,
         Progress::Found {
             conversations: vec![found(directory.path(), "Newer", 2)],
+            keys: Vec::new(),
             titles: Vec::new(),
             matched: Vec::new(),
             read: 1,
@@ -363,25 +366,35 @@ fn prepared_answer(
     Action::Prepared(card, attempt, result, None)
 }
 
+/// Whether this is the process `test` runs its body in. A device is selected
+/// for a whole process and saved in its config directory, so such a test runs
+/// again on its own, with directories of its own. `child` marks that run.
+fn in_own_process(child: &str, test: &str) -> bool {
+    if std::env::var_os(child).is_some() {
+        return true;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(child, "1")
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .env("XDG_DATA_HOME", root.path().join("data"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    false
+}
+
 #[test]
 fn a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination() {
     const CHILD: &str = "CAGENTS_TEST_REMOVED_DEVICE_DRAFT";
     const TEST: &str = "app::resume_ui::tests::a_removed_device_worktree_draft_survives_reload_and_waits_for_a_current_destination";
-    if std::env::var_os(CHILD).is_none() {
-        let root = tempfile::tempdir().unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", TEST, "--nocapture"])
-            .env(CHILD, "1")
-            .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env("XDG_DATA_HOME", root.path().join("data"))
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    if !in_own_process(CHILD, TEST) {
         return;
     }
     crate::device::save(crate::device::Device {
@@ -1040,6 +1053,7 @@ fn prepared_resume_transfers_a_manual_title_before_publication() {
         generation,
         Progress::Found {
             conversations: Vec::new(),
+            keys: Vec::new(),
             titles: vec![(card.id, "Original provider prompt".into())],
             matched: Vec::new(),
             read: 1,
@@ -1094,6 +1108,7 @@ fn history_shows_cross_window_name_and_resuming_preserves_own_title_beneath_it()
         generation,
         Progress::Found {
             conversations: Vec::new(),
+            keys: Vec::new(),
             titles: vec![(entry.card, "Later transcript title".into())],
             matched: Vec::new(),
             read: 1,
@@ -2241,6 +2256,7 @@ fn the_header_is_as_tall_as_the_panel_allows_for() {
             roots: vec![root.join(".worktrees/feature")],
             nested: Vec::new(),
         }),
+        ..Scope::default()
     });
     for _ in 0..40 {
         app.resume_ui
@@ -3522,6 +3538,7 @@ fn the_selection_follows_the_reader_not_the_arrivals() {
             generation,
             Progress::Found {
                 conversations: vec![found(updated_at_unix_ms)],
+                keys: Vec::new(),
                 titles: Vec::new(),
                 matched: Vec::new(),
                 read: 1,
@@ -3549,6 +3566,7 @@ fn the_selection_follows_the_reader_not_the_arrivals() {
         generation,
         Progress::Found {
             conversations: (4..104).map(found).collect(),
+            keys: Vec::new(),
             titles: Vec::new(),
             matched: Vec::new(),
             read: 1,
@@ -3780,6 +3798,7 @@ fn the_picker_looks_in_its_project_until_told_to_look_wider() {
             roots: vec![worktree.clone()],
             nested: Vec::new(),
         }),
+        ..Scope::default()
     });
     let entry = |directory: &Path| {
         let mut entry = saved(directory);
@@ -3851,6 +3870,7 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
         project: "shop".into(),
         roots: vec![here.path().into()],
         worktree: None,
+        ..Scope::default()
     });
     let generation = app.resume_ui.generation;
     list(&mut app, generation, vec![saved(there.path())]);
@@ -3884,8 +3904,49 @@ fn the_widest_reach_is_named_after_its_computer() {
         ..Scope::default()
     };
     assert_eq!(scope.label(Reach::Everywhere), "This computer");
+    assert_eq!(Reach::Everywhere.icon(), Some(Icon::Display));
     assert_eq!(scope.place(Reach::Everywhere), "on this computer");
     assert_eq!(scope.place(Reach::Project), "in shop");
+}
+
+/// In a window on another computer the widest reach is that computer's, with
+/// the name and icon the device menu gives it.
+#[test]
+fn the_widest_reach_of_a_device_window_is_that_device() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_REACH";
+    const TEST: &str = "app::resume_ui::tests::the_widest_reach_of_a_device_window_is_that_device";
+    if !in_own_process(CHILD, TEST) {
+        return;
+    }
+    crate::device::save(crate::device::Device {
+        name: "studio".into(),
+        host: "fixture-device".into(),
+        executable: "cagents".into(),
+    })
+    .unwrap();
+    crate::device::select(Some("studio")).unwrap();
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let scope = Scope {
+        reach: Reach::Everywhere,
+        project: "shop".into(),
+        ..Scope::default()
+    };
+    assert_eq!(Reach::Everywhere.icon(), Some(Icon::Server));
+    assert_eq!(scope.label(Reach::Everywhere), "studio");
+    assert_eq!(scope.place(Reach::Everywhere), "on studio");
+    assert_eq!(Reach::Project.icon(), Some(Icon::Folder));
+    assert_eq!(scope.place(Reach::Project), "in shop");
+
+    let directory = tempfile::tempdir().unwrap();
+    app.resume_ui.open = true;
+    let generation = app.resume_ui.generation;
+    list(&mut app, generation, vec![saved(directory.path())]);
+    app.resume_ui.scope = Some(scope);
+    app.resume_ui.indexing = Some((1, 4));
+    assert_eq!(app.resume_empty_reason(), "Looking for chats on studio…");
+    app.resume_ui.indexing = None;
+    assert_eq!(app.resume_empty_reason(), "No chats on studio yet.");
 }
 
 /// Choosing a chat that runs in a terminal of this window goes to that
@@ -3943,6 +4004,7 @@ fn a_chat_running_in_a_terminal_here_is_listed_as_open() {
                     generation,
                     Progress::Found {
                         conversations: vec![transcript.clone()],
+                        keys: Vec::new(),
                         titles: Vec::new(),
                         matched: Vec::new(),
                         read: 1,
@@ -4135,6 +4197,7 @@ fn a_conversation_is_placed_as_comparing_every_directory_places_it() {
                 "/w/shop/.worktrees/fix/.worktrees",
             ]),
         }),
+        ..Scope::default()
     };
     let rows = [
         "/",
@@ -4199,6 +4262,7 @@ fn a_project_opened_by_a_link_lists_what_ran_where_it_leads() {
             roots: vec![link.clone()],
             nested: vec![link.join("apart")],
         }),
+        ..Scope::default()
     };
     let mut app = crate::app::tests::context_inspector_test_app(false);
     for directory in [real.join("src"), link.join("src"), real.join("apart")] {
@@ -4226,6 +4290,7 @@ fn a_loose_match_is_listed_only_when_no_chat_has_the_word() {
         project: "project".into(),
         roots: vec![here.into()],
         worktree: None,
+        ..Scope::default()
     };
     let matches = |rows: &[Row], query: &str, scope: Option<&Scope>| {
         resume_matches(rows, query, &heard::Listening::default(), scope, None)
@@ -4257,6 +4322,7 @@ fn a_chosen_loose_match_stays_chosen_when_a_chat_with_the_word_arrives() {
         project: "project".into(),
         roots: vec![here.into()],
         worktree: None,
+        ..Scope::default()
     });
     app.resume_ui.rows = vec![
         row(here, "Port a rewrite", 3),
@@ -4686,6 +4752,7 @@ fn a_chat_read_later_leaves_the_highlighted_one_on_top() {
             generation,
             Progress::Found {
                 conversations: vec![found(directory.path(), title, at)],
+                keys: Vec::new(),
                 titles: Vec::new(),
                 matched: Vec::new(),
                 read: 1,
@@ -4740,6 +4807,7 @@ fn the_chat_highlighted_before_waits_until_it_is_found() {
             generation,
             Progress::Found {
                 conversations: vec![found],
+                keys: Vec::new(),
                 titles: Vec::new(),
                 matched: Vec::new(),
                 read: 1,
@@ -5008,6 +5076,7 @@ fn user_actions_cancel_waiting_for_the_returning_chat() {
         project: "project".into(),
         roots: vec![directory.path().to_path_buf()],
         worktree: None,
+        ..Scope::default()
     };
     let mut app = awaiting(Some(scope));
     let _ = app.update_resume(Action::Reach(Reach::Everywhere));
@@ -5305,6 +5374,7 @@ fn indexing_lists_saved_conversations_first_and_found_ones_newest_first() {
     assert!(matches!(progress[1], Progress::Counted(count) if count == ids.len()));
     let Progress::Found {
         conversations,
+        keys,
         titles,
         matched,
         read,
@@ -5314,6 +5384,7 @@ fn indexing_lists_saved_conversations_first_and_found_ones_newest_first() {
     };
     assert_eq!(*read, FIRST_BATCH);
     assert_eq!(conversations.len(), FIRST_BATCH - 2);
+    assert_eq!(keys.len(), conversations.len());
     assert_eq!(conversations[0].id(), ids[0]);
     assert_eq!(conversations[1].id(), ids[2]);
     assert_eq!(titles, &[(entry.card, "Review prompt 1".to_owned())]);
@@ -5863,7 +5934,10 @@ fn pointing_at_a_row_selects_it_and_leaving_keeps_preview_and_highlight_together
     let projections = crate::app::terminal_output_tests::projections();
     let mut cache = Cache::new();
     let second = row(&app, "Row 2");
+    // Opened beneath a pointer that rests on a row, the picker keeps its own.
     cache = point(&mut app, cache, second);
+    assert_eq!(selected(&app), "Row 0");
+    cache = point(&mut app, cache, second + iced::Vector::new(1.0, 0.0));
     assert_eq!(selected(&app), "Row 2");
     // Leaving by any side, including below the dialog where the list
     // hears nothing, leaves the selection where it was.
@@ -6012,6 +6086,7 @@ fn unsent_messages_of_every_project_are_one_press_away() {
             project: "shop".into(),
             roots: vec![here.path().into()],
             worktree: None,
+            ..Scope::default()
         };
         app.resume_ui.open = true;
         app.resume_ui.scope = Some(scope);
@@ -6264,6 +6339,7 @@ fn a_saved_chat_is_as_recent_as_its_transcript() {
             generation,
             Progress::Found {
                 conversations: Vec::new(),
+                keys: Vec::new(),
                 titles: Vec::new(),
                 matched: vec![(entry.card, found(directory.path(), "Found", at))],
                 read: 1,
@@ -6761,4 +6837,173 @@ fn preview_heading_abbreviates_home_directory_paths() {
             "the raw home prefix is not drawn: {shown:?}"
         );
     }
+}
+
+#[test]
+fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
+    let mut scope = Scope {
+        reach: Reach::Project,
+        project: "shop".into(),
+        roots: vec![PathBuf::from("/link/shop")],
+        worktree: None,
+        ..Scope::default()
+    };
+    let rows = vec![
+        Row::found(
+            found(Path::new("/link/shop/src"), "Via link", 2),
+            Provider::Claude,
+            "Work".into(),
+            "shop".into(),
+        ),
+        Row::found(
+            found(Path::new("/real/shop/src"), "Via real", 1),
+            Provider::Claude,
+            "Work".into(),
+            "shop".into(),
+        ),
+    ];
+    let mut cache = (0, HashMap::new());
+    let first_id = scope.places_table().id;
+    let (visible, counts) = resume_matches_cached(
+        &rows,
+        "",
+        &heard::Listening::default(),
+        Some(&scope),
+        &mut cache,
+        None,
+    );
+    assert_eq!(visible, [0]);
+    assert_eq!(counts, [0, 1, 2, 0]);
+    assert_eq!(scope.places_table().id, first_id);
+    // Resolving with nothing new keeps the cached table.
+    assert!(!scope.resolve(vec![
+        (PathBuf::from("/other"), PathBuf::from("/elsewhere"),)
+    ]));
+    assert_eq!(scope.places_table().id, first_id);
+    // Adding a resolved target invalidates both the table and per-row cache.
+    assert!(scope.resolve(vec![(
+        PathBuf::from("/link/shop"),
+        PathBuf::from("/real/shop"),
+    )]));
+    assert_ne!(scope.places_table().id, first_id);
+    let (visible, counts) = resume_matches_cached(
+        &rows,
+        "",
+        &heard::Listening::default(),
+        Some(&scope),
+        &mut cache,
+        None,
+    );
+    assert_eq!(visible, [0, 1]);
+    assert_eq!(counts, [0, 2, 2, 0]);
+}
+
+#[test]
+fn prebuilt_found_keys_and_heard_passages_match_after_follow_up_keystrokes() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.resume_ui.open = true;
+    let entry = saved(directory.path());
+    let generation = app.resume_ui.generation;
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![entry.session.clone()]),
+    ));
+    app.resume_ui.seed_accounts = vec!["Work Account".into()];
+    let mut item = found(directory.path(), "Ledger Audit", 5);
+    Arc::make_mut(&mut item.summary).asked = "Check\tthe  INVOICE\nrounding".into();
+    let prebuilt = Keys::without_place(
+        &item.title,
+        Provider::Claude,
+        "",
+        item.directory(),
+        Some(&item.summary),
+    );
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![item.clone()],
+            keys: vec![prebuilt],
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    // Matches by title, said, and account fact attached on the UI thread.
+    for query in ["ledger", "the invoice", "work account"] {
+        let _ = app.update_resume(Action::Query(query.into()));
+        assert_eq!(app.resume_ui.visible.len(), 1, "query={query:?}");
+    }
+    // Heard answer is reused across subsequent keystrokes via cached lowercasing.
+    let _ = app.update_resume(Action::Query("marmalade".into()));
+    let heard = Heard {
+        provider: Provider::Claude,
+        conversation: item.id().to_owned(),
+        words: 0b1,
+        whole: true,
+        together: true,
+        passages: vec![Passage {
+            by_reader: false,
+            text: "Special MARMALADE Clause".into(),
+        }],
+    };
+    let question = app.resume_ui.listening.question();
+    let _ = app.update_resume(Action::Heard(
+        question,
+        Ok(Messages {
+            heard: vec![heard],
+            ..Default::default()
+        }),
+    ));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    let _ = app.update_resume(Action::Query("marmalade clause".into()));
+    assert_eq!(app.resume_ui.visible.len(), 1);
+    let _ = app.update_resume(Action::Query("marmalade absent".into()));
+    assert!(app.resume_ui.visible.is_empty());
+}
+
+#[test]
+fn kept_resume_persists_origin_instead_of_every_worktree_root() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_path_buf();
+    let feature = root.join("wt-feature");
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    app.sidebar_model.projects.push(SidebarProject::new(
+        ProjectId::new(),
+        RepositoryId::new(),
+        "project".into(),
+        root.join(".git"),
+        vec![
+            crate::sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                root.clone(),
+                Some("main".into()),
+            ),
+            crate::sidebar::SidebarWorktree::from_durable(
+                crate::model::WorktreeId::new(),
+                feature,
+                Some("feature".into()),
+            ),
+        ],
+        Vec::new(),
+    ));
+    let scope = app.resume_scope(&root).expect("project scope");
+    assert_eq!(scope.origin.as_deref(), Some(root.as_path()));
+    drop(app.open_resume(Some(scope)));
+    let _ = app.update_resume(Action::Reach(Reach::Worktree));
+    let kept = app.kept_resume().expect("kept resume");
+    let json = serde_json::to_value(&kept).unwrap();
+    assert!(
+        json["scope"].is_null(),
+        "origin-backed scope should not serialize full roots: {json}"
+    );
+    assert!(!json["scope_at"].is_null());
+
+    let mut next = crate::app::tests::context_inspector_test_app(false);
+    next.sidebar_model = app.sidebar_model.clone();
+    drop(next.reopen_resume(kept));
+    let restored = next.resume_ui.scope.as_ref().expect("restored scope");
+    assert_eq!(restored.reach, Reach::Worktree);
+    assert_eq!(restored.origin.as_deref(), Some(root.as_path()));
+    assert_eq!(restored.roots, app.resume_ui.scope.as_ref().unwrap().roots);
 }

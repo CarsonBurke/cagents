@@ -30,7 +30,8 @@
 //! since. Each save that a process with this file makes says so in the store
 //! ([`CarriedMark`]), in the same commit; a save without it, or one with
 //! changes this file never got, makes every value here count as
-//! [missed](CarriedState::take).
+//! [missed](CarriedState::take). Those that [can wait](Carried::sync_later) for
+//! the disk don't count for that.
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -65,6 +66,9 @@ const WRITE_AFTER: Duration = Duration::from_millis(80);
 const WRITE_AFTER_PER_MIB: Duration = Duration::from_millis(200);
 /// How often what is written is also made to survive a power cut.
 const SYNC_AFTER: Duration = Duration::from_secs(1);
+/// The same for what [can wait](Carried::sync_later). The kernel lets data wait
+/// about as long by itself.
+const SYNC_LATER: Duration = Duration::from_secs(30);
 /// How large the log may grow before it is folded into the database.
 const FOLD_LOG_AT: u64 = 1 << 20;
 const RETRY_AFTER: Duration = Duration::from_secs(2);
@@ -368,16 +372,38 @@ struct Waiting {
     /// Whether another program may hold the file, so nothing here writes or
     /// syncs until it is taken back.
     lent: bool,
-    /// Since when something is written that a power cut would still take.
-    unsynced: Option<Instant>,
+    /// By when what is written is to survive a power cut too, or `None` once
+    /// all of it does.
+    sync_by: Option<Instant>,
+    /// The facets that can wait longer for that.
+    later: &'static [&'static str],
+    /// The last change that wasn't to one of those.
+    counted: u64,
     over: bool,
     /// Whether nothing is written any more.
     ended: bool,
 }
 
 impl Waiting {
+    /// What a window starts with that took over `values` at `now`, and wrote
+    /// down that it did: up to the change `written`.
+    fn taken_over(values: HashMap<Name, Value>, written: u64, now: Instant) -> Self {
+        Self {
+            values,
+            handed_over: written,
+            written,
+            counted: written,
+            // The next save of the window counts what was just written.
+            sync_by: Some(now + SYNC_AFTER),
+            ..Self::default()
+        }
+    }
+
     fn change(&mut self, name: Name, json: Option<Arc<str>>) {
         self.handed_over += 1;
+        if !self.later.contains(&name.1) {
+            self.counted = self.handed_over;
+        }
         let value = Value {
             json,
             change: self.handed_over,
@@ -388,6 +414,15 @@ impl Waiting {
             self.bytes -= replaced.as_ref().map_or(0, Value::len);
         }
         self.bytes += length;
+    }
+
+    /// Notes at `now` that `names` were just written, with which the file has
+    /// all of the first `changes`.
+    fn wrote(&mut self, names: &BTreeSet<Name>, changes: u64, now: Instant) {
+        let can_wait = (names.iter()).all(|(_, facet)| self.later.contains(facet));
+        let by = now + if can_wait { SYNC_LATER } else { SYNC_AFTER };
+        self.written = changes;
+        self.sync_by = Some(self.sync_by.map_or(by, |due| due.min(by)));
     }
 
     /// Has `names` written again, as they are by now.
@@ -553,12 +588,7 @@ impl Carried {
         {
             tracing::warn!(%error, "could not note that carried state was read");
         }
-        let mut waiting = Waiting {
-            values,
-            handed_over: written,
-            written,
-            ..Waiting::default()
-        };
+        let mut waiting = Waiting::taken_over(values, written, Instant::now());
         if replaced {
             waiting.all_again();
             waiting.since = Some(Instant::now());
@@ -619,8 +649,28 @@ impl Carried {
         }
     }
 
-    /// How many changes were handed over so far. A snapshot of the window
+    /// Lets a power cut take the last half minute of changes under `facets`,
+    /// rather than the last second. Whatever else ends the window takes none
+    /// of them.
+    ///
+    /// For what follows each scroll and each message that arrives: syncing that
+    /// every second writes many times what it holds. A save of the window
+    /// [leaves it out](Self::counted), so that nothing else is missed because a
+    /// power cut took some of it.
+    pub fn sync_later(&self, facets: &'static [&'static str]) {
+        if let Ok(mut waiting) = self.waiting.0.lock() {
+            waiting.later = facets;
+        }
+    }
+
+    /// Which change was the last that doesn't [wait longer](Self::sync_later)
+    /// for the disk. A snapshot of the window
     /// [says so](crate::model::WorkspaceState::carried), having them all.
+    pub fn counted(&self) -> u64 {
+        self.waiting.0.lock().map_or(0, |waiting| waiting.counted)
+    }
+
+    /// How many changes were handed over so far.
     pub fn changes(&self) -> u64 {
         self.waiting
             .0
@@ -750,7 +800,7 @@ impl CarriedBarrier {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() || waiting.ended {
                 waiting.lent = false;
-                if waiting.since.is_some() || waiting.unsynced.is_some() {
+                if waiting.since.is_some() || waiting.sync_by.is_some() {
                     changed.notify_all();
                 }
                 return None;
@@ -764,7 +814,7 @@ impl CarriedBarrier {
         // `written` to 0, leaving an empty database on disk until rewritten.
         if waiting.written < wanted {
             waiting.lent = false;
-            if waiting.since.is_some() || waiting.unsynced.is_some() {
+            if waiting.since.is_some() || waiting.sync_by.is_some() {
                 changed.notify_all();
             }
             return None;
@@ -804,7 +854,7 @@ impl LentCarried {
         let (lock, changed) = &*self.0;
         if let Ok(mut waiting) = lock.lock() {
             waiting.lent = false;
-            if waiting.since.is_some() || waiting.unsynced.is_some() {
+            if waiting.since.is_some() || waiting.sync_by.is_some() {
                 changed.notify_all();
             }
         }
@@ -862,8 +912,9 @@ pub(super) fn check_schema(connection: &Connection) -> Result<u32> {
 
 fn open_or_replace(path: &Path) -> Result<Connection> {
     match open(path) {
-        // It holds nothing older than the last second or so that the window's
-        // own store doesn't.
+        // The window's own store has most of it as well, as it was last saved.
+        // What is lost is what only this file has: files pasted for a chat on
+        // another computer, text in open dialogs and text set aside.
         Err(error) if is_damaged(&error) => {
             tracing::error!(%error, "replacing a damaged file of carried state");
             replace(path)
@@ -894,18 +945,28 @@ pub(super) fn connect(path: &Path, access: OpenFlags) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Opens the file for writing. This connection never waits for the disk: not
-/// as it commits, nor to fold the log into the database, nor as it closes.
+/// Opens the file for writing. This connection doesn't wait for the disk as it
+/// commits, to fold the log into the database, or as it closes.
 /// [`sync_changes`] does all that on a thread of its own.
+///
+/// It does wait when it creates the file, and when it starts the log over: the
+/// log's new header is on the disk before anything follows it. Otherwise a
+/// power cut could leave the old header before a log that was already cut, and
+/// SQLite would lay the old pages behind it over newer ones.
+///
+/// A log that starts over is cut to what was written since. SQLite would leave
+/// it as long as it was, and [`sync`] would fold it into the database each time
+/// from then on.
 fn open(path: &Path) -> Result<Connection> {
     prepare_private_database(path)?;
     let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let found = check_schema(&connection)?;
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     connection.execute_batch(
-        "PRAGMA synchronous = OFF;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA journal_mode = WAL;
-         PRAGMA wal_autocheckpoint = 0;",
+         PRAGMA wal_autocheckpoint = 0;
+         PRAGMA journal_size_limit = 0;",
     )?;
     let journal: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if !journal.eq_ignore_ascii_case("wal") {
@@ -1094,8 +1155,7 @@ fn write_changes(
         match written {
             Ok(()) => {
                 replaced = false;
-                waiting.written = handed_over;
-                waiting.unsynced.get_or_insert(now);
+                waiting.wrote(&names, handed_over, now);
             }
             // The new file has none of what was written before.
             Err(_) if emptied => {
@@ -1129,13 +1189,9 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
     };
     loop {
         let now = Instant::now();
-        let due = waiting.unsynced.filter(|_| !waiting.lent).map(|since| {
-            if waiting.ended {
-                now
-            } else {
-                since + SYNC_AFTER
-            }
-        });
+        let due = (waiting.sync_by)
+            .filter(|_| !waiting.lent)
+            .map(|due| if waiting.ended { now } else { due });
         if due.is_none_or(|due| due > now) {
             if waiting.ended {
                 return;
@@ -1152,7 +1208,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             };
             continue;
         }
-        waiting.unsynced = None;
+        waiting.sync_by = None;
         waiting.syncing = true;
         drop(waiting);
         let alone = named.lock();
@@ -1169,7 +1225,7 @@ fn sync_changes(path: &Path, shared: &(Mutex<Waiting>, Condvar), named: &Mutex<(
             if waiting.ended {
                 return;
             }
-            waiting.unsynced = Some(now + RETRY_AFTER);
+            waiting.sync_by = Some(now + RETRY_AFTER);
         }
     }
 }
@@ -1728,6 +1784,89 @@ mod tests {
         assert_eq!(
             window.read().take::<String>(CarriedKey::Window, "draft"),
             text(&longer, false)
+        );
+    }
+
+    #[test]
+    fn a_log_that_was_folded_is_not_folded_again_until_it_is_long_again() {
+        let window = Window::new();
+        let mut connection = open(&window.path()).unwrap();
+        // `OFF` wouldn't sync the header of a log that starts over.
+        let synchronous: i64 = connection
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap();
+        assert_eq!(synchronous, 1);
+        let mut log_after = |text: &str, change| {
+            let json = Some(serde_json::to_string(text).unwrap().into());
+            let name = (CarriedKey::Window, "draft");
+            write(&mut connection, &[(name, Value { json, change })], change).unwrap();
+            fs::metadata(sqlite_sidecar_path(&window.path(), "-wal"))
+                .unwrap()
+                .len()
+        };
+        assert!(log_after(&"x".repeat(FOLD_LOG_AT as usize), 1) > FOLD_LOG_AT);
+        sync(&window.path()).unwrap();
+        assert!(log_after("short", 2) < FOLD_LOG_AT);
+        assert_eq!(
+            window.read().take::<String>(CarriedKey::Window, "draft"),
+            text("short", false)
+        );
+    }
+
+    #[test]
+    fn what_can_wait_for_the_disk_waits_until_anything_else_is_written() {
+        let now = Instant::now();
+        let facet = |facet| BTreeSet::from([(CarriedKey::Window, facet)]);
+        let mut waiting = Waiting {
+            later: &["reading"],
+            ..Waiting::default()
+        };
+        waiting.wrote(&facet("reading"), 1, now);
+        assert_eq!(waiting.sync_by, Some(now + SYNC_LATER));
+        // More of the same doesn't put it off.
+        waiting.wrote(&facet("reading"), 2, now + SYNC_AFTER);
+        assert_eq!(waiting.sync_by, Some(now + SYNC_LATER));
+        waiting.wrote(&facet("draft"), 3, now + SYNC_AFTER);
+        assert_eq!(waiting.sync_by, Some(now + 2 * SYNC_AFTER));
+        waiting.wrote(&facet("reading"), 4, now + SYNC_AFTER);
+        assert_eq!(waiting.sync_by, Some(now + 2 * SYNC_AFTER));
+    }
+
+    /// The next save of the window counts it.
+    #[test]
+    fn what_a_window_takes_over_is_synced_soon_whatever_follows() {
+        let now = Instant::now();
+        let mut waiting = Waiting {
+            later: &["reading"],
+            ..Waiting::taken_over(HashMap::new(), 4, now)
+        };
+        waiting.wrote(&BTreeSet::from([(CarriedKey::Window, "reading")]), 5, now);
+        assert_eq!(waiting.sync_by, Some(now + SYNC_AFTER));
+    }
+
+    #[test]
+    fn a_power_cut_that_takes_only_what_can_wait_makes_nothing_else_missed() {
+        let mut window = Window::new();
+        let card = CardId::new();
+        let (carried, _) = window.open();
+        carried.sync_later(&["reading"]);
+        carried.keep(CarriedKey::Card(card), "draft", &"typed");
+        carried.keep(CarriedKey::Card(card), "reading", &1);
+        assert!(written(&carried));
+        let log = sqlite_sidecar_path(&window.path(), "-wal");
+        let on_disk = [window.path(), log].map(|path| (fs::read(&path).unwrap(), path));
+        carried.keep(CarriedKey::Card(card), "reading", &2);
+        window.save(Some(carried.counted()));
+        drop(carried);
+        for (bytes, path) in on_disk {
+            fs::write(path, bytes).unwrap();
+        }
+        let _ = fs::remove_file(sqlite_sidecar_path(&window.path(), "-shm"));
+        let (_carried, mut state) = window.open();
+        assert_eq!(draft(&mut state, card), text("typed", false));
+        assert_eq!(
+            state.take(CarriedKey::Card(card), "reading"),
+            Some((1, false))
         );
     }
 

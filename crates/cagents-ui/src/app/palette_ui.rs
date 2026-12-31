@@ -234,6 +234,8 @@ pub enum Action {
         offset: f32,
         viewport: f32,
     },
+    /// The pointer moved over a result that isn't the highlighted one.
+    Pointed(usize),
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
     Run(MessageBox),
@@ -946,17 +948,6 @@ pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     design::elevated()
 }
 
-/// A result row: filled when it is the selection, more faintly under the
-/// pointer, and ringed if it ever holds keyboard focus, as an assistive
-/// technology can give it. Tab keeps to the search field (see
-/// `palette_owns_keyboard`), so the fill is the one current row.
-fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    // The row Enter takes is filled with the text's ink at a selected
-    // control's strength, and the pointer's row at half that, so in the
-    // light theme too the hovered row never reads as a second selection.
-    sidebar::highlighted_row_style(selected)
-}
-
 impl Cagents {
     pub(super) fn update_palette(&mut self, action: Action) -> Task<Message> {
         // Every palette action is user input but the answers a command's run
@@ -1213,6 +1204,11 @@ impl Cagents {
             }
             Action::Scrolled { offset, viewport } => {
                 self.palette.results.reported(offset, viewport);
+                Task::none()
+            }
+            Action::Pointed(index) => {
+                // What a click takes and what Enter takes are one row.
+                self.select_palette_row(index);
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -1956,14 +1952,19 @@ impl Cagents {
         ) else {
             return Task::none();
         };
+        self.select_palette_row(next);
+        self.reveal_palette_selection()
+    }
+
+    /// Highlights the result at `index`, which Enter then takes.
+    fn select_palette_row(&mut self, index: usize) {
         let selected = self
             .palette
             .results()
-            .nth(next)
+            .nth(index)
             .and_then(|entry| entry.identity.clone());
         self.palette.returning = None;
         self.palette.selected = selected;
-        self.reveal_palette_selection()
     }
 
     fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
@@ -2694,7 +2695,7 @@ impl Cagents {
             .filter(|project| project.kind == ProjectKind::Git)
         {
             entries.push((
-                "New worktree…".into(),
+                "New worktree".into(),
                 format!("In {}", project.name).into(),
                 Message::Sidebar(SidebarAction::NewWorktree {
                     project_id: project.id,
@@ -2712,7 +2713,7 @@ impl Cagents {
         }
         if self.slots_shown() && !self.slots_full() {
             entries.push((
-                "Add workspace slot\u{2026}".into(),
+                "Add workspace slot".into(),
                 "Choose an open pane for a new slot".into(),
                 Message::Slots(slots::Action::Pick(slots::Pick::Add)),
             ));
@@ -2776,7 +2777,7 @@ impl Cagents {
             )
         }));
         entries.push((
-            "New command…".into(),
+            "New command".into(),
             "Save instructions to run again".into(),
             Message::Palette(Action::SavedCommand(command_run::Action::New)),
         ));
@@ -2883,7 +2884,7 @@ impl Cagents {
         }
         if self.is_workspace_slot(card) {
             entries.push((
-                "Choose another pane for this slot\u{2026}".into(),
+                "Choose another pane for this slot".into(),
                 "Replace this slot in the workspace".into(),
                 Message::Slots(slots::Action::Pick(slots::Pick::Replace(card))),
             ));
@@ -2897,7 +2898,7 @@ impl Cagents {
         }
         if let Some(target) = self.chat_fork_target(card) {
             entries.push((
-                "Fork chat…".into(),
+                "Fork chat".into(),
                 "Choose where to branch off".into(),
                 Message::ChatUi(chat_ui::Action::BranchPicker(target, true)),
             ));
@@ -3228,15 +3229,15 @@ impl Cagents {
             },
         );
         let placeholder: Cow<'_, str> = match self.palette.slot_pick {
-            Some(slots::Pick::Add) => "Filter open panes for a new slot…".into(),
+            Some(slots::Pick::Add) => "Filter open panes for a new slot".into(),
             Some(pick) => match self.picked_slot(pick) {
-                Some(slot) => format!("Filter open panes for slot {}…", slot + 1).into(),
+                Some(slot) => format!("Filter open panes for slot {}", slot + 1).into(),
                 None => "That slot has left the workspace. Press Escape to close.".into(),
             },
             None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
-                "Move pane to another project's channel…".into()
+                "Move pane to another project's channel".into()
             }
-            None if self.palette.move_pane.is_some() => "Move pane to channel…".into(),
+            None if self.palette.move_pane.is_some() => "Move pane to channel".into(),
             None if self.line_count_in_front().is_some() => {
                 "Search everything: / commands, > actions, @ panes, # places, : line".into()
             }
@@ -3479,7 +3480,7 @@ impl Cagents {
             )
             .id(identity.widget_id())
             .name(label)
-            .class(palette_row_style(is_selected))
+            .class(sidebar::navigation_row_style(is_selected))
             // A row's highlight spans the search field's width, its glyph sits
             // in the column the field's own takes and its label starts on the
             // field's text column, while its shortcut ends the row's inset from
@@ -3501,9 +3502,13 @@ impl Cagents {
             ),
             _ => None,
         };
+        let pointed = crate::ui_controls::pointed(
+            button,
+            (!is_selected).then_some(Message::Palette(Action::Pointed(index))),
+        );
         row::owned(
             identity,
-            crate::ui_controls::listbox::option_of(button, is_selected, index, count),
+            crate::ui_controls::listbox::option_of(pointed, is_selected, index, count),
             edit,
         )
     }

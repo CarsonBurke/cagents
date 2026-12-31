@@ -127,21 +127,43 @@ impl Text {
 pub const FIRA_SANS_REGULAR: &[u8] =
     include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice();
 
+/// Puts the installed fonts into a database.
+type LoadInstalled = fn(&mut cosmic_text::fontdb::Database);
+
+static LOAD_INSTALLED: OnceLock<LoadInstalled> = OnceLock::new();
+
+/// Has the global [`FontSystem`] get the installed fonts from `load`, rather
+/// than open all of them to see what they are.
+///
+/// It has to be called before anything asks for the [`font_system`].
+pub fn load_installed_fonts_with(load: LoadInstalled) {
+    let _ = LOAD_INSTALLED.set(load);
+}
+
 /// Returns the global [`FontSystem`].
 pub fn font_system() -> &'static RwLock<FontSystem> {
     static FONT_SYSTEM: OnceLock<RwLock<FontSystem>> = OnceLock::new();
 
     FONT_SYSTEM.get_or_init(|| {
+        let fonts = [
+            cosmic_text::fontdb::Source::Binary(Arc::new(
+                include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
+            )),
+            #[cfg(feature = "fira-sans")]
+            cosmic_text::fontdb::Source::Binary(Arc::new(
+                include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
+            )),
+        ];
+
         RwLock::new(FontSystem {
-            raw: cosmic_text::FontSystem::new_with_fonts([
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/Iced-Icons.ttf").as_slice(),
-                )),
-                #[cfg(feature = "fira-sans")]
-                cosmic_text::fontdb::Source::Binary(Arc::new(
-                    include_bytes!("../fonts/FiraSans-Regular.ttf").as_slice(),
-                )),
-            ]),
+            raw: match LOAD_INSTALLED.get() {
+                Some(load) => {
+                    cosmic_text::FontSystem::new_with_installed_fonts(
+                        load, fonts,
+                    )
+                }
+                None => cosmic_text::FontSystem::new_with_fonts(fonts),
+            },
             loaded_fonts: HashSet::new(),
             version: Version::default(),
         })

@@ -4678,6 +4678,55 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     assert!(adapter.receive(foreign).unwrap().events.is_empty());
 }
 
+/// Frames recorded from Codex 0.177.1 whose provider answered every attempt
+/// with "Request blocked.": the same sentence comes as each attempt's cause,
+/// as the final error and as what the turn failed on.
+#[test]
+fn a_turn_that_fails_after_an_outage_says_why_once_live_and_in_history() {
+    let said = "stream disconnected before completion: Request blocked.";
+    let failed = json!({"message":said,"codexErrorInfo":"other","additionalDetails":null});
+    let turn =
+        |status: &str, error: Value| json!({"id":"turn","status":status,"items":[],"error":error});
+    let mut frames = vec![
+        json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":turn("inProgress", Value::Null)}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"turn","item":{"type":"agentMessage","id":"work","text":"Reading the importer."}}}),
+    ];
+    frames.extend((1..=5).map(|attempt| {
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,
+            "error":{"message":format!("Reconnecting... {attempt}/5"),"additionalDetails":said}}})
+    }));
+    frames.extend([
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":failed}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":turn("failed", failed.clone())}}),
+    ]);
+    let (_, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter()),
+        frames,
+        false,
+    );
+    let ids: Vec<_> = state.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["turn/work", "codex-notice:failed:turn"]);
+    assert_eq!(
+        chat::failure::provider_error_text(Provider::Codex, &state.items[1]),
+        Some(said)
+    );
+
+    // Reading the turn again finds the item that is there.
+    let mut step = Step::default();
+    adapter()
+        .page(
+            &json!({"data":[turn("failed", failed)],"nextCursor":null}),
+            &mut step,
+            true,
+        )
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::History { items, .. } | Event::LatestHistory { items, .. }
+            if items.last().is_some_and(|item| item.id == ids[1])
+    )));
+}
+
 #[test]
 fn child_retry_stays_advisory_through_completion_or_a_bare_failure() {
     let retry = "Reconnecting... 1/2";
@@ -14430,52 +14479,78 @@ fn decisions_with_terms_read_as_words() {
         json!({"applyNetworkPolicyAmendment":{"network_policy_amendment":
             {"action":action,"host":"registry.npmjs.org"}}})
     };
+    use chat::subject::Answered::{Allowed, Refused};
     let cases = [
-        (json!("accept"), "Allow once", ""),
+        (json!("accept"), "Allow once", "", Some(Allowed)),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","push"]}}),
             "Always allow “git push”",
             "Allows every command that starts with git push to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git","commit","-m","two words"]}}),
             "Always allow “git commit -m 'two words'”",
             "Allows every command that starts with git commit -m 'two words' to run without asking and outside Codex's sandbox, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             network("allow"),
             "Always allow registry.npmjs.org",
             "Allows network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Allowed),
         ),
         (
             network("deny"),
             "Always deny registry.npmjs.org",
             "Refuses network access to registry.npmjs.org, in this chat and every new one on this Codex account, and on any other account that shares its rules. To take it back, remove it from rules/default.rules in the account's Codex folder.",
+            Some(Refused),
         ),
         // Nothing the wording would leave out goes unsaid.
         (
             network("inspect"),
             "Apply network policy amendment",
             "network_policy_amendment:\n  action: inspect\n  host: registry.npmjs.org",
+            None,
         ),
         (
             json!({"acceptWithExecpolicyAmendment":{"execpolicy_amendment":["git"],"expires":true}}),
             "Always allow",
             "expires: true\nexecpolicy_amendment:\n  - git",
+            None,
         ),
         (
             json!({"acceptWithNetworkPolicy":{"host":"example.com"}}),
             "Accept with network policy",
             "host: example.com",
+            None,
         ),
         (
             json!({"acceptForFolder":{"path":"/srv"},"notifyOwner":true}),
             "Accept for folder, Notify owner",
             "notifyOwner: true\nacceptForFolder:\n  path: /srv",
+            None,
         ),
     ];
-    for (decision, label, says) in cases {
-        assert_eq!(answer("decision-1", decision), (label.into(), says.into()));
+    let request = chat::Request {
+        kind: chat::RequestKind::Approval,
+        id: "asked".into(),
+        title: String::new(),
+        description: String::new(),
+        fields: Vec::new(),
+        actions: Vec::new(),
+        subject: None,
+    };
+    for (decision, label, says, way) in cases {
+        let (named, described) = answer("decision-1", decision);
+        assert_eq!((named.as_str(), described.as_str()), (label, says));
+        // One it can't read is neither a yes nor a no.
+        let choice = Choice {
+            id: "decision-1".into(),
+            label: named,
+            description: described,
+        };
+        assert_eq!(request.answered_by(&choice), way, "{label}");
     }
     // The adapter's own decisions grant what the request lists.
     let grant = json!({"permissions":{"network":{"enabled":true}},"scope":"session"});

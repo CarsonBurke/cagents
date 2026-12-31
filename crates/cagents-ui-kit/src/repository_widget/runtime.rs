@@ -74,6 +74,7 @@ impl RepositoryRuntime {
             editor_recovery: None,
             worktree_protection: None,
             standalone: false,
+            named: false,
             note: false,
             git: Arc::new(crate::repository::RepositoryService::system("git")),
             external_editors: Vec::new(),
@@ -313,8 +314,18 @@ impl RepositoryRuntime {
         self.standalone = standalone;
     }
 
+    /// Has the file named over it, for a [standalone](Self::set_standalone)
+    /// shell whose tab says something else.
+    pub fn set_named(&mut self, named: bool) {
+        self.named = named;
+    }
+
+    pub(super) fn is_named(&self) -> bool {
+        self.named || !self.standalone
+    }
+
     /// Marks the pane as a note the shell autosaves to a scratch file, so the
-    /// toolbar offers Save as… instead of a Save that is never needed.
+    /// toolbar offers Save as instead of a Save that is never needed.
     /// The shell answers that [`RepositoryAction::Save`] with its chooser.
     pub fn set_note(&mut self, note: bool) {
         self.note = note;

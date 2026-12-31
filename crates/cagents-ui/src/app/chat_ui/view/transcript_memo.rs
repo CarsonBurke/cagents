@@ -55,12 +55,29 @@ impl DirtyTranscript {
     }
 }
 
+fn history_space(key: u64, height: f32, notice: Option<HistoryNotice>) -> LogicalRowSpec {
+    let mut revision = crate::fingerprint::hasher();
+    (height.to_bits(), &notice).hash(&mut revision);
+    LogicalRowSpec {
+        key,
+        revision: revision.finish(),
+        estimate: height,
+        aliases: Rc::from([]),
+        rhythm: Some(Rhythm::Opening),
+        footer: 0.0,
+        build: RowBuild::HistorySpace { height, notice },
+    }
+}
+
 /// How the shared virtual column builder constructs a row's widget tree once
 /// that row enters the viewport.
 #[derive(Clone)]
 pub(super) enum RowBuild {
     Space,
-    HistorySpace(f32),
+    HistorySpace {
+        height: f32,
+        notice: Option<HistoryNotice>,
+    },
     EarlierHistory {
         paging_earlier: bool,
         disabled: bool,
@@ -129,6 +146,7 @@ struct PrefixKey {
     has_earlier: bool,
     paging_earlier: bool,
     paging_disabled: bool,
+    history_notice: Option<HistoryNotice>,
     empty_state: Option<super::saved_view::EmptyPage>,
     /// `(incident_index, key_hash, revision, card)` for unanchored notices.
     unanchored: Vec<(usize, u64, u64, bool)>,
@@ -157,6 +175,7 @@ struct SuffixKey {
     cut_off_press: Option<(bool, Option<String>)>,
     closing_caption: Option<(TurnOutcome, String, String, Option<String>, Option<u64>)>,
     unloaded_after_bits: u32,
+    history_notice: Option<HistoryNotice>,
     queued_hash: Option<u64>,
     local_unconfirmed: usize,
     local_accepted: usize,
@@ -401,9 +420,11 @@ fn hash_value<T: Hash + ?Sized>(value: &T) -> u64 {
 }
 
 impl Runtime {
-    /// Nothing has been said here yet, and nothing has gone wrong.
-    pub(super) fn nothing_said(&self) -> bool {
+    /// Nothing has been said here yet, and nothing has gone wrong. A request
+    /// may stand for the only step so far, and is something said.
+    pub(in crate::app::chat_ui) fn nothing_said(&self) -> bool {
         self.turns.is_empty()
+            && self.snapshot.requests.is_empty()
             && self.local_prompt().is_none()
             && !self.closed_elsewhere
             && !self.failure_ui.incidents.iter().any(unanchored_incident)
@@ -696,7 +717,7 @@ impl Runtime {
                     }
                 }
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Block,
+                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 TurnPart::Gallery { .. } | TurnPart::AttachedFiles { .. } | TurnPart::Edits => {
                     Rhythm::Block
@@ -788,17 +809,13 @@ impl Runtime {
         let mut specs = Vec::new();
         let paging_earlier = self.paging() == Some(Page::Earlier);
         let paging_disabled = !self.can_page() || self.paging().is_some();
+        let history_notice = self.history_notice_for(Page::Earlier);
         if unloaded.before > 0.0 {
-            let height = unloaded.before;
-            specs.push(LogicalRowSpec {
-                key: HISTORY_BEFORE_KEY,
-                revision: u64::from(height.to_bits()),
-                estimate: height,
-                aliases: Rc::from([]),
-                rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
-                build: RowBuild::HistorySpace(height),
-            });
+            specs.push(history_space(
+                HISTORY_BEFORE_KEY,
+                unloaded.before,
+                history_notice.clone(),
+            ));
         } else if self.snapshot.has_earlier {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -855,6 +872,7 @@ impl Runtime {
             has_earlier: self.snapshot.has_earlier,
             paging_earlier,
             paging_disabled,
+            history_notice,
             empty_state,
             unanchored: unanchored_key,
         };
@@ -1013,17 +1031,13 @@ impl Runtime {
                 },
             });
         }
+        let history_notice = self.history_notice_for(Page::Newer);
         if unloaded.after > 0.0 {
-            let height = unloaded.after;
-            specs.push(LogicalRowSpec {
-                key: HISTORY_AFTER_KEY,
-                revision: u64::from(height.to_bits()),
-                estimate: height,
-                aliases: Rc::from([]),
-                rhythm: Some(Rhythm::Opening),
-                footer: 0.0,
-                build: RowBuild::HistorySpace(height),
-            });
+            specs.push(history_space(
+                HISTORY_AFTER_KEY,
+                unloaded.after,
+                history_notice.clone(),
+            ));
         }
         let queued_hash = self.queued.as_ref().map(|queued| {
             let mut hasher = crate::fingerprint::hasher();
@@ -1194,6 +1208,7 @@ impl Runtime {
             cut_off_press,
             closing_caption,
             unloaded_after_bits: unloaded.after.to_bits(),
+            history_notice,
             queued_hash,
             local_unconfirmed,
             local_accepted,
@@ -2016,7 +2031,18 @@ impl Runtime {
     ) -> Element<'static, Message> {
         match row {
             RowBuild::Space => widget::Space::new().into(),
-            RowBuild::HistorySpace(height) => super::unloaded::space(*height),
+            RowBuild::HistorySpace { height, notice } => {
+                let observed = self.observed_scroll.clone();
+                // Read as it is drawn: scrolling builds no row anew.
+                // Nor is anything on its way where nothing kept it.
+                let comes = !matches!(notice, Some(HistoryNotice::NotKept));
+                let outlined = move || {
+                    let observed = observed.borrow();
+                    comes && !observed.get(&None).is_some_and(|scroll| scroll.at_newest())
+                };
+                let notice = notice.clone().map(|notice| self.history_notice(notice));
+                super::unloaded::space(*height, outlined, notice)
+            }
             RowBuild::EarlierHistory {
                 paging_earlier,
                 disabled,

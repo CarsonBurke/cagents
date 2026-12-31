@@ -1498,8 +1498,8 @@ pub(super) const POOL_CHART_HEIGHT: f32 = 184.0;
 /// drains and what runs out first, and the chart of both. One account's row
 /// already says what it has left and when it runs out, so above a single
 /// account only the pace and the chart remain. Shown above the
-/// accounts while the heading's history control is on, as
-/// [`Cagents::shows_usage_history`] says.
+/// accounts while the heading's history control is on and there is something
+/// to chart, as [`Cagents::shows_usage_history`] says.
 pub(super) fn pool_summary<'a>(
     app: &'a Cagents,
     provider: Provider,
@@ -1536,8 +1536,7 @@ pub(super) fn pool_summary<'a>(
     if !words.is_empty() {
         headline.push(crate::ui_controls::FadeText::caption(words.join(" · ")).into());
     }
-    // Older readings may fall within the other range, so the choice stays
-    // wherever there are any.
+    // Older readings may fall within the other range.
     if forecast.has_history() {
         headline.push(iced::widget::Space::new().width(Length::Fill).into());
         headline.push(chart_range(state.table.range));
@@ -1585,26 +1584,14 @@ pub(super) fn pool_summary<'a>(
             .padding([space::S, 0.0, 0.0, 0.0])
             .into(),
         ),
-        None => {
-            // An old history is not a new one: only its chart is empty.
-            let caption = if state.forecasts.history_unavailable {
-                "Usage history isn't available from this device.".to_owned()
-            } else if forecast.latest_reading.is_some() {
-                format!(
-                    "Nothing to chart from the last {} days yet. The chart fills in as cagents checks these accounts.",
-                    state.forecasts.range.days(),
-                )
-            } else {
-                "History starts now. The chart fills in as cagents checks these accounts."
-                    .to_owned()
-            };
-            parts.push(
-                design::caption(caption)
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill)
-                    .into(),
-            );
-        }
+        // A longer range has some, or nothing of this would show.
+        None => parts.push(
+            design::caption(format!(
+                "Nothing from the last {} days",
+                state.forecasts.range.days(),
+            ))
+            .into(),
+        ),
     }
     Some(
         widget::container(widget::column::with_children(parts).spacing(space::S))
@@ -1857,6 +1844,20 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
         .into()
 }
 
+/// The answers of the question whether to delete `account`'s own settings.
+pub(in crate::app) fn own_settings_cancel_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/cancel"))
+}
+
+pub(in crate::app) fn own_settings_confirm_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/confirm"))
+}
+
+/// The menu item that asks it, where the keyboard returns.
+pub(in crate::app) fn own_settings_item_id(account: &AccountId) -> widget::Id {
+    widget::Id::new(format!("account-own-settings/{account}/toggle"))
+}
+
 pub(super) fn menu<'a>(
     app: &'a Cagents,
     account: &'a AccountState,
@@ -1936,6 +1937,31 @@ pub(super) fn menu<'a>(
             crate::app::dialog_ui::Question::ForgetHome,
             question,
         )
+    } else if state.table.confirm_shared.as_ref() == Some(id) {
+        crate::app::dialog_ui::inline_question(
+            crate::app::dialog_ui::Question::DeleteOwnSettings,
+            widget::column::with_children(vec![
+                design::body("Use the shared Codex settings?").into(),
+                design::caption("This account's own settings differ and will be deleted.")
+                    .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                    .into(),
+                widget::row::with_children(vec![
+                    iced::widget::Space::new().width(Length::Fill).into(),
+                    crate::ui_controls::button::secondary("Cancel")
+                        .id(own_settings_cancel_id(id))
+                        .on_press(action(Action::OwnSettingsCancel))
+                        .into(),
+                    crate::ui_controls::button::destructive("Delete own settings")
+                        .id(own_settings_confirm_id(id))
+                        .on_press(action(Action::OwnSettingsDiscard(id.clone())))
+                        .into(),
+                ])
+                .spacing(space::S)
+                .into(),
+            ])
+            .spacing(space::S)
+            .padding(space::S),
+        )
     } else {
         let binds_shells = account::home_variable(account.account.provider).is_some();
         // The menu's sections: where new chats start, the account itself,
@@ -2012,6 +2038,30 @@ pub(super) fn menu<'a>(
             )
             .into(),
         );
+        // `None` until the device has answered, a moment after the menu opens,
+        // and `Some(None)` from one too old to say, which can't change it.
+        let own_settings = state
+            .table
+            .own_settings
+            .as_ref()
+            .filter(|(read, _)| read == id)
+            .map(|(_, settings)| settings);
+        if own_settings_key(&account.account).is_some() && own_settings != Some(&None) {
+            let own = own_settings.copied().flatten().map(|settings| settings.own);
+            let press = action(Action::OwnSettings(id.clone(), own != Some(true)));
+            manage.push(
+                crate::ui_controls::popover_choice(
+                    Icon::Settings,
+                    "Own settings",
+                    "",
+                    own == Some(true),
+                    press.clone(),
+                )
+                .id(own_settings_item_id(id))
+                .on_press_maybe(own.map(|_| press))
+                .into(),
+            );
+        }
         // Codex deletes a stored key as its sign-in starts, finished or not.
         let replaces_key = account.account.provider == Provider::Codex
             && account
@@ -2067,9 +2117,9 @@ pub(super) fn menu<'a>(
                 crate::ui_controls::popover_item(
                     Icon::Minus,
                     if account.account.can_forget() {
-                        format!("{}…", forget_label(&account.account))
+                        forget_label(&account.account).to_owned()
                     } else {
-                        "Remove account…".to_owned()
+                        "Remove account".to_owned()
                     },
                     String::new(),
                     action(Action::Remove(id.clone())),
@@ -2103,6 +2153,14 @@ pub(super) fn menu<'a>(
         .id(open_menu_id())
         .width(300)
         .into()
+}
+
+/// The key of a Codex account whose home cagents made, which can read the
+/// shared `config.toml` or have one of its own.
+pub(in crate::app) fn own_settings_key(account: &Account) -> Option<uuid::Uuid> {
+    account
+        .registry_key()
+        .filter(|_| account.provider == Provider::Codex && !account.is_linked())
 }
 
 /// What forgetting `account` removes from cagents: a linked home, or, for an

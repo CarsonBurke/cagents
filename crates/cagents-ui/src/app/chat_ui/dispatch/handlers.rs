@@ -359,9 +359,12 @@ impl Cagents {
             }
             return Task::batch([given_up, self.observe_update_resume_advance(target.card)]);
         }
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) else {
             return Task::none();
         };
+        if runtime.target != target {
+            return Task::none();
+        }
         // Wakes come only from a live connection.
         let Some(handle) = runtime.handle().cloned() else {
             return Task::none();
@@ -426,7 +429,8 @@ impl Cagents {
                     );
                 // What the provider holds is saved as it changes, so a
                 // queue outlives a provider that goes with the computer.
-                let restored_waiting = runtime.restore_exited_queue();
+                let restored_waiting =
+                    runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
                 let ended = runtime.snapshot.exited || runtime.disconnected;
                 let takes_commands = !ended && runtime.snapshot.ready;
@@ -482,12 +486,12 @@ impl Cagents {
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
                 self.trim_warm_chats();
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || queue_changed
-                    || restored_waiting
-                    || draft_echo_settled
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if queue_changed || restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed {
+                    self.persist_reconstructible();
                 }
                 let save_accepted = if accepted_changed {
                     self.save_snapshot_soon()
@@ -1144,6 +1148,7 @@ impl Cagents {
             && !runtime.disconnected;
         if direction.is_some() {
             runtime.find_navigation.cancel();
+            runtime.history_space.reader_moved();
         }
         if !current_layout {
             // An old or provisional report can leave the live end.
@@ -1204,10 +1209,15 @@ impl Cagents {
                 runtime.deferred_page = None;
             }
         }
+        // A page that failed says so, and is the reader's to retry.
+        let failed = runtime.page_failure().map(|failure| failure.page);
         // A track click, a drag of the thumb or a fast fling can take
         // the reader past what is loaded. A page from the window's
         // edge would not reach them, so the window moves to them.
         if let Some(sought) = sought {
+            if failed.is_some_and(|page| scroll.shows_space(page)) {
+                return Task::none();
+            }
             runtime.earlier_asked = None;
             runtime.later_asked = None;
             return self.follow_into_history(target, sought);
@@ -1262,6 +1272,7 @@ impl Cagents {
             && at_top
             && runtime.snapshot.has_earlier
             && runtime.earlier_asked != height
+            && failed != Some(view::Page::Earlier)
         {
             if !runtime.commands.is_idle() {
                 if runtime
@@ -1286,6 +1297,7 @@ impl Cagents {
             && at_bottom
             && runtime.snapshot.has_later
             && runtime.later_asked != height
+            && failed != Some(view::Page::Newer)
         {
             if !runtime.commands.is_idle() {
                 if runtime.deferred_page.is_none() {
@@ -1298,7 +1310,7 @@ impl Cagents {
             }
             return self.chat_send(target, Command::LoadLater, false);
         }
-        if runtime.awaits_history_viewport() {
+        if runtime.awaits_history_viewport() || scroll.unfilled().is_some() {
             return Task::batch([hold, self.resume_history_navigation(target)]);
         }
         hold
