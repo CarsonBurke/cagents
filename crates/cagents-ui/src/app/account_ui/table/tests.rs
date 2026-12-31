@@ -1840,127 +1840,44 @@ fn answer(app: &Cagents, label: &str) -> Vec<Message> {
     press(asking_menu(app).expect("the menu asks"), ASKED, label)
 }
 
+/// Nothing about the account's chats has to be decided, or waited for.
 #[test]
 fn removing_an_account_is_one_short_question() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let managed = app.account_ui.add_managed_fixture(Provider::Codex, 1087);
-    let (linked, _home) = linked_home(&mut app);
-    let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
     const RESTORE: &str = "You can restore it later by signing in again.";
     const READ: &str =
         "You can restore it later by signing in again. Until then, its chats can only be read.";
+    const ADD: &str = "Its chats can be read, and go on once you add another Codex account.";
     const STAYS: &str = "Its login and files stay where they are.";
-    for (id, verb, chats, copy_to, says, enabled) in [
-        // Nothing about its chats has to be decided or waited for.
-        (&managed, "Remove", SavedChats::Counting, None, READ, true),
-        (
-            &managed,
-            "Remove",
-            SavedChats::Counted(12),
-            None,
-            READ,
-            true,
-        ),
-        (
-            &managed,
-            "Remove",
-            SavedChats::Counted(0),
-            None,
-            RESTORE,
-            true,
-        ),
-        (
-            &managed,
-            "Remove",
-            SavedChats::Counted(12),
-            Some(&linked),
-            RESTORE,
-            true,
-        ),
-        // Its chats aren't left behind because their new place is gone.
-        (
-            &managed,
-            "Remove",
-            SavedChats::Counted(12),
-            Some(&gone),
-            RESTORE,
-            false,
-        ),
-        (&linked, "Forget", SavedChats::Counting, None, STAYS, true),
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let managed = app.account_ui.add_managed_fixture(Provider::Codex, 1087);
+    let antigravity = app
+        .account_ui
+        .add_managed_fixture(Provider::Antigravity, 1088);
+    let (linked, _home) = linked_home(&mut app);
+    for (id, verb, others, says) in [
+        (&managed, "Remove", true, vec![RESTORE]),
+        // Without another account, its chats wait for one.
+        (&managed, "Remove", false, vec![RESTORE, ADD]),
+        (&antigravity, "Remove", true, vec![READ]),
+        (&linked, "Forget", true, vec![STAYS]),
     ] {
+        let provider = app.account_ui.account(id).unwrap().account.provider;
+        app.account_ui.set_cli_for_test(provider, others);
         app.account_ui.table.menu = Some(id.clone());
         app.account_ui.table.confirm_remove = Some(id.clone());
-        app.account_ui.table.confirm_chats = chats;
-        app.account_ui.table.confirm_copying = copy_to.is_some();
-        app.account_ui.table.confirm_copy_to = copy_to.cloned();
         let name = app
             .account_ui
             .plain_name(app.account_ui.account(id).unwrap());
-        let texts = asked_texts(&app);
-        assert_eq!(
-            texts[..2],
-            [format!("{verb} {name}?"), says.to_owned()],
-            "{texts:?}"
-        );
+        let mut wanted = vec![format!("{verb} {name}?")];
+        wanted.extend(says.iter().map(|line| (*line).to_owned()));
+        wanted.extend(["Cancel".to_owned(), verb.to_owned()]);
+        assert_eq!(asked_texts(&app), wanted);
         let messages = answer(&app, &format!("{verb} {name}"));
-        if enabled {
-            assert!(
-                matches!(messages.as_slice(), [Message::AccountUi(Action::RemoveConfirm(received))] if received == id),
-                "{messages:?}"
-            );
-        } else {
-            assert!(messages.is_empty(), "{messages:?}");
-        }
+        assert!(
+            matches!(messages.as_slice(), [Message::AccountUi(Action::RemoveConfirm(received))] if received == id),
+            "{messages:?}"
+        );
     }
-}
-
-/// Copying the chats elsewhere waits behind a button, and an account it can
-/// copy to goes by its name, read whole.
-#[test]
-fn copying_the_chats_of_a_removed_account_is_folded_away() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let source = app.account_ui.add_managed_fixture(Provider::Codex, 1091);
-    let target = app.account_ui.add_managed_fixture(Provider::Codex, 1092);
-    let long = "a-long-address-with-no-room-on-one-line@a-long-domain.invalid";
-    let account = app.account_ui.account(&target).unwrap().account.clone();
-    app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(long.into())));
-    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
-    app.account_ui.table.confirm_chats = SavedChats::Counted(2_301);
-
-    let copy = "Copy its chats to another account";
-    let texts = asked_texts(&app);
-    assert!(!texts.iter().any(|text| text.contains(long)), "{texts:?}");
-    let messages = answer(&app, copy);
-    let [message] = messages.as_slice() else {
-        panic!("{messages:?}");
-    };
-    drop(app.update(message.clone()));
-    let texts = asked_texts(&app);
-    assert!(texts.iter().any(|text| text == long), "{texts:?}");
-    assert!(
-        !texts.iter().any(|text| text.contains("own login")),
-        "{texts:?}"
-    );
-
-    let messages = answer(&app, long);
-    let [message] = messages.as_slice() else {
-        panic!("{messages:?}");
-    };
-    drop(app.update(message.clone()));
-    assert_eq!(app.account_ui.table.confirm_copy_to, Some(target));
-    // Folded away again, they stay with it.
-    drop(app.update(Message::AccountUi(Action::RemoveCopying(false))));
-    assert_eq!(app.account_ui.table.confirm_copy_to, None);
-
-    app.account_ui.table.confirm_chats =
-        SavedChats::Unavailable("An account history entry is a symbolic link.".into());
-    let texts = asked_texts(&app);
-    assert!(
-        texts.iter().any(|text| {
-            text == "Its chats can't be copied to another account: An account history entry is a symbolic link."
-        }),
-        "{texts:?}"
-    );
 }
 
 /// What keeps an account from being removed is named, with the button that
@@ -1988,7 +1905,7 @@ fn a_pane_in_the_way_of_a_removal_is_named_and_closed_there() {
         None,
     );
     drop(app.update(Message::AccountUi(Action::Remove(managed.clone()))));
-    let [card] = app.cards_on_account(&managed)[..] else {
+    let [card] = app.cards_in_the_way(&managed)[..] else {
         panic!("one pane uses it");
     };
     let title = app

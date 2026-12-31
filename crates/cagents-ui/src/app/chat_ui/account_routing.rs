@@ -1251,6 +1251,7 @@ impl Cagents {
 
     pub(super) fn clear_chat_account_recovery(&mut self, card: CardId) {
         self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.failed_moves.remove(&card);
         self.chat_ui.restorable_accounts.remove(&card);
     }
 
@@ -1407,6 +1408,7 @@ impl Cagents {
             .remove(&card)
             .expect("checked above");
         self.chat_ui.removed_accounts.remove(&card);
+        self.chat_ui.failed_moves.remove(&card);
         let email = restored
             .registry
             .find(restorable.key)
@@ -1462,7 +1464,7 @@ impl Cagents {
     }
 
     pub(super) fn recover_chat_account(&mut self, card: CardId, id: AccountId) -> Task<Message> {
-        self.change_chat_account(card, id, None)
+        self.change_chat_account(card, id, true, None)
     }
 
     // For an existing Antigravity chat this finds the account a new chat
@@ -2003,12 +2005,11 @@ impl Cagents {
         let send = AutomaticSend {
             revision,
             mode,
-            chosen,
             settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
             cancelled: None,
         };
-        self.change_chat_account(target.card, account.id(), Some(send))
+        self.change_chat_account(target.card, account.id(), chosen, Some(send))
     }
 
     /// Starts a draft's conversation on the account the daemon chooses for
@@ -2619,10 +2620,14 @@ impl Cagents {
         task
     }
 
+    /// Moves `card`'s conversation to the account `id`: with the message that
+    /// `submit` is about, or as one whose own account was removed. `chosen`
+    /// says the person picked the account, so the chat keeps it.
     pub(super) fn change_chat_account(
         &mut self,
         card: CardId,
         id: AccountId,
+        chosen: bool,
         submit: Option<AutomaticSend>,
     ) -> Task<Message> {
         if self.chat_retry_blocked(card)
@@ -2669,10 +2674,10 @@ impl Cagents {
             return Task::none();
         }
         use account::routing::Hold;
-        if submit.as_ref().is_none_or(|send| send.chosen) {
-            // The person chose this account for it.
+        if chosen {
             Hold::Pinned.record(&mut replacement.launch.recipe);
-        } else if Hold::recorded(&replacement.launch.recipe).is_none() {
+        } else if submit.is_none() || Hold::recorded(&replacement.launch.recipe).is_none() {
+            // What held it to a removed account went with that.
             // A conversation from before cagents kept how firmly it holds to
             // its account was free to move because it was on the default. It
             // is no longer, so from here on it says so itself.
@@ -3166,6 +3171,9 @@ impl Cagents {
         let Some(CardKind::Chat(source)) = self.card_state(card).map(|state| &state.kind) else {
             return None;
         };
+        if self.goes_on_after_removal(card) {
+            return None;
+        }
         let pending = self.chat_start_pending(card);
         let restorable = self.chat_ui.restorable_accounts.get(&card);
         let antigravity = source.launch.provider == Provider::Antigravity;

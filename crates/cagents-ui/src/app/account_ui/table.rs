@@ -32,17 +32,6 @@ impl Sort {
     const LABELS: [&'static str; 3] = ["Most usage left", "Soonest reset first", "By name"];
 }
 
-/// What is known of the saved chats of an account being removed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(in crate::app) enum SavedChats {
-    #[default]
-    Counting,
-    Counted(usize),
-    /// They couldn't be read, so none can be offered for copying; carries the
-    /// reason why counting failed.
-    Unavailable(String),
-}
-
 /// A folder with a login in it, on its way to becoming an account.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(in crate::app) struct Link {
@@ -65,12 +54,6 @@ pub(in crate::app) struct Table {
     pub(in crate::app) provider_menu: Option<Provider>,
     /// The row whose menu is asking to confirm a removal.
     pub(in crate::app) confirm_remove: Option<AccountId>,
-    /// The saved chats of the managed account being removed.
-    pub(in crate::app) confirm_chats: SavedChats,
-    /// Whether the accounts they can be copied to are shown.
-    pub(in crate::app) confirm_copying: bool,
-    /// The account they are copied to first, rather than staying with it.
-    pub(in crate::app) confirm_copy_to: Option<AccountId>,
     /// Whether the Codex account whose menu is open has settings of its own,
     /// once that is read, or `None` in place of it from a device that can't
     /// say.

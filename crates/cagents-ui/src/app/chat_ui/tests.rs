@@ -30050,7 +30050,7 @@ fn errors(app: &Cagents) -> Vec<String> {
         .collect()
 }
 
-fn retired(app: &mut Cagents, card: CardId) -> Target {
+pub(super) fn retired(app: &mut Cagents, card: CardId) -> Target {
     let targets = app
         .chat_ui
         .retiring

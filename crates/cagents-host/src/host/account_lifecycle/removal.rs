@@ -47,13 +47,13 @@ fn format_list(items: &[String]) -> String {
     shown.join(", ")
 }
 
-/// Whether the conversation in `kind` goes on under another account with its
-/// next message, so that an account can be removed while a pane shows it. What
+/// Whether the conversation in `kind`, or the one its draft would start, goes
+/// on under another account with its next message, so that an account can be removed while a pane shows it. What
 /// runs there is looked at apart.
 fn goes_on_elsewhere(kind: &CardKind) -> bool {
     matches!(kind, CardKind::Chat(session)
         if matches!(session.launch.provider, Provider::Claude | Provider::Codex)
-            && session.launch.session_id.is_some()
+            && (session.launch.session_id.is_some() || session.is_unstarted())
             && session.terminal.is_none())
 }
 

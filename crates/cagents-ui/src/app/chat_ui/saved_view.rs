@@ -396,7 +396,13 @@ impl Cagents {
     pub(in crate::app) fn start_carries_message(&self, card: CardId) -> bool {
         let starts = match self.chat_ui.phases.get(&card) {
             Some(Phase::Starting(attempt)) => {
-                attempt.recovery.is_none() && attempt.shared_attachment.is_none()
+                // One that leaves a removed account behind takes along what
+                // waits. One for a single message holds only that.
+                attempt
+                    .recovery
+                    .as_ref()
+                    .is_none_or(|recovery| recovery.submit.is_none())
+                    && attempt.shared_attachment.is_none()
             }
             Some(Phase::SavingHistoryResume(_)) => true,
             _ => false,

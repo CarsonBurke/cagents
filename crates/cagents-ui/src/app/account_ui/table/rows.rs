@@ -1777,76 +1777,6 @@ fn panes_in_the_way<'a>(app: &'a Cagents, cards: &[CardId]) -> Element<'a, Messa
         .into()
 }
 
-/// Copying the saved chats of an account being removed to another one, folded
-/// away until it is wanted: they are kept either way.
-fn copy_chats<'a>(state: &'a State, account: &'a AccountState) -> Option<Element<'a, Message>> {
-    let choices: Vec<_> = state.copy_targets(account).collect();
-    let chosen = state.table.confirm_copy_to.as_ref();
-    if choices.is_empty() && chosen.is_none() {
-        return None;
-    }
-    match &state.table.confirm_chats {
-        SavedChats::Counting | SavedChats::Counted(0) => return None,
-        SavedChats::Unavailable(reason) => {
-            let reason = reason.trim().trim_end_matches('.');
-            return Some(asked_line(format!(
-                "Its chats can't be copied to another account: {reason}."
-            )));
-        }
-        SavedChats::Counted(_) => {}
-    }
-    let open = state.table.confirm_copying;
-    let mut rows = vec![
-        crate::ui_controls::button::disclosure(
-            "Copy its chats to another account",
-            "Don't copy its chats",
-            open,
-        )
-        .outdent()
-        .on_press(Message::AccountUi(Action::RemoveCopying(!open)))
-        .into(),
-    ];
-    if open {
-        rows.extend(choices.iter().map(|target| {
-            let name = state.plain_name(target);
-            let press = Message::AccountUi(Action::RemoveCopyTo(target.id.clone()));
-            let mark = if chosen == Some(&target.id) {
-                crate::ui_controls::Choice::Chosen
-            } else {
-                crate::ui_controls::Choice::Off
-            };
-            widget::row::with_children(vec![
-                crate::ui_controls::choice_radio(mark, name.clone(), Some(press.clone())),
-                widget::mouse_area(
-                    widget::container(
-                        design::body(name)
-                            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph),
-                    )
-                    .width(Length::Fill),
-                )
-                .on_press(press)
-                .into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center)
-            .into()
-        }));
-        if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
-            rows.push(asked_line(format!(
-                "Close what is open on {} first, shells too.",
-                state.plain_name(target)
-            )));
-        } else if chosen.is_some() {
-            rows.push(asked_line("The account you chose is gone. Choose again."));
-        }
-    }
-    Some(
-        widget::column::with_children(rows)
-            .spacing(space::XXS)
-            .into(),
-    )
-}
-
 /// The question whether to remove `account`, or to forget it where its files
 /// aren't cagents' to sign out.
 fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<'a, Message> {
@@ -1855,15 +1785,8 @@ fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<
     let id = &account.id;
     let forget = account.account.can_forget();
     let name = state.plain_name(account);
-    // The account chosen for the chats may have gone meanwhile. Leaving them
-    // instead is for the person to choose.
-    let copying_to = state.table.confirm_copy_to.as_ref();
-    let settled = copying_to.is_none_or(|chosen| {
-        state
-            .copy_targets(account)
-            .any(|target| target.id == *chosen)
-    });
-    let in_the_way = app.cards_on_account(id);
+    let in_the_way = app.cards_in_the_way(id);
+    let provider = account.account.provider;
     let verb = if forget { "Forget" } else { "Remove" };
     let mut rows = vec![
         design::body(format!("{verb} {name}?"))
@@ -1871,17 +1794,21 @@ fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<
             .into(),
         asked_line(if forget {
             "Its login and files stay where they are."
-        } else if state.table.confirm_chats == SavedChats::Counted(0) || copying_to.is_some() {
-            "You can restore it later by signing in again."
-        } else {
+        } else if provider == Provider::Antigravity {
+            // Its chats are tied to the account's own folder.
             "You can restore it later by signing in again. Until then, its chats can only be read."
+        } else {
+            "You can restore it later by signing in again."
         }),
     ];
+    if provider != Provider::Antigravity && !state.has_other_account(account) {
+        rows.push(asked_line(format!(
+            "Its chats can be read, and go on once you add another {} account.",
+            provider.label()
+        )));
+    }
     if !in_the_way.is_empty() {
         rows.push(panes_in_the_way(app, &in_the_way));
-    }
-    if !forget {
-        rows.extend(copy_chats(state, account));
     }
     rows.push(
         widget::row::with_children(vec![
@@ -1894,7 +1821,8 @@ fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<
                 .id(forget_confirm_id(id))
                 .name(format!("{verb} {name}"))
                 .on_press_maybe(
-                    (settled && in_the_way.is_empty())
+                    in_the_way
+                        .is_empty()
                         .then(|| action(Action::RemoveConfirm(id.clone()))),
                 )
                 .into(),

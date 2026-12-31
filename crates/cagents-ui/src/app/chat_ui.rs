@@ -842,8 +842,6 @@ struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
-    /// The person picked the account, so the chat keeps it.
-    chosen: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
@@ -1394,6 +1392,9 @@ pub(super) struct State {
     /// Expanded diagnostics belong to the exact failed source, never a replacement.
     blocked_details: HashMap<CardId, chat::Session>,
     removed_accounts: HashSet<CardId>,
+    /// Those of them that couldn't go on with another account, so that the
+    /// person chooses what to do.
+    failed_moves: HashSet<CardId>,
     /// Cards refused because the account list does not name their account,
     /// whose home is still on the device and can be restored.
     restorable_accounts: HashMap<CardId, RestorableAccount>,
@@ -1504,6 +1505,7 @@ impl Default for State {
             held_background_reopens: Vec::new(),
             blocked_details: HashMap::new(),
             removed_accounts: HashSet::new(),
+            failed_moves: HashSet::new(),
             restorable_accounts: HashMap::new(),
             rejected_draft_models: HashMap::new(),
             copied_images: None,
@@ -1600,6 +1602,7 @@ impl State {
             blocked_details,
             folded_queues,
             removed_accounts,
+            failed_moves,
             restorable_accounts,
             kept_messages,
             move_notes,
@@ -1703,6 +1706,7 @@ impl State {
         agent_project_reopens.remove(&card);
         blocked_details.remove(&card);
         removed_accounts.remove(&card);
+        failed_moves.remove(&card);
         restorable_accounts.remove(&card);
         kept_messages.remove(&card);
         move_notes.remove(&card);

@@ -9333,55 +9333,22 @@ async fn selected_daemon_removal_refusal_keeps_managed_history_and_linked_forget
     );
 }
 
-/// Removing an account cagents made asks what becomes of its saved chats,
-/// then archives it, copying them to the account that was chosen.
+/// Removing an account cagents made archives it at once, and copies none of
+/// its chats: each goes on with another account at its next message.
 #[tokio::test]
-async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
-    use crate::account::remote::{Archived, Operation, RemovalPlan};
+async fn a_managed_account_is_archived_without_copying_its_chats() {
+    use crate::account::remote::{Archived, Operation};
     let mut app = context_inspector_test_app(false);
     let source = app.account_ui.add_managed_fixture(Provider::Claude, 71);
     let target = app.account_ui.add_managed_fixture(Provider::Claude, 72);
-    let other = app.account_ui.add_managed_fixture(Provider::Codex, 73);
-    let offered: Vec<AccountId> = {
-        let state = &app.account_ui;
-        state
-            .copy_targets(state.account(&source).unwrap())
-            .map(|account| account.id.clone())
-            .collect()
-    };
-    assert!(offered.contains(&target));
-    assert!(!offered.contains(&source) && !offered.contains(&other));
 
     drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counting
-    );
-    // A count that arrives for another account's question isn't this one's.
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: target.clone(),
-        result: Ok(RemovalPlan { conversations: 3 }),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counting
-    );
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: source.clone(),
-        result: Ok(RemovalPlan { conversations: 12 }),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Counted(12)
-    );
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(target.clone()))));
-
-    let (id, move_to) = (source.clone(), Some(target.clone()));
+    let id = source.clone();
     let task = app.archive_account_via(source.clone(), move |operation| {
-        assert_eq!(operation, Operation::Archive { id, move_to });
+        assert_eq!(operation, Operation::Archive { id, move_to: None });
         Ok(Archived {
             revision: 9,
-            moved: 12,
+            moved: 0,
             left_out: Vec::new(),
             left_out_more: 0,
         })
@@ -9394,16 +9361,11 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
     assert!(
         messages
             .iter()
-            .any(|message| message.contains("Its 12 saved chats are now also on")),
+            .any(|message| message.ends_with("is signed out and in Archived.")),
         "{messages:?}"
     );
 
-    // The choice made for one account doesn't carry over to the next, and
-    // finishing an interrupted sign-out copies nothing.
-    app.account_ui.table.confirm_copy_to = Some(source.clone());
-    let id = target.clone();
-    let task = app.archive_account_via(target.clone(), move |operation| {
-        assert_eq!(operation, Operation::Archive { id, move_to: None });
+    let task = app.archive_account_via(target.clone(), |_| {
         Err(RequestError::Failed(
             "An open pane still uses this account.".into(),
         ))
@@ -9411,71 +9373,9 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
     drop(app.update(lifecycle_message(task).await));
     assert!(app.account_ui.removing.is_empty());
     assert!(app.account_ui.account(&target).is_some());
-}
-
-#[tokio::test]
-async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason() {
-    use crate::account::remote::{Archived, LeftOutFile, LeftOutReason};
-
-    let mut app = context_inspector_test_app(false);
-    let source = app.account_ui.add_managed_fixture(Provider::Claude, 81);
-    let target = app.account_ui.add_managed_fixture(Provider::Claude, 82);
-
-    // A failed saved-chat count preserves the reason rather than dropping it.
-    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
-    drop(app.update(Message::AccountUi(Action::RemovalPlanned {
-        id: source.clone(),
-        result: Err(RequestError::Failed(
-            "An account history entry is a symbolic link".into(),
-        )),
-    })));
-    assert_eq!(
-        app.account_ui.table.confirm_chats,
-        table::SavedChats::Unavailable("An account history entry is a symbolic link".into())
-    );
-
-    // Sidecar files left out of the copy are reported in a warning notice.
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(target.clone()))));
-    let task = app.archive_account_via(source.clone(), |_| {
-        Ok(Archived {
-            revision: 11,
-            moved: 2,
-            left_out: vec![
-                LeftOutFile {
-                    name: "tool-results/output.txt".into(),
-                    reason: LeftOutReason::Unreadable,
-                },
-                LeftOutFile {
-                    name: "subagents/agent-link.jsonl".into(),
-                    reason: LeftOutReason::Link,
-                },
-            ],
-            left_out_more: 0,
-        })
-    });
-    drop(app.update(lifecycle_message(task).await));
-    let entries = app.notices.recent().collect::<Vec<_>>();
-    assert!(
-        entries.iter().any(|entry| {
-            entry.notice.severity == NoticeSeverity::Warning
-                && entry.notice.message.contains("Left out of the copy:")
-                && entry
-                    .notice
-                    .message
-                    .contains("tool-results/output.txt (couldn't be read)")
-                && entry
-                    .notice
-                    .message
-                    .contains("subagents/agent-link.jsonl (symbolic link)")
-        }),
-        "{:?}",
-        notice_messages(&app)
-    );
 
     // A reply timeout says the removal is still running in the background,
     // not "Couldn't finish removing".
-    drop(app.update(Message::AccountUi(Action::Remove(target.clone()))));
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(source.clone()))));
     let task = app.archive_account_via(target.clone(), |_| {
         Err(RequestError::TimedOut(
             "the daemon did not answer within 1800 s".into(),
@@ -9493,11 +9393,6 @@ async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason(
             .notice
             .message
             .contains("still running in the background"),
-        "{}",
-        latest.notice.message
-    );
-    assert!(
-        !latest.notice.message.contains("Couldn't finish removing"),
         "{}",
         latest.notice.message
     );

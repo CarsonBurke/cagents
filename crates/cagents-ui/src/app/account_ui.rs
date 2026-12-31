@@ -1105,13 +1105,11 @@ impl State {
             .filter(|account| self.listed(account))
     }
 
-    /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets<'a>(
-        &'a self,
-        account: &'a AccountState,
-    ) -> impl Iterator<Item = &'a AccountState> {
-        self.of(account.account.provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
+    /// Whether another account can take over the chats of `account`.
+    fn has_other_account(&self, account: &AccountState) -> bool {
+        self.of(account.account.provider).any(|other| {
+            other.id != account.id && !other.account.is_brokered() && other.usage().present
+        })
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -2732,23 +2730,11 @@ pub enum Action {
     Remove(AccountId),
     RemoveConfirm(AccountId),
     RemoveCancel,
-    /// How many saved chats the account being removed has.
-    RemovalPlanned {
-        id: AccountId,
-        result: Result<account::remote::RemovalPlan, RequestError>,
-    },
-    /// Shows the accounts the removed one's saved chats can be copied to, or
-    /// leaves them with it.
-    RemoveCopying(bool),
-    /// Chooses the account that gets a copy of them.
-    RemoveCopyTo(AccountId),
     /// Goes to a pane that keeps the account from being removed.
     RemovalPane(CardId),
     /// A managed account was signed out and archived, or why it wasn't.
-    /// `copied_to` names the account its chats were copied to.
     Archived {
         id: AccountId,
-        copied_to: Option<String>,
         result: Result<account::remote::Archived, RequestError>,
     },
     ArchiveDuplicate(AccountId),
@@ -2855,8 +2841,6 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
-                | Self::RemoveCopying(_)
-                | Self::RemoveCopyTo(_)
                 | Self::RemovalPane(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)

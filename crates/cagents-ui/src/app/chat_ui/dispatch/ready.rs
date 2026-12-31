@@ -410,6 +410,7 @@ impl Cagents {
                 self.chat_ui.fresh_offers.remove(&target.card);
                 self.chat_ui.blocked_starts.remove(&target.card);
                 self.chat_ui.removed_accounts.remove(&target.card);
+                self.chat_ui.failed_moves.remove(&target.card);
                 self.chat_ui.restorable_accounts.remove(&target.card);
                 let mut session = handle.session();
                 session.proof = handle.proof();
@@ -740,6 +741,11 @@ impl Cagents {
                 let same_chat_id = session.id == attempt.session.id;
                 self.chat_ui.explicit_starts.remove(&target.card);
                 if account_source.is_some() {
+                    // On another account it is an ordinary conversation, also
+                    // where it was only read before.
+                    Arc::make_mut(&mut self.durable)
+                        .history_chat_readers
+                        .remove(&target.card);
                     self.chat_ui.terminal_origin_cards.remove(&target.card);
                 }
                 self.resolve_notice(NoticeKey::ChatAttach(target.card));
@@ -1170,7 +1176,13 @@ impl Cagents {
                     } else {
                         &failure.message
                     };
+                // Sending again is refused the same way, so the person picks
+                // what to do, unless it only had to wait.
+                if note != WAITING_FOR_WORKSPACE {
+                    self.chat_ui.failed_moves.insert(target.card);
+                }
                 self.say_in_chat(target.card, note);
+                self.end_idle_resume(target);
                 Task::none()
             }
             Err(failure)
@@ -1266,6 +1278,9 @@ impl Cagents {
                 if account_removed {
                     self.chat_ui.removed_accounts.insert(target.card);
                 }
+                if account_source.is_some() {
+                    self.chat_ui.failed_moves.insert(target.card);
+                }
                 let restore_account = match failure.recovery {
                     chat::Recovery::Account(removed) if account_source.is_none() => Some(removed),
                     _ => None,
@@ -1307,7 +1322,13 @@ impl Cagents {
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
+                // It goes on with another account, so nothing went wrong.
+                let goes_on = account_removed && self.goes_on_after_removal(target.card);
+                if goes_on {
+                    self.show_account_after_removal(target.card);
+                }
                 let coming_up = failure.is_ownership_changing();
+                let mut left = false;
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1315,7 +1336,7 @@ impl Cagents {
                         .then(|| failure.message.clone());
                     runtime.missing_cli_failure =
                         missing_cli.map(|provider| (provider, failure.message.clone()));
-                    runtime.error = Some(failure.message);
+                    runtime.error = (!goes_on).then_some(failure.message);
                     runtime.start_blocked = blocked;
                     // A resume that failed leaves its card where it
                     // was, stopped with its conversation kept, so it
@@ -1324,9 +1345,10 @@ impl Cagents {
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
                     runtime.set_disconnected(!runtime.resume_failed);
-                    if failure.recovery == chat::Recovery::Fresh {
+                    if failure.recovery == chat::Recovery::Fresh || goes_on {
                         // Connecting again wouldn't help, so the pane's line
-                        // offers a new chat instead.
+                        // offers a new chat instead. A chat that goes on
+                        // elsewhere does so with its next message.
                         runtime.connect = saved_view::Connect::default();
                     } else {
                         runtime.connect.fail();
@@ -1351,6 +1373,12 @@ impl Cagents {
                     {
                         runtime.clear_stop_on_return();
                     }
+                    let leaving = if goes_on {
+                        self.message_goes_on_after_removal(target)
+                    } else {
+                        None
+                    };
+                    left = leaving.is_some();
                     self.end_idle_resume(target);
                     let given_up = if quiet {
                         Task::none()
@@ -1363,7 +1391,7 @@ impl Cagents {
                     } else {
                         Task::none()
                     };
-                    Task::batch([given_up, coming_up])
+                    Task::batch([given_up, coming_up, leaving.unwrap_or_else(Task::none)])
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))
@@ -1453,7 +1481,10 @@ impl Cagents {
                     });
                 // A superseded attempt cannot restore its account on
                 // behalf of the conversation this pane now holds.
-                let restore = if !moved_on && let Some(removed) = restore_account {
+                let restore = if !moved_on
+                    && !left
+                    && let Some(removed) = restore_account
+                {
                     self.offer_chat_account_restore(target.card, &attempt.session, removed, false)
                 } else {
                     Task::none()
