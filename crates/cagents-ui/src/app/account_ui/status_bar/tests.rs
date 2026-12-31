@@ -704,6 +704,47 @@ fn the_popup_lists_accounts_that_take_no_work_last() {
     );
 }
 
+/// Of two rows with one login, the one the chat in front runs on still takes
+/// its work; cagents starts nothing on the other.
+#[test]
+fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
+    let mut app = app();
+    let shared = weekly_account(&mut app, Provider::Codex, 1, 0.4, 0.2);
+    let fine = weekly_account(&mut app, Provider::Codex, 2, 0.4, 0.2);
+    let login = account::Identity {
+        email: Some(format!("{}@example.com", uuid::Uuid::from_u128(1))),
+        organization: None,
+        plan: None,
+        disputed_by: None,
+    };
+    let snapshot = app
+        .account_ui
+        .account(&shared)
+        .unwrap()
+        .usage()
+        .snapshot
+        .clone();
+    for id in [&shared, &Account::system(Provider::Codex).id()] {
+        let usage = app.account_ui.account_mut(id).unwrap().usage_for_test();
+        usage.present = true;
+        usage.identity = Some(login.clone());
+        usage.snapshot = snapshot.clone();
+    }
+    chat_on(&mut app, &shared);
+    let fine = app
+        .account_ui
+        .short_name(app.account_ui.account(&fine).unwrap());
+    let labels = controls(app.account_popover_content(), 420.0);
+    let rows: Vec<_> = labels
+        .iter()
+        .filter(|label| label.contains("Same login") || label.starts_with(&fine))
+        .collect();
+    assert_eq!(rows.len(), 3, "{labels:?}");
+    assert!(rows[0].contains("Same login, this chat"), "{labels:?}");
+    assert!(rows[1].starts_with(&fine), "{labels:?}");
+    assert!(!rows[2].contains("this chat"), "{labels:?}");
+}
+
 /// "Running low" and the status bar go by the week of the main models only
 /// (or signed out), never because a shorter limit is next to its end or used
 /// up, and never because a special allowance ran out. Where an account is in
