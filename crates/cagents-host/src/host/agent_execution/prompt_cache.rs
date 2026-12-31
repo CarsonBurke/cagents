@@ -228,7 +228,11 @@ impl Calibration {
         let requested_at = activity.requested_at?;
         let assumed = match provider {
             Provider::Codex => model.and_then(codex_ttl),
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+            Provider::Claude
+            | Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode => None,
         };
         let (ttl_ms, basis) = match (activity.ttl_ms, provider) {
             (Some(ttl_ms), _) => (ttl_ms, TtlBasis::Reported),

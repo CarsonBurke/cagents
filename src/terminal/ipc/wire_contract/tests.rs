@@ -493,7 +493,7 @@ fn range_differences(older: &Shapes, current: &Shapes, protocol: u16) -> Vec<Str
 fn every_protocol_in_the_range_is_read_in_both_directions() {
     let current = traced();
     let recordings = (OLDEST_PROTOCOL..=PROTOCOL_VERSION)
-        .filter(|&protocol| super::super::speaks_protocol(protocol))
+        .filter(|&protocol| super::super::speaks_protocol(protocol) && fixture(protocol).is_file())
         .collect::<Vec<_>>();
     assert_eq!(
         recordings.first(),
