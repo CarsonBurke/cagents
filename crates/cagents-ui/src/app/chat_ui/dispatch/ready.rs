@@ -1236,6 +1236,12 @@ impl Cagents {
                 {
                     failure.recovery = chat::Recovery::Retry;
                 }
+                // A message sent while this only asked to join the chat goes
+                // on waiting: the next attempt starts the agent for it.
+                let restores_next = self.join_becomes_restore(target, &failure);
+                if restores_next {
+                    failure.recovery = chat::Recovery::Retry;
+                }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
                 } else if account_source.is_none()
@@ -1376,7 +1382,7 @@ impl Cagents {
                         // Connecting again wouldn't help, so the pane's line
                         // offers a new chat instead.
                         runtime.connect = saved_view::Connect::default();
-                    } else {
+                    } else if !restores_next {
                         runtime.connect.fail();
                     }
                     runtime.retry_saved_view();
@@ -1399,8 +1405,12 @@ impl Cagents {
                     {
                         runtime.clear_stop_on_return();
                     }
-                    self.end_idle_resume(target);
-                    let given_up = if quiet {
+                    if restores_next {
+                        self.restore_for_message(target);
+                    } else {
+                        self.end_idle_resume(target);
+                    }
+                    let given_up = if quiet || restores_next {
                         Task::none()
                     } else {
                         self.observe_agent_activity_for_card(target.card, None);

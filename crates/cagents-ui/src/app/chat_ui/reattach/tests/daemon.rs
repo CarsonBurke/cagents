@@ -15,7 +15,7 @@ use crate::{
 };
 use std::{
     os::unix::net::{UnixListener, UnixStream},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     thread::JoinHandle,
 };
@@ -26,11 +26,16 @@ const WAIT: Duration = Duration::from_secs(10);
 /// Runs the test `name` of this module in a process with a home and a runtime
 /// directory of its own. True in that process.
 fn in_private_home(name: &str) -> bool {
+    in_private_home_from(name, &std::env::current_exe().unwrap())
+}
+
+/// [`in_private_home`], running the test's program from `program`.
+fn in_private_home_from(name: &str, program: &Path) -> bool {
     if std::env::var_os(ROOT).is_some() {
         return true;
     }
     let root = cagents::test_fixture::tempdir().unwrap();
-    let child = Command::new(std::env::current_exe().unwrap())
+    let child = Command::new(program)
         .args([
             "--exact",
             &format!("app::chat_ui::reattach::tests::daemon::{name}"),
@@ -185,12 +190,11 @@ fn proof(daemon: &str) -> HostSessionProof {
     }
 }
 
-/// Makes the connection that `card`'s attempt asks for and brings the pane its
-/// answer. Returns what was asked for, and how it failed.
-fn connect(app: &mut Cagents, card: CardId) -> (chat::Intent, Option<chat::StartFailure>) {
+/// Makes the connection that `card`'s attempt asks for.
+fn ask(app: &Cagents, card: CardId) -> Result<ClientHandle, chat::StartFailure> {
     let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
-    let (target, session, intent) = (attempt.target, attempt.session.clone(), attempt.intent);
-    let result = Cagents::connect_chat_actor(
+    let (session, intent) = (attempt.session.clone(), attempt.intent);
+    Cagents::connect_chat_actor(
         app.workspace_write_admission().expect("writable"),
         app.card_endpoint(card),
         session,
@@ -202,7 +206,15 @@ fn connect(app: &mut Cagents, card: CardId) -> (chat::Intent, Option<chat::Start
         None,
         None,
         |_| {},
-    );
+    )
+}
+
+/// Makes the connection that `card`'s attempt asks for and brings the pane its
+/// answer. Returns what was asked for, and how it failed.
+fn connect(app: &mut Cagents, card: CardId) -> (chat::Intent, Option<chat::StartFailure>) {
+    let result = ask(app, card);
+    let attempt = app.chat_ui.attempt(card).expect("an attempt is out");
+    let (target, intent) = (attempt.target, attempt.intent);
     let failure = result.as_ref().err().cloned();
     answer_start(app, target, result.map(Arc::new));
     (intent, failure)
@@ -347,5 +359,124 @@ fn an_agent_that_ended_after_its_chat_was_attached_is_not_started_again() {
         }
         let runtime = chat_runtime(&app, card);
         assert!(runtime.disconnected && !runtime.rejoin.follows());
+    }
+}
+
+/// A daemon that can't start is started once for all the chats of a window,
+/// not once for each time one of them asks. Someone who asks for a chat gets
+/// one more try.
+#[test]
+fn saved_chats_share_one_start_of_their_daemon() {
+    const NAME: &str = "saved_chats_share_one_start_of_their_daemon";
+    // The daemon a program starts is the one beside it.
+    let program = std::env::current_exe().unwrap();
+    let beside;
+    let program = if std::env::var_os(ROOT).is_some() {
+        program
+    } else {
+        use std::os::unix::fs::PermissionsExt;
+        beside = tempfile::tempdir_in(program.parent().unwrap()).unwrap();
+        let linked = beside.path().join("window");
+        std::fs::hard_link(&program, &linked).unwrap();
+        let daemon = beside.path().join("cagentsd");
+        std::fs::write(
+            &daemon,
+            "#!/bin/sh\necho start >> \"$HOME/starts\"\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&daemon, std::fs::Permissions::from_mode(0o755)).unwrap();
+        linked
+    };
+    if !in_private_home_from(NAME, &program) {
+        return;
+    }
+    let starts = || {
+        let home = PathBuf::from(std::env::var_os(ROOT).unwrap());
+        std::fs::read_to_string(home.join("starts"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let mut app = test_app();
+    let last = proof("last");
+    let cards = [Provider::Claude, Provider::Antigravity, Provider::Codex]
+        .map(|provider| restored(&mut app, provider, &last));
+    for round in 0..3 {
+        for card in cards {
+            if round > 0 {
+                make_attempt(&mut app, card);
+            }
+            let (intent, failure) = connect(&mut app, card);
+            assert_eq!(intent, chat::Intent::Restore);
+            let failure = failure.expect("no daemon runs");
+            assert_eq!(failure.recovery, chat::Recovery::Unreached, "{failure:?}");
+            assert_eq!(starts(), 1, "{failure:?}");
+        }
+    }
+
+    let target = chat_runtime(&app, cards[0]).target;
+    drop(app.update(Message::ChatUi(Action::Reconnect(target))));
+    assert!(connect(&mut app, cards[0]).1.is_some());
+    assert_eq!(starts(), 2);
+}
+
+/// A message sent while the window quietly reconnects asks for the agent, so
+/// one that ended with its daemon is started for it and the message goes: also
+/// where the attempt that is out only asks to join it.
+#[test]
+fn a_message_sent_during_the_quiet_reconnect_brings_an_ended_agent_back() {
+    if !in_private_home("a_message_sent_during_the_quiet_reconnect_brings_an_ended_agent_back") {
+        return;
+    }
+    let ended = [
+        (
+            ProtocolErrorCode::TerminalNotFound,
+            "This conversation stopped when the background service disconnected.",
+        ),
+        (
+            ProtocolErrorCode::TerminalUnavailable,
+            "Exact native chat not found",
+        ),
+    ];
+    for (code, message) in ended {
+        for attempts in [0, 1, DELAYS.len()] {
+            let mut app = test_app();
+            let first = proof("first");
+            let card = restored(&mut app, Provider::Claude, &first);
+            let server = daemon(first, Answers::Attached);
+            assert_eq!(connect(&mut app, card).1, None);
+            server.join().unwrap();
+
+            lose_quietly(&mut app, card, Instant::now());
+            for attempt in 1..=attempts {
+                make_attempt(&mut app, card);
+                if attempt < attempts {
+                    let (_, failure) = connect(&mut app, card);
+                    assert_eq!(failure.unwrap().recovery, chat::Recovery::Unreached);
+                }
+            }
+            write(&mut app, card, "Go on.");
+            submit(&mut app, card);
+            if attempts > 0 {
+                let server = daemon(proof("next"), Answers::Refuses(code, message));
+                let (intent, failure) = connect(&mut app, card);
+                assert!(failure.is_some());
+                assert_eq!(intent, chat::Intent::RestoreExisting);
+                assert!(!server.join().unwrap().contains(&Asked::Restore));
+            }
+
+            let attempt = app.chat_ui.attempt(card).expect("one for the message");
+            assert_eq!(attempt.intent, chat::Intent::Restore, "after {attempts}");
+            let server = daemon(proof("next"), Answers::Refuses(code, message));
+            assert!(ask(&app, card).is_err());
+            assert!(server.join().unwrap().contains(&Asked::Restore));
+            assert_eq!(chat_runtime(&app, card).composer.text().trim(), "");
+            assert_eq!(chat_runtime(&app, card).composer_note(), None);
+
+            reconnect(&mut app, card);
+            let runtime = chat_runtime(&app, card);
+            let sent = runtime.commands.in_flight().expect("the message went");
+            assert_eq!(sent.sent.as_deref(), Some("Go on."));
+        }
     }
 }

@@ -1539,6 +1539,72 @@ fn a_daemon_that_needs_a_newer_version_is_left_alone_for_a_while() {
     pause.launch(ended + NEWER_STORE_PAUSE, || Ok(())).unwrap();
 }
 
+/// Chats that come back together make one start between them, however often
+/// each asks again. A daemon that appears meanwhile is used at once, and a
+/// person's request allows one more start.
+#[test]
+fn chats_that_come_back_share_one_start_of_the_daemon() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let shared = RestoreStart::new();
+    let (runs, starts) = (AtomicBool::new(false), AtomicUsize::new(0));
+    let ask = || {
+        shared.connect(
+            || Ok(runs.load(Ordering::SeqCst).then_some(())),
+            || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                Err(HostedTerminalStartError::HostStartup("fixture".into()))
+            },
+        )
+    };
+    for _ in 0..3 {
+        thread::scope(|scope| {
+            for chat in [(); 6].map(|()| scope.spawn(ask)) {
+                assert!(matches!(
+                    *chat.join().unwrap().unwrap_err(),
+                    HostedTerminalStartError::HostStartup(_)
+                ));
+            }
+        });
+    }
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+
+    shared.allow();
+    ask().unwrap_err();
+    ask().unwrap_err();
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+    runs.store(true, Ordering::SeqCst);
+    ask().unwrap();
+    assert_eq!(starts.load(Ordering::SeqCst), 2);
+}
+
+/// One that starts the daemon does so for those that waited meanwhile.
+#[test]
+fn chats_that_wait_for_the_daemon_connect_once_it_started() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let shared = RestoreStart::new();
+    let (runs, starts) = (AtomicBool::new(false), AtomicUsize::new(0));
+    thread::scope(|scope| {
+        for _ in 0..6 {
+            scope.spawn(|| {
+                let running = || Ok(runs.load(Ordering::SeqCst).then_some(()));
+                shared
+                    .connect(running, || {
+                        // As the start itself does, once it is its turn.
+                        if running()?.is_none() {
+                            starts.fetch_add(1, Ordering::SeqCst);
+                            runs.store(true, Ordering::SeqCst);
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            });
+        }
+    });
+    assert_eq!(starts.load(Ordering::SeqCst), 1);
+}
+
 /// Whether or not an update was interrupted: opening without its checkpoint
 /// would only meet the full disk again.
 #[test]

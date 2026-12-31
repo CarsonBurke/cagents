@@ -93,27 +93,25 @@ fn chat_stream(endpoint: DeviceEndpoint, intent: Intent) -> Result<ChatStream, S
                 format!("Cannot connect to the proven chat daemon: {e}"),
             )
         })
+    } else if intent == Intent::Restore && !endpoint.is_remote() {
+        // A window restores its chats by itself, so they share one start of the
+        // daemon, and each has to know when none has answered for it yet. A
+        // device's chats it only ever joins, whatever the failure was.
+        crate::terminal::connect_ready_daemon_for_restore_at(endpoint)
+            .map(ChatStream::from)
+            .map_err(|error| restore_unasked(&error))
     } else {
         crate::terminal::connect_ready_daemon_for_explicit_action_at(endpoint)
             .map(ChatStream::from)
-            .map_err(|error| {
-                // A window restores its chats by itself, so it has to know
-                // that no daemon has answered for this one yet. A device's
-                // chats it only ever joins, whatever the failure was.
-                if intent == Intent::Restore && !endpoint.is_remote() {
-                    restore_unasked(error)
-                } else {
-                    error.to_string().into()
-                }
-            })
+            .map_err(|error| error.to_string().into())
     }
 }
 
 /// A restore that no daemon was asked for: none runs or can be started, it is
 /// being updated, or its handshake failed. The restore is still owed.
-fn restore_unasked(error: crate::terminal::HostedTerminalStartError) -> StartFailure {
+fn restore_unasked(error: &crate::terminal::HostedTerminalStartError) -> StartFailure {
     use crate::{control::ControlError, terminal::HostedTerminalStartError};
-    let recovery = match &error {
+    let recovery = match error {
         HostedTerminalStartError::HostProtocol(ControlError::ReplyTimeout { .. })
         | HostedTerminalStartError::Connect(ControlError::ReplyTimeout { .. }) => {
             super::Recovery::Unresponsive

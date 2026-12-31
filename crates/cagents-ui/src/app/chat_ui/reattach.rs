@@ -29,8 +29,11 @@
 //! A pane can also be refused the first time it attaches, as in a window that
 //! opens while the daemon still takes its chats over from the one before, or
 //! brings one up. Such a pane is followed as if it had lost its connection,
-//! but its attempts only attach: whoever is starting the agent is the one to
-//! start it.
+//! but its attempts only attach once a daemon has answered for it: whoever is
+//! starting the agent is the one to start it. The same goes for an agent that
+//! runs apart from the daemon, which had ended if the next daemon doesn't have
+//! it. A message the reader sends meanwhile asks for the agent, so the attempt
+//! made for it may start one.
 //!
 //! An attempt that can start nothing is worth making for as long as the
 //! daemon may have the chat, so once its delays are spent it goes on, once a
@@ -42,8 +45,9 @@
 //! computer slept or its device was gone, gives nothing up: once its delays
 //! are spent it keeps asking once a minute, and its pane waits under the
 //! window's banner rather than offering a button. One that may start the
-//! daemon stops after its delays, since a daemon that cannot start would be
-//! started again and again. Either is asked again at once when the daemon
+//! daemon stops after its delays, and all of the window's chats share one start
+//! of it: a daemon that cannot start would otherwise be started again and again
+//! ([`crate::terminal::connect_ready_daemon_for_restore_at`]). Either is asked again at once when the daemon
 //! answers again or the computer wakes. A conversation the daemon answers
 //! for, even to say it no longer hosts it, ends its attempts as before.
 //!
@@ -141,6 +145,9 @@ struct Lost {
     /// refusing the chat, so the daemon becoming responsive again is worth
     /// asking once more.
     gave_up_unresponsive: bool,
+    /// The attempt that is out only asked to join, found no agent, and has a
+    /// message of the reader's waiting for one, so the next restores the chat.
+    restores_next: bool,
     /// Its pane has said that the connection is lost.
     told: bool,
     /// The automatic reconnect whose `Ready(Ok)` arrived while the pane was
@@ -411,6 +418,7 @@ impl Cagents {
             away: false,
             stopped: false,
             gave_up_unresponsive: false,
+            restores_next: false,
             told: false,
             held_quiet: None,
             #[cfg(test)]
@@ -685,6 +693,7 @@ impl Cagents {
         ) {
             return Task::none();
         }
+        crate::terminal::allow_restore_start();
         self.reattach_now(card, now)
     }
 
@@ -779,6 +788,7 @@ impl Cagents {
                 away: false,
                 stopped: false,
                 gave_up_unresponsive: false,
+                restores_next: false,
                 told: false,
                 held_quiet: None,
                 #[cfg(test)]
@@ -897,6 +907,8 @@ impl Cagents {
         let joins = refused.is_some() && !unreached && self.card_never_attached(card);
         let joined_before = matches!(self.cards.get(&card),
             Some(CardRuntime::Chat(runtime)) if self.agent_outlives_daemon(card, &runtime.session));
+        let waited_for = self.reader_waits_for_agent(card);
+        let mut restores = false;
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
         let Some(lost) = reattach.chats.get_mut(&card) else {
@@ -953,11 +965,18 @@ impl Cagents {
             lost.gave_up_unresponsive = false;
             let away = lost.away;
             tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
-            if refused == Some(chat::Recovery::UpdateRecovery) {
+            restores = std::mem::take(&mut lost.restores_next);
+            if restores {
+                // Joining found no agent. The reader's message asks for one,
+                // and this wasn't an attempt to start it.
+                lost.attempts = lost.attempts.saturating_sub(1);
+                lost.step = Step::Waiting(now);
+                tracing::debug!(%card, "a message waits for the chat, so it is restored");
+            } else if refused == Some(chat::Recovery::UpdateRecovery) {
                 // The window asks the daemon when its update restore ends,
                 // and reopens this pane then (see `update_recovery`).
                 reattach.chats.remove(&card);
-            } else if ended && (lost.coming_up || joined_before) {
+            } else if ended && !waited_for && (lost.coming_up || joined_before) {
                 // There is nothing to attach to, so it stays the saved chat
                 // that a message goes on with.
                 reattach.chats.remove(&card);
@@ -983,7 +1002,13 @@ impl Cagents {
                 lost.step = Step::GaveUp { again };
             }
         }
-        self.pump_reattach(now)
+        let next = self.pump_reattach(now);
+        if restores && !self.chat_reconnects_quietly(card) {
+            // Its pane says that it is lost already, so what waits goes with
+            // the attempt just made.
+            self.end_wait_for_return(card);
+        }
+        next
     }
 
     /// Asks at once for each conversation that has come on screen since its
@@ -1103,21 +1128,7 @@ impl Cagents {
             if hidden && attaching >= CONCURRENT {
                 continue;
             }
-            let coming_up = self
-                .chat_ui
-                .reattach
-                .chats
-                .get(&card)
-                .is_some_and(|lost| lost.coming_up);
-            let intent = automatic_intent(
-                // A pane whose device isn't connected starts nothing.
-                self.card_endpoint(card)
-                    .map_or(true, |endpoint| endpoint.is_remote()),
-                coming_up
-                    || self.agent_outlives_daemon(card, &session)
-                    || self.chat_runs_as_open_agent(card, &session),
-                crate::instance::window_restore_policy(),
-            );
+            let intent = self.reattach_intent(card, &session);
             let task = self.start_chat(card, *session, intent, None, false);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
@@ -1154,6 +1165,71 @@ impl Cagents {
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
+    }
+
+    /// What the next attempt asks for `card`'s conversation, which `session`
+    /// describes. One that a message of the reader's waits for may start its
+    /// agent, as sending does to a chat whose agent isn't there.
+    fn reattach_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+        let coming_up = self
+            .chat_ui
+            .reattach
+            .chats
+            .get(&card)
+            .is_some_and(|lost| lost.coming_up);
+        automatic_intent(
+            // A pane whose device isn't connected starts nothing.
+            self.card_endpoint(card)
+                .map_or(true, |endpoint| endpoint.is_remote()),
+            self.chat_runs_as_open_agent(card, session)
+                || ((coming_up || self.agent_outlives_daemon(card, session))
+                    && !self.reader_waits_for_agent(card)),
+            crate::instance::window_restore_policy(),
+        )
+    }
+
+    /// Whether a message of the reader's, or something else they asked of its
+    /// agent, waits for `card`'s conversation to come back.
+    fn reader_waits_for_agent(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.idle_resume.is_some() || runtime.holds_until_connected())
+    }
+
+    /// Whether the attempt `target` only asked to join a conversation whose
+    /// agent isn't there, as `failure` says, while a message sent meanwhile
+    /// waits for it. The next attempt may then start the agent.
+    pub(super) fn join_becomes_restore(
+        &self,
+        target: Target,
+        failure: &chat::StartFailure,
+    ) -> bool {
+        let card = target.card;
+        self.chat_ui
+            .reattach
+            .chats
+            .get(&card)
+            .is_some_and(|lost| lost.attach_only && lost.step == Step::Attaching(target))
+            && (failure.recovery == chat::Recovery::DaemonLost
+                || says_not_running(&failure.message))
+            && self.reader_waits_for_agent(card)
+            && matches!(self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore)
+    }
+
+    /// The attempt after `attempted` restores its conversation, for what waits
+    /// there. See [`Self::join_becomes_restore`].
+    pub(super) fn restore_for_message(&mut self, attempted: Target) {
+        if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&attempted.card) {
+            lost.restores_next = true;
+        }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&attempted.card)
+            && let Some((waits_for, _)) = &mut runtime.idle_resume
+            && *waits_for == Some(attempted)
+        {
+            *waits_for = None;
+        }
     }
 
     /// Whether `card` was connected here to an agent that runs apart from the
@@ -1410,8 +1486,8 @@ fn automatic_intent(
         // over the bridge that never does. An agent the daemon manages runs
         // where its registry says: a provider the window started beside it
         // would not be the agent's, and its pane would stop following it.
-        // Nor may one be started beside a chat the daemon is bringing up, or
-        // where the one that ran before has ended.
+        // Nor may one be started unasked beside a chat the daemon is bringing
+        // up, or where the one that ran before has ended.
         chat::Intent::RestoreExisting
     } else {
         // A window that may only attach to what exists keeps to that.
