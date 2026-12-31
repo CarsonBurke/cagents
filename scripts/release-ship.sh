@@ -553,20 +553,24 @@ choose_shipped() {
 
 # What people will read about SHA before they update, without Markdown's escapes.
 print_shipped_notes() {
-    local notes summary changes
+    local notes summary changes summaries where='on main'
     choose_notes_since
-    notes=$(cut_notes "$1") || exit 1
+    summaries=$(signed_summaries "$1")
+    [[ $summaries == "$MAIN" ]] || where='at that commit'
+    notes=$(cut_notes "$1" "$summaries") || exit 1
     [[ $NOTES_SINCE == none ]] || printf '\nIts notes start after %s, the newest release that everybody is offered.\n' "$NOTES_SINCE"
     if grep -qx '## Every change' <<< "$notes"; then
         summary=$(sed -e '/^## Every change$/,$d' -e 's/\\\([[:punct:]]\)/\1/g' -e 's/^./  &/' <<< "$notes")
         changes=$(sed '1,/^## Every change$/d' <<< "$notes" | grep -c '^- ' || :)
         printf '\nIts notes, over the list of its %s changes:\n\n%s\n\n' "$changes" "$summary"
         [[ $summary == *"#$TAG)"* ]] \
-            || printf 'website/releases.json on main has no summary of %s itself.\n\n' "$TAG"
+            || printf 'website/releases.json %s has no summary of %s itself.\n\n' "$where" "$TAG"
     else
-        printf '\nwebsite/releases.json on main has no summary of %s, so people see only the list of its %s changes.\n\n' \
-            "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
+        printf '\nwebsite/releases.json %s has no summary of %s, so people see only the list of its %s changes.\n\n' \
+            "$where" "$TAG" "$(grep -c '^- ' <<< "$notes" || :)"
     fi
+    [[ $where == 'on main' ]] \
+        || printf 'A summary corrected on main since does not reach these notes: the release workflow of that commit takes its own.\n\n'
 }
 
 # Best-effort cancels queued or running qualification runs on main whose commit
@@ -649,6 +653,18 @@ read_draft() {
     done
 }
 
+# Runs the jobs of the tag's run RUN_ID again. While what it signed is kept, only
+# those that failed: signing again would take the summary main has by then, and
+# a draft made of the first notes is refused with others.
+rerun_release() {
+    local signed
+    local -a only=()
+    signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" -F per_page=100 \
+        | jq -e '[.artifacts[] | select((.name | startswith("signed-release-")) and .expired == false)] | length') || return
+    [[ $signed == 0 ]] || only=(--failed)
+    gh run rerun "$RUN_ID" "${only[@]}" -R "$GITHUB_REPOSITORY" >/dev/null
+}
+
 # Waits for the workflow's signed draft of SHA, whose jobs it runs again once,
 # and publishes it as a nightly, which nobody is offered until its canaries passed.
 ship_draft() {
@@ -658,11 +674,11 @@ ship_draft() {
         || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
     read_draft
     if [[ -n $DRAFT_REASON ]]; then
-        gh run rerun "$RUN_ID" -R "$GITHUB_REPOSITORY" >/dev/null || fail "$DRAFT_REASON"
+        rerun_release || fail "$DRAFT_REASON"
         printf 'Running the release workflow again.\n'
         await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
         read_draft
-        [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
+        [[ -z $DRAFT_REASON ]] || fail "$DRAFT_REASON. If publishing refused a draft of other notes, delete that unpublished draft on GitHub and run ship again. If the fault is in $TAG itself, give it up, and ship releases the next version: scripts/release abandon $VERSION --reason TEXT"
     fi
     step "Signed $TAG and left it as a draft"
     await_draft_rehearsal "$1"

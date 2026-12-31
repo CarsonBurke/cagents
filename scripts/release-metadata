@@ -806,9 +806,13 @@ def source_summary(repository: Path, source: str, version: str, since: str | Non
     name = f"{RELEASES_PATH} at {source}"
     try:
         entries = checked_summaries(git(repository, "cat-file", "blob", f"{source}:{RELEASES_PATH}"), name)
-    except Refused as error:
+    except (Refused, UnicodeDecodeError) as error:
         warning = f"the notes leave out the curated summary of v{version}: {error}"
-        prefix = "::warning::" if os.environ.get("GITHUB_ACTIONS") == "true" else "release-metadata: "
+        prefix = "release-metadata: "
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # A line of its own would be a command to the runner.
+            prefix = "::warning::"
+            warning = warning.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
         print(prefix + warning, file=sys.stderr)
         return ""
     return render_summary(entries, version, since)
@@ -830,11 +834,14 @@ def notes(repository: Path, start: str | None, end: str, version: str | None = N
     lead = source_summary(repository, summaries_at or end, version, since) if version else ""
     if not lead:
         return render_changes(found, NOTES_LIMIT, comparison)
-    if not found:
-        return lead
     heading = f"\n{EVERY_CHANGE}\n\n"
-    body = render_changes(found, NOTES_LIMIT - len((lead + heading).encode()), comparison)
-    return lead + heading + body
+    text = lead
+    if found:
+        text += heading + render_changes(found, NOTES_LIMIT - len((lead + heading).encode()), comparison)
+    # The list of changes takes what the summaries leave, but no summary is cut short.
+    if len(text.encode()) > NOTES_LIMIT:
+        raise Refused(f"the curated summary of v{version} is too long: the notes would exceed {NOTES_LIMIT} bytes")
+    return text
 
 
 def commit_notes(text: str, version: str) -> str:

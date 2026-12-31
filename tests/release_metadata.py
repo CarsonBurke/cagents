@@ -602,6 +602,30 @@ class ReleaseMetadata(unittest.TestCase):
                 self.assertIn(f"\n{prefix}the notes leave out the curated summary of v1.0.1: "
                               "v1.0.1 needs a YYYY-MM-DD date\n", "\n" + result.stderr)
 
+    def test_a_summary_nobody_can_read_or_sign_neither_breaks_the_notes_nor_commands_the_runner(self):
+        repository, git = self.repository()
+        self.commit(git, repository, "Start", "src/main.rs")
+        path = self.curated(repository)
+        for text, warned in ((b'[{"tag": "\xff"}]', "can't decode byte 0xff"),
+                             (json.dumps([{"tag": "v1\n::error::100%"}]).encode(), "v1%0A::error::100%25 is not a stable")):
+            path.write_bytes(text)
+            git("add", "website/releases.json")
+            self.commit(git, repository, "Attach any file to a chat (#3)", "src/attach.rs")
+            result = subprocess.run(
+                ["python3", "-I", str(SCRIPT), "notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1"],
+                text=True, capture_output=True, check=True, env={**os.environ, "GITHUB_ACTIONS": "true"})
+            self.assertIn("- Attach any file to a chat (#3)\n", result.stdout)
+            self.assertIn(warned, result.stderr)
+            self.assertEqual([line for line in result.stderr.splitlines() if line.startswith("::")], result.stderr.splitlines())
+            self.assertEqual(len(result.stderr.splitlines()), 1)
+        # One that leaves no room for the changes is refused before anything is tagged.
+        path.write_text(json.dumps([{"tag": "v1.0.1", "date": "2026-01-02", "headline": "x" * metadata.NOTES_LIMIT, "new": ["One."]}]))
+        git("add", "website/releases.json")
+        self.commit(git, repository, "Search chats (#4)", "src/search.rs")
+        refused = run("notes", "--repository", str(repository), "--to", "HEAD", "--version", "1.0.1", check=False)
+        self.assertEqual((refused.returncode != 0, refused.stdout), (True, ""))
+        self.assertIn("the curated summary of v1.0.1 is too long", refused.stderr)
+
     def test_notes_stay_within_the_limit_the_installed_updater_accepts(self):
         # A short change after a long one that no longer fits is left out too:
         # the list stops where the limit falls, so it has no gaps.

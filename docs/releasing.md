@@ -579,7 +579,8 @@ packages or platforms). Write each item as one short sentence about what a
 person can now do or what no longer goes wrong; leave out internal, test and
 release-tooling changes. The same summary leads the notes
 installed apps show (see [Release notes](#release-notes)). Correcting it needs no
-new build: the release takes it from main, whichever commit is tagged. The site shows a
+new build: the release takes it from main, even for an older commit (one from
+before the release workflow did so has its own signed, which `ship` says). The site shows a
 summary only once its release, or a newer one, is offered to everybody, dated as
 GitHub published the nightly, and offering it rebuilds the site from main, so
 the summary appears with the release. A release without one is listed with its
@@ -610,7 +611,9 @@ the check refuses (which it warns about), they are the commit notes alone.
 `scripts/release cut`, `build`, `ship` and the release workflow all write them
 this way, so the notes that `cut` and `ship` print are the ones that are signed,
 unless main's summary changes in between. Before that, a bundle has the summary of
-its own commit. The release body takes main's summary once more as it is published.
+its own commit. A tag runs its own commit's workflow, so for a commit from before
+the workflow asked main, `ship` and `cut --actions` print the summary in that commit,
+and say so. The release body takes main's summary once more as it is published.
 
 The notes cover what is new to most people: everything since the newest release
 that was offered to everybody when the tag was made. They pass over nightlies,
@@ -1302,8 +1305,9 @@ a qualification runs the other jobs:
   the bundle for the others. That is also the way back if the bundle is older than
   three days, or if **publish** can't use it: delete that run's
   `qualified-release-N` artifact first. If the summary on main changed after a draft
-  was begun, the rerun signs other notes and **publish** refuses that draft: delete
-  the draft on GitHub, and rerun all jobs again.
+  was begun, rerunning all jobs signs other notes and **publish** refuses that draft:
+  delete the draft on GitHub, and rerun the failed jobs. `ship` avoids this: while
+  what the run signed is kept, for a day, it reruns only the jobs that failed.
 
   The release is cut, signed and published locally for 0.2.4, for any change
   of trusted keys or generation, and when no Actions key is configured.

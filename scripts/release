@@ -822,16 +822,24 @@ choose_notes_since() {
     NOTES_SINCE=${NOTES_SINCE:-none}
 }
 
+# The commit whose summaries GitHub signs for a tag of SHA: MAIN, or SHA itself
+# when its own release workflow, which is the one its tag runs, doesn't ask main.
+signed_summaries() {
+    local workflow
+    workflow=$(repository_git show "$1:.github/workflows/release.yml" 2>/dev/null) || :
+    if [[ $workflow == *'--summaries-at refs/remotes/origin/main'* ]]; then echo "$MAIN"; else echo "$1"; fi
+}
+
 # The notes of the commit SHA, released as VERSION, after NOTES_SINCE, with the
-# summaries that MAIN has now, as the release workflow writes them.
+# summaries of the commit SUMMARIES, or those that MAIN has now.
 cut_notes() {
-    local sha=$1 since
+    local sha=$1 summaries=${2:-$MAIN} since
     since=$(awk -v ref="refs/tags/$NOTES_SINCE" '$2 == ref' <<< "$RELEASE_TAGS")
     if [[ -n $since ]]; then
         cut -f1 <<< "$since" | fetch_cut_objects || fail "cannot fetch $NOTES_SINCE from origin"
     fi
     "$ROOT_DIR/scripts/release-metadata" notes --repository "$ROOT_DIR" --version "$VERSION" \
-        --since "$NOTES_SINCE" --to "$sha" --summaries-at "$MAIN" --tags-from-stdin <<< "$since"
+        --since "$NOTES_SINCE" --to "$sha" --summaries-at "$summaries" --tags-from-stdin <<< "$since"
 }
 
 # Whether the tests of each SHA passed on GitHub, as {"verdicts": {SHA: true, false or null}}.
@@ -1108,7 +1116,11 @@ cut_release() {
         unpin_bundle
         tag_commit "$sha"
         printf '\nTagged %s at %s for GitHub Actions to sign. Its notes will be:\n\n' "$TAG" "$sha"
-        cut_notes "$sha" | sed 's/^/  /'
+        local summaries
+        summaries=$(signed_summaries "$sha")
+        cut_notes "$sha" "$summaries" | sed 's/^/  /'
+        [[ $summaries == "$MAIN" ]] \
+            || printf '\nTheir summary is the one in that commit: its release workflow is from before summaries were taken from main.\n'
         if [[ $qualified_selected == false ]] \
             && ! CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY "$ROOT_DIR/scripts/release-actions" complete-bundle "$sha"; then
             printf 'scripts/release publish pushes %s only after that.\n' "$TAG" >&2
