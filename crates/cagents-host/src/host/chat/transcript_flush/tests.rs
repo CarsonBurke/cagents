@@ -29,17 +29,19 @@ fn launch(provider: Provider, home: &Path) -> Launch {
     }
 }
 
-/// When a conversation that changes at each of `changes` is looked at.
+/// When a conversation whose file never appears is looked at for each trigger.
 fn looks(changes: impl IntoIterator<Item = Duration>) -> Vec<Duration> {
     let start = Instant::now();
     let launch = launch(Provider::Claude, Path::new("/project"));
-    let mut conversation = Conversation::new(launch.clone());
+    let mut conversation = Conversation::default();
     let mut changes = changes.into_iter().peekable();
     let mut looks = Vec::new();
+    let mut token = 0u64;
     loop {
         let due = conversation.due.map(|due| due - start);
         if let Some(change) = changes.next_if(|&change| due.is_none_or(|due| change < due)) {
-            conversation.changed(launch.clone(), start + change);
+            token += 1;
+            conversation.keep(Some(launch.clone()), token, start + change);
         } else if let Some(due) = due {
             looks.push(due);
             conversation.looking(start + due);
@@ -74,7 +76,7 @@ fn a_change_soon_after_a_look_waits_for_the_next_and_has_all_its_looks() {
 }
 
 #[test]
-fn a_conversation_that_changes_all_the_time_is_looked_at_every_few_seconds() {
+fn rapid_person_writes_stay_spaced_by_between() {
     let looks = looks((0..600).map(|tenth| ms(tenth * 100)));
     let during: Vec<_> = looks.iter().filter(|look| **look < ms(60_000)).collect();
     assert_eq!(during.len(), 12, "{looks:?}");
@@ -112,21 +114,31 @@ fn a_file_is_flushed_when_it_is_there_and_again_when_it_grew() {
             .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
         let path = home.join(file.replace("PROJECT", &project));
         let launch = launch(provider, &home);
-        assert_eq!(flush(&launch, None).unwrap(), None, "{provider:?}");
+        assert_eq!(
+            flush(&launch, None).unwrap(),
+            FlushOutcome::Missing,
+            "{provider:?}"
+        );
 
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{}\n").unwrap();
-        let first = flush(&launch, None).unwrap().expect("a file to flush");
+        let FlushOutcome::Flushed(first) = flush(&launch, None).unwrap() else {
+            panic!("expected a flush for {provider:?}");
+        };
         assert_eq!((&first.path, first.length), (&path, 3));
         assert_eq!(flushed_lengths(&path), [3]);
 
-        let same = flush(&launch, Some(&first)).unwrap().unwrap();
+        let FlushOutcome::Unchanged(same) = flush(&launch, Some(&first)).unwrap() else {
+            panic!("expected unchanged for {provider:?}");
+        };
         assert_eq!(same, first);
         assert_eq!(flushed_lengths(&path), [3]);
 
         let mut file = OpenOptions::new().append(true).open(&path).unwrap();
         file.write_all(b"{}\n").unwrap();
-        let grown = flush(&launch, Some(&first)).unwrap().unwrap();
+        let FlushOutcome::Flushed(grown) = flush(&launch, Some(&first)).unwrap() else {
+            panic!("expected a flush after growth for {provider:?}");
+        };
         assert_eq!(grown.length, 6);
         assert_eq!(flushed_lengths(&path), [3, 6]);
     }
@@ -151,49 +163,196 @@ fn an_oh_my_pi_conversation_is_found_in_any_folder() {
     std::fs::create_dir(path.with_extension("")).unwrap();
     std::fs::write(&path, "{}\n").unwrap();
     let mut launch = launch(Provider::Omp, &home);
-    let found = flush(&launch, None).unwrap().unwrap();
+    let FlushOutcome::Flushed(found) = flush(&launch, None).unwrap() else {
+        panic!("expected initial flush");
+    };
     assert_eq!(found.path, path);
 
     // `/move` takes it to another folder.
     let moved = named(&format!("{sessions}/--c--"), THREAD);
     std::fs::rename(&path, &moved).unwrap();
-    let found = flush(&launch, Some(&found)).unwrap().unwrap();
+    let FlushOutcome::Flushed(found) = flush(&launch, Some(&found)).unwrap() else {
+        panic!("expected flush after move");
+    };
     assert_eq!(found.path, moved);
 
     // The chat goes on with another conversation, whose file isn't known yet.
     launch.session_id = Some(OTHER.into());
-    let other = flush(&launch, Some(&found)).unwrap().unwrap();
+    let FlushOutcome::Flushed(other) = flush(&launch, Some(&found)).unwrap() else {
+        panic!("expected flush for switched conversation");
+    };
     assert_eq!(other.length, 6);
 
     let own = named("own", OTHER);
     std::fs::write(&own, "{}\n").unwrap();
     launch.recipe.arguments = vec!["--session-dir=own".into()];
-    assert_eq!(flush(&launch, None).unwrap().unwrap().path, own);
+    let FlushOutcome::Flushed(own_found) = flush(&launch, None).unwrap() else {
+        panic!("expected flush for --session-dir");
+    };
+    assert_eq!(own_found.path, own);
     launch.session_id = Some(THREAD.into());
-    assert_eq!(flush(&launch, None).unwrap().unwrap().path, moved);
+    let FlushOutcome::Flushed(moved_found) = flush(&launch, None).unwrap() else {
+        panic!("expected flush for moved session");
+    };
+    assert_eq!(moved_found.path, moved);
 }
 
 #[test]
 fn a_change_never_waits_for_a_thread_that_is_held_up() {
-    let (handle, held) = mpsc::sync_channel(1);
-    let handle = Handle(handle);
+    let (sender, held) = mpsc::sync_channel(1);
+    let handle = Handle {
+        sender,
+        pending: Arc::new(Pending::default()),
+    };
     let launch = launch(Provider::Claude, Path::new("/project"));
-    for _ in 0..3 {
-        handle.changed(TerminalId::new(), launch.clone());
-    }
+    let first = TerminalId::new();
+    let second = TerminalId::new();
+    let third = TerminalId::new();
+    handle.keep(first, Some(launch.clone()));
+    handle.keep(second, Some(launch.clone()));
+    handle.keep(third, Some(launch));
     assert_eq!(held.try_iter().count(), 1);
+    // Dropped sends must not leave their chats stuck in `pending`.
+    assert!(handle.is_pending(first));
+    assert!(!handle.is_pending(second));
+    assert!(!handle.is_pending(third));
 }
 
 #[test]
 fn a_conversation_is_forgotten_long_after_its_last_look() {
     let start = Instant::now();
     let launch = launch(Provider::Claude, Path::new("/project"));
-    let mut conversation = Conversation::new(launch.clone());
-    conversation.changed(launch, start);
+    let mut conversation = Conversation::default();
+    conversation.keep(Some(launch), 1, start);
     assert!(!conversation.is_forgotten(start + 2 * REMEMBERED));
     while let Some(due) = conversation.due {
         conversation.looking(due);
     }
     assert!(!conversation.is_forgotten(start + REMEMBERED));
     assert!(conversation.is_forgotten(start + 2 * REMEMBERED));
+}
+
+#[test]
+fn person_write_flushes_through_looks_window_and_ignores_ongoing_agent_output() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path().canonicalize().unwrap();
+    let project = home
+        .to_str()
+        .unwrap()
+        .replace(|c: char| !c.is_ascii_alphanumeric(), "-");
+    let path = home.join(format!(".claude/projects/{project}/{THREAD}.jsonl"));
+    let launch = launch(Provider::Claude, &home);
+    let chat = TerminalId::new();
+    let start = Instant::now();
+
+    let mut conversation = Conversation::default();
+    // Person starts a brand-new conversation before session_id is assigned.
+    let mut pending_launch = launch.clone();
+    pending_launch.session_id = None;
+    conversation.keep(Some(pending_launch), 1, start);
+    assert!(conversation.due.is_some());
+
+    // Provider creates the conversation file and announces the session ID.
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{\"role\":\"user\",\"text\":\"hi\"}\n").unwrap();
+    conversation.launch_known(launch.clone(), start + ms(100));
+
+    // Drain the 3 bounded LOOKS checks: file is unchanged on looks 2 and 3, so
+    // only 1 actual fsync happens.
+    let mut last_due = start;
+    while let Some(due) = conversation.due {
+        last_due = due;
+        conversation.looking(due);
+        conversation.look(chat);
+    }
+    assert_eq!(flushed_lengths(&path).len(), 1);
+
+    // Agent now appends 20 tool calls/replies and emits launch updates: zero flushes.
+    let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+    for step in 0..20 {
+        writeln!(file, "{{\"role\":\"assistant\",\"step\":{step}}}").unwrap();
+        conversation.launch_known(launch.clone(), last_due + ms(1000 * (step + 1)));
+        assert!(conversation.due.is_none());
+    }
+    assert_eq!(flushed_lengths(&path).len(), 1);
+
+    // Person steers/queues a second prompt while the agent is streaming:
+    // agent writes a line before LOOKS[0], then provider writes the user prompt
+    // before LOOKS[1]. Because a prompt has the full LOOKS window, the steered
+    // user prompt is STILL flushed instead of settling prematurely.
+    let t2 = last_due + ms(30_000);
+    conversation.keep(Some(launch.clone()), 2, t2);
+    writeln!(file, "{{\"role\":\"assistant\",\"tool\":\"mid-turn\"}}").unwrap();
+    let due_0 = conversation.due.expect("LOOKS[0]");
+    conversation.looking(due_0);
+    conversation.look(chat);
+    assert!(
+        conversation.due.is_some(),
+        "must not settle prematurely on an intervening agent write"
+    );
+
+    writeln!(file, "{{\"role\":\"user\",\"text\":\"follow up\"}}").unwrap();
+    let expected_len = std::fs::metadata(&path).unwrap().len();
+    while let Some(due) = conversation.due {
+        conversation.looking(due);
+        conversation.look(chat);
+    }
+    assert_eq!(flushed_lengths(&path).last(), Some(&expected_len));
+    let flushes_after_prompt = flushed_lengths(&path).len();
+
+    // Ongoing tool calls after LOOKS completes trigger zero additional flushes.
+    for step in 0..10 {
+        writeln!(file, "{{\"role\":\"assistant\",\"tool\":{step}}}").unwrap();
+    }
+    assert!(conversation.due.is_none());
+    assert_eq!(flushed_lengths(&path).len(), flushes_after_prompt);
+}
+
+#[test]
+fn autonomous_updates_do_not_enqueue_or_flush() {
+    let (sender, receiver) = mpsc::sync_channel(WAITING);
+    let handle = Handle {
+        sender,
+        pending: Arc::new(Pending::default()),
+    };
+    let chat = TerminalId::new();
+    let launch = launch(Provider::Claude, Path::new("/project"));
+    assert!(!handle.is_pending(chat));
+    for _ in 0..100 {
+        handle.launch_known(chat, launch.clone());
+    }
+    assert_eq!(receiver.try_iter().count(), 0);
+}
+
+#[test]
+fn an_agent_stops_at_the_end_of_its_turn_or_for_the_person() {
+    use crate::agent::ActivityState;
+    let activity = |state| Update::Activity {
+        state,
+        generation: 1,
+        background: None,
+    };
+    assert!(stops(&Update::PromptAvailable, true));
+    // It takes messages into a turn that goes on.
+    assert!(!stops(&Update::PromptAvailable, false));
+    for state in [
+        ActivityState::Waiting,
+        ActivityState::Approval,
+        ActivityState::Question,
+        ActivityState::Plan,
+    ] {
+        assert!(stops(&activity(state), false), "{state:?}");
+    }
+    // It goes on, or has said already that its turn is over.
+    for state in [
+        ActivityState::Unknown,
+        ActivityState::Working,
+        ActivityState::Background,
+        ActivityState::Idle,
+        ActivityState::LeftRunning,
+        ActivityState::Scheduled,
+    ] {
+        assert!(!stops(&activity(state), true), "{state:?}");
+    }
+    assert!(!stops(&Update::ConversationNameChanged, true));
 }

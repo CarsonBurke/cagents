@@ -1072,36 +1072,17 @@ fn an_existing_checkout_offer_takes_the_keyboard_only_where_it_is_seen() {
         drop(pane.review.update(Action::SelectFile(file)));
         drop(pane.review.take_effects());
     });
-    assert!(takes_nothing(opening), "a hidden offer takes nothing");
+    assert_eq!(
+        tests::focused(&app, opening),
+        Some(dismiss),
+        "the header asks over an open file too"
+    );
     let task = app.update(escape());
     deliver(&mut app, task);
-    let card = app.workspace.focused().expect("the pull request pane");
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-        panic!("a pull request pane");
-    };
-    drop(pane.review.update(Action::ShowDescription(7)));
-    drop(pane.review.take_effects());
     assert_eq!(
         asked(pull_request_pane(&app)),
-        Some(Question::UseExistingCheckout),
-        "Escape left it to find above the description"
-    );
-    let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-        panic!("a pull request pane");
-    };
-    pane.file_panel_collapsed = Some(false);
-    assert_eq!(
-        asked(pull_request_pane(&app)),
-        Some(Question::UseExistingCheckout),
-        "and when the files show again"
-    );
-    assert_eq!(
-        tests::focused(
-            &app,
-            Question::UseExistingCheckout.focus(dismiss.clone(), dismiss.clone())
-        ),
-        Some(dismiss),
-        "where it is still answerable"
+        None,
+        "and Escape answers it"
     );
 }
 
@@ -1171,32 +1152,6 @@ fn an_existing_checkout_offer_leaves_a_control_the_person_moved_to() {
         tests::focused(&app, focus(&elsewhere).chain(opening)),
         Some(elsewhere),
         "but not from a control the person moved to"
-    );
-}
-
-/// The review popover hangs from the side panel's header, so Escape leaves
-/// it, and any question it asks, alone while the panel is hidden.
-#[test]
-fn escape_leaves_a_review_popover_hidden_with_its_panel() {
-    let Opened { mut app, _keep, .. } = open(Question::SubmitReview);
-    let card = app.workspace.focused().expect("the pull request pane");
-    let collapse = |app: &mut Cagents, collapsed| {
-        let Some(CardRuntime::PullRequests(pane)) = app.cards.get_mut(&card) else {
-            panic!("a pull request pane");
-        };
-        pane.file_panel_collapsed = Some(collapsed);
-    };
-    collapse(&mut app, true);
-    let task = app.update(escape());
-    deliver(&mut app, task);
-    collapse(&mut app, false);
-    let Some((_, CardRuntime::PullRequests(pane))) = focused_card(&app) else {
-        panic!("a pull request pane");
-    };
-    assert_eq!(
-        pane.review.review_question(),
-        Some(Question::SubmitReview),
-        "the question is still asked when the panel shows again"
     );
 }
 

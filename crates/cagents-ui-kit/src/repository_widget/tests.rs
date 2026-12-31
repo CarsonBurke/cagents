@@ -17482,6 +17482,24 @@ fn toolbar_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
     element_labels(selected_file_toolbar(card, runtime).expect("a selected file has a toolbar"))
 }
 
+/// A tab that names the file leaves the toolbar without it, and one that names
+/// something else, as a pull request's does, doesn't.
+#[test]
+fn a_standalone_toolbar_names_its_file_only_where_the_tab_does_not() {
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    let names = |runtime: &RepositoryRuntime| {
+        toolbar_labels(card, runtime)
+            .iter()
+            .any(|label| label == "notes.txt")
+    };
+    assert!(names(&runtime));
+    runtime.set_standalone(true);
+    assert!(!names(&runtime));
+    runtime.set_named(true);
+    assert!(names(&runtime));
+}
+
 /// The accessible names in `element`, laid out at a desktop pane's size.
 pub(super) fn element_labels<M>(mut element: Element<'_, M>) -> Vec<String> {
     use cosmic::iced::Size;

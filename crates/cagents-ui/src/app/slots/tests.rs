@@ -1688,7 +1688,7 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
     let entries = app.palette_entries();
     let labels: Vec<&str> = entries.iter().map(|(label, _, _)| label.as_str()).collect();
     for expected in [
-        "Choose another pane for this slot\u{2026}",
+        "Choose another pane for this slot",
         "Open in its channel",
         "Remove from workspace",
     ] {
@@ -1698,12 +1698,12 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
         );
     }
 
-    // Executing "Choose another pane for this slot…" from the open command
+    // Executing "Choose another pane for this slot" from the open command
     // palette must transition directly into the slot picker rather than being
     // blocked by the palette's own open state.
     let pick_entry = entries
         .into_iter()
-        .find(|(label, _, _)| label == "Choose another pane for this slot\u{2026}")
+        .find(|(label, _, _)| label == "Choose another pane for this slot")
         .expect("choose-another-pane palette entry")
         .2;
     drop(app.update(Message::Palette(palette_ui::Action::Run(

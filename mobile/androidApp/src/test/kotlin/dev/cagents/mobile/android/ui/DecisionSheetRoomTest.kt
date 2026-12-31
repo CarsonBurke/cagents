@@ -91,6 +91,23 @@ class DecisionSheetRoomTest {
     }
 
     @Test
+    fun expandingInLandscapeLeavesACommandAndAnswersInReach() {
+        for (height in listOf(240, 340)) {
+            val room = expandedRoom(height.dp)
+            // Even a two-line title and a row of decision controls scroll
+            // with the request. Neither takes height from the buttons.
+            assertEquals(Fit.Tight, room.fit)
+            val keep = room.keep(noting = false, crowded = true).value.toInt()
+            val answers = answersRoom(height, header = 0, keep)
+            // At 150% text allow 30dp for the reading hint in the request,
+            // and 38dp for More answers, a divider and padding below it.
+            assertTrue(height - answers - 30 >= 48)
+            assertTrue(answers - 38 - 9 - 24 >= 48)
+        }
+        assertEquals(Fit.Stacked, expandedRoom(700.dp).fit)
+    }
+
+    @Test
     fun aLongHeaderLeavesTheRequestAndItsAnswersTheirShare() {
         for (most in listOf(300, 640, 1000, 2000)) {
             val header = headerRoom(most)

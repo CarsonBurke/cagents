@@ -849,7 +849,7 @@ fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
             crate::ui_controls::focus_ring(
                 widget::button::Style {
                     background: (hovered && !keyboard_focused)
-                        .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
+                        .then(|| iced::Background::Color(design::lift_pressed(theme))),
                     icon_color: Some(if hovered || keyboard_focused {
                         component.on.into()
                     } else {
@@ -1482,6 +1482,13 @@ fn user_bubble<'a>(
 }
 
 const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
+/// How far beneath a message its pill floats.
+const MESSAGE_ACTION_GAP: f32 = 2.0;
+/// How far from a message its pill reaches.
+const MESSAGE_ACTION_REACH: f32 =
+    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE;
+// Beneath an open row's detail, the pill stays within the row's card.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
     + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
@@ -1495,7 +1502,65 @@ pub(super) fn message_actions<'a>(
     place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let floating = widget::container(actions)
+    super::hover::over_under(
+        message,
+        action_pill(actions),
+        pinned,
+        place.into(),
+        MESSAGE_ACTION_GAP,
+    )
+}
+
+/// Where the actions of the reader's own message go: before its bubble, or in
+/// a narrow pane over the blank middle of the "Show more" line of one that
+/// `folds`, and above any other. A step may follow the bubble closely.
+fn prompt_actions(folds: bool) -> super::hover::Place {
+    use super::hover::{Otherwise, Place};
+    Place::Before {
+        foot: step::GAP_S,
+        otherwise: if folds {
+            Otherwise::Corner(step::GAP_M + ROW_CHEVRON_ROOM)
+        } else {
+            // The inspector toggle is above the end of a chat's first message.
+            Otherwise::Above(design::PRIMARY_CONTROL_SIZE + step::GAP_XS)
+        },
+    }
+}
+// Above a message that opens an exchange, the pill stays off what precedes it.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
+
+/// What the chevron at the end of a row takes, with the space around it.
+const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
+
+/// [`message_actions`] for a row of the timeline, which has no room beneath
+/// it: at the end of its first line. The words of a row end before them, and
+/// those of one that `discloses` show in full once it is open, so there they
+/// stand before its chevron, which stays put.
+fn row_actions<'a>(
+    row: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    discloses: bool,
+    pinned: bool,
+) -> Element<'a, Message> {
+    let actions = widget::container(action_pill(actions));
+    if !discloses {
+        let actions = actions.padding(iced::Padding::from([2.0, step::GAP_S]).left(step::GAP_XS));
+        return super::hover::over_end(row, actions, pinned);
+    }
+    super::hover::over_pinned(
+        row,
+        actions
+            .padding(iced::Padding::from([2.0, ROW_CHEVRON_ROOM]).left(0.0))
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(Alignment::End)
+            .align_y(Alignment::Start),
+        pinned,
+    )
+}
+
+fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
+    widget::container(actions)
         .padding(MESSAGE_ACTION_PADDING)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
@@ -1512,8 +1577,7 @@ pub(super) fn message_actions<'a>(
                 },
                 ..Default::default()
             }
-        }));
-    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
+        }))
 }
 
 /// How tall the pinned plan is allowed to grow.
@@ -4505,13 +4569,8 @@ fn reasoning_elapsed(
 /// The providers a draft offers, in the order its picker lists them after
 /// its own.
 /// A provider without native chat is never offered.
-pub(super) const MODEL_FAMILIES: [Provider; 5] = [
-    Provider::Codex,
-    Provider::Claude,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub(super) const MODEL_FAMILIES: [Provider; Provider::MODEL_FAMILY_ORDER.len()] =
+    Provider::MODEL_FAMILY_ORDER;
 
 /// One provider's models, as a draft's picker offers them.
 struct Offer<'a> {
@@ -4524,13 +4583,7 @@ struct Offer<'a> {
 
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "Codex",
-        Provider::Claude => "Claude",
-        Provider::Omp => "Other models",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
+    provider.family_label()
 }
 
 /// Where a conversation runs, as its footer names it.

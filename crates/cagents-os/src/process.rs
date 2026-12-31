@@ -13,6 +13,7 @@ mod output;
 pub use output::DROPPED as OUTPUT_DROPPED;
 /// The lines a program printed, made fit for a person to read.
 pub use output::readable as readable_lines;
+pub use output::without_escapes;
 mod poll;
 pub mod stat;
 #[cfg(target_os = "macos")]

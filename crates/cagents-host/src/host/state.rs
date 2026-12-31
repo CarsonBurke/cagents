@@ -2424,10 +2424,35 @@ pub(crate) struct HostState {
 /// Identifies a provider conversation in a specific account home for tracking
 /// terminal-originated account settings.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct TerminalConversationKey {
+pub(in crate::host) struct TerminalConversationKey {
     provider: crate::agent::Provider,
     session_id: String,
     session_root: Option<PathBuf>,
+}
+
+impl TerminalConversationKey {
+    pub(in crate::host) fn for_launch(launch: &crate::chat::Launch) -> Option<Self> {
+        Some(terminal_conversation_key(
+            launch.provider,
+            launch.session_id.as_deref()?,
+            &launch.recipe,
+        ))
+    }
+
+    /// The provider number is stable on the wire. Frame the variable-length
+    /// fields and keep non-UTF-8 home directories distinct.
+    pub(in crate::host) fn storage_id(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update((self.provider as u32).to_le_bytes());
+        hash.update((self.session_id.len() as u64).to_le_bytes());
+        hash.update(self.session_id.as_bytes());
+        if let Some(root) = &self.session_root {
+            hash.update([1]);
+            hash.update(root.as_os_str().as_encoded_bytes());
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Account/environment provenance of a conversation that ran in a terminal.
@@ -2521,26 +2546,18 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> PathBuf {
     resolved
 }
 
+pub(in crate::host) fn conversation_root_variables(
+    provider: crate::agent::Provider,
+) -> &'static [&'static str] {
+    provider.ambient_root_env_vars()
+}
+
 fn terminal_conversation_root(
     provider: crate::agent::Provider,
     recipe: &crate::model::LaunchRecipe,
 ) -> Option<PathBuf> {
     let mut with_ambient = recipe.clone();
-    let ambient: &[&str] = match provider {
-        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
-        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
-        crate::agent::Provider::Omp => &[
-            "HOME",
-            "PI_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "OMP_PROFILE",
-            "PI_PROFILE",
-            "XDG_DATA_HOME",
-        ],
-        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
-        crate::agent::Provider::Antigravity => &["HOME"],
-    };
-    for &name in ambient {
+    for &name in conversation_root_variables(provider) {
         if !with_ambient.environment.contains_key(name)
             && !with_ambient.unset_environment.contains(name)
             && let Ok(value) = std::env::var(name)
@@ -2947,22 +2964,28 @@ impl HostState {
 
     pub(in crate::host) fn forget_terminal_conversation_origin(
         &mut self,
-        provider: crate::agent::Provider,
-        session_id: &str,
-        recipe: &crate::model::LaunchRecipe,
+        key: &TerminalConversationKey,
     ) {
-        let key = terminal_conversation_key(provider, session_id, recipe);
-        self.terminal_conversation_origins.remove(&key);
+        self.terminal_conversation_origins.remove(key);
     }
 
+    #[cfg(test)]
     pub(in crate::host) fn terminal_conversation_origin(
         &self,
         provider: crate::agent::Provider,
         session_id: &str,
         recipe: &crate::model::LaunchRecipe,
     ) -> Option<TerminalConversationOrigin> {
-        let key = terminal_conversation_key(provider, session_id, recipe);
-        let mut found = self.terminal_conversation_origins.get(&key).cloned();
+        self.terminal_origin_for(&terminal_conversation_key(provider, session_id, recipe))
+    }
+
+    pub(in crate::host) fn terminal_origin_for(
+        &self,
+        key: &TerminalConversationKey,
+    ) -> Option<TerminalConversationOrigin> {
+        let provider = key.provider;
+        let session_id = key.session_id.as_str();
+        let mut found = self.terminal_conversation_origins.get(key).cloned();
         if matches!(found, Some(TerminalConversationOrigin::Exact(_))) {
             return found;
         }
@@ -2975,7 +2998,7 @@ impl HostState {
             };
             if crate::agent::Provider::from_program(&terminal_recipe.program) != Some(provider)
                 || provider.resume_id(&terminal_recipe.arguments) != Some(session_id)
-                || terminal_conversation_key(provider, session_id, &terminal_recipe) != key
+                || terminal_conversation_key(provider, session_id, &terminal_recipe) != *key
             {
                 continue;
             }
@@ -3174,7 +3197,8 @@ impl HostState {
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
                         && !record.handle().provider_parked()
-                        && !record.returning_terminal())
+                        && !record.returning_terminal()
+                        && !super::chat::resumes_ended(&record.handle()))
             })
         {
             return Err(not_found(chat));

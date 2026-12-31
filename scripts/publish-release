@@ -1140,7 +1140,7 @@ BUNDLE_MARKER="<!-- source_commit=$SOURCE_COMMIT release-metadata.json=$BUNDLE_H
 NOTES=$WORK_DIR/release-notes.txt
 PLATFORMS='Windows and macOS builds are not provided.'
 if "$MACOS"; then PLATFORMS='Windows builds are not provided; macOS is below.'; fi
-# The signed notes lead with the summary the tagged source had. The body
+# The signed notes lead with the summary main had when they were signed. The body
 # leads with SUMMARY instead, so it takes only their changes after it.
 if [[ -n $SUMMARY ]]; then
     CHANGES=$("$ROOT_DIR/scripts/release-metadata" commit-notes --metadata "$DIST_DIR/release-metadata.json" \

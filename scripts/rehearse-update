@@ -90,6 +90,9 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        published service asks github.com without curl: through
                        PROXY, whose CERTIFICATES it then trusts (see
                        scripts/prove_update_github.py).
+  feed --https-only DIR PROXY CERTIFICATES
+                       Use the same private proxy for all services, including
+                       rehearsal builds. Leave CAGENTS_UPDATE_FEED unset.
   feed --github [REPO] Allow the private user's curl to reach published
                        GitHub Releases under REPO (default CarsonBurke/cagents)
                        directly, with no file feed override. Refuses other URLs.
@@ -398,7 +401,12 @@ CURL
         printf 'updates now come from https://github.com/%s/releases\n' "$repo"
         return 0
     fi
-    local feed
+    local feed https_only=false
+    if [ "${1:-}" = --https-only ]; then
+        [ "$#" -eq 4 ] || die 'feed --https-only takes a directory, a proxy and its certificates' 2
+        https_only=true
+        shift
+    fi
     feed=$(resolve_path -e "${1:?feed needs a directory}") || die 'feed directory not found' 2
     [ "$#" -eq 1 ] || [ "$#" -eq 3 ] || die 'feed takes a directory, or one with a proxy and its certificates' 2
     [ -d "$feed/latest/download" ] || die "not a release feed (no latest/download): $feed" 2
@@ -426,10 +434,14 @@ CURL
     require_fixture_home 'rehearsal feed' "$root/feed"
     require_fixture_home 'rehearsal curl' "$bin/curl"
     local tmp_feed tmp_curl
-    tmp_feed=$(mktemp "$root/.feed.XXXXXX")
-    printf '%s\n' "$feed" >"$tmp_feed"
-    chmod 600 "$tmp_feed"
-    mv -f -- "$tmp_feed" "$root/feed"
+    if [ "$https_only" = true ]; then
+        rm -f -- "$root/feed"
+    else
+        tmp_feed=$(mktemp "$root/.feed.XXXXXX")
+        printf '%s\n' "$feed" >"$tmp_feed"
+        chmod 600 "$tmp_feed"
+        mv -f -- "$tmp_feed" "$root/feed"
+    fi
     require_fixture_home 'rehearsal web' "$root/web"
     if [ "$#" -eq 3 ]; then
         printf '%s\n' "$2" "$3" >"$root/web"

@@ -82,7 +82,8 @@ const WARMING: Duration = Duration::from_secs(10);
 const ASKING: Duration = Duration::from_secs(2);
 /// How long a daemon may take to let go before it is killed.
 const PARTING: Duration = Duration::from_secs(5);
-/// How long another version may take from its predecessor's end to serving.
+/// How long a new supervisor may take to accept the listener, or another
+/// version from its predecessor's end to serving.
 const STARTING: Duration = Duration::from_secs(10);
 /// How long another version is on trial from when it serves.
 const TRIAL: Duration = Duration::from_secs(60);
@@ -128,6 +129,10 @@ struct Word {
     /// later one when that has changed.
     #[serde(skip_serializing_if = "Option::is_none")]
     serving: Option<Serving>,
+    /// With `serving` when the daemon is about to exit. Its new supervisor
+    /// echoes this once it has the listener and lease.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    restart: bool,
     /// Its start is finished. It serves before that, but one that ends without
     /// having said this couldn't start.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -543,6 +548,25 @@ impl Channel {
         self.pass_on(word, Some(kept))
     }
 
+    /// Only the daemon that starts its own supervisor just before exiting
+    /// needs a receipt. On Darwin an unread message alone cannot keep a
+    /// Unix listener alive. Both ends here run the same program.
+    fn restart(&self, serving: Serving, kept: &Kept) -> io::Result<()> {
+        self.hand_over(
+            Word {
+                serving: Some(serving),
+                restart: true,
+                ..Word::default()
+            },
+            kept,
+        )?;
+        let (reply, _) = self.receive_until(Instant::now() + STARTING)?;
+        if !reply.restart {
+            return Err(invalid("the new supervisor didn't confirm the listener"));
+        }
+        Ok(())
+    }
+
     /// Says `word`, and sends along what belongs to it. This process has the
     /// launch fence no longer than that: a version that doesn't know it by its
     /// name takes it anew.
@@ -618,9 +642,13 @@ impl Channel {
     /// The other end was closed, or can't be understood.
     fn receive(&self) -> io::Result<(Word, Option<Kept>)> {
         crate::descriptor::wait_for_activity(self.0.as_fd(), libc::POLLIN, None)?;
+        self.receive_until(Instant::now() + FRAME_TIMEOUT)
+    }
+
+    fn receive_until(&self, deadline: Instant) -> io::Result<(Word, Option<Kept>)> {
         let (mut word, descriptors) = receive_json_with_fds_until::<Word>(
             &self.0,
-            Instant::now() + FRAME_TIMEOUT,
+            deadline,
             FRAME_LIMIT,
             DESCRIPTOR_LIMIT,
             FrameByteOrder::LittleEndian,
@@ -669,10 +697,7 @@ fn supervise() -> io::Result<()> {
     daemon::seal_inherited_descriptors()?;
     let channel = Channel::from_stdin()?;
     let lock = RuntimePaths::discover().map_err(io::Error::other)?.lock;
-    let (word, kept) = channel.receive()?;
-    let (Some(serving), Some(kept)) = (word.serving, kept) else {
-        return Err(invalid("the daemon didn't say what it serves with"));
-    };
+    let (mut service, serving, kept) = Service::parent(channel)?;
     let mut place = Place {
         kept,
         program: None,
@@ -682,7 +707,6 @@ fn supervise() -> io::Result<()> {
         unselected: serving.unselected,
     };
     let mut deaths = Deaths::default();
-    let mut service = Service::parent(channel)?;
     let mut outcome = match serving.trial {
         Some(before) => {
             // This process is of the version on trial.
@@ -995,7 +1019,13 @@ impl Service {
         })
     }
 
-    fn parent(channel: Channel) -> io::Result<Self> {
+    /// Takes the listener and lease from the daemon that started this
+    /// supervisor before telling it that it can exit.
+    fn parent(channel: Channel) -> io::Result<(Self, Serving, Kept)> {
+        let (word, kept) = channel.receive()?;
+        let (Some(serving), Some(kept)) = (word.serving, kept) else {
+            return Err(invalid("the daemon didn't say what it serves with"));
+        };
         let process = match peer_credentials(&channel.0) {
             Ok(peer) => match PinnedProcess::socket_peer(&channel.0, peer.pid) {
                 Ok(process) => Some(process),
@@ -1014,7 +1044,13 @@ impl Service {
             Err(error) if error.raw_os_error() == Some(libc::ENOTCONN) => None,
             Err(error) => return Err(error),
         };
-        Ok(Self {
+        if word.restart {
+            channel.say(&Word {
+                restart: true,
+                ..Word::default()
+            })?;
+        }
+        let service = Self {
             channel: Some(channel),
             process,
             child: None,
@@ -1024,7 +1060,8 @@ impl Service {
             has_started: false,
             has_selected: false,
             stands_by: false,
-        })
+        };
+        Ok((service, serving, kept))
     }
 
     /// Starts `program`, or the supervisor's own, which waits to be told to go.
@@ -2804,12 +2841,15 @@ fn part(duties: &Duties, kept: &Kept, channel: &Channel) {
 
 /// Has another supervisor start this program again once this process has ended.
 fn start_again(duties: &Duties, kept: &Kept) -> io::Result<()> {
-    let (channel, _) = Channel::supervisor()?;
-    let word = Word {
-        serving: Some(duties.line.serving(&duties.arguments)),
-        ..Word::default()
-    };
-    channel.hand_over(word, kept)
+    let (channel, mut supervisor) = Channel::supervisor()?;
+    let result = channel.restart(duties.line.serving(&duties.arguments), kept);
+    // A child that didn't answer in time must never start later with a
+    // listener left in its inbox. It cannot have started a daemon yet:
+    // this process still holds its end of the channel and hasn't exited.
+    if result.is_err() && supervisor.kill().is_ok() {
+        let _ = supervisor.wait();
+    }
+    result
 }
 
 #[cfg(test)]
@@ -3076,12 +3116,8 @@ mod tests {
     #[test]
     fn trial_health_and_silence_are_preserved_while_returning_to_before() {
         let directory = tempfile::tempdir().unwrap();
-        let socket = directory.path().join("socket");
         let mut place = Place {
-            kept: Kept {
-                listener: UnixListener::bind(&socket).unwrap(),
-                lock: File::create(directory.path().join("lock")).unwrap(),
-            },
+            kept: kept_in(directory.path()),
             program: None,
             arguments: Vec::new(),
             back: None,
@@ -3251,10 +3287,7 @@ mod tests {
     fn a_waiting_client_ends_a_long_pause() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("socket");
-        let kept = Kept {
-            listener: UnixListener::bind(&path).unwrap(),
-            lock: File::create(directory.path().join("lock")).unwrap(),
-        };
+        let kept = kept_in(directory.path());
         let short = Duration::from_millis(30);
         let started = Instant::now();
         kept.await_client(short).unwrap();
@@ -3537,15 +3570,76 @@ mod tests {
         );
     }
 
+    fn kept_in(directory: &Path) -> Kept {
+        Kept {
+            listener: UnixListener::bind(directory.join("socket")).unwrap(),
+            lock: File::create(directory.join("lock")).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_replacement_supervisor_receives_the_listener_before_the_daemon_exits() {
+        let directory = tempfile::tempdir().unwrap();
+        let kept = kept_in(directory.path());
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        let sender = thread::spawn(move || Channel(daemon).restart(Serving::default(), &kept));
+        let (_service, _, received) = Service::parent(Channel(supervisor)).unwrap();
+        sender.join().unwrap().unwrap();
+
+        assert!(received.is_current(&directory.path().join("lock")).unwrap());
+        let _client = UnixStream::connect(directory.path().join("socket")).unwrap();
+        received.listener.set_nonblocking(true).unwrap();
+        let _connection = received.listener.accept().unwrap();
+    }
+
+    #[test]
+    fn a_restart_needs_the_supervisors_receipt() {
+        for reply in [None, Some(Word::default())] {
+            let directory = tempfile::tempdir().unwrap();
+            let kept = kept_in(directory.path());
+            let (daemon, supervisor) = UnixStream::pair().unwrap();
+            let sender = thread::spawn(move || Channel(daemon).restart(Serving::default(), &kept));
+            let supervisor = Channel(supervisor);
+            let (word, received) = supervisor.receive().unwrap();
+            assert!(word.restart && received.is_some());
+            if let Some(reply) = reply {
+                supervisor.say(&reply).unwrap();
+            }
+            drop(supervisor);
+            assert!(sender.join().unwrap().is_err());
+        }
+    }
+
+    #[test]
+    fn a_supervisor_never_confirms_a_restart_without_the_listener() {
+        let (daemon, supervisor) = UnixStream::pair().unwrap();
+        let daemon = Channel(daemon);
+        daemon
+            .say(&Word {
+                serving: Some(Serving::default()),
+                restart: true,
+                ..Word::default()
+            })
+            .unwrap();
+        assert!(Service::parent(Channel(supervisor)).is_err());
+        assert!(daemon.receive().is_err());
+    }
+
     #[test]
     fn inherited_channel_accepts_a_peer_that_already_closed() {
+        let directory = tempfile::tempdir().unwrap();
+        let kept = kept_in(directory.path());
         let (ours, theirs) = UnixStream::pair().unwrap();
-        drop(theirs);
+        // Ordinary supervision, including older peers, needs no receipt.
+        let word = Word {
+            serving: Some(Serving::default()),
+            ..Word::default()
+        };
+        Channel(theirs).hand_over(word, &kept).unwrap();
         Channel::verify_connected(&ours).unwrap();
-        let service = Service::parent(Channel(ours)).unwrap();
+        let (service, _, _) = Service::parent(Channel(ours)).unwrap();
         assert!(service.channel.is_some());
 
-        let directory = tempfile::tempdir().unwrap();
         let listener = UnixListener::bind(directory.path().join("unconnected.sock")).unwrap();
         let as_stream = UnixStream::from(OwnedFd::from(listener));
         assert!(Channel::verify_connected(&as_stream).is_err());

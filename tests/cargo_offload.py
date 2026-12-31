@@ -11,12 +11,14 @@ import ast
 import base64
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import marshal
 import os
 import pwd
 import resource
+import runpy
 import select
 from pathlib import Path
 import shlex
@@ -1820,6 +1822,21 @@ fn bounded_allocation() {
                     for line in log.read_text().splitlines() if "cargo-offload" in line]
         return sum(1 for request in requests if request[:1] == ["lease"])
 
+    def test_a_caller_hears_that_its_place_is_kept_when_it_did_not_compile(self):
+        main = self.crate / "src/main.rs"
+        works = main.read_text()
+        kept = "this failed before any test ran, so this checkout's next build within 15 minutes takes its place"
+        main.write_text("fn main() { missing(); }\n")
+        for command in (["check"], ["exec", "--hold", "cargo", "check"]):
+            result = self.gate_run(*command, env=self.remote_env())
+            self.assertEqual(result.returncode, 101, result.stderr)
+            self.assertIn(kept, result.stderr)
+        self.assertIn("if that one fails too, its place is given up", result.stderr)
+        main.write_text(works + "#[test]\nfn fails() { panic!() }\n")
+        result = self.gate_run("test", "--bin", "probe", env=self.remote_env())
+        self.assertEqual(result.returncode, 101, result.stderr)
+        self.assertNotIn(kept, result.stderr)
+
     def test_a_held_exec_builds_all_its_cargo_commands_in_one_lease(self):
         log = self.root / "requests"
         env = self.remote_env() | {"STAND_IN_LOG": str(log)}
@@ -1880,6 +1897,36 @@ fn bounded_allocation() {
                 self.assertEqual(build.wait(timeout=120), 0, said)
                 grants = (slot.parent / "leases.log").read_text().splitlines()
                 self.assertEqual(json.loads(grants[-1])["returned"], sign > 4)
+
+    def test_a_build_that_can_wait_says_so_and_who_is_ahead_now(self):
+        script = self.gate.parent / "cargo-offload"
+        source = script.read_text()
+        script.write_text(source.replace("LINE_TOLD = 5 * 60\n", "LINE_TOLD = 0.5\n"))
+        self.assertNotEqual(script.read_text(), source)
+        base = self.host_home / ".cache/cagents-offload/crate"
+        slot = base / "slot-0"
+        slot.mkdir(parents=True)
+        env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_SLOTS": "1", "CAGENTS_BUILD_IDLE": "queued"}
+        place = RemoteRun.places(self)
+        with open(slot / "lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            first, later = place(base, "first"), place(base, "later")
+            first.enter()
+            build = self.scope.popen([str(self.gate), "check"], cwd=self.crate, env=env,
+                                     stderr=subprocess.PIPE, text=True)
+            waiting = offload.Lines(build.stderr)
+            def said(*words):
+                while (line := waiting.next(HANG_GUARD)) is not None:
+                    if all(word in line for word in words):
+                        return
+                self.fail(f"the build ended before it said {words}")
+            said("behind 1 other build;", "CAGENTS_BUILD_IDLE=queued", "2 hours")
+            first.step_out()
+            said("still waiting", "next in line")
+            later.enter()
+            said("still waiting", "behind 1 other build")
+            later.step_out()
+        self.assertEqual(build.wait(timeout=120), 0)
 
     def test_a_lost_connection_repeats_only_what_compiles_and_gave_no_output(self):
         # An ssh whose connections of the moment are lost once `drop` is there.
@@ -3198,11 +3245,11 @@ class RemoteRun(unittest.TestCase):
 
     def lease(self, base, *, slots=2, build="", slot_disk=0, floor=0, budget="", compiles="",
               tree=None, kind="", alongside=None, prelude="", place="key", limit=3600, train=False,
-              workspaces=0):
+              yields=False, workspaces=0):
         encoded = "" if tree is None else base64.b64encode(zlib.compress(json.dumps(tree).encode())).decode()
         lease = self.agent(
             self.scope, "lease", base, str(slots), "key", str(floor), "", build, str(budget), kind,
-            compiles, encoded, place, str(limit), "train" if train else "", str(workspaces),
+            compiles, encoded, place, str(limit), "train" if train else "yields" if yields else "", str(workspaces),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, prelude=prelude,
             env={"CAGENTS_OFFLOAD_SLOT_DISK_BYTES": str(slot_disk)}
             | ({} if alongside is None else {"CAGENTS_OFFLOAD_TRIM_ALONGSIDE_BYTES": str(alongside)}))
@@ -3820,7 +3867,7 @@ class RemoteRun(unittest.TestCase):
         lock = self.hold(base, 0)
         waiting = []
         for ahead, checkout in enumerate(checkouts):
-            lease, lines = self.lease(base, slots=1, place=checkout)
+            lease, lines = self.lease(base, slots=1, place=checkout, kind="check:1")
             self.assertEqual(lines.next(HANG_GUARD), f"wait line {ahead}" if ahead else "wait")
             waiting.append((lease, lines))
         return lock, waiting
@@ -3880,6 +3927,80 @@ class RemoteRun(unittest.TestCase):
                             builds[after][1].next(1)
                     self.leave(builds[name][0])
                 self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def fail_build(self, lease, lines, *events):
+        """Ends a granted lease as a build that failed does, once its commands
+        recorded `events`. What the lease says to it."""
+        slot = json.loads(lines.next(HANG_GUARD).removeprefix("slot "))
+        journal = Path(slot["path"], f"lease-phases-{slot['generation']}.jsonl")
+        with open(journal, "a") as file:
+            file.writelines(json.dumps(event) + "\n" for event in events)
+        os.write(lease.stdin.fileno(), offload.LEASE_FAILED)
+        self.lose(lease)
+        return lines.next(HANG_GUARD)
+
+    def test_a_build_that_does_not_compile_leaves_its_place_but_not_forever(self):
+        with self.slots() as base:
+            lock, [broken, following] = self.in_line(base, "broken", "other")
+            lock.close()
+            for more in (1, 0):
+                self.assertEqual(self.fail_build(*broken, ("status", 101)), f"kept {more}")
+                self.assert_granted(following[1])
+                # Before it is back, others come. The first is at the head of
+                # the line, which it keeps.
+                head = self.lease(base, slots=1, place="head")
+                self.assertEqual(head[1].next(HANG_GUARD), "wait")
+                passed = self.lease(base, slots=1, place="passed")
+                self.assertEqual(passed[1].next(HANG_GUARD), "wait line 1")
+                broken = self.lease(base, slots=1, place="broken", kind="check:1")
+                self.assertEqual(broken[1].next(HANG_GUARD), "wait")
+                self.leave(following[0])
+                self.assert_granted(head[1])
+                self.leave(head[0])
+                following = passed
+            self.assertIsNone(self.fail_build(*broken, ("status", 101)))
+            self.assert_granted(following[1])
+            self.leave(following[0])
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_only_a_build_that_failed_before_its_tests_leaves_its_place(self):
+        ran = ("run_started_ns", 5), ("run_finished_ns", 9)
+        for kind, events, kept in (
+                ("test:1:run", [("status", 101)], True),
+                ("hold:cargo-lane", [("status", 0)], True),  # its warnings failed it
+                ("hold:test-lib", [("status", 0), *ran, ("status", 101)], False),
+                ("test:1:run", [*ran, ("status", 101)], False),
+                ("hold:sh", [], False),  # no Cargo command ran
+                ("run:1", [("status", 101)], False)):  # not known what ran
+            with self.subTest(kind=kind, events=events), self.slots() as base:
+                self.assertEqual(self.fail_build(*self.lease(base, kind=kind), *events), "kept 1" if kept else None)
+
+    def test_a_place_counts_the_failures_that_older_gates_pass_over(self):
+        older = runpy.run_path(str(ROOT / "tests/fixtures/cargo-offload-place-90.py"))["Place"]
+        place = self.places()
+        with self.slots() as base:
+            for yields in (False, True):
+                first = place(base, "same", yields=yields)
+                first.enter()
+                first.hold()
+                self.assertTrue(first.fail())
+                # A stop between two failures doesn't start the count anew.
+                again = place(base, "same", yields=yields)
+                again.enter()
+                self.assertEqual((again.since, again.failures), (first.since, 1))
+                again.leave()
+                again = place(base, "same", yields=yields)
+                again.enter()
+                again.hold()
+                self.assertTrue(again.fail())
+                back = older(base, "same")
+                back.enter()
+                self.assertTrue(back.returned)
+                back.leave()
+                last = place(base, "same")
+                last.enter()
+                last.step_out()
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
 
     def test_a_lost_builds_place_is_found_before_its_lease_learns_of_the_loss(self):
         place = self.places()
@@ -3994,13 +4115,168 @@ class RemoteRun(unittest.TestCase):
             for one in (long, short, train):
                 one.step_out()
 
+    def test_a_build_that_can_wait_lets_the_others_in_line_go_first(self):
+        with self.slots() as base:
+            lock, [first] = self.in_line(base, "first")
+            patient, patient_lines = self.lease(base, slots=1, place="patient", yields=True)
+            self.assertEqual(patient_lines.next(HANG_GUARD), "wait line 1")
+            # An older gate's build says nothing of how it stands.
+            later, later_lines = self.lease(base, slots=1, place="later")
+            self.assertEqual(later_lines.next(HANG_GUARD), "wait line 1")
+            lock.close()
+            self.assert_granted(first[1])
+            self.leave(first[0])
+            self.assert_granted(later_lines)
+            with self.assertRaises(TimeoutError):
+                patient_lines.next(1)
+            self.leave(later)
+            self.assert_granted(patient_lines)
+            self.leave(patient)
+            grants = [json.loads(line) for line in Path(base, "leases.log").read_text().splitlines()]
+            self.assertEqual([grant["yields"] for grant in grants], [False, False, True])
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_build_that_can_wait_steps_back_from_the_head_of_the_line(self):
+        with self.slots() as base:
+            lock = self.hold(base, 0)
+            patient, patient_lines = self.lease(base, slots=1, place="patient", yields=True)
+            self.assertEqual(patient_lines.next(HANG_GUARD), "wait")
+            later, later_lines = self.lease(base, slots=1, place="later")
+            # It may find the head still holding the queue.
+            wait_until(lambda: self.head(base) == "later")
+            lock.close()
+            while (line := later_lines.next(HANG_GUARD)).startswith("wait"):
+                pass
+            self.assertTrue(line.startswith("slot "))
+            with self.assertRaises(TimeoutError):
+                patient_lines.next(1)
+            self.leave(later)
+            self.assert_granted(patient_lines)
+            self.leave(patient)
+
+    def head(self, base):
+        """Which of the two checkouts above is first in line."""
+        waiting = sorted((since, os.path.basename(path)) for path, since, live
+                         in self.places()(base, "").places() if live)
+        names = {hashlib.sha256(name.encode()).hexdigest()[:24]: name for name in ("patient", "later")}
+        return names[waiting[0][1][:24]] if waiting else None
+
+    def test_a_build_that_can_wait_gives_way_only_so_long(self):
+        place = self.places()
+        with self.slots() as base:
+            patient = place(base, "patient", yields=True)
+            patient.enter()
+            within, after = place(base, "within"), place(base, "after")
+            within.since = patient.since - 60 * 10**9
+            after.since = patient.since + 60 * 10**9
+            for one in (within, after):
+                one.enter()
+            self.assertAlmostEqual(patient.since / 1e9, time.time() + offload.GIVES_WAY, delta=HANG_GUARD)
+            self.assertEqual([path for _, path in patient.ahead()], [within.path])
+            self.assertEqual([path for _, path in after.ahead()], [within.path, patient.path])
+            for one in (patient, within, after):
+                one.step_out()
+
+    def test_a_build_that_can_wait_or_runs_in_the_background_gives_way(self):
+        for idle, train, standing in ((None, False, ""), ("0", False, ""), ("queued", False, "yields"),
+                                      ("1", False, "yields"), ("queued", True, "train")):
+            with self.subTest(idle=idle, train=train):
+                environment = {} if idle is None else {"CAGENTS_BUILD_IDLE": idle}
+                build = SimpleNamespace(environment=environment, in_train=lambda top, train=train: train)
+                self.assertEqual(offload.Offload.standing(build, "/checkout"), standing)
+
+    def test_builds_of_older_gates_and_ones_that_can_wait_share_a_line(self):
+        older = runpy.run_path(str(ROOT / "tests/fixtures/cargo-offload-place-90.py"))["Place"]
+        place = self.places()
+        def order(base):
+            """The line as each gate's builds see it."""
+            seen = [[os.path.basename(path) for _, path in
+                     sorted((since, path) for path, since, waiting in kind(base, "").places() if waiting)]
+                    for kind in (older, place)]
+            self.assertEqual(*seen)
+            return seen[0]
+        def name(one):
+            return os.path.basename(one.path)
+        with self.slots() as base:
+            before, patient, after = older(base, "before"), place(base, "patient", yields=True), older(base, "after")
+            train, new = older(base, "train", offload.TRAIN_LEAD), place(base, "new")
+            for one in (before, patient, after, train, new):
+                one.enter()
+            self.assertEqual(order(base), [name(one) for one in (train, before, after, new, patient)])
+            # The older gate's build waits for none that can wait.
+            for one in (train, before):
+                one.step_out()
+            after.wait(lambda ahead: self.fail(f"{ahead} ahead"))
+            # Each gate's build takes over the place the other's left.
+            for left, back in ((after, place(base, "after")), (new, older(base, "new"))):
+                left.leave()
+                back.enter()
+                self.assertEqual((back.returned, back.since), (True, left.since))
+                back.step_out()
+            # An older gate doesn't know when one that can wait came, so its
+            # build gets in line as one that comes now.
+            patient.leave()
+            back = older(base, "patient")
+            back.enter()
+            self.assertTrue(back.returned)
+            self.assertAlmostEqual(back.since / 1e9, time.time(), delta=HANG_GUARD)
+            back.step_out()
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_place_goes_by_when_it_was_taken_whether_or_not_the_build_can_wait(self):
+        place = self.places()
+        gives_way = offload.GIVES_WAY * 10**9
+        with self.slots() as base:
+            for before, now in ((True, True), (True, False), (False, True)):
+                for end in ("leave", "lost"):
+                    with self.subTest(before=before, now=now, end=end):
+                        first = place(base, "same", yields=before)
+                        first.enter()
+                        if end == "lost":
+                            first.hold()
+                        else:
+                            first.leave()
+                        again = place(base, "same", yields=now)
+                        again.enter(first.since if end == "lost" else None)
+                        self.assertTrue(again.returned)
+                        self.assertEqual(again.since - now * gives_way, first.since - before * gives_way)
+                        again.step_out()
+            self.assertEqual(os.listdir(Path(base, "waiting")), [".lock"])
+
+    def test_a_waiting_build_hears_how_many_are_ahead_of_it_now(self):
+        often = offload.REMOTE_AGENT.replace(f"GIVES_WAY, LINE_TOLD = {offload.GIVES_WAY}, {offload.LINE_TOLD}\n",
+                                             f"GIVES_WAY, LINE_TOLD = {offload.GIVES_WAY}, 0.2\n")
+        self.assertNotEqual(often, offload.REMOTE_AGENT)
+        with self.slots() as base:
+            lock, [first, second, third] = self.in_line(base, "first", "second", "third")
+            with patch.object(offload, "REMOTE_AGENT", often):
+                last, lines = self.lease(base, slots=1, place="last")
+                self.assertEqual(lines.next(HANG_GUARD), "wait line 3")
+                # Not the one just before it, whose end it waits for.
+                self.leave(second[0])
+                self.assertEqual(lines.next(HANG_GUARD), "wait line 2")
+                with self.assertRaises(TimeoutError):
+                    lines.next(1)
+                self.leave(first[0])
+                self.leave(third[0])
+                while (line := lines.next(HANG_GUARD)) != "wait line 0":
+                    # A lease that ends may still have the end of the line.
+                    self.assertIn(line, ("wait", "wait line 1"))
+                lock.close()
+                self.assert_granted(lines)
+                with self.assertRaises(TimeoutError):
+                    lines.next(1)
+                self.leave(last)
+
     def places(self):
         """The agent's Place."""
         agent = {"__name__": "agent"}
         source = offload.REMOTE_AGENT
         source = source[source.index("class Place:"):source.index("def repair_incremental(")]
-        exec("import contextlib, fcntl, hashlib, os, time\n"
-             f"PLACE_KEPT, CALLER_SILENCE = {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n" + source, agent)
+        exec("import contextlib, fcntl, hashlib, os, re, time\n"
+             f"PLACE_KEPT, CALLER_SILENCE = {offload.PLACE_KEPT}, {offload.CALLER_SILENCE}\n"
+             f"FAILURES_FORGIVEN = {offload.FAILURES_FORGIVEN}\n"
+             f"GIVES_WAY = {offload.GIVES_WAY}\n" + source, agent)
         return agent["Place"]
 
     def test_a_place_outlasts_a_wait_outside_the_line(self):

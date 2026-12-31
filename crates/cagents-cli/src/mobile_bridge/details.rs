@@ -577,7 +577,7 @@ pub fn upload(
     files: Vec<chat::Attachment>,
     mode: api::SendMode,
 ) -> Result<chat::Command, api::Error> {
-    if (snapshot.exited && !translate::parked(snapshot)) || snapshot.read_only_reason.is_some() {
+    if (snapshot.exited && !translate::resumable(snapshot)) || snapshot.read_only_reason.is_some() {
         return Err(error(api::ErrorCode::NotAllowed, "This chat is read-only."));
     }
     if !snapshot.capabilities.attachments {

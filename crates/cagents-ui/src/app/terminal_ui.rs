@@ -168,7 +168,7 @@ mod tests {
                 ("Paste", true),
                 ("Select all", true),
                 ("Clear scrollback", true),
-                ("Find…", true),
+                ("Find", true),
                 ("Open link", true),
                 ("Copy link", true),
             ]
@@ -1601,7 +1601,7 @@ pub(super) fn terminal_menu_view(
         command("Paste", Action::PasteClipboard(card)),
         command("Select all", Action::SelectAll(card)),
         command("Clear scrollback", Action::Clear(card)),
-        command("Find…", Action::Open(card)),
+        command("Find", Action::Open(card)),
     ];
     if let Some(link) = &context.link {
         items.push(menu_divider());

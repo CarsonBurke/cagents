@@ -4117,7 +4117,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (mut state, existing) = editing(Some("luna"), Some("high"));
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "luna", "Another model…"]);
+    assert_eq!(offered, ["Default", "luna", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("luna", false));
     let effort = Outline::of(&state, 900.0, 2400.0);
     assert!(effort.says("Reasoning effort"));
@@ -4129,7 +4129,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (offered, chosen, typed) = model_row(&state);
     assert_eq!(
         offered,
-        ["Default", "LUNA", "SOL", "PLAIN", "Another model…"]
+        ["Default", "LUNA", "SOL", "PLAIN", "Another model"]
     );
     assert_eq!((chosen.as_str(), typed), ("LUNA", false));
     let draft = state.draft.as_ref().unwrap();
@@ -4138,13 +4138,13 @@ fn the_model_is_a_select_before_its_list_is_known() {
 
     state.update(Action::Model(ModelChoice::Custom));
     let (_, chosen, typed) = model_row(&state);
-    assert_eq!((chosen.as_str(), typed), ("Another model…", true));
+    assert_eq!((chosen.as_str(), typed), ("Another model", true));
 
     // One on the default has only that and a typed one until then.
     let (mut state, _) = editing(None, None);
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "Another model…"]);
+    assert_eq!(offered, ["Default", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("Default", false));
 }
 
@@ -10730,7 +10730,7 @@ fn an_automations_menu_holds_what_is_done_now_and_then() {
             .iter()
             .any(|(button, _)| button == name)
     };
-    assert!(named(&state, "More actions") && !named(&state, "Remove…"));
+    assert!(named(&state, "More actions") && !named(&state, "Remove"));
     assert!(matches!(
         state.update(Action::Menu(true)),
         Some(Effect::EnterMenu(_))

@@ -1835,6 +1835,7 @@ impl Cagents {
             })
             .find_map(|(_, runtime)| runtime.restart_blocker())
             .or_else(|| self.parked_chat_restart_blocker())
+            .or_else(pull_request_review::issues::restart_blocker)
     }
 
     pub(super) fn begin_dirty_close(

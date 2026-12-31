@@ -49,8 +49,8 @@ fn folders(root: &Root) -> impl Iterator<Item = PathBuf> {
         Provider::Claude => &["projects"],
         Provider::Codex => &["sessions", "archived_sessions"],
         Provider::Omp => &["sessions"],
-        // They keep no transcript with figures in it.
-        Provider::Antigravity | Provider::Muse => &[],
+        // ACP providers keep no transcript with figures in it.
+        _ => &[],
     };
     names.iter().map(move |name| {
         let folder = root.path.join(name);

@@ -30,6 +30,8 @@ pub enum Action {
         resolved: bool,
     },
     ToggleThread(String),
+    /// Goes to a discussion where it is in the changes.
+    ShowThread(String),
     Composer(text_editor::Action),
     Preview,
     Cancel,
@@ -345,7 +347,9 @@ const UNREAD: &str =
 const UNSAVED: &str = "Your review draft couldn't be saved. The reason and Retry saving draft are at the top of the pull request's page.";
 const SAVING: &str = "Your review draft is still being saved. Try again in a moment.";
 const EARLY: &str = "What you wrote on a pull request before it loaded isn't saved. Open that pull request again, then send it or clear it.";
-const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
+const CHECKING_OUT: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout at the top of its page.";
+/// [`CHECKING_OUT`] where the review is in a panel, over its files.
+const CHECKING_OUT_IN_PANEL: &str = "This pull request is still being checked out. Try again once it's done, or press Cancel checkout above the review's files. If they're hidden, press Show review files first.";
 
 /// The discussion of a review that is opening, asked for beside the review
 /// itself, which says who reads it and which lines it is on.
@@ -362,7 +366,7 @@ pub(super) struct DiscussionState {
     /// asked for.
     ahead_of: Option<String>,
     revision: u64,
-    conversation: Option<Arc<PullRequestConversation>>,
+    pub(super) conversation: Option<Arc<PullRequestConversation>>,
     /// The account `conversation` was read as. Another one's pending comments
     /// aren't in it.
     read_as: Option<String>,
@@ -982,7 +986,15 @@ impl State {
 
     pub(super) fn block_discussion_navigation(&mut self) -> bool {
         if self.existing_checkout.busy() {
-            self.notice = Some(CHECKING_OUT.into());
+            let paged = self.description.is_some();
+            self.notice = Some(
+                if paged {
+                    CHECKING_OUT
+                } else {
+                    CHECKING_OUT_IN_PANEL
+                }
+                .into(),
+            );
             return true;
         }
         let message = if self.discussion.busy {
@@ -1121,6 +1133,138 @@ impl State {
     fn thread(&self, id: &str) -> Option<&PullRequestReviewThread> {
         let conversation = self.discussion.conversation.as_ref()?;
         conversation.threads.iter().find(|thread| thread.id == id)
+    }
+
+    pub(super) fn review_threads(&self) -> &[PullRequestReviewThread] {
+        self.discussion
+            .conversation
+            .as_ref()
+            .map_or(&[], |conversation| &conversation.threads)
+    }
+
+    pub(super) fn review_thread(&self, index: usize) -> Option<&PullRequestReviewThread> {
+        self.review_threads().get(index)
+    }
+
+    /// Goes to the discussion `id` where it is in the changes, or on GitHub if
+    /// its file isn't changed any more.
+    fn show_thread(&mut self, id: &str) {
+        let Some(thread) = self.thread(id) else {
+            return;
+        };
+        let place = thread_place(thread);
+        let url = thread.comments.first().map(|comment| comment.url.clone());
+        let path = RepoPath::parse(&thread.path)
+            .ok()
+            .filter(|_| self.lists(&thread.path));
+        let Some(path) = path else {
+            self.effects.extend(url.map(Effect::OpenUrl));
+            return;
+        };
+        // A resolved one is folded there.
+        self.discussion.expanded.insert(id.to_owned());
+        self.step_to_file(path);
+        self.effects.push(match place {
+            Destination::Line(Anchor { side, line, .. }) => u32::try_from(line)
+                .map_or(Effect::RevealFileDiscussion, |line| {
+                    Effect::RevealLineDiscussion { side, line }
+                }),
+            _ => Effect::RevealFileDiscussion,
+        });
+    }
+
+    /// A discussion of the changes among what was said of the pull request:
+    /// where it is, which leads there, and what it says unless it is resolved.
+    pub(super) fn thread_among_what_was_said<'a>(
+        &'a self,
+        thread: &'a PullRequestReviewThread,
+    ) -> Element<'a, super::Action> {
+        let published = || (thread.comments.iter()).filter(|comment| !comment.is_pending());
+        let place = match thread.line.filter(|_| !thread.outdated) {
+            Some(line) => format!("{}:{line}", thread.path),
+            None => thread.path.clone(),
+        };
+        let state = match (thread.resolved, thread.outdated) {
+            (true, _) => {
+                let count = comment_count(published().count() as u64);
+                Some(format!("Resolved · {count}"))
+            }
+            (false, true) => Some("Outdated".to_owned()),
+            (false, false) => None,
+        };
+        let leads = widget::button::custom(
+            crate::ui_controls::FadeText::caption(place.clone())
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
+        )
+        .class(crate::sidebar::sidebar_button_style(false))
+        .name(if self.lists(&thread.path) {
+            format!("Show the discussion of {place} in the changes")
+        } else {
+            format!("Open the discussion of {place} on GitHub")
+        })
+        .padding(0)
+        .on_press(Action::ShowThread(thread.id.clone()));
+        let head = widget::row::with_capacity(2)
+            .push(widget::container(leads).width(Length::Fill))
+            .push_maybe(state.map(design::caption))
+            .spacing(space::S)
+            .align_y(Alignment::Center);
+        let mut card = widget::column::with_capacity(1 + thread.comments.len())
+            .push(head)
+            .spacing(space::S)
+            .width(Length::Fill);
+        for comment in published().filter(|_| !thread.resolved) {
+            let by =
+                (comment.author.as_ref()).map_or("Deleted account", |author| author.login.as_str());
+            let who = widget::row::with_capacity(2)
+                .push(design::heading(by).width(Length::Fill))
+                .push_maybe(comment.created_at.parse().ok().map(|at| {
+                    crate::ui_controls::time_caption(&crate::ui_controls::Calendar::now(), at)
+                }))
+                .spacing(space::S)
+                .align_y(Alignment::Center);
+            card = card.push(
+                widget::column::with_capacity(2)
+                    .push(who)
+                    .push(self.comment_text(comment))
+                    .spacing(space::XS),
+            );
+        }
+        if thread.truncated && !thread.resolved {
+            card = card.push(design::caption("More comments are available on GitHub."));
+        }
+        let card: Element<'a, Action> = widget::container(card)
+            .padding(space::S)
+            .width(Length::Fill)
+            .class(design::surface(
+                Some(design::raised),
+                [design::RADIUS_M; 4],
+                false,
+            ))
+            .into();
+        widget::container(card.map(|action| self.review_action(action)))
+            .padding(Padding::ZERO.left(super::activity::GUTTER))
+            .into()
+    }
+
+    /// What `comment` on the changes says.
+    fn comment_text<'a>(
+        &'a self,
+        comment: &'a crate::github::PullRequestComment,
+    ) -> Element<'a, Action> {
+        let items = (comment.id.as_ref()).and_then(|id| self.discussion.markdown.get(id));
+        match items {
+            Some(items) => {
+                let theme = cosmic::theme::active();
+                crate::code_fence::view(
+                    items,
+                    design::markdown_settings(&theme, design::text_body()),
+                    &self.discussion.fences,
+                )
+                .map(|uri| Action::OpenLink(uri.to_string()))
+            }
+            None => design::body(&comment.body).into(),
+        }
     }
 
     /// The line or file `composer` is on.
@@ -1443,6 +1587,7 @@ impl State {
                             (self.context.as_ref()).map(|context| context.viewer.clone())
                         });
                         self.discussion.conversation = Some(conversation);
+                        self.place_threads();
                         let changed = (self.discussion.composer.as_ref())
                             .filter(|composer| composer.outdated)
                             .and_then(|composer| match &composer.destination {
@@ -1499,6 +1644,7 @@ impl State {
                 self.discussion.busy = false;
                 self.discussion.confirmation = None;
                 let applied = outcome == Outcome::Applied;
+                let commented = applied && self.discussion.sent == Some(cache::Sent::Comment);
                 // A comment that wasn't posted is still there to be written.
                 let returns_to = self
                     .discussion
@@ -1612,6 +1758,11 @@ impl State {
                     let submit = self.question_ids.submit.clone();
                     self.effects.push(Effect::CatchKeyboard(Some(submit)));
                 }
+                let shown = if commented {
+                    self.follow_comment()
+                } else {
+                    ActionTask::none()
+                };
                 if self.target.as_ref().is_some_and(|target| {
                     self.api
                         .polling_ready(&target.repository.authority(), applied)
@@ -1620,7 +1771,7 @@ impl State {
                     let load = self.start_load();
                     self.notice_survives_load = Some(self.load_generation);
                     self.discussion.returns_to = returns_to;
-                    return load;
+                    return ActionTask::batch([shown, load]);
                 }
                 if applied && self.target.is_some() {
                     self.arm_review_catch_up(Instant::now());
@@ -1629,6 +1780,7 @@ impl State {
                 self.effects.extend(returns_to);
                 self.refreshing = false;
                 self.load_started = None;
+                return shown;
             }
             Action::Settle { arrived } if !self.discussion.busy => {
                 self.mark_draft_cache_dirty();
@@ -1675,6 +1827,7 @@ impl State {
                     self.discussion.expanded.insert(id);
                 }
             }
+            Action::ShowThread(id) => self.show_thread(&id),
             Action::CancelSubmit if !self.discussion.submitting || !self.discussion.busy => {
                 self.discussion.confirmation = None;
                 // Back on the control that asked, not nowhere.
@@ -1811,10 +1964,7 @@ impl State {
                 }
             }
             Action::AskAboutChecks => {
-                if let Some(target) = &self.target
-                    && let Some(standing) = self.failed_checks()
-                {
-                    let quote = quotation::failed_checks(standing, target);
+                if let Some(quote) = self.failure_to_ask_about() {
                     self.effects.push(Effect::AskAbout(quote));
                 }
             }
@@ -2537,7 +2687,7 @@ impl State {
                 Some(_) => "Say what its agent should change, or press Enter to go on",
                 None => "Write a comment, or what an agent should do",
             })
-            .height(COMMENT_BOX_HEIGHT);
+            .height(comment_box_height(content));
         let editor: Element<'_, Action> = match answering.list {
             // Nothing in going through a list waits for the pull request to
             // load: neither its keys nor what is typed.
@@ -2607,6 +2757,32 @@ impl State {
         }
         let element: Element<'_, Action> = rows.push(actions).into();
         Some(element.map(|action| self.review_action(action)))
+    }
+
+    /// What failed, quoted for an agent: the logs open on the page of the
+    /// checks, or else which checks they are.
+    pub(super) fn failure_to_ask_about(&self) -> Option<String> {
+        if !self.can_ask_about_failure() {
+            return None;
+        }
+        let logs = (self.agents && self.is_on_checks())
+            .then(|| self.logs_shown())
+            .flatten();
+        logs.or_else(|| {
+            let target = self.target.as_ref()?;
+            Some(quotation::failed_checks(self.failed_checks()?, target))
+        })
+    }
+
+    /// Whether [`Self::failure_to_ask_about`] has any, without quoting it.
+    pub(super) fn can_ask_about_failure(&self) -> bool {
+        let on_checks = self.is_on_checks();
+        !(on_checks && self.no_check_fails())
+            && (self.failed_checks().is_some() || (self.agents && on_checks && self.shows_logs()))
+    }
+
+    fn is_on_checks(&self) -> bool {
+        self.shows_description() && self.shown_page() == super::Page::Checks
     }
 
     /// GitHub accepts no new comment into a pending review of an older head.
@@ -2700,7 +2876,10 @@ impl State {
         let element = crate::ui_controls::popover(
             anchor,
             popup,
-            widget::popover::Position::Point(iced::Point::new(0.0, REVIEW_POPUP_OFFSET)),
+            widget::popover::Position::BelowEnd {
+                gap: space::XS,
+                room: REVIEW_POPUP_ROOM,
+            },
             self.review_close(),
         );
         element.map(|action| self.review_action(action))
@@ -2822,7 +3001,7 @@ impl State {
                     .into(),
                 );
                 rows.push(
-                    crate::ui_controls::button::secondary("Discard pending review…")
+                    crate::ui_controls::button::secondary("Discard pending review")
                         .id(self.question_ids.discard_in_review.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
                         .into(),
@@ -2854,6 +3033,7 @@ impl State {
                 crate::ui_controls::field::editor("Review summary", &self.discussion.summary)
                     .id(self.question_ids.summary.clone())
                     .placeholder("Write a review summary (optional)")
+                    .on_surface(crate::design::floating_fill)
                     .height(96);
             let mut editor = sends(editor, submit.clone(), selected);
             if !self.holds(cache::Sent::Summary) {
@@ -2906,7 +3086,8 @@ impl State {
                     let selected = composer.content.selection_span().selection.is_some();
                     let mut editor =
                         crate::ui_controls::field::editor("Review comment", &composer.content)
-                            .placeholder("Leave a review comment…")
+                            .placeholder("Leave a review comment")
+                            .on_surface(crate::design::floating_fill)
                             .height(100)
                             .key_binding(move |press| {
                                 crate::repository_widget::text_editor::deletion(&press, selected)
@@ -2977,7 +3158,8 @@ impl State {
             Some(question) => crate::question::inline_question(question, rows),
             None => rows.into(),
         };
-        widget::container(rows)
+        // A low window has less room than it takes.
+        widget::container(widget::scrollable(rows))
             .id(self.question_ids.review_popup.clone())
             .padding(space::S)
             .width(Length::Fixed(REVIEW_POPUP_WIDTH))
@@ -3627,7 +3809,7 @@ fn first_line(body: &str) -> Option<String> {
     Some(cut)
 }
 
-fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
+pub(super) fn is_blank(text: &text_editor::Content<cosmic::Renderer>) -> bool {
     text.text().trim().is_empty()
 }
 
@@ -3672,11 +3854,21 @@ fn warning<'a>(why: impl Into<Cow<'a, str>>) -> Element<'a, Action> {
 /// Why a cached review's thread controls are disabled, in the words of its
 /// "read only until GitHub answers" notice.
 pub(crate) const READ_ONLY_UNTIL_ANSWERED: &str = "Read only until GitHub answers";
-/// Where the submission popover opens, below its anchor button.
-const REVIEW_POPUP_OFFSET: f32 = 30.0;
+/// The height below its button that the review popover is given.
+const REVIEW_POPUP_ROOM: f32 = 440.0;
 const REVIEW_POPUP_WIDTH: f32 = 380.0;
 /// A few lines, for an answer in a sentence or two.
 const COMMENT_BOX_HEIGHT: f32 = 72.0;
+/// Empty, a comment box leaves the room to what it answers.
+const EMPTY_COMMENT_BOX_HEIGHT: f32 = 36.0;
+
+pub(super) fn comment_box_height(content: &text_editor::Content) -> f32 {
+    if is_blank(content) {
+        EMPTY_COMMENT_BOX_HEIGHT
+    } else {
+        COMMENT_BOX_HEIGHT
+    }
+}
 
 /// Why a comment can't be put on the latest changes.
 fn not_listed(path: &str) -> String {
@@ -3828,22 +4020,22 @@ pub(super) const SEND_KEYS: &str = if cfg!(target_os = "macos") {
 
 /// `editor`, in which [`SEND_KEYS`] ask for `action`, and do nothing while
 /// there is none.
-fn sends<'a>(
-    editor: crate::ui_controls::field::TextEditor<'a, Action>,
-    action: Option<Action>,
+pub(super) fn sends<'a, Message: Clone + 'static>(
+    editor: crate::ui_controls::field::TextEditor<'a, Message>,
+    action: Option<Message>,
     selected: bool,
-) -> crate::ui_controls::field::TextEditor<'a, Action> {
+) -> crate::ui_controls::field::TextEditor<'a, Message> {
     editor.key_binding(move |press| {
         comment_key_binding_for(press, action.as_ref(), selected, cfg!(target_os = "macos"))
     })
 }
 
-fn comment_key_binding_for(
+fn comment_key_binding_for<Message: Clone>(
     press: text_editor::KeyPress,
-    action: Option<&Action>,
+    action: Option<&Message>,
     selected: bool,
     macos: bool,
-) -> Option<text_editor::Binding<Action>> {
+) -> Option<text_editor::Binding<Message>> {
     use iced::keyboard::{Key, key::Named};
     if matches!(press.key, Key::Named(Named::Enter))
         && press.modifiers.command()
@@ -4324,21 +4516,7 @@ impl State {
                 continue;
             }
             for comment in &thread.comments {
-                let body = if let Some(items) = comment
-                    .id
-                    .as_ref()
-                    .and_then(|id| self.discussion.markdown.get(id))
-                {
-                    let theme = cosmic::theme::active();
-                    crate::code_fence::view(
-                        items,
-                        design::markdown_settings(&theme, design::text_body()),
-                        &self.discussion.fences,
-                    )
-                    .map(|uri| Action::OpenLink(uri.to_string()))
-                } else {
-                    design::body(&comment.body).into()
-                };
+                let body = self.comment_text(comment);
                 let mut actions: Vec<Element<'a, Action>> = Vec::with_capacity(3);
                 if comment.is_pending() {
                     actions.push(design::caption("Pending").into());
@@ -4547,7 +4725,7 @@ impl State {
                 let selected = composer.content.selection_span().selection.is_some();
                 let editor = crate::ui_controls::field::editor("Review comment", &composer.content)
                     .id(self.question_ids.composer.clone())
-                    .placeholder("Leave a review comment…")
+                    .placeholder("Leave a review comment")
                     .height(140);
                 let mut editor = sends(editor, commit.clone(), selected);
                 if !self.holds(cache::Sent::Composer) {
@@ -4562,7 +4740,7 @@ impl State {
                         .into(),
                 );
                 card.push(
-                    crate::ui_controls::button::secondary("Discard pending review…")
+                    crate::ui_controls::button::secondary("Discard pending review")
                         .id(self.question_ids.discard_in_composer.clone())
                         .on_press_maybe(enabled.then_some(Action::PrepareDiscard))
                         .into(),

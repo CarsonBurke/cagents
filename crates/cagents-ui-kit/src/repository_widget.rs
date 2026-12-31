@@ -3607,6 +3607,8 @@ pub struct RepositoryRuntime {
     worktree_protection: Option<crate::worktree_cleanup::Protection>,
     directory_only: bool,
     standalone: bool,
+    /// Whether the file's name is shown over it though `standalone`.
+    named: bool,
     /// Whether the pane holds a note that has no file of its own yet, which
     /// the shell keeps saved as it is typed: Save then asks where to keep it.
     note: bool,

@@ -736,7 +736,7 @@ fn prepare_resume_source(
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks
     // below find its verified retirement rather than a present owner.
-    retained_actor::finish_exited_attachment_for_start(host, &source).map_err(setup_error)?;
+    retained_actor::finish_exited_attachment_for_resume(host, &source).map_err(setup_error)?;
     // An unnamed pane resumes the conversation its ended actors
     // confirmed, through the same checks as a named one; when they
     // confirmed none, every actor's end is already proved and the

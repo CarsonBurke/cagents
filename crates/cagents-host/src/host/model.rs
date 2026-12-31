@@ -117,6 +117,8 @@ mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 pub(in crate::host) mod steward_queue;
+mod terminal_conversations;
+pub(in crate::host) use terminal_conversations::TerminalAccount;
 mod terminal_owners;
 mod terminal_retention;
 pub(in crate::host) mod terminal_sources;

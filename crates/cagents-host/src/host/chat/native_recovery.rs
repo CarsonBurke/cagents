@@ -3,6 +3,7 @@
 use super::*;
 use crate::{
     daemon::holder_registry::{self as registry, Kind},
+    diagnostics::{AdoptionProblem as Problem, AdoptionStep as Step},
     host::taking_up::Left,
 };
 use chat::protocol::SetupError;
@@ -258,7 +259,12 @@ pub(super) fn restore_for_start(
 /// snapshot (e.g. upgrade restore). Returns `Ok(())` without issuing a
 /// `"snapshot"` RPC.
 pub(super) fn restore_without_snapshot(host: &SharedHost, source: &Session) -> Result<(), String> {
-    restore_without_snapshot_for_start(host, source).map_err(|error| error.message)
+    host.lifecycle()
+        .taking_up()
+        .restoring_chat(source.id, source.launch.provider, || {
+            restore_without_snapshot_for_start(host, source)
+        })
+        .map_err(|error| error.message)
 }
 
 /// Internal adoption entrypoint for callers that discard the presentation
@@ -393,16 +399,20 @@ fn restore_with_policy(
     previously_adopted: bool,
     delivery: super::retained_actor::SnapshotDelivery,
 ) -> Result<ServerResponse, String> {
-    restore_with_policy_for_start(
-        host,
-        client,
-        source,
-        admission,
-        previously_adopted,
-        delivery,
-        Preloaded::default(),
-    )
-    .map_err(|error| error.message)
+    host.lifecycle()
+        .taking_up()
+        .restoring_chat(source.id, source.launch.provider, || {
+            restore_with_policy_for_start(
+                host,
+                client,
+                source,
+                admission,
+                previously_adopted,
+                delivery,
+                Preloaded::default(),
+            )
+        })
+        .map_err(|error| error.message)
 }
 
 fn restore_with_policy_for_start(
@@ -524,6 +534,16 @@ fn restore_reserved(
     delivery: super::retained_actor::SnapshotDelivery,
     preloaded: Preloaded<'_>,
 ) -> Result<ServerResponse, SetupError> {
+    let refused = |problem| {
+        if client == 0 {
+            host.lifecycle().taking_up().note_adoption(
+                source.id,
+                Some(source.launch.provider),
+                Step::RestoreChat,
+                problem,
+            );
+        }
+    };
     let (record, preinspected) = match preloaded
         .record
         .filter(|record| record.terminal == source.id)
@@ -554,6 +574,7 @@ fn restore_reserved(
                         true,
                     ))
                 } else {
+                    refused(Problem::NotFound);
                     SetupError::Unavailable(
                         "The durable native holder is unavailable; this conversation was not restarted or resent".into(),
                     )
@@ -573,6 +594,7 @@ fn restore_reserved(
         };
     }
     if chat::runtime::supports_retained_json_lines(source.launch.provider) {
+        refused(Problem::NotSupported);
         return Err("The retained actor owner uses an unsupported private protocol; its owner and evidence were preserved".into());
     }
     let execution_registry = if workspace_defers_adoption(host, client) {
@@ -597,9 +619,11 @@ fn restore_reserved(
     let (recovery, exited) = chat::native_holder::inspect_sources(&record, proof, &requested)
         .map_err(SetupError::Unavailable)?;
     if !recovery.recognizes(source) {
+        refused(Problem::SessionMismatch);
         return Err("Native holder does not recognize this exact issued descriptor".into());
     }
     if exited {
+        refused(Problem::ProviderExited);
         // Only a window shows the whole report. What the daemon itself asks
         // for, as client 0, it logs and keeps with the update's evidence.
         // Capture the exit diagnostic before releasing, since retiring
@@ -800,6 +824,18 @@ fn restore_authenticated(
     .map_err(SetupError::Unavailable)?;
     // Installation is still reversible: close drops only this new connection
     // until the exact server confirms the retained thread and the host owns it.
+    let progress = |step, problem| {
+        if client == 0 {
+            host.lifecycle().taking_up().note_adoption(
+                source.id,
+                Some(source.launch.provider),
+                step,
+                problem,
+            );
+        }
+    };
+    let confirmation = |problem| progress(Step::ConfirmChat, problem);
+    confirmation(Problem::NotFinished);
     let confirmed = (|| {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -814,19 +850,23 @@ fn restore_authenticated(
                 ));
             }
             if let Some(error) = handle.failure() {
+                confirmation(Problem::ProviderFailed);
                 return Err(SetupError::Unavailable(error));
             }
             if handle.is_completed() {
+                confirmation(Problem::ProviderExited);
                 return Err(SetupError::Unavailable(
                     "Retained server disconnected during adoption".into(),
                 ));
             }
             if restored_thread_ready(&handle, expected_thread.as_deref())
+                .inspect_err(|_| confirmation(Problem::ConversationChanged))
                 .map_err(SetupError::Invalid)?
             {
                 return Ok(());
             }
             if Instant::now() >= deadline {
+                confirmation(Problem::ProviderNotReady);
                 return Err(SetupError::Unavailable(
                     "Retained server did not confirm durable continuity for its thread within 30 seconds".into(),
                 ));
@@ -853,6 +893,7 @@ fn restore_authenticated(
             SetupError::Refused(error) => SetupError::Refused(ProtocolError { message, ..error }),
         });
     }
+    progress(Step::RestoreChat, Problem::NotFinished);
     let paired = (|| {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() {
@@ -1360,6 +1401,7 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             let blocked =
                 stopped.blocks_id(record.terminal) && !preserved.contains(&record.terminal);
             if blocked {
+                host.lifecycle().taking_up().note_adoption(record.terminal, None, Step::RestoreChat, Problem::StoppedForUpdate);
                 tracing::warn!(name: "stopped_chat_holder_left", terminal = %record.terminal, "an update stopped this chat, so its holder is not taken up in this pass");
             }
             !blocked
@@ -1471,7 +1513,12 @@ pub(in crate::host) fn reattach_left<A>(
             return Ok(false);
         };
         // The start had already found that no update stopped it.
-        reattach(host, record, orphan, true, None, false).map(|()| true)
+        host.lifecycle()
+            .taking_up()
+            .restoring_chat(record.terminal, orphan.source.launch.provider, || {
+                reattach(host, record, orphan, true, None, false)
+            })
+            .map(|()| true)
     });
     match reattached {
         Ok(true) => None,
@@ -1496,7 +1543,12 @@ fn reattach_orphan(
         return Ok(false);
     }
     let previously_adopted = preserved.contains(&orphan.source.id);
-    reattach(host, record, orphan, previously_adopted, Some(floor), true).map(|()| true)
+    host.lifecycle()
+        .taking_up()
+        .restoring_chat(record.terminal, orphan.source.launch.provider, || {
+            reattach(host, record, orphan, previously_adopted, Some(floor), true)
+        })
+        .map(|()| true)
 }
 
 /// Which conversation the helper says it has.
@@ -1507,28 +1559,47 @@ fn inspect_orphan(
 ) -> Result<Orphan, ProtocolError> {
     let taking_up = host.lifecycle().taking_up();
     if Handle::is_remote_record(record) {
-        taking_up.ask(ACTOR_INSPECTION, |answer_by| {
-            Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
-                Orphan {
-                    source: inspection.source.clone(),
-                    confirmed: inspection.state.session_id.clone(),
-                    exited: false,
-                    inspection: Some(Box::new(inspection)),
-                }
-            })
-        })
+        taking_up.inspect_helper(
+            Kind::Native,
+            record.terminal,
+            ACTOR_INSPECTION,
+            |answer_by| {
+                Handle::inspect_remote_until(record, proof.clone(), answer_by).map(|inspection| {
+                    Orphan {
+                        source: inspection.source.clone(),
+                        confirmed: inspection.state.session_id.clone(),
+                        exited: false,
+                        inspection: Some(Box::new(inspection)),
+                    }
+                })
+            },
+        )
     } else {
-        taking_up.ask(HOLDER_INSPECTION, |answer_by| {
-            chat::native_holder::inspect_sources_until(record, proof, &[], answer_by).map(
-                |(recovery, exited)| Orphan {
-                    source: recovery.source,
-                    confirmed: recovery.confirmed_thread,
-                    exited,
-                    inspection: None,
-                },
-            )
-        })
+        taking_up.inspect_helper(
+            Kind::Native,
+            record.terminal,
+            HOLDER_INSPECTION,
+            |answer_by| {
+                chat::native_holder::inspect_sources_until(record, proof, &[], answer_by).map(
+                    |(recovery, exited)| Orphan {
+                        source: recovery.source,
+                        confirmed: recovery.confirmed_thread,
+                        exited,
+                        inspection: None,
+                    },
+                )
+            },
+        )
     }
+    .inspect(|orphan| {
+        // Admission can defer even a helper that has already answered.
+        taking_up.note_adoption(
+            record.terminal,
+            Some(orphan.source.launch.provider),
+            Step::RestoreChat,
+            Problem::NotFinished,
+        );
+    })
     .map_err(retryable_unavailable)
 }
 

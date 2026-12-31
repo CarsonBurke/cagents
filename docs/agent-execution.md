@@ -317,11 +317,14 @@ before it does anything again. Prompts queued behind the run still follow it.
 
 Claude Code, Codex, Oh My Pi and Antigravity leave it to the operating system
 when the disk gets what they write of a conversation, which can take half a
-minute. cagents has it written within a few seconds of each prompt and each
-message in a chat, so that a power cut takes little of what was said. What an
-agent does between two messages can still take longer. If the prompt was lost
-all the same, the agent is given it again. Oh My Pi, Antigravity and Muse don't
-let cagents check that, so after a power cut their agents get it again.
+minute. cagents has that file written out within seconds after each prompt or
+answer a person sends, and when the agent's turn ends or waits for the person,
+so that a power cut keeps what was asked and what was answered. It does so once
+more when it reattaches to a chat after a restart. What an agent does in the
+middle of a turn is left to the operating system, and so is a prompt from an
+agent or automation. If such a prompt was lost, the agent is given it again.
+Oh My Pi, Antigravity and Muse don't let cagents check that, so after a power
+cut their agents get it again.
 
 cagents never prompts an idle or finished agent, or a chat of your own, by
 itself. Only a run that was handed over with `cagents agent` or an automation
