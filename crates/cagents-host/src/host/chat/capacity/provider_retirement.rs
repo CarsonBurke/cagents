@@ -346,6 +346,43 @@ impl Sweep {
     }
 }
 
+/// Stops the idle providers of the chats that `uses` picks, however short they
+/// have been idle, as an account's removal asks. Each chat stays where it is,
+/// and its next message opens it again. What works, or can't be opened again,
+/// keeps running.
+pub(in crate::host) fn rest_chats(host: &SharedHost, uses: impl Fn(&Session) -> bool) {
+    /// Later than any chat's prompt cache is kept.
+    const ALWAYS_DUE: u64 = u64::MAX;
+    let (candidates, registry) = {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(registry) = state
+            .services
+            .execution_registry()
+            .filter(|_| serving(&state))
+        else {
+            return;
+        };
+        let candidates: Vec<_> = state
+            .chats
+            .iter()
+            .filter_map(|(&id, record)| {
+                Some((idle_candidate(&state, id, record)?, record.session()))
+            })
+            .collect();
+        (candidates, registry)
+    };
+    let gate = crate::host::client::control_gate(host);
+    // Whether a chat uses the account reads its folder, so not under the lock.
+    for (candidate, _) in candidates.into_iter().filter(|(_, session)| uses(session)) {
+        let Some(_control) = gate.try_shared() else {
+            return;
+        };
+        if let Some(retirement) = Retirement::reserve(host, &registry, candidate, ALWAYS_DUE, 0) {
+            retirement.close(host);
+        }
+    }
+}
+
 /// How often a wait for an idle close checks whether this daemon is parting.
 const PARTING_CHECK: Duration = Duration::from_millis(20);
 

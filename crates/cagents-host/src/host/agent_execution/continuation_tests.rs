@@ -3027,28 +3027,7 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
 
 /// A paused agent whose account was removed.
 fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
-    let (host, request, root, accounts) = Limited::installation();
-    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
-    let daemon = Daemon::of(&host);
-    let run = submitted(&host, request);
-    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
-    let id = session(&host, run.agent);
-    let source = host.lock().unwrap().chats[&id].current_session();
-    let courier = Some(Courier::start(&host).unwrap());
-    let chat = Limited {
-        host,
-        root,
-        accounts,
-        chat: source,
-        conversation: OnceLock::new(),
-        courier,
-        sockets: None,
-        picks: None,
-        daemon,
-    };
-    let history = chat.history(&chat.accounts.default);
-    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
-    std::fs::write(history, "{}\n").unwrap();
+    let (chat, id, agent) = idle_on_an_account();
     pause(&chat.handle(id));
     let source = chat.session(id);
     chat.remove_account();
@@ -3071,7 +3050,34 @@ fn paused_on_a_removed_account() -> (Limited, Begin, AgentId) {
         pick: None,
         saved: true,
     };
-    (chat, begin, run.agent)
+    (chat, begin, agent)
+}
+
+/// A chat at rest whose account can be removed.
+fn idle_on_an_account() -> (Limited, TerminalId, AgentId) {
+    let (host, request, root, accounts) = Limited::installation();
+    accounts.keep(&accounts.default, UsageStatus::Ok, 0.1);
+    let daemon = Daemon::of(&host);
+    let run = submitted(&host, request);
+    assert_eq!(run_ended(&host, run.id).state, RunState::Succeeded);
+    let id = session(&host, run.agent);
+    let source = host.lock().unwrap().chats[&id].current_session();
+    let courier = Some(Courier::start(&host).unwrap());
+    let chat = Limited {
+        host,
+        root,
+        accounts,
+        chat: source,
+        conversation: OnceLock::new(),
+        courier,
+        sockets: None,
+        picks: None,
+        daemon,
+    };
+    let history = chat.history(&chat.accounts.default);
+    std::fs::create_dir_all(history.parent().unwrap()).unwrap();
+    std::fs::write(history, "{}\n").unwrap();
+    (chat, id, run.agent)
 }
 
 /// A helper can be killed once its conversation went to a mode that allows less,
@@ -3172,6 +3178,63 @@ fn a_paused_agent_whose_account_was_removed_opens_under_another() {
     assert_eq!(chat.assert_moved(), successor);
     let Accounts { default, other, .. } = &chat.accounts;
     assert_eq!((chat.starts(default), chat.starts(other)), (1, 1));
+}
+
+/// Its pane stays, and its next message opens it under another account.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn an_idle_chat_does_not_keep_its_account_from_being_removed() {
+    if isolated_retained() {
+        return;
+    }
+    let (chat, id, _) = idle_on_an_account();
+    let handle = chat.handle(id);
+    eventually("the removal being let through", || {
+        crate::host::AccountReservation::for_operation(
+            &chat.host,
+            &crate::account::remote::Operation::Archive {
+                id: chat.accounts.default.id(),
+                move_to: None,
+            },
+        )
+        .is_ok()
+    });
+    assert!(handle.provider_parked());
+    assert!(chat.host.lock().unwrap().chats.contains_key(&id));
+}
+
+/// Asked for by the person's next message, which the daemon answers as it
+/// does its own attempt: with the conversation, not an empty one.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_whose_account_was_removed_takes_its_history_along() {
+    if isolated_retained() {
+        return;
+    }
+    let (chat, begin, _) = paused_on_a_removed_account();
+    let source = begin.wait.session.clone();
+    let replacement = replacement(&chat, &source);
+    let successor = replacement.id;
+    let answer = crate::host::chat::recover_account(
+        &chat.host,
+        1,
+        source,
+        replacement,
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let ServerResponse::ChatAttached { session, .. } = answer else {
+        panic!("the conversation wasn't attached")
+    };
+    assert_eq!(session.id, successor);
+    assert_eq!(chat.assert_moved(), successor);
 }
 
 /// The account found for a conversation whose own was removed can begin to bill

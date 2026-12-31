@@ -1566,7 +1566,6 @@ impl Attempt<'_> {
         }
         let alone = consoles::drop_ended(host, &registry, source)?;
         let source = alone.unwrap_or_else(|| source.clone());
-        crate::account::handoff::stage(&source, &replacement)?.commit_after_close()?;
         let response = crate::host::chat::recover_account(
             host,
             EXECUTION_CLIENT,

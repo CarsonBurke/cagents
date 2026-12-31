@@ -744,6 +744,9 @@ impl Reservation {
             crate::account::remote::Operation::Remove { .. }
                 | crate::account::remote::Operation::Archive { .. }
         );
+        if removing && let Some(account) = accounts.first() {
+            removal::rest_idle_chats(host, account);
+        }
         let mut reservation = Self::install_restoring(host, &accounts, restores, removing)?;
         if removing {
             let held = reservation.current().map_err(refusal)?;

@@ -47,6 +47,33 @@ fn format_list(items: &[String]) -> String {
     shown.join(", ")
 }
 
+/// Whether the conversation in `kind` goes on under another account with its
+/// next message, so that an account can be removed while a pane shows it. What
+/// runs there is looked at apart.
+fn goes_on_elsewhere(kind: &CardKind) -> bool {
+    matches!(kind, CardKind::Chat(session)
+        if matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.launch.session_id.is_some()
+            && session.terminal.is_none())
+}
+
+/// Stops the providers of the chats on `account` that are idle, which would
+/// otherwise keep it from being removed until each was closed. Their panes
+/// stay, and so does what a refused removal leaves as it was: the next message
+/// opens each chat again.
+pub(super) fn rest_idle_chats(host: &SharedHost, account: &Account) {
+    let Some(home) = account
+        .resolved_home()
+        .and_then(|path| Home::capture(path).ok())
+    else {
+        return;
+    };
+    crate::host::chat::capacity::provider_retirement::rest_chats(host, |session| {
+        let kind = CardKind::Chat(session.clone());
+        goes_on_elsewhere(&kind) && matches!(uses_home(&kind, &home), Ok(true))
+    });
+}
+
 /// The reservation is already installed, so related starts and new shared
 /// pane bindings cannot overtake this read.
 pub(super) fn ensure_unoccupied(
@@ -55,13 +82,23 @@ pub(super) fn ensure_unoccupied(
     source: &Home,
     target: &[Home],
 ) -> Result<(), ProtocolError> {
-    let (proof, starting, resident_chats, resident_terminals) = {
+    let (proof, starting, resident_chats, resident_terminals, parked) = {
         let state = host.lock().unwrap_or_else(|p| p.into_inner());
         (
             state.proof().clone(),
             state.chat_spawning.all().cloned().collect::<Vec<_>>(),
             state.chats.keys().copied().collect::<BTreeSet<_>>(),
             state.terminals.keys().copied().collect::<BTreeSet<_>>(),
+            // Only their helpers run, which use no account. Nothing starts
+            // their providers there again.
+            state
+                .chats
+                .values()
+                .map(|record| record.handle())
+                .filter(|handle| handle.provider_parked())
+                .filter_map(|handle| handle.actor_identity())
+                .map(|identity| identity.record.holder)
+                .collect::<Vec<_>>(),
         )
     };
     let mut starting_conflicts = Vec::new();
@@ -122,6 +159,7 @@ pub(super) fn ensure_unoccupied(
             }
             for owner in &owners {
                 if owner.owner().boot != proof.boot_id
+                    || parked.contains(&owner.owner().holder)
                     || owner.source().launch.provider != account.provider
                     || registry
                         .native_actor_retirement(owner.actor())
@@ -162,7 +200,7 @@ pub(super) fn ensure_unoccupied(
     };
     let mut open_panes = Vec::new();
     for pane in panes {
-        if uses_home(&pane.kind, source)? {
+        if !goes_on_elsewhere(&pane.kind) && uses_home(&pane.kind, source)? {
             open_panes.push(pane.label);
         }
     }
@@ -208,7 +246,10 @@ pub(super) fn ensure_unoccupied(
         let panes =
             crate::persistence::read_labeled_migration_sessions_with_budget(&path, &mut budget)
                 .map_err(|error| refusal(error.to_string()))?;
-        for pane in panes.into_iter().filter(|pane| !pane.inert) {
+        for pane in panes
+            .into_iter()
+            .filter(|pane| !pane.inert && !goes_on_elsewhere(&pane.kind))
+        {
             if uses_home(&pane.kind, source)? {
                 let label = pane.label.trim();
                 window_panes.push(if label.is_empty() {
