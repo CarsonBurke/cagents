@@ -2246,7 +2246,7 @@ impl Cagents {
                 self.account_ui.table.link = Some(table::Link::default());
                 Task::batch([
                     widget::text_input::focus(table::link_id()),
-                    self.look_for_unused_logins(),
+                    self.look_for_unused_folders(),
                 ])
             }
             Action::LinkFolders(found) => {
@@ -3793,9 +3793,9 @@ impl Cagents {
         )
     }
 
-    /// Finds the folders with a login that no account uses. Another computer's
+    /// Finds the folders an agent has run in that no account uses. Another computer's
     /// aren't looked for.
-    fn look_for_unused_logins(&self) -> Task<Message> {
+    fn look_for_unused_folders(&self) -> Task<Message> {
         if crate::device::is_remote() {
             return Task::none();
         }
@@ -3806,7 +3806,7 @@ impl Cagents {
         let homes = self.account_ui.homes.clone();
         cosmic::task::future(async move {
             let found = tokio::task::spawn_blocking(move || {
-                account::folder::unused_logins(&user_home, &registry, homes.as_ref())
+                account::folder::unused_folders(&user_home, &registry, homes.as_ref())
             })
             .await
             .unwrap_or_default();
