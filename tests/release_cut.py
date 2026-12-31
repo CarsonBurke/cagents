@@ -833,6 +833,7 @@ class ReleaseCut(unittest.TestCase):
         self.git("push", "-q", "origin", "main")
         self.qualified({sha: True})
         self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 0)
+        tag = self.git("rev-parse", "v0.2.4")
         website = self.repo / "website/releases.json"
         entry = {"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}
         for text, reason in ((json.dumps([entry | {"headline": "x" * 70000}]).encode(), "is too long"),
@@ -846,6 +847,10 @@ class ReleaseCut(unittest.TestCase):
                 refused = self.release(*command)
                 self.assertEqual(refused.returncode, 1, refused.stdout)
                 self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4"), tag)
+        self.git("tag", "-d", "v0.2.4")
+        self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 1)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
         self.assertEqual(self.git("ls-remote", "--tags", "origin", "v0.2.4"), "")
 
     def after_a_nightly(self):
@@ -3822,6 +3827,10 @@ cat "$FIXTURE/standings"
         # None passed: the newest that may still.
         self.assertEqual(ship(first=none, second=none, third=failed)[0], self.fix)
         self.assertEqual(ship(first=failed, second=("unknown", "it fell silent"), third=failed)[0], self.fix)
+        # One whose rehearsal gave up needs somebody to look, so an older one that nobody rehearsed yet comes first.
+        gave_up = ("unknown", "it can't be told whether the update works")
+        self.assertEqual(ship(first=none, second=gave_up, third=gave_up)[0], self.feature)
+        self.assertEqual(ship(first=passed, second=none, third=gave_up)[0], self.feature)
         # A complete commit is no candidate for later either once that failed.
         chosen, result = ship(first=failed, second=failed, third=failed)
         self.assertNotIn(chosen, (self.feature, self.fix, later))
@@ -3898,9 +3907,10 @@ exit "$status"
             self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; failed once: app_tabs", "0")
+                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; untimed; failed once: app_tabs", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), ["; failed once: app_tabs", ""])
+        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), [
+            "; how long people wait was not measured, as the build host was too busy; failed once: app_tabs", ""])
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
         self.assertEqual(asked, [require, require, ask, require, require, require, drafted])
@@ -3989,13 +3999,22 @@ exit "$status"
         self.assertIn("scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
         reruns = lambda: [line for line in self.log("gh.log") if line.startswith("run rerun")]
         self.assertEqual(reruns(), ["run rerun 7 -R CarsonBurke/cagents"])
-        # Once it has signed, its notes stay what they were, unless what it signed is gone.
-        for attempt, expired in ((3, False), (4, True)):
+        # Once it has signed, its notes stay what they were, unless what it
+        # signed is gone, or the bundle it signed (1003) is and there is another.
+        for attempt, signed, expired in ((3, 2000, False), (4, 2000, True), (5, 900, False)):
             artifacts.write_text(json.dumps({"artifacts": [
-                {"name": "unsigned-metadata-2", "expired": False}, {"name": "signed-release-2", "expired": expired}]}))
+                {"id": signed - 1, "name": "unsigned-metadata-2", "expired": False},
+                {"id": signed, "name": "signed-release-2", "expired": expired}]}))
             (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": attempt}]))
             self.assertEqual(self.release("ship", "--yes").returncode, 1)
-        self.assertEqual(reruns()[1:], ["run rerun 7 --failed -R CarsonBurke/cagents", "run rerun 7 -R CarsonBurke/cagents"])
+        self.assertEqual(reruns()[1:], ["run rerun 7 --failed -R CarsonBurke/cagents"] + ["run rerun 7 -R CarsonBurke/cagents"] * 2)
+        # Without any, publishing can only fail again.
+        kept = self.root / "qualified-artifacts-100"
+        kept.write_text(kept.read_text().replace('"expired": false', '"expired": true'))
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("has no complete bundle", refused.stderr)
+        self.assertEqual(len(reruns()), 4)
         self.assertEqual(self.publications(), [])
 
     def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):

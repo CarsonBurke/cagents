@@ -490,7 +490,8 @@ require_rehearsal() {
         case $status in
             0)
                 # It counts as a pass, and whoever releases it should know.
-                [[ $reason != *'; failed once: '* ]] || once="; failed once: ${reason##*; failed once: }"
+                [[ $reason != *'; untimed'* ]] || once="; how long people wait was not measured, as the build host was too busy"
+                [[ $reason != *'; failed once: '* ]] || once+="; failed once: ${reason##*; failed once: }"
                 step "The update to it was rehearsed$once"
                 return 0
                 ;;
@@ -524,19 +525,22 @@ standing_of() {
 
 # The commit to release of the SHAs given, which are complete, as "SHA BEHIND":
 # the newest whose rehearsal passed, so that nothing is left to wait for; else the
-# newest that may still pass. One of another version than main's is for neither.
+# newest that has yet to be rehearsed; else the newest whose rehearsal gave up, which
+# needs somebody to look. One of another version than main's is for none.
 newest_rehearsed() {
-    local verdicts=$1 released=$2 sha passed='' open=''
+    local verdicts=$1 released=$2 sha passed='' open='' unknown=''
     shift 2
     for sha in "$@"; do
         [[ $(version_at "$sha" 2>/dev/null) == "$VERSION" ]] || continue
         case $(standing_of "$sha") in
             passed) passed+="$sha"$'\ttrue\n' ;;
             failed) ;;
+            unknown) unknown+="$sha"$'\ttrue\n' ;;
             *) open+="$sha"$'\ttrue\n' ;;
         esac
     done
-    newest_qualified_actions "$passed" "$verdicts" "$released" || newest_qualified_actions "$open" "$verdicts" "$released"
+    newest_qualified_actions "$passed" "$verdicts" "$released" || newest_qualified_actions "$open" "$verdicts" "$released" \
+        || newest_qualified_actions "$unknown" "$verdicts" "$released"
 }
 
 # Sets SHIP_SHA to the commit to release: COMMIT, or of main's commits whose
@@ -725,13 +729,20 @@ read_draft() {
 
 # Runs the jobs of the tag's run RUN_ID again. While what it signed is kept, only
 # those that failed: signing again would take the summary main has by then, and
-# a draft made of the first notes is refused with others.
+# a draft made of the first notes is refused with others. But they publish the
+# complete bundle of SHA that was the newest at the signing, so all jobs run if
+# that is gone, and none if there is no other either.
 rerun_release() {
-    local signed
+    local signed bundle
     local -a only=()
     signed=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" -F per_page=100 \
-        | jq -e '[.artifacts[] | select((.name | startswith("signed-release-")) and .expired == false)] | length') || return
-    [[ $signed == 0 ]] || only=(--failed)
+        | jq -e '[.artifacts[] | select((.name | startswith("signed-release-")) and .expired == false) | .id] | max // 0') || return
+    if ((signed > 0)); then
+        bundle=$(CAGENTS_RELEASE_GITHUB_REPOSITORY=$GITHUB_REPOSITORY GITHUB_OUTPUT=/dev/stdout \
+            "$ROOT_DIR/scripts/release-actions" complete-bundle "$1" | sed -n 's/^artifact_id=//p') || return
+        # GitHub numbers artifacts in the order they were made.
+        ((bundle > signed)) || only=(--failed)
+    fi
     gh run rerun "$RUN_ID" "${only[@]}" -R "$GITHUB_REPOSITORY" >/dev/null
 }
 
@@ -744,7 +755,7 @@ ship_draft() {
         || fail "GitHub has started no release workflow run for $TAG: https://github.com/$GITHUB_REPOSITORY/actions/workflows/release.yml"
     read_draft
     if [[ -n $DRAFT_REASON ]]; then
-        rerun_release || fail "$DRAFT_REASON"
+        rerun_release "$1" || fail "$DRAFT_REASON"
         printf 'Running the release workflow again.\n'
         await_run "${run[@]}" "$RUN_ID $RUN_ATTEMPT" || fail "$DRAFT_REASON"
         read_draft

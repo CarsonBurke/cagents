@@ -4707,7 +4707,8 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   over HTTPS as people do, and nothing here reaches the network. The report's
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
-- `--report REPORT.json` also keeps the pictures of a run with failures, in `REPORT.shots/`.
+- `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
+  pictures of a run with failures, in `REPORT.shots/`.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree
@@ -4770,7 +4771,8 @@ scripts/prove-network --install RELEASE_DIR --published VERSION [SCENARIO ...]
 
 With `--feed` each computer has a private HTTPS proxy that answers requests to GitHub
 from the feed, as in `scripts/prove-update`. Each computer must fetch the new release's
-file list through its proxy, even with a rehearsal build. The report's `github_bytes`
+file list through its proxy, even with a rehearsal build, so the installed release
+must be 0.2.20 or later; older ones don't use the proxy. The report's `github_bytes`
 lists how much each computer fetched that way.
 With `--published` every computer contacts GitHub and downloads what changed in
 the release offered to everybody, some 100 MB.

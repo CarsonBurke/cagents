@@ -6,6 +6,8 @@ import sys
 sys.dont_write_bytecode = True
 
 import argparse
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -123,6 +125,22 @@ class Versions(unittest.TestCase):
             for computer in network.computers:
                 computer.github = None
             network.is_ready()
+
+    def test_a_release_that_ignores_the_feed_is_refused_before_it_is_installed(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder, \
+                patch.dict(os.environ), patch.object(proof.signal, "signal"), \
+                patch.object(proof, "carry_out", return_value={"passed": True}) as carry_out, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as said:
+            os.environ.pop("CAGENTS_AGENT_AUTHORITY", None)
+            archive = Path(folder, "cagents-0.2.19-x86_64-unknown-linux-gnu.tar.gz")
+            archive.touch()
+            with self.assertRaises(SystemExit):
+                proof.main(["--install", folder, "--feed", folder, "together"])
+            self.assertIn("0.2.19 would get the new release from GitHub", said.getvalue())
+            carry_out.assert_not_called()
+            self.assertEqual(proof.main(["--install", folder, "--published", "0.2.21", "together"]), 0)
+            archive.rename(archive.with_name(archive.name.replace("0.2.19", "0.2.20")))
+            self.assertEqual(proof.main(["--install", folder, "--feed", folder, "together"]), 0)
 
     def test_a_version_runs_once_it_serves_and_starts(self):
         there = {"running": "0.2.21", "selected": "0.2.21", "serving": True}

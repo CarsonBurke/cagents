@@ -1983,6 +1983,16 @@ class AppPass(unittest.TestCase):
             ("app_bot", "app", "`automation create` failed: no such command"),
             ("app_worktree", "app", "`work rm` wasn't refused: "), ("app_stop", "app", "KeyError('missing')")])
 
+    def test_what_the_services_said_is_kept_beside_the_report(self):
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as folder:
+            root, report = Path(folder, "root"), Path(folder, "from-0.2.22.json")
+            root.mkdir()
+            proof.keep_log(root, report)  # one that ended before a service began
+            self.assertEqual(list(Path(folder).glob("*.log")), [])
+            (root / "service.log").write_text("ready")
+            proof.keep_log(root, report)
+            self.assertEqual(Path(folder, "from-0.2.22.service.log").read_text(), "ready")
+
     def test_the_button_is_clicked_once_it_is_offered_and_missed_when_it_is_not(self):
         for texts, clicks, failed in (([{}, {"t4": "Update to 0.2.23"}], [("click", "--stale-ok", "t4")], []),
                                       ([{"t1": "a chat"}], [], ["no_update_button"])):

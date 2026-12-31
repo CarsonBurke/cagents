@@ -52,6 +52,8 @@ SWITCH_SECONDS = 60.0
 # Longer than the first pause before a computer is called again.
 CALLED_AGAIN_SECONDS = 75.0
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+# From here on a published service contacts GitHub itself, through a proxy if told to.
+FEED_SINCE = (0, 2, 20)
 # Set once somebody ends this, so that nothing goes on waiting.
 ENDED = threading.Event()
 
@@ -466,6 +468,9 @@ def main(argv=None):
     names = options.scenarios or list(SCENARIOS)
     if unknown := sorted(set(names) - SCENARIOS.keys()):
         parser.error(f"there is no scenario {', '.join(unknown)}")
+    if options.feed and (old := version_in(options.install)) and number(old) < FEED_SINCE:
+        parser.error(f"{old} would get the new release from GitHub, not from --feed, which works from"
+                     f" {'.'.join(map(str, FEED_SINCE))} on; use --published, or a newer --install")
     # scripts/rehearse-update refuses to run with it.
     if "CAGENTS_AGENT_AUTHORITY" in os.environ:
         parser.error("an agent's own shell can't run this; use a plain `ssh fw16`")
