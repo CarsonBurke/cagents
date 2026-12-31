@@ -935,6 +935,25 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.client.wait(lambda frame: frame.get("method") == "turn/completed")
         self.check_approval("allow", ["prompt_done"])
 
+    def test_says_that_a_prompt_is_cached_only_when_asked(self):
+        self.open()
+        for asked, said in (("", 0), (" cache=5m", 1)):
+            self.assertEqual(self.prompt(f"Work [torture-prompt: A{said} steps=1 sleep=0{asked}]")(), "completed")
+            usage = [frame["params"] for frame in self.client.frames if frame.get("method") == "thread/tokenUsage/updated"]
+            self.assertEqual(len(usage), said)
+        self.assertEqual(usage[0]["turnId"], self.turn)
+        self.assertGreater(usage[0]["tokenUsage"]["total"]["inputTokens"], 0)
+
+    def test_ends_by_itself_after_a_turn_and_its_conversation_goes_on_in_the_next(self):
+        self.open()
+        self.assertEqual(self.prompt("Work [torture-prompt: A steps=1 sleep=0 then=exit]")(), "completed")
+        self.assertEqual(self.server.wait(timeout=10), 0)
+        self.serve()
+        self.connect()
+        self.assertEqual([turn["status"] for turn in self.resume()["initialTurnsPage"]["data"]], ["completed"])
+        self.assertEqual(self.prompt("Work [torture-prompt: B steps=1 sleep=0]")(), "completed")
+        self.assertIsNone(self.server.poll())
+
     def test_mail_steered_into_a_turn_is_read_by_that_turn(self):
         self.open()
         ended = self.prompt("Hold [torture-prompt: A steps=2 sleep=0.2]")

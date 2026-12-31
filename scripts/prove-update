@@ -823,8 +823,8 @@ def comes_true(condition, seconds):
 def chat_to_open(seen, wanted=None):
     """Which of the texts `seen` in a window is a chat in its list, or the `wanted` one, and what that chat is called.
     A bot's is only taken when it is wanted. Of "Initial check for chat-3" the first word is sometimes not read, and
-    a window where nothing moves reads the same at every try."""
-    for kind in ("check for", "Work of"):
+    a window where nothing moves reads the same at every try, so neither that word nor its capital counts."""
+    for kind in ("check for", "of"):
         for reference, text in seen.items():
             if (found := re.search(rf"{kind} ([\w-]+-\d+)", text)) and (found[1] == wanted if wanted else found[1] != BOT):
                 return reference, found[1]
@@ -1274,6 +1274,8 @@ class Proof(torture.TortureRun):
         """It failed in the middle. Nobody waits for it."""
 
     background_turn = None
+    stopped = None  # chats whose agent is gone when the update comes
+    waited = 0.0  # seconds of --quiet that went by with other things to wait for
 
     def __init__(self, options):
         self.versions = parse_versions(options.version)
@@ -1463,9 +1465,11 @@ class Proof(torture.TortureRun):
     def _read_ledger(self):
         """What torture-restart holds its own chats against."""
         # BackgroundTurn checks its own prompt, including a possible
-        # interruption the person knew about before confirming.
+        # interruption the person knew about before confirming, and StoppedChats
+        # what its chats run.
         return [e for e in self.whole_ledger() if e.get("provider") not in counting.PROVIDERS
-                and not (self.background_turn and e.get("token") == self.background_turn.token)]
+                and not (self.background_turn and e.get("token") == self.background_turn.token)
+                and not (self.stopped and self.stopped.ran(e))]
 
     def drive_steady_work(self, kill_index):
         # Before the next question is asked: a prompt behind an open one waits, as it should.
@@ -1474,7 +1478,9 @@ class Proof(torture.TortureRun):
 
     def before_snapshots(self, kill_index):
         self.get_ready(kill_index)
-        self.before_switch = wait_for_quiet(self.options.quiet) if self.options.quiet and self.has_limits() else None
+        self.before_switch = (wait_for_quiet(self.options.quiet - self.waited)
+                              if self.options.quiet and self.has_limits() else None)
+        self.waited = 0.0
         self.hold_turns(kill_index)
         if self.options.way == "kill":
             # Not right before it, where torture-restart sends a prompt for the kill to meet.
@@ -2213,6 +2219,102 @@ class WaitingBot:
             raise RuntimeError(f"the bot's one run {self.result} but its provider saw {dict(events)}")
 
 
+class StoppedChats:
+    """Two chats of each provider whose agent is gone when the update comes: one's ended by itself, the other's was
+    stopped by the service for being idle. They are opened and written to right after the update."""
+
+    PAUSED_WITHIN = 480.0  # five minutes idle, a look each minute, and some for a busy computer
+
+    def __init__(self, proof, providers):
+        self.proof = proof
+        self.chats = {f"{provider}-{how}-1": {"provider": provider, "how": how}
+                      for provider in providers for how in ("ended", "idle")}
+        self.seeds = []
+        self.report = {}
+        self.wrong = None  # what the look after the update found, by chat, once it is over
+        self.thread = None
+
+    def seed(self):
+        choices = {"claude": self.proof.chat_choice, "codex": self.proof.codex_chat_choice}
+        for name, chat in self.chats.items():
+            chat["token"] = self.proof.next_token(name)
+            self.seeds.append(chat["token"])
+            does = "then=exit" if chat["how"] == "ended" else "cache=5m"
+            self.proof.cli("agent", "spawn", *choices[chat["provider"]](1), "--surface", "chat",
+                           "--project", str(self.proof.project), "--name", name, "--idempotency-key", f"ik-{chat['token']}",
+                           f"Work of {name} [torture-prompt: {chat['token']} steps=1 sleep=0.1 {does}]")
+            self.proof.launches_besides += chat["provider"] == "claude"
+        self.seeded = time.monotonic()
+
+    def ran(self, event):
+        """Whether the provider's record is of a prompt in one of these chats."""
+        return event.get("token") in self.seeds or event.get("session") in [
+            chat["session"] for chat in self.chats.values() if "session" in chat]
+
+    def show(self):
+        """Have the window show each, which then knows it from before the update, and note its settings."""
+        window = self.proof.options.app.App(self.proof, self.proof.kill_own)
+        for name, chat in self.chats.items():
+            self.proof.open_chat(name)
+            chat["settings"] = window.settings()
+
+    def wait(self):
+        """Wait until each agent is gone. Says for how many seconds."""
+        began = time.monotonic()
+
+        def running():
+            started = {row.get("token"): row for row in self.proof.whole_ledger() if row["event"] == "prompt_start"}
+            for name, chat in self.chats.items():
+                if row := started.get(chat["token"]):
+                    # Claude's turns are played by a program of the agent's.
+                    chat["session"] = row["session"]
+                    chat["agent"] = row["ppid" if chat["provider"] == "claude" else "pid"]
+                    if not is_running(chat["agent"]) and not self.proof.resumed(chat):
+                        continue
+                yield name
+        left = []
+
+        def gone():
+            left[:] = running()
+            return not left
+        if not comes_true(gone, max(0.0, self.seeded + self.PAUSED_WITHIN - began)):
+            self.proof.record_failure("agents_not_stopped", "harness", f"those of {', '.join(left)} still ran "
+                                      f"{self.PAUSED_WITHIN:.0f} s after they began", kill_index=1)
+            self.chats = {name: chat for name, chat in self.chats.items() if name not in left}
+        self.report["waited_s"] = round(time.monotonic() - began)
+        return time.monotonic() - began
+
+    def look(self):
+        """Begin to look at them after the update, beside the turns that go on."""
+        self.thread = threading.Thread(target=self._look, daemon=True)
+        self.thread.start()
+
+    def _look(self):
+        began = time.monotonic()
+        try:
+            wrong = self.proof.options.app.App(self.proof, self.proof.kill_own).stopped(self.chats)
+            self.proof.open_chat(self.proof.opened)
+            # The sidebar has room for so many.
+            for row in self.proof.cli("channel", "list")[1]["data"]["channels"]:
+                if any((row.get("title") or "").startswith(f"Work of {name} ") for name in self.chats):
+                    self.proof.cli("channel", "close", row["id"], "--yes")
+        except (KeyError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            wrong = {"the look at them": repr(error)}
+        self.report["took_s"] = round(time.monotonic() - began)
+        self.wrong = wrong
+
+    def finish(self):
+        """Wait until that is over, and say what was wrong."""
+        if not self.thread:
+            return
+        self.thread.join(timeout=300.0)
+        self.thread = None
+        self.proof.launches_besides += sum(self.proof.resumed(chat) for chat in self.chats.values()
+                                           if chat["provider"] == "claude")
+        for name, said in ({"the look at them": "it never ended"} if self.wrong is None else self.wrong).items():
+            self.proof.record_failure("app_stopped", "windows", f"{name}: {said}")
+
+
 class InstalledProof(Proof):
     """The same, for a release that its installer installed and that updates itself from a release feed.
 
@@ -2410,6 +2512,8 @@ class InstalledProof(Proof):
         if self.windows:
             if self.options.restart:
                 self.seed_bot()
+            if self.stopped:
+                self.stopped.show()
             # The window has only heard of the agents so far. Now it shows one, as whoever started it would.
             self.opened = self.open_chat()
             self.leave_draft()
@@ -2598,6 +2702,9 @@ class InstalledProof(Proof):
     def in_sidebar(self):
         return " ".join(run["text"] for run in self.look() if run.get("x", 0) <= SIDEBAR_WIDTH)
 
+    def in_chat(self):
+        return " ".join(run["text"] for run in self.look() if run.get("x", 0) > SIDEBAR_WIDTH)
+
     def drive(self, *what):
         with self.at_desktop:
             self.rehearse("drive", *what)
@@ -2626,6 +2733,18 @@ class InstalledProof(Proof):
                         raise
                     time.sleep(1.5)
             self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
+            # First of all, as one of them has to be idle for five minutes. An app from before this can't look at them.
+            if self.options.app and hasattr(self.options.app.App, "stopped"):
+                self.stopped = StoppedChats(self, ["claude", *(name for name in self.options.providers if name == "codex")])
+                self.stopped.seed()
+
+    def resumed(self, chat):
+        """How many agents were started for a conversation after its first."""
+        if chat["provider"] == "claude":
+            return torture.count_claude_launches(self.home / ".claude/fixture-launches").count(chat["session"])
+        said = map(json.loads, (self.root / "logs/codex-provider.jsonl").read_text(encoding="utf-8").splitlines())
+        return len({row["pid"] for row in said if row.get("method") == "thread/resume"
+                    and row.get("thread_id") == chat["session"]} - {chat["agent"]})
 
     def hold_turns(self, kill_index):
         # Start it after preparation and the wait for quiet, with the other work
@@ -2811,6 +2930,13 @@ class InstalledProof(Proof):
             leg["looked_at_windows_ms"] = (time.monotonic() - began) * 1000.0
         if getattr(getattr(self, "options", None), "double_press", False) and not self.is_back_leg(kill_index):
             self.double_press_in_trial(kill_index, shown=shown if self.has_desktop else None)
+        if self.stopped and kill_index == 1:
+            self.stopped.look()
+
+    def drive_steady_work(self, kill_index):
+        if self.stopped:  # the next switch needs the window
+            self.stopped.finish()
+        return super().drive_steady_work(kill_index)
 
     def focus_window_id(self, window_id):
         """Focus a niri window explicitly by ID rather than positional column order."""
@@ -2902,6 +3028,8 @@ class InstalledProof(Proof):
                 and (process["argv"][1:2] == ["--watch-window"]) == watchers]
 
     def settle_and_verify_end(self):
+        if self.stopped:
+            self.stopped.finish()
         if self.waiting_bot:
             try:
                 self.waiting_bot.finish()
@@ -3069,6 +3197,7 @@ class InstalledProof(Proof):
                 "github_bytes": self.github and self.github.bytes,
                 "waiting_bot": self.waiting_bot and {"answered": self.waiting_bot.answered,
                                                       "state": self.waiting_bot.result},
+                "stopped_chats": self.stopped and self.stopped.report,
                 "app": list(self.app_parts)}
 
     def verify_windows_end(self):
@@ -3171,6 +3300,8 @@ class InstalledProof(Proof):
             self.wait_until_ready(target)
         if getattr(options, "double_press", False) and self.has_desktop and not self.second_window_opened:
             self.open_second_window_for_double_press()
+        if self.stopped and kill_index == 1:
+            self.waited = self.stopped.wait()
 
     def open_second_window_for_double_press(self):
         """Open a second window while an update is ready so presses can race across both windows."""

@@ -1059,6 +1059,13 @@ def run_provider_work(history, turn_str, step_str):
     chosen_mode = opts.get("mode")
 
     if step == 1:
+        if opts.get("cache") == "5m":
+            # Only a request that says how long its prompt is cached lets the service stop an idle agent before half
+            # an hour is over.
+            print(json.dumps({"type": "stream_event", "event": {"type": "message_start", "message": {
+                "id": f"cached-{turn}", "role": "assistant", "usage": {
+                    "input_tokens": 1, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 4200,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 4200}}}}}))
         if kind == "mail":
             for frame_tok, _, _ in mail_frames:
                 append_ledger(
@@ -1574,7 +1581,7 @@ def run_provider_work(history, turn_str, step_str):
         "is_error": False,
         "result": reply,
     }))
-    print(json.dumps({"_end": True}))
+    print(json.dumps({"_exit": 0} if opts.get("then") == "exit" else {"_end": True}))
     return 0
 
 

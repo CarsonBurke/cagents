@@ -1114,6 +1114,8 @@ class Installed(unittest.TestCase):
         self.assertEqual(proof.chat_to_open(seen), ("t3", "chat-12"))
         seen["t3"] = "check for chat-12 [torture-pr"
         self.assertEqual(proof.chat_to_open(seen, "chat-12"), ("t3", "chat-12"))
+        for read in ("@ work of codex-idle-1", "of codex-idle-1 [tortu"):
+            self.assertEqual(proof.chat_to_open({**seen, "t4": read}, "codex-idle-1"), ("t4", "codex-idle-1"))
         del seen["t3"]
         self.assertEqual(proof.chat_to_open(seen), ("t2", "omp-5"))
         with self.assertRaises(RuntimeError):
@@ -1815,6 +1817,55 @@ class Busy(unittest.TestCase):
 until = proof.app.until
 
 
+class StoppedChats(unittest.TestCase):
+    def setUp(self):
+        self.failures, self.running, self.woken = [], set(), []
+        rows = [{"event": "prompt_start", "token": f"claude-{how}", "session": how, "ppid": agent, "pid": 1}
+                for how, agent in (("ended", 11), ("idle", 12))]
+        rows += [{"event": "prompt_start", "token": f"codex-{how}", "session": f"c-{how}", "ppid": 1, "pid": agent}
+                 for how, agent in (("ended", 21), ("idle", 22))]
+        self.proof = SimpleNamespace(
+            whole_ledger=lambda: rows, resumed=lambda chat: chat["session"] in self.woken, project="/p", launches_besides=0, spawned=[], opened="chat-1",
+            next_token=lambda name: name.removesuffix("-1"), chat_choice=lambda _: (), codex_chat_choice=lambda _: (),
+            cli=lambda *command: self.proof.spawned.append(command[-1]),
+            record_failure=lambda *failure, kill_index=None: self.failures.append(failure[:2]))
+        self.stopped = proof.StoppedChats(self.proof, ["claude", "codex"])
+        self.stopped.seed()
+        for name, value in (("is_running", lambda pid: pid in self.running), ("comes_true", lambda met, _: met())):
+            patched = patch.object(proof, name, value)
+            patched.start()
+            self.addCleanup(patched.stop)
+
+    def test_waits_for_the_agent_itself(self):
+        self.assertEqual([re.search(r"\S+(?=\]$)", prompt)[0] for prompt in self.proof.spawned],
+                         ["then=exit", "cache=5m"] * 2)
+        self.assertEqual(self.proof.launches_besides, 2)
+        self.stopped.wait()
+        self.assertEqual({chat["session"]: chat["agent"] for chat in self.stopped.chats.values()},
+                         {"ended": 11, "idle": 12, "c-ended": 21, "c-idle": 22})
+        self.assertEqual(self.failures, [])
+
+    def test_one_that_still_runs_says_nothing_of_the_version(self):
+        self.running, self.woken = {22}, ["ended"]
+        self.stopped.wait()
+        self.assertEqual(self.failures, [("agents_not_stopped", "harness")])
+        self.assertEqual(list(self.stopped.chats), ["claude-idle-1", "codex-ended-1"])
+        # Its prompt is still none of the chats that torture-restart counts.
+        self.assertTrue(self.stopped.ran({"token": "codex-idle", "session": "c-idle"}))
+        self.assertTrue(self.stopped.ran({"token": "written", "session": "idle"}))
+        self.assertFalse(self.stopped.ran({"token": "written", "session": "other"}))
+
+    def test_what_a_look_finds_wrong_fails_the_update_and_so_does_one_that_never_ends(self):
+        self.proof.resumed = lambda chat: 1
+        for wrong, failures in (({}, 0), ({"claude-idle-1": "shows nothing"}, 1), (None, 1)):
+            self.failures.clear()
+            self.stopped.thread, self.stopped.wrong = SimpleNamespace(join=lambda timeout: None), wrong
+            self.stopped.finish()
+            self.stopped.finish()
+            self.assertEqual(self.failures, [("app_stopped", "windows")] * failures)
+        self.assertEqual(self.proof.launches_besides, 2 + 3 * 2)
+
+
 def twice(look, said, patience=0):
     """`until`, without its waits: two looks and it gives up."""
     return look() or until(look, said, 0.0)
@@ -1912,6 +1963,48 @@ class AppPass(unittest.TestCase):
                          [("app_stop", "app", "the stopped turn went on to its end")])
         self.assertEqual(self.stop(obeys=True, withdraws=False),
                          [("app_stop", "app", "a prompt that was taken back ran")])
+
+    def look_at_stopped(self, opens=lambda name: "Completed prompt a", settings="Haiku", starts=0, answers=1, session=None):
+        """What is wrong with two chats whose agents had stopped, one of which, `bad`, is as it is said here."""
+        service, shown = self.Service(), []
+        service.agents, service.whole_ledger = {"good": 0, "bad": 0}, lambda: service.ledger
+        service.picture = lambda *_: None
+
+        def open_chat(name):
+            service.agents[name] += starts if name == "bad" and name not in shown else 0
+            shown.append(name)
+
+        def write(_):
+            name = shown[-1]
+            token = service.next_token("wrote")
+            service.agents[name] += answers if name == "bad" else 1
+            service.ledger += [{"event": event, "token": token, "session": (name == "bad" and session) or name}
+                               for event in ("prompt_start", "prompt_done")]
+            return token
+
+        service.open_chat, service.resumed = open_chat, lambda chat: service.agents[chat["session"]]
+        service.in_chat = lambda: opens(shown[-1])
+        run = proof.app.App(service, kill=None)
+        run.write, run.settings = write, lambda: [settings if shown[-1] == "bad" else "Haiku"]
+        with patch.object(proof.app, "until", twice), patch.object(proof.app.time, "sleep"):
+            return run.stopped({name: {"session": name, "settings": ["Haiku"]} for name in ("bad", "good")}), shown
+
+    def test_a_chat_whose_agent_had_stopped_opens_and_goes_on_with_one_agent(self):
+        wrong, shown = self.look_at_stopped()
+        self.assertEqual(wrong, {})
+        self.assertEqual(self.look_at_stopped(starts=1, answers=0)[0], {})
+        self.assertEqual(shown, ["bad", "good", "bad", "good"])  # each is opened before any is written to
+        for says, kept in (
+            ("shows no message of before", {"opens": lambda name: "" if name == "bad" else "Completed prompt a"}),
+            (r"were \['Haiku'\] and are \['Opus'\]", {"settings": "Opus"}),
+            ("2 agents were started", {"answers": 2}),
+            ("2 agents were started", {"starts": 1}),
+            ("went to another conversation", {"session": "other"}),
+        ):
+            with self.subTest(says):
+                wrong, _ = self.look_at_stopped(**kept)
+                self.assertEqual(list(wrong), ["bad"])
+                self.assertRegex(wrong["bad"], says)
 
     def tabs(self, closes=lambda focused: True, focuses=True):
         """The buttons and tabs of a window whose x closes a tab or not and whose titles focus theirs or not."""
