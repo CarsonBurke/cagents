@@ -655,6 +655,7 @@ impl Cagents {
             .sidebar_model
             .project(view.project)
             .is_some_and(|project| project.kind == ProjectKind::Folder)
+            || self.outside_folder(&view).is_some()
         {
             RepositoryRuntime::new_directory(view)
         } else {
@@ -732,9 +733,19 @@ impl Cagents {
     }
 
     pub(super) fn folder_scope(&self, key: &ActiveWorktreeKey) -> bool {
-        self.sidebar_model
-            .project(key.project_id)
-            .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+        key.is_outside_projects()
+            || self
+                .sidebar_model
+                .project(key.project_id)
+                .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+    }
+
+    /// The folder `view` shows the files of, where nothing Projects lists
+    /// holds it, as Show files opens one. An editor on one file isn't on its
+    /// folder.
+    pub(super) fn outside_folder(&self, view: &RepositoryView) -> Option<ActiveWorktreeKey> {
+        (view.selected_file.is_none() && self.lies_outside_projects(&view.worktree))
+            .then(|| ActiveWorktreeKey::outside_projects(view.worktree.clone()))
     }
 
     pub(super) fn active_folder_scope(&self) -> bool {

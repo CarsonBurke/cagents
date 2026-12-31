@@ -3452,6 +3452,6 @@ fn the_narrowest_inspectors_bar_fits_everything_in_it() {
             .any(|(control, _)| control.as_ref() == Some(&id))
     };
     assert!(has(action_id(card, Kind::OpenInEditor)));
-    assert!(!has(action_id(card, Kind::ShowFolder)));
+    assert!(!has(action_id(card, Kind::ShowFiles)));
     assert!(has(Menu::Inspector(card).opener()));
 }

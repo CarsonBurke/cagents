@@ -2090,6 +2090,19 @@ impl SidebarState {
         self.worktree_view.expanded_directories.contains(path)
     }
 
+    /// Opens the folder at `path` in the file tree, and each it is in. Says
+    /// whether any was closed.
+    pub fn expand_directories_to(&mut self, path: &RepoPath) -> bool {
+        let mut opened = false;
+        for folder in path.as_path().ancestors() {
+            // The last ancestor is the tree's own root, which is no path.
+            if let Ok(folder) = RepoPath::parse(folder) {
+                opened |= self.worktree_view.expanded_directories.insert(folder);
+            }
+        }
+        opened
+    }
+
     pub fn expanded_directory_paths(&self) -> impl Iterator<Item = &RepoPath> {
         self.worktree_view.expanded_directories.iter()
     }

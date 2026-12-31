@@ -1060,6 +1060,7 @@ impl Cagents {
                 == self
                     .quick_action_directory(card)
                     .and_then(|directory| self.worktree_at(directory))
+                    .or_else(|| self.pane_outside_folder(card))
     }
 
     /// Which sections `card`'s inspector shows, in order.
@@ -1944,10 +1945,19 @@ impl Cagents {
                     _ => self
                         .inspected_directory(card)
                         .and_then(|path| self.worktree_at(path))
+                        .or_else(|| self.pane_outside_folder(card))
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }
             }
             pull_request_ui::WorkScope::Removed(_) => None,
+        }
+    }
+
+    /// The folder outside Projects that `card`, an editor, shows the files of.
+    fn pane_outside_folder(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        match &self.card_state(card)?.kind {
+            CardKind::Repository(view) => self.outside_folder(view),
+            _ => None,
         }
     }
 
