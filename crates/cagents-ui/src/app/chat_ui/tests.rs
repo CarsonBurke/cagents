@@ -35941,6 +35941,27 @@ fn removed_account_without_available_alternatives_still_offers_accounts() {
     assert_eq!(app.card_state(card).unwrap().kind, CardKind::Chat(session));
 }
 
+/// Its messages are still in the account's folder, so a chat whose account was
+/// removed opens to them, under the ways to go on with it.
+#[test]
+fn a_chat_whose_account_was_removed_can_still_be_read() {
+    let (mut app, card, _) = live_app(Some(KNOWN_THREAD));
+    let session = chat_runtime(&app, card).session.clone();
+    app.chat_forget(card);
+    app.cards.insert(card, CardRuntime::Loading);
+    let _ = app.open_chat(card, session.clone(), chat::Intent::Restore);
+    let target = chat_runtime_attempt(&app, card);
+    fail_start(
+        &mut app,
+        target,
+        "This Codex account was removed.",
+        chat::Recovery::Account(None),
+    );
+    assert_eq!(chat_runtime(&app, card).session, session);
+    assert!(chat_runtime(&app, card).wants_saved_view());
+    assert!(app.account_recovery_controls(card).is_some());
+}
+
 #[test]
 fn a_forgotten_antigravity_chat_waits_for_its_original_home_to_be_relinked() {
     let provider = Provider::Antigravity;

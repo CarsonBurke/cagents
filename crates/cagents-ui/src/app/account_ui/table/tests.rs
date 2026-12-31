@@ -1829,208 +1829,201 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
     assert!(!app.input_focus.escape_answered, "the key is spent once");
 }
 
-#[test]
-fn removal_menus_say_what_stays_and_send_the_confirmation() {
-    use iced::advanced::{clipboard, widget::Operation};
-    use iced::runtime::{UserInterface, user_interface::Cache};
-    use iced::{Event, Point, Rectangle, Size, mouse};
+/// Taller than the question ever is, at the width of a narrow pane.
+const ASKED: iced::Size = iced::Size::new(320.0, 900.0);
 
-    #[derive(Default)]
-    struct Texts(Vec<(String, Rectangle)>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
-            self.0.push((text.into(), bounds));
-        }
-    }
+fn asked_texts(app: &Cagents) -> Vec<String> {
+    crate::app::chat_ui::tests::texts(asking_menu(app).expect("the menu asks"), ASKED)
+}
+
+fn answer(app: &Cagents, label: &str) -> Vec<Message> {
+    press(asking_menu(app).expect("the menu asks"), ASKED, label)
+}
+
+#[test]
+fn removing_an_account_is_one_short_question() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let managed = app.account_ui.add_managed_fixture(Provider::Codex, 1087);
-    let directory = tempfile::tempdir().unwrap();
-    let linked_home = directory.path().join("linked");
-    std::fs::create_dir(&linked_home).unwrap();
-    let linked_key = uuid::Uuid::new_v4();
-    let mut registry = app.account_ui.registry.clone();
-    registry
-        .link(
-            Provider::Codex,
-            linked_key,
-            linked_home.clone(),
+    let (linked, _home) = linked_home(&mut app);
+    let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
+    const RESTORE: &str = "You can restore it later by signing in again.";
+    const READ: &str =
+        "You can restore it later by signing in again. Until then, its chats can only be read.";
+    const STAYS: &str = "Its login and files stay where they are.";
+    for (id, verb, chats, copy_to, says, enabled) in [
+        // Nothing about its chats has to be decided or waited for.
+        (&managed, "Remove", SavedChats::Counting, None, READ, true),
+        (
+            &managed,
+            "Remove",
+            SavedChats::Counted(12),
             None,
-            app.account_ui.homes.as_ref(),
-            1,
-        )
-        .unwrap();
-    app.account_ui.set_registry(registry);
-    let linked = Account::linked(Provider::Codex, linked_key, linked_home).id();
-    let mut renderer = crate::app::tests::headless_renderer();
-    for width in [700.0, 320.0] {
-        let gone = Account::linked(Provider::Codex, uuid::Uuid::new_v4(), "/gone".into()).id();
-        for (id, forget, chats, copy_to, enabled) in [
-            // Removing one waits until its chats are counted.
-            (&managed, false, SavedChats::Counting, None, false),
-            (&managed, false, SavedChats::Counted(12), None, true),
-            (
-                &managed,
-                false,
-                SavedChats::Counted(12),
-                Some(&linked),
-                true,
-            ),
-            // Its chats aren't left behind because their new place is gone.
-            (&managed, false, SavedChats::Counted(12), Some(&gone), false),
-            (&linked, true, SavedChats::Counted(12), None, true),
-        ] {
-            let id = id.clone();
-            app.account_ui.table.confirm_chats = chats;
-            app.account_ui.table.confirm_copy_to = copy_to.cloned();
-            app.account_ui.table.forget_missing(|id| *id != gone);
-            app.account_ui.table.confirm_remove = Some(id.clone());
-            app.account_ui.table.confirm_in_use = 1;
-            let account = app.account_ui.account(&id).unwrap();
-            let element = menu(&app, account, None, None);
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(width, 600.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut texts = Texts::default();
-            ui.operate(&renderer, &mut texts);
-            let button = if forget {
-                "Forget home"
-            } else {
-                "Remove account"
-            };
+            READ,
+            true,
+        ),
+        (
+            &managed,
+            "Remove",
+            SavedChats::Counted(0),
+            None,
+            RESTORE,
+            true,
+        ),
+        (
+            &managed,
+            "Remove",
+            SavedChats::Counted(12),
+            Some(&linked),
+            RESTORE,
+            true,
+        ),
+        // Its chats aren't left behind because their new place is gone.
+        (
+            &managed,
+            "Remove",
+            SavedChats::Counted(12),
+            Some(&gone),
+            RESTORE,
+            false,
+        ),
+        (&linked, "Forget", SavedChats::Counting, None, STAYS, true),
+    ] {
+        app.account_ui.table.menu = Some(id.clone());
+        app.account_ui.table.confirm_remove = Some(id.clone());
+        app.account_ui.table.confirm_chats = chats;
+        app.account_ui.table.confirm_copying = copy_to.is_some();
+        app.account_ui.table.confirm_copy_to = copy_to.cloned();
+        let name = app
+            .account_ui
+            .plain_name(app.account_ui.account(id).unwrap());
+        let texts = asked_texts(&app);
+        assert_eq!(
+            texts[..2],
+            [format!("{verb} {name}?"), says.to_owned()],
+            "{texts:?}"
+        );
+        let messages = answer(&app, &format!("{verb} {name}"));
+        if enabled {
             assert!(
-                !texts
-                    .0
-                    .iter()
-                    .any(|(text, _)| text.contains("Resuming saved chats will require"))
+                matches!(messages.as_slice(), [Message::AccountUi(Action::RemoveConfirm(received))] if received == id),
+                "{messages:?}"
             );
-            let caption = if forget {
-                "This only removes the home from cagents. Its login, sessions and files stay where they are."
-            } else {
-                "It is signed out and moves to Archived. Its files stay on this computer, where you can restore it and sign in again."
-            };
-            let bounds = texts
-                .0
-                .iter()
-                .find(|(text, _)| text == caption)
-                .expect("visible truthful caption")
-                .1;
-            assert!(bounds.width > 0.0 && bounds.height > 0.0 && bounds.height.is_finite());
-            assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.1);
-            assert!(bounds.y + bounds.height < 600.0);
-            let target = texts
-                .0
-                .iter()
-                .find(|(text, _)| text == button)
-                .expect("button label")
-                .1;
-            let point = Point::new(target.center_x(), target.center_y());
-            let mut messages = Vec::new();
-            let _ = ui.update(
-                &[
-                    Event::Mouse(mouse::Event::CursorMoved { position: point }),
-                    Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
-                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-                ],
-                mouse::Cursor::Available(point),
-                &mut renderer,
-                &mut clipboard::Null,
-                &mut messages,
-            );
-            if enabled {
-                assert!(
-                    matches!(messages.as_slice(), [Message::AccountUi(Action::RemoveConfirm(received))] if *received == id)
-                );
-            } else {
-                assert!(
-                    messages.is_empty(),
-                    "nothing is removed before it is settled where its chats go"
-                );
-            }
+        } else {
+            assert!(messages.is_empty(), "{messages:?}");
         }
     }
 }
 
+/// Copying the chats elsewhere waits behind a button, and an account it can
+/// copy to goes by its name, read whole.
 #[test]
-fn removal_menu_warns_for_default_account_and_shows_plan_failure_reason() {
-    use iced::advanced::widget::Operation;
-    use iced::runtime::{UserInterface, user_interface::Cache};
-    use iced::{Rectangle, Size};
-
-    #[derive(Default)]
-    struct Texts(Vec<String>);
-    impl Operation for Texts {
-        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
-            visit(self);
-        }
-        fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
-            self.0.push(text.into());
-        }
-    }
-
-    let collect =
-        |app: &Cagents, id: &AccountId, project: Option<(crate::model::ProjectId, &str, &Path)>| {
-            let mut renderer = crate::app::tests::headless_renderer();
-            let account = app.account_ui.account(id).unwrap();
-            let element = menu(app, account, project, None);
-            let mut ui = UserInterface::build(
-                element,
-                Size::new(500.0, 600.0),
-                Cache::new(),
-                &mut renderer,
-            );
-            let mut texts = Texts::default();
-            ui.operate(&renderer, &mut texts);
-            texts.0
-        };
-
+fn copying_the_chats_of_a_removed_account_is_folded_away() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let managed = app.account_ui.add_managed_fixture(Provider::Codex, 1091);
-    let managed_account = app.account_ui.account(&managed).unwrap().account.clone();
-    app.choose_accounts_for_test(|registry| {
-        registry.set_default(&managed_account);
-        registry.set_project_default(Path::new("/work/cagents"), &managed_account);
-    });
-    app.account_ui.table.confirm_remove = Some(managed.clone());
+    let source = app.account_ui.add_managed_fixture(Provider::Codex, 1091);
+    let target = app.account_ui.add_managed_fixture(Provider::Codex, 1092);
+    let long = "a-very-long-address-that-has-no-room-on-one-line@a-long-domain.example.invalid";
+    let account = app.account_ui.account(&target).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(long.into())));
+    drop(app.update(Message::AccountUi(Action::Remove(source.clone()))));
+    app.account_ui.table.confirm_chats = SavedChats::Counted(2_301);
+
+    let copy = "Copy its chats to another account";
+    let texts = asked_texts(&app);
+    assert!(!texts.iter().any(|text| text.contains(long)), "{texts:?}");
+    let messages = answer(&app, copy);
+    let [message] = messages.as_slice() else {
+        panic!("{messages:?}");
+    };
+    drop(app.update(message.clone()));
+    let texts = asked_texts(&app);
+    assert!(texts.iter().any(|text| text == long), "{texts:?}");
+    assert!(
+        !texts.iter().any(|text| text.contains("own login")),
+        "{texts:?}"
+    );
+
+    let messages = answer(&app, long);
+    let [message] = messages.as_slice() else {
+        panic!("{messages:?}");
+    };
+    drop(app.update(message.clone()));
+    assert_eq!(app.account_ui.table.confirm_copy_to, Some(target));
+    // Folded away again, they stay with it.
+    drop(app.update(Message::AccountUi(Action::RemoveCopying(false))));
+    assert_eq!(app.account_ui.table.confirm_copy_to, None);
+
     app.account_ui.table.confirm_chats =
         SavedChats::Unavailable("An account history entry is a symbolic link.".into());
-
-    let project = Some((
-        crate::model::ProjectId::new(),
-        "cagents",
-        Path::new("/work/cagents"),
-    ));
-    let texts = collect(&app, &managed, project);
+    let texts = asked_texts(&app);
     assert!(
         texts.iter().any(|text| {
-            text.starts_with(
-                "New Codex chats use this account, and cagents is set to it. They will use ",
-            )
-        }),
-        "{texts:?}"
-    );
-    assert!(
-        texts.iter().any(|text| {
-            text == "Its saved chats couldn't be counted: An account history entry is a symbolic link. They stay with it."
-        }),
-        "{texts:?}"
-    );
-
-    // Adding a second alternative switches the fallback wording to automatic selection.
-    let _second = app.account_ui.add_managed_fixture(Provider::Codex, 1092);
-    let texts = collect(&app, &managed, None);
-    assert!(
-        texts.iter().any(|text| {
-            text == "New Codex chats use this account, and 1 project is set to it. They will go back to Auto, which picks one of your other accounts."
+            text == "Its chats can't be copied to another account: An account history entry is a symbolic link."
         }),
         "{texts:?}"
     );
 }
+
+/// What keeps an account from being removed is named, with the button that
+/// closes it, for as long as it does.
+#[test]
+fn a_pane_in_the_way_of_a_removal_is_named_and_closed_there() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let managed = app.account_ui.add_managed_fixture(Provider::Claude, 5);
+    let home = app
+        .account_ui
+        .account(&managed)
+        .and_then(|state| state.account.resolved_home())
+        .expect("a managed account has a home");
+    let _ = app.insert_terminal_card(
+        crate::app::terminal_launch::fresh_terminal_session(crate::model::LaunchRecipe {
+            unset_environment: Default::default(),
+            program: "/bin/sh".into(),
+            arguments: Vec::new(),
+            working_directory: "/".into(),
+            environment: std::collections::BTreeMap::from([(
+                account::home_variable(Provider::Claude).unwrap().to_owned(),
+                home.display().to_string(),
+            )]),
+        }),
+        None,
+    );
+    drop(app.update(Message::AccountUi(Action::Remove(managed.clone()))));
+    let [card] = app.cards_on_account(&managed)[..] else {
+        panic!("one pane uses it");
+    };
+    let title = app
+        .repository_chrome(app.card_state(card).unwrap())
+        .into_owned();
+    let name = app
+        .account_ui
+        .plain_name(app.account_ui.account(&managed).unwrap());
+    let texts = asked_texts(&app);
+    assert!(texts.iter().any(|text| *text == title), "{texts:?}");
+    assert!(
+        answer(&app, &format!("Remove {name}")).is_empty(),
+        "nothing is removed under an open pane"
+    );
+    let messages = answer(&app, &format!("Close {title}"));
+    assert!(
+        matches!(messages.as_slice(), [Message::EndCard(closed)] if *closed == card),
+        "{messages:?}"
+    );
+    let messages = answer(&app, &format!("Go to {title}"));
+    assert!(
+        matches!(messages.as_slice(), [Message::AccountUi(Action::RemovalPane(shown))] if *shown == card),
+        "{messages:?}"
+    );
+
+    app.durable.cards.retain(|state| state.id != card);
+    assert!(
+        matches!(
+            answer(&app, &format!("Remove {name}")).as_slice(),
+            [Message::AccountUi(Action::RemoveConfirm(id))] if *id == managed
+        ),
+        "it can be removed once nothing is in the way"
+    );
+}
+
 #[test]
 fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
     let session_of = |reported: &str, width: f32| {

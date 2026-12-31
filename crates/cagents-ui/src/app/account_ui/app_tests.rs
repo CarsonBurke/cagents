@@ -5859,30 +5859,6 @@ fn a_removed_account_hands_the_keyboard_to_add_account() {
 }
 
 #[test]
-fn removing_an_account_counts_the_cards_open_on_it() {
-    let mut app = context_inspector_test_app(false);
-    let managed = app.account_ui.add_managed_fixture(Provider::Claude, 5);
-    let home = app
-        .account_ui
-        .account(&managed)
-        .and_then(|state| state.account.resolved_home())
-        .expect("a managed account has a home");
-    let launch = LaunchRecipe {
-        unset_environment: Default::default(),
-        program: "/bin/sh".into(),
-        arguments: Vec::new(),
-        working_directory: PathBuf::from("/"),
-        environment: BTreeMap::from([(
-            account::home_variable(Provider::Claude).unwrap().to_owned(),
-            home.display().to_string(),
-        )]),
-    };
-    let _ = app.insert_terminal_card(fresh_terminal_session(launch), None);
-    let _ = app.update(Message::AccountUi(Action::Remove(managed.clone())));
-    assert_eq!(app.account_ui.table.confirm_in_use, 1);
-}
-
-#[test]
 fn only_a_provider_with_accounts_offers_a_choice_of_them() {
     let mut app = context_inspector_test_app(false);
     app.account_ui.add_managed_fixture(Provider::Claude, 6);
@@ -9398,9 +9374,7 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
         app.account_ui.table.confirm_chats,
         table::SavedChats::Counted(12)
     );
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        target.clone(),
-    )))));
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(target.clone()))));
 
     let (id, move_to) = (source.clone(), Some(target.clone()));
     let task = app.archive_account_via(source.clone(), move |operation| {
@@ -9461,9 +9435,7 @@ async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason(
     );
 
     // Sidecar files left out of the copy are reported in a warning notice.
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        target.clone(),
-    )))));
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(target.clone()))));
     let task = app.archive_account_via(source.clone(), |_| {
         Ok(Archived {
             revision: 11,
@@ -9503,9 +9475,7 @@ async fn account_removal_reports_left_out_files_timeout_and_plan_failure_reason(
     // A reply timeout says the removal is still running in the background,
     // not "Couldn't finish removing".
     drop(app.update(Message::AccountUi(Action::Remove(target.clone()))));
-    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(Some(
-        source.clone(),
-    )))));
+    drop(app.update(Message::AccountUi(Action::RemoveCopyTo(source.clone()))));
     let task = app.archive_account_via(target.clone(), |_| {
         Err(RequestError::TimedOut(
             "the daemon did not answer within 1800 s".into(),

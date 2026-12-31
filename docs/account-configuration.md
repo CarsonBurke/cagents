@@ -993,8 +993,10 @@ is uncertain, inspect the account list before retrying.
 ## Archiving a managed account
 
 In the app, open the account's menu in the Accounts pane and choose **Remove
-account**. It counts the saved chats and asks whether to copy them to another
-account of the same provider. The account then appears under **Archived**, where
+account**. If open panes use the account, the question names them and can close
+them. The saved chats stay with the account and can still be read; to go on with
+them, copy them to another account of the same provider in the same question.
+The account then appears under **Archived**, where
 **Restore** lists it again and **Sign out** finishes a sign-out that was
 interrupted. From a terminal:
 

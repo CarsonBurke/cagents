@@ -1285,13 +1285,16 @@ impl Cagents {
                 // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
+                // One whose account was removed can be read in the account's
+                // folder, under the ways to go on with it.
                 if matches!(
                     failure.recovery,
                     chat::Recovery::Retry
                         | chat::Recovery::DaemonLost
                         | chat::Recovery::UpdateStopped
                         | chat::Recovery::AfterRestart
-                ) && !account_removed
+                        | chat::Recovery::Account(_)
+                ) && account_source.is_none()
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(

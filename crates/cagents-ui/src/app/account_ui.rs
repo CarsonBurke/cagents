@@ -694,6 +694,31 @@ impl State {
         }
     }
 
+    /// What the question of removing an account calls it and those its chats
+    /// can go to: its name alone, or its agent's where it has none. The
+    /// CLI's own account is told from another of that name by its folder.
+    fn plain_name(&self, account: &AccountState) -> String {
+        let system = account.account.is_system();
+        if system
+            && self.registry.label(&account.account).is_none()
+            && account.email(&self.registry).is_none()
+        {
+            return format!("{} account", account.account.provider.label());
+        }
+        let name = self.name(account, false);
+        let shared = system
+            && self
+                .of(account.account.provider)
+                .any(|other| other.id != account.id && self.name(other, false) == name);
+        match account.account.resolved_home().filter(|_| shared) {
+            Some(home) => format!(
+                "{name} ({})",
+                self.display_home_path(&home.to_string_lossy())
+            ),
+            None => name,
+        }
+    }
+
     /// [`Self::display_name`], naming both logins a disputed login's
     /// records name when `both`.
     fn name(&self, account: &AccountState, both: bool) -> String {
@@ -2712,9 +2737,13 @@ pub enum Action {
         id: AccountId,
         result: Result<account::remote::RemovalPlan, RequestError>,
     },
-    /// Chooses the account that gets a copy of the removed one's saved
-    /// chats; `None` leaves them with it.
-    RemoveCopyTo(Option<AccountId>),
+    /// Shows the accounts the removed one's saved chats can be copied to, or
+    /// leaves them with it.
+    RemoveCopying(bool),
+    /// Chooses the account that gets a copy of them.
+    RemoveCopyTo(AccountId),
+    /// Goes to a pane that keeps the account from being removed.
+    RemovalPane(CardId),
     /// A managed account was signed out and archived, or why it wasn't.
     /// `copied_to` names the account its chats were copied to.
     Archived {
@@ -2826,7 +2855,9 @@ impl Action {
                 | Self::RenameCommit
                 | Self::Remove(_)
                 | Self::RemoveConfirm(_)
+                | Self::RemoveCopying(_)
                 | Self::RemoveCopyTo(_)
+                | Self::RemovalPane(_)
                 | Self::ArchiveDuplicate(_)
                 | Self::ShowArchived(_)
                 | Self::Unarchive(_)

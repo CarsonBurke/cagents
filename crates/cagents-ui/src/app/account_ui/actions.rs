@@ -2734,7 +2734,6 @@ impl Cagents {
                     .account(&id)
                     .is_some_and(|state| state.account.registry_key().is_some())
                 {
-                    self.account_ui.table.confirm_in_use = self.cards_on_account(&id);
                     self.account_ui.table.menu = Some(id.clone());
                     self.account_ui.table.confirm_remove = Some(id.clone());
                     let removable = self
@@ -2774,8 +2773,20 @@ impl Cagents {
                 Task::none()
             }
             Action::RemoveCopyTo(target) => {
-                self.account_ui.table.confirm_copy_to = target;
+                self.account_ui.table.confirm_copy_to = Some(target);
                 Task::none()
+            }
+            Action::RemoveCopying(open) => {
+                let table = &mut self.account_ui.table;
+                table.confirm_copying = open;
+                if !open {
+                    table.confirm_copy_to = None;
+                }
+                Task::none()
+            }
+            Action::RemovalPane(card) => {
+                self.account_ui.table.close_popups();
+                cosmic::task::message(Message::FocusCard(card))
             }
             Action::RemoveConfirm(id) => {
                 if self
@@ -5177,6 +5188,7 @@ impl Cagents {
     fn count_saved_chats(&mut self, id: AccountId) -> Task<Message> {
         let table = &mut self.account_ui.table;
         table.confirm_chats = table::SavedChats::default();
+        table.confirm_copying = false;
         table.confirm_copy_to = None;
         if !self
             .account_ui
@@ -5225,7 +5237,7 @@ impl Cagents {
         let copied_to = move_to
             .as_ref()
             .and_then(|target| state.account(target))
-            .map(|target| state.referred_name(target));
+            .map(|target| state.plain_name(target));
         cosmic::task::future(async move {
             let archived = id.clone();
             let result = tokio::task::spawn_blocking(move || {
@@ -5801,10 +5813,10 @@ impl Cagents {
         })
     }
 
-    /// How many open conversations and terminals run on account `id`.
-    pub(super) fn cards_on_account(&self, id: &AccountId) -> usize {
+    /// The open conversations and terminals that run on account `id`.
+    pub(super) fn cards_on_account(&self, id: &AccountId) -> Vec<CardId> {
         let Some(state) = self.account_ui.account(id) else {
-            return 0;
+            return Vec::new();
         };
         let provider = state.account.provider;
         self.durable
@@ -5813,18 +5825,19 @@ impl Cagents {
             .filter(|card| card.existence.is_open())
             .filter_map(|card| match &card.kind {
                 CardKind::Chat(session) if session.launch.provider == provider => {
-                    Some(&session.launch.recipe)
+                    Some((card.id, &session.launch.recipe))
                 }
-                CardKind::Terminal(session) => Some(&session.launch),
+                CardKind::Terminal(session) => Some((card.id, &session.launch)),
                 _ => None,
             })
-            .filter(|recipe| {
+            .filter(|(_, recipe)| {
                 names_home(provider, recipe)
                     && self
                         .running_account(provider, recipe)
                         .is_some_and(|account| &account.id == id)
             })
-            .count()
+            .map(|(card, _)| card)
+            .collect()
     }
 
     /// Whether a composer lists the accounts its conversation could run on.

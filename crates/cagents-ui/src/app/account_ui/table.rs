@@ -65,10 +65,10 @@ pub(in crate::app) struct Table {
     pub(in crate::app) provider_menu: Option<Provider>,
     /// The row whose menu is asking to confirm a removal.
     pub(in crate::app) confirm_remove: Option<AccountId>,
-    /// How many open cards run on the account being removed.
-    pub(in crate::app) confirm_in_use: usize,
     /// The saved chats of the managed account being removed.
     pub(in crate::app) confirm_chats: SavedChats,
+    /// Whether the accounts they can be copied to are shown.
+    pub(in crate::app) confirm_copying: bool,
     /// The account they are copied to first, rather than staying with it.
     pub(in crate::app) confirm_copy_to: Option<AccountId>,
     /// Whether the Codex account whose menu is open has settings of its own,
