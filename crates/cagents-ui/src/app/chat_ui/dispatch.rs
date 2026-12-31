@@ -439,10 +439,7 @@ impl Cagents {
             self.say_in_chat(target.card, why);
             return Task::none();
         }
-        if runtime.asks_again_to_move_queue() {
-            runtime.send_followups();
-            return self.dispatch_queued(target);
-        }
+        runtime.drop_waiting_message_note();
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }

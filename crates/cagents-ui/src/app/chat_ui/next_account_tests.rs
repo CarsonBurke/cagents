@@ -618,16 +618,48 @@ fn a_message_the_provider_keeps_is_said_to_go_first() {
         chat.note()
     );
 
-    // Send now asks for it once more rather than send it on the old account.
+    // Send now does what the note said, and nothing else goes there.
     let target = chat.target();
     drop(
         chat.app
             .update(Message::ChatUi(Action::SendQueuedNow(target))),
     );
-    assert!(chat_runtime(&chat.app, chat.card).is_recalling("Kept"));
-    chat.lets_go("Kept", true);
-    assert_eq!(chat.waiting(), ["Kept", "Go on"]);
+    assert_eq!(chat.note(), None);
+    assert!(!chat.moving() && !chat.sends_queue());
+    assert_eq!(chat.waiting(), ["Go on"]);
+    settle(&mut chat.app, chat.card, Ok(()));
+    chat.report(|snapshot| {
+        snapshot.queued_messages.clear();
+        snapshot.busy = true;
+        snapshot.turn_generation += 1;
+    });
+    assert!(!chat.moving() && !chat.sends_queue());
+    chat.end_turn();
     assert!(chat.moving() && !chat.sends_queue());
+}
+
+/// A stop leaves the queue to the reader, also where the move held it before.
+#[test]
+fn a_stop_takes_over_a_queue_the_move_held() {
+    use crate::agent::background::{Task as Left, Tasks};
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    chat.work();
+    chat.pick(&other);
+    chat.queue("Then do this");
+    chat.report(|snapshot| {
+        snapshot.busy = false;
+        snapshot.left_running = Tasks::new([Left::new(None, "npm run dev", true)]);
+    });
+    assert!(!chat.moving());
+    // Another turn ran and was stopped, from another device say.
+    chat.report(|snapshot| {
+        snapshot.turn_generation += 1;
+        snapshot.unknown_turn_stopped_by_reader = true;
+        snapshot.left_running = Tasks::default();
+    });
+    assert!(!chat.moving() && !chat.sends_queue());
+    assert!(chat_runtime(&chat.app, chat.card).followups_wait_for_reader());
 }
 
 /// A refused move leaves the queue to the person. Picking where it goes

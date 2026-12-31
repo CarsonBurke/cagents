@@ -1191,9 +1191,10 @@ impl Runtime {
             && !self.followups_go_after(snapshot)
             && !self.update_holds
         {
-            if !waited && let Some(next) = &mut self.next_account {
-                // The reader's stop holds them now, whatever the move did.
-                next.forget_hold();
+            if let Some(next) = &mut self.next_account
+                && next.yield_hold_to_stop(snapshot.turn_generation)
+            {
+                self.drop_waiting_message_note();
             }
             self.followups_stopped = true;
         }
