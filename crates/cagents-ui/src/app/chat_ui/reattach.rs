@@ -885,6 +885,9 @@ impl Cagents {
             && matches!(self.cards.get(&card),
                 Some(CardRuntime::Chat(runtime))
                     if runtime.error.as_deref().is_some_and(says_not_running));
+        // The daemon answered for a chat that no connection has brought here,
+        // so from now on this only asks to join it.
+        let joins = refused.is_some() && !unreached && self.card_never_attached(card);
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
         let Some(lost) = reattach.chats.get_mut(&card) else {
@@ -917,6 +920,8 @@ impl Cagents {
             }
         } else if automatic {
             lost.held_quiet = None;
+            lost.coming_up |= joins;
+            lost.attach_only |= joins;
             // A connection that closed as it was installed reports no
             // refusal, and is as worth another attempt as one that says so.
             let again = !blocked
@@ -2924,6 +2929,33 @@ pub(super) mod tests {
         let blocked = chat_runtime(&app, card).start_blocked;
         assert_eq!(blocked, Some(blocked_recovery::Reopen::Unproven));
         assert!(blocked.unwrap().offers_fresh());
+    }
+
+    /// A window that couldn't reach the daemon at first asks for its chats as
+    /// it does when it opens. Once the daemon has refused one, it only joins.
+    #[test]
+    fn a_chat_refused_once_the_daemon_is_back_is_only_joined_from_then_on() {
+        for ends in [false, true] {
+            let mut app = sized_app();
+            let card = first_attach_refused(&mut app, TAKING_OVER);
+            app.reattach_forget(card);
+            let target = chat_runtime(&app, card).target;
+            app.chat_runtime_mut(target).expect("the chat").error =
+                Some("The daemon could not be reached.".into());
+            drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+            let intent = |app: &Cagents| app.chat_ui.attempt(card).map(|out| out.intent);
+            assert_eq!(intent(&app), Some(chat::Intent::Restore));
+            refuse_as(&mut app, card, if ends { NOT_RUNNING } else { TAKING_OVER });
+            if ends {
+                assert!(!app.chat_ui.reattach.tracks(card));
+                continue;
+            }
+            make_attempt(&mut app, card);
+            assert_eq!(intent(&app), Some(chat::Intent::RestoreExisting));
+            refuse_as(&mut app, card, TAKING_OVER);
+            drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+            assert_eq!(intent(&app), Some(chat::Intent::RestoreExisting));
+        }
     }
 
     /// A connection already closed as its answer arrives is a failed attempt,
