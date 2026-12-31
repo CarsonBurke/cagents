@@ -52,6 +52,11 @@ const MENU_WIDTH: f32 = 280.0;
 /// Room for the title of most pull requests, which is what tells them apart.
 const REVIEWS_WIDTH: f32 = 440.0;
 
+/// The least from the middle of a row's icon to that of its checkbox, which is
+/// as large as a row's icon, for a gap between them.
+const CHECK_BELOW_ICON: f32 =
+    (design::LEADING_ICON_SIZE + design::ROW_ICON_SIZE) as f32 / 2.0 + 1.0;
+
 /// The least a row is tall, which holds its lines at the default text size.
 const ROW_MIN_HEIGHT: f32 = 48.0;
 const ROW_TOP: f32 = 5.0;
@@ -63,18 +68,26 @@ fn row_height(typography: design::TypographyConfig) -> f32 {
     (ROW_TOP + lines + ROW_BOTTOM).max(ROW_MIN_HEIGHT)
 }
 
-/// From a row's top to the middle of its title, where its mark is.
+/// From a row's top to the middle of its title, where its icon is.
 fn title_center() -> f32 {
     ROW_TOP + design::line_body() / 2.0
 }
+
+/// From a row's top to the middle of its checkbox: that of the first line about
+/// it, or a little lower where small text would have it touch the icon.
+fn check_center() -> f32 {
+    let about = ROW_TOP + design::line_body() + space::XXS + design::line_caption() / 2.0;
+    about.max(title_center() + CHECK_BELOW_ICON)
+}
+
 /// The line that names a project over its rows.
 const HEADING_HEIGHT: f32 = 32.0;
 /// A line that folds rows away.
 const FOLD_HEIGHT: f32 = 26.0;
 /// Between one line and the next.
 const LINE_GAP: f32 = design::BORDER_WIDTH;
-/// A row's leading edge, which holds its mark and is where it is selected.
-/// The mark keeps to the list grid's icon column, and what follows starts on
+/// A row's leading edge, which holds its icon over its checkbox and is where
+/// it is selected. Both keep to the list grid's icon column, and what follows starts on
 /// its label column, under the text of the filter field.
 const MARK_WIDTH: f32 = design::list::INSET + design::list::TEXT_INDENT;
 /// What a row says of its agent that stopped keeps this much room from what
@@ -690,7 +703,8 @@ impl<'a> View<'a> {
         )
     }
 
-    /// A project's name over its rows, whose picture selects them all.
+    /// A project's picture and name over its rows. The checkbox that selects
+    /// them all keeps to the column of theirs.
     fn heading(&self, group: &'a Group) -> Element<'a, Action> {
         let state = self.state;
         let name = state.facts.project_name(&group.project);
@@ -714,15 +728,16 @@ impl<'a> View<'a> {
             ])
             .into()
         };
-        widget::row::with_children(vec![
-            row_mark(
-                ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
-                Checked::of(picked, total),
-                format!("Select all of {name}"),
-            )
-            .width(MARK_WIDTH)
-            .on_press_maybe(self.gated(Action::CheckProject(group.project.clone())))
-            .into(),
+        let hover = hover_reveal::Region::new();
+        let heading = widget::row::with_children(vec![
+            row_mark(Checked::of(picked, total), format!("Select all of {name}"))
+                .region(&hover)
+                .shown(!state.selection.is_empty())
+                .width(MARK_WIDTH)
+                .on_press_maybe(self.gated(Action::CheckProject(group.project.clone())))
+                .into(),
+            ui_controls::passive_icon(self.picture(&group.project), design::LEADING_ICON_SIZE),
+            widget::Space::new().width(space::S).into(),
             design::body(name)
                 .font(cosmic::font::semibold())
                 .wrapping(iced::widget::text::Wrapping::None)
@@ -731,8 +746,8 @@ impl<'a> View<'a> {
             count,
         ])
         .align_y(Alignment::Center)
-        .height(HEADING_HEIGHT)
-        .into()
+        .height(HEADING_HEIGHT);
+        hover_reveal::region(heading, &hover)
     }
 
     /// How many rows are apart from the rest and why, listing them below or
@@ -762,12 +777,11 @@ impl<'a> View<'a> {
                     .filter(|card| state.selection.contains(card))
                     .count();
                 row_mark(
-                    widget::Space::new(),
                     Checked::of(picked, state.pickable(fold).count()),
                     format!("Select all {words}"),
                 )
                 .width(MARK_WIDTH)
-                .always_shown()
+                .shown(true)
                 .on_press_maybe(self.gated(Action::CheckFold(fold)))
                 .into()
             }
@@ -808,7 +822,7 @@ impl<'a> View<'a> {
         place.option(button, false)
     }
 
-    /// A row: its mark, what the work does and when it last changed, the
+    /// A row: its icon and checkbox, what the work does and when it last changed, the
     /// latest thing that matters about it, how much there is to read, and
     /// who is on it.
     fn row(
@@ -890,9 +904,10 @@ impl<'a> View<'a> {
         let hover = hover_reveal::Region::new();
         let button = widget::button::custom(
             widget::row::with_children(vec![
-                row_mark(entry.glyph(), selected, format!("Select {}", row.title))
+                row_mark(selected, format!("Select {}", row.title))
+                    .beneath(entry.glyph(), title_center(), check_center())
                     .region(&hover)
-                    .line_center(title_center())
+                    .shown(!state.selection.is_empty())
                     .width(MARK_WIDTH)
                     .on_press_maybe(self.gated(Action::Check(row.card.clone())))
                     .sweep(sweep, Action::CheckTo(row.card.clone()))
