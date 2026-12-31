@@ -1257,6 +1257,15 @@ handle_control() {
     elif [ "$subtype" = set_permission_mode ]; then
         requested_mode=$(printf '%s' "$frame" | jq -r '.request.mode // "default"')
         [ "$requested_mode/$allows_bypass" = bypassPermissions/false ] || current_mode=$requested_mode
+    elif [ "$subtype" = background_tasks ]; then
+        # The move itself is in the frames, which wait for this release.
+        tool=$(printf '%s' "$frame" | jq -r '.request.tool_use_id // ""')
+        metadata='{"backgrounded":false}'
+        if [[ $tool =~ ^[A-Za-z0-9_-]+$ && " $open_tools " == *" $tool "* ]]; then
+            metadata='{"backgrounded":true}'
+            : > "$config/fixture-release.backgrounded-$tool"
+        fi
+        log_turn "background_tasks $tool"
     elif [ "$subtype" = set_model ]; then
         model=$(printf '%s' "$frame" | jq -r '.request.model // "haiku"')
     elif [ "$subtype" = apply_flag_settings ] && [ "$fast_fixture" = 1 ]; then
