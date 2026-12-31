@@ -917,12 +917,21 @@ cmd_stop() {
 
 cmd_stop_daemon() {
     require_init
-    local prefix=$install_prefix cli capability
+    local prefix=$install_prefix cli capability left said status
     cli=$(resolve_path "$user_home/.local/bin/cagents")
     [[ $cli == "$prefix"/versions/*/bin/cagents ]] || die 'private daemon stop requires its installed CLI' 2
     [ "$cli" = "$(resolve_path "$prefix/current/bin/cagents")" ] || die 'private daemon stop requires the current build' 2
-    capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight) || return
-    user_env_timeout 5 30 "$cli" --no-start --json daemon stop --confirm "$capability"
+    # What runs may change between the two, as when a window that was just closed lets go of its chats. The service
+    # then refuses, to be asked anew.
+    for left in 4 3 2 1 0; do
+        capability=$(user_env_timeout 5 20 "$cli" --no-start daemon preflight) || return
+        status=0
+        said=$(user_env_timeout 5 30 "$cli" --no-start --json daemon stop --confirm "$capability" 2>&1) || status=$?
+        [ "$status" -ne 0 ] && [ "$left" -gt 0 ] && [[ $said == *'"outcome":"inventory_changed"'* ]] || break
+        sleep 0.5
+    done
+    if [ "$status" -eq 0 ]; then printf '%s\n' "$said"; else printf '%s\n' "$said" >&2; fi
+    return "$status"
 }
 
 cmd_status() {
