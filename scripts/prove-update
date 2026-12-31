@@ -2810,8 +2810,7 @@ class InstalledProof(Proof):
             self.windows.wait_for(lambda titles: any(title.startswith("sh · ") for title in titles), "terminal in the window")
             # First of all, as one of them has to be idle for five minutes. An app from before this can't look at them.
             if self.options.app and hasattr(self.options.app.App, "stopped"):
-                # Codex's can't be written to after an update yet: https://github.com/CarsonBurke/cagents/issues/12246
-                self.stopped = StoppedChats(self, ["claude"])
+                self.stopped = StoppedChats(self, ["claude", *(name for name in self.options.providers if name == "codex")])
                 self.stopped.seed()
 
     def resumed(self, chat):
