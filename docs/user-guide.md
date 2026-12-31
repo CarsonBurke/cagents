@@ -2188,6 +2188,11 @@ An automation you wrote or edited before then now has them at the end of its pro
 to change or delete as you like. A **Permission reviewer** you edited is also told there
 how to judge without the session's task, which it is no longer sent.
 
+The tab of its chat says what was asked first, such as "Permission reviewer · rm -rf build".
+With Claude, **Allowed actions only** and **Read only, never ask** refuse it files outside
+its own folder, so it judges a script by its name. The bot's page and form say so, beside
+a button that gives it **YOLO**, which reads them and also runs anything without asking.
+
 Each run is given one request: what it asks, and which chat asks it, by its ID, title,
 agent, folder and permission mode, and by its device if that is a linked one. It is also
 told whether that folder is a worktree or the project's main checkout, and which computer

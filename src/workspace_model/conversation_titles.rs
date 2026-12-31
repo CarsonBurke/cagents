@@ -121,7 +121,8 @@ const SHORT_LEAST: usize = 16;
 /// The short form of a request that names the conversation it opens: the line
 /// [`channel_title_from_prompt`] picks, else, for a request too short to read
 /// as a task, such as "Refactor", its first line with words. A long line is
-/// cut to its first [`SHORT`] characters or so, with nothing to say so.
+/// cut to its first [`SHORT`] characters or so, with nothing to say so. A
+/// permission request cagents hands an automation is named by what it asks.
 pub fn request_title(prompt: &str) -> Option<String> {
     request_title_with_images(prompt, false)
 }
@@ -189,6 +190,10 @@ fn without_bold_marks(text: &str) -> Cow<'_, str> {
 
 /// [`request_title`] for a prompt with independently known image attachments.
 pub fn request_title_with_images(prompt: &str, has_image: bool) -> Option<String> {
+    // A command reads as written: none of it is reasons or courtesy.
+    if let Some(asked) = crate::agent_execution::mailbox::permission_asked(prompt) {
+        return channel_title(asked);
+    }
     let mut lines = candidates(prompt, has_image).peekable();
     let first = lines.peek().map(|(_, title)| title.clone());
     best_task(lines).or(first).map(shortened)

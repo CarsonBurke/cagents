@@ -4,7 +4,7 @@
 //! `workspace_model::ChatNames` for the order.
 use super::{Registry, SCHEMA_VERSION, command_runs};
 use crate::{
-    agent_execution::{agent_label, console_agent},
+    agent_execution::{Origin, agent_label, console_agent},
     model::{TerminalId, TerminalSession},
     workspace_model::{
         ChatNames, UNNAMED_CONVERSATION, channel_title, image_placeholder_prompt, request_title,
@@ -40,6 +40,51 @@ impl SavedNames {
         .title()
         .map(str::to_owned)
     }
+}
+
+/// The name of the automation that started the agent `a`, as a column of a
+/// query over agents.
+pub(super) const AUTOMATION_NAME: &str = "(SELECT json_extract(d.summary, '$.name')
+    FROM automations d WHERE d.id = json_extract(a.origin, '$.Automation.id'))";
+
+/// What an agent is called from its own name, that of the `automation` that
+/// started it and its first task. A permission request is what another chat
+/// asked for, so the automation that answers it goes before it: a chat called
+/// `rm -rf build` would read as the one that runs that.
+pub(super) fn agent_title(
+    name: Option<&str>,
+    automation: Option<&str>,
+    task: Option<&str>,
+) -> String {
+    let answers = || {
+        automation.filter(|_| {
+            task.and_then(crate::agent_execution::mailbox::permission_asked)
+                .is_some()
+        })
+    };
+    agent_label(name.or_else(answers).unwrap_or_default(), task)
+}
+
+/// What names the channel made for an agent of `origin` that begins with
+/// `task`, as [`agent_title`] names its chat.
+pub(super) fn channel_title_of_agent(
+    db: &Connection,
+    origin: &Origin,
+    task: &str,
+) -> Result<Option<String>, String> {
+    let Origin::Automation { id } = origin else {
+        return Ok(request_title(task));
+    };
+    if crate::agent_execution::mailbox::permission_asked(task).is_none() {
+        return Ok(request_title(task));
+    }
+    let automation: Option<String> = db
+        .prepare_cached("SELECT json_extract(summary, '$.name') FROM automations WHERE id = ?1")
+        .map_err(|error| error.to_string())?
+        .query_row([id.to_string()], |row| row.get(0))
+        .optional()
+        .map_err(|error| error.to_string())?;
+    Ok(Some(agent_title(None, automation.as_deref(), Some(task))))
 }
 
 /// How much of an agent's first task is read to name it, which is what
@@ -124,7 +169,8 @@ impl Registry {
                             nullif(trim(json_extract(
                                 r.request, '$.destination.Saved[1].title')), ''),
                             json_extract(r.request, '$.prompt')), 1, ?2),
-                        {title}
+                        {title},
+                        {AUTOMATION_NAME}
                    FROM live_agents a
                    LEFT JOIN agent_runs r ON r.rowid = (
                         SELECT first.rowid FROM agent_runs first
@@ -138,17 +184,19 @@ impl Registry {
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
                 ))
             })
             .optional()
             .map_err(error)?;
-        names.started_as = started.and_then(|(name, task, command)| {
+        names.started_as = started.and_then(|(name, task, command, automation)| {
             command
                 .as_deref()
                 .and_then(command_runs::run_title)
                 .or_else(|| {
-                    (name.is_some() || task.is_some())
-                        .then(|| agent_label(name.as_deref().unwrap_or_default(), task.as_deref()))
+                    (name.is_some() || task.is_some()).then(|| {
+                        agent_title(name.as_deref(), automation.as_deref(), task.as_deref())
+                    })
                 })
         });
         Ok(names)

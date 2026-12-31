@@ -4763,10 +4763,11 @@ impl Registry {
         let mut query = self
             .db
             .prepare_cached(&format!(
-                "SELECT a.id, a.record, r.id, r.request, {title} FROM {source} a LEFT JOIN agent_runs r
+                "SELECT a.id, a.record, r.id, r.request, {title}, {automation} FROM {source} a LEFT JOIN agent_runs r
                  ON r.rowid=(SELECT min(first.rowid) FROM agent_runs first WHERE first.agent=a.id)
              ORDER BY a.rowid DESC LIMIT 1024",
                 title = super::command_runs::run_title_column(version),
+                automation = super::chat_names::AUTOMATION_NAME,
             ))
             .map_err(|error| error.to_string())?;
         let rows = query
@@ -4777,12 +4778,14 @@ impl Registry {
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<String>>(3)?,
                     row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
                 ))
             })
             .map_err(|error| error.to_string())?;
         let mut labels = Vec::new();
         for row in rows {
-            let (id, agent, run, request, command) = row.map_err(|error| error.to_string())?;
+            let (id, agent, run, request, command, automation) =
+                row.map_err(|error| error.to_string())?;
             let Some(agent) = readable("agents", &id, decode::<Agent>(&agent)) else {
                 continue;
             };
@@ -4795,8 +4798,9 @@ impl Registry {
             });
             labels.push((
                 agent.id,
-                crate::agent_execution::agent_label(
-                    agent.name.as_deref().unwrap_or_default(),
+                super::chat_names::agent_title(
+                    agent.name.as_deref(),
+                    automation.as_deref(),
                     request.as_ref().map(Submit::subject),
                 ),
             ));

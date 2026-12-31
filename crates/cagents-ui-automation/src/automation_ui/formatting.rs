@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::chat::permission_mode;
+use crate::settings_widgets::{Setting, field};
 
 /// What is said of an account, after the icon of the provider it signs in to.
 pub(super) fn beside_provider<'a, Message: 'a>(
@@ -109,6 +110,53 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
     }
 }
 
+/// The mode that lets an agent of `provider`, which answers permission prompts
+/// in `mode`, read the files they are about, if `mode` keeps it from that:
+/// they are in other chats' folders, and it would judge by a command's name.
+/// It is the one a new Permission reviewer has.
+pub(super) fn reading_mode(provider: Provider, mode: Option<&str>) -> Option<&'static str> {
+    mode.filter(|mode| permission_mode::reads_only_its_folder(provider, mode))?;
+    crate::agent_execution::permission::PortablePermission::Full
+        .resolve(provider)
+        .ok()
+}
+
+/// [`reading_mode`] for the agent of `definition`.
+pub(super) fn cannot_read(definition: &crate::automations::Definition) -> Option<&'static str> {
+    let agent = &definition.agent;
+    definition
+        .has_permission_prompt()
+        .then(|| reading_mode(agent.provider, agent.permission_mode.as_deref()))?
+}
+
+/// Beneath the permissions of a bot that can't read what it judges: that it
+/// can't, and what gives it `mode`, which can.
+pub(super) fn cannot_read_row<'a>(
+    provider: Provider,
+    mode: &'static str,
+    change: Option<Action>,
+) -> Setting<'a, Action> {
+    let to = format!("Change to {}", permission_label(provider, Some(mode)));
+    field(
+        "It can’t read files outside its own folder",
+        "",
+        crate::ui_controls::button::secondary(to)
+            .id(allow_reading_id())
+            .on_press_maybe(change)
+            .into(),
+    )
+}
+
+/// What lets a bot read what it judges.
+pub(super) fn allow_reading_id() -> widget::Id {
+    widget::Id::new("automation.allow-reading")
+}
+
+/// What opens the form of the bot shown.
+pub(super) fn edit_button_id() -> widget::Id {
+    widget::Id::new("automation.edit")
+}
+
 /// The name of the folder at `path`.
 pub(super) fn folder_name(path: &std::path::Path) -> String {
     path.file_name()
@@ -155,8 +203,8 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::AnswerWaiting => "Checking waiting prompts…",
         Pending::Mutate
         | Pending::Turn { .. }
-        | Pending::CheckTriggers(_)
-        | Pending::EditTriggers(_)
+        | Pending::CheckChange(_)
+        | Pending::SaveChange(_)
         | Pending::CheckFolder(_)
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",

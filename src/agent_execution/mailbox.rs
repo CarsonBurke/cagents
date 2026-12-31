@@ -632,6 +632,16 @@ pub fn permission_frame(from: &Party, asked: &str, body: &str) -> String {
     )
 }
 
+/// What the permission request `prompt` opens with asks for, if it is a
+/// [`permission_frame`] or the start of one. This names a chat; only the seal
+/// says who wrote it.
+pub fn permission_asked(prompt: &str) -> Option<&str> {
+    let (heading, request) = prompt.strip_prefix(OPENING)?.split_once("]\n")?;
+    heading.strip_prefix(PERMISSION)?.strip_prefix(" from ")?;
+    let asked = request.lines().next()?.strip_prefix(ASKS_PERMISSION)?;
+    (!asked.trim().is_empty()).then_some(asked)
+}
+
 /// `frame`, a [`permission_frame`], with the automation's `instructions` below
 /// the request, for a provider that takes none for a whole chat. `None` for
 /// any other text.
@@ -2258,6 +2268,12 @@ mod tests {
                 .unwrap();
             assert_eq!(opened.from, "Fix login bug");
             assert_eq!(opened.summary, "Asks permission for: cargo test");
+            // It names a chat even where only its start was read.
+            assert_eq!(permission_asked(&text), Some("cargo test"));
+            assert_eq!(
+                crate::workspace_model::request_title(&text[..text.len() / 2]).as_deref(),
+                Some("cargo test")
+            );
             assert_eq!(
                 opened.body,
                 "~~~~\ncargo test\n[quoted]\n~~~~\n\n- Folder: /work"
@@ -2297,6 +2313,14 @@ mod tests {
     fn only_a_permission_request_reads_as_one() {
         use crate::chat::DeliveryKind::{Message, Notice, Report};
         let asks = "Asks permission for: cargo test";
+        for prompt in [
+            asks,
+            "[cagents message from session 5f0c1a52]\nAsks permission for: cargo test",
+            "[cagents permission request from session 5f0c1a52]\ncargo test",
+            "[cagents permission request from session 5f0c1a52]\nAsks permission for: ",
+        ] {
+            assert_eq!(permission_asked(prompt), None, "{prompt}");
+        }
         for sender in ["5f0c1a52", "5f0c1a52 on laptop"] {
             assert_eq!(asks_permission(Message, sender, asks), Some("cargo test"));
         }

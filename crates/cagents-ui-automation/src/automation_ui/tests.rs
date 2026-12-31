@@ -10734,7 +10734,7 @@ fn a_bot_that_is_on_stays_on_with_other_triggers() {
     state.update(remove());
     let refusal = StartProblem::FolderDifferent.why_paused().to_owned();
     assert!(answer(&mut state, Err(refusal.clone())).is_none());
-    assert!(state.other_triggers.is_none());
+    assert!(state.unsaved_change.is_none());
     assert_eq!(state.selected.as_ref().unwrap().revision, bot.revision);
     assert_eq!(said(&state, "Use this folder"), 1);
 
@@ -11432,7 +11432,7 @@ fn what_the_person_made_of_a_bot_is_turned_on_by_one_press() {
     };
     for (pending, agrees) in [
         (Pending::Mutate, true),
-        (Pending::EditTriggers(TriggerChange::Restore), true),
+        (Pending::SaveChange(PageChange::RestoreTrigger), true),
         (Pending::Turn { on: true }, true),
         (Pending::Turn { on: false }, false),
         (Pending::Show { id: bot.id }, false),
@@ -11961,4 +11961,94 @@ fn a_form_is_left_while_the_page_beneath_it_is_read() {
     assert!(state.update(Action::AllHistory).is_some());
     assert!(state.is_all_history());
     assert_eq!(state.page_bot(), None);
+}
+
+/// The files a permission prompt is about are in other chats' folders. A bot
+/// whose mode refuses it those says so, on its page and in its form, beside
+/// what gives it one that doesn't.
+#[test]
+fn a_reviewer_that_cant_read_says_so_beside_what_changes_it() {
+    const SAYS: &str = "read files outside its own folder";
+    let change = ("Change to YOLO".to_owned(), true);
+    let shown = |provider, mode: Option<&str>, when: When| {
+        let mut state = reviewing(Vec::new());
+        let definition = &mut state.selected.as_mut().unwrap().definition;
+        definition.agent.provider = provider;
+        definition.agent.account = None;
+        definition.agent.permission_mode = mode.map(Into::into);
+        definition.when = when;
+        state
+    };
+    let prompts = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    for (provider, mode, when) in [
+        (Provider::Claude, Some("bypassPermissions"), prompts.clone()),
+        (Provider::Claude, Some("auto"), prompts.clone()),
+        (Provider::Claude, None, prompts.clone()),
+        // Its sandbox reads everything.
+        (Provider::Codex, Some("never/read-only"), prompts.clone()),
+        // What it works on is in its folder.
+        (
+            Provider::Claude,
+            Some("dontAsk"),
+            When::External { label: None },
+        ),
+    ] {
+        let mut state = shown(provider, mode, when);
+        assert_eq!(said(&state, SAYS), 0, "{provider:?} {mode:?}");
+        state.update(Action::Edit);
+        assert_eq!(said(&state, SAYS), 0, "{provider:?} {mode:?} in the form");
+    }
+
+    for mode in ["dontAsk", crate::agent::claude::READ_ONLY] {
+        let mut state = shown(Provider::Claude, Some(mode), prompts.clone());
+        for width in [420.0, 900.0] {
+            assert!(buttons(&state, width).contains(&change), "{mode} {width}");
+        }
+        assert_eq!(said(&state, SAYS), 1);
+        state.update(Action::Edit);
+        assert!(buttons(&state, 900.0).contains(&change));
+        let draft = state.draft.as_ref().unwrap();
+        let full = draft
+            .permission_choices()
+            .iter()
+            .position(|choice| choice == "bypassPermissions")
+            .unwrap();
+        state.update(Action::Permission(full));
+        assert_eq!(
+            state.draft.as_ref().unwrap().permission,
+            "bypassPermissions"
+        );
+        assert_eq!(said(&state, SAYS), 0);
+    }
+
+    // Pressed on the page, it is saved and the bot stays on.
+    let mut state = shown(Provider::Claude, Some("dontAsk"), prompts);
+    let bot = state.selected.clone().unwrap();
+    let press = |revision| Action::AllowReading {
+        id: bot.id,
+        revision,
+    };
+    assert!(state.update(press(bot.revision + 1)).is_none());
+    assert_eq!(said(&state, "It changed as you pressed that"), 1);
+    assert_eq!(
+        sent(state.update(press(bot.revision))),
+        Some(turn_on(&bot, false))
+    );
+    let Some(Request::Edit { definition, .. }) =
+        answer(&mut state, Err(crate::automations::CONFIRM_ENABLING.into()))
+    else {
+        panic!("it is saved");
+    };
+    let mut wanted = bot.definition.clone();
+    wanted.agent.permission_mode = Some("bypassPermissions".into());
+    assert_eq!(definition, wanted, "nothing else changes");
+    let mut off = saved(&state, false);
+    off.definition = definition;
+    assert_eq!(
+        answer(&mut state, Ok(Response::Automation(Box::new(off.clone())))),
+        Some(turn_on(&off, true))
+    );
+    assert_eq!(said(&state, SAYS), 0);
 }

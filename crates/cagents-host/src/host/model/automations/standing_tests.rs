@@ -25,6 +25,11 @@ fn answering(registry: &mut Registry, mut definition: Definition) -> Automation 
 }
 
 fn claim(registry: &mut Registry, id: Uuid, now: u64) -> Accepted {
+    claim_for(registry, id, INPUT, now)
+}
+
+/// Claims a run that decides `input`.
+fn claim_for(registry: &mut Registry, id: Uuid, input: &str, now: u64) -> Accepted {
     let automation = registry.automation(id).unwrap();
     registry
         .claim_automation(
@@ -37,7 +42,7 @@ fn claim(registry: &mut Registry, id: Uuid, now: u64) -> Accepted {
             },
             None,
             false,
-            Some(INPUT),
+            Some(input),
             now,
         )
         .unwrap()
@@ -342,4 +347,45 @@ fn a_prompt_waits_for_the_person_when_no_new_chat_can_start() {
     assert_eq!(claimed.firing.state, FiringState::Failed);
     assert_eq!(claimed.firing.diagnostic.as_deref(), Some(refusal));
     assert_given_away(&registry, &first);
+}
+
+/// Its chat is called by the bot and what was asked, in every listing, and so
+/// is the channel made for it: the frame's first line names only a session.
+#[test]
+fn a_chat_that_answers_a_permission_request_says_what_was_asked() {
+    use crate::agent_execution::mailbox::{Party, permission_frame};
+    let (mut registry, _directory, definition) = fixture();
+    let automation = answering(&mut registry, definition);
+    let name = automation.definition.name.clone();
+    let asks = Party {
+        lineage: None,
+        session: Some(crate::model::TerminalId::new()),
+        title: Some("Fix login bug".into()),
+        device: None,
+    };
+    let request = permission_frame(&asks, "rm -rf build; make", "- Folder: /work");
+    let accepted = claim_for(&mut registry, automation.id, &request, 200);
+    let called = format!("{name} · rm -rf build; make");
+    let agent = bind_fixture_agent(&mut registry, &accepted.agent);
+    assert_eq!(
+        registry.agent_labels().unwrap(),
+        [(agent.id, called.clone())]
+    );
+    let session = agent.session.as_ref().unwrap().id();
+    assert_eq!(
+        registry.saved_names(session).unwrap().name(None),
+        Some(called.clone())
+    );
+    let crate::agent_execution::Placement::Channel(channel) = agent.placement else {
+        panic!("placed nowhere, it gets a channel: {:?}", agent.placement);
+    };
+    let title: String = registry
+        .db
+        .query_row(
+            "SELECT title FROM channels WHERE id = ?1",
+            [channel.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(title, called);
 }

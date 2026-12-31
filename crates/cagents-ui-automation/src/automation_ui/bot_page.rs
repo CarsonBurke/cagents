@@ -8,6 +8,9 @@ use crate::settings_widgets::{Setting, card, field, list_card, titled};
 use crate::ui_controls::Icon;
 use cosmic::iced::widget::text::Wrapping;
 
+/// The fact that says what a bot's agent may do.
+const PERMISSIONS: &str = "Permissions";
+
 /// Something to know of a bot: a row of its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Fact {
@@ -63,15 +66,10 @@ impl Fact {
     }
 }
 
-/// `facts` on a card, as Settings has its rows.
+/// `rows` on a card, as Settings has them.
 fn facts_card<'a, Message: Clone + 'static>(
-    facts: Vec<Fact>,
-    whole: impl Fn() -> Whole<Message>,
+    rows: Vec<Setting<'a, Message>>,
 ) -> Element<'a, Message> {
-    let rows = facts
-        .into_iter()
-        .map(|fact| fact_row(fact, whole()))
-        .collect();
     crate::settings_widgets::group("", "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
@@ -160,7 +158,7 @@ pub(super) fn undo_removal_id() -> widget::Id {
 pub(super) fn permissions_fact(definition: &Definition) -> Fact {
     let agent = &definition.agent;
     let label = permission_label(agent.provider, agent.permission_mode.as_deref());
-    Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
+    Fact::new(PERMISSIONS, crate::hidden_text::shown_line(label), "")
 }
 
 impl State {
@@ -220,6 +218,27 @@ impl State {
             facts.push(Fact::new("Note", crate::hidden_text::NOTE, "").written());
         }
         facts
+    }
+
+    /// [`Self::facts`] as rows. That it can't read what it judges is said
+    /// beneath the permissions that keep it from that.
+    fn fact_rows<'a>(&self, selected: &Automation, waits: bool) -> Vec<Setting<'a, Action>> {
+        let facts = self.facts(selected);
+        let mut rows = Vec::with_capacity(facts.len() + 1);
+        for fact in facts {
+            let unread = (fact.name == PERMISSIONS)
+                .then(|| cannot_read(&selected.definition))
+                .flatten();
+            rows.push(fact_row(fact, self.whole(selected, None)));
+            rows.extend(unread.map(|mode| {
+                let change = (!waits).then_some(Action::AllowReading {
+                    id: selected.id,
+                    revision: selected.revision,
+                });
+                cannot_read_row(selected.definition.agent.provider, mode, change)
+            }));
+        }
+        rows
     }
 
     /// Where its runs work. Whose events start them is said of each trigger.
@@ -312,6 +331,7 @@ impl State {
         }
         controls.push(
             crate::ui_controls::icon_button(BotAction::Edit.icon(), BotAction::Edit.label())
+                .id(edit_button_id())
                 .on_press_maybe((!busy).then_some(Action::Edit))
                 .into(),
         );
@@ -373,9 +393,7 @@ impl State {
         page.extend(self.standing(selected, waits));
         let triggers = self.triggers(selected, calendar);
         page.push(self.triggers_section(selected, triggers, waits));
-        page.push(facts_card(self.facts(selected), || {
-            self.whole(selected, None)
-        }));
+        page.push(facts_card(self.fact_rows(selected, waits)));
         page.push(self.instructions(selected));
         if let Some(decisions) = self
             .decisions

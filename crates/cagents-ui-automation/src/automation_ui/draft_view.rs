@@ -609,6 +609,19 @@ impl Draft {
             choices.iter().position(|mode| *mode == self.permission),
             Action::Permission,
         ));
+        let reads = self
+            .answers_prompts()
+            .then(|| reading_mode(provider, optional(&self.permission).as_deref()))
+            .flatten();
+        if let Some(reads) = reads
+            && let Some(index) = choices.iter().position(|mode| mode == reads)
+        {
+            rows.push(cannot_read_row(
+                provider,
+                reads,
+                Some(Action::Permission(index)),
+            ));
+        }
         if !self.stewards() {
             let choices = self.keep_choices();
             rows.push(select_row(

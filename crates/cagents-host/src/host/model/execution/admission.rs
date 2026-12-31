@@ -3,6 +3,7 @@
 //! caller's write transaction.
 
 use super::super::{
+    chat_names::channel_title_of_agent,
     command_runs::{self, AcceptedCommand, Prepared, SubmissionError},
     commands::remember_command_project_in,
     lineage, mailbox,
@@ -30,7 +31,7 @@ use crate::{
     },
     commands::{RoutingReason, RunError},
     model::{AgentId, ChannelId, RunId, TerminalId},
-    workspace_model::{TARGET_PROJECT_NOT_OPEN, request_title},
+    workspace_model::TARGET_PROJECT_NOT_OPEN,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
@@ -323,7 +324,7 @@ impl Registry {
                         None => titled_channel(
                             tx,
                             &agent.spec.target.repository,
-                            request_title(&request.prompt),
+                            channel_title_of_agent(tx, origin, &request.prompt)?,
                             &agent.spec,
                             creator,
                         )?,
@@ -404,10 +405,10 @@ impl Registry {
                     match left {
                         Some(channel) => Placement::Channel(channel),
                         None => {
-                            let title = selection
-                                .title
-                                .map(str::to_owned)
-                                .or_else(|| request_title(request.subject()));
+                            let title = match selection.title {
+                                Some(title) => Some(title.to_owned()),
+                                None => channel_title_of_agent(tx, origin, request.subject())?,
+                            };
                             place_new_agent(tx, spec, title, creator)?
                         }
                     }
@@ -1456,7 +1457,8 @@ pub(in crate::host::model) fn rehome_automation_agent(
     if let Some(channel) = preferred {
         destination.target.placement = Some(Placement::Channel(channel));
     }
-    agent.placement = place_new_agent(tx, &destination, request_title(prompt), None)?;
+    let title = channel_title_of_agent(tx, &agent.origin, prompt)?;
+    agent.placement = place_new_agent(tx, &destination, title, None)?;
     tx.execute(
         "UPDATE agents SET record=CASE WHEN json_extract(record,'$.process_end') IS NULL THEN ?2
              ELSE json_set(?2,'$.process_end',json_extract(record,'$.process_end')) END

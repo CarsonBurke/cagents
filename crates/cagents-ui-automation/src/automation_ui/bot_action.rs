@@ -284,7 +284,7 @@ impl State {
                 // Nor have they agreed to a folder that couldn't be looked at.
                 .filter(|draft| !matches!(draft.folder_look(), Some(Err(_))))
                 .and_then(|draft| draft.agreed_command.clone().ok()),
-            Pending::EditTriggers(_)
+            Pending::SaveChange(_)
             | Pending::Mutate
             | Pending::Turn { on: true }
             | Pending::SaveFolder(_)
