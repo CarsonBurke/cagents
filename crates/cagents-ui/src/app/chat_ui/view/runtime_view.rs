@@ -3021,7 +3021,11 @@ impl Runtime {
         // block so the dropdown shares the bar's margins and keeps its field
         // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        let covered = if let Some(bar) = self.find_bar(content_width) {
+        let covered = if let Some(bar) = self.find_bar(
+            content_width,
+            transitioning,
+            waiting_for_account_home || waiting_for_workspace,
+        ) {
             let mut find = Vec::with_capacity(2);
             find.push(bar);
             let covered = find_list.map_or(0.0, |(list, height)| {
@@ -3512,6 +3516,7 @@ impl Runtime {
         if !snapshot.requests.is_empty() {
             content.push(self.with_keys_resting(self.requests_view(
                 available,
+                stop_available,
                 content_width,
                 pane_height,
                 prompt_answering.as_ref(),
@@ -4618,7 +4623,7 @@ impl Runtime {
             // The ring is a glyph; a screen reader hears what its tooltip
             // says, which in the tightest pane is also the only figure.
             let ring = crate::ui_controls::labelled(
-                crate::ui_controls::budget_radial(meter.fraction),
+                crate::ui_controls::budget_radial_toned(meter.fraction, meter.tone.ring_tone()),
                 detail.clone(),
             );
             spend.push(crate::interaction::tooltip_above(

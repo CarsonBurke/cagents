@@ -5325,6 +5325,37 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
     }
 }
 
+/// Visual urgency of the conversation's context ring. Healthy context stays
+/// in the neutral accent shared by every gauge; warning and critical tones
+/// match [`design::BUDGET_WARNING`] and [`design::BUDGET_CRITICAL`] so the
+/// context ring speaks the same visual language as the account ring beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTone {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl ContextTone {
+    fn of_used(used: f32) -> Self {
+        if used > design::BUDGET_CRITICAL {
+            Self::Critical
+        } else if used > design::BUDGET_WARNING {
+            Self::Warning
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn ring_tone(self) -> Option<design::Tone> {
+        match self {
+            Self::Normal => None,
+            Self::Warning => Some(design::Tone::Themed(design::warning_color)),
+            Self::Critical => Some(design::Tone::Themed(design::destructive_color)),
+        }
+    }
+}
+
 /// What a conversation's context ring says, measured against the point where
 /// the provider compacts it on its own: 262k tokens of a 1M window that
 /// compacts at 300k is 87% of the way there, not 26%. Where it does not
@@ -5337,6 +5368,9 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
 struct ContextMeter {
     /// The ring's fill.
     fraction: f32,
+    /// The ring's semantic urgency, based on how full the context budget is
+    /// regardless of whether the label shows used or left.
+    tone: ContextTone,
     /// The caption beside the ring: `13% left` or `87% used`.
     figure: String,
     /// The tooltip: the figure in words, the counts behind it, and the
@@ -5369,6 +5403,7 @@ impl ContextMeter {
             AccountUsageDisplay::Left => (100 - used_percent, 1.0 - used as f32, "left"),
             AccountUsageDisplay::Used => (used_percent, used as f32, "used"),
         };
+        let tone = ContextTone::of_used(used as f32);
         let figure = format!("{percent}% {suffix}");
         let counts = format!(
             "{} of {} tokens",
@@ -5394,6 +5429,7 @@ impl ContextMeter {
         };
         Some(Self {
             fraction,
+            tone,
             figure,
             detail: format!(
                 "{headline} · {} in · {} out",

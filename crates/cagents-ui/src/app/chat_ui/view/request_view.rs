@@ -57,6 +57,16 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the composer holds what should change about this plan.
     pub(in crate::app::chat_ui) revising: bool,
     pub(in crate::app::chat_ui) available: bool,
+    /// Whether stopping the turn is currently available (matching the
+    /// composer's Stop control).
+    pub(in crate::app::chat_ui) stop_available: bool,
+    /// Why Stop cannot be pressed right now when `!stop_available && !stopping`.
+    pub(in crate::app::chat_ui) stop_disabled_reason: Option<Cow<'static, str>>,
+    /// Whether the conversation's turn is currently running and can be stopped
+    /// from an unanswerable request card.
+    pub(in crate::app::chat_ui) stoppable: bool,
+    /// Whether a stop for this turn is already under way.
+    pub(in crate::app::chat_ui) stopping: bool,
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
@@ -120,6 +130,10 @@ impl<'a> RequestCard<'a> {
             noting: false,
             revising: false,
             available: true,
+            stop_available: true,
+            stop_disabled_reason: None,
+            stoppable: false,
+            stopping: false,
             settling: false,
             surface: RequestSurface::Transcript,
             keys: CardKeys::None,
@@ -856,12 +870,28 @@ impl<'a> RequestCard<'a> {
             // A provider can ask something this surface has no answer for -
             // a consent dialog it wants to draw itself. Saying so is the
             // difference between a panel with no controls and a panel whose
-            // controls failed to appear.
-            return design::caption(
-                "This request cannot be answered here. Interrupt the turn to cancel it.",
-            )
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into();
+            // controls failed to appear; when a turn is running, offer Stop
+            // directly instead of telling the reader to hunt for it.
+            let note = design::caption("This request can't be answered here.")
+                .class(cosmic::theme::Text::Custom(design::muted_text));
+            if !self.stoppable && !self.stopping {
+                return note.into();
+            }
+            let can_stop = self.stop_available && !self.stopping && !self.settling;
+            let mut stop = crate::ui_controls::button::secondary("Stop turn")
+                .instead("Stopping…", self.stopping)
+                .on_press_maybe(can_stop.then(|| action(Action::Interrupt(self.target))));
+            if !self.stopping && !self.stop_available {
+                stop = stop.disabled_reason(
+                    self.stop_disabled_reason
+                        .clone()
+                        .unwrap_or(Cow::Borrowed("This chat isn't ready to stop right now.")),
+                );
+            }
+            return widget::row::with_children(vec![note.width(Length::Fill).into(), stop.into()])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .into();
         }
         let main = self.main_answer().map(|choice| &choice.id);
         let faces: Vec<_> = set_out(request, self.card)
@@ -1415,6 +1445,7 @@ impl Runtime {
     pub(super) fn requests_view<'a>(
         &'a self,
         available: bool,
+        stop_available: bool,
         content_width: f32,
         pane_height: f32,
         prompt_answering: Option<&crate::prompt_answering_ui::SessionReview>,
@@ -1453,6 +1484,11 @@ impl Runtime {
                     noting: self.denial_notes.contains(&request.id),
                     revising: card.is_some_and(|card| self.revises(card)),
                     available,
+                    stop_available,
+                    stop_disabled_reason: (!stop_available && !self.stopping())
+                        .then(|| self.stop_disabled_reason()),
+                    stoppable: self.turn_under_way() && !self.provider_stopped(),
+                    stopping: self.stopping(),
                     settling: self.request_cards.settling(),
                     surface,
                     keys,
@@ -2998,5 +3034,172 @@ mod tests {
             "Approve and accept edits automatically"
         );
         assert_eq!(short_hint_label("Allow once"), "Allow once");
+    }
+
+    #[test]
+    fn unanswerable_request_offers_stop_turn_button_while_running() {
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "consent-1".into(),
+            title: "External approval".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![],
+            subject: None,
+        };
+        let answers = Answers::new();
+
+        // While a turn is running, offers a direct Stop turn button.
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(PANE);
+        let mut running = RequestCard {
+            stoppable: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut running, &renderer, PANE);
+        let shown = operated(
+            &mut running,
+            &mut tree,
+            &node,
+            &renderer,
+            TextsAndProse::default(),
+        )
+        .0;
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "This request can't be answered here."),
+            "plain unanswerable copy shown: {shown:?}"
+        );
+        let a11y =
+            running
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut running,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(found))] if *found == target),
+            "clicking Stop turn interrupts the turn: {messages:?}"
+        );
+
+        // When stop is unavailable (e.g. disconnected/transitioning), Stop turn
+        // stays visible but disabled with an explanation and dispatches nothing.
+        let mut unavailable = RequestCard {
+            stoppable: true,
+            stop_available: false,
+            stop_disabled_reason: Some("Stop is available once this chat is reached again.".into()),
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut unavailable, &renderer, PANE);
+        let a11y = unavailable.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let stop = button_bounds(&a11y, "Stop turn").expect("disabled Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut unavailable,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "disabled Stop turn must not interrupt: {messages:?}"
+        );
+        drop(unavailable);
+
+        // While the request card is settling, Stop turn does not fire on click.
+        let mut settling = RequestCard {
+            stoppable: true,
+            stop_available: true,
+            settling: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut settling, &renderer, PANE);
+        let a11y =
+            settling
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("settling Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut settling,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "settling Stop turn must not interrupt: {messages:?}"
+        );
+        drop(settling);
+
+        // While stopping, shows Stopping… and dispatches nothing on click.
+        let (stopping_texts, stopping_buttons) = read(RequestCard {
+            stoppable: true,
+            stopping: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        });
+        assert!(
+            stopping_texts.iter().any(|t| t == "Stopping…")
+                || stopping_buttons.iter().any(|b| b == "Stopping…"),
+            "stopping state labels button Stopping…: texts={stopping_texts:?}, buttons={stopping_buttons:?}"
+        );
+
+        // When no turn is running, omits the Stop turn button.
+        let (_, idle_buttons) = read(RequestCard::new(
+            target,
+            AnswerContext::fixture(TerminalId::new()),
+            &request,
+            &answers,
+        ));
+        assert!(
+            !idle_buttons.iter().any(|b| b == "Stop turn"),
+            "idle card omits Stop turn button: {idle_buttons:?}"
+        );
     }
 }

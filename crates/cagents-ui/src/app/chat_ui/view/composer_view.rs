@@ -243,7 +243,7 @@ impl Runtime {
     }
 
     /// Why Stop cannot be pressed right now when no stop is already on its way.
-    fn stop_disabled_reason(&self) -> Cow<'static, str> {
+    pub(super) fn stop_disabled_reason(&self) -> Cow<'static, str> {
         if self.closed_elsewhere {
             "This chat was closed in another window.".into()
         } else if self.queued.is_some() {
@@ -828,32 +828,72 @@ impl Runtime {
                         })
                         .into(),
                     );
+                    let mut fork_rows: Vec<Element<'_, Message>> =
+                        Vec::with_capacity(snapshot.branch_points.len() + usize::from(codex));
                     if codex {
-                        choices.push(
-                            crate::ui_controls::button::secondary("Fork entire chat")
-                                .width(Length::Fill)
-                                .on_press_maybe(enabled.then(|| {
-                                    action(Action::Command(target, Command::Branch { id: None }))
-                                }))
-                                .into(),
-                        );
+                        fork_rows.push(crate::ui_controls::listbox::option(
+                            menu_row(
+                                Some(Icon::Branch),
+                                "Fork entire chat",
+                                "",
+                                crate::ui_controls::FadeEdge::End,
+                                None,
+                                RowCurrent::Menu,
+                            )
+                            .name("Fork entire chat")
+                            .on_press_maybe(enabled.then(|| {
+                                action(Action::Command(target, Command::Branch { id: None }))
+                            })),
+                            false,
+                        ));
                     }
                     for point in &snapshot.branch_points {
-                        choices.push(crate::interaction::tooltip(
-                            crate::ui_controls::button::secondary(point.label.as_str())
-                                .limit(36)
-                                .name(point.label.as_str())
-                                .width(Length::Fill)
-                                .on_press_maybe(enabled.then(|| {
-                                    action(Action::Command(
-                                        target,
-                                        Command::Branch {
-                                            id: Some(point.id.clone()),
-                                        },
-                                    ))
-                                })),
+                        let row: Element<'_, Message> = menu_row(
+                            None,
                             point.label.as_str(),
+                            "",
+                            crate::ui_controls::FadeEdge::End,
+                            None,
+                            RowCurrent::Menu,
+                        )
+                        .name(point.label.as_str())
+                        .on_press_maybe(enabled.then(|| {
+                            action(Action::Command(
+                                target,
+                                Command::Branch {
+                                    id: Some(point.id.clone()),
+                                },
+                            ))
+                        }))
+                        .into();
+                        fork_rows.push(crate::ui_controls::listbox::option(
+                            crate::interaction::tooltip(row, point.label.as_str()),
+                            false,
                         ));
+                    }
+                    if !fork_rows.is_empty() {
+                        let list = crate::interaction::overflow_fade_y(
+                            widget::scrollable(crate::ui_controls::listbox::listbox(
+                                crate::ui_controls::pointer_moves_focus(
+                                    widget::column::with_children(fork_rows)
+                                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                                ),
+                                card_option_id(target.card, "chat-fork-options"),
+                                "Fork points",
+                            ))
+                            .id(card_control_id(target.card, "chat-fork-rows"))
+                            .direction(iced::widget::scrollable::Direction::Vertical(
+                                design::scrollbar(),
+                            ))
+                            .class(cosmic::style::iced::Scrollable::Minimal)
+                            .height(Length::Shrink),
+                            design::floating_fill,
+                        );
+                        choices.push(
+                            widget::container(list)
+                                .max_height(COMPOSER_MENU_CEILING)
+                                .into(),
+                        );
                     }
                     if snapshot.branch_points.is_empty() && self.goes_by_returning() {
                         // Only the agent can list them, and opening this starts

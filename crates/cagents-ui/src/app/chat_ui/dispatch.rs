@@ -1986,7 +1986,7 @@ impl Cagents {
                     // says it is leaving, and it lands in the composer.
                     if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
-                            composer_note::Cause::Recalling,
+                            composer_note::Cause::Returning,
                             "That message is already on its way back to the composer.",
                         );
                     } else if runtime.awaits_recall() {
