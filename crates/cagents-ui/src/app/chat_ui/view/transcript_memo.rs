@@ -2554,9 +2554,12 @@ mod tests {
         let before_theme = render(&runtime, 720.0, false);
         let after_dark = render(&runtime, 720.0, true);
         assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 30);
+        // The rows above the first turn, such as the chat's beginning, take
+        // their colors as they are drawn.
+        let first = runtime.transcript_memo.borrow().turns[0].flat_range.start;
         assert_ne!(
-            after_dark.descriptors[0].revision,
-            before_theme.descriptors[0].revision
+            after_dark.descriptors[first].revision,
+            before_theme.descriptors[first].revision
         );
 
         // 6. Width change invalidates all turns and updates estimates.
@@ -2578,8 +2581,9 @@ mod tests {
         });
         let after_prepend = render(&runtime, 320.0, true);
         assert!(after_prepend.descriptors.len() > before_len);
+        let first = runtime.transcript_memo.borrow().turns[0].flat_range.start;
         assert!(
-            after_prepend.descriptors[0]
+            after_prepend.descriptors[first]
                 .aliases
                 .contains(&scroll::item_id("older-prompt")),
             "prepended history must appear at the start of the cached descriptor table"
