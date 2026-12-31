@@ -1187,10 +1187,6 @@ in one worktree, the menu names each. It also opens the worktree in cagents, in
 an editor you have installed or in the file manager, copies the branch's name or
 the worktree's path, and [deletes the worktree](#removing-a-worktree).
 
-A **dot** beside a title marks work you haven't opened since it last changed.
-To clear it without opening the work, select it and press **Mark as read**. Rows
-that couldn't be marked stay selected, to try again.
-
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
 branch changes, or its agent's chat while there is nothing to read yet. The
@@ -1249,7 +1245,7 @@ that another open candidate was filed from stays. To delete it anyway, choose
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
 link its pull request, or discard it. The page shows its feedback as that
-agent's comment, and the work still counts as new to you.
+agent's comment.
 
 What could not be read, such as while GitHub limits how often it may be asked, is
 said in one line above the list. Click it for each problem, its reason and the

@@ -1636,16 +1636,6 @@ impl State {
         self.range.as_ref()
     }
 
-    /// The pull request on show, the commit whose changes are and when GitHub
-    /// was asked for them. A cached review, which can be older than what
-    /// the person was told of, has none until it does.
-    pub fn shown_commit(&self) -> Option<(&PullRequest, &str, u64)> {
-        let pull_request = &self.target.as_ref()?.pull_request;
-        let range = self.range.as_ref()?;
-        let as_of = self.shown_as_of_ms?;
-        (self.load == LoadState::Ready).then_some((pull_request, range.head.as_str(), as_of))
-    }
-
     pub fn selected(&self) -> Option<&RepoPath> {
         self.selected.as_ref()
     }

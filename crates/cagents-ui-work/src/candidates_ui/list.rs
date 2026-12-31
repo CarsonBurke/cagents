@@ -828,15 +828,6 @@ impl<'a> View<'a> {
                 .width(Length::Fill)
                 .into(),
         ];
-        // What the person hasn't opened as it is now is marked as a sidebar
-        // row marks its news, with a dot after its title rather than a
-        // heavier title.
-        if state.unread.contains(&row.card) {
-            title.push(ui_controls::decorative(crate::sidebar::attention_mark(
-                AttentionState::Unread,
-                design::ROW_ICON_SIZE,
-            )));
-        }
         let touched = entry.touched(calendar);
         let name = self.name(&entry, halt.is_some(), words.as_ref(), touched.as_ref());
         title.extend(touched.map(|touched| {
@@ -1429,9 +1420,6 @@ impl<'a> View<'a> {
         let state = self.state;
         let row = entry.row;
         let mut name = vec![row.title.clone()];
-        if state.unread.contains(&row.card) {
-            name.push("unread".to_owned());
-        }
         match &entry.pull_request {
             Some(known) => name.push(format!(
                 "{} #{}",
@@ -1552,15 +1540,6 @@ impl<'a> View<'a> {
             .padding([space::XS, space::S])
             .on_press_maybe(self.gated(action))
         };
-        let unread = state.selected_unread().count();
-        if unread > 0 {
-            toolbar = toolbar.push(choice(
-                "Mark as read",
-                unread,
-                format!("Mark {unread} as read"),
-                Action::ReadSelected,
-            ));
-        }
         let dismissable = state.targets(rows::is_open).len();
         if state.dismissing {
             toolbar = toolbar.push(
