@@ -214,6 +214,8 @@ pub struct TextInput<'a, Message> {
     always_active: bool,
     /// The text input tracks and manages the input value in its state.
     manage_value: bool,
+    /// Whether text of several lines is pasted as it is.
+    keeps_lines: bool,
     window_id: window::Id,
 }
 
@@ -261,6 +263,7 @@ where
             helper_text: None,
             always_active: false,
             manage_value: false,
+            keeps_lines: false,
             window_id: crate::widget::text_context_menu::current_window_id(),
         }
     }
@@ -479,6 +482,15 @@ where
         self
     }
 
+    /// Keeps the line breaks and tabs of text that is pasted or dropped here,
+    /// where running its lines together would change what it means. They are
+    /// left out otherwise, as this shows one line.
+    #[inline]
+    pub const fn keeps_lines(mut self) -> Self {
+        self.keeps_lines = true;
+        self
+    }
+
     /// Draws the [`TextInput`] with the given [`Renderer`], overriding its
     /// [`Value`] if provided.
     ///
@@ -610,13 +622,14 @@ where
             state.cancel_pastes();
             state.dragging_state = None;
         }
+        // With its line breaks, or the end of the text isn't where it is.
         let old_value = state
             .value
             .raw()
             .buffer()
             .lines
             .iter()
-            .map(|l| l.text())
+            .flat_map(|l| [l.text(), l.ending().as_str()])
             .collect::<String>();
         if state.is_secure != self.is_secure
             || old_value != self.value.to_string()
@@ -974,6 +987,7 @@ where
             line_height,
             layout,
             self.manage_value,
+            self.keeps_lines,
             self.always_active,
         );
 
@@ -1458,6 +1472,18 @@ pub fn layout<Message>(
     layout::Node::with_children(limits.resolve(width, size.height, size), nodes)
 }
 
+/// What of `text` goes in as it is pasted or dropped. One line copied with its
+/// line break goes in without it, or what is typed next would be on another
+/// line, which doesn't show.
+fn pasted_text(text: &str, keeps_lines: bool) -> String {
+    let line = text.trim_end_matches(['\r', '\n']);
+    let text = if line.contains('\n') { text } else { line };
+    let kept = |c| keeps_lines && matches!(c, '\n' | '\t');
+    text.chars()
+        .filter(|c| !c.is_control() || kept(*c))
+        .collect()
+}
+
 // TODO: Merge into widget method since iced has done the same.
 /// Processes an [`Event`] and updates the [`State`] of a [`TextInput`]
 /// accordingly.
@@ -1490,6 +1516,7 @@ pub fn update<'a, Message: Clone + 'static>(
     line_height: text::LineHeight,
     layout: Layout<'_>,
     manage_value: bool,
+    keeps_lines: bool,
     always_active: bool,
 ) {
     let update_cache = |state: &mut State, value: &Value| {
@@ -2238,7 +2265,7 @@ pub fn update<'a, Message: Clone + 'static>(
             if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
                 let mut pasted = false;
                 for text in state.pending_paste.drain_ready() {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    let filtered = pasted_text(&text, keeps_lines);
                     let content = Value::new(&filtered);
                     if state.paste_held {
                         state.is_pasting = Some(content.clone());
@@ -2399,7 +2426,7 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
 
-                let filtered: String = content.chars().filter(|c| !c.is_control()).collect();
+                let filtered = pasted_text(&content, keeps_lines);
                 apply_paste(
                     unsecured_value,
                     &mut state.cursor,
@@ -3259,6 +3286,11 @@ fn measure_cursor_and_scroll_offset(
     let byte_index = value.byte_index_at_grapheme(cursor_index);
     let position = paragraph
         .cursor_position(0, byte_index, affinity)
+        .or_else(|| {
+            // Of several lines only the first shows, and what is past it is at its end.
+            let end = value.to_string().find(['\r', '\n'])?;
+            paragraph.cursor_position(0, end.min(byte_index), affinity)
+        })
         .unwrap_or(Point::ORIGIN);
 
     // The visible window in paragraph coordinates is:

@@ -10958,6 +10958,27 @@ fn shell_trigger(command: &str) -> When {
     }
 }
 
+/// The form has one line for a command that may be a script.
+#[test]
+fn saving_another_field_keeps_every_line_of_a_command() {
+    let script = "set -eu\nif test -e inbox; then\n\tcat inbox\nfi\n";
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    existing.definition.when = shell_trigger(script);
+    state.selected = Some(existing);
+    state.update(Action::Edit);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let Some(Effect::Request {
+        request: Request::Edit { definition, .. },
+        ..
+    }) = state.update(Action::Save)
+    else {
+        panic!("the change is saved");
+    };
+    assert_eq!(definition.name, "Renamed");
+    assert_eq!(definition.when, shell_trigger(script));
+}
+
 /// Whoever enables a bot agrees to all of what it runs, so its page has that
 /// without another press.
 #[test]
