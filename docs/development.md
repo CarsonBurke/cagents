@@ -4779,7 +4779,8 @@ was told to try again shortly, or whose service had just gone, is sent again.
 `--report FILE` keeps every number, with the share of a switch in which something on the
 computer waited for a CPU, the disk or memory (`cpu_stalled`, `io_stalled`,
 `memory_stalled`) and the CPU time used by everybody (`cpu_s`) and by anybody but this proof and
-its private user (`others_cpu_s`). A busy computer takes up to three times as long for the
+its private user (`others_cpu_s`). `stalled_meanwhile` has the same shares for only the
+longest time without a service, where a short wait for the disk shows. A busy computer takes up to three times as long for the
 same switch. The limits stay the same, but a failure that took too long says `too_busy` if
 it met its limit without the time others can have cost it: `cpu_stalled` times their share
 of the CPU time, for as much of the wait as was measured, until the new version

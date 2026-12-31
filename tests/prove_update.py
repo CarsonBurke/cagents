@@ -1041,6 +1041,10 @@ class Watching(unittest.TestCase):
         watch.answers = [(0.0, 0.01, serving(1)), (0.03, 0.04, None), (0.06, 0.07, {"serving": False, "pid": 2}),
                          (0.09, 0.21, serving(2)), (0.23, 0.24, serving(2))]
         self.assertEqual(watch.longest_wait_ms(), 200.0)
+        # Where the system doesn't tell of memory, the rest is said all the same.
+        watch.stalled = {0.01: {"cpu": 1.0, "io": 2.0, "memory": 0.0}, 0.07: {"cpu": 1.5}, 0.21: {"cpu": 1.05, "io": 2.15}}
+        self.assertEqual(watch.stalled_meanwhile(), {"cpu": 0.25, "io": 0.75})
+        self.assertEqual(proof.Watch("/nowhere").stalled_meanwhile(), {})
         self.assertEqual(watch.serving(but=1), (0.24, serving(2)))
         self.assertIsNone(watch.serving(but=2))
         self.assertIsNone(watch.serving(after=0.3))
@@ -1749,7 +1753,7 @@ class Busy(unittest.TestCase):
             leg = {"leg": 1}
             with patch.object(proof, "Traffic", lambda *_: proof.nullcontext(traffic)), \
                     patch.object(proof, "Watch", lambda *_, **__: proof.nullcontext(
-                        SimpleNamespace(longest_wait_ms=lambda: 400.0))), \
+                        SimpleNamespace(longest_wait_ms=lambda: 400.0, stalled_meanwhile=dict))), \
                     patch.object(proof, "Family", lambda _: proof.nullcontext(SimpleNamespace(summary=lambda _: {}))), \
                     patch.object(proof, "Stalls", lambda: order.append("measure") or SimpleNamespace(
                         shares=lambda: {"cpu_stalled": stalled})), \

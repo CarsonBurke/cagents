@@ -506,6 +506,7 @@ class Watch:
     def __init__(self, path, asks=True):
         self.path = path
         self.answers = []  # (asked at, answered at, the answer or None)
+        self.stalled = {}  # by when it answered, for how long something on the computer had waited until then
         self.stopped = threading.Event()
         self.may_ask = threading.Event()
         if asks:
@@ -520,7 +521,9 @@ class Watch:
                 answer = ask(self.path, {"ask": "hello"}).get("hello")
             except (OSError, ValueError):
                 answer = None
-            self.answers.append((asked, time.monotonic(), answer))
+            answered = time.monotonic()
+            self.stalled[answered] = Stalls.read()
+            self.answers.append((asked, answered, answer))
             self.stopped.wait(0.02)
 
     def __enter__(self):
@@ -545,12 +548,20 @@ class Watch:
         return max((answered for _, answered, answer in self.answers if answer and answer.get("pid") == pid),
                    default=None)
 
-    def longest_wait_ms(self):
-        """The longest time without a service that serves, as a client that asks again sees it."""
+    def longest_wait(self):
+        """The longest time without a service that serves, as a client that asks again sees it: from when until when."""
         served = [answered for _, answered, answer in self.answers if answer and answer.get("serving")]
-        if len(served) < 2:
-            return None
-        return round(max(b - a for a, b in zip(served, served[1:])) * 1000.0, 1)
+        return max(zip(served, served[1:]), key=lambda wait: wait[1] - wait[0], default=None)
+
+    def longest_wait_ms(self):
+        wait = self.longest_wait()
+        return round((wait[1] - wait[0]) * 1000.0, 1) if wait else None
+
+    def stalled_meanwhile(self):
+        """The shares of that time in which something on the computer waited, which those of the whole switch hide."""
+        since, until = self.longest_wait() or (None, None)
+        before, after = self.stalled.get(since, {}), self.stalled.get(until, {})
+        return {what: round((after[what] - before[what]) / (until - since), 2) for what in before if what in after}
 
 
 def typing_issues(lines, answered, unanswered):
@@ -1746,6 +1757,7 @@ class Proof(torture.TortureRun):
             leg["flushes"] = flushes.summary(trace.calls(), self.root, pressed + wall, usable + wall)
         limit = USABLE_MS if strike else FIRST_ANSWER_MS
         leg["longest_wait_ms"] = watch.longest_wait_ms()
+        leg["stalled_meanwhile"] = watch.stalled_meanwhile()
         if not trace and (leg["longest_wait_ms"] is None or leg["longest_wait_ms"] > limit):
             self.record_failure("client_waited_too_long", "startup",
                                 f"{leg['longest_wait_ms']} ms without a serving service, not {limit}",
