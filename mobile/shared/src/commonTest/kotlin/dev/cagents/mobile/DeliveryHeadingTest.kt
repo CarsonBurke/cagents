@@ -94,6 +94,8 @@ class DeliveryHeadingTest {
         val chat = chat(task, ItemBody.Text("All fine."), task)
         assertEquals("0", chat.startingTask?.id)
         assertTrue(chat.showsBeginning)
+        // Alone, its row says it already.
+        assertFalse(chat(task, ItemBody.Text("All fine.")).showsBeginning)
         val heading = task.heading(started = true)
         assertEquals("Started by Tidy the release notes and links", heading)
         assertEquals("Started by Tidy the release no…", shortStarter(heading))

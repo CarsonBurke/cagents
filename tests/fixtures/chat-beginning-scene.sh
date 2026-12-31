@@ -96,6 +96,6 @@ bot=$("$ne" cli --json automation create --definition "$notes/definition.json" |
 sleep 12
 "$ne" drive click 'switch sidebar to Bots' >/dev/null
 "$ne" drive wait 'Morning review' --timeout 30 >/dev/null
-"$ne" drive click 'Morning review' >/dev/null
+"$ne" drive click 'Morning review ·' >/dev/null
 sleep 5
 shot bot

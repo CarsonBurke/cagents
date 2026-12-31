@@ -365,9 +365,9 @@ val Conversation.startingTask: Item?
         body.sender.isNotEmpty() && (body.summary.isEmpty() || body.summary.trim() == body.body.trim())
     }
 
-/** Whether to say that the chat begins above its first message. One question and its answer needs nothing there. */
+/** Whether to say that the chat begins above its first message. One message and its answer needs nothing there. */
 val Conversation.showsBeginning: Boolean
-    get() = firstMessage != null && (startingTask != null || items.count { it.asks } > 1)
+    get() = firstMessage != null && items.count { it.asks } > 1
 
 /** [heading], that of a [Conversation.startingTask], with room left on its line for the task. */
 fun shortStarter(heading: String): String {
