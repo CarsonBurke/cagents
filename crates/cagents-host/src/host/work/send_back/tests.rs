@@ -1083,6 +1083,32 @@ fn a_conflict_that_is_gone_by_then_is_not_sent() {
     assert_eq!(fixture.message(7, Problem::Conflict), None);
 }
 
+/// A daemon may have ended before it wrote down the listing with the problem.
+#[test]
+fn a_listing_from_before_an_agent_was_told_does_not_show_its_problem_gone() {
+    let mut fixture = Fixture::new(conflicting());
+    fixture.handed_over();
+    fixture.look(61);
+    let settled = |fixture: &Fixture| {
+        let name = ["github.com/me/repo#7".to_owned()];
+        let told = fixture
+            .daemon
+            .work
+            .store(|store| store.told(&name))
+            .unwrap();
+        told[&name[0]].iter().all(|told| told.settled)
+    };
+    assert!(!settled(&fixture));
+
+    fixture.says(json!({}));
+    fixture.list(START);
+    fixture.look(63);
+    assert!(!settled(&fixture));
+    fixture.list(65);
+    fixture.look(66);
+    assert!(settled(&fixture));
+}
+
 #[test]
 fn a_check_that_fails_for_one_event_and_passes_for_another_is_told_of_twice_at_most() {
     let failed_at = |head: &str| {

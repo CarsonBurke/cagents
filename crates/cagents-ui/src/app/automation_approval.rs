@@ -1878,7 +1878,7 @@ impl Cagents {
                                 TransientNotice::success(
                                     Raised::Asked,
                                     shown_line(format!(
-                                        "Enabled bot {}",
+                                        "Turned on bot {}",
                                         automation.definition.name
                                     )),
                                 )
@@ -2026,7 +2026,7 @@ impl Cagents {
                 // Last, since it may be long and its lines can read as anything.
                 rows.push(design::caption("Prompt").into());
                 rows.push(notice_body(state.prompt.shown(&definition.prompt)));
-                (rows, "Approve and enable")
+                (rows, "Approve and turn on")
             }
             Proposal::Command(command) => {
                 let definition = &command.definition;

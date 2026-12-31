@@ -3875,6 +3875,19 @@ fn an_empty_list_denies_no_chat_while_chats_are_still_being_read() {
     assert_eq!(app.resume_empty_reason(), "No chats in shop yet.");
 }
 
+/// The widest reach is one computer's chats, so it goes by that computer and
+/// promises none of a linked one's.
+#[test]
+fn the_widest_reach_is_named_after_its_computer() {
+    let scope = Scope {
+        project: "shop".into(),
+        ..Scope::default()
+    };
+    assert_eq!(scope.label(Reach::Everywhere), "This computer");
+    assert_eq!(scope.place(Reach::Everywhere), "on this computer");
+    assert_eq!(scope.place(Reach::Project), "in shop");
+}
+
 /// Choosing a chat that runs in a terminal of this window goes to that
 /// terminal, so its row says it is open, however the row was found. One whose
 /// agent ended there is not.

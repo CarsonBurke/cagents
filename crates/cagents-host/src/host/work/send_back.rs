@@ -385,8 +385,15 @@ impl<E: ProcessExecutor> Watcher<E> {
         }
         let objections = self.objections(work, candidate);
         let mut read = reading(pull_request, objections.as_deref());
-        read.gone
-            .retain(|gone| told.iter().any(|told| !told.settled && told.cause == *gone));
+        // A listing from before the agent was told, as an earlier daemon can
+        // have left, doesn't show that what it was told of is gone.
+        read.gone.retain(|gone| {
+            told.iter()
+                .filter(|told| !told.settled && told.cause == *gone)
+                .map(|told| told.at_unix_ms)
+                .max()
+                .is_some_and(|told_at| told_at < candidate.read_at_unix_ms)
+        });
         if !read.gone.is_empty() {
             work.store(|store| store.settle(&candidate.name(), &read.gone));
         }

@@ -412,7 +412,7 @@ fn a_new_bot_goes_on_for_this_computer_only() {
         (false, "Save again for this computer only."),
         (
             true,
-            "Save and enable again to turn it on for this computer only.",
+            "Save and turn on again to turn it on for this computer only.",
         ),
     ] {
         let (mut state, mut saved) = form();
@@ -451,7 +451,7 @@ fn devices_that_were_not_saved_say_what_turns_the_bot_on() {
     assert_eq!(fails(false, true, false), says("Save again to turn it on."));
     assert_eq!(
         fails(true, false, false),
-        says("Save and enable again to turn it on.")
+        says("Save and turn on again to turn it on.")
     );
     // It is to stay off, or is on already.
     assert_eq!(fails(false, false, false), says("Save again."));
@@ -673,7 +673,7 @@ fn ticks_that_cannot_be_read_do_not_hold_the_bot_back() {
         });
         assert_eq!(
             state.error.as_deref(),
-            Some("Saved, but it’s paused. Your choice of devices wasn’t applied.\nNo answer")
+            Some("Saved, but it’s off. Your choice of devices wasn’t applied.\nNo answer")
         );
         state.pending = Some((sequence, pending));
         saved.enabled = true;
@@ -742,4 +742,65 @@ fn each_press_decides_anew_what_becomes_of_the_ticks() {
     press_save(&mut state, &mut saved);
     assert!(received(&mut state, &saved).is_none());
     assert_eq!(state.error.as_deref(), Some(NOT_YET));
+}
+
+/// Its page, the inspector and the form say it alike.
+#[test]
+fn turning_it_on_says_on_which_devices_it_answers() {
+    let mut state = State::default();
+    let everywhere = When::PermissionPrompt {
+        scope: PromptScope::Everywhere,
+    };
+    let mut bot = placed(everywhere, None);
+    bot.enabled = false;
+    let says = |state: &State, bot: &Automation| state.before_enabling(bot).unwrap();
+    let alone = "Allows or denies what agents ask permission for, in every project.";
+    assert!(state.answers_to_read(&bot));
+    assert!(!state.answers_to_read(&bot), "asked for once");
+    let named = |names: &[&str]| {
+        let devices = names.iter().map(|name| device(name, Standing::Allowed));
+        let stopped = device("attic", Standing::Stopped);
+        devices.chain([stopped]).collect::<Vec<_>>()
+    };
+    for (every, names, on) in [
+        (false, &[][..], ""),
+        (false, &["laptop"], " on this computer and laptop"),
+        (
+            false,
+            &["laptop", "office"],
+            " on this computer, laptop and office",
+        ),
+        (
+            false,
+            &["laptop", "office", "studio"],
+            " on this computer and 3 linked devices",
+        ),
+        (true, &[], " on this computer and every linked device"),
+    ] {
+        let devices = Devices {
+            every,
+            devices: named(names),
+        };
+        assert_eq!(
+            row(every, devices.devices.clone()).answered_on(),
+            (!on.is_empty()).then(|| on[" on ".len()..].to_owned())
+        );
+        state.answers_read(bot.id, Ok(devices));
+        let said = alone.replace("project.", &format!("project{on}."));
+        assert_eq!(says(&state, &bot), said);
+    }
+
+    // What isn't known is not left unsaid.
+    state.answers_read(bot.id, Err("The connection closed".into()));
+    let unsure = "in every project on this computer and any device you chose for it.";
+    assert!(says(&state, &bot).ends_with(unsure));
+
+    state.forget_answers(bot.id);
+    assert!(state.answers_to_read(&bot), "chosen since");
+    bot.definition.when = When::PermissionPrompt {
+        scope: PromptScope::Project,
+    };
+    assert!(!says(&state, &bot).contains("this computer"));
+    bot.revision += 1;
+    assert!(!state.answers_to_read(&bot), "it can't answer any");
 }

@@ -42,6 +42,7 @@ impl Cagents {
             answers: self.unsent_answers(),
             automations: self.automation_ui.unsent(),
             commands: self.commands.pane.unsent(),
+            agreed_bots: self.automation_ui.agreed_bots().clone(),
             chat,
             chat_picture,
         }
@@ -62,6 +63,7 @@ impl Cagents {
             .restore_unsent_messages(unsent.merges);
         self.chat_ui.unsent_answers = unsent.answers;
         self.automation_ui.restore_unsent(unsent.automations);
+        self.automation_ui.restore_agreed(unsent.agreed_bots);
         self.commands.pane.restore_unsent(unsent.commands);
     }
 
@@ -739,6 +741,9 @@ impl Cagents {
             || (went_on && has_finished)
         {
             self.observe_agent_update_for_card(card);
+        }
+        if went_on && has_finished {
+            self.came_to_rest(card);
         }
         // A turn that ends has often pushed a branch or opened a pull request;
         // one that stops to ask for permission has not finished anything.

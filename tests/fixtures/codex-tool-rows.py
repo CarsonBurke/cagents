@@ -108,6 +108,10 @@ CODEX_HOME/fixture-mode-updates may say that the server leaves each of those
 the thread was opened. None of these changes the mode.
 Optional "tokenUsage" publishes the turn's prompt and context counts in the
 app-server's thread/tokenUsage/updated notification.
+CODEX_HOME/fixture-turn-access may name "turn" or "child" to have a read-only
+turn ask for network access. Once allowed, that turn stays open until stopped.
+For "child", Quinn keeps working after the parent answers. A later prompt
+starts an independent parent turn without a second request.
 With CODEX_HOME/fixture-elicitation.json present, each prompt instead asks
 the client that file's MCP form, its "message" and "requestedSchema", as
 Codex relays an MCP server's elicitation, and the turn answers with the reply
@@ -603,7 +607,7 @@ class Scenario:
         # Replayed once, by the thread's first turn.
         self.history = long_history()
         self.interrupting = set()
-        # The elicitation a turn waits on: its request ID and turn.
+        # The server request a turn is waiting on, until answered or stopped.
         self.asking = None
         # The main thread's goal, as thread/goal/get gives it, the turns it
         # has finished and the one it began last.
@@ -656,6 +660,7 @@ class Scenario:
         self.goal = copy.deepcopy(state.get("goal"))
         self.goal_turns, self.goal_turn = state.get("goal_turns", 0), None
         self.interrupting = set(map(tuple, state.get("interrupting", ())))
+        self.asking = None
         self._generations.clear()
         for thread in self._threads():
             self._advance(thread)
@@ -1343,6 +1348,8 @@ class Scenario:
             if params.get("includeLayers"):
                 # The home's config.toml is the only layer here.
                 result["layers"] = [{"config": config, "disabledReason": None}]
+        elif method == "thread/list" and (Path(codex_home) / "fixture-turn-access").is_file():
+            result = {"data": [self._metadata(self.child)] if self.child_latest else [], "nextCursor": None}
         elif method == "thread/list" and self.v2:
             # Newest first, each once its turn has started.
             result = {"data": [self._metadata(thread) for thread in (self.second, self.child)
@@ -1475,6 +1482,10 @@ class Scenario:
                                 "id": turn, "status": "failed", "items": [], "error": error}}},
                         {"method": "thread/status/changed", "params": {
                             "threadId": self.thread, "status": {"type": "idle"}}}]
+            access = home / "fixture-turn-access"
+            if access.is_file():
+                return [{"id": identifier, "result": result},
+                        *self._ask_for_access(access.read_text().strip(), params)]
             if self.v2:
                 for index, child in enumerate((self.child, self.second)):
                     self._store(child, {"id": f"{turn}-child-{index}", "status": "inProgress", "items": []})
@@ -1484,12 +1495,12 @@ class Scenario:
                                                user=user_message(params) if echoes(codex_home) else None)]
             form = elicitation(codex_home)
             if form is not None:
-                self.asking = (f"{turn}-elicitation", turn)
+                self.asking = {"id": f"{turn}-elicitation", "method": "mcpServer/elicitation/request",
+                               "params": {"threadId": self.thread, "turnId": turn, "serverName": "fixture",
+                                          "mode": "form", **form}}
                 return [{"id": identifier, "result": result},
                         {"method": "turn/started", "params": {"threadId": self.thread, "turn": result["turn"]}},
-                        {"id": self.asking[0], "method": "mcpServer/elicitation/request",
-                         "params": {"threadId": self.thread, "turnId": turn, "serverName": "fixture",
-                                    "mode": "form", **form}}]
+                        self.asking]
             web_rows = (Path(codex_home) / "fixture-web-rows").is_file()
             diagnostics = (Path(codex_home) / "fixture-row-diagnostics").is_file()
             starts_child = not (web_rows or diagnostics or script) and (not self.child_latest or self.child_latest["status"] != "inProgress")
@@ -1557,10 +1568,10 @@ class Scenario:
                         item["status"] = "interrupted"
                 after = [{"method": "turn/completed", "params": {"threadId": thread, "turn": interrupted}},
                          {"method": "thread/status/changed", "params": {"threadId": thread, "status": {"type": "idle"}}}]
-            if self.asking is not None and self.asking[1] == latest["id"]:
-                # Codex withdraws the form a stopped turn was waiting on.
+            if self.asking is not None and self.asking["params"]["turnId"] == latest["id"]:
+                # Codex withdraws the request a stopped turn was waiting on.
                 after.insert(0, {"method": "serverRequest/resolved",
-                                 "params": {"threadId": thread, "requestId": self.asking[0]}})
+                                 "params": {"threadId": thread, "requestId": self.asking["id"]}})
                 self.asking = None
             result = {}
         elif method in ("thread/unsubscribe", "thread/archive", "thread/unarchive"):
@@ -1637,12 +1648,75 @@ class Scenario:
             self.goal_turn = self.latest["id"]
             return [frame for frame in started if frame.get("id") != "goal"]
 
+    def _ask_for_access(self, target, params):
+        """Ask from the original read-only turn, or from its subagent."""
+        if target not in ("turn", "child"):
+            raise ValueError('fixture-turn-access must name "turn" or "child"')
+        parent = self.latest["id"]
+        frames = [{"method": "turn/started", "params": {"threadId": self.thread, "turn": self.latest}}]
+        if echoes(self.home):
+            frames.append({"method": "item/completed", "params": {
+                "threadId": self.thread, "turnId": parent, "item": {"id": f"{parent}-user", **user_message(params)}}})
+        thread, turn = self.thread, parent
+        if target == "child":
+            if self.child_latest and self.child_latest["status"] == "inProgress":
+                # A subsequent parent turn can run while Quinn keeps working.
+                return frames
+            thread, turn = self.child, f"{parent}-child"
+            self._advance(thread)
+            self._store(thread, {"id": turn, "rootTurnId": parent, "status": "inProgress", "items": []})
+            frames += [
+                {"method": "item/completed", "params": {"threadId": self.thread, "turnId": parent,
+                    "item": {"id": f"{parent}-spawn", "type": "subAgentActivity", "kind": "started",
+                             "agentThreadId": thread, "agentNickname": "Quinn", "agentPath": "/root/review",
+                             "model": self.model}}},
+                {"method": "thread/settings/updated", "params": {"threadId": thread, "threadSettings": {
+                    "approvalPolicy": "on-request", "sandboxPolicy": {"type": "readOnly"},
+                    "activePermissionProfile": None}}},
+                {"method": "turn/started", "params": {"threadId": thread, "turn": self.child_latest}},
+            ]
+        self.asking = {"id": f"{turn}-access", "method": "item/permissions/requestApproval", "params": {
+            "threadId": thread, "turnId": turn, "itemId": f"{turn}-check",
+            "reason": "Check the upstream release notes for breaking API changes.",
+            "permissions": {"network": {"enabled": True}}}}
+        return [*frames, self.asking]
+
+    def _access_answered(self, asked, result):
+        """Leave only the turn that received access open until interrupted."""
+        frames = []
+
+        def say(thread, text, *, finish):
+            active = self._latest(thread)
+            item = {"id": f"{active['id']}-answer", "type": "agentMessage", "text": text,
+                    "phase": "final_answer" if finish else "commentary"}
+            frames.append({"method": "item/completed", "params": {
+                "threadId": thread, "turnId": active["id"], "item": item}})
+            if finish:
+                frames.append({"method": "turn/completed", "params": {"threadId": thread, "turn": {
+                    **active, "status": "completed", "items": [*active["items"], item]}}})
+
+        scope = result.get("scope") if result.get("permissions") == asked["permissions"] else None
+        if scope == "turn":
+            report, summary = "I’m checking the upstream release notes.", "Quinn is checking the release notes."
+        elif scope == "session":
+            # A broader grant must not pass for the turn-only scene.
+            report = summary = "Network access was allowed for the whole chat."
+        else:
+            report, summary = "I skipped the network check.", "Quinn skipped the network check."
+        say(asked["threadId"], report, finish=scope != "turn")
+        if (asked["threadId"] == self.child and self.latest["id"] == self.child_latest["rootTurnId"]
+                and self.latest["status"] == "inProgress"):
+            say(self.thread, summary, finish=True)
+        return frames
+
     def _replied(self, identifier, frame):
-        """Finish the turn that asked, saying what the client replied."""
-        if self.asking is None or identifier != self.asking[0]:
+        """Continue the turn that asked once the client answers that request."""
+        if self.asking is None or identifier != self.asking["id"]:
             return []
-        _, turn = self.asking
-        self.asking = None
+        asked, self.asking = self.asking, None
+        if asked["method"] == "item/permissions/requestApproval":
+            return self._access_answered(asked["params"], frame.get("result") or {})
+        turn = asked["params"]["turnId"]
         reply = frame.get("result", frame.get("error"))
         answer = {"id": "answer", "type": "agentMessage", "phase": None,
                   "text": f"The form came back with {json.dumps(reply, sort_keys=True)}."}

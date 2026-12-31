@@ -426,7 +426,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         {
             return resolution.result.clone();
         }
-        let shared = polling::shared_root();
+        let shared = polling::shared_answers();
         let disk_key = shared.as_ref().map(|_| {
             repo_cache::fingerprint(
                 repository,
@@ -550,7 +550,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         };
         let (previous_probe, current) = if matches!(previous_probe, ProbeState::Unknown)
             && !cancellation.is_cancelled()
-            && let (Some(credential), Some(root)) = (key.0.as_deref(), polling::shared_root())
+            && let (Some(credential), Some(root)) = (key.0.as_deref(), polling::shared_answers())
         {
             let now_unix = polling::now();
             let disk_key = repo_cache::listing_fingerprint(credential, repository);
@@ -647,7 +647,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
         let shared_write = (!switched)
             .then(|| {
                 let credential = validator.key.0.as_deref()?;
-                let root = polling::shared_root()?;
+                let root = polling::shared_answers()?;
                 Some((
                     root,
                     repo_cache::listing_fingerprint(credential, &validator.key.1),
@@ -755,7 +755,7 @@ impl<E: ProcessExecutor> GitHubService<E> {
 fn passing_checks_changed(key: &ListingKey, listed: &SidebarListing) -> bool {
     use crate::work::CheckOutcome;
     let (Some(credential), Some(read), Some(root)) =
-        (key.0.as_deref(), listed.read, polling::shared_root())
+        (key.0.as_deref(), listed.read, polling::shared_answers())
     else {
         return false;
     };

@@ -949,6 +949,7 @@ impl SidebarState {
             self.has_card_update(card),
             self.update_concerns.get(&card).copied(),
         )
+        .waiting_for_usage(self.usage_waits.contains(&card))
         .page_asking(self.page_dialogs.contains(&card))
     }
 
@@ -1318,6 +1319,19 @@ impl SidebarState {
         if self.nav.row_backgrounds != backgrounds {
             self.nav.row_backgrounds = backgrounds;
         }
+    }
+
+    /// Replaces when the chats of each row outside the channels were last at
+    /// work, from [`Self::chat_rows`].
+    pub fn set_row_last_active(&mut self, last_active: BTreeMap<ChatRow, u64>) {
+        if self.nav.row_last_active != last_active {
+            self.nav.row_last_active = last_active;
+        }
+    }
+
+    /// When `row`'s chats were last at work, once none is.
+    pub fn row_last_active(&self, row: ChatRow) -> Option<u64> {
+        self.nav.row_last_active(row)
     }
 
     /// What `row`'s resting chats left running, if anything, as its tooltip

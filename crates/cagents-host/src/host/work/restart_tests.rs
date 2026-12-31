@@ -219,6 +219,41 @@ fn only_the_first_edit_in_a_clean_worktree_is_written_down_at_once() {
 }
 
 #[test]
+fn an_edit_that_could_not_be_written_down_waits_for_the_disk_at_the_next_try() {
+    let Some((project, _)) = Project::read_before() else {
+        return;
+    };
+    let (handle, mut scanner) = project.daemon();
+    complete_scan(&mut scanner, &handle);
+    scanner.keep_statuses(&handle);
+    let [edited, ..] = &project.linked;
+    std::fs::write(edited.join("file"), "changed\n").unwrap();
+    project.scan_after_changes_in(&[edited], &mut scanner, &handle);
+
+    let other = rusqlite::Connection::open(&project.store).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER refuse BEFORE INSERT ON statuses
+             BEGIN SELECT RAISE(ABORT, 'no room'); END;",
+        )
+        .unwrap();
+    scanner.keep_statuses(&handle);
+    assert!(scanner.edited);
+    assert!(
+        !scanner.owes_statuses(&handle),
+        "it isn't tried at every look"
+    );
+    other.execute_batch("DROP TRIGGER refuse;").unwrap();
+    scanner.keep_statuses(&handle);
+    assert!(!scanner.edited);
+    let kept = handle
+        .store(|store| store.statuses(&project.repository))
+        .unwrap();
+    let kept = kept.iter().find(|kept| kept.worktree == *edited).unwrap();
+    assert_eq!(kept.dirty.paths, 1);
+}
+
+#[test]
 fn a_fresh_board_goes_by_nothing_an_earlier_daemon_read() {
     let Some((project, before)) = Project::read_before() else {
         return;

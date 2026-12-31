@@ -873,11 +873,16 @@ def pane_chat(store, agent):
     return row and json.loads(row[0])["id"]
 
 
+def release_number(version):
+    if number := re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version):
+        return tuple(map(int, number.groups()))
+
+
 def gives_opened_bots_away(version):
     """Whether this release takes a bot's chat for a person's own once a window shows it, and starts another for the
     bot. Those up to 0.2.19 do."""
-    number = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", version)
-    return number is not None and tuple(map(int, number.groups())) <= (0, 2, 19)
+    number = release_number(version)
+    return number is not None and number <= (0, 2, 19)
 
 
 def bot_troubles(pane, chat, conversation, token, runs):
@@ -902,6 +907,19 @@ def stores_with(data, text):
                     holding.append(str(path.relative_to(data)))
                     break
     return holding
+
+
+def window_claimed_terminal(stderr):
+    """Only this refusal guarantees that Close did nothing when the window saved its claim."""
+    try:
+        reply = json.loads(stderr)
+        error = reply["error"]
+        return (reply["ok"] is False and error["kind"] == "protocol"
+                and error["details"]["code"] == "terminal_unavailable"
+                and error["details"]["retryable"] is True
+                and error["message"] == "Saved terminal ownership changed before close; no cleanup was started")
+    except (ValueError, KeyError, TypeError):
+        return False
 
 
 def lost_in(before, after):
@@ -1956,6 +1974,7 @@ class InstalledProof(Proof):
     button = None, ()  # where the window offers the update, and all that it showed then
     app_parts = ()  # what --app went through, with how long each part took
     restarted_ms = None  # how long the restart after the update took, with its checks
+    terminal_close_retried = False
     bot = None  # one that goes on in one chat, which the window shows
     github = None  # what both versions take for github.com
 
@@ -2267,9 +2286,33 @@ class InstalledProof(Proof):
                    for entry in self.conversation(name)):
                 self.record_failure("draft_sent", "chats", f"{name} got the draft as a prompt")
 
+    def open_bot_chat(self):
+        """Since #11952 the bot has its own place. It can be visible in Projects or behind “more bots”.
+        Leave the sidebar showing projects again so the next chat can be opened there."""
+        window = app.App(self, self.kill_own)
+        name = re.escape(f"Work of {BOT}")
+        row = rf"{name}(?: · .*)?"
+        tab = rf"Chat pane {name}, (?:.*, )?focused(?:, .*)?"
+        try:
+            if not window.controls(tab):
+                if not window.controls(row):
+                    window.click(".*, switch sidebar to Bots", role="button")
+                window.click(row, role="button")
+                window.shown(tab)
+            if window.controls("Back to Projects"):
+                window.click("Back to Projects", role="button")
+                window.gone("Back to Projects", "the sidebar didn't return to Projects")
+        except app.Unexpected as error:
+            raise RuntimeError(str(error)) from error
+        self.windows.wait_for(lambda titles: any(f"Work of {BOT} — " in title for title in titles),
+                              f"{BOT} in the window", 10.0)
+        return BOT
+
     def open_chat(self, wanted=None):
         """Have the window show a chat, and say which. Its list may change between the look and the click, so this
         tries again twice."""
+        if wanted == BOT and (release_number(self.version) or ()) >= (0, 2, 25):
+            return self.open_bot_chat()
         for left in (2, 1, 0):
             try:
                 reference, name = chat_to_open(self.seen(), wanted)
@@ -2678,13 +2721,22 @@ class InstalledProof(Proof):
 
     def verify_new_terminal(self):
         """One opens, takes a line and shows what its program says to it."""
-        program = 'IFS= read -r line; echo "got $line"; exec sleep 600'
+        program = 'while IFS= read -r line; do echo "got $line"; done'
         try:
             _, out, _, _ = self.cli("terminal", "spawn", "--cwd", str(self.project), "--", "/bin/sh", "-c", program)
             terminal = out["data"]["terminal"]["session"]["id"]
             self.cli("terminal", "write", terminal, "a line\n")
             self.cli("terminal", "wait", terminal, "--text", "got a line", timeout=30.0)
-            self.cli("terminal", "close", terminal)
+            rc, _, out, err = self.cli("terminal", "close", terminal, check=False)
+            if rc:
+                if not self.has_desktop or rc != 1 or not window_claimed_terminal(err):
+                    raise RuntimeError(f"terminal close failed (rc={rc}): {err.strip() or out.strip()}")
+                # The window can first claim this terminal while Close is checking
+                # its owner. Prove the same shell still works before trying once more.
+                self.cli("terminal", "write", terminal, "after refusal\n")
+                self.cli("terminal", "wait", terminal, "--text", "got after refusal", timeout=30.0)
+                self.terminal_close_retried = True
+                self.cli("terminal", "close", terminal)
         except (RuntimeError, subprocess.TimeoutExpired) as error:
             self.record_failure("no_new_terminal", "terminals", f"after the restart: {error}")
 
@@ -2733,6 +2785,7 @@ class InstalledProof(Proof):
 
     def report(self):
         return {**super().report(), "restarted_ms": self.restarted_ms, "draft_left": self.draft_left,
+                "terminal_close_retried": self.terminal_close_retried,
                 "github_bytes": self.github and self.github.bytes,
                 "app": list(self.app_parts)}
 

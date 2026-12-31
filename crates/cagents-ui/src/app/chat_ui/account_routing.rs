@@ -298,7 +298,7 @@ impl Cagents {
         self.composing_card()
             .and_then(|card| self.cards.get(&card))
             .is_some_and(
-                |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu()),
+                |runtime| matches!(runtime, CardRuntime::Chat(runtime) if runtime.has_open_menu() || runtime.shows_other_answers()),
             )
     }
 

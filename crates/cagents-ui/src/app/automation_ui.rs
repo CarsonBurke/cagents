@@ -38,6 +38,14 @@ fn bot_warning(row: &crate::automations::Summary) -> Option<crate::sidebar::BotW
 
 /// That the bot's last run failed, with why.
 fn last_failure(row: &crate::automations::Summary) -> Option<String> {
+    Some(match failure_cause(row)? {
+        Some(why) => format!("Last run failed: {why}"),
+        None => "Last run failed".into(),
+    })
+}
+
+/// Why the bot's last run failed, where it did, as far as that is known.
+pub(super) fn failure_cause(row: &crate::automations::Summary) -> Option<Option<String>> {
     const LONGEST: usize = 200;
     if row.last_state != Some(crate::automations::FiringState::Failed) {
         return None;
@@ -46,19 +54,16 @@ fn last_failure(row: &crate::automations::Summary) -> Option<String> {
         .failed_because
         .as_deref()
         .and_then(|why| why.lines().map(str::trim).find(|line| !line.is_empty()));
-    Some(match why {
-        Some(why) => {
-            let why = crate::hidden_text::shown_line(why);
-            let cut = if why.chars().nth(LONGEST).is_some() {
-                "…"
-            } else {
-                ""
-            };
-            let why: String = why.chars().take(LONGEST).collect();
-            format!("Last run failed: {why}{cut}")
-        }
-        None => "Last run failed".into(),
-    })
+    Some(why.map(|why| {
+        let why = crate::hidden_text::shown_line(why);
+        let cut = if why.chars().nth(LONGEST).is_some() {
+            "…"
+        } else {
+            ""
+        };
+        let why: String = why.chars().take(LONGEST).collect();
+        format!("{why}{cut}")
+    }))
 }
 
 #[derive(Clone, Copy)]
@@ -406,10 +411,7 @@ impl Cagents {
                 // The button that was pressed goes with its state.
                 let focus = iced::widget::operation::focus(crate::sidebar::bot_row_focus_id(id))
                     .map(cosmic::Action::App);
-                Task::batch([
-                    focus,
-                    self.enable_bot(id, bot_inspector::Saw::Row(revision)),
-                ])
+                Task::batch([focus, self.enable_bot(id, revision)])
             }
             Bots::Do {
                 id,
@@ -976,7 +978,9 @@ impl Cagents {
             return self.show_commands();
         }
         if let Action::OpenChat(id) = action {
-            return self.find_bot_chat(id, super::bot_chat::Sought::Page);
+            // The page stays where no chat can be opened.
+            let close = self.apply_automation_ui(Action::Menu(false), None, None);
+            return Task::batch([close, self.find_bot_chat(id, super::bot_chat::Sought::Page)]);
         }
         if let Action::Pin { id, pinned } = action {
             // It closes the menu it was chosen in, and the page stays.
@@ -989,6 +993,19 @@ impl Cagents {
         if let Action::Export(id) = action {
             let close = self.apply_automation_ui(Action::Menu(false), None, None);
             return Task::batch([close, self.export_bots(Some(vec![id]))]);
+        }
+        // These are done as they are from the sidebar.
+        if let Action::DiscardFound { id, found } = action {
+            return self.handle_bot_inspector(bot_inspector::Action::DiscardFound { id, found });
+        }
+        if let Action::CopyTriggerCommand(id) = action {
+            chat_ui::invalidate_copy_intent();
+            self.status = Some(TransientNotice::success(
+                Raised::Asked,
+                "Copied bot trigger command.",
+            ));
+            return iced::clipboard::write(format!("cagents bot trigger {id} --stdin"))
+                .map(cosmic::Action::App);
         }
         // Leaving the page is asked about where leaving a form is.
         let action = match action {
@@ -1098,6 +1115,34 @@ impl Cagents {
         .map(move |result| {
             cosmic::Action::App(Message::AutomationUi(Action::DevicesRead {
                 form: read.form,
+                result: Arc::new(result),
+            }))
+        })
+    }
+
+    /// Reads which devices' prompts `automation` answers, for what is said before
+    /// it is turned on, unless that is known.
+    pub(super) fn read_answered_devices(
+        &mut self,
+        automation: &crate::automations::Automation,
+    ) -> Task<Message> {
+        use crate::automations::prompts::devices::Request;
+        if !self.automation_ui.answers_to_read(automation) {
+            return Task::none();
+        }
+        let id = automation.id;
+        let activity = super::request_failure::Activity::ReadBotDevices;
+        on_connection(activity, move |client| {
+            client
+                .prompt_devices(Request::Read { automation: id })
+                .map(Option::unwrap_or_default)
+        })
+        .map(move |result| {
+            if let Err(error) = &result {
+                tracing::warn!(bot_id = %id, %error, "couldn't read the devices a bot answers");
+            }
+            cosmic::Action::App(Message::AutomationUi(Action::AnswersRead {
+                automation: id,
                 result: Arc::new(result),
             }))
         })
@@ -1224,7 +1269,12 @@ impl Cagents {
         if let Some(automation) = self.automation_ui.take_opened() {
             self.acknowledge_automation_pauses(automation);
             self.resolve_notice(NoticeKey::BotRunMissed(automation));
+            // They may have been chosen elsewhere since.
+            self.automation_ui.forget_answers(automation);
         }
+        let selected = self.automation_ui.selected_automation().cloned();
+        let reads_answers =
+            selected.map_or_else(Task::none, |selected| self.read_answered_devices(&selected));
         let listed = self.automation_ui.take_listed_runs();
         if !listed.is_empty() {
             self.acknowledge_listed_failures(&listed);
@@ -1310,7 +1360,12 @@ impl Cagents {
                 Task::none()
             }
             Some(Effect::Request { sequence, request }) => {
-                if let crate::automations::Request::RunNow { id, .. } = &request {
+                if let crate::automations::Request::RunNow { id, .. } = &request
+                    && !self
+                        .automation_ui
+                        .selected_automation()
+                        .is_some_and(|bot| bot.id == *id && bot.definition.answers_when_run())
+                {
                     self.expect_bot_chat(*id);
                 }
                 let history_open = match &request {
@@ -1415,13 +1470,21 @@ impl Cagents {
                     self.synchronize_workspace_scroll(),
                 ])
             };
-            Task::batch([focus, task, refresh_inspector, reads_form, bot_channels])
+            Task::batch([
+                focus,
+                task,
+                refresh_inspector,
+                reads_form,
+                reads_answers,
+                bot_channels,
+            ])
         } else {
             Task::batch([
                 task,
                 next_focus,
                 refresh_inspector,
                 reads_form,
+                reads_answers,
                 bot_channels,
             ])
         }

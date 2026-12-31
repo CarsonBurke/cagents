@@ -290,6 +290,22 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Reads what chats were last asked and last said, and when, as far as it
+    /// changed; see [`crate::chat::latest`]. `Ok(None)` from a daemon that has
+    /// no record of it.
+    pub fn chat_latest(
+        &mut self,
+        request: crate::chat::latest::Request,
+    ) -> Result<Option<crate::chat::latest::Reply>, ControlError> {
+        // A connection waiting for notifications reads without a deadline.
+        self.stream
+            .set_read_timeout(Some(super::io_timeout()))
+            .map_err(ControlError::Configure)?;
+        Ok(self
+            .request_named(crate::terminal_ipc::named::ChatLatest(request))?
+            .and_then(|reply| reply.0))
+    }
+
     /// Settles what the person saw stopped agents leave, as the person; see
     /// [`crate::chat::unfinished::Seen`]. A daemon that predates that settles
     /// whatever those chats have left by now. `Ok(None)` from one that settles

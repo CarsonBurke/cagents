@@ -35,6 +35,17 @@ enum Weight {
     Soft,
 }
 
+/// Which half of a split button a button is: the command itself, or the
+/// chevron joined to it that shows other ways to do it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Half {
+    Command,
+    /// Whether what it shows is open, which it stays pressed for.
+    Others {
+        open: bool,
+    },
+}
+
 pub struct Button<'a, Message> {
     /// Every label the button can show, the one it was made with first. It
     /// keeps the room of the widest, whichever it shows.
@@ -60,6 +71,19 @@ pub struct Button<'a, Message> {
     limit: Option<usize>,
     /// The most lines its label takes; see [`Button::lines`].
     lines: usize,
+    half: Option<Half>,
+}
+
+/// The two halves of a split button, from [`Button::with_others`], as one
+/// control. They part from what is around them together.
+pub fn split<'a, Message: 'a>(
+    command: impl Into<Element<'a, Message>>,
+    others: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::row::with_children(vec![command.into(), others.into()])
+        .spacing(design::BORDER_WIDTH)
+        .align_y(Alignment::Center)
+        .into()
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -142,7 +166,30 @@ impl<'a, Message> Button<'a, Message> {
             id: None,
             limit: None,
             lines: 1,
+            half: None,
         }
+    }
+
+    /// The button as the first half of a split one, and the chevron that ends
+    /// it, called `name`: it shows and hides other ways to do what the button
+    /// does. Set them side by side in a [`split`]. The two are separate
+    /// controls, each with its own press, ID and tooltip.
+    pub fn with_others(
+        mut self,
+        name: impl Into<Cow<'a, str>>,
+        open: bool,
+    ) -> (Self, Button<'a, Message>) {
+        let mut others = Button::new("", self.weight)
+            .name(name)
+            .icon(if open {
+                super::Icon::ChevronUp
+            } else {
+                super::Icon::ChevronDown
+            })
+            .compact();
+        others.half = Some(Half::Others { open });
+        self.half = Some(Half::Command);
+        (self, others)
     }
 
     /// Shows at most `chars` characters of the label, fading out the last
@@ -292,6 +339,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             id,
             limit,
             lines,
+            half,
         } = button;
         // A button given a reason keeps the reason's tooltip wrapper while
         // it can be pressed too, so turning disabled doesn't rebuild it and
@@ -318,6 +366,9 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
                 .align_y(Alignment::Center);
             if let Some(icon) = &icon {
                 content = content.push(widget::icon(icon.clone()).size(icon_size));
+            }
+            if label.is_empty() {
+                return content.into();
             }
             content
                 // A label longer than the button is wide fades at its end.
@@ -364,7 +415,7 @@ impl<'a, Message: Clone + 'a> From<Button<'a, Message>> for Element<'a, Message>
             )
         };
         let mut button = widget::button::custom(content)
-            .class(style(weight))
+            .class(joined(weight, half))
             .padding([above, padding])
             .width(width)
             .height(height)
@@ -577,7 +628,25 @@ pub fn soft_class() -> cosmic::theme::Button {
 }
 
 fn style(weight: Weight) -> cosmic::theme::Button {
+    joined(weight, None)
+}
+
+/// [`style`], for a button that may be one `half` of a split one: the corners
+/// where the halves meet are square.
+fn joined(weight: Weight, half: Option<Half>) -> cosmic::theme::Button {
+    let round = design::RADIUS_S;
+    let corners = match half {
+        None => [round; 4],
+        Some(Half::Command) => [round, 0.0, 0.0, round],
+        Some(Half::Others { .. }) => [0.0, round, round, 0.0],
+    };
     let appearance = move |status: Status, focused: bool, theme: &cosmic::Theme| {
+        let status = match status {
+            Status::Active | Status::Hovered if half == Some(Half::Others { open: true }) => {
+                Status::Pressed
+            }
+            status => status,
+        };
         let Paint { fill, edge, ink } = paint(weight, status, theme);
         let show_focus = focused && !crate::interaction::pointer_pressed_last();
         let hc = theme.cosmic().is_high_contrast;
@@ -612,7 +681,7 @@ fn style(weight: Weight) -> cosmic::theme::Button {
         };
         widget::button::Style {
             background,
-            border_radius: design::RADIUS_S.into(),
+            border_radius: corners.into(),
             border_width: if edge.is_some() {
                 design::BORDER_WIDTH
             } else {

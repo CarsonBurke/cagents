@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import re
+import runpy
 import select
 import shutil
 import sqlite3
@@ -608,6 +609,20 @@ class FixtureDevice(Home):
         self.assertEqual((result.returncode, result.stdout.strip()), (0, "1000"), result.stderr)
         self.assertGreaterEqual(time.monotonic() - started, 0.4)
 
+    def test_a_slow_link_carries_what_ssh_compresses_as_fast_as_ssh_would(self):
+        (self.device / "link-bytes-per-second").write_text("2000")
+        sent = "x" * 200_000
+        result = self.run_command([*self.matched_caller(), str(self.ssh), "-o", "Compression=yes",
+                                   "--", "fixture-device", "wc -c"], input=sent)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "200000"), result.stderr)
+
+    def test_a_slow_link_can_afford_one_byte_even_when_compression_adds_bytes(self):
+        direction = runpy.run_path(str(FIXTURES / "lib/fixture-link.py"))["Direction"]
+        link = direction(rate=1, delay=0, started=0, compressed=True)
+        link.append(b"abc", 0)
+        self.assertEqual(link.allowance(1)[0], 0)
+        self.assertEqual(link.allowance(100)[0], 1)
+
     def test_link_delay_applies_in_both_directions_and_preserves_eof(self):
         (self.device / "link-delay-ms").write_text("250\n")
         started = time.monotonic()
@@ -634,6 +649,28 @@ class FixtureDevice(Home):
                               capture_output=True, text=True, timeout=30, check=True).stdout
         self.assertIn(f"to the device: {len(sent)} bytes", read)
         self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
+
+    @unittest.skipIf(sys.version_info < (3, 14), "zstd came with Python 3.14")
+    def test_a_recorded_link_says_what_a_device_packed(self):
+        from compression import zstd
+        recordings = self.device / "link-recordings"
+        recordings.mkdir()
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body" * 100
+        message = lambda body: struct.pack(">I", len(body)) + body
+        said = frame(2, 1, b"") + b"".join(frame(5, 1, message(ask(request))) for request in (1, 2, 3))
+        # In pieces that end where they please, by two versions one after the
+        # other.
+        first, second = zstd.ZstdCompressor(), zstd.ZstdCompressor()
+        packed = [first.compress(said[:300], first.FLUSH_BLOCK), first.compress(said[300:700], first.FLUSH_FRAME),
+                  second.compress(said[700:], second.FLUSH_BLOCK)]
+        sent = frame(1, 0, b"cagents-multiplex\1") + b"".join(frame(12, 0, piece) for piece in packed)
+        link = self.open_link("cat")
+        self.assertEqual(link.communicate(sent, timeout=5)[0], sent)
+        read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recordings],
+                              capture_output=True, text=True, timeout=30, check=True).stdout
+        self.assertIn(f"from the device: {len(sent)} bytes", read)
+        self.assertRegex(read, r" 3 x probe \(largest 416, 1 distinct\)")
 
     def test_only_the_next_link_loses_replies_after_the_prefix(self):
         marker = self.device / "blackhole-next-after-bytes"
@@ -749,6 +786,20 @@ class FixtureDevice(Home):
         self.assertEqual(result.returncode, 255)
         self.assertIn("matched cagents", result.stderr)
         self.assertFalse((self.device / "data").exists())
+
+    def test_a_device_can_have_another_version_installed(self):
+        installed = self.device / "installed"
+        installed.symlink_to(self.base / "older")
+        result = self.ssh_command("--", "fixture-device", "cagents")
+        self.assertEqual(result.returncode, 255)
+        self.assertIn("no cagents in", result.stderr)
+        self.assertFalse((self.device / "data").exists())
+        (self.base / "older").mkdir(mode=0o700)
+        (self.base / "older/cagents").write_text("#!/bin/sh\necho older\n")
+        (self.base / "older/cagents").chmod(0o700)
+        # By the link, which an open session looks at again.
+        result = self.ssh_command("--", "fixture-device", "command -v cagents && cagents")
+        self.assertEqual((result.returncode, result.stdout), (0, f"{installed}/cagents\nolder\n"), result.stderr)
 
     def test_redirected_login_paths_are_refused_before_creating_device_state(self):
         # A different fixture can be marked without belonging to this task.
@@ -1298,6 +1349,25 @@ class ResolvedProviderWrites(Home):
             finally:
                 if agent.poll() is None:
                     agent.kill()
+
+    def test_acp_permission_options_follow_the_kind_even_when_ids_say_the_opposite(self):
+        self.marked()
+        command = self.prepare_case(Case("fixture-acp.sh", "HOME", "acp", "agy"))
+        options = [{"optionId": "deny", "name": "Allow once", "kind": "allow_once"},
+                   {"optionId": "proceed_once", "name": "Deny", "kind": "reject_once"}]
+        (Path(self.env["FAKE_ACP_STATE"]) / "permission-options.json").write_text(json.dumps(options))
+        for option, status in [("deny", "completed"), ("proceed_once", "failed")]:
+            with self.subTest(option=option), self.running_acp(command) as (agent, session):
+                request = {"id": 2, "method": "session/prompt",
+                           "params": {"sessionId": session, "prompt": [{"type": "text", "text": "permission"}]}}
+                reply = {"id": "agent-1", "result": {"outcome": {"outcome": "selected", "optionId": option}}}
+                output, errors = agent.communicate(json.dumps(request) + "\n" + json.dumps(reply) + "\n", timeout=15)
+                self.assertEqual(agent.returncode, 0, errors)
+                frames = [json.loads(line) for line in output.splitlines()]
+                asked = next(frame for frame in frames if frame.get("method") == "session/request_permission")
+                self.assertEqual(asked["params"]["options"], options)
+                updates = [frame["params"]["update"] for frame in frames if frame.get("method") == "session/update"]
+                self.assertIn(status, [update.get("status") for update in updates])
 
     def test_acp_fixture_settles_after_closing_its_prompt_pipe(self):
         self.marked()

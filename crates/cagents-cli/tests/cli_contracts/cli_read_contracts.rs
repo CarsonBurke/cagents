@@ -6,6 +6,7 @@ use cagents::process::{
 };
 use serde_json::Value;
 use std::{
+    collections::VecDeque,
     ffi::OsStr,
     fs,
     io::{self, Read, Write},
@@ -1043,7 +1044,13 @@ exec /bin/sh -c "$last"
 /// What a window on another computer says to a bridge, and hears from it, in
 /// the frames any two versions speak: a kind, a stream, a length, and that
 /// many bytes.
-struct Window(UnixStream);
+struct Window {
+    link: UnixStream,
+    ping: Vec<u8>,
+    /// What packed frames held. None here is so long that it is cut in two.
+    unpacked: zstd::stream::write::Decoder<'static, VecDeque<u8>>,
+    packed_frames: usize,
+}
 impl Window {
     const HELLO: u8 = 1;
     const OPEN: u8 = 2;
@@ -1053,6 +1060,7 @@ impl Window {
     const PING: u8 = 9;
     const PONG: u8 = 10;
     const GO_AWAY: u8 = 11;
+    const PACKED: u8 = 12;
 
     /// Starts `program` as a bridge, with `options` before the command.
     fn on(fixture: &Fixture, program: &Path, options: &[&str]) -> (Self, Child) {
@@ -1069,7 +1077,12 @@ impl Window {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
-        let mut window = Self(ours);
+        let mut window = Self {
+            link: ours,
+            ping: vec![0; 8],
+            unpacked: zstd::stream::write::Decoder::new(VecDeque::new()).unwrap(),
+            packed_frames: 0,
+        };
         window.say(Self::HELLO, 0, b"cagents-multiplex\0\x01");
         window.hears(Self::HELLO);
         (window, bridge)
@@ -1079,23 +1092,37 @@ impl Window {
         frame.extend(stream.to_be_bytes());
         frame.extend((payload.len() as u32).to_be_bytes());
         frame.extend(payload);
-        self.0.write_all(&frame).unwrap();
+        self.link.write_all(&frame).unwrap();
     }
     fn hears(&mut self, expected: u8) -> Vec<u8> {
-        loop {
+        fn frame(from: &mut impl Read) -> (u8, Vec<u8>) {
             let mut header = [0; 9];
-            self.0.read_exact(&mut header).unwrap();
+            from.read_exact(&mut header).unwrap();
             let length = u32::from_be_bytes(header[5..].try_into().unwrap());
             let mut payload = vec![0; length as usize];
-            self.0.read_exact(&mut payload).unwrap();
-            if header[0] == expected {
+            from.read_exact(&mut payload).unwrap();
+            (header[0], payload)
+        }
+        loop {
+            let (kind, payload) = if self.unpacked.get_ref().is_empty() {
+                frame(&mut self.link)
+            } else {
+                frame(self.unpacked.get_mut())
+            };
+            if kind == expected {
                 return payload;
+            }
+            if kind == Self::PACKED {
+                self.packed_frames += 1;
+                self.unpacked.write_all(&payload).unwrap();
+                self.unpacked.flush().unwrap();
             }
         }
     }
     fn ping(&mut self) {
-        self.say(Self::PING, 0, &[0; 8]);
-        self.hears(Self::PONG);
+        let ping = self.ping.clone();
+        self.say(Self::PING, 0, &ping);
+        assert_eq!(self.hears(Self::PONG), ping);
     }
     fn echoes(&mut self, stream: u32, words: &str) {
         self.say(Self::DATA, stream, words.as_bytes());
@@ -1126,6 +1153,17 @@ impl Installed<'_> {
 /// open, and doesn't become one that couldn't.
 #[test]
 fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
+    becomes_the_installed_version(&[0; 8], false);
+}
+
+/// The same for a window that asks to have what it is told packed, which the
+/// version before the update and the one after it each do anew.
+#[test]
+fn a_bridge_that_packs_becomes_the_installed_version_with_its_streams_open() {
+    becomes_the_installed_version(&[0, 0, 0, 0, 0, 0, 0, 0, 24], true);
+}
+
+fn becomes_the_installed_version(ping: &[u8], packs: bool) {
     if !user_fixture::enter() {
         return;
     }
@@ -1148,6 +1186,7 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
     let installed = Installed(root);
     installed.becomes(&fixture.cli);
     let (mut window, mut bridge) = Window::on(&fixture, &installed.path(), &["--no-start"]);
+    window.ping = ping.to_vec();
     window.say(Window::OPEN, 1, &[]);
     window.hears(Window::OPENED);
     window.echoes(1, "before any update");
@@ -1168,6 +1207,7 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         thread::sleep(Duration::from_millis(20));
     }
     window.echoes(1, "still the version it was");
+    assert_eq!(window.packed_frames > 0, packs);
     assert_eq!(
         told("refused"),
         "--no-start daemon bridge --multiplex --carry 2\n"
@@ -1185,7 +1225,11 @@ fn a_bridge_becomes_the_installed_version_with_its_streams_open() {
         window.ping();
         thread::sleep(Duration::from_millis(20));
     }
+    // All that the older version packed comes before the answer to a ping.
+    window.ping();
+    let before = window.packed_frames;
     window.echoes(1, "the same stream");
+    assert_eq!(window.packed_frames > before, packs);
     window.say(Window::OPEN, 2, &[]);
     window.hears(Window::OPENED);
     window.echoes(2, "another stream");

@@ -1065,6 +1065,64 @@ class Installed(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "lists no chat"):
             proof.chat_to_open(seen)
 
+    def test_a_release_with_bot_channels_still_opens_the_channel(self):
+        run = object.__new__(proof.InstalledProof)
+        run.version = "0.2.24"
+        run.seen = lambda: {"t1": "Work of bot-1 · idle"}
+        pressed = []
+        run.rehearse = lambda *args: pressed.append(args)
+        run.windows = SimpleNamespace(wait_for=lambda met, what, _: self.assertTrue(met(["Work of bot-1"]), what))
+        self.assertEqual(run.open_chat(proof.BOT), proof.BOT)
+        self.assertEqual(pressed, [("drive", "click", "--stale-ok", "t1")])
+
+    def test_the_bot_is_opened_in_its_own_place_and_projects_return(self):
+        more = "5 more bots, 1 needs a look, switch sidebar to Bots"
+        back = "Back to Projects"
+        row = "Work of bot-1 · ~/proj · Finished"
+        other = "Work of bot-10 · ~/proj · Finished"
+        pane = "Chat pane Work of bot-1, ~/proj, focused, Claude Code"
+
+        def open_from(sidebar, *, listed=True, opened=pane, focused=None):
+            run = object.__new__(proof.InstalledProof)
+            run.version = "0.2.25"
+            clicks, tabs = [], [focused] if focused else []
+            run.windows = SimpleNamespace(wait_for=lambda met, what, _: self.assertTrue(
+                met(["Work of bot-1 — cagents"]) and not met(["Work of bot-10 — cagents"]), what))
+
+            def named():
+                return [{"text": text, "role": "button", "x": 10, "y": 20 * n, "width": 8, "height": 10}
+                        for n, text in enumerate(["New tab", *sidebar, *tabs])]
+
+            def drive(verb, at):
+                if verb == "hover":
+                    return
+                self.assertEqual(verb, "click")
+                text = next(c["text"] for c in named() if at == f"14,{c['y'] + 5}")
+                clicks.append(text)
+                if text == more:
+                    sidebar[:] = [back, other] + ([row] if listed else [])
+                elif text == row:
+                    tabs[:] = [opened]
+                elif text == back:
+                    sidebar[:] = ["Open channel Initial check for chat-1"]
+                else:
+                    self.fail(f"the wrong control was pressed: {text}")
+
+            run.named, run.drive = named, drive
+            with patch.object(proof.app, "until", twice):
+                self.assertEqual(run.open_chat(proof.BOT), proof.BOT)
+            return clicks
+
+        self.assertEqual(open_from([more]), [more, row, back])
+        self.assertEqual(open_from([row, more]), [row])
+        self.assertEqual(open_from([back, other, row]), [row, back])
+        self.assertEqual(open_from([row, more], focused=pane), [])
+        with self.assertRaisesRegex(RuntimeError, "0 controls"):
+            open_from([more], listed=False)
+        for wrong in (pane.replace("focused", "not focused"), pane.replace("bot-1", "bot-10"), "Bots pane Work of bot-1"):
+            with self.assertRaisesRegex(RuntimeError, "window shows no"):
+                open_from([row], opened=wrong)
+
     def test_a_window_is_back_once_it_shows_what_it_showed(self):
         windows = self.windows()
         windows.seen = [(0.0, ["a"]), (1.0, []), (2.0, ["cagents"]), (4.0, ["a"]), (4.1, ["a"])]
@@ -1306,9 +1364,48 @@ class Restart(unittest.TestCase):
         self.assertIn("conversation codex-1", detail)
 
     def test_a_new_terminal_has_to_work_after_it(self):
-        for command in ("spawn", "write", "wait"):
+        for command in ("spawn", "write", "wait", "close"):
             with self.subTest(fails=command):
                 self.assertEqual([kind for kind, _ in self.restarted(no_terminal=command)], ["no_new_terminal"])
+
+    def test_a_new_terminal_claimed_during_close_must_still_answer_and_close(self):
+        changed = "Saved terminal ownership changed before close; no cleanup was started"
+
+        def check(*, message=changed, code="terminal_unavailable", retryable=True, fail_at=None,
+                  malformed=False, desktop=True):
+            error = {"kind": "protocol", "message": message, "details": {"code": code, "retryable": retryable}}
+            stderr = "connection closed" if malformed else json.dumps({"ok": False, "error": error})
+            run = object.__new__(proof.InstalledProof)
+            calls, failures = [], []
+
+            def cli(kind, command, *args, check=True, **_):
+                self.assertEqual(kind, "terminal")
+                calls.append((command, *args))
+                if command == "spawn":
+                    return 0, {"data": {"terminal": {"session": {"id": "t"}}}}, "", ""
+                if len(calls) == 4:
+                    self.assertFalse(check)
+                    return 1, None, "", stderr
+                self.assertTrue(check)
+                if command == fail_at and len(calls) > 4:
+                    raise RuntimeError(f"second {command} failed")
+                return 0, {}, "", ""
+
+            run.project, run.cli, run.has_desktop = Path("/work"), cli, desktop
+            run.record_failure = lambda kind, *_: failures.append(kind)
+            run.verify_new_terminal()
+            return calls[3:], failures, run.terminal_close_retried
+
+        close = ("close", "t")
+        again = [close, ("write", "t", "after refusal\n"), ("wait", "t", "--text", "got after refusal"), close]
+        self.assertEqual(check(), (again, [], True))
+        for index in (1, 2, 3):
+            with self.subTest(failure=again[index][0]):
+                self.assertEqual(check(fail_at=again[index][0]), (again[:index + 1], ["no_new_terminal"], index == 3))
+        for other in ({"message": "cleanup remains unconfirmed"}, {"retryable": False},
+                      {"code": "internal"}, {"malformed": True}, {"desktop": False}):
+            with self.subTest(reply=other):
+                self.assertEqual(check(**other), ([close], ["no_new_terminal"], False))
 
     def test_it_needs_an_installed_release(self):
         with patch.object(proof.torture, "check_caller_authority"), patch("sys.stderr"), \

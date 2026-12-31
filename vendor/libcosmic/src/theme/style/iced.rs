@@ -936,66 +936,103 @@ impl toggler::Catalog for Theme {
 
     fn default<'a>() -> Self::Class<'a> {}
 
-    fn style(&self, class: &Self::Class<'_>, status: toggler::Status) -> toggler::Style {
-        let cosmic = self.cosmic();
+    fn style(&self, _class: &Self::Class<'_>, status: toggler::Status) -> toggler::Style {
         const HANDLE_MARGIN: f32 = 2.0;
-        let neutral_10 = cosmic.palette.neutral_10.with_alpha(0.1);
 
-        let mut active = toggler::Style {
-            background: if matches!(
-                status,
-                toggler::Status::Active { is_toggled: true }
-                    | toggler::Status::Hovered { is_toggled: true }
-                    | toggler::Status::Disabled { is_toggled: true }
-            ) {
-                cosmic.accent.base.into()
-            } else if cosmic.is_dark {
-                cosmic.palette.neutral_6.into()
+        let cosmic = self.cosmic();
+        let container = self.current_container();
+        let (surface, ink) = (container.base.with_alpha(1.0), container.on);
+        let (lightest, darkest) = if cosmic.is_dark {
+            (cosmic.palette.neutral_10, cosmic.palette.neutral_0)
+        } else {
+            (cosmic.palette.neutral_0, cosmic.palette.neutral_10)
+        };
+        let (toggler::Status::Active { is_toggled }
+        | toggler::Status::Hovered { is_toggled }
+        | toggler::Status::Disabled { is_toggled }) = status;
+
+        // The handle is light on either track. A pale accent is deepened until
+        // the handle shows on it, rather than the handle turned dark.
+        let least = if cosmic.is_high_contrast { 4.5 } else { 3.0 };
+        let (track, handle) = if is_toggled {
+            (
+                track_for(cosmic.accent.base, lightest, Some(surface), least),
+                lightest,
+            )
+        } else {
+            let handle = if cosmic.is_dark && !cosmic.is_high_contrast {
+                // It lights up with its track, and so stays as clear of it.
+                let hovered = matches!(status, toggler::Status::Hovered { .. });
+                over(ink.with_alpha(if hovered { 0.9 } else { 0.75 }), surface)
             } else {
-                cosmic.palette.neutral_5.into()
-            },
-            foreground: cosmic.palette.neutral_2.into(),
+                lightest
+            };
+            let track = over(ink.with_alpha(0.2), surface);
+            (track_for(track, handle, None, least), handle)
+        };
+        let track = if matches!(status, toggler::Status::Hovered { .. }) {
+            // The track in the accent goes deeper, away from its handle.
+            let shade = if is_toggled { darkest } else { ink };
+            over(shade.with_alpha(0.12), track)
+        } else {
+            track
+        };
+        let alpha = if matches!(status, toggler::Status::Disabled { .. }) {
+            0.5
+        } else {
+            1.0
+        };
+
+        toggler::Style {
+            background: Color::from(track).scale_alpha(alpha).into(),
+            foreground: Color::from(handle).scale_alpha(alpha).into(),
             border_radius: cosmic.radius_xl().into(),
             handle_radius: cosmic
                 .radius_xl()
                 .map(|x| (x - HANDLE_MARGIN).max(0.0))
                 .into(),
             handle_margin: HANDLE_MARGIN,
-            background_border_width: 0.0,
-            background_border_color: Color::TRANSPARENT,
+            background_border_width: if cosmic.is_high_contrast { 1.0 } else { 0.0 },
+            background_border_color: Color::from(ink).scale_alpha(alpha),
             foreground_border_width: 0.0,
             foreground_border_color: Color::TRANSPARENT,
             text_color: None,
             padding_ratio: 0.0,
-        };
-        match status {
-            toggler::Status::Active { is_toggled } => active,
-            toggler::Status::Hovered { is_toggled } => {
-                let is_active = matches!(status, toggler::Status::Hovered { is_toggled: true });
-                toggler::Style {
-                    background: if is_active {
-                        over(neutral_10, cosmic.accent_color())
-                    } else {
-                        over(
-                            neutral_10,
-                            if cosmic.is_dark {
-                                cosmic.palette.neutral_6
-                            } else {
-                                cosmic.palette.neutral_5
-                            },
-                        )
-                    }
-                    .into(),
-                    ..active
-                }
-            }
-            toggler::Status::Disabled { is_toggled } => {
-                active.background = active.background.scale_alpha(0.5);
-                active.foreground = active.foreground.scale_alpha(0.5);
-                active
-            }
         }
     }
+}
+
+/// `color`, as light or dark as it takes for a switch's `handle` to stand out
+/// on it by the contrast ratio `least`, and for it to stand out from the
+/// `surface` around it by the 3:1 of any control. The handle comes first where
+/// no lightness does both.
+fn track_for(
+    color: palette::Srgba,
+    handle: palette::Srgba,
+    surface: Option<palette::Srgba>,
+    least: f32,
+) -> palette::Srgba {
+    use palette::color_difference::Wcag21RelativeContrast;
+    use palette::{FromColor, Oklch, Srgb};
+
+    let shows_handle = |track: &Srgb| track.relative_contrast(handle.color) >= least;
+    let stands_out = |track: &Srgb| {
+        surface.is_none_or(|surface| track.relative_contrast(surface.color) >= 3.0)
+    };
+    // From its own lightness outwards, a hundredth at a time.
+    let own = Oklch::from_color(color.color);
+    let shades = || {
+        (0..=100_u8)
+            .flat_map(|step| [-1.0, 1.0].map(|way| own.l + way * f32::from(step) / 100.0))
+            .filter(|l| (0.0..=1.0).contains(l))
+            .map(|l| Srgb::from_color(Oklch { l, ..own }))
+    };
+    std::iter::once(color.color)
+        .chain(shades())
+        .find(|track| shows_handle(track) && stands_out(track))
+        .or_else(|| shades().find(shows_handle))
+        .unwrap_or(color.color)
+        .with_alpha(1.0)
 }
 
 /*

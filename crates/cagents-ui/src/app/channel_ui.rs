@@ -4796,6 +4796,7 @@ impl Cagents {
                 let mut schedules = Vec::new();
                 let mut unfinished = Vec::new();
                 let mut backgrounds = Vec::new();
+                let mut last_active = Vec::new();
                 let mut notification_preview: Option<&super::notification_ui::Preview> = None;
                 let mut session_channel_title = None;
                 let panes = match &active_order {
@@ -4843,6 +4844,7 @@ impl Cagents {
                     unfinished.extend(self.notification_ui.unfinished.fact_beside(card, window));
                     unfinished.extend(window);
                     backgrounds.extend(state.card_background(*id));
+                    last_active.extend(self.last_active(card));
                     let attention = state.card_attention(*id);
                     // Only a chat's connection reports a schedule, so one
                     // left from a chat since handed to a terminal is stale.
@@ -4882,6 +4884,7 @@ impl Cagents {
                 let unread = attention.unread != 0;
                 let unfinished = sidebar::Unfinished::of(unfinished);
                 let background = sidebar::background_line(backgrounds, now);
+                let last_active = latest_of(last_active);
                 let scheduled =
                     super::chat_ui::schedule_row_headline(schedules.iter().copied(), now);
                 if let Some(at) = schedules
@@ -4931,6 +4934,7 @@ impl Cagents {
                         && row.scheduled == scheduled
                         && row.unfinished == unfinished
                         && row.background == background
+                        && row.last_active == last_active
                         && row.branch.as_deref() == branch
                 });
                 if !unchanged {
@@ -4960,6 +4964,7 @@ impl Cagents {
                         .with_scheduled(scheduled)
                         .with_unfinished(unfinished)
                         .with_background(background)
+                        .with_last_active(last_active)
                         .with_branch(branch.map(str::to_owned));
                     changed_rows.push((position, index, row));
                 }
@@ -5037,6 +5042,20 @@ impl Cagents {
             })
             .collect();
         self.sidebar_state.set_row_backgrounds(backgrounds);
+        let last_active = self
+            .sidebar_state
+            .chat_rows(
+                &places,
+                self.durable
+                    .cards
+                    .iter()
+                    .filter(|card| card.existence.is_open())
+                    .filter_map(|card| Some((card.id, self.last_active(card)?))),
+            )
+            .into_iter()
+            .filter_map(|(row, times)| Some((row, latest_of(times)?)))
+            .collect();
+        self.sidebar_state.set_row_last_active(last_active);
     }
 
     /// Folds attention into the rows the sidebar draws: counts first, then
@@ -5076,6 +5095,16 @@ impl Cagents {
         self.sidebar_model
             .set_panes(&self.sidebar_state, &stale, |id| titles.remove(&id));
     }
+}
+
+/// When the last of a row's chats was at work, once none is; see
+/// [`Cagents::last_active`].
+fn latest_of(chats: Vec<Option<u64>>) -> Option<u64> {
+    chats
+        .into_iter()
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
+        .max()
 }
 
 const CHANNEL_DELETE_START_TIMEOUT: Duration = Duration::from_secs(45);
