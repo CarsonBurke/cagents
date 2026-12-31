@@ -238,6 +238,7 @@ impl Fixture {
     }
 
     fn rotate_host_without_discovery(&mut self) {
+        let ended = self.handle().is_completed();
         let mut proof = self.host.lock().unwrap().proof().clone();
         proof.host_incarnation = format!("{}-successor", proof.host_incarnation).into();
         let mut state = HostState::new(proof.clone());
@@ -249,7 +250,7 @@ impl Fixture {
         drop(std::mem::replace(&mut self.host, successor));
         drop(self.lease.take());
         assert!(self.identity.record.holder.is_current());
-        assert!(self.identity.record.root.is_current());
+        assert_ne!(self.identity.record.root.is_current(), ended);
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         self.lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
         let broker = super::super::notifications::Broker::start(
@@ -1636,7 +1637,7 @@ fn opens_and_continues_after(how: Ended, updates: usize) {
     assert_ne!(next.id, saved.id, "{how:?}: a message starts a new agent");
     assert_eq!(next.launch.session_id, saved.launch.session_id);
     assert!(chat::is_retained_resume_successor(&session, &next));
-    assert!(!fixture.identity.record.root.is_current());
+    assert!(!fixture.identity.record.holder.is_current());
     assert!(
         super::super::agent_execution::registry(&fixture.host)
             .unwrap()
