@@ -476,10 +476,10 @@ impl Codex {
             settings,
             ("on-request" | "on-failure" | "never", "workspaceWrite")
         ) && self.mode_tells_all()
-            && ahead
-                .of_turn
-                .as_deref()
-                .is_some_and(chat::permission_mode::codex_reads_only)
+            && ahead.of_turn.as_deref().is_some_and(|mode| {
+                chat::permission_mode::codex_reads_only(mode)
+                    && !chat::permission_mode::never_asks(Provider::Codex, mode)
+            })
     }
 
     /// The answer `chosen` gives to `request`, where that is known.

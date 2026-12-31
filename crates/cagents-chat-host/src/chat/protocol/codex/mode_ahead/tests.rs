@@ -15,7 +15,9 @@ fn working(mode: &str) -> Codex {
     codex.confirmed_policy.attached(&json!({
         "approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"},
         "activePermissionProfile":null}));
-    pick(&mut codex, mode);
+    if codex.permission_mode.as_deref() != Some(mode) {
+        pick(&mut codex, mode);
+    }
     // As it is once no turn could still begin in the mode before.
     codex.settling = None;
     boundary(&mut codex, "turn/started", TURN);

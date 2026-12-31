@@ -2857,12 +2857,25 @@ impl Runtime {
     /// Whether the turn under way can be stopped to have the mode chosen at once.
     pub(super) fn stop_brings_mode(&self) -> bool {
         let snapshot = &self.snapshot;
+        let next_skips = snapshot
+            .next_permission_mode
+            .as_deref()
+            .is_some_and(chat::permission_mode::skips_approvals);
         // A busy turn can be newer than a subagent's grant. An older host
         // cannot tell us whose grant it is, so don't promise to end it.
         snapshot.busy
             && snapshot.granted_access.as_ref().map_or_else(
                 || snapshot.permission_mode.is_some(),
-                |access| access.holder == chat::permission_mode::GrantHolder::Turn,
+                |access| {
+                    access.holder == chat::permission_mode::GrantHolder::Turn
+                        || (next_skips
+                            && access.turn_mode.as_deref().is_some_and(|mode| {
+                                chat::permission_mode::never_asks(
+                                    self.session.launch.provider,
+                                    mode,
+                                )
+                            }))
+                },
             )
             && self.turn_keeps_mode().is_some()
     }

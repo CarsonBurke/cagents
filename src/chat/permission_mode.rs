@@ -200,9 +200,15 @@ pub fn turn_keeps(
     next: &str,
     access: Option<&GrantedAccess>,
 ) -> Option<String> {
-    let asks = !now.is_some_and(|now| never_asks(provider, now));
+    let turn_mode = now.or_else(|| access.and_then(|grant| grant.turn_mode.as_deref()));
+    let asks = !turn_mode.is_some_and(|mode| never_asks(provider, mode));
     if asks && skips_approvals(next) {
         return None;
+    }
+    if !asks && skips_approvals(next) {
+        // Skipping approvals already covers any earlier subagent grant, while
+        // the running `never/*` turn never asks so it keeps its own mode.
+        return turn_mode.map(|mode| format!("This turn keeps {}.", label(provider, mode)));
     }
     let writes = provider == Provider::Codex
         && matches!(
@@ -214,7 +220,10 @@ pub fn turn_keeps(
         );
     if let Some(grant) = access {
         const CHILD: &str = "A subagent keeps its earlier access until it finishes.";
-        let edits = writes && grant.workspace_edits;
+        let edits = asks && writes && grant.workspace_edits;
+        let subagent_turn_asks = edits
+            && grant.holder == GrantHolder::Subagents
+            && grant.turn_mode.as_deref().is_some_and(|mode| mode != next);
         let mut kept = match grant.holder {
             GrantHolder::Turn => "This turn keeps the access it was given until it ends.".into(),
             GrantHolder::Both => {
@@ -229,6 +238,9 @@ pub fn turn_keeps(
         };
         if edits {
             kept.push_str(" Files in this chat’s folder can change now.");
+            if subagent_turn_asks {
+                kept.push_str(" Commands still ask until this turn ends.");
+            }
         }
         return Some(kept);
     }
@@ -659,10 +671,31 @@ mod tests {
         assert_eq!(
             keeps("workspaceWrite", true),
             Some(format!(
-                "{reason} Files in this chat’s folder can change now."
+                "{reason} Files in this chat’s folder can change now. Commands still ask until this turn ends."
             ))
         );
         assert_eq!(keeps("yolo", true), None);
+
+        let never_turn = |mode, edits| {
+            turn_keeps(
+                Provider::Codex,
+                None,
+                mode,
+                Some(&GrantedAccess {
+                    holder: GrantHolder::Subagents,
+                    turn_mode: Some("never/read-only".into()),
+                    workspace_edits: edits,
+                }),
+            )
+        };
+        assert_eq!(
+            never_turn("yolo", false).as_deref(),
+            Some("This turn keeps Read only, never ask.")
+        );
+        assert_eq!(
+            never_turn("never/workspace-write", true),
+            Some(format!("This turn keeps Read only, never ask. {reason}"))
+        );
     }
 
     /// Claude Code's read-only mode reads as Codex's does, and never asks.
