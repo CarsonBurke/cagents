@@ -271,19 +271,22 @@ mod tests {
         // Anything else is not a sign-in state at all.
         assert!(usage(b"", b"network unreachable", 7, None).is_err());
         assert!(usage(b"{}", b"", 7, None).is_err());
-        let missing_upstream = usage(
+        let Err(missing_upstream) = usage(
             b"",
             b"/home/user/.local/bin/muse: exec: muse-upstream: not found\n",
             7,
             None,
-        )
-        .unwrap_err();
+        ) else {
+            panic!("expected wrapper diagnostic for missing muse-upstream");
+        };
         assert!(
             missing_upstream.contains("muse-upstream"),
             "{missing_upstream}"
         );
-        let bad_wrapper =
-            usage(b"", b"error: unexpected argument 'usage' found\n", 7, None).unwrap_err();
+        let Err(bad_wrapper) = usage(b"", b"error: unexpected argument 'usage' found\n", 7, None)
+        else {
+            panic!("expected wrapper diagnostic for misplaced flag");
+        };
         assert!(
             bad_wrapper.contains("before the subcommand"),
             "{bad_wrapper}"

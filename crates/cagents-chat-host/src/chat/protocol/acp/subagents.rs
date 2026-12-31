@@ -209,14 +209,14 @@ impl Subagents {
         let status = update["status"].as_str();
         let failed = status == Some("failed");
         let begun = matches!(status, Some("in_progress" | "completed"));
-        if let Some((_, started)) = self.invocations.iter_mut().find(|(known, _)| known == id) {
+        if let Some(index) = self.invocations.iter().position(|(known, _)| known == id) {
             self.record_muse_aliases(id, update);
             // A call that reported its subagent started cannot take that
             // back: a later failure, delivered out of order, says less.
-            if *started {
+            if self.invocations[index].1 {
                 return events;
             }
-            *started = status == Some("completed");
+            self.invocations[index].1 = status == Some("completed");
             if failed {
                 events.extend(self.unstarted(id, ToolStatus::Failed));
             } else if begun {
@@ -536,16 +536,19 @@ impl Subagents {
             return;
         };
         let mut named = false;
-        let agents = fields
-            .iter_mut()
-            .flat_map(|(field, value)| match (field.as_str(), value) {
-                ("Recipient", agent) if is_antigravity => std::slice::from_mut(agent),
-                ("ConversationIds", Value::Array(agents)) if is_antigravity => {
-                    agents.as_mut_slice()
+        let agents = fields.iter_mut().flat_map(|(field, value)| {
+            if is_antigravity {
+                match (field.as_str(), value) {
+                    ("Recipient", agent) => std::slice::from_mut(agent),
+                    ("ConversationIds", Value::Array(agents)) => agents.as_mut_slice(),
+                    _ => &mut [],
                 }
-                ("subagent_id" | "agent_path", agent) if is_muse => std::slice::from_mut(agent),
-                _ => &mut [],
-            });
+            } else if is_muse && matches!(field.as_str(), "subagent_id" | "agent_path") {
+                std::slice::from_mut(value)
+            } else {
+                &mut []
+            }
+        });
         for agent in agents {
             let Some(id) = agent.as_str() else { continue };
             let listed = if Some(id) == session {
