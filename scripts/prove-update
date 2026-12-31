@@ -29,10 +29,12 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext, suppress
+import ctypes
 from dataclasses import dataclass
 import fcntl
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import re
@@ -159,6 +161,11 @@ def parse_route(text, versions):
     if len(route) < 2:
         raise ValueError("a route has at least two stops")
     return route
+
+
+def returns(route):
+    """Whether a route comes back to a version."""
+    return len(set(route)) < len(route)
 
 
 def repeat_route(route, rounds):
@@ -303,6 +310,16 @@ def helper_of(pid):
     return None
 
 
+def threads_of(pid):
+    """How many threads a process has. One that waits for the disk outlives the rest of its process. None on macOS."""
+    if torture.is_darwin():
+        return None
+    try:
+        return len(os.listdir(f"/proc/{pid}/task"))
+    except OSError:
+        return 0
+
+
 def is_service(words):
     """Whether this command line is a service's, and not that of a helper that the same program is."""
     return b"--supervised" in words or os.path.basename(words[0]) == b"cagentsd" and not any(
@@ -318,6 +335,7 @@ class Family(threading.Thread):
         self.began = time.monotonic()
         self.members = {}  # pid -> [what it is, its parent when first seen, first seen, gone]
         self.others = set()  # processes that run another program
+        self.last_threads = {}  # pid -> when a process that is gone had no thread left. Its supervisor waits for that.
         for pid in (keeper_of(service), service):
             if pid:
                 self.meet(pid)
@@ -354,6 +372,8 @@ class Family(threading.Thread):
                         self.meet(child)
                 if not is_running(pid):
                     member[3] = time.monotonic()
+            if member[3] is not None and pid not in self.last_threads and threads_of(pid) in (0, 1):
+                self.last_threads[pid] = time.monotonic()
 
     def run(self):
         while not self.stopped.is_set():
@@ -393,6 +413,7 @@ class Family(threading.Thread):
             return f"{(at - pressed) * 1000.0:.0f}"
         return [f"{pid} {what}, child of {parent}, " + ("there before" if since <= pressed else f"seen {after(since)}")
                 + ("" if gone is None else f", gone {after(gone)}")
+                + (f", its last thread {after(self.last_threads[pid])}" if pid in self.last_threads else "")
                 for pid, (what, parent, since, gone) in self.members.items()]
 
 
@@ -579,6 +600,62 @@ def typing_issues(lines, answered, unanswered):
     if arrived != sorted(arrived):
         issues.append("lines arrived in another order")
     return issues
+
+
+def pages_in_memory(path):
+    """How many of a file's pages the system has in memory, and how many there are. Linux only."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+    # Private and writable only because ctypes takes no address of a read-only map. Nothing is written.
+    with open(path, "rb") as file, \
+            mmap.mmap(file.fileno(), 0, mmap.MAP_PRIVATE, mmap.PROT_READ | mmap.PROT_WRITE) as mapped:
+        found = (ctypes.c_ubyte * -(-len(mapped) // mmap.PAGESIZE))()
+        start = ctypes.c_char.from_buffer(mapped)
+        try:
+            if libc.mincore(ctypes.addressof(start), len(mapped), found):
+                raise OSError(ctypes.get_errno(), "mincore")
+        finally:
+            del start  # or else the map can't be closed
+        return bytes(found).count(1), len(found)  # the other bits have no meaning yet, and are 0
+
+
+class ColdProgram(threading.Thread):
+    """Has the system forget this one file, so that its next reader waits for the disk, and notes how it comes back.
+    What a process has mapped stays."""
+
+    def __init__(self, path):
+        super().__init__(daemon=True)
+        self.path, self.stopped = path, threading.Event()
+        self.before = self.left = self.pages = 0
+        self.seen = []  # (when, pages in memory), at each change
+
+    def drop(self):
+        self.before, self.pages = pages_in_memory(self.path)
+        with open(self.path, "rb") as file:
+            os.fsync(file.fileno())  # a page that isn't on the disk yet would stay
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        self.left, _ = pages_in_memory(self.path)
+        self.start()
+
+    def run(self):
+        while not self.stopped.is_set():
+            pages, _ = pages_in_memory(self.path)
+            if not self.seen or pages != self.seen[-1][1]:
+                self.seen.append((time.monotonic(), pages))
+            self.stopped.wait(0.02)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.stopped.set()
+        if self.is_alive():
+            self.join(timeout=5.0)
+
+    def summary(self, pressed):
+        """`back` has pairs: milliseconds after the press, and the pages in memory by then."""
+        return {"before": self.before, "left": self.left, "pages": self.pages,
+                "back": [[round((at - pressed) * 1000.0), pages] for at, pages in self.seen]}
 
 
 def start_steps(said):
@@ -1714,11 +1791,14 @@ class Proof(torture.TortureRun):
                 (nullcontext() if quiet else Traffic(self, leg["leg"])) as traffic, \
                 Watch(self.socket_path, asks=not quiet) as watch, \
                 (installer or nullcontext()), \
-                Family(pinned_pid) as family:
+                Family(pinned_pid) as family, \
+                (ColdProgram(self.versions[target] / "cagentsd") if self.options.cold else nullcontext()) as cold:
             striker = Striker(strike, self.root, pinned_pid, watch, begun, family) if strike else None
             if striker:
                 striker.start()
             self.aim(target)
+            if cold:
+                self.cool(cold, leg, target)
             cpu_time, stalls = CpuTime(self.root), Stalls()
             begun.set()
             if installer and not self.asks_itself and not installer.at_work.wait(10.0):
@@ -1734,6 +1814,8 @@ class Proof(torture.TortureRun):
         if self.before_switch:
             leg["quiet"] = self.before_switch
         leg["processes"] = family.summary(pressed)
+        if cold:
+            leg["cold"] = cold.summary(pressed)
         self.pressed(leg)
         if installer:
             leg["installer_ms"] = [round((at - pressed) * 1000.0) for at in (installer.since, installer.until) if at]
@@ -1796,6 +1878,16 @@ class Proof(torture.TortureRun):
         pids = [process["pid"] for process in torture.discover_root_processes(self.root)
                 if Path(process["exe"]).name.startswith("cagentsd")]
         return flushes.Trace(self.root / f"trace-{leg['leg']}", pids)
+
+    def cool(self, program, leg, target):
+        """Have the next service's program read from the disk again, as after a while in which nothing used it."""
+        program.drop()
+        print(f"prove-update: {target}'s cagentsd has {program.left} of {program.pages} pages in memory at the press, "
+              f"{program.before} before they were dropped", file=sys.stderr, flush=True)
+        if program.left * 100 > program.pages:
+            self.record_failure("program_still_in_memory", "harness", f"{program.left} of {program.pages} pages of "
+                                f"{target}'s cagentsd stayed, so this switch says nothing about a cold one",
+                                kill_index=leg["leg"])
 
     def steps_since(self, said):
         """What each part of the start took that the service's log tells of from this byte on."""
@@ -2867,7 +2959,7 @@ class InstalledProof(Proof):
                 leg["next_ready_ms"] = self.next_ready_ms[target]
             self.watch_windows(leg)
             return self.update(leg, target, pinned_pid, pinned_fd)
-        ignored = [f"--{name}" for name in ("strikes", "unasked", "installer", "flushes", "steps")
+        ignored = [f"--{name}" for name in ("strikes", "unasked", "installer", "flushes", "steps", "cold")
                    if getattr(self.options, name)]
         if ignored:
             self.record_failure("option_without_effect", "harness", f"{self.version} replaces itself from outside the "
@@ -3931,6 +4023,10 @@ def build_parser():
     parser.add_argument("--steps", action="store_true",
                         help="note how the old service let go and what each part of the new one's start took (--way "
                              "update, or --install of a release from 0.2.20 on: earlier ones have an installer start it)")
+    parser.add_argument("--cold", action="store_true",
+                        help="right before the press drop the next version's cagentsd from memory, and nothing else, so "
+                             "that its start reads it from the disk (Linux; --way update, or --install of a release from "
+                             "0.2.20 on)")
     parser.add_argument("--rounds", type=int, default=1, help="walk the route this many times (default: 1)")
     parser.add_argument("--profile", choices=sorted(torture.PROFILES), default="full")
     parser.add_argument("--terminals", type=int)
@@ -3971,6 +4067,13 @@ def main(argv=None):
         parser.error(f"--flushes: {why}")
     if options.steps and (options.way != "update" and not options.install or options.strikes or options.broken_current):
         parser.error("--steps goes with --way update or --install, without --strikes or --broken-current")
+    if options.cold and (options.way != "update" and not options.install or options.strikes or options.broken_current):
+        parser.error("--cold goes with --way update or --install, without --strikes or --broken-current")
+    if options.cold and torture.is_darwin():
+        parser.error("--cold requires Linux")
+    if options.cold and (options.back or options.back_in_trial
+                         or options.route and returns(repeat_route(options.route.split(","), options.rounds))):
+        parser.error("--cold goes one way only: a version that was left is still in use by its helpers, and stays in memory")
     if options.unasked and not options.strikes:
         parser.error("--unasked goes with --strikes")
     if options.installer is not None and not 0 < options.installer <= 60:  # a command waits two minutes at most
@@ -4102,6 +4205,7 @@ def tell(report):
                          "without_service_ms", "without_window_ms", "chat_in_window_ms") if name in leg)
               + (f"  {leg['flushes']['count']} flushes in {leg['flushes']['ms']} ms, "
                  f"{leg['flushes']['looks_through_processes']} looks through all processes" if "flushes" in leg else "")
+              + (f"  cold, {leg['cold']['left']} of {leg['cold']['pages']} pages left" if "cold" in leg else "")
               + (f"  put off {leg['put_off']} times" if "put_off" in leg else "")
               + (f"  an installer {'in the way' if leg['installer_met'] else 'at work'}" if "installer_met" in leg else "")
               + (f"  struck {leg['strike']}, killed {'+'.join(leg['killed']) or 'nothing'}" if "strike" in leg else "")

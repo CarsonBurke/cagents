@@ -9,7 +9,9 @@ from collections import Counter
 from contextlib import closing
 import fcntl
 import http.client
+import io
 import json
+import mmap
 import os
 from pathlib import Path
 import random
@@ -788,6 +790,37 @@ class Steps(unittest.TestCase):
             self.assertEqual(run.steps_since(len(before)), {"ready_ms": 2, "parts_ms": {"a": 2.0}})
 
 
+@unittest.skipUnless(sys.platform == "linux", "asks Linux what it has in memory")
+class ColdPrograms(unittest.TestCase):
+    def cool(self, dropped=None):
+        """What a run notes of a program that was just written, and what it holds against it."""
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
+            program = Path(version, "cagentsd")
+            program.write_bytes(os.urandom(4 << 20) + b"and a part of a page")
+            run, failures, leg = proof.Proof.__new__(proof.Proof), [], {"leg": 1}
+            run.record_failure = lambda kind, *_, **more: failures.append(kind)
+            with patch.object(proof.sys, "stderr", io.StringIO()) as said, \
+                    patch.object(proof.os, "posix_fadvise", dropped or os.posix_fadvise):
+                with proof.ColdProgram(program) as cold:
+                    run.cool(cold, leg, "next")
+                    program.read_bytes()
+                    comes_back = time.monotonic() + 10
+                    while time.monotonic() < comes_back and (not cold.seen or cold.seen[-1][1] < cold.pages):
+                        time.sleep(0.01)
+            return cold.summary(0.0), failures, said.getvalue()
+
+    def test_a_program_leaves_memory_before_the_press(self):
+        cold, failures, said = self.cool()
+        self.assertEqual((cold["before"], cold["pages"]), (cold["pages"], (4 << 20) // mmap.PAGESIZE + 1))
+        self.assertEqual((cold["left"], failures), (0, []))
+        self.assertEqual(cold["back"][-1][1], cold["pages"])
+        self.assertIn(f"0 of {cold['pages']} pages in memory at the press", said)
+
+    def test_a_program_that_stays_in_memory_fails_the_run(self):
+        cold, failures, _ = self.cool(dropped=lambda *_: None)
+        self.assertEqual((cold["left"], failures), (cold["pages"], ["program_still_in_memory"]))
+
+
 class Families(unittest.TestCase):
     def test_a_service_and_its_supervisor_are_told_apart_and_seen_to_end(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as version:
@@ -808,7 +841,7 @@ class Families(unittest.TestCase):
                 self.assertAlmostEqual(family.ended(service.pid), killed, delta=0.05)
             finally:
                 service.kill()
-            self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+$")
+            self.assertRegex(line, rf"^{service.pid} service of {version}, child of {os.getpid()}, .*, gone \d+, its last thread \d+$")
 
 
     def test_the_programs_own_helpers_are_no_services(self):
@@ -919,7 +952,8 @@ class Installers(unittest.TestCase):
         run, failures = object.__new__(proof.InstalledProof), []
         run.route, run.version, run.legs, run.next_ready_ms = ["0.2.19", "0.2.20"], "0.2.19", [], {}
         run.asks, run.watch_windows, run.through_its_updater = lambda: [], lambda leg: None, lambda *_: "changed"
-        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False)
+        run.options = SimpleNamespace(strikes=None, unasked=False, installer=15.0, flushes=False, steps=False,
+                                      cold=False)
         run.record_failure = lambda kind, area, detail, kill_index: failures.append((kind, detail))
         self.assertEqual(run.replace_service(1, 10, 11), "changed")
         self.assertEqual([kind for kind, *_ in failures], ["option_without_effect"])
@@ -1739,7 +1773,10 @@ class Busy(unittest.TestCase):
     def test_a_switch_says_whether_others_can_have_made_it_too_slow(self):
         for stalled, others, excused in ((0.5, 9.0, True), (0.5, 1.0, False), (0.05, 9.0, False)):
             run, failures, checked = object.__new__(proof.Proof), [], []
-            run.options = SimpleNamespace(unasked=False, strikes=None, flushes=False, installer=None, steps=False)
+            run.options = SimpleNamespace(unasked=False, strikes=None, flushes=False, installer=None, steps=False,
+                                          cold=True)
+            run.versions = {"next": Path("/nowhere")}
+            run.cool = lambda program, leg, target: order.append(f"cool {target}")
             run.root, run.socket_path, run.before_switch = Path("/nowhere"), None, None
             order = []
             run.aim = lambda target: order.append(f"aim at {target}")
@@ -1762,7 +1799,7 @@ class Busy(unittest.TestCase):
                     patch.object(proof.torture, "close_process_pin", lambda _: None), \
                     self.assertRaises(InterruptedError):
                 run.update(leg, "next", 5, None)
-            self.assertEqual(order, ["aim at next", "measure", "measure", "press"])
+            self.assertEqual(order, ["aim at next", "cool next", "measure", "measure", "press"])
             self.assertEqual(failures, [("client_waited_too_long", excused)])
             self.assertEqual(checked, [(100.0, 300, leg, (99.9, 100.3))])
             self.assertEqual((leg["measured_ms"], leg["others_cpu_s"]), (400, others))
@@ -2821,6 +2858,10 @@ class FreshEyesTrials(unittest.TestCase):
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--back-in-trial", "--double-press"], "--back-in-trial"),
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--windows"], "--broken-current"),
                 (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--steps"], "--broken-current"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--broken-current", "--cold"], "--cold"),
+                (["--version", "a=/tmp", "--route", "a,a", "--way", "kill", "--cold"], "--cold"),
+                (["--version", "a=/tmp", "--route", "a,b,a", "--way", "update", "--cold"], "one way only"),
+                (["--install", "/tmp/a", "--feed", "/tmp/b", "--back", "--cold"], "one way only"),
             ):
                 buf = io.StringIO()
                 with contextlib.redirect_stderr(buf), self.assertRaises(SystemExit) as cm:

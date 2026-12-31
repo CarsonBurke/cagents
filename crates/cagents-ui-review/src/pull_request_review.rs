@@ -5494,7 +5494,35 @@ fn merge_browser_rows(
     }
 }
 
-type FactTone = fn(&cosmic::Theme) -> iced::widget::text::Style;
+/// The color of a row's fact, the most pressing first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FactTone {
+    Failed,
+    /// It waits for someone.
+    Waits,
+    Good,
+}
+
+impl FactTone {
+    fn text(self) -> cosmic::theme::Text {
+        cosmic::theme::Text::Custom(match self {
+            Self::Failed => design::destructive_text,
+            Self::Waits => design::warning_text,
+            Self::Good => design::success_text,
+        })
+    }
+}
+
+/// The one fact of a row that takes its color: the most pressing, and the first
+/// of several alike.
+fn colored_fact(facts: &[(Cow<'_, str>, Option<FactTone>)]) -> Option<usize> {
+    facts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, tone))| Some((tone.as_ref()?, index)))
+        .min()
+        .map(|(_, index)| index)
+}
 
 /// Whether GitHub reports merge conflicts on `pull_request` through either its
 /// mergeability or merge-state status.
@@ -5565,7 +5593,7 @@ fn browser_row<'a>(
         facts.push((Cow::Borrowed("Draft"), None));
     }
     if conflicts {
-        facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
+        facts.push((Cow::Borrowed("Conflicts"), Some(FactTone::Failed)));
     }
     let requested = if open && holds.request.shows(WorktreePullRequestState::Open) {
         review_request
@@ -5573,14 +5601,14 @@ fn browser_row<'a>(
         None
     };
     if let Some(label) = requested {
-        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+        facts.push((Cow::Borrowed(label), Some(FactTone::Waits)));
     }
     if let Some(review) = review
         && (requested.is_none() || review != crate::work::Review::Required)
     {
         let tone: Option<FactTone> = match review {
-            crate::work::Review::Approved => Some(design::success_text),
-            crate::work::Review::ChangesRequested => Some(design::destructive_text),
+            crate::work::Review::Approved => Some(FactTone::Good),
+            crate::work::Review::ChangesRequested => Some(FactTone::Waits),
             crate::work::Review::Required => None,
         };
         facts.push((
@@ -5589,9 +5617,9 @@ fn browser_row<'a>(
         ));
     }
     let checks: Option<(&'static str, Option<FactTone>)> = match checks {
-        CheckStatus::Passing => Some(("Checks passing", Some(design::success_text))),
+        CheckStatus::Passing => Some(("Checks passing", Some(FactTone::Good))),
         CheckStatus::Pending => Some(("Checks pending", None)),
-        CheckStatus::Failing => Some(("Checks failing", Some(design::destructive_text))),
+        CheckStatus::Failing => Some(("Checks failing", Some(FactTone::Failed))),
         CheckStatus::Unknown => None,
     };
     if let Some((label, tone)) = checks {
@@ -5632,7 +5660,7 @@ fn request_row<'a>(
         facts.push((Cow::Borrowed("Draft"), None));
     }
     if let Some(label) = review_request {
-        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+        facts.push((Cow::Borrowed(label), Some(FactTone::Waits)));
     }
     BrowserRow {
         opens: "Review pull request",
@@ -5672,7 +5700,8 @@ impl<'a> BrowserRow<'a> {
         } = self;
         let mut line = String::new();
         let mut tints = Vec::new();
-        for (label, tone) in facts {
+        let colored = colored_fact(&facts);
+        for (index, (label, tone)) in facts.into_iter().enumerate() {
             if label.is_empty() {
                 continue;
             }
@@ -5681,8 +5710,8 @@ impl<'a> BrowserRow<'a> {
             }
             let start = line.len();
             line.push_str(&label);
-            if let Some(tone) = tone {
-                tints.push((start..line.len(), cosmic::theme::Text::Custom(tone)));
+            if let Some(tone) = tone.filter(|_| colored == Some(index)) {
+                tints.push((start..line.len(), tone.text()));
             }
         }
         let mut tip = crate::interaction::RichTip::new(title.to_owned());
@@ -6094,8 +6123,8 @@ fn load_review(
     let (initial, mut header, remote, mut early) = if previous.is_some() {
         (api.review_refresh(&key, cancellation), None, None, None)
     } else {
-        // What GitHub says of a pull request it won't show is said at once, or
-        // on a device, when it has done what it was already sent.
+        // Report GitHub's refusal without waiting for the header or
+        // speculative fetch, even when they are running on a device.
         let (beside, _tie) = cancellation.child();
         let beside = &beside;
         std::thread::scope(|scope| {

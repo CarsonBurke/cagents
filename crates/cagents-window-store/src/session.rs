@@ -51,11 +51,39 @@ impl SnapshotChanges {
     }
 }
 
+/// Whether a queued workspace snapshot must be flushed (`fdatasync`) to
+/// survive a power cut on its own, or is reconstructible / daemon-owned state
+/// that only needs to reach the WAL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WriteDurability {
+    /// User-authored text, decisions, or layout edits that must survive a
+    /// power cut once committed.
+    #[default]
+    Durable,
+    /// Reconstructible mirrors (daemon-pushed shared views, agent-driven
+    /// updates, runtime-reported titles/scrolls, navigation/focus) that can be
+    /// read or asked again after a power cut and needn't force a disk flush by
+    /// themselves. Still committed to the WAL (surviving crashes, kills, and
+    /// updates) and flushed by any subsequent durable write, barrier, or clean
+    /// shutdown.
+    Reconstructible,
+}
+
+impl WriteDurability {
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Durable, _) | (_, Self::Durable) => Self::Durable,
+            (Self::Reconstructible, Self::Reconstructible) => Self::Reconstructible,
+        }
+    }
+}
+
 /// A complete immutable snapshot and the original autosave debt it carries.
 /// Constructing this value does not acknowledge or enqueue the snapshot.
 pub struct SnapshotOffer {
     pub state: Arc<WorkspaceState>,
     pub changes: Option<SnapshotChanges>,
+    pub durability: WriteDurability,
 }
 
 impl From<Arc<WorkspaceState>> for SnapshotOffer {
@@ -63,6 +91,7 @@ impl From<Arc<WorkspaceState>> for SnapshotOffer {
         Self {
             state,
             changes: None,
+            durability: WriteDurability::Durable,
         }
     }
 }
@@ -629,6 +658,7 @@ struct QueueState {
     /// change costs one `Arc` bump on this lane rather than a second deep clone
     /// of every card, title, and browser history.
     latest: Option<Arc<WorkspaceState>>,
+    latest_durability: WriteDurability,
     snapshot_changes: Option<SnapshotChanges>,
     conversions: VecDeque<ConversionCheckpoint>,
     ordered_identities: bool,
@@ -751,6 +781,7 @@ impl QueueState {
     fn queue_identity_replacement(&mut self, replacement: IdentityReplacement) {
         if self.ordered_identities {
             if let Some(previous) = self.latest.take() {
+                self.latest_durability = WriteDurability::Reconstructible;
                 self.conversions
                     .push_back(ConversionCheckpoint::Snapshot(previous));
             }
@@ -766,6 +797,7 @@ impl QueueState {
     fn queue_chat_return(&mut self, card: CardId) {
         if self.ordered_identities {
             if let Some(previous) = self.latest.take() {
+                self.latest_durability = WriteDurability::Reconstructible;
                 self.conversions
                     .push_back(ConversionCheckpoint::Snapshot(previous));
             }
@@ -793,6 +825,7 @@ impl QueueState {
                 .push_back(ConversionCheckpoint::ChatReturn(card));
         }
         if let Some(previous) = self.latest.take() {
+            self.latest_durability = WriteDurability::Reconstructible;
             self.conversions
                 .push_back(ConversionCheckpoint::Snapshot(previous));
         }
@@ -1112,6 +1145,11 @@ impl SessionRuntime {
         queue.admit_staged_adoptions();
         queue.record_snapshot_changes(changes);
         let previous = queue.latest.replace(offer.state);
+        queue.latest_durability = if previous.is_some() {
+            queue.latest_durability.merge(offer.durability)
+        } else {
+            offer.durability
+        };
         changed.notify_one();
         drop(queue);
         drop(previous);
@@ -1670,6 +1708,7 @@ impl Drop for SessionRuntime {
 #[derive(Debug)]
 struct PendingWrites {
     workspace: Option<Arc<WorkspaceState>>,
+    workspace_durability: WriteDurability,
     conversions: VecDeque<ConversionCheckpoint>,
     projects: HashMap<ProjectId, ProjectState>,
     worktrees: HashMap<WorktreeId, WorktreeState>,
@@ -1687,6 +1726,11 @@ struct PendingWrites {
     /// tombstones, remain exactly as submitted.
     chat_rebindings: HashMap<CardId, (crate::chat::Session, crate::chat::Session)>,
     retained_chat_copies: HashMap<CardId, crate::persistence::RetainedChatCopy>,
+    /// Committed WAL writes that have not been passed to `sync_log` yet.
+    wal_dirty: bool,
+    /// Committed durable writes (user-authored state, conversions, or explicit
+    /// user layout decisions) that must be passed to `sync_log` on their own.
+    durable_sync_owed: bool,
 }
 
 /// When storage first refused a subject, and why it refuses it now.
@@ -2661,6 +2705,7 @@ impl PendingWrites {
     ) -> Self {
         Self {
             workspace: None,
+            workspace_durability: WriteDurability::Reconstructible,
             conversions: VecDeque::new(),
             projects: HashMap::new(),
             worktrees: HashMap::new(),
@@ -2673,7 +2718,14 @@ impl PendingWrites {
             quarantine: Quarantine::default(),
             chat_rebindings: HashMap::new(),
             retained_chat_copies: HashMap::new(),
+            wal_dirty: false,
+            durable_sync_owed: false,
         }
+    }
+
+    fn mark_synced(&mut self) {
+        self.wal_dirty = false;
+        self.durable_sync_owed = false;
     }
 
     /// Whether storage holds every pending write it can currently accept.
@@ -2731,6 +2783,7 @@ impl PendingWrites {
             && self.conversions.is_empty()
         {
             self.workspace = Some(Arc::clone(snapshot));
+            self.workspace_durability = WriteDurability::Durable;
         }
         for (card, (replacement, _)) in &self.quarantine.identity_replacements {
             self.identity_replacements
@@ -3117,7 +3170,11 @@ impl PendingWrites {
                 ConversionCheckpoint::IdentityReplacement(mut replacement) => {
                     self.quarantine.continue_refused(&mut replacement);
                     match replacement.apply(store) {
-                        Ok(()) => self.quarantine.replacement_landed(replacement.card_id),
+                        Ok(()) => {
+                            self.quarantine.replacement_landed(replacement.card_id);
+                            self.wal_dirty = true;
+                            self.durable_sync_owed = true;
+                        }
                         Err(error) if error.refuses_content() => {
                             self.quarantine.refuse_replacement(*replacement, &error);
                         }
@@ -3134,8 +3191,18 @@ impl PendingWrites {
                             .push_front(ConversionCheckpoint::ChatReturn(card));
                         return Err(error);
                     }
+                    self.wal_dirty = true;
+                    self.durable_sync_owed = true;
                 }
                 ConversionCheckpoint::Snapshot(mut snapshot) => {
+                    let durability = if autosave {
+                        std::mem::replace(
+                            &mut self.workspace_durability,
+                            WriteDurability::Reconstructible,
+                        )
+                    } else {
+                        WriteDurability::Durable
+                    };
                     self.translate_chat_rebindings(&mut snapshot);
                     if let Err(error) = self.project_retained_chat_copies(&mut snapshot) {
                         self.quarantine.refuse_workspace(snapshot, &error);
@@ -3155,6 +3222,16 @@ impl PendingWrites {
                             self.card_generations = commit.card_generations;
                             self.quarantine.snapshot_landed(&snapshot, &commit.refused);
                             self.acknowledge_retained_copy_closures(&snapshot);
+                            if commit.wrote {
+                                self.wal_dirty = true;
+                            }
+                            if commit.user_authored_changed
+                                || !adoptions.is_empty()
+                                || !restorations.is_empty()
+                                || (commit.wrote && durability == WriteDurability::Durable)
+                            {
+                                self.durable_sync_owed = true;
+                            }
                         }
                         Err(error) if error.refuses_content() => {
                             self.quarantine.refuse_workspace(snapshot, &error);
@@ -3162,6 +3239,8 @@ impl PendingWrites {
                         Err(error) => {
                             if autosave {
                                 self.workspace = Some(snapshot);
+                                self.workspace_durability =
+                                    self.workspace_durability.merge(durability);
                             } else {
                                 self.conversions.push_front(
                                     if adoptions.is_empty() && restorations.is_empty() {
@@ -3241,7 +3320,11 @@ impl PendingWrites {
         for (card_id, mut replacement) in std::mem::take(&mut self.identity_replacements) {
             self.quarantine.continue_refused(&mut replacement);
             match replacement.apply(store) {
-                Ok(()) => self.quarantine.replacement_landed(card_id),
+                Ok(()) => {
+                    self.quarantine.replacement_landed(card_id);
+                    self.wal_dirty = true;
+                    self.durable_sync_owed = true;
+                }
                 Err(error) if error.refuses_content() => {
                     self.quarantine.refuse_replacement(replacement, &error);
                 }
@@ -3258,6 +3341,9 @@ impl PendingWrites {
             if let Err(error) = store.retract_chat_close(card) {
                 errors.push(error);
                 self.chat_returns.insert(card);
+            } else {
+                self.wal_dirty = true;
+                self.durable_sync_owed = true;
             }
         }
 
@@ -3274,6 +3360,9 @@ impl PendingWrites {
             project.generation = self.project_generations.get(&id).copied().unwrap_or(0);
             match store.save_project(&project) {
                 Ok(generation) => {
+                    if generation != project.generation {
+                        self.wal_dirty = true;
+                    }
                     self.project_generations.insert(id, generation);
                     self.quarantine.project_landed(id);
                 }
@@ -3300,6 +3389,9 @@ impl PendingWrites {
             worktree.generation = self.worktree_generations.get(&id).copied().unwrap_or(0);
             match store.save_worktree(&worktree) {
                 Ok(generation) => {
+                    if generation != worktree.generation {
+                        self.wal_dirty = true;
+                    }
                     self.worktree_generations.insert(id, generation);
                     self.quarantine.worktree_landed(id);
                 }
@@ -3617,16 +3709,26 @@ fn persistence_loop(
             .or_else(|| received_changes.then(|| SnapshotChanges::at(Instant::now())));
         if !state.conversions.is_empty() {
             if let Some(previous) = writes.workspace.take() {
+                writes.workspace_durability = WriteDurability::Reconstructible;
                 writes
                     .conversions
                     .push_back(ConversionCheckpoint::Snapshot(previous));
             }
             writes.conversions.append(&mut state.conversions);
         }
-        let retired_workspace = state
-            .latest
-            .take()
-            .and_then(|latest| writes.workspace.replace(latest));
+        let retired_workspace = state.latest.take().and_then(|latest| {
+            let durability = std::mem::replace(
+                &mut state.latest_durability,
+                WriteDurability::Reconstructible,
+            );
+            let replaced = writes.workspace.replace(latest);
+            writes.workspace_durability = if replaced.is_some() {
+                writes.workspace_durability.merge(durability)
+            } else {
+                durability
+            };
+            replaced
+        });
         writes.projects.extend(std::mem::take(&mut state.projects));
         writes
             .worktrees
@@ -3640,7 +3742,10 @@ fn persistence_loop(
         let retry_requested = std::mem::take(&mut state.retry_requested);
         let retry_answered_after = retry_requested.then_some(health.revision);
         if retry_requested
-            && !(writes.is_settled() && !log_unsynced && writes.quarantine.is_empty())
+            && !(writes.is_settled()
+                && !log_unsynced
+                && !writes.durable_sync_owed
+                && writes.quarantine.is_empty())
         {
             // An explicit retry is also the one way a refused write is offered
             // to storage again: the reader may have fixed what storage refused.
@@ -3682,15 +3787,19 @@ fn persistence_loop(
         if should_persist {
             let mut errors =
                 flush_rebasing_stale_bases(&mut writes, &store, &mut rebases_remaining);
-            if errors.is_empty() && writes.is_settled() {
+            let needs_sync = writes.durable_sync_owed
+                || log_unsynced
+                || ((!checkpoints.is_empty() || shutdown) && writes.wal_dirty);
+            if errors.is_empty() && writes.is_settled() && needs_sync {
                 if let Err(error) = store.sync_log() {
                     tracing::warn!(%error, "what a window saved may not survive a power loss");
                     log_unsynced = true;
                     errors.push(error);
                 } else {
                     log_unsynced = false;
+                    writes.mark_synced();
                 }
-            } else if !errors.is_empty() && writes.is_settled() {
+            } else if !errors.is_empty() && writes.is_settled() && needs_sync {
                 log_unsynced = true;
             }
             record_flush_errors(&last_error, &errors);
@@ -3801,7 +3910,11 @@ fn persistence_loop(
             // snapshot to a base that fell behind is exactly the loss this
             // retry loop exists to prevent.
             let mut shutdown_rebases = PERSIST_REBASES_PER_BATCH;
-            while !writes.is_settled() || log_unsynced {
+            while !writes.is_settled()
+                || log_unsynced
+                || writes.durable_sync_owed
+                || writes.wal_dirty
+            {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break;
@@ -3812,15 +3925,17 @@ fn persistence_loop(
                 thread::sleep(retry_delay.min(remaining));
                 let mut errors =
                     flush_rebasing_stale_bases(&mut writes, &store, &mut shutdown_rebases);
-                if errors.is_empty() && writes.is_settled() {
+                let needs_sync = log_unsynced || writes.durable_sync_owed || writes.wal_dirty;
+                if errors.is_empty() && writes.is_settled() && needs_sync {
                     if let Err(error) = store.sync_log() {
                         tracing::warn!(%error, "what a window saved may not survive a power loss");
                         log_unsynced = true;
                         errors.push(error);
                     } else {
                         log_unsynced = false;
+                        writes.mark_synced();
                     }
-                } else if !errors.is_empty() && writes.is_settled() {
+                } else if !errors.is_empty() && writes.is_settled() && needs_sync {
                     log_unsynced = true;
                 }
                 if !errors.is_empty() {

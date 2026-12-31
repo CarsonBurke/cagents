@@ -12,7 +12,12 @@ pub(in crate::host) fn resolve_upgrade(
             state.native_adoption_failures.get(source).unwrap_or(
                 "The exact upgraded provider is unavailable. Its recovery evidence was retained; reopen this conversation from the provider's saved sessions."
             )))?;
-        if !record.handle().owns_work() && !record.handle().is_read_only_history() {
+        // A helper that outlived its agent still has the chat to show, however
+        // the agent ended. Opening it starts nothing.
+        if !record.handle().owns_work()
+            && !record.handle().is_read_only_history()
+            && !super::keeps_ended(&record.handle())
+        {
             return Err(unavailable(
                 "Restored native provider has closed; no writer was restarted",
             ));

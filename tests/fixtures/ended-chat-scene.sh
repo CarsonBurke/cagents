@@ -17,12 +17,19 @@
 # With `forgotten` the daemon also loses its record of the agent's process, and
 # the scene stops at `ended-replied`: nothing of the agent runs, so the message
 # starts it again. With `forgotten running` another process still has the
-# conversation open, and `ended-replied` shows the refusal. Four more shots:
+# conversation open. With `unmatched` the last process left no record of
+# its end and the launch on record doesn't match, so the daemon needs a
+# new boot to rule it out. Both show the refusal in `ended-replied` and
+# take four more shots:
 #
 #   ended-narrow   the refusal in a narrow pane
 #   ended-details  the refusal with its Details open
 #   ended-empty    the refusal without a message in the box
 #   ended-fresh    after pressing Start a new chat
+#
+# With `forgotten paired` the saved chat had a terminal, so the same refusal
+# comes as soon as the window reopens. It shows that pane in `ended-paired`,
+# its Details in `ended-paired-details` and a fresh chat in `ended-paired-fresh`.
 #
 # With `forgotten ends` that process ends instead, and `ended-again` shows what
 # sending the refused message once more does.
@@ -86,21 +93,6 @@ send() {
     evidence drive key Return >/dev/null
     [ -z "${2:-}" ] || evidence shot "$2"
     sleep 8
-}
-
-# size_pane TEST WIDTH: goes through the pane's width presets until its message
-# box passes `[ its width TEST WIDTH ]`.
-size_pane() {
-    local width
-    for _ in $(seq 10); do
-        width=$(evidence drive --observer a11y observe 2>/dev/null |
-            sed -nE 's/^ *\[a[0-9]+\] +[0-9]+, +[0-9]+ +([0-9]+)x[0-9]+ +Message \[entry\]$/\1/p' | tail -1)
-        [ -z "$width" ] || [ ! "$width" "$1" "$2" ] || return 0
-        evidence drive key alt+w >/dev/null
-        sleep 1
-    done
-    printf 'the pane did not get %s %s wide\n' "$1" "$2" >>"$said"
-    return 1
 }
 
 # reply TEXT: what the agent says to every message from here on.
@@ -196,14 +188,32 @@ evidence nested niri msg action close-window >/dev/null
 timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
 end_agent all
 sleep 1
-if [ "${1:-}" = forgotten ]; then
-    python3 -I - "$fx/data" <<'PY'
-import pathlib, sqlite3, sys
+if [ "${1:-}" = forgotten ] || [ "${1:-}" = unmatched ]; then
+    python3 -I - "$fx/data" "$1" "${2:-}" <<'PYTHON'
+import json, pathlib, sqlite3, sys
 store, = pathlib.Path(sys.argv[1]).rglob("workspace-model.sqlite3")
 with sqlite3.connect(store) as db:
-    for table in ("native_actor_cursors", "native_actor_ownerships"):
-        db.execute(f"DELETE FROM {table}")
-PY
+    if sys.argv[2] == "unmatched":
+        (actor, encoded), = db.execute("SELECT actor,ownership FROM native_actor_ownerships")
+        ownership = json.loads(encoded)
+        body = ownership.get("pending", ownership)
+        body["source"]["launch"]["recipe"]["arguments"].append("--fixture-recipe-mismatch")
+        db.execute("UPDATE native_actor_ownerships SET ownership=? WHERE actor=?", (json.dumps(ownership), actor))
+    else:
+        for table in ("native_actor_cursors", "native_actor_ownerships"):
+            db.execute(f"DELETE FROM {table}")
+    if sys.argv[3] == "paired":
+        # As in a chat opened from the terminal, the saved card alone
+        # remembers its CLI view. Nothing is launched or left running.
+        (pane, encoded), = db.execute("SELECT id,descriptor FROM panes WHERE kind='chat' AND provider='Claude'")
+        chat = json.loads(encoded)
+        recipe = chat["launch"]["recipe"]
+        chat["terminal"] = {
+            "id": chat["id"], "launch": recipe, "transcript_path": None, "resume_hint": None,
+            "continuity": {"relaunch_available": {"recipe": recipe, "last_exit": None}},
+        }
+        db.execute("UPDATE panes SET descriptor=? WHERE id=?", (json.dumps(chat), pane))
+PYTHON
 fi
 if [ "${2:-}" = running ] || [ "${2:-}" = ends ]; then
     transcript=$(find "$fx/home/.claude/projects" -name '*.jsonl' -printf '%T@ %f\n' | sort -n | tail -1)
@@ -224,22 +234,30 @@ sleep 8
 press 'Open channel Tidy the docs' || :
 # A window says nothing of a chat it can't reach while its attempts go on.
 sleep 40
+if [ "${2:-}" = paired ]; then
+    shot ended-paired
+    press '^Details '
+    shot ended-paired-details
+    press 'Start a new chat'
+    sleep 4
+    shot ended-paired-fresh
+    exit 0
+fi
 shot ended
 [ "${1:-}" != end ] || exit 0
 
 reply 'I checked the links again. All of them work.'
 send 'Check the links once more' ended-sent
 shot ended-replied
-if [ "${1:-}" = forgotten ]; then
-    case ${2:-} in
-    running)
-        # A pane fills the window unless a narrow one is beside it.
-        press 'New terminal here'
-        evidence drive key alt+w >/dev/null
-        press 'Chat pane Tidy the docs'
-        size_pane -lt 400
+if [ "${1:-}" = forgotten ] || [ "${1:-}" = unmatched ]; then
+    case ${2:-$1} in
+    running | unmatched)
+        # Use the session's own compositor. A neighbouring shell prompt
+        # could show the build host's login name.
+        evidence nested niri msg action set-column-width 900 >/dev/null
         shot ended-narrow
-        size_pane -gt 500
+        evidence nested niri msg action set-column-width '100%' >/dev/null
+        sleep 1
         press 'Show technical details'
         shot ended-details
         press 'Hide technical details'

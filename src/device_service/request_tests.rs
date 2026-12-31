@@ -358,14 +358,12 @@ fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
     finished(worker);
 }
 
-/// Cancelling ends whatever a copy, the look at the device's file after it, or
-/// the check of what deleting a worktree would lose waits for: a device that
-/// doesn't greet as much as one that doesn't answer. The device isn't taken for
-/// one that went away. Runs in a process of its own, whose daemon socket is
-/// this test's.
+/// Cancelling a read ends the wait before or after the device greets,
+/// without marking the device unreachable. Runs in a process of its own
+/// whose daemon socket is this test's.
 #[cfg(feature = "ui")]
 #[test]
-fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
+fn a_cancelled_read_ends_before_and_after_the_device_greets() {
     use super::{
         file_download, request_observed_unless, request_worktree_deletion_unless,
         request_worktree_removal_check,
@@ -386,7 +384,7 @@ fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "device_service::request_tests::a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets",
+                "device_service::request_tests::a_cancelled_read_ends_before_and_after_the_device_greets",
                 "--nocapture",
             ])
             .env_clear()
@@ -426,8 +424,17 @@ fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
     let older_check = |cancel: &CancellationToken| {
         request_worktree_removal_check("/device".into(), "feature".into(), cancel).is_err()
     };
+    let review = |cancel: &CancellationToken| {
+        let request = crate::repository::RepositoryRequest::Review {
+            worktree: "/device".into(),
+            operation: crate::repository::ReviewOperation::Remotes,
+        };
+        let operation = Operation::Repository(serde_json::to_string(&request).unwrap());
+        super::request_for_reader_unless(operation, cancel).is_err()
+    };
     let none = Capabilities::default();
-    let reads: [(&str, Capabilities, &dyn Fn(&CancellationToken) -> bool); 4] = [
+    let reads: [(&str, Capabilities, &dyn Fn(&CancellationToken) -> bool); 5] = [
+        ("review", none, &review),
         ("copy", none, &copy),
         ("look", none, &look),
         (

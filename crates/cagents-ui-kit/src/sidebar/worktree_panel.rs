@@ -2681,9 +2681,10 @@ fn operation_banner<'a>(
             background: Some(cosmic::iced::Background::Color(design::raised(theme))),
             border: cosmic::iced::Border {
                 radius: design::RADIUS_S.into(),
-                width: 1.0,
-                color: design::warning_color(theme),
+                width: design::BORDER_WIDTH,
+                color: design::hairline(theme),
             },
+            // It goes on only once the person says how. The mark says so.
             icon_color: Some(design::warning_color(theme)),
             ..Default::default()
         }
@@ -3028,7 +3029,6 @@ fn branch_changes_section<'a>(
         let row = &branch.rows[index];
         let tone = match row.entry.kind {
             ChangeKind::Added => BadgeTone::Success,
-            ChangeKind::Deleted => BadgeTone::Danger,
             _ => BadgeTone::Neutral,
         };
         let button = panel_row(
@@ -3202,7 +3202,7 @@ fn change_row_view<'a>(
     } else {
         match row.entry.kind {
             ChangeKind::Added | ChangeKind::Untracked => BadgeTone::Success,
-            ChangeKind::Deleted | ChangeKind::Unmerged => BadgeTone::Danger,
+            ChangeKind::Unmerged => BadgeTone::Danger,
             _ => BadgeTone::Neutral,
         }
     };
@@ -3387,7 +3387,7 @@ fn change_row_view<'a>(
         .align_y(Alignment::Center)
         .class(theme::Container::Custom(Box::new(move |theme| {
             let base: cosmic::iced::Color = theme.current_container().base.into();
-            let fill = opaque_row_fill(theme, base, HOVERED_ROW_ALPHA, selected || is_picked);
+            let fill = opaque_row_fill(theme, base, design::Pointer::Over, selected || is_picked);
             let radius = theme.cosmic().corner_radii.radius_s;
             cosmic::iced::widget::container::Style {
                 background: Some(cosmic::iced::Background::Color(fill)),
@@ -5145,7 +5145,6 @@ fn commit_changes_section<'a>(
                 );
                 let tone = match entry.kind {
                     ChangeKind::Added => BadgeTone::Success,
-                    ChangeKind::Deleted => BadgeTone::Danger,
                     _ => BadgeTone::Neutral,
                 };
                 let button = panel_row(

@@ -450,6 +450,26 @@ mod tests {
         assert_eq!(snapshot.carried, Some(carried.store.unwrap().changes()));
     }
 
+    /// Those can reach the disk after the save. Were they counted, a power cut
+    /// in between would make what was typed count as missed too.
+    #[test]
+    fn a_save_does_not_count_how_things_stood_on_screen() {
+        let window = Window::new();
+        let (mut carried, workspace) = window.open();
+        let said = |carried: &mut State| {
+            let mut snapshot = Arc::new(workspace.clone());
+            carried.mark(&mut snapshot);
+            snapshot.carried.unwrap()
+        };
+        let before = said(&mut carried);
+        for &place in PLACES {
+            carried.set(CarriedKey::Window, place, Some(&1));
+        }
+        assert_eq!(said(&mut carried), before);
+        carried.set(CarriedKey::Window, UNSENT, Some(&1));
+        assert!(said(&mut carried) > before);
+    }
+
     #[test]
     fn text_that_was_never_saved_outlives_an_older_version() {
         // It showed the text as it was saved, and nobody touched it.

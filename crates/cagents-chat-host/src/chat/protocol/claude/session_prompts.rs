@@ -602,6 +602,7 @@ impl Claude {
                     deferred,
                     deferred_bytes,
                     admitted: false,
+                    admitted_at: None,
                     courier,
                     released: false,
                     hold: None,

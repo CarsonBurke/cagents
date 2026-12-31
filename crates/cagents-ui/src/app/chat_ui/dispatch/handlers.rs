@@ -482,12 +482,12 @@ impl Cagents {
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
                 self.trim_warm_chats();
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || queue_changed
-                    || restored_waiting
-                    || draft_echo_settled
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if queue_changed || restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed {
+                    self.persist_reconstructible();
                 }
                 let save_accepted = if accepted_changed {
                     self.save_snapshot_soon()

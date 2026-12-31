@@ -137,7 +137,7 @@ fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
 
 /// The chevron of a row that shows or hides others, under the states that
 /// end theirs.
-fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
+pub(super) fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
     widget::container(crate::ui_controls::passive_icon(
         icon,
         design::COMPACT_ICON_SIZE,

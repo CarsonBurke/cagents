@@ -3144,6 +3144,17 @@ pub fn request_for_reader(operation: Operation) -> Result<Reply, String> {
     )
 }
 
+/// [`request_for_reader`] for a read whose answer the caller can give up.
+/// Cancellation closes just this connection, even during the handshake.
+#[cfg(feature = "ui")]
+pub fn request_for_reader_unless(
+    operation: Operation,
+    cancel: &crate::process::CancellationToken,
+) -> Result<Reply, String> {
+    let (mut client, _hang_up) = connect_unless(cancel, reader_message)?;
+    client.device_operation(operation).map_err(reader_message)
+}
+
 /// Reads from the selected device using one deadline for connection,
 /// authentication, and the reply. The connection closes before returning.
 #[cfg(feature = "ui")]

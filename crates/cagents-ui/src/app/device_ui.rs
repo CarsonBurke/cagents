@@ -4679,8 +4679,10 @@ impl Cagents {
             .map(|(index, name)| {
                 let label = device_label(name);
                 let current = name == selected;
-                let (icon, detail, relay_note, relay_tip) = if name == "local" {
-                    (Icon::Display, None, None, None)
+                let local = name == "local";
+                let icon = Icon::computer(local);
+                let (detail, relay_note, relay_tip) = if local {
+                    (None, None, None)
                 } else {
                     // A device named after its host is not told so twice.
                     let host = self
@@ -4698,7 +4700,7 @@ impl Cagents {
                         (Some(only), None) | (None, Some(only)) => Some(only.to_owned()),
                         (None, None) => None,
                     };
-                    (Icon::Server, detail, relay_note, relay_tip)
+                    (detail, relay_note, relay_tip)
                 };
                 // A menu's row: filled where the keyboard is, and marked
                 // current by its check.

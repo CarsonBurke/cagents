@@ -171,11 +171,7 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
             );
         } else if let Some(warning) = self.warning {
             children.push(gap(rhythm::LABEL_TO_CONTROL));
-            children.push(
-                design::description(warning)
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into(),
-            );
+            children.push(design::description(warning).into());
         }
         crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
     }

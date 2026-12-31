@@ -363,7 +363,9 @@ impl Runtime {
         let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
             let guidance = if self.agent_may_still_run() {
-                blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+                let again =
+                    (reopen == blocked_recovery::Reopen::RecheckOwner).then_some("Send again");
+                blocked_recovery::unproven_guidance(again, unresumable, &self.computer())
             } else {
                 reopen.guidance(
                     unresumable,
@@ -400,7 +402,10 @@ impl Runtime {
                     secondary: None,
                 };
             }
-            if reopen.reopens() && !self.is_draft() {
+            if reopen
+                .reopens_from(self.files_elsewhere.is_some() || crate::device::selected().is_some())
+                && !self.is_draft()
+            {
                 return Stopped {
                     guidance,
                     primary: Some((reopen.reopen_label(), Press::Reopen, enabled)),
@@ -616,7 +621,7 @@ impl Runtime {
         }
         if let Some(reopen) = self
             .start_blocked
-            .filter(|reopen| self.is_draft() || !reopen.reopens_on_send())
+            .filter(|reopen| self.is_draft() || !self.reopens_on_send(*reopen))
         {
             // Send is the pane's Send again once the update restore lets go
             // (see `Cagents::handle_chat_action`). Otherwise as the empty
@@ -765,17 +770,25 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    fn reopens_on_send(&self, reopen: blocked_recovery::Reopen) -> bool {
+        reopen.reopens_on_send_from(
+            self.files_elsewhere.is_some() || crate::device::selected().is_some(),
+        )
+    }
+
     /// Whether this chat's start was refused for a reason that sending can't
     /// answer.
     pub(super) fn start_refused(&self) -> bool {
         self.start_blocked
-            .is_some_and(|reopen| !reopen.reopens_on_send())
+            .is_some_and(|reopen| !self.reopens_on_send(reopen))
     }
 
     /// Whether this chat wasn't started again because its last agent may still
     /// run, which its card at the message box says. Sending looks again.
     pub(super) fn agent_may_still_run(&self) -> bool {
-        self.start_blocked == Some(blocked_recovery::Reopen::AfterRestart) && !self.is_draft()
+        self.start_blocked
+            .is_some_and(blocked_recovery::Reopen::agent_may_still_run)
+            && !self.is_draft()
     }
 
     /// What an empty message box says stands in a message's way, where this
@@ -785,7 +798,10 @@ impl Runtime {
         fresh_available: bool,
     ) -> Option<blocked_recovery::Unsendable> {
         self.start_blocked
-            .filter(|_| !self.comes_back_on_send(fresh_available) && !self.agent_may_still_run())
+            .filter(|&reopen| {
+                !self.comes_back_on_send(fresh_available)
+                    && !(self.agent_may_still_run() && self.reopens_on_send(reopen))
+            })
             .map(|reopen| reopen.unsendable(fresh_available))
     }
 

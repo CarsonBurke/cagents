@@ -813,6 +813,7 @@ fn restore_authenticated(
     let id = session.id;
     let execution_instance = uuid::Uuid::new_v4();
     let handle = Handle::start_adopted(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
@@ -997,11 +998,23 @@ fn restore_authenticated(
         completion_observed: false,
     };
     drop(state);
-    let response = super::retained_actor::deliver_adoption_snapshot(
+    let response = match super::retained_actor::deliver_adoption_snapshot(
         delivery,
         &record.session(),
         &record.handle(),
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            // Finish detaching this uncommitted connection before another
+            // adoption can use the same holder.
+            handle.close().map_err(|cleanup| {
+                SetupError::Unavailable(format!(
+                    "{error}. Local attachment cleanup is unconfirmed: {cleanup}"
+                ))
+            })?;
+            return Err(error);
+        }
+    };
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {

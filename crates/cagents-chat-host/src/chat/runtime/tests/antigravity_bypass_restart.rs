@@ -91,6 +91,7 @@ fn an_open_antigravity_chat_restarts_to_and_from_always_proceed() {
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     let handle = LocalHandle::start_owned(
+        &Default::default(),
         spec,
         adapter,
         initial,

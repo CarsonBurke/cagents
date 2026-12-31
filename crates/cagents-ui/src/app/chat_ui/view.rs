@@ -12,7 +12,7 @@ mod find_list;
 pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
-mod request_plan;
+mod plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
@@ -27,7 +27,6 @@ pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
 pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
-use request_plan::*;
 pub(super) use request_view::highlighted_answer;
 #[cfg(test)]
 pub(super) use request_view::{RequestCard, RequestSurface};
@@ -1580,14 +1579,6 @@ fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, 
         }))
 }
 
-/// How tall the pinned plan is allowed to grow.
-///
-/// The plan sits above the transcript, so it stays a reference a reader
-/// glances at rather than becoming the pane: past this height it scrolls, and
-/// a twenty-step plan therefore costs the conversation no more room than a
-/// three-step one.
-const PLAN_CEILING: f32 = 176.0;
-
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;
 
@@ -3077,14 +3068,9 @@ fn turn_state_row<'a>(
     elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
-        design::destructive_text
-    } else {
-        design::timeline_text
-    };
     let text_cell = |text: String| -> Element<'a, Message> {
         design::transcript(text.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(ink))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
@@ -3156,11 +3142,12 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. While
-    /// the keyboard is in the menu's search instead, `enter` is the row the
-    /// arrows marked for Enter to take: it is filled as the command palette's
-    /// is, and shows the key.
-    Menu { enter: bool },
+    /// where the keyboard or the pointer is, as every menu's row is.
+    Menu,
+    /// A row of the `+` menu while the keyboard is in its search: the one the
+    /// arrows or the pointer marked for Enter to take is filled as the
+    /// command palette's is, and shows the key.
+    Searched { enter: bool },
 }
 
 /// A one-line row of a composer list: optional leading icon, a name, what it
@@ -3224,7 +3211,7 @@ fn menu_row_with_edges<'a>(
                 .into(),
         );
     }
-    if let RowCurrent::Menu { enter: true } = current {
+    if let RowCurrent::Searched { enter: true } = current {
         trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
@@ -3241,13 +3228,10 @@ fn menu_row_with_edges<'a>(
     };
     widget::button::custom(content)
         .class(match current {
-            // The control surface rings keyboard focus, so a row Tab reached
-            // does not read as the highlighted one.
-            RowCurrent::Highlighted(highlighted) => {
-                crate::ui_controls::control_style(highlighted, None)
+            RowCurrent::Highlighted(current) | RowCurrent::Searched { enter: current } => {
+                crate::sidebar::navigation_row_style(current)
             }
-            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
-            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+            RowCurrent::Menu => crate::sidebar::menu_row_style(),
         })
         .padding(iced::Padding::from([0.0, design::list::INSET]))
         .height(Length::Fixed(COMPLETION_ROW))

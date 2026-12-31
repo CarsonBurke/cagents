@@ -866,6 +866,13 @@ pub struct WorkspaceCommit {
     /// for each of them, so they stay unsaved until a later snapshot lands
     /// their content or closes them.
     pub refused: Vec<StoreError>,
+    /// Whether this commit wrote any row to SQLite (cards, navigation metadata,
+    /// workspace generation, or carried mark). No-op snapshots need no flush.
+    pub wrote: bool,
+    /// Whether this commit changed any user-authored text or queue state
+    /// (drafts, attachments, waiting/held/unconfirmed messages, kept drafts,
+    /// unsent text, or returned chat queues) that must survive a power cut.
+    pub user_authored_changed: bool,
 }
 
 /// The generations storage holds right now for a workspace and every card row
@@ -1578,6 +1585,8 @@ impl StateStore {
             generation,
             card_generations,
             refused: Vec::new(),
+            wrote: true,
+            user_authored_changed: false,
         }))
     }
 
@@ -2211,6 +2220,8 @@ impl StateStore {
                     .map(|(id, card)| (id, card.generation))
                     .collect(),
                 refused: Vec::new(),
+                wrote: false,
+                user_authored_changed: false,
             });
         }
         if transaction
@@ -2310,6 +2321,8 @@ impl StateStore {
             generation: next,
             card_generations,
             refused: Vec::new(),
+            wrote: true,
+            user_authored_changed: true,
         })
     }
 
@@ -3267,6 +3280,16 @@ impl StateStore {
             *synced = Some(wal_id);
         }
         Ok(())
+    }
+
+    #[cfg(all(test, feature = "ui"))]
+    pub(crate) fn clear_synced_wal_inode_for_test(&self) {
+        *self.synced_wal_inode.lock().unwrap() = None;
+    }
+
+    #[cfg(all(test, feature = "ui"))]
+    pub(crate) fn synced_wal_inode_for_test(&self) -> Option<(u64, u64)> {
+        *self.synced_wal_inode.lock().unwrap()
     }
 
     /// Truncates the WAL once it has grown past
