@@ -624,17 +624,22 @@ impl Cagents {
         now: i64,
     ) -> Option<(String, fn(&cosmic::Theme) -> iced::widget::text::Style)> {
         if row.elsewhere {
-            return Some((
-                if row.copies_unsent_words() {
-                    "Open in another window. Choose it to copy this message."
-                } else if row.unsent.is_some() {
-                    "Open in another window. Close it there to get these files here."
-                } else {
-                    "Open in another window. Continue it there."
-                }
-                .to_owned(),
-                design::muted_text,
-            ));
+            return Some(if row.copies_unsent_words() {
+                (
+                    "Open in another window. Choose it to copy this message.".to_owned(),
+                    design::accent_text,
+                )
+            } else if row.unsent.is_some() {
+                (
+                    "Open in another window. Close it there to get these files here.".to_owned(),
+                    design::warning_text,
+                )
+            } else {
+                (
+                    "Open in another window. Continue it there.".to_owned(),
+                    design::muted_text,
+                )
+            });
         }
         if row.open {
             return Some((
@@ -755,32 +760,27 @@ impl Cagents {
                         Reach::Everywhere => "other projects".to_owned(),
                         reach => scope.label(reach),
                     };
-                    (place, count, presses)
+                    (reach, place, count)
                 })
             })
         });
-        let mut lines = vec![self.resume_empty_reason()];
-        if let Some((place, count, presses)) = elsewhere {
-            lines.push(format!(
-                "{} in {place}. Press Tab{} to look there.",
-                match count {
-                    1 => "1 chat".to_owned(),
-                    count => format!("{count} chats"),
-                },
-                match presses {
-                    1 => "",
-                    2 => " twice",
-                    _ => " three times",
-                }
-            ));
-        }
-        let mut lines = lines.into_iter();
-        let mut column = widget::column::with_children(vec![
-            design::body(lines.next().unwrap_or_default()).into(),
-        ]);
-        for line in lines {
-            column = column
-                .push(design::caption(line).class(cosmic::theme::Text::Custom(design::muted_text)));
+        let mut column =
+            widget::column::with_children(vec![design::body(self.resume_empty_reason()).into()]);
+        if let Some((reach, place, count)) = elsewhere {
+            column = column.push(
+                design::caption(format!(
+                    "{} in {place}.",
+                    match count {
+                        1 => "1 chat".to_owned(),
+                        count => format!("{count} chats"),
+                    },
+                ))
+                .class(cosmic::theme::Text::Custom(design::muted_text)),
+            );
+            column = column.push(
+                crate::ui_controls::button::secondary(format!("Look in {place}"))
+                    .on_press(Message::ResumeConversation(Action::Reach(reach))),
+            );
         }
         widget::container(column.spacing(space::XS).align_x(Alignment::Center))
             .padding(space::M)

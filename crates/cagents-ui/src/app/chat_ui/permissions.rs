@@ -486,13 +486,15 @@ impl Runtime {
         };
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
-        let mut content = vec![
-            design::caption("Changes apply to this running chat. Rules from account, project and managed settings remain in effect.")
+        let mut content = Vec::new();
+        if form.page == Page::Rules {
+            content.push(
+                design::caption(
+                    "Applies to this running chat; account, project and managed rules still apply. Deny and Ask take precedence.",
+                )
                 .width(Length::Fill)
                 .into(),
-        ];
-        if form.page == Page::Rules {
-            content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
+            );
             content.push(crate::ui_controls::segmented_compact(
                 [
                     chat::PermissionBehavior::Allow,
@@ -506,12 +508,23 @@ impl Runtime {
                 })
                 .collect(),
             ));
+            let rule_behavior = form.behavior;
+            let rule_submit = enabled && !form.rule.trim().is_empty();
             content.push(
                 crate::ui_controls::field::text(
                     "e.g. Bash(npm test) or WebFetch(domain:example.com)",
                     form.rule.as_str(),
                 )
                 .on_input(move |text| action(Action::PermissionRuleText(target, text)))
+                .on_submit_maybe(rule_submit.then_some(move |text: String| {
+                    action(Action::PermissionSetting(
+                        target,
+                        chat::PermissionSettingsUpdate::AddRule {
+                            behavior: rule_behavior,
+                            rule: text.trim().into(),
+                        },
+                    ))
+                }))
                 .into(),
             );
             content.push(
@@ -522,11 +535,11 @@ impl Runtime {
                     } else {
                         UNAVAILABLE
                     })
-                    .on_press_maybe((enabled && !form.rule.trim().is_empty()).then(|| {
+                    .on_press_maybe(rule_submit.then(|| {
                         action(Action::PermissionSetting(
                             target,
                             chat::PermissionSettingsUpdate::AddRule {
-                                behavior: form.behavior,
+                                behavior: rule_behavior,
                                 rule: form.rule.trim().into(),
                             },
                         ))
@@ -575,13 +588,28 @@ impl Runtime {
                 );
             }
         } else {
-            content.push(design::caption("Tell Auto which repositories, services or destinations belong to your environment. This adds context to its safety review; hard blocks still apply.").into());
+            let env_submit = enabled && !form.environment.trim().is_empty();
+            content.push(
+                design::caption(
+                    "Applies to this running chat. Tell Auto which repositories, services or destinations belong to your environment; hard blocks still apply.",
+                )
+                .width(Length::Fill)
+                .into(),
+            );
             content.push(
                 crate::ui_controls::field::text(
                     "e.g. Source control: github.com/my-org and its repositories",
                     form.environment.as_str(),
                 )
                 .on_input(move |text| action(Action::PermissionEnvironmentText(target, text)))
+                .on_submit_maybe(env_submit.then_some(move |text: String| {
+                    action(Action::PermissionSetting(
+                        target,
+                        chat::PermissionSettingsUpdate::AddEnvironment {
+                            text: text.trim().into(),
+                        },
+                    ))
+                }))
                 .into(),
             );
             content.push(
@@ -592,7 +620,7 @@ impl Runtime {
                     } else {
                         UNAVAILABLE
                     })
-                    .on_press_maybe((enabled && !form.environment.trim().is_empty()).then(|| {
+                    .on_press_maybe(env_submit.then(|| {
                         action(Action::PermissionSetting(
                             target,
                             chat::PermissionSettingsUpdate::AddEnvironment {

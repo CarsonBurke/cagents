@@ -717,7 +717,7 @@ impl Cagents {
                 None => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "That slot has left the workspace. Close this list and choose a slot again.",
+                        "That slot has left the workspace.",
                     ));
                     return None;
                 }

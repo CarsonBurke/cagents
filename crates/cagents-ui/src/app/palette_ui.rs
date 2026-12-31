@@ -3588,8 +3588,12 @@ impl Cagents {
                 widget::column::with_children(lines)
                     .width(Length::Fill)
                     .into(),
+                crate::ui_controls::button::quiet("Close")
+                    .on_press(Message::Palette(Action::Close))
+                    .into(),
             ])
             .spacing(space::S)
+            .align_y(Alignment::Center)
             .into(),
         )
     }

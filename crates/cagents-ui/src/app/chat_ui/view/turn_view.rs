@@ -1566,19 +1566,25 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        let quiet = self.composer_note_is_quiet() && dismiss;
         let said = move |line: Cow<'_, str>| {
-            design::caption(line.into_owned())
+            let text = design::caption(line.into_owned())
                 .live(if dismiss { Live::Polite } else { Live::Off })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .wrapping(iced::widget::text::Wrapping::Word)
-                .width(Length::Fill)
-                .into()
+                .width(Length::Fill);
+            let text = if quiet {
+                text
+            } else {
+                text.class(cosmic::theme::Text::Custom(design::warning_text))
+            };
+            text.into()
         };
         let mut said_lines: Vec<Element<'_, Message>> = vec![said(note)];
         said_lines.extend(lines.map(|line| said(line.into())));
+        let icon = if quiet { Icon::Info } else { Icon::Warning };
         let notice = widget::row::with_children(
             [
-                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                crate::ui_controls::passive_icon(icon, design::COMPACT_ICON_SIZE),
                 widget::column::with_children(said_lines)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)

@@ -109,7 +109,9 @@ enum Answers {
 pub(super) enum Cause {
     /// The first stop is on its way.
     Stopping,
-    /// A waiting message is leaving the queue.
+    /// A waiting message is on its way back to the composer.
+    Returning,
+    /// A waiting message is leaving the queue (refusal while it does).
     Recalling,
     /// The held follow-up with this id is being sent.
     Sending(u64),
@@ -202,6 +204,26 @@ impl Runtime {
     /// What the composer says now, if anything.
     pub(super) fn composer_note(&self) -> Option<&str> {
         self.composer_note_lines().next()
+    }
+
+    /// Whether the current composer note reports routine progress rather than
+    /// a refusal or warning that needs attention.
+    pub(super) fn composer_note_is_quiet(&self) -> bool {
+        self.composer_notes
+            .attempt
+            .as_ref()
+            .is_some_and(|(_, answers)| {
+                matches!(
+                    answers,
+                    Answers::While(
+                        cause @ (Cause::Stopping
+                            | Cause::Returning
+                            | Cause::FindingOwnMessage
+                            | Cause::StartingEdited
+                            | Cause::StartingAnother)
+                    ) if self.lasts(*cause)
+                )
+            })
     }
 
     /// All the composer says now. Only states of the pane that hold together
@@ -747,7 +769,7 @@ impl Runtime {
                     || self.commands.stopping()
                     || (self.stop_on_return.is_some() && self.reconnects_quietly())
             }
-            Cause::Recalling => self.awaits_recall(),
+            Cause::Returning | Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),

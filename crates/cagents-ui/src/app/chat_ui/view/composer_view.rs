@@ -810,13 +810,13 @@ impl Runtime {
                     // Until the fork points are listed, the ones shown are the
                     // last listing's, and nothing forks while that is asked.
                     let enabled = self.can_fork(transitioning, waiting_for_workspace);
-                    let mut choices: Vec<Element<'_, Message>> = Vec::new();
+                    let mut header: Vec<Element<'_, Message>> = Vec::new();
                     let codex = self.session.launch.provider == Provider::Codex;
-                    choices.push(design::heading("Fork chat").into());
+                    header.push(design::heading("Fork chat").into());
                     if waiting_for_workspace {
-                        choices.push(design::caption(WAITING_FOR_WORKSPACE).into());
+                        header.push(design::caption(WAITING_FOR_WORKSPACE).into());
                     }
-                    choices.push(
+                    header.push(
                         design::caption(if codex {
                             "Start a new chat after a completed turn, or copy the whole chat."
                         } else {
@@ -825,7 +825,7 @@ impl Runtime {
                         .into(),
                     );
                     if codex {
-                        choices.push(
+                        header.push(
                             crate::ui_controls::button::secondary("Fork entire chat")
                                 .width(Length::Fill)
                                 .on_press_maybe(enabled.then(|| {
@@ -834,24 +834,47 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    for point in &snapshot.branch_points {
-                        choices.push(crate::interaction::tooltip(
-                            crate::ui_controls::button::secondary(point.label.as_str())
-                                .limit(36)
-                                .name(point.label.as_str())
-                                .width(Length::Fill)
-                                .on_press_maybe(enabled.then(|| {
-                                    action(Action::Command(
-                                        target,
-                                        Command::Branch {
-                                            id: Some(point.id.clone()),
-                                        },
-                                    ))
-                                })),
-                            point.label.as_str(),
-                        ));
-                    }
-                    if snapshot.branch_points.is_empty() && self.goes_by_returning() {
+                    if !snapshot.branch_points.is_empty() {
+                        let points: Vec<Element<'_, Message>> = snapshot
+                            .branch_points
+                            .iter()
+                            .map(|point| {
+                                crate::interaction::tooltip(
+                                    crate::ui_controls::button::secondary(point.label.as_str())
+                                        .limit(36)
+                                        .name(point.label.as_str())
+                                        .width(Length::Fill)
+                                        .on_press_maybe(enabled.then(|| {
+                                            action(Action::Command(
+                                                target,
+                                                Command::Branch {
+                                                    id: Some(point.id.clone()),
+                                                },
+                                            ))
+                                        })),
+                                    point.label.as_str(),
+                                )
+                            })
+                            .collect();
+                        let list = crate::interaction::overflow_fade_y(
+                            widget::scrollable(
+                                widget::column::with_children(points)
+                                    .spacing(step::GAP_S)
+                                    .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                            )
+                            .id(card_control_id(target.card, "chat-fork-points"))
+                            .direction(iced::widget::scrollable::Direction::Vertical(
+                                design::scrollbar(),
+                            ))
+                            .height(Length::Shrink),
+                            design::floating_fill,
+                        );
+                        header.push(
+                            widget::container(list)
+                                .max_height(COMPOSER_MENU_CEILING)
+                                .into(),
+                        );
+                    } else if self.goes_by_returning() {
                         // Only the agent can list them, and opening this starts
                         // none.
                         let provider = self.session.launch.provider.label();
@@ -859,13 +882,13 @@ impl Runtime {
                             &self.idle_resume,
                             Some((_, IdleResumeAction::Command(Command::ListBranches)))
                         );
-                        choices.push(
+                        header.push(
                             design::caption(format!(
                                 "Showing where to fork starts {provider} again, as a message would."
                             ))
                             .into(),
                         );
-                        choices.push(
+                        header.push(
                             crate::ui_controls::button::secondary("Show where to fork")
                                 .instead("Loading…", listing)
                                 .id(card_control_id(target.card, "chat-fork-list"))
@@ -876,13 +899,13 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    choices.push(
+                    header.push(
                         crate::ui_controls::button::secondary("Back")
                             .id(card_control_id(target.card, FORK_BACK_CONTROL))
                             .on_press(action(Action::BranchPicker(target, false)))
                             .into(),
                     );
-                    widget::column::with_children(choices)
+                    widget::column::with_children(header)
                         .spacing(step::GAP_S)
                         .into()
                 } else {

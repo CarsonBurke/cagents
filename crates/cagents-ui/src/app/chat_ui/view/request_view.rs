@@ -57,6 +57,13 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the composer holds what should change about this plan.
     pub(in crate::app::chat_ui) revising: bool,
     pub(in crate::app::chat_ui) available: bool,
+    /// Whether the turn is already stopping.
+    pub(in crate::app::chat_ui) stopping: bool,
+    /// Whether Stop was clicked once and awaits confirmation because
+    /// background subagents would be stopped too.
+    pub(in crate::app::chat_ui) interrupt_armed: bool,
+    /// How many background subagents stopping this turn would end.
+    pub(in crate::app::chat_ui) interrupt_casualties: usize,
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
@@ -120,6 +127,9 @@ impl<'a> RequestCard<'a> {
             noting: false,
             revising: false,
             available: true,
+            stopping: false,
+            interrupt_armed: false,
+            interrupt_casualties: 0,
             settling: false,
             surface: RequestSurface::Transcript,
             keys: CardKeys::None,
@@ -857,10 +867,47 @@ impl<'a> RequestCard<'a> {
             // a consent dialog it wants to draw itself. Saying so is the
             // difference between a panel with no controls and a panel whose
             // controls failed to appear.
-            return design::caption(
-                "This request cannot be answered here. Interrupt the turn to cancel it.",
-            )
-            .class(cosmic::theme::Text::Custom(design::muted_text))
+            let target = self.target;
+            let confirm_stop = self.interrupt_armed && self.interrupt_casualties > 0;
+            let stop_button: Element<'a, Message> = if confirm_stop {
+                crate::ui_controls::button::destructive("Confirm stop")
+                    .on_press_maybe(self.available.then(|| action(Action::Interrupt(target))))
+                    .into()
+            } else {
+                crate::ui_controls::button::secondary("Stop turn")
+                    .instead("Stopping…", self.stopping)
+                    .disabled_reason(if self.stopping {
+                        "Stopping the turn"
+                    } else {
+                        "Unavailable"
+                    })
+                    .on_press_maybe(
+                        (self.available && !self.stopping)
+                            .then(|| action(Action::Interrupt(target))),
+                    )
+                    .into()
+            };
+            let caption = if confirm_stop {
+                if self.interrupt_casualties == 1 {
+                    "Click again to stop this turn and 1 subagent.".to_owned()
+                } else {
+                    format!(
+                        "Click again to stop this turn and {} subagents.",
+                        self.interrupt_casualties
+                    )
+                }
+            } else {
+                "This request cannot be answered here.".to_owned()
+            };
+            return widget::row::with_children(vec![
+                design::caption(caption)
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .width(Length::Fill)
+                    .into(),
+                stop_button,
+            ])
+            .spacing(step::GAP_S)
+            .align_y(Alignment::Center)
             .into();
         }
         let main = self.main_answer().map(|choice| &choice.id);
@@ -1453,6 +1500,9 @@ impl Runtime {
                     noting: self.denial_notes.contains(&request.id),
                     revising: card.is_some_and(|card| self.revises(card)),
                     available,
+                    stopping: self.stopping(),
+                    interrupt_armed: self.interrupt_armed.is_some(),
+                    interrupt_casualties: self.interrupt_casualties(),
                     settling: self.request_cards.settling(),
                     surface,
                     keys,

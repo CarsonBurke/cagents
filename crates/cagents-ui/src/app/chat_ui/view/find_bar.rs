@@ -313,7 +313,9 @@ impl Runtime {
             ),
             Missing::NeedsResume => (
                 "Older messages load when the chat is resumed. They aren't searched.".to_owned(),
-                None,
+                self.resume_saved_refusal()
+                    .is_none()
+                    .then_some(("Resume chat", Action::ResumeSaved(target))),
             ),
             Missing::Older => (
                 "Only the loaded part is searched. This chat runs on an older version of cagents."
@@ -322,7 +324,9 @@ impl Runtime {
             ),
             Missing::Unconnected => (
                 "Only the loaded part is searched until this chat connects.".to_owned(),
-                None,
+                self.reconnect_attachment_refusal()
+                    .is_none()
+                    .then_some(("Reconnect", Action::Reconnect(target))),
             ),
             Missing::Failed => (
                 "Only the loaded part is searched.".to_owned(),
