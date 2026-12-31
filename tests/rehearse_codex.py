@@ -213,19 +213,18 @@ class PersistenceTests(unittest.TestCase):
 
     def test_a_thread_keeps_the_permissions_it_was_started_with(self):
         answering = adapter.answering_peer(module("rehearsal_review", "codex-permission-review.py"))
-        for served in (peer, answering):  # the latter is what a rehearsal runs
-            with self.subTest(served), tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
-                Path(directory, ".cagents-fixture-root").touch()
-                storage = Path(directory) / "state"
-                first = adapter.scenario_class(served, storage, Path("/first/control.sock"))()
-                started = first.request({"id": 1, "method": "thread/start", "params": {
-                    "approvalPolicy": "never", "sandbox": "danger-full-access"}}, directory)[0]["result"]
-                successor = adapter.scenario_class(served, storage, Path("/second/control.sock"))()
-                resumed = successor.request({"id": 2, "method": "thread/resume", "params": {
-                    "threadId": first.thread}}, directory)[0]["result"]
-                for answer in (started, resumed):
-                    self.assertEqual((answer["approvalPolicy"], answer["sandbox"]),
-                                     ("never", {"type": "dangerFullAccess"}))
+        with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:
+            Path(directory, ".cagents-fixture-root").touch()
+            storage = Path(directory) / "state"
+            first = adapter.scenario_class(answering, storage, Path("/first/control.sock"))()
+            started = first.request({"id": 1, "method": "thread/start", "params": {
+                "approvalPolicy": "never", "sandbox": "danger-full-access"}}, directory)[0]["result"]
+            successor = adapter.scenario_class(answering, storage, Path("/second/control.sock"))()
+            resumed = successor.request({"id": 2, "method": "thread/resume", "params": {
+                "threadId": first.thread}}, directory)[0]["result"]
+            for answer in (started, resumed):
+                self.assertEqual((answer["approvalPolicy"], answer["sandbox"]),
+                                 ("never", {"type": "dangerFullAccess"}))
 
     def test_each_permission_setting_the_peer_keeps_survives_a_listener_restart(self):
         for method, named in (

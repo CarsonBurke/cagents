@@ -17,7 +17,6 @@ for _fixture_parent in Path(__file__).resolve().parents:
         break
 from fixture_home import require_fixture_home
 
-import copy
 import hashlib
 import importlib.util
 import json
@@ -32,11 +31,10 @@ import uuid
 sys.dont_write_bytecode = True
 
 FIXTURE_VERSION = "0.162.0"
-
-
 # What a client asks the agent to work with, by the names Codex gives it.
 SETTINGS = ("model", "modelProvider", "effort", "approvalPolicy", "approvalsReviewer", "sandbox", "sandboxPolicy",
             "permissions", "config")
+
 
 def private_directory(path):
     """Validate the named directory itself, rather than following a symlink."""
@@ -250,16 +248,6 @@ def scenario_class(peer, storage, listener):
                         self.load(path)
                         self.unresumed = asks_goal
             responses = super().request(frame, codex_home)
-            if frame.get("method") == "thread/start":
-                # The peer reports the same permissions whatever a thread was started with.
-                params = frame.get("params", {})
-                self.permissions.update({name: params[name] for name in ("approvalPolicy", "approvalsReviewer")
-                                         if params.get(name)})
-                if params.get("sandbox"):
-                    self.permissions["sandbox"] = peer.resumed_sandbox(params, {})
-                for response in responses:
-                    if response.get("id") == frame.get("id") and "result" in response:
-                        response["result"].update(copy.deepcopy(self.permissions))
             self.save()
             return responses
 
@@ -300,6 +288,8 @@ def answering_peer(review):
             if method is None and identifier is not None:
                 if self.approval is not None and identifier == self.approval[0]:
                     return self._answered(identifier, frame)
+            elif method == "thread/start":
+                return self._started(frame, base.Scenario._request(self, frame, codex_home))
             elif method == "turn/interrupt":
                 return review.Scenario._request(self, frame, codex_home)
             elif method == "turn/start":
@@ -308,7 +298,7 @@ def answering_peer(review):
                     return review.Scenario._request(self, frame, codex_home)
             return base.Scenario._request(self, frame, codex_home)
 
-    return types.SimpleNamespace(Scenario=Scenario, serve=base.serve, resumed_sandbox=base.resumed_sandbox)
+    return types.SimpleNamespace(Scenario=Scenario, serve=base.serve)
 
 
 def serve_stdio(peer, home, record, incoming, outgoing):

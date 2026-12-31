@@ -844,6 +844,19 @@ class CodexTests(Conversations, Approvals, MailSideEffects, PrivateRoot):
         self.client.request({"method": "turn/interrupt",
                              "params": {"threadId": self.session, "turnId": self.turn}})
 
+    def test_a_thread_keeps_the_permissions_it_was_started_with(self):
+        self.serve()
+        self.connect()
+        started = self.client.request({"method": "thread/start", "params": {
+            "cwd": str(self.root / "home/proj"), "approvalPolicy": "never", "sandbox": "danger-full-access"}})["result"]
+        self.session = started["thread"]["id"]
+        self.assertEqual(self.prompt("Work [torture-prompt: A steps=1 sleep=0.05]")(), "completed")
+        self.cut()
+        self.serve()
+        self.connect()
+        for answer in (started, self.resume()):
+            self.assertEqual((answer["approvalPolicy"], answer["sandbox"]), ("never", {"type": "dangerFullAccess"}))
+
     def items(self, kind):
         return [frame["params"]["item"] for frame in list(self.client.frames)
                 if frame.get("method") == "item/completed" and frame["params"]["item"]["type"] == kind]
