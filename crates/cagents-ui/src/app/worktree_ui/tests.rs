@@ -3939,3 +3939,113 @@ fn unasked_channel_switch_preserves_offscreen_offset_and_sidebar_focus() {
     );
     assert_eq!(window.focused(), Some(row_a));
 }
+
+/// A channel left while its strip slides is at rest when it is next shown,
+/// where the strip was heading, and the channel shown meanwhile stays where it
+/// is.
+#[test]
+fn a_channel_left_while_its_strip_slides_returns_where_it_was_heading() {
+    // Back before the slide would have ended, and after.
+    for away in [Duration::from_millis(16), Duration::from_secs(1)] {
+        let (mut app, a, b, _) = offscreen_channel_focus_fixture();
+        let chosen = app.workspace.order().nth(2).unwrap();
+        drop(app.update(Message::FocusCard(chosen)));
+        let started = app.workspace.camera().offset();
+        let heading = app.workspace.camera().target();
+        let slid = app.workspace.tick(Duration::from_millis(50));
+        drop(app.apply_viewport(slid, true, DurableChange::None));
+        let camera = app.workspace.camera();
+        assert!(camera.is_animating());
+        assert!(started < camera.offset() && camera.offset() < heading);
+        // A window that closes now opens at rest as well.
+        assert_eq!(app.capture_window_view().channel_offsets[&a], heading);
+
+        drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+        assert_eq!(app.channel_offsets[&a], heading);
+        for _ in 0..2 {
+            assert_eq!(app.workspace.camera().offset(), 0.0);
+            assert!(!app.workspace.is_animating());
+            let shown = app.workspace.tick(away);
+            assert!(!shown.offset_changed);
+            drop(app.apply_viewport(shown, true, DurableChange::None));
+        }
+
+        drop(app.handle_channel_ui(channel_ui::Action::Open(a)));
+        assert_eq!(app.workspace.camera().offset(), heading);
+        assert!(!app.workspace.is_animating());
+        assert_eq!(app.workspace.focused(), Some(chosen));
+        assert!(app.workspace.rests_in_view(chosen));
+    }
+}
+
+/// The same for a worktree's own strip.
+#[test]
+fn a_worktree_left_while_its_strip_slides_returns_where_it_was_heading() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    register_worktrees(&mut app, &["/a", "/b"]);
+    let a = [terminal("/a"), terminal("/a"), terminal("/a")];
+    app.durable = Arc::new(WorkspaceState {
+        cards: vec![a[0].clone(), a[1].clone(), a[2].clone(), terminal("/b")].into(),
+        focused: Some(a[0].id),
+        ..WorkspaceState::default()
+    });
+    app.workspace.resize_viewport(1_000.0);
+    drop(app.restore_worktree_scope());
+    drop(app.update(Message::FocusCard(a[2].id)));
+    let heading = app.workspace.camera().target();
+    app.workspace.tick(Duration::from_millis(50));
+    let camera = app.workspace.camera();
+    assert!(camera.is_animating() && camera.offset() < heading);
+
+    drop(app.select_worktree("/b".into(), true));
+    assert_eq!(app.workspace.camera().offset(), 0.0);
+    assert!(!app.workspace.is_animating());
+    drop(app.select_worktree("/a".into(), true));
+    assert_eq!(app.workspace.camera().offset(), heading);
+    assert!(!app.workspace.is_animating());
+    assert!(app.workspace.rests_in_view(a[2].id));
+}
+
+/// A strip scrolled to its start is shown there again at once, though the
+/// focused pane is cut at the edge and a new strip would slide to it.
+#[test]
+fn a_channel_scrolled_to_its_start_returns_without_a_slide() {
+    let (mut app, a, b, _) = offscreen_channel_focus_fixture();
+    let cut = app.workspace.order().nth(1).unwrap();
+    drop(app.update(Message::FocusCard(cut)));
+    app.workspace.tick(Duration::from_secs(1));
+    assert!(!app.workspace.is_animating());
+    // The strip reports that it arrived. Until then, its start would pass for
+    // a late report of where the slide began.
+    let arrived = app.workspace.camera().offset();
+    app.workspace.native_scroll(arrived, 1_000.0);
+    app.workspace.native_scroll(0.0, 1_000.0);
+    assert_eq!(app.workspace.camera().offset(), 0.0);
+    assert!(!app.workspace.rests_in_view(cut));
+
+    drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+    drop(app.handle_channel_ui(channel_ui::Action::Open(a)));
+    assert_eq!(app.workspace.focused(), Some(cut));
+    assert_eq!(app.workspace.camera().offset(), 0.0);
+    assert!(!app.workspace.is_animating());
+}
+
+/// A pane chosen in the sidebar is simply there when its channel wasn't
+/// shown. Within the channel, the strip slides to it.
+#[test]
+fn only_a_strip_already_shown_slides_to_the_pane_chosen() {
+    let (mut app, a, b, near) = offscreen_channel_focus_fixture();
+    let far = app.workspace.order().nth(4).unwrap();
+    drop(app.handle_channel_ui(channel_ui::Action::Open(b)));
+
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: far })));
+    assert_eq!(app.durable.active_channel, Some(a));
+    assert_eq!(app.workspace.focused(), Some(far));
+    assert!(!app.workspace.is_animating());
+    assert!(app.workspace.camera().offset() > 0.0);
+    assert!(app.workspace.is_in_viewport(far) && app.workspace.rests_in_view(far));
+
+    drop(app.update(Message::Sidebar(SidebarAction::OpenCard { card: near })));
+    assert_eq!(app.workspace.focused(), Some(near));
+    assert!(app.workspace.is_animating());
+}

@@ -272,6 +272,28 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_window_killed_while_its_strip_slides_opens_where_it_was_heading() {
+        let (_directory, store) = store();
+        let (mut app, channel) = alt_tab_test_app();
+        let durable = Arc::make_mut(&mut app.durable);
+        let cards: Vec<_> = durable.cards.iter().map(|card| card.id).collect();
+        durable.channels[0].cards.clone_from(&cards);
+        durable.channels[0].focused = Some(cards[0]);
+        settle(&mut app);
+        drop(app.navigate_to_channel(channel));
+        app.carried = State::open(&store, app.durable.id);
+
+        drop(app.update(Message::FocusCard(cards[2])));
+        let heading = app.workspace.camera().target();
+        app.workspace.tick(std::time::Duration::from_millis(50));
+        let camera = app.workspace.camera();
+        assert!(camera.is_animating() && camera.offset() < heading);
+        let mut workspace = app.durable.as_ref().clone();
+        let view = killed(&mut app, &store).take_view(&mut workspace).unwrap();
+        assert_eq!(view.channel_offsets[&channel], heading);
+    }
+
+    #[test]
     fn a_place_the_store_never_heard_of_leaves_the_one_it_has() {
         let (app, channel) = alt_tab_test_app();
         let mut workspace = app.durable.as_ref().clone();
