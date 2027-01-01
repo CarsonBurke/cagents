@@ -16062,9 +16062,29 @@ fn model_search_matches_the_visible_default_alias_label() {
     );
 }
 
+/// What the open model picker of `runtime` offers, each with what is said of it.
+fn model_picker_choices(runtime: &Runtime) -> Vec<(String, Option<String>)> {
+    use iced::advanced::Layout;
+    let renderer = crate::app::tests::headless_renderer();
+    let mut menu = runtime.model_search(Vec::new(), None).unwrap();
+    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
+    let accessible =
+        menu.as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
+    a11y_nodes(&accessible)
+        .filter_map(|node| {
+            node.node().label().map(|name| {
+                (
+                    name.to_owned(),
+                    node.node().description().map(str::to_owned),
+                )
+            })
+        })
+        .collect()
+}
+
 #[test]
 fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
-    use iced::advanced::Layout;
     let (mut runtime, _handle) = furnished_runtime();
     runtime.model_picker = Some(ModelPicker::default());
     let snapshot = Arc::make_mut(&mut runtime.snapshot);
@@ -16076,22 +16096,7 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
     snapshot.selected_model = None;
     snapshot.reasoning = None;
     snapshot.active_model = None;
-    let renderer = crate::app::tests::headless_renderer();
-    let mut menu = runtime.model_search(Vec::new(), None).unwrap();
-    let (tree, node) = laid_out(&mut menu, &renderer, iced::Size::new(900.0, 900.0));
-    let accessible =
-        menu.as_widget()
-            .a11y_nodes(Layout::new(&node), &tree, iced::mouse::Cursor::Unavailable);
-    let choices: Vec<_> = a11y_nodes(&accessible)
-        .filter_map(|node| {
-            node.node().label().map(|name| {
-                (
-                    name.to_owned(),
-                    node.node().description().map(str::to_owned),
-                )
-            })
-        })
-        .collect();
+    let choices = model_picker_choices(&runtime);
     for title in ["Default (Opus 5.5)", "Default", "Low", "High"] {
         assert!(
             choices.iter().any(|(name, selected)| name == title
@@ -16099,6 +16104,22 @@ fn footer_cached_implicit_default_mounts_checked_model_and_effort_choices() {
             "{choices:?}"
         );
     }
+
+    // Nothing has told which model a chat that was never reached has, and an
+    // effort would be set along with that.
+    runtime.connection = Connection::Connecting;
+    runtime.disconnected = true;
+    runtime.session.launch.session_id = Some("fixture-thread".into());
+    assert!(runtime.model_unheard());
+    let choices = model_picker_choices(&runtime);
+    let named = |title| choices.iter().any(|(name, _)| name == title);
+    assert!(named("Default (Opus 5.5)") && !named("Low"), "{choices:?}");
+    assert!(
+        choices
+            .iter()
+            .all(|(_, selected)| selected.as_deref() != Some("Selected")),
+        "{choices:?}"
+    );
 }
 
 #[test]
@@ -20736,7 +20757,7 @@ fn the_effort_control_selects_a_level() {
         generation: 1,
     };
     let high = card_control_id(target.card, "chat-reasoning-choice-2");
-    let mut control = reasoning_control(target, &model, Some("high"), Some("low"));
+    let mut control = reasoning_control(target, &model, Some("high"), Some(Some("low")));
     let (laid, messages) = PickerLayout::with_messages(&mut control, Some(&high));
     assert_eq!(laid.description("Low"), Some("Selected"));
     assert_eq!(laid.description("Default (High)"), None);
@@ -20792,7 +20813,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         target,
         &dozen,
         Some("Budget 3"),
-        Some("Budget 2"),
+        Some(Some("Budget 2")),
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();
@@ -20852,7 +20873,7 @@ fn large_or_long_reasoning_catalog_uses_full_width_rows() {
         target,
         &long_label,
         None,
-        Some("Extended reasoning budget"),
+        Some(Some("Extended reasoning budget")),
     ))
     .width(design::MODEL_POPUP_WIDTH)
     .into();

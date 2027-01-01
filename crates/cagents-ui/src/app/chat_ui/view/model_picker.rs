@@ -175,7 +175,7 @@ pub(super) fn footer_model_label<'a>(
         match selected {
             Some(model) if provider == Provider::Omp && !draft => model.label.as_str().into(),
             Some(model) => model_choice_label(model),
-            None => match (chosen.id, advertised) {
+            None => match (chosen.id.filter(|id| *id != "default"), advertised) {
                 (Some(id), _) => id.into(),
                 // Named, it says which provider it is, as Claude's does.
                 (None, Some(model)) => default_choice_label(Some(&model.label), "Default model"),
@@ -536,7 +536,7 @@ pub(super) fn reasoning_control<'a>(
     target: Target,
     model: &'a chat::Model,
     default: Option<&str>,
-    chosen: Option<&str>,
+    chosen: Option<Option<&str>>,
 ) -> Element<'a, Message> {
     let rows = reasoning_rows(model, default);
     let choice_id = |index: usize, effort: Option<&str>| {
@@ -553,7 +553,7 @@ pub(super) fn reasoning_control<'a>(
             .into_iter()
             .enumerate()
             .map(|(index, (effort, title))| {
-                let selected = effort == chosen;
+                let selected = chosen == Some(effort);
                 let label = effort.map_or(Cow::Borrowed("Default"), effort_segment_label);
                 let mut segment = crate::ui_controls::Segment::new(label, selected)
                     .name(title.clone())
@@ -580,7 +580,7 @@ pub(super) fn reasoning_control<'a>(
         .into_iter()
         .enumerate()
         .map(|(index, (effort, title))| {
-            let selected = effort == chosen;
+            let selected = chosen == Some(effort);
             let (visible_title, tag) = match (effort, default_display_parts(title.as_ref())) {
                 (None, Some(resolved)) => (
                     Cow::Owned(resolved.to_owned()),

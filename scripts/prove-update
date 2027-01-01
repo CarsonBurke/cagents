@@ -2347,6 +2347,7 @@ class InstalledProof(Proof):
     asks_itself = False  # its own command does
     at_desktop = threading.Lock()  # one look or picture at a time
     opened = None  # the chat the window shows, which holds the draft
+    unread = None  # why the last look at the window's controls may have missed some
     draft_left = False  # whether the chat's composer holds DRAFT
     button = None, ()  # where the window offers the update, and all that it showed then
     app_parts = ()  # what --app went through, with how long each part took
@@ -2706,16 +2707,18 @@ class InstalledProof(Proof):
 
     def look(self):
         """The texts on the private desktop, with where they are: what a person reads, not what controls are called."""
-        return self.observe("ocr")
+        return self.observe("ocr")["runs"]
 
     def named(self):
         """The controls in the window by the names the app gives them, with where they are. Of an open menu or dialog
         only its own."""
-        return self.observe("a11y")
+        answer = self.observe("a11y")
+        self.unread = answer.get("forgone")
+        return answer["runs"]
 
     def observe(self, observer):
         with self.at_desktop:
-            return json.loads(self.rehearse("drive", "--json", "--observer", observer, "observe"))["runs"]
+            return json.loads(self.rehearse("drive", "--json", "--observer", observer, "observe"))
 
     def seen(self):
         """The same, each by the reference a click takes."""

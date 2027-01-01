@@ -41,6 +41,7 @@ mod last_mode;
 mod muse;
 
 pub(super) use last_mode::last_mode;
+pub(in crate::host) use last_mode::{LastModel, last_model};
 
 /// The Codex turn a run key names.
 enum CodexTurn<'a> {
