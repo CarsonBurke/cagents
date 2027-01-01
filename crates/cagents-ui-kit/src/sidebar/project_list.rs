@@ -1285,6 +1285,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         in_progress_section(
             &in_progress,
             nav,
+            &props.names_alike.0,
             props.drawn_followed_card,
             compact,
             modal_open,
@@ -2239,7 +2240,7 @@ fn request_rows(
             )
         };
         let description = format!(
-            "Review the request to schedule {}. {}",
+            "Review the request to create bot {}. {}",
             request.name, request.origin
         );
         let control = grid
@@ -5110,6 +5111,7 @@ fn channel_view_with_open(
             channel.id,
             inert,
             selection_count,
+            attention.unread != 0,
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
             offers,
         )),
@@ -5476,10 +5478,12 @@ fn other_folders_section(
 /// The Attention list's last section, Working: channels and panes whose agents are
 /// working and need nothing from the user yet. They are worth knowing about
 /// but not acting on, so they sit below everything that is, folded under one
-/// header until the user opens it, whose spinner says work goes on.
+/// header until the user opens it, whose spinner says work goes on. Open, the
+/// rows stand under the name of their project, as the list's own do.
 pub(super) fn in_progress_section(
     rows: &[InProgressRow<'_>],
     nav: &NavigationListState,
+    names_alike: &BTreeSet<ProjectId>,
     drawn_followed_card: Option<CardId>,
     compact: bool,
     modal_open: bool,
@@ -5515,25 +5519,23 @@ pub(super) fn in_progress_section(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        // Folded, the spinner says the hidden rows are still at work. Open,
-        // each has its own, and the header's stands still.
-        let mark: Element<'static, SidebarAction> = if collapsed {
-            crate::ui_controls::activity_spinner(
-                f32::from(CHILD_ROW_ICON_SIZE),
-                design::activity_color,
+        // Folded, the spinner says the hidden rows are still at work, before
+        // the chevron as the Worktrees header's status is. Open, each row has
+        // its own.
+        let mark = collapsed.then(|| {
+            crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
+        });
+        widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .height(Length::Fill)
+            .spacing(grid.gutter())
+            .push(label)
+            .push(mark.map(in_slot))
+            .push(
+                widget::container(glyph)
+                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                    .center_y(Length::Fill),
             )
-        } else {
-            Icon::AgentWorking
-                .handle()
-                .icon()
-                .size(CHILD_ROW_ICON_SIZE)
-                .into()
-        };
-        grid.content(mark, Some(label.into()), None).push(
-            widget::container(glyph)
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .center_y(Length::Fill),
-        )
     };
     let tip = format!("{} {name}", if collapsed { "Expand" } else { "Collapse" });
     let header = grid
@@ -5549,7 +5551,15 @@ pub(super) fn in_progress_section(
             compact,
         )));
     if !collapsed {
+        let mut above = None;
         for row in rows {
+            // What starts working while the pointer holds the list comes
+            // last, so a project can be named again there until it settles.
+            let project = row.project.map(|project| project.id);
+            if !compact && above != Some(project) {
+                column = column.push(in_progress_heading(row.project, names_alike));
+            }
+            above = Some(project);
             column = column.push(in_progress_row(
                 *row,
                 nav,
@@ -5566,10 +5576,32 @@ pub(super) fn in_progress_section(
     }
 }
 
+/// The project whose Working rows follow, or that they are in none. It only
+/// names them: the project's own row is what opens and folds it.
+fn in_progress_heading(
+    project: Option<&SidebarProject>,
+    names_alike: &BTreeSet<ProjectId>,
+) -> Element<'static, SidebarAction> {
+    let (name, edge) = match project {
+        Some(project) if names_alike.contains(&project.id) => {
+            (project.name.clone(), crate::ui_controls::FadeEdge::Start)
+        }
+        Some(project) => (project.name.clone(), crate::ui_controls::FadeEdge::End),
+        None => (OTHER_FOLDERS.to_owned(), crate::ui_controls::FadeEdge::End),
+    };
+    widget::container(
+        crate::ui_controls::FadeText::section_heading(name)
+            .edge(edge)
+            .width(Length::Fill),
+    )
+    .padding([space::XS, ROW_GUTTER])
+    .into()
+}
+
 /// A "Working" row, drawn like the row it stands for: its kind, its
-/// title and where it is, and its work in the indicator slot. The section
-/// gathers rows from every project, so the place names the project, and for
-/// a pane also its checkout: "Claude Code · cagents › fix-sidebar".
+/// title and, for a pane, its checkout, and its work in the indicator slot.
+/// The heading above names its project, which its accessible name says too, as
+/// does its tooltip where the row is cut: "Claude Code · cagents › fix-sidebar".
 fn in_progress_row(
     row: InProgressRow<'_>,
     nav: &NavigationListState,
@@ -5579,6 +5611,7 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
+    let within = row.within();
     let shown = if compact {
         NameShown::none()
     } else {
@@ -5653,7 +5686,7 @@ fn in_progress_row(
             glyph,
             Some(titled_label(
                 title,
-                Some(&place),
+                within,
                 &nav.query,
                 RowInk::Full,
                 TitleWeight::Row,
@@ -5692,6 +5725,7 @@ fn in_progress_row(
             channel.id,
             modal_open,
             nav.rows.group_size(SelectionRow::Channel(channel.id)),
+            channel.attention.unread != 0,
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
             nav.channel_offers(channel.id),
         ),
@@ -5829,19 +5863,68 @@ pub(super) struct ChannelOffers {
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the application asks first,
-/// unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
     modal_open: bool,
     selection_count: Option<usize>,
+    unread: bool,
     unfinished: bool,
     offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
-        let mut entries = vec![Item::Button(
+        let mut entries = Vec::new();
+        if selection_count == Some(1) {
+            if offers.new_slot {
+                entries.push(Item::Button(
+                    NEW_SLOT_LABEL.into(),
+                    Some(Icon::Grid.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
+                ));
+                entries.push(Item::Divider);
+            }
+            entries.push(Item::Button(
+                "New chat".into(),
+                Some(Icon::Chat.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewChat),
+            ));
+            entries.push(Item::Button(
+                "New terminal".into(),
+                Some(Icon::Terminal.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewTerminal),
+            ));
+            entries.push(Item::Divider);
+            entries.push(Item::Button(
+                "Rename channel".into(),
+                Some(Icon::Rename.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
+            ));
+            if unread {
+                entries.push(Item::Button(
+                    MARK_READ_LABEL.into(),
+                    Some(Icon::Check.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
+                ));
+            }
+            if unfinished {
+                entries.push(Item::Button(
+                    MARK_DONE_LABEL.into(),
+                    Some(Icon::CompletedIssue.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
+                ));
+            }
+            if offers.closed_tabs {
+                entries.push(Item::Button(
+                    REOPEN_TABS_LABEL.into(),
+                    Some(Icon::Undo.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                ));
+            }
+            entries.push(Item::Divider);
+        }
+        entries.push(Item::Button(
             match selection_count {
                 Some(count) if count > 1 => SelectionRow::Channel(channel_id).deletion_label(count),
                 _ => "Delete channel".to_owned(),
@@ -5852,59 +5935,7 @@ fn channel_context_controls(
                 selection_count.unwrap_or(1) > 1,
                 ChannelMenuCommand::Delete,
             ),
-        )];
-        if selection_count == Some(1) {
-            entries.insert(
-                0,
-                Item::Button(
-                    "Rename channel".into(),
-                    Some(Icon::Rename.handle()),
-                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
-                ),
-            );
-            entries.insert(
-                1,
-                Item::Button(
-                    MARK_READ_LABEL.into(),
-                    Some(Icon::Check.handle()),
-                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
-                ),
-            );
-        }
-        if selection_count == Some(1) {
-            entries.insert(2, Item::Divider);
-            if offers.closed_tabs {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        REOPEN_TABS_LABEL.into(),
-                        Some(Icon::Undo.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
-                    ),
-                );
-            }
-            if unfinished {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        MARK_DONE_LABEL.into(),
-                        Some(Icon::CompletedIssue.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
-                    ),
-                );
-            }
-            if offers.new_slot {
-                entries.insert(0, Item::Divider);
-                entries.insert(
-                    0,
-                    Item::Button(
-                        NEW_SLOT_LABEL.into(),
-                        Some(Icon::Grid.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
-                    ),
-                );
-            }
-        }
+        ));
         items(&std::collections::HashMap::new(), entries)
     }) else {
         return content.into();
@@ -6002,6 +6033,8 @@ impl widget::menu::Action for CardContextCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChannelMenuCommand {
     OpenInNewSlot,
+    NewChat,
+    NewTerminal,
     Delete,
     Rename,
     MarkRead,
@@ -6014,6 +6047,8 @@ impl widget::menu::Action for ChannelContextCommand {
 
     fn message(&self) -> SidebarAction {
         match self.2 {
+            ChannelMenuCommand::NewChat => return SidebarAction::NewChannelChat(self.0),
+            ChannelMenuCommand::NewTerminal => return SidebarAction::NewChannelTerminal(self.0),
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
             ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),

@@ -1157,9 +1157,17 @@ DEPENDENCY_IDLE = 3 * 86400
 # a day behind the last read: a unit that goes after this has gone unread
 # for at least a day, and a lane that builds daily keeps it.
 WORKSPACE_IDLE = 48 * 3600
-# How often a slot's compiled dependencies are looked through for those, unless
-# the disk is short and emptying another slot is not enough.
-DEPENDENCY_SWEEPS = 6 * 3600
+# The most bytes of workspace members' units a slot keeps, those its builds
+# used last. Time alone does not bound them: a busy slot is lent to many
+# checkouts a day, whose dependencies and features differ, and each leaves its
+# own copy of every large crate. Slots kept up to 137 GiB of them, which filled
+# the disk, so that whole slots were emptied and their checkouts built cold.
+# One checkout's lanes take 10-25 GiB.
+WORKSPACE_BUDGET = 30 * GIB
+# How often a slot's compiled units are looked through for those, unless
+# the disk is short and emptying another slot is not enough. A busy slot adds
+# up to 30 GiB in 6 hours.
+DEPENDENCY_SWEEPS = 2 * 3600
 
 
 def free_space(path):
@@ -1631,7 +1639,8 @@ def trim(slot, budget, pressed):
     the incremental sessions of the crates its builds compiled most recently
     until they fill `budget` bytes, or a quarter of it when `pressed`, and
     moves out the rest, and every few hours, or at once when `pressed`,
-    compiled units no build has looked at for days.
+    compiled units no build has looked at for days, or that builds used
+    longest ago beyond WORKSPACE_BUDGET.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
     if pressed:
@@ -1737,7 +1746,7 @@ def trim(slot, budget, pressed):
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
             moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
-                                        time.time() - WORKSPACE_IDLE)
+                                        time.time() - WORKSPACE_IDLE, WORKSPACE_BUDGET)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1762,11 +1771,13 @@ def record_unreadable(slot, profiles):
         pass
 
 
-def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
+def sweep_dependencies(slot, cutoff, workspace_cutoff=0, workspace_budget=None):
     """Moves out of each profile of the slot's target the compiled units
     that no build has used since `cutoff`, or since `workspace_cutoff` for a
-    workspace member's, and returns the bytes moved. Cargo builds again
-    whatever a build needs of what goes; see layout.dated_outputs.
+    workspace member's, and returns the bytes moved. Of the members' units
+    left, those used last stay until they fill `workspace_budget` bytes over
+    all profiles, the one that crosses it included, and the rest go. Cargo
+    builds again whatever a build needs of what goes; see layout.dated_outputs.
 
     So does a scratch directory a killed rustc left in deps/, which would
     otherwise hide the whole profile from this sweep, and an example's output
@@ -1776,21 +1787,33 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
     the slot's UNREADABLE_PROFILES, which the guard's trim reports.
     """
     moved = 0
+    def move_out(output):
+        nonlocal moved
+        for index, (path, held) in enumerate(zip(output.parts, output.sizes)):
+            try:
+                evict(slot, path)
+            except OSError:
+                if index == 0:
+                    break
+                continue
+            moved += held
+    members = []
     build = Path(slot).resolve() / "src/target"
     profiles, unreadable = layout.CargoDirectories(build, build).debris_profiles()
     record_unreadable(slot, unreadable)
     for profile in profiles:
         for output in layout.dated_outputs(profile):
-            if not output.unused_since(cutoff, workspace_cutoff):
-                continue
-            for index, (path, held) in enumerate(zip(output.parts, output.sizes)):
-                try:
-                    evict(slot, path)
-                except OSError:
-                    if index == 0:
-                        break
-                    continue
-                moved += held
+            if output.unused_since(cutoff, workspace_cutoff):
+                move_out(output)
+            elif workspace_budget is not None and output.workspace_member():
+                members.append(output)
+    kept = 0
+    for output in sorted(members, key=lambda output: output.used, reverse=True):
+        if kept < workspace_budget:
+            kept += sum(output.sizes)
+            layout.date_next_use(output.unit)
+        else:
+            move_out(output)
     return moved
 
 

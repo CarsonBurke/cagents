@@ -361,6 +361,8 @@ pub enum Action {
     /// Shows every decision the selected automation kept about prompts, or
     /// only the latest again.
     AllDecisions(bool),
+    /// Retries loading decisions after a failed read.
+    RetryDecisions,
     /// Opens the session a decision answered. The application handles it.
     OpenPromptSession(crate::model::TerminalId),
     Confirm(u64),
@@ -2192,12 +2194,34 @@ impl Draft {
             account_chosen: self.account_chosen,
             command,
             precheck: if self.precheck && self.takes_precheck() {
+                let command = self.shell.text();
+                if command.trim().is_empty() {
+                    return Err("Enter the command to run first".into());
+                }
+                if command.len() > crate::automations::MAX_PRECHECK_BYTES || command.contains('\0')
+                {
+                    return Err(format!(
+                        "The first command must fit in {} bytes, without NUL characters",
+                        crate::automations::MAX_PRECHECK_BYTES
+                    ));
+                }
+                let timeout_seconds = self
+                    .timeout
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|seconds| {
+                        (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(seconds)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "Enter how many seconds the first command may run, from 1 to {}",
+                            crate::automations::MAX_PRECHECK_SECONDS
+                        )
+                    })?;
                 Some(crate::automations::Precheck {
-                    command: self.shell.text(),
-                    timeout_seconds: self
-                        .timeout
-                        .parse()
-                        .map_err(|_| "Enter how many seconds the command may run, from 1 to 300")?,
+                    command,
+                    timeout_seconds,
                 })
             } else {
                 None
@@ -5833,6 +5857,12 @@ impl State {
                     }
                 }
             }
+            Action::RetryDecisions => {
+                if let Some(decisions) = &mut self.decisions {
+                    decisions.error = None;
+                }
+                return self.read_decisions();
+            }
             Action::Trigger(index) if index < KINDS.len() => {
                 if let Some(draft) = &mut self.draft {
                     draft.choose_trigger(index);
@@ -6630,7 +6660,7 @@ fn removal_question(confirmation: &Confirmation, busy: bool) -> Element<'_, Acti
         widget::column::with_children(vec![
             crate::design::title("Remove this bot?").into(),
             crate::design::body(format!(
-                "{stops}{folder} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                "{stops}{folder} Its finished runs stay in history for {} days.",
                 crate::automations::REMOVED_HISTORY_RETENTION_DAYS
             ))
             .into(),
@@ -6662,16 +6692,36 @@ impl State {
         calendar: &Calendar,
         busy: bool,
     ) -> Element<'a, Action> {
-        use crate::settings_widgets::{card, list_card, titled};
+        use crate::settings_widgets::{card, field, list_card, titled};
         let mut section = widget::column::with_capacity(3)
             .spacing(space::S)
             .width(Length::Fill);
-        if let Some(error) = &decisions.error {
-            section = section.push(crate::design::failure_caption(error));
-        }
         let Some(list) = &decisions.list else {
+            section = match &decisions.error {
+                Some(error) => section.push(card(vec![
+                    field(
+                        "Couldn't load decisions",
+                        crate::design::failure_cause(error),
+                        button("Try again", Action::RetryDecisions, !busy),
+                    )
+                    .shown(),
+                ])),
+                None => section.push(crate::design::caption("Loading decisions…")),
+            };
             return titled("Decisions", section);
         };
+        if let Some(error) = &decisions.error {
+            section = section.push(
+                widget::row::with_children(vec![
+                    widget::container(crate::design::failure_caption(error))
+                        .width(Length::Fill)
+                        .into(),
+                    button("Try again", Action::RetryDecisions, !busy),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            );
+        }
         if list.is_empty() {
             return titled(
                 "Decisions",

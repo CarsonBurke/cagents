@@ -798,11 +798,19 @@ impl Cagents {
                 .into(),
         );
 
+        let name = self.bot_display_name(card, bot_id);
+        let (title, spoken) = match name.as_deref() {
+            Some(name) => (
+                std::borrow::Cow::Owned(name.to_owned()),
+                Some(format!("Bot, {name}")),
+            ),
+            None => (std::borrow::Cow::Borrowed("Bot"), Some("Bot".into())),
+        };
         Some(context_sections::Pane {
             section: context_sections::Section::Bot,
-            title: "Bot".into(),
-            tip: self.bot_display_name(card, bot_id),
-            spoken: Some("Bot".into()),
+            title,
+            tip: name,
+            spoken,
             count: summary
                 .filter(|_| !open)
                 .and_then(|row| cagents_ui_kit::bot::End::of(row)?.off_label())
@@ -1834,5 +1842,53 @@ mod tests {
         };
         drop(app.update_automation_ui(Pane::DiscardDraft(generation)));
         assert!(!app.automation_ui.has_draft() && !said(&app));
+    }
+
+    #[test]
+    fn bot_pane_uses_bot_display_name_and_falls_back_to_bot_while_loading() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let bot_id = Uuid::new_v4();
+        let agent_id = crate::model::AgentId::from_uuid(card.as_uuid());
+        app.workspace_model
+            .agents
+            .push(crate::agent_execution::Agent {
+                name: None,
+                id: agent_id,
+                spec: crate::agent_execution::Spec {
+                    provider: crate::agent::Provider::Claude,
+                    account: None,
+                    target: crate::agent_execution::Target {
+                        repository: "/tmp/bot-ws".into(),
+                        directory: "/tmp/bot-ws".into(),
+                        placement: None,
+                    },
+                    surface: crate::agent_execution::Surface::Chat,
+                    model: None,
+                    permission_mode: None,
+                    reasoning_effort: None,
+                },
+                origin: Origin::Automation { id: bot_id },
+                placement: crate::agent_execution::Placement::Worktree {
+                    repository: "/tmp/bot-ws".into(),
+                    path: "/tmp/bot-ws".into(),
+                },
+                created_ms: 1,
+                closed: false,
+                session: None,
+                console: None,
+            });
+
+        let loading = app.bot_pane(card).expect("bot pane is shown while loading");
+        assert_eq!(loading.title, "Bot");
+        drop(loading);
+
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.id = bot_id;
+        bot.definition.name = "Release Scout".into();
+        app.bot_inspector.cache.insert(bot_id, bot);
+        let loaded = app.bot_pane(card).expect("bot pane is shown when loaded");
+        assert_eq!(loaded.title, "Release Scout");
+        assert_eq!(loaded.spoken.as_deref(), Some("Bot, Release Scout"));
     }
 }

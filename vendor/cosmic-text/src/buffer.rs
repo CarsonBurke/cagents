@@ -1673,13 +1673,7 @@ impl Buffer {
             Motion::PreviousWord => {
                 let line = self.lines.get(cursor.line)?;
                 if cursor.index > 0 {
-                    cursor.index = line
-                        .text()
-                        .unicode_word_indices()
-                        .rev()
-                        .map(|(i, _)| i)
-                        .find(|&i| i < cursor.index)
-                        .unwrap_or(0);
+                    cursor.index = crate::edit::previous_word_boundary(line.text(), cursor.index);
                 } else if cursor.line > 0 {
                     cursor.line -= 1;
                     cursor.index = self.lines.get(cursor.line)?.text().len();
@@ -1689,12 +1683,7 @@ impl Buffer {
             Motion::NextWord => {
                 let line = self.lines.get(cursor.line)?;
                 if cursor.index < line.text().len() {
-                    cursor.index = line
-                        .text()
-                        .unicode_word_indices()
-                        .map(|(i, word)| i + word.len())
-                        .find(|&i| i > cursor.index)
-                        .unwrap_or_else(|| line.text().len());
+                    cursor.index = crate::edit::next_word_boundary(line.text(), cursor.index);
                 } else if cursor.line + 1 < self.lines.len() {
                     cursor.line += 1;
                     cursor.index = 0;

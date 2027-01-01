@@ -127,6 +127,7 @@ set -euo pipefail
 
 here=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 evidence() { "${CAGENTS_EVIDENCE_TOOL:-$here/scripts/native-evidence}" "$@"; }
+. "$here/tests/fixtures/lib/palette.sh"
 # The shared guard, sent along to run where the fixture is.
 guard=$(<"$here/tests/fixtures/lib/fixture-home.sh")
 # Runs a shell script in the fixture's environment, with the scene's
@@ -303,6 +304,15 @@ hand_back() {
 }
 
 keys() { evidence drive key "$@" >/dev/null && sleep 0.5; }
+
+# As the person, opens a browser pane, past the offer to import logins that a
+# first one may make.
+open_browser() {
+    palette 'New browser'
+    sleep 4
+    evidence drive click Skip >/dev/null 2>&1 || :
+    sleep 1
+}
 
 # As the person, takes the /clipboard page in view over, types secret $2 into
 # the field at point $1, and copies it into the next field. It shoots the
@@ -602,12 +612,7 @@ person-pdf)
     # the only one, lay out in a 1600x1000 window.
     pdf=$(page /doc.pdf)
     selection=$(page /selection)
-    # The empty workspace's browser button, then past the first browser
-    # pane's offer to import logins.
-    evidence drive click 821,568 >/dev/null
-    sleep 3
-    evidence drive click Skip >/dev/null
-    sleep 1
+    open_browser
     address() {
         evidence drive click 800,59 >/dev/null
         keys ctrl+a
@@ -629,12 +634,8 @@ person-pdf)
     evidence shot pdf-pasted >/dev/null
     ;;
 downloads)
-    # The empty workspace's browser button, then past the first browser
-    # pane's offer to import logins, in a 1600x1000 window.
-    evidence drive click 821,568 >/dev/null
-    sleep 3
-    evidence drive click Skip >/dev/null
-    sleep 1
+    # In a 1600x1000 window.
+    open_browser
     address() {
         evidence drive click 800,59 >/dev/null
         keys ctrl+a
@@ -642,7 +643,11 @@ downloads)
         keys Return
         sleep 4
     }
-    address "$(page /set)"
+    # A pane that has only just opened can miss the first address.
+    for _ in 1 2 3; do
+        address "$(page /set)"
+        [ "$(requests_for /set)" -ge 1 ] && break
+    done
     address "$(page /downloads)"
     # The page's links, as the page lays them out beside the Projects sidebar.
     # Start the private archive and table first, then the slow report last so
@@ -650,7 +655,7 @@ downloads)
     evidence drive click "${ARCHIVE_POINT:-350,368}" >/dev/null
     sleep 2
     evidence drive click "${TABLE_POINT:-350,292}" >/dev/null
-    evidence drive wait 'The page wants to download another file' --timeout 10 >/dev/null
+    evidence drive wait 'wants to download another file' --timeout 10 >/dev/null
     evidence drive click "${REPORT_POINT:-350,215}" >/dev/null
     sleep 4
     evidence shot downloads-progress >/dev/null

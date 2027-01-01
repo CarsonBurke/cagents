@@ -4888,14 +4888,7 @@ mod key_binding_tests {
                 false,
                 true,
             ),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                        text_editor::Binding::Backspace
-                    ]
-                )
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             comment_key_binding_for(
@@ -4904,14 +4897,7 @@ mod key_binding_tests {
                 false,
                 true,
             ),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::Home),
-                        text_editor::Binding::Backspace
-                    ]
-                )
+            Some(text_editor::Binding::DeleteLineBackward)
         ));
         assert!(matches!(
             comment_key_binding_for(
@@ -4920,14 +4906,7 @@ mod key_binding_tests {
                 false,
                 true,
             ),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::WordRight),
-                        text_editor::Binding::Delete
-                    ]
-                )
+            Some(text_editor::Binding::DeleteWordForward)
         ));
         assert!(matches!(
             comment_key_binding_for(
@@ -4936,14 +4915,7 @@ mod key_binding_tests {
                 false,
                 true,
             ),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::End),
-                        text_editor::Binding::Delete
-                    ]
-                )
+            Some(text_editor::Binding::DeleteLineForward)
         ));
         assert!(matches!(
             comment_key_binding_for(
@@ -4952,7 +4924,7 @@ mod key_binding_tests {
                 true,
                 true,
             ),
-            Some(text_editor::Binding::Backspace)
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             comment_key_binding_for(
@@ -4961,14 +4933,7 @@ mod key_binding_tests {
                 false,
                 false,
             ),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                        text_editor::Binding::Backspace
-                    ]
-                )
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             comment_key_binding_for(
