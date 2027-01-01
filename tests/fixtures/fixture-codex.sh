@@ -33,10 +33,18 @@ esac
 peers=$fixture/libexec/codex
 # Hold the real login terminal open for native busy-label recovery checks.
 # Status remains immediate; neither path contacts a provider.
-if [ "${1:-}" = login ]; then
+command=${1:-}
+# A terminal's launch puts cagents' hooks before the command.
+case $command in --config=*) command=${2:-}; [ "$command" != login ] || shift ;; esac
+if [ "$command" = login ]; then
     fixture_codex_home=$CODEX_HOME
-    if [ "${2:-}" != status ] && [ -f "$fixture_codex_home/fixture-sign-in-seconds" ]; then
-        delay=$(head -n 1 "$fixture_codex_home/fixture-sign-in-seconds")
+    # An account being added has a home of its own, so the file in the
+    # fixture's own home holds those sign-ins too.
+    for hold in "$fixture_codex_home" "$fixture/home/.codex"; do
+        [ ! -f "$hold/fixture-sign-in-seconds" ] || break
+    done
+    if [ "${2:-}" != status ] && [ -f "$hold/fixture-sign-in-seconds" ]; then
+        delay=$(head -n 1 "$hold/fixture-sign-in-seconds")
         case $delay in ''|*[!0-9]*) echo 'codex: fixture-sign-in-seconds must hold whole seconds' >&2; exit 2 ;; esac
         sleep "$delay"
     fi

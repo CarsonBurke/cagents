@@ -4791,6 +4791,7 @@ impl Cagents {
                 let deletion = channel_ui.row_deletion(channel.id);
                 let mut conversations = BTreeMap::<_, sidebar::AttentionSummary>::new();
                 let mut chats = 0;
+                let mut without_a_tab = 0;
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
@@ -4833,12 +4834,17 @@ impl Cagents {
                             notification_preview = Some(preview);
                         }
                     }
+                    let counted = self.row_counts(channel, *id);
                     if matches!(&card.kind, CardKind::Chat(_))
                         || matches!(&card.kind, CardKind::Terminal(session)
                             if crate::agent::Provider::recognize_launch(&session.launch).is_some())
                         || state.card_activity(*id).is_some()
                     {
-                        chats += 1;
+                        if counted {
+                            chats += 1;
+                        } else if self.is_put_away(*id) {
+                            without_a_tab += 1;
+                        }
                     }
                     let window = window_facts.get(&card.id);
                     unfinished.extend(self.notification_ui.unfinished.fact_beside(card, window));
@@ -4853,11 +4859,11 @@ impl Cagents {
                     {
                         schedules.push(schedule);
                     }
-                    let member = self.channel_member(card);
+                    let member = counted.then(|| self.channel_member(card)).flatten();
                     // The row's mark is the leftmost agent pane, the one the
                     // user reads the channel by in its pane strip; the cards
                     // are in pane order. Who needs the user is still told
-                    // at the row's end, and the badge still counts everyone.
+                    // at the row's end, and the badge still counts every tab.
                     match member {
                         Some(member @ sidebar::ChannelMember::Agent(..))
                             if members.agents() == 0 =>
@@ -4921,6 +4927,7 @@ impl Cagents {
                         && row.unread == unread
                         && row.attention == attention
                         && row.chats == chats
+                        && row.without_a_tab == without_a_tab
                         && row.has_panes == has_panes
                         && row.members == members
                         && row.navigation_binding().is_some_and(|binding| {
@@ -4949,6 +4956,7 @@ impl Cagents {
                         channel.ordinal,
                     )
                     .with_members(members)
+                    .with_chats_without_a_tab(without_a_tab)
                     .with_attention(attention)
                     .with_navigation_binding(
                         sidebar::navigation::ChannelBinding {

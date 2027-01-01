@@ -995,13 +995,27 @@ fn open(
         }
         cagents_ui_kit::installed_fonts::read_ahead();
     };
+    if takes_over && !first_frame_probe && !fixture {
+        let words = words.ok_or("there is no window to take over")?;
+        return run_takeover(TakeoverLaunch {
+            words,
+            slot: slot.map(str::to_owned),
+            source: source.map(str::to_owned),
+            device_window_scoped,
+            restore_policy,
+            tried: inherited.tried,
+            crashed: inherited.crashed,
+        });
+    }
     let (facts, verified_takeover) = match &mut words {
         Some(words) if takes_over => {
             // The window stands still for whatever is only done once it is
             // this program's.
             prepare_renderer();
             let own = take_over::own_tree().ok_or("this program belongs to no version")?;
-            let taken = words.take(&own)?;
+            let taken = words
+                .take(&own)
+                .map_err(|error| error as Box<dyn std::error::Error>)?;
             (taken.facts, taken.daemon_verified)
         }
         _ => (Facts::new(), false),
@@ -1136,6 +1150,7 @@ fn open(
             inherited.crashed,
             words,
             facts,
+            None,
         )?);
     }
     let restored = std::cell::RefCell::new(Some(restored));
@@ -1287,6 +1302,620 @@ fn open(
         opening.over();
     }
     drop(hold);
+    Ok(ended?)
+}
+
+struct TakeoverLaunch {
+    words: Words,
+    slot: Option<String>,
+    source: Option<String>,
+    device_window_scoped: bool,
+    restore_policy: cagents::instance::WindowRestorePolicy,
+    tried: Option<u32>,
+    crashed: Option<String>,
+}
+
+struct TakeoverPrepared {
+    hold: std::sync::Arc<Hold>,
+    activation_rx: async_channel::Receiver<cagents::instance::UiActivation>,
+    termination: Option<cagents_ui::termination::TerminationRequests>,
+    opening: Option<cagents_ui::app::Opening>,
+    words: Words,
+    facts: Facts,
+    tried: Option<u32>,
+    crashed: Option<String>,
+}
+
+#[derive(Debug)]
+enum TakeoverMessage {
+    RendererReady,
+    HandoverFinished,
+    EarlyEvent(cagents_ui::app::Message),
+    App(cosmic::Action<cagents_ui::app::Message>),
+}
+
+type TakeoverError = Box<dyn std::error::Error + Send + Sync>;
+
+type TakeoverAppShell = Cosmic<cagents_ui::app::Cagents>;
+
+enum TakeoverShell {
+    Preparing {
+        window: iced::window::Id,
+        app_id: String,
+        window_opened: bool,
+        buffered_handover: Option<Box<TakeoverPrepared>>,
+        buffered_events: Vec<cagents_ui::app::Message>,
+        #[cfg(target_os = "linux")]
+        gpu_wake: Option<crossbeam_channel::Sender<()>>,
+        renderer_ready: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        outcome: std::sync::Arc<std::sync::Mutex<Option<Result<TakeoverPrepared, TakeoverError>>>>,
+        failed: std::sync::Arc<std::sync::Mutex<Option<TakeoverError>>>,
+        shared_opening: std::sync::Arc<std::sync::Mutex<Option<cagents_ui::app::Opening>>>,
+        shared_hold: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Hold>>>>,
+        theme: cosmic::Theme,
+    },
+    Running {
+        shell: Box<TakeoverAppShell>,
+        termination: Option<cagents_ui::termination::TerminationRequests>,
+    },
+}
+
+impl TakeoverShell {
+    fn update(&mut self, message: TakeoverMessage) -> iced::Task<TakeoverMessage> {
+        match (self, message) {
+            (
+                TakeoverShell::Preparing {
+                    buffered_events, ..
+                },
+                TakeoverMessage::EarlyEvent(event),
+            ) => {
+                buffered_events.push(event);
+                iced::Task::none()
+            }
+            (state @ TakeoverShell::Preparing { .. }, TakeoverMessage::RendererReady) => {
+                let buffered = {
+                    let TakeoverShell::Preparing {
+                        window_opened,
+                        buffered_handover,
+                        #[cfg(target_os = "linux")]
+                        gpu_wake,
+                        renderer_ready,
+                        ..
+                    } = state
+                    else {
+                        unreachable!();
+                    };
+                    *window_opened = true;
+                    #[cfg(target_os = "linux")]
+                    drop(gpu_wake.take());
+                    cagents_ui_kit::ui_trace::startup("renderer ready");
+                    renderer_ready.store(true, std::sync::atomic::Ordering::Release);
+                    buffered_handover.take()
+                };
+                if let Some(prepared) = buffered {
+                    return state.activate_prepared(*prepared);
+                }
+                iced::Task::none()
+            }
+            (state @ TakeoverShell::Preparing { .. }, TakeoverMessage::HandoverFinished) => {
+                let (window_opened, prepared) = {
+                    let TakeoverShell::Preparing {
+                        window_opened,
+                        outcome,
+                        failed,
+                        ..
+                    } = state
+                    else {
+                        unreachable!();
+                    };
+                    let prepared = outcome
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take()
+                        .unwrap_or_else(|| Err("takeover handshake ended unexpectedly".into()));
+                    match prepared {
+                        Ok(prepared) => (*window_opened, prepared),
+                        Err(error) => {
+                            *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                            return iced::exit();
+                        }
+                    }
+                };
+                if !window_opened {
+                    if let TakeoverShell::Preparing {
+                        buffered_handover, ..
+                    } = state
+                    {
+                        *buffered_handover = Some(Box::new(prepared));
+                    }
+                    return iced::Task::none();
+                }
+                state.activate_prepared(prepared)
+            }
+            (TakeoverShell::Running { shell, .. }, TakeoverMessage::App(action)) => {
+                TakeoverAppShell::update(shell, action).map(TakeoverMessage::App)
+            }
+            _ => iced::Task::none(),
+        }
+    }
+
+    fn activate_prepared(&mut self, prepared: TakeoverPrepared) -> iced::Task<TakeoverMessage> {
+        let TakeoverShell::Preparing {
+            window,
+            app_id,
+            buffered_events,
+            #[cfg(target_os = "linux")]
+            gpu_wake,
+            failed,
+            shared_opening,
+            shared_hold,
+            ..
+        } = self
+        else {
+            return iced::Task::none();
+        };
+        let window = *window;
+        let app_id = app_id.clone();
+        let buffered_events = std::mem::take(buffered_events);
+        #[cfg(target_os = "linux")]
+        drop(gpu_wake.take());
+
+        let TakeoverPrepared {
+            hold,
+            activation_rx,
+            termination,
+            opening,
+            words,
+            facts,
+            tried,
+            crashed,
+        } = prepared;
+        *shared_hold.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::clone(&hold));
+        *shared_opening.lock().unwrap_or_else(|e| e.into_inner()) = opening.clone();
+
+        let restored = cagents_ui::app::Cagents::load_startup(false, false, false);
+        let mut restored = match restored {
+            Ok(restored) => restored,
+            Err(error) => {
+                if let Some(opening) = opening {
+                    opening.over();
+                }
+                *shared_opening.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.into());
+                return iced::exit();
+            }
+        };
+        cagents_ui_kit::ui_trace::startup("workspace read");
+        let release_writes = restored.hold_session_writes();
+
+        cagents_ui_kit::design::set_typography(restored.typography());
+        let host = words.speaker.clone();
+        let placed = restored.placed(base_window_settings(&app_id, false));
+        let mode = if placed.fullscreen && !cfg!(target_os = "macos") {
+            iced::window::Mode::Fullscreen
+        } else {
+            iced::window::Mode::Windowed
+        };
+        let activate_on_macos = cfg!(target_os = "macos")
+            && cagents_ui::app::window_of(&facts).is_some_and(|window| window.focused);
+        let reveal = cagents_ui::take_over::TakeoverReveal {
+            window,
+            mode,
+            host,
+            release_writes,
+            activate_on_macos,
+        };
+        match Succession::of(
+            std::sync::Arc::clone(&hold),
+            opening.clone(),
+            tried,
+            crashed,
+            Some(words),
+            facts,
+            Some(reveal),
+        ) {
+            Ok(succession) => restored.succession = Some(succession),
+            Err(error) => {
+                *failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(error.into());
+                return iced::exit();
+            }
+        }
+
+        // Apply restored placement to the already-opened withheld window before
+        // revealing it. Resize runs before maximize so un-maximizing restores
+        // the saved unmaximized size instead of the 1440x900 default. Behind a
+        // Wayland keeper, the keeper already owns and configures the window.
+        let mut geometry_tasks = Vec::new();
+        #[cfg(target_os = "linux")]
+        let behind_keeper = cagents_ui::window_keeper::is_behind();
+        #[cfg(not(target_os = "linux"))]
+        let behind_keeper = false;
+        if !behind_keeper {
+            if !placed.fullscreen && placed.size != iced::Size::new(1440.0, 900.0) {
+                geometry_tasks.push(iced::window::resize(window, placed.size));
+            }
+            if let iced::window::Position::Specific(position) = placed.position {
+                geometry_tasks.push(iced::window::move_to(window, position));
+            }
+            if placed.maximized {
+                geometry_tasks.push(iced::window::maximize(window, true));
+            }
+        }
+
+        if let Some(opening) = &opening {
+            opening.clone().shown();
+        }
+        let core = cagents_ui::window_system::starting_core(window, restored.app_theme());
+        let (shell, initialize) = TakeoverAppShell::init((core, (Some(activation_rx), restored)));
+        *self = TakeoverShell::Running {
+            shell: Box::new(shell),
+            termination,
+        };
+        let opened = iced::Task::done(TakeoverMessage::App(cosmic::Action::App(
+            cagents_ui::app::Message::StartupWindowOpened(window),
+        )));
+        let lifecycle = if buffered_events.is_empty() {
+            opened
+        } else {
+            opened.chain(
+                iced::Task::stream(iced::futures::stream::iter(buffered_events))
+                    .map(|event| TakeoverMessage::App(cosmic::Action::App(event))),
+            )
+        };
+        geometry_tasks.push(lifecycle);
+        geometry_tasks.push(initialize.map(TakeoverMessage::App));
+        iced::Task::batch(geometry_tasks)
+    }
+
+    fn view(&self, id: iced::window::Id) -> cosmic::Element<'_, TakeoverMessage> {
+        match self {
+            TakeoverShell::Preparing { .. } => iced::widget::Space::new().into(),
+            TakeoverShell::Running { shell, .. } => {
+                TakeoverAppShell::view(shell, id).map(TakeoverMessage::App)
+            }
+        }
+    }
+
+    fn subscription(&self) -> iced::Subscription<TakeoverMessage> {
+        match self {
+            TakeoverShell::Preparing { .. } => {
+                iced::event::listen_with(|event, _, event_window| {
+                    cagents_ui::app::early_window_message(&event, event_window)
+                        .map(TakeoverMessage::EarlyEvent)
+                })
+            }
+            TakeoverShell::Running { shell, termination } => {
+                let shell = TakeoverAppShell::subscription(shell).map(TakeoverMessage::App);
+                if let Some(termination) = termination {
+                    iced::Subscription::batch([
+                        shell,
+                        termination.subscription().map(|()| {
+                            TakeoverMessage::App(cosmic::Action::App(
+                                cagents_ui::app::Message::TerminationRequested,
+                            ))
+                        }),
+                    ])
+                } else {
+                    shell
+                }
+            }
+        }
+    }
+
+    fn title(&self, id: iced::window::Id) -> String {
+        match self {
+            TakeoverShell::Preparing { .. } => String::new(),
+            TakeoverShell::Running { shell, .. } => TakeoverAppShell::title(shell, id),
+        }
+    }
+
+    fn style(&self, theme: &cosmic::Theme) -> iced::theme::Style {
+        match self {
+            TakeoverShell::Preparing { .. } => iced::theme::Style {
+                background_color: theme.cosmic().bg_color().into(),
+                text_color: theme.cosmic().on_bg_color().into(),
+                icon_color: theme.cosmic().on_bg_color().into(),
+            },
+            TakeoverShell::Running { shell, .. } => cagents_ui::window_system::style(shell, theme),
+        }
+    }
+
+    fn theme(&self, id: iced::window::Id) -> cosmic::Theme {
+        match self {
+            TakeoverShell::Preparing { theme, .. } => theme.clone(),
+            TakeoverShell::Running { shell, .. } => TakeoverAppShell::theme(shell, id),
+        }
+    }
+
+    fn scale_factor(&self, id: iced::window::Id) -> f64 {
+        match self {
+            TakeoverShell::Preparing { .. } => 1.0,
+            TakeoverShell::Running { shell, .. } => TakeoverAppShell::scale_factor(shell, id),
+        }
+    }
+}
+
+fn base_window_settings(app_id: &str, visible: bool) -> iced::window::Settings {
+    #[cfg(not(target_os = "linux"))]
+    let _ = app_id;
+    iced::window::Settings {
+        size: iced::Size::new(1440.0, 900.0),
+        min_size: Some(iced::Size::new(900.0, 600.0)),
+        // AppKit keeps its titlebar, transparent over the client-drawn header,
+        // so the traffic lights, the window's shadow and its rounded corners
+        // are its own; the application leaves room for the lights and hides
+        // its own controls.
+        decorations: cfg!(target_os = "macos"),
+        transparent: cagents_ui::window_system::main_window_transparent(),
+        resize_border: cagents_ui_kit::design::WINDOW_RESIZE_BORDER as u32,
+        exit_on_close_request: false,
+        visible,
+        // Supply the icon here so no update can be dropped before the window
+        // opens.
+        icon: Some(cagents_ui::app::application_window_icon()),
+        // Wayland's app ID and X11's class name the window's desktop entry; a
+        // macOS window belongs to its application bundle.
+        #[cfg(target_os = "linux")]
+        platform_specific: iced::window::PlatformSpecific {
+            application_id: app_id.to_owned(),
+            ..Default::default()
+        },
+        #[cfg(target_os = "macos")]
+        platform_specific: iced::window::PlatformSpecific {
+            title_hidden: true,
+            titlebar_transparent: true,
+            fullsize_content_view: true,
+        },
+        ..iced::window::Settings::default()
+    }
+}
+
+/// Runs a version-takeover window with pre-lease renderer initialization:
+/// starts the winit event loop, withheld window, wgpu compositor, and font
+/// scan BEFORE signaling `Word::Ready` to the host so the previous window
+/// stays interactive instead of standing still through GPU/compositor startup.
+fn run_takeover(launch: TakeoverLaunch) -> Result<(), Box<dyn std::error::Error>> {
+    let TakeoverLaunch {
+        mut words,
+        slot,
+        source,
+        device_window_scoped,
+        restore_policy,
+        tried,
+        crashed,
+    } = launch;
+    let own = take_over::own_tree().ok_or("this program belongs to no version")?;
+
+    // Best-effort read-only peek at settings.toml so font defaults and window
+    // transparency match before the lease is acquired. The authoritative read
+    // still runs in `Cagents::load_startup` after hand-over.
+    if let Ok(path) = cagents::settings::default_path()
+        && let Ok(loaded) = cagents::settings::load_detailed(&path)
+    {
+        cagents_ui_kit::design::set_typography(
+            cagents_ui_kit::design::TypographyConfig::from_settings(&loaded.settings),
+        );
+        cosmic::theme::start_from(cagents_ui_kit::theme::resolve_theme(
+            loaded.settings.app_theme,
+            &cosmic::theme::system_preference(),
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    let gpu_wake = cagents_ui::gpu_wake::start();
+    #[cfg(target_os = "linux")]
+    cagents_ui::window_scope::start();
+    cagents_ui_kit::installed_fonts::read_ahead();
+
+    // On macOS, never activate and steal focus from another app while
+    // preparing in the background; `Event::Presented` activates once shown if
+    // the previous window was focused.
+    #[cfg(target_os = "macos")]
+    iced::window::open_in_background();
+
+    #[cfg(feature = "development")]
+    if let Err(error) = cagents_ui_kit::window_system::lose_graphics_on_signal() {
+        tracing::warn!(%error, "SIGUSR2 won't take the graphics device away");
+    }
+
+    cagents_ui_kit::ui_trace::install(env!("CAGENTS_UI_OPT_LEVEL") != "0");
+    cosmic::icon_theme::set_default(cosmic::config::icon_theme());
+    let app_id = cagents::instance::APPLICATION_ID.to_owned();
+    let settings = iced::Settings {
+        id: Some(app_id.clone()),
+        default_font: cagents_ui_kit::design::interface_font(),
+        default_text_size: iced::Pixels(cagents_ui_kit::design::text_body() + 1.0),
+        antialiasing: true,
+        is_daemon: false,
+        request_resize_events: false,
+        ..iced::Settings::default()
+    };
+
+    let renderer_ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let outcome: std::sync::Arc<std::sync::Mutex<Option<Result<TakeoverPrepared, TakeoverError>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let failed: std::sync::Arc<std::sync::Mutex<Option<TakeoverError>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let shared_opening: std::sync::Arc<std::sync::Mutex<Option<cagents_ui::app::Opening>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let shared_hold: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Hold>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(None));
+
+    let (handover_tx, handover_rx) = tokio::sync::oneshot::channel::<()>();
+    {
+        let renderer_ready = std::sync::Arc::clone(&renderer_ready);
+        let outcome = std::sync::Arc::clone(&outcome);
+        std::thread::Builder::new()
+            .name("takeover-handshake".into())
+            .spawn(move || {
+                let result = (|| -> Result<TakeoverPrepared, TakeoverError> {
+                    // Wait for both the new daemon and the withheld window's
+                    // wgpu compositor before sending Word::Ready, so the
+                    // previous window stays interactive until we are warm.
+                    // Never block `take_when_ready` on a remote daemon check so
+                    // `Word::End`/`Word::Leave` is always heard immediately.
+                    let daemon_ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let mut precheck_started = false;
+                    let is_remote = cagents::device::is_remote();
+                    let taken = words.take_when_ready(&own, || {
+                        if !renderer_ready.load(std::sync::atomic::Ordering::Acquire) {
+                            return false;
+                        }
+                        if !is_remote && !precheck_started {
+                            precheck_started = true;
+                            let daemon_ok = std::sync::Arc::clone(&daemon_ok);
+                            let _ = std::thread::Builder::new()
+                                .name("takeover-daemon-ready".into())
+                                .spawn(move || {
+                                    let ok = if restore_policy
+                                        == cagents::instance::WindowRestorePolicy::ExistingOnly
+                                    {
+                                        cagents::terminal_ipc::daemon_socket_path()
+                                            .ok()
+                                            .is_some_and(|socket| {
+                                                cagents::control::ControlClient::connect(&socket)
+                                                    .is_ok()
+                                            })
+                                    } else {
+                                        cagents::terminal::ensure_daemon_ready().is_ok()
+                                    };
+                                    if ok {
+                                        daemon_ok.store(true, std::sync::atomic::Ordering::Release);
+                                        cagents_ui_kit::ui_trace::startup("daemon ready");
+                                    }
+                                });
+                        }
+                        true
+                    })?;
+
+                    let lease = if let Some(slot) = slot.as_deref() {
+                        take_over::lease(slot, take_over::FAILED, taken.daemon_verified)?
+                    } else {
+                        cagents::instance::WindowLease::acquire(false, None)?
+                    };
+                    if let Some(dirs) = cagents::instance::project_dirs() {
+                        cagents_ui_kit::editor::unsaved::keep_in(
+                            dirs.data_dir().join("unsaved-edits"),
+                        );
+                    }
+                    let device_source = if device_window_scoped && source.is_some() {
+                        source.clone()
+                    } else {
+                        cagents::device::window_slot(source.as_deref())?
+                    };
+                    cagents_ui::session::SessionRuntime::initialize_window(
+                        device_source
+                            .as_deref()
+                            .unwrap_or(cagents::instance::PRIMARY_WINDOW),
+                    )?;
+                    cagents_ui_kit::ui_trace::startup("window lease taken");
+                    let (activation_tx, activation_rx) = async_channel::unbounded();
+                    let listener =
+                        cagents::instance::UiActivationListener::bind(activation_tx.clone())?;
+                    if !daemon_ok.load(std::sync::atomic::Ordering::Acquire) {
+                        if restore_policy == cagents::instance::WindowRestorePolicy::ExistingOnly {
+                            let socket = cagents::terminal_ipc::daemon_socket_path()?;
+                            cagents::control::ControlClient::connect(&socket)?;
+                        } else {
+                            cagents::terminal::ensure_daemon_ready()?;
+                        }
+                        cagents_ui_kit::ui_trace::startup("daemon ready");
+                    }
+                    let termination = cagents_ui::termination::TerminationRequests::install()
+                        .inspect_err(|error| {
+                            tracing::warn!(%error, "could not start the UI shutdown signal watcher");
+                        })
+                        .ok();
+                    let opening = cagents_ui::session::SessionRuntime::default_database_path()
+                        .ok()
+                        .and_then(|database| {
+                            cagents_ui::app::Opening::of(&database)
+                                .inspect_err(|error| {
+                                    tracing::warn!(%error, "could not mark this window as opening");
+                                })
+                                .ok()
+                        });
+                    let hold = std::sync::Arc::new(Hold::of(lease, listener, activation_tx));
+                    Ok(TakeoverPrepared {
+                        hold,
+                        activation_rx,
+                        termination,
+                        opening,
+                        words,
+                        facts: taken.facts,
+                        tried,
+                        crashed,
+                    })
+                })();
+                *outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
+                let _ = handover_tx.send(());
+            })?;
+    }
+
+    let handover_rx = std::cell::RefCell::new(Some(handover_rx));
+    #[cfg(target_os = "linux")]
+    let gpu_wake = std::cell::RefCell::new(gpu_wake);
+    let boot_renderer_ready = std::sync::Arc::clone(&renderer_ready);
+    let boot_outcome = std::sync::Arc::clone(&outcome);
+    let boot_failed = std::sync::Arc::clone(&failed);
+    let boot_opening = std::sync::Arc::clone(&shared_opening);
+    let boot_hold = std::sync::Arc::clone(&shared_hold);
+    let boot_app_id = app_id.clone();
+
+    let ended = iced::daemon(
+        move || {
+            let (window, open) = iced::window::open(base_window_settings(&boot_app_id, false));
+            let ready = open.map(|_| TakeoverMessage::RendererReady);
+            let handover = handover_rx
+                .borrow_mut()
+                .take()
+                .map(|rx| {
+                    iced::Task::future(async move {
+                        let _ = rx.await;
+                        TakeoverMessage::HandoverFinished
+                    })
+                })
+                .unwrap_or_else(iced::Task::none);
+            let shell = TakeoverShell::Preparing {
+                window,
+                app_id: boot_app_id.clone(),
+                window_opened: false,
+                buffered_handover: None,
+                buffered_events: Vec::new(),
+                #[cfg(target_os = "linux")]
+                gpu_wake: gpu_wake.borrow_mut().take(),
+                renderer_ready: std::sync::Arc::clone(&boot_renderer_ready),
+                outcome: std::sync::Arc::clone(&boot_outcome),
+                failed: std::sync::Arc::clone(&boot_failed),
+                shared_opening: std::sync::Arc::clone(&boot_opening),
+                shared_hold: std::sync::Arc::clone(&boot_hold),
+                theme: cosmic::theme::active(),
+            };
+            (shell, iced::Task::batch([ready, handover]))
+        },
+        TakeoverShell::update,
+        TakeoverShell::view,
+    )
+    .subscription(TakeoverShell::subscription)
+    .title(TakeoverShell::title)
+    .style(TakeoverShell::style)
+    .theme(TakeoverShell::theme)
+    .scale_factor(TakeoverShell::scale_factor)
+    .settings(settings)
+    .run();
+
+    // A crash never gets here.
+    if let Some(opening) = shared_opening
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        opening.over();
+    }
+    drop(shared_hold.lock().unwrap_or_else(|e| e.into_inner()).take());
+    if let Some(error) = failed.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        return Err(error as Box<dyn std::error::Error>);
+    }
     Ok(ended?)
 }
 

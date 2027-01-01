@@ -2392,9 +2392,8 @@ fn start_publishing_inner(
             }
             return Err(retryable_unavailable(failure));
         }
-        // A window that showed a crashed chat connects to it again when its
-        // reader asks. That is when it puts what was queued back in the draft,
-        // and until then it sends nothing it holds.
+        // A window that showed a crashed chat must attach again. It needs
+        // the old queue for its draft, and must send nothing it held.
         if crashed_resume.is_none()
             && let Some(previous) = state.chats.get(&id)
         {
@@ -2414,6 +2413,7 @@ fn start_publishing_inner(
             );
             state.upgrade_chats.insert(id, sources);
         }
+        let mut released_held_followups = false;
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
@@ -2421,6 +2421,20 @@ fn start_publishing_inner(
             // A phone's watch ends with the provider it was made for, and the
             // phone attaches again when told.
             state.mobile_chat_ended(id);
+            if crashed_resume.is_some() {
+                let previous_stream = previous.stream();
+                for &client in previous_stream.subscribers.keys() {
+                    released_held_followups |= state.held_followups.set_held(id, client, false);
+                }
+                // The map already names the new execution. Prompt readers
+                // still showing the old one to read once more, so they learn
+                // that their subscription ended. A hidden pane learns on show.
+                state.chat_presentation.broadcast_stream(
+                    &previous_stream,
+                    true,
+                    ServerMessage::ChatChanged { chat_id: id },
+                );
+            }
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
@@ -2437,6 +2451,9 @@ fn start_publishing_inner(
         state.inventory_changed();
         drop(state);
         drop(retired);
+        if released_held_followups {
+            super::super::agent_execution::mailbox::wake(host);
+        }
         let saved = publication_store
             .map_or(Ok(()), super::super::model::HostWrites::settle)
             .inspect_err(|error| {

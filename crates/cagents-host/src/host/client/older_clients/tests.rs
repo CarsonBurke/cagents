@@ -292,7 +292,10 @@ fn older_clients_are_never_sent_a_provider_they_predate() {
         ..client
     };
     for provider in Provider::ALL {
-        let known = !matches!(provider, Provider::Antigravity | Provider::Muse);
+        let known = !matches!(
+            provider,
+            Provider::Antigravity | Provider::Muse | Provider::OpenCode
+        );
         let activity = Some(Activity::new(provider, ActivityState::Working));
         let mut terminal = TerminalDescriptor::relaunchable(
             crate::model::TerminalId::new(),

@@ -476,14 +476,18 @@ impl Cagents {
 
     /// Apply only exact original IDs the manager actually closed. A retained
     /// buffer or replacement attachment at the same path is never recaptured.
-    pub(super) fn clear_removed_lsp_documents(&mut self, closed: &[LspDocumentId]) {
+    /// A deletion that stops before it begins can reopen these editors.
+    pub(super) fn clear_removed_lsp_documents(&mut self, closed: &[LspDocumentId]) -> Vec<CardId> {
+        let mut detached = Vec::new();
         for (card, doc) in self.lsp_ui.clear_removed_documents(closed) {
             if let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card)
                 && runtime.lsp_document() == Some(doc)
             {
                 runtime.set_lsp_document(None);
+                detached.push(card);
             }
         }
+        detached
     }
 
     pub(super) fn close_lsp_document(&mut self, card: CardId) {

@@ -16,7 +16,7 @@ use cosmic::{
 use super::CheckState;
 use crate::{design, interaction::HOVER_DURATION, ui_controls::FOCUS_RING_REACH};
 
-/// The tile's side: a row's icon, whose place it can take.
+/// The tile's side: a row's icon, under which it can stand.
 pub const SIZE: f32 = design::ROW_ICON_SIZE as f32;
 
 /// The corner's radius as a share of the side, 5 px on the usual tile: round

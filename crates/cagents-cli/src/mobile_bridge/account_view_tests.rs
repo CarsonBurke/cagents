@@ -254,4 +254,71 @@ fn an_account_says_what_it_has_left_as_the_desktops_summaries_do() {
             ..Standing::default()
         }
     );
+
+    // Accounts without an allowance say why rather than leaving their line blank.
+    let unread = AccountView {
+        registry: &registry,
+        entries: &BTreeMap::new(),
+        now: NOW,
+    }
+    .standing(&account);
+    assert_eq!(
+        unread,
+        Standing {
+            usage_state: Some(api::UsageState::Unread),
+            ..Standing::default()
+        }
+    );
+
+    let unavailable = standing(&|usage| usage.status = UsageStatus::Unavailable);
+    assert_eq!(
+        unavailable,
+        Standing {
+            usage_state: Some(api::UsageState::Unavailable),
+            ..Standing::default()
+        }
+    );
+
+    let unreported_provider = Account::system(Provider::Muse);
+    assert_eq!(
+        AccountView {
+            registry: &registry,
+            entries: &BTreeMap::new(),
+            now: NOW,
+        }
+        .standing(&unreported_provider),
+        Standing {
+            usage_state: Some(api::UsageState::Unreported),
+            ..Standing::default()
+        }
+    );
+    let muse_ok = BTreeMap::from([(unreported_provider.id(), signed_in("a@example.com", None))]);
+    assert_eq!(
+        AccountView {
+            registry: &registry,
+            entries: &muse_ok,
+            now: NOW,
+        }
+        .standing(&unreported_provider),
+        Standing {
+            usage_state: Some(api::UsageState::Unreported),
+            ..Standing::default()
+        }
+    );
+
+    // Antigravity expects limits on every signed-in account, so an empty reading is unavailable.
+    let agy = Account::system(Provider::Antigravity);
+    let agy_empty = BTreeMap::from([(agy.id(), signed_in("a@example.com", None))]);
+    assert_eq!(
+        AccountView {
+            registry: &registry,
+            entries: &agy_empty,
+            now: NOW,
+        }
+        .standing(&agy),
+        Standing {
+            usage_state: Some(api::UsageState::Unavailable),
+            ..Standing::default()
+        }
+    );
 }

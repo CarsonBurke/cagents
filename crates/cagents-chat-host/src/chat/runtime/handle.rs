@@ -1142,7 +1142,7 @@ impl Handle {
     ) -> Result<chat::TextCopyPage, String> {
         match &self.0 {
             Owner::Local(local) => local.text_copy(source, offset),
-            Owner::Remote(remote) => remote.call("text_copy", serde_json::json!([source, offset])),
+            Owner::Remote(remote) => remote.text_copy(source, offset),
         }
     }
     pub fn history_is_covered_by(&self, reloaded: &Store) -> Result<bool, String> {

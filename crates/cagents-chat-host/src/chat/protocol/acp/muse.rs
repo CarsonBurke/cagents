@@ -1,4 +1,4 @@
-//! Muse's ACP server, `muse acp` (checked against Muse 1.4.23 and 1.4.24).
+//! Muse's ACP server, `muse acp` (checked against Muse 1.4.23, 1.4.24, and 1.5.5).
 //!
 //! A Muse conversation's launch is the terminal command it runs as, or
 //! would resume with: `muse [OPTIONS]`, or `muse resume ID [OPTIONS]`. Native
@@ -35,19 +35,20 @@ pub static PROFILE: Profile = Profile {
     sign_in_required: auth_required,
     sign_in_advice: None,
     rereads_sign_in: false,
-    // Not recorded: what Muse does with a prompt sent mid-turn, or with
-    // background work when a turn is cancelled.
+    // Verified on Muse 1.5.5: a concurrent `session/prompt` queues and runs
+    // sequentially after the active turn finishes rather than mid-turn steering.
     steers: false,
     cancel_stops_background: false,
     backgrounds_commands: false,
-    subagents: false,
+    subagents: true,
     // "quiet-heron", for one; see `agent::muse::Opening`.
     picks_names: true,
-    // Muse's models offer reasoning effort, and what its thoughts carry has
-    // not been recorded, so they stay reasoning.
+    // Muse 1.5.5 emits `agent_thought_chunk` as reasoning summaries, kept
+    // folded as reasoning.
     thoughts_narrate: false,
-    // 1.4.24 also lists `/import`, `/migrate`, `/resume-claude` and
-    // `/resume-codex`, which ask for input.
+    // 1.5.5 also lists bundled skills (`plan`, `doctor`, `grill`, etc.) and
+    // interactive commands (`/import`, `/migrate`, `/resume-claude`,
+    // `/resume-codex`); skills load via `SkillReach::Leading`.
     commands: &["compact"],
     // As recorded from 1.4.24: Muse puts a skill's instructions before a
     // message that opens with it, and leaves one named later as words.
@@ -101,7 +102,19 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
         match name {
             "--model" => settings.model = Some(value()?),
             "--reasoning-effort" | "--effort" => settings.reasoning = Some(value()?),
-            "--approval-mode" => settings.mode = Some(mode(&value()?)?),
+            "--approval-mode" => {
+                let approval = value()?;
+                if approval == crate::agent::muse::READ_ONLY {
+                    settings.mode = Some(PROFILE.own_mode("dontAsk").to_owned());
+                    for switch in ["--disable-write", "--disable-shell"] {
+                        if !arguments.iter().any(|arg| arg == switch) {
+                            arguments.push(switch.into());
+                        }
+                    }
+                } else {
+                    settings.mode = Some(mode(&approval)?);
+                }
+            }
             "--disable-approval" => implied_mode = Some(PROFILE.own_mode("bypassPermissions")),
             "--yolo" => {
                 implied_mode = Some(PROFILE.own_mode("bypassPermissions"));
@@ -128,7 +141,11 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
                 let value = value()?;
                 arguments.extend([name.to_owned(), value]);
             }
-            _ if SERVER_SWITCHES.contains(&name) => arguments.push(name.to_owned()),
+            _ if SERVER_SWITCHES.contains(&name) => {
+                if !arguments.iter().any(|arg| arg == name) {
+                    arguments.push(name.to_owned());
+                }
+            }
             _ if name.starts_with('-') => {
                 return Err(format!(
                     "A native Muse chat can't use the launch option {name}. Run Muse in a \
@@ -396,6 +413,48 @@ mod tests {
         );
         let initialized = adapter.initialize_for_start().unwrap();
         assert_eq!(initialized.writes[0]["method"], "initialize");
+    }
+
+    #[test]
+    fn read_only_mode_and_options_map_to_deny_unmatched_and_withheld_tools() {
+        let from_mode = startup(&["--approval-mode", crate::agent::muse::READ_ONLY]).unwrap();
+        assert_eq!(from_mode.settings.mode.as_deref(), Some("denyUnmatched"));
+        assert_eq!(
+            from_mode.arguments,
+            [
+                "acp",
+                "--contributor-mode",
+                "off",
+                "--disable-write",
+                "--disable-shell"
+            ]
+        );
+
+        let from_options = startup(&crate::agent::muse::READ_ONLY_OPTIONS).unwrap();
+        assert_eq!(from_options.settings.mode.as_deref(), Some("denyUnmatched"));
+        assert_eq!(from_options.arguments, from_mode.arguments);
+
+        // Passing the switches explicitly alongside READ_ONLY does not duplicate them.
+        let deduped = startup(&[
+            "--approval-mode",
+            crate::agent::muse::READ_ONLY,
+            "--disable-write",
+            "--disable-shell",
+        ])
+        .unwrap();
+        assert_eq!(deduped.arguments, from_mode.arguments);
+    }
+
+    #[test]
+    fn acp_process_spec_disables_muse_auto_update() {
+        let launch = launch_of("muse", &[], None, "/nonexistent");
+        let (spec, _) = super::super::create(&PROFILE, &launch).unwrap();
+        assert_eq!(
+            spec.environment
+                .get("MUSE_NO_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

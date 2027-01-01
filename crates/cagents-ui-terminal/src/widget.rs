@@ -1540,13 +1540,92 @@ struct ShapeParams {
     fonts: graphics_text::Version,
 }
 
+/// Whether `cell` contributes any glyph to [`shape_segment`]. Empty and
+/// invisible cells are skipped by [`segments`].
+fn cell_draws_glyph(cell: &CellSnapshot) -> bool {
+    !cell.style.invisible && !cell.text.is_empty()
+}
+
+/// The prefix of `row` up to its last glyph-drawing cell within `column_limit`.
+/// Trailing empty or invisible cells produce no segments.
+fn glyph_cells(row: &RowSnapshot, column_limit: usize) -> &[CellSnapshot] {
+    let cells = &row.cells[..row.cells.len().min(column_limit)];
+    let end = cells
+        .iter()
+        .rposition(cell_draws_glyph)
+        .map_or(0, |index| index + 1);
+    &cells[..end]
+}
+
+fn glyph_cell_eq(a: &CellSnapshot, b: &CellSnapshot) -> bool {
+    match (cell_draws_glyph(a), cell_draws_glyph(b)) {
+        (false, false) => true,
+        (true, true) => {
+            a.text == b.text
+                && a.foreground == b.foreground
+                && a.style.bold == b.style.bold
+                && a.style.italic == b.style.italic
+                && a.style.faint == b.style.faint
+        }
+        _ => false,
+    }
+}
+
+/// Whether two rows shape to identical glyph buffers within `column_limit`.
+///
+/// Attributes drawn as separate quads (`background`, `underline`,
+/// `strikethrough`, `overline`, `blink`), `wrapped`, and `hyperlinks` do not
+/// affect [`shape_segment`], so changing them does not require re-shaping.
+fn glyph_row_eq(a: &RowSnapshot, b: &RowSnapshot, column_limit: usize) -> bool {
+    let a = glyph_cells(a, column_limit);
+    let b = glyph_cells(b, column_limit);
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(left, right)| glyph_cell_eq(left, right))
+}
+
+fn glyph_row_hash(row: &RowSnapshot, column_limit: usize) -> u64 {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mix = |hash: &mut u64, value: u64| {
+        *hash ^= value;
+        *hash = hash.wrapping_mul(PRIME);
+    };
+    let cells = glyph_cells(row, column_limit);
+    mix(&mut hash, cells.len() as u64);
+    for cell in cells {
+        if !cell_draws_glyph(cell) {
+            mix(&mut hash, 0);
+            continue;
+        }
+        let attrs = u64::from(cell.foreground.red)
+            | (u64::from(cell.foreground.green) << 8)
+            | (u64::from(cell.foreground.blue) << 16)
+            | (u64::from(cell.style.bold) << 24)
+            | (u64::from(cell.style.italic) << 25)
+            | (u64::from(cell.style.faint) << 26)
+            | (1u64 << 27);
+        mix(&mut hash, attrs);
+        let bytes = cell.text.as_str().as_bytes();
+        mix(&mut hash, bytes.len() as u64);
+        for &byte in bytes {
+            mix(&mut hash, u64::from(byte));
+        }
+    }
+    hash
+}
+
 /// One row's shaped segments, keyed by the row it was shaped from.
 ///
-/// Pointer identity cheaply recognizes untouched rows. Content equality also
-/// recognizes rows reconstructed by IPC after moving within the viewport.
+/// Pointer identity cheaply recognizes untouched rows. Glyph-content equality
+/// also recognizes rows reconstructed by IPC, rows with only background or
+/// decoration changes, and rows moved by alternate-screen/region scrolling.
 #[derive(Default)]
 struct ShapedRow {
     source: Option<Arc<RowSnapshot>>,
+    hash: Option<u64>,
     segments: Vec<ShapedSegment>,
 }
 
@@ -1561,9 +1640,17 @@ struct ShapeCache {
     params: Option<ShapeParams>,
     offset: u64,
     rows: Vec<ShapedRow>,
+    /// Unmatched rows from the previous frame, indexed by glyph hash so rows
+    /// that shifted without changing `scroll.offset` (alternate-screen TUIs,
+    /// scroll regions, scrollback at cap) reuse their shaped buffers.
+    spare: Vec<ShapedRow>,
+    spare_heads: HashMap<u64, usize>,
+    spare_next: Vec<usize>,
     /// Scratch reused while shaping, so a cache miss allocates nothing extra.
     content: String,
     spans: Vec<(Range<usize>, cosmic_text::Attrs<'static>)>,
+    #[cfg(test)]
+    shaped_rows_last_refresh: usize,
 }
 
 impl ShapeCache {
@@ -1598,6 +1685,10 @@ impl ShapeCache {
         rows: &[Arc<RowSnapshot>],
         column_limit: usize,
     ) {
+        #[cfg(test)]
+        {
+            self.shaped_rows_last_refresh = 0;
+        }
         let params = ShapeParams {
             font_size: font_size.to_bits(),
             scale_factor: geometry.scale_factor.to_bits(),
@@ -1613,19 +1704,89 @@ impl ShapeCache {
             self.params = Some(params);
             self.rows.clear();
         }
+
+        self.spare.clear();
+        if self.rows.len() > rows.len() {
+            for entry in self.rows.drain(rows.len()..) {
+                if entry.source.is_some() {
+                    self.spare.push(entry);
+                }
+            }
+        }
         self.rows.resize_with(rows.len(), ShapedRow::default);
 
-        let mut stale = false;
+        let mut unmatched = 0usize;
         for (row, cached) in rows.iter().zip(self.rows.iter_mut()) {
-            if cached.source.as_ref().is_some_and(|source| source == row) {
+            if cached
+                .source
+                .as_ref()
+                .is_some_and(|source| Arc::ptr_eq(source, row))
+            {
+                continue;
+            }
+            if cached
+                .source
+                .as_ref()
+                .is_some_and(|source| glyph_row_eq(source, row, column_limit))
+            {
                 // Keep the latest allocation so subsequent cursor/pointer
                 // redraws take the Arc identity fast path again.
                 cached.source = Some(Arc::clone(row));
-            } else {
-                stale = true;
+                continue;
             }
+            if cached.source.is_some() {
+                self.spare.push(std::mem::take(cached));
+            }
+            unmatched += 1;
         }
-        if !stale {
+        if unmatched == 0 {
+            self.spare.clear();
+            return;
+        }
+
+        if !self.spare.is_empty() {
+            self.spare_heads.clear();
+            self.spare_next.clear();
+            self.spare_next.reserve(self.spare.len());
+            for (index, entry) in self.spare.iter_mut().enumerate() {
+                let source = entry
+                    .source
+                    .as_deref()
+                    .expect("spare entries carry a previous row");
+                let hash = *entry
+                    .hash
+                    .get_or_insert_with(|| glyph_row_hash(source, column_limit));
+                let previous = self.spare_heads.insert(hash, index).unwrap_or(usize::MAX);
+                self.spare_next.push(previous);
+            }
+            for (row, cached) in rows.iter().zip(self.rows.iter_mut()) {
+                if cached.source.is_some() {
+                    continue;
+                }
+                let hash = glyph_row_hash(row, column_limit);
+                let mut cursor = self.spare_heads.get(&hash).copied().unwrap_or(usize::MAX);
+                while cursor != usize::MAX {
+                    let candidate = &mut self.spare[cursor];
+                    if candidate
+                        .source
+                        .as_deref()
+                        .is_some_and(|source| glyph_row_eq(source, row, column_limit))
+                    {
+                        cached.segments = std::mem::take(&mut candidate.segments);
+                        cached.source = Some(Arc::clone(row));
+                        cached.hash = Some(hash);
+                        candidate.source = None;
+                        unmatched -= 1;
+                        break;
+                    }
+                    cursor = self.spare_next[cursor];
+                }
+            }
+            self.spare.clear();
+            self.spare_heads.clear();
+            self.spare_next.clear();
+        }
+        if unmatched == 0 {
             return;
         }
 
@@ -1634,11 +1795,7 @@ impl ShapeCache {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let font_system = font_system.raw();
         for (row, cached) in rows.iter().zip(self.rows.iter_mut()) {
-            if cached
-                .source
-                .as_ref()
-                .is_some_and(|source| Arc::ptr_eq(source, row))
-            {
+            if cached.source.is_some() {
                 continue;
             }
             cached.segments.clear();
@@ -1659,6 +1816,11 @@ impl ShapeCache {
                 });
             }
             cached.source = Some(Arc::clone(row));
+            cached.hash = None;
+            #[cfg(test)]
+            {
+                self.shaped_rows_last_refresh += 1;
+            }
         }
     }
 }

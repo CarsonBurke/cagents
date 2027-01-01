@@ -48,9 +48,16 @@ pub enum Action {
     Finished(Result<(), String>),
 }
 
+/// Whether restarting the background service is an appropriate recovery for
+/// `health`. A version mismatch is resolved by reopening the window rather
+/// than stopping the service and its running chats and terminals.
+pub(super) fn can_restart_daemon(health: &daemon_health::State) -> bool {
+    health.unavailable() && !matches!(health, daemon_health::State::Incompatible { .. })
+}
+
 impl State {
     fn available_action(&self) -> Option<Action> {
-        if self.preparing || self.restarting || !self.health.unavailable() {
+        if self.preparing || self.restarting || !can_restart_daemon(&self.health) {
             None
         } else if self.target.is_some() {
             Some(Action::Confirm {
@@ -70,7 +77,7 @@ impl Cagents {
     pub(super) fn update_daemon_health_ui(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Open
-                if self.daemon_health_ui.health.unavailable()
+                if can_restart_daemon(&self.daemon_health_ui.health)
                     && !self.modal_is_open()
                     && !self.daemon_health_ui.restarting =>
             {
@@ -298,21 +305,35 @@ impl Cagents {
             return None;
         }
         let (detail, alike) = health_details(&self.daemon_health_ui.health)?;
-        let restart = crate::ui_controls::button::secondary("Restart background service")
-            .instead(
-                if self.daemon_health_ui.starting_only {
-                    "Starting…"
-                } else {
-                    "Restarting…"
-                },
-                self.daemon_health_ui.restarting,
-            )
-            .on_press_maybe(
-                (!self.daemon_health_ui.restarting && !self.modal_is_open())
-                    .then_some(Message::DaemonHealthUi(Action::Open)),
-            )
-            .into();
-        Some(health_banner(detail, alike, Some(restart)))
+        let action = if matches!(
+            self.daemon_health_ui.health,
+            daemon_health::State::Incompatible { .. }
+        ) {
+            let reopening = self.is_reopening_window();
+            crate::ui_controls::button::secondary("Reopen window")
+                .instead("Reopening…", reopening)
+                .id(widget::Id::new("daemon-health.reopen-window"))
+                .on_press_maybe(
+                    (!reopening && !self.modal_is_open()).then_some(Message::ReopenWindow),
+                )
+                .into()
+        } else {
+            crate::ui_controls::button::secondary("Restart background service")
+                .instead(
+                    if self.daemon_health_ui.starting_only {
+                        "Starting…"
+                    } else {
+                        "Restarting…"
+                    },
+                    self.daemon_health_ui.restarting,
+                )
+                .on_press_maybe(
+                    (!self.daemon_health_ui.restarting && !self.modal_is_open())
+                        .then_some(Message::DaemonHealthUi(Action::Open)),
+                )
+                .into()
+        };
+        Some(health_banner(detail, alike, Some(action)))
     }
 
     pub(super) fn daemon_health_dialog(&self) -> Option<Element<'_, Message>> {
@@ -672,7 +693,7 @@ fn health_detail_in(
                 None => "the background service".into(),
             };
             format!(
-                "This window and {what} are different versions of Cagents, so they can't connect. Close this window and open it again. The chats and terminals go on."
+                "This window and {what} are different versions of cagents, so they can't connect. Your chats and terminals keep running."
             )
         }
         (daemon_health::State::Stopping { since, blocked }, device) => {
@@ -1092,7 +1113,7 @@ mod tests {
             .event()
     }
     #[test]
-    fn protocol_mismatch_offers_reviewed_restart_without_stopping_anything() {
+    fn protocol_mismatch_reopens_window_instead_of_restarting_daemon() {
         let mut app = super::super::tests::context_inspector_test_app(false);
         drop(
             app.update(Message::DaemonHealth(daemon_health::State::Incompatible {
@@ -1101,6 +1122,75 @@ mod tests {
             })),
         );
         assert!(app.daemon_health_ui.health.unavailable());
+        assert!(!can_restart_daemon(&app.daemon_health_ui.health));
+
+        let banner = app.own_daemon_health_banner().expect("mismatch banner");
+        let banner_texts = texts(banner);
+        assert!(
+            banner_texts.iter().any(|text| text == "Reopen window"),
+            "version mismatch must offer Reopen window: {banner_texts:?}"
+        );
+        assert!(
+            !banner_texts
+                .iter()
+                .any(|text| text == "Restart background service"),
+            "version mismatch must not offer destructive daemon restart: {banner_texts:?}"
+        );
+        assert!(
+            banner_texts
+                .iter()
+                .any(|text| text.contains("different versions of cagents")
+                    && !text.contains("Cagents")
+                    && !text.contains("Close this window and open it again")),
+            "banner copy must use lowercase cagents and avoid manual reopen prose: {banner_texts:?}"
+        );
+
+        let message = dialog_ui::tests::enter_control(
+            app.own_daemon_health_banner().expect("mismatch banner"),
+            widget::Id::new("daemon-health.reopen-window"),
+        );
+        assert!(
+            matches!(message, Message::ReopenWindow),
+            "banner button must dispatch ReopenWindow, got {message:?}"
+        );
+        drop(app.update(message));
+        assert!(
+            app.window_exit.reopen_dispatched,
+            "ReopenWindow must trigger window reopen without killing the daemon"
+        );
+        assert!(!app.daemon_health_ui.confirmation);
+        assert!(!app.daemon_health_ui.restarting);
+
+        // Even directly sent, Action::Open must not open the destructive
+        // daemon restart confirmation while incompatible.
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(
+            app.update(Message::DaemonHealth(daemon_health::State::Incompatible {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+            })),
+        );
+        drop(app.update_daemon_health_ui(Action::Open));
+        assert!(!app.daemon_health_ui.confirmation);
+        assert!(!app.daemon_health_ui.restarting);
+    }
+
+    #[test]
+    fn unreachable_daemon_offers_reviewed_restart_and_cancels_if_incompatible() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(
+            app.update(Message::DaemonHealth(daemon_health::State::Unreachable {
+                since: std::time::SystemTime::UNIX_EPOCH,
+            })),
+        );
+        assert!(can_restart_daemon(&app.daemon_health_ui.health));
+        let banner_texts = texts(app.own_daemon_health_banner().expect("outage banner"));
+        assert!(
+            banner_texts
+                .iter()
+                .any(|text| text == "Restart background service"),
+            "{banner_texts:?}"
+        );
         drop(app.update_daemon_health_ui(Action::Open));
         assert!(app.daemon_health_ui.confirmation);
         assert!(!app.daemon_health_ui.restarting);
@@ -1117,8 +1207,16 @@ mod tests {
             target: Err("ownership changed".into()),
         }));
         assert!(app.daemon_health_ui.error.is_some());
-        drop(app.update(Message::DaemonHealth(daemon_health::State::Responsive)));
-        assert!(!app.daemon_health_ui.confirmation);
+        drop(
+            app.update(Message::DaemonHealth(daemon_health::State::Incompatible {
+                since: std::time::SystemTime::UNIX_EPOCH,
+                actual: crate::terminal_ipc::PROTOCOL_VERSION + 1,
+            })),
+        );
+        assert!(
+            !app.daemon_health_ui.confirmation,
+            "transitioning to version mismatch must cancel a pending daemon restart confirmation"
+        );
     }
 
     /// The explanation and a long error scroll; Cancel and the restart stay

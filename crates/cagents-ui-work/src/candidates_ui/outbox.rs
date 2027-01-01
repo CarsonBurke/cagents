@@ -12,12 +12,20 @@ const CLOSED: &str = "cagents closed before the answer came.";
 pub(super) struct Outbox {
     /// Those not known to have arrived, oldest first.
     comments: Vec<SentComment>,
-    /// The pull requests whose last comment arrived, by address, until their
-    /// work changes.
-    arrived: Vec<String>,
+    /// The pull requests whose last comment arrived, until another commit is
+    /// pushed to them.
+    arrived: Vec<Arrived>,
     /// Those whose text is in the comment box again. They are kept until the
     /// box is sent or emptied, so that their row goes on saying they failed.
     put_back: Vec<Uuid>,
+}
+
+#[derive(Debug)]
+struct Arrived {
+    /// The pull request's address.
+    pull_request: String,
+    /// The commit it was at, once the list has it.
+    commit: Option<String>,
 }
 
 /// What a row says of its pull request's last comment.
@@ -65,9 +73,15 @@ impl Outbox {
             .retain(|comment| comment.outcome == CommentOutcome::Sending);
     }
 
-    /// Forgets that comments arrived on pull requests that changed since.
-    pub(super) fn settle(&mut self, changed: impl Fn(&str) -> bool) {
-        self.arrived.retain(|pull_request| !changed(pull_request));
+    /// Forgets that comments arrived on pull requests that got another commit
+    /// since. `commit` is the one that the pull request at an address is at.
+    pub(super) fn settle<'a>(&mut self, commit: impl Fn(&str) -> Option<&'a str>) {
+        self.arrived.retain_mut(|arrived| {
+            let Some(now) = commit(&arrived.pull_request) else {
+                return true;
+            };
+            arrived.commit.get_or_insert_with(|| now.to_owned()) == now
+        });
     }
 
     /// What is most in need of saying about the comments on `pull_request`.
@@ -89,7 +103,7 @@ impl Outbox {
             .or_else(|| {
                 self.arrived
                     .iter()
-                    .any(|arrived| arrived == pull_request)
+                    .any(|arrived| arrived.pull_request == pull_request)
                     .then_some(Standing::Arrived)
             })
     }
@@ -100,7 +114,9 @@ impl State {
     /// and names it for [`Self::comment_answered`].
     pub fn send_comment(&mut self, pull_request: String, text: String) -> Uuid {
         let id = Uuid::new_v4();
-        self.outbox.arrived.retain(|url| *url != pull_request);
+        self.outbox
+            .arrived
+            .retain(|arrived| arrived.pull_request != pull_request);
         self.outbox.comments.push(SentComment {
             id,
             pull_request,
@@ -119,10 +135,15 @@ impl State {
     ) -> Option<Effect> {
         let place = (self.outbox.comments.iter()).position(|comment| comment.id == id)?;
         let Err(outcome) = result else {
-            let arrived = self.outbox.comments.remove(place).pull_request;
-            if !self.outbox.arrived.contains(&arrived) {
-                self.outbox.arrived.push(arrived);
-            }
+            let pull_request = self.outbox.comments.remove(place).pull_request;
+            self.outbox
+                .arrived
+                .retain(|arrived| arrived.pull_request != pull_request);
+            let commit = self.commit_of(&pull_request).map(str::to_owned);
+            self.outbox.arrived.push(Arrived {
+                pull_request,
+                commit,
+            });
             return None;
         };
         let comment = &mut self.outbox.comments[place];
@@ -232,14 +253,17 @@ impl State {
             .find(|comment| self.row_of(&comment.pull_request).is_none())
     }
 
-    /// Forgets that a comment arrived once its row is to be read again.
+    /// Forgets that a comment arrived once its pull request got another commit.
     pub(super) fn settle_comments(&mut self) {
         let mut outbox = std::mem::take(&mut self.outbox);
-        outbox.settle(|pull_request| {
-            self.row_of(pull_request)
-                .is_some_and(|row| self.unread.contains(&row.card))
-        });
+        outbox.settle(|pull_request| self.commit_of(pull_request));
         self.outbox = outbox;
+    }
+
+    /// The commit that the listed pull request at this address is at.
+    fn commit_of(&self, pull_request: &str) -> Option<&str> {
+        let item = self.item(self.row_of(pull_request)?)?;
+        Some(&item.pull_request.as_ref()?.head_oid)
     }
 
     fn row_of(&self, pull_request: &str) -> Option<&super::Row> {

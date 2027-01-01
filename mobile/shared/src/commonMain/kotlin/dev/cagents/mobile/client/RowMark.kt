@@ -7,8 +7,9 @@ import dev.cagents.mobile.protocol.Session
 /**
  * The one state a sidebar row marks, most pressing first, as the desktop's
  * sidebar ranks them: a permission, then a plan to review, then a question,
- * then a wait no one named, then a failure, then a wait for usage, then work,
- * then what goes on without the agent.
+ * then a wait no one named, then a failure, then a limit that won't go on by
+ * itself, then work, then a quiet wait for usage, then what goes on without
+ * the agent.
  */
 enum class RowState {
     Approval,
@@ -17,9 +18,12 @@ enum class RowState {
     Waiting,
     Failed,
 
-    /** A usage limit stopped it, which passes by itself, as the desktop's Work page tells it from a failure. */
+    /** A usage limit stopped it, and it won't go on by itself. */
     Limited,
     Working,
+
+    /** Out of usage, and going on by itself once there is some again. */
+    UsageWait,
 
     /** It does nothing itself while something it left running goes on. */
     Background;
@@ -84,6 +88,7 @@ data class RowMark(
             val problem = AttentionInbox.problemKey(session)
             val cleared = AttentionInbox.quietKey(session.id) in dismissed || (problem != null && problem in dismissed)
             val failed = !cleared && (problem != null || session.wentWrong)
+            val usageState = if (session.limit?.goesOn == true) RowState.UsageWait else RowState.Limited
             return when {
                 session.exited -> RowState.Failed.takeIf { failed }
                 session.activity == Activity.Waiting -> when (AttentionInbox.askOf(session)) {
@@ -93,10 +98,10 @@ data class RowMark(
                     else -> RowState.Waiting
                 }
                 // Its subagents may go on.
-                session.standing == AgentStanding.Limited && !cleared -> RowState.Limited
+                session.standing == AgentStanding.Limited && !cleared -> usageState
                 inBackground(session.activity, session.standing, session.background) && !(failed && session.activity != Activity.Working) -> RowState.Background
                 session.atWork -> RowState.Working
-                failed -> if (session.limit != null) RowState.Limited else RowState.Failed
+                failed -> if (session.limit != null) usageState else RowState.Failed
                 else -> null
             }
         }

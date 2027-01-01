@@ -541,15 +541,23 @@ fn an_unanswered_request_does_not_hold_the_chat_open() {
 /// Without the move, Stop would have ended the command with the turn.
 #[test]
 fn stop_ends_a_command_moved_during_the_turn() {
-    for already_moved in [false, true] {
+    for (already_moved, subagents) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut adapter = waiting_on_command();
         queue(&mut adapter, "Wrong folder", PromptMode::Steer, true);
         assert_eq!(moved(&mut adapter, 8 * SECOND).len(), 1);
         if already_moved {
             backgrounded(&mut adapter);
         }
-        let step = adapter.interrupt_by_reader().unwrap();
-        assert_eq!(stopped_tasks(&step), ["task-bash"], "{already_moved}");
+        let step = if subagents {
+            adapter.interrupt_by_owner(None, true).unwrap()
+        } else {
+            adapter.interrupt_by_reader().unwrap()
+        };
+        assert_eq!(
+            stopped_tasks(&step),
+            ["task-bash"],
+            "{already_moved} {subagents}"
+        );
         let interrupt = step
             .writes
             .iter()

@@ -5706,6 +5706,109 @@ fn an_agent_lists_its_conversations_and_says_which_are_held() {
     assert_eq!(session.launch.provider, Provider::Antigravity);
 }
 
+#[test]
+fn muse_found_and_listed_conversations_deduplicate_in_either_order() {
+    let directory = tempfile::tempdir().unwrap();
+    let seed = chat::fresh_session(
+        Provider::Muse,
+        TerminalId::new(),
+        directory.path().into(),
+        &Account::system(Provider::Muse),
+    )
+    .unwrap();
+    let muse_account = Account::system(Provider::Muse).id();
+    let muse_found = |id: &str, title: &str, updated_at_unix_ms: i64| catalog::Found {
+        seed: 0,
+        path: directory.path().join("session.jsonl"),
+        summary: Arc::new(scan::Summary {
+            id: id.into(),
+            directory: directory.path().into(),
+            ..Default::default()
+        }),
+        title: title.into(),
+        bytes: 128,
+        titled: true,
+        named: true,
+        updated_at_unix_ms,
+    };
+
+    // Order 1: disk catalog finds the Muse session first, then ACP `session/list` arrives.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed.clone()]),
+    ));
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![muse_found(OUTSIDE, "Refactor Muse parser", 1_000)],
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    let card_before = app.resume_ui.rows[0].card;
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account: muse_account.clone(),
+        listed: Some(Ok(Some(vec![conversation(
+            OUTSIDE,
+            directory.path(),
+            "Refactor Muse parser",
+            2_000,
+        )]))),
+        held: HashSet::from([OUTSIDE.to_owned()]),
+        missing: Vec::new(),
+        unreached: None,
+    })));
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert!(matches!(app.resume_ui.rows[0].source, Source::Found(_)));
+    assert_eq!(app.resume_ui.rows[0].card, card_before);
+    assert!(app.resume_ui.rows[0].held);
+    assert_eq!(app.resume_ui.rows[0].updated_at_unix_ms, 2_000);
+
+    // Order 2: cached ACP `session/list` arrives first, then disk catalog `Progress::Found` arrives.
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(Vec::new(), vec![seed]),
+    ));
+    let _ = app.update_resume(Action::Listed(Box::new(Listened {
+        account: muse_account,
+        listed: Some(Ok(Some(vec![conversation(
+            OUTSIDE,
+            directory.path(),
+            "Refactor Muse parser",
+            2_000,
+        )]))),
+        held: HashSet::from([OUTSIDE.to_owned()]),
+        missing: Vec::new(),
+        unreached: None,
+    })));
+    let listed_card = app.resume_ui.rows[0].card;
+    assert!(matches!(
+        app.resume_ui.rows[0].source,
+        Source::Listed { .. }
+    ));
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::Found {
+            conversations: vec![muse_found(OUTSIDE, "Refactor Muse parser", 1_500)],
+            keys: Vec::new(),
+            titles: Vec::new(),
+            matched: Vec::new(),
+            read: 1,
+        },
+    ));
+    assert_eq!(app.resume_ui.rows.len(), 1);
+    assert!(matches!(app.resume_ui.rows[0].source, Source::Found(_)));
+    assert_eq!(app.resume_ui.rows[0].card, listed_card);
+    assert!(app.resume_ui.rows[0].held);
+    assert_eq!(app.resume_ui.rows[0].updated_at_unix_ms, 2_000);
+}
+
 /// Opening the picker again while the agent is still being asked asks
 /// no second one, and lists its answer when it comes; opening it again
 /// soon after lists at once what it answered, asking only whether
@@ -6864,9 +6967,10 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
     ];
     let mut cache = (0, HashMap::new());
     let first_id = scope.places_table().id;
-    let (visible, counts) = resume_matches_cached(
+    let (visible, _, counts) = resume_matches_cached(
         &rows,
         "",
+        None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
@@ -6886,9 +6990,10 @@ fn cached_scope_places_reuse_table_and_invalidate_on_resolve() {
         PathBuf::from("/real/shop"),
     )]));
     assert_ne!(scope.places_table().id, first_id);
-    let (visible, counts) = resume_matches_cached(
+    let (visible, _, counts) = resume_matches_cached(
         &rows,
         "",
+        None,
         &heard::Listening::default(),
         Some(&scope),
         &mut cache,
@@ -7006,4 +7111,122 @@ fn kept_resume_persists_origin_instead_of_every_worktree_root() {
     assert_eq!(restored.reach, Reach::Worktree);
     assert_eq!(restored.origin.as_deref(), Some(root.as_path()));
     assert_eq!(restored.roots, app.resume_ui.scope.as_ref().unwrap().roots);
+}
+
+#[test]
+fn open_elsewhere_notice_uses_calm_muted_style() {
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let mut row = Row::saved(
+        saved(Path::new("/tmp/fixture")),
+        "Fixture".into(),
+        "fixture".into(),
+    );
+    row.elsewhere = true;
+
+    let (text, style) = app
+        .resume_notice(&row, 1)
+        .expect("elsewhere row reports notice");
+    assert_eq!(text, "Open in another window. Continue it there.");
+    let theme = cosmic::Theme::dark();
+    assert_eq!(
+        style(&theme).color,
+        crate::design::muted_text(&theme).color,
+        "continue-elsewhere notice should match its muted badge instead of warning yellow"
+    );
+}
+
+#[test]
+fn resume_empty_offers_clickable_button_for_chats_in_other_reaches() {
+    use crate::app::chat_ui::test_support::{button_bounds, centre, click, laid_out};
+    use iced::advanced::{Layout, mouse};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let worktree = PathBuf::from("/tmp/project-worktree");
+    let project = PathBuf::from("/tmp/project");
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Worktree,
+        project: "shop".into(),
+        roots: vec![project],
+        worktree: Some(WorktreeScope {
+            label: "feat-a".into(),
+            roots: vec![worktree],
+            nested: Vec::new(),
+        }),
+        ..Scope::default()
+    });
+    app.resume_ui.rows.push(Row::saved(
+        saved(Path::new("/tmp/other")),
+        "Other chat".into(),
+        "other".into(),
+    ));
+    app.resume_ui.counts = [0; Reach::ALL.len()];
+    app.resume_ui.counts[Reach::Everywhere.index()] = 3;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 320.0));
+    let mut empty = app.resume_empty();
+    let (mut tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let button = button_bounds(&accessible, "Show 3 chats in other projects")
+        .expect("empty state offers a clickable button for another reach");
+    let mut messages = vec![];
+    click(
+        &mut empty,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(button)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ResumeConversation(Action::Reach(
+                Reach::Everywhere
+            ))]
+        ),
+        "clicking the empty-state button switches directly to that reach: {messages:?}"
+    );
+    drop(empty);
+
+    // Reach::Unsent uses natural phrasing ("Show N unsent chat(s)") rather than "in Unsent".
+    let mut unsent_row = Row::saved(
+        saved(Path::new("/tmp/unsent")),
+        "Unsent chat".into(),
+        "unsent".into(),
+    );
+    let draft = crate::model::KeptChatDraft {
+        text: "Draft".into(),
+        ..Default::default()
+    };
+    unsent_row.unsent = unsent::Unsent::of(&[&draft], false, Vec::new()).map(Box::new);
+    app.resume_ui.rows.push(unsent_row);
+    app.resume_ui.counts = [0; Reach::ALL.len()];
+    app.resume_ui.counts[Reach::Unsent.index()] = 1;
+    let mut empty = app.resume_empty();
+    let (tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Show 1 unsent chat").is_some(),
+        "singular unsent reach phrasing"
+    );
+    drop(empty);
+    app.resume_ui.counts[Reach::Unsent.index()] = 2;
+    let mut empty = app.resume_empty();
+    let (tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Show 2 unsent chats").is_some(),
+        "plural unsent reach phrasing"
+    );
 }

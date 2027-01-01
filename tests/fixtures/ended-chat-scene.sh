@@ -46,6 +46,31 @@
 # (scripts/mobile-pair-fixture) to go on from. With `end-again` it only ends
 # the agents that run now, their daemon staying.
 #
+# With `paused` it reads a long chat after the service stopped its idle agent,
+# which takes six minutes: start the session with --limit 1300. Shots:
+#
+#   paused          far back, where the reader was as the agent was stopped
+#   paused-on       after scrolling further back
+#   paused-start    after pressing Home
+#   paused-found    after opening the first message Find has for "Step 300:"
+#   paused-later    a little after the start, where Find was left
+#   paused-resumed  the same, after a message from elsewhere started the agent
+#   paused-end      another chat, stopped at its end: its last message is only
+#                   in what the agent said, and not in the provider's file
+#   paused-end-up   after scrolling back in it
+#   paused-end-down after scrolling down to its end again
+#
+# With `antigravity` a long Antigravity chat is ended the first way, in a
+# session started with --acp, and nothing is sent. Each window is opened as an
+# update opens it, which takes up the agents that run and starts none. Shots:
+#
+#   agy          the chat, its agent gone, with nothing pressed
+#   agy-back     after scrolling back
+#   agy-start    after pressing Home
+#   agy-unread   opened again while its saved conversation can't be opened
+#   agy-retried  after pressing Retry once it can
+#   agy-gone     opened again with the saved conversation deleted
+#
 # What the window showed goes to logs/ended-SIDE.txt in the task.
 set -euo pipefail
 trap 'echo "ended-chat-scene: line $LINENO failed" >&2' ERR
@@ -58,6 +83,7 @@ fx=$CAGENTS_EVIDENCE_TASK/fixture
 require_fixture_home CLAUDE_CONFIG_DIR "$fx/home/.claude"
 frames=$fx/home/.claude/fixture-frames.jsonl
 project=$fx/home/project
+history=$fx/home/.claude/fixture-long-history
 said=$CAGENTS_EVIDENCE_TASK/logs/ended-${SIDE:-side}.txt
 : >"$said"
 
@@ -144,13 +170,101 @@ if [ "${1:-}" = end-again ]; then
     exit
 fi
 
+# agent_runs: whether a provider of the fixture runs.
+agent_runs() {
+    python3 -I - "$fx/home" <<'PY'
+import os, sys
+home = f"HOME={sys.argv[1]}".encode()
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    try:
+        environ = open(f"/proc/{pid}/environ", "rb").read().split(b"\0")
+        command = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+    except OSError:
+        continue
+    if home in environ and b"--input-format" in command:
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+if [ "${1:-}" = paused ]; then
+    # check_steps [LIVE]: what the agent says, and what it says that its
+    # provider doesn't save. A provider is stopped once what it wrote to its
+    # prompt cache expired.
+    check_steps() {
+        jq -cn --arg live "${1:-}" '{type:"stream_event",uuid:"paused-start-@TURN@",event:{type:"message_start",message:{id:"paused-say-@TURN@",role:"assistant",usage:{input_tokens:7,cache_creation_input_tokens:4000,cache_creation:{ephemeral_5m_input_tokens:4000}}}}},
+            {type:"assistant",uuid:"paused-say-@TURN@",message:{id:"paused-say-@TURN@",role:"assistant",content:[{type:"text",text:"Every step is checked."}]}},
+            (if $live == "" then empty else {_live:true,type:"assistant",uuid:"paused-live-@TURN@",message:{id:"paused-live-@TURN@",role:"assistant",content:[{type:"text",text:$live}]}} end),
+            {type:"result",uuid:"paused-end-@TURN@",subtype:"success",is_error:false},{_end:true}' >"$frames"
+    }
+    # start_steps TITLE NAME: starts an agent in a channel of its own.
+    start_steps() {
+        local channel
+        channel=$(evidence cli --json channel spawn --repository "$project" --title "$1" |
+            jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
+        evidence cli --json agent spawn --provider claude --model haiku --surface chat \
+            --repository "$project" --channel "$channel" --name "$2" \
+            --prompt 'Check every step' | jq -r 'first(.. | objects | (.session_id // .id) | strings)'
+        sleep 10
+    }
+    echo '600 300' >"$history"
+    evidence cli project open "$project" >/dev/null
+    check_steps 'This last message is not in the saved file.'
+    start_steps 'Repeat the steps' repeats >/dev/null
+    check_steps
+    agent=$(start_steps 'Check the steps' steps)
+    rm -f "$history"
+    press 'Open channel Check the steps'
+    sleep 3
+    back() { evidence drive scroll --at "${CHAT_AT:-900,450}" v --settle 3 -- "$1" >/dev/null; }
+    back -120
+    agent_runs || { echo 'no agent runs' >&2; exit 1; }
+    until ! agent_runs; do
+        [ "$SECONDS" -lt 700 ] || { echo 'the agent was not stopped' >&2; exit 1; }
+        sleep 5
+    done
+    sleep 3
+    shot paused
+    for _ in 1 2 3 4; do back -60; done
+    shot paused-on
+    evidence drive key Home --settle 5 >/dev/null
+    shot paused-start
+    evidence drive key ctrl+f >/dev/null
+    evidence drive type 'Step 300:' >/dev/null
+    sleep 3
+    evidence drive key Return --settle 3 >/dev/null
+    shot paused-found
+    evidence drive key Escape >/dev/null
+    back 40
+    shot paused-later
+    ! agent_runs || { echo 'reading started the agent' >&2; exit 1; }
+    evidence cli agent send "$agent" 'Check them once more' >>"$said" 2>&1
+    sleep 12
+    agent_runs || { echo 'the agent did not start again' >&2; exit 1; }
+    shot paused-resumed
+    press 'Open channel Repeat the steps'
+    sleep 3
+    shot paused-end
+    # Far past the messages that its agent left.
+    for _ in $(seq 8); do back -60; done
+    shot paused-end-up
+    for _ in $(seq 10); do back 60; done
+    shot paused-end-down
+    exit
+fi
+
+provider=(claude --model haiku) prompt='Tidy the documentation'
+if [ "${1:-}" = antigravity ]; then
+    provider=(agy) prompt='Take the long way round'
+    echo 150 >"$fx/acp/agy/long-steps"
+fi
 reply 'The documentation is tidy. Two pages had old links, and both are fixed.'
 evidence cli project open "$project" >/dev/null
 channel=$(evidence cli --json channel spawn --repository "$project" --title 'Tidy the docs' |
     jq -r 'first(.. | objects | (.channel_id // .id) | strings)')
-evidence cli agent spawn --provider claude --model haiku --surface chat \
+evidence cli agent spawn --provider "${provider[@]}" --surface chat \
     --repository "$project" --channel "$channel" --name docs \
-    --prompt 'Tidy the documentation' >/dev/null
+    --prompt "$prompt" >/dev/null
 sleep 6
 press 'Open channel Tidy the docs'
 
@@ -180,14 +294,73 @@ if [ "${1:-}" = abort ]; then
     exit
 fi
 
+# leave: closes the window, and ends the daemon and what it runs.
+leave() {
+    # The window first: native-evidence takes one that is killed for a failure.
+    evidence nested niri msg action close-window >/dev/null
+    # That the first window exited is still noted once another is open.
+    if [ -n "${opened:-}" ]; then
+        timeout 60 tail --pid="$opened" -f /dev/null
+    else
+        timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
+    fi
+    end_agent all
+    sleep 1
+}
+# come_back [OPTION]: opens the window again with that option, and the chat in
+# it.
+come_back() {
+    nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch "$@" \
+        </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
+    opened=$!
+    evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
+    sleep 8
+    press 'Open channel Tidy the docs' || :
+}
+
+if [ "${1:-}" = antigravity ]; then
+    # Its rounds take 0.15 seconds each.
+    evidence drive wait 'Finished 150 rounds' --timeout 120 >/dev/null || sleep 20
+fi
 # An agent whose process is gone is not one the next daemon takes up.
 end_agent agents
 sleep 4
-# The window first: native-evidence takes one that is killed for a failure.
-evidence nested niri msg action close-window >/dev/null
-timeout 60 bash -c 'until [ -f "$1" ]; do sleep 0.2; done' - "$CAGENTS_EVIDENCE_TASK/session/app-exited"
-end_agent all
-sleep 1
+leave
+if [ "${1:-}" = antigravity ]; then
+    saved=$fx/home/.gemini/antigravity-cli/conversations
+    # read_again: opens the window and the chat again, with no agent to answer
+    # for what it said.
+    read_again() {
+        evidence cli daemon start >>"$said" 2>&1
+        come_back --restore-existing-only
+    }
+    loads() { grep -c '"method":"session/load"' "$fx/acp/agy/frames.log" || :; }
+    loaded=$(loads)
+    read_again
+    sleep 40
+    shot agy
+    evidence drive scroll --at "${CHAT_AT:-900,450}" v --settle 3 -- -120 >/dev/null
+    shot agy-back
+    evidence drive key Home --settle 5 >/dev/null
+    shot agy-start
+    leave
+    chmod 000 "$saved"
+    read_again
+    sleep 40
+    shot agy-unread
+    chmod 700 "$saved"
+    # Before, there is nothing to press.
+    press Retry || :
+    sleep 3
+    shot agy-retried
+    leave
+    mv "$saved" "$saved-deleted"
+    read_again
+    sleep 40
+    shot agy-gone
+    [ "$(loads)" = "$loaded" ] || { echo 'reading started the agent' >&2; exit 1; }
+    exit
+fi
 if [ "${1:-}" = forgotten ] || [ "${1:-}" = unmatched ]; then
     python3 -I - "$fx/data" "$1" "${2:-}" <<'PYTHON'
 import json, pathlib, sqlite3, sys
@@ -227,11 +400,7 @@ if [ "${2:-}" = running ] || [ "${2:-}" = ends ]; then
     running=$!
     trap 'kill "$running" 2>/dev/null || :' EXIT
 fi
-nohup "$CAGENTS_EVIDENCE_TOOL" --task "$CAGENTS_EVIDENCE_TASK" relaunch \
-    </dev/null >"$CAGENTS_EVIDENCE_TASK/logs/ended-relaunch-${SIDE:-side}.log" 2>&1 &
-evidence drive wait 'Tidy the docs' --timeout 90 >/dev/null
-sleep 8
-press 'Open channel Tidy the docs' || :
+come_back
 # A window says nothing of a chat it can't reach while its attempts go on.
 sleep 40
 if [ "${2:-}" = paired ]; then

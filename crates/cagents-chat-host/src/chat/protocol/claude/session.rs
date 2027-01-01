@@ -356,24 +356,52 @@ impl Claude {
         }
         self.control(request)
     }
+    pub(super) fn mark_context_usage_stale(&mut self) {
+        self.context_usage_stale = true;
+        self.context_usage_retry_at = None;
+        self.context_usage_retries = 0;
+    }
+
+    pub(super) fn clear_context_usage_retry(&mut self) {
+        self.context_usage_retry_at = None;
+        self.context_usage_retries = 0;
+    }
+
+    pub(super) fn schedule_context_usage_retry(&mut self) {
+        if self.usage.context_budget() > 0 {
+            self.clear_context_usage_retry();
+            return;
+        }
+        if let Some(&delay) =
+            CONTEXT_USAGE_RETRY_DELAYS.get(usize::from(self.context_usage_retries))
+        {
+            self.context_usage_retries += 1;
+            self.context_usage_retry_at = Some(Instant::now() + delay);
+        } else {
+            self.context_usage_retry_at = None;
+        }
+    }
+
     pub(super) fn observe_context_model(&mut self, model: &str, step: &mut Step) {
         if model.is_empty() || model == "<synthetic>" {
             return;
         }
         let model = self.resolved.get(model).map_or(model, String::as_str);
         let previous = self.context_model.as_deref().or(self.running.as_deref());
-        if previous.map_or(
+        let invalidated = previous.map_or(
             self.usage.context_limit != 0 || self.usage.compact_limit.is_some(),
             |previous| previous != model,
-        ) {
-            self.context_usage_stale = true;
+        );
+        let new_model = (self.context_model.as_deref() != Some(model)).then(|| model.to_owned());
+        if invalidated {
+            self.mark_context_usage_stale();
             self.context_result_window = None;
             self.usage.context_limit = 0;
             self.usage.compact_limit = None;
             step.events.push(Event::ContextBudgetInvalidated);
         }
-        if self.context_model.as_deref() != Some(model) {
-            self.context_model = Some(model.to_owned());
+        if let Some(model) = new_model {
+            self.context_model = Some(model);
         }
     }
 
@@ -420,6 +448,9 @@ impl Claude {
             }
             // A CLI that does not say leaves the window it reports.
             None => self.usage.context_limit = window,
+        }
+        if self.usage.context_budget() > 0 {
+            self.clear_context_usage_retry();
         }
     }
 
@@ -2079,12 +2110,10 @@ impl Claude {
             });
         // Claude may have stopped answering, which is when a Stop matters
         // most. Each turn has at most two.
-        let spares = request["spare_background_tasks"] == true;
         let mut step = self.write_control(request)?;
         let stop = string(&step.writes[0], "request_id").to_owned();
-        if spares {
-            step.writes.extend(self.stop_moved_commands());
-        }
+        // Without the flag too, an interrupt ends agents but no commands.
+        step.writes.extend(self.stop_moved_commands());
         if by.holds_queue() {
             let withdrawn = self.hold_queue()?;
             step.writes.splice(0..0, withdrawn);

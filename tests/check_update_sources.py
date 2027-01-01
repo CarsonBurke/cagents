@@ -74,6 +74,20 @@ class UpdateSourceDecisions(unittest.TestCase):
         self.assertIn("129.json is unused", found[0])
         self.assertIn("174.json is unused", found[1])
 
+    def test_published_334_is_qualified_and_retired_333_is_rejected(self):
+        root = self.tree(335, [332, 334], [333], [128, 332, 334, 335], [332, 333, 334, 335])
+        self.assertEqual(checker.problems(root), [])
+        sources = (root / checker.SOURCES).read_text()
+        self.assertEqual(
+            checker.published_problems(sources, 335, [("v0.2.25", 332), ("v0.2.26", 334)]),
+            [],
+        )
+        (problem,) = checker.published_problems(sources, 335, [("v0.2.26", 333)])
+        self.assertIn("333, which is retired", problem)
+        (root / checker.RECORDINGS / "333.json").write_text("{}\n")
+        (problem,) = checker.problems(root)
+        self.assertIn("333.json is unused", problem)
+
     def test_a_pinned_current_or_newer_protocol_fails(self):
         (problem,) = checker.problems(self.tree(175, [156, 175], [], [156, 175]))
         self.assertIn("pinned source protocol 175 is not older", problem)

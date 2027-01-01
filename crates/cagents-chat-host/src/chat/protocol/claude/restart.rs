@@ -825,6 +825,8 @@ impl Claude {
                 capabilities_dirty,
                 autonomous_turn,
                 turn_error_items,
+                context_usage_retry_at,
+                context_usage_retries,
             ],
         );
     }

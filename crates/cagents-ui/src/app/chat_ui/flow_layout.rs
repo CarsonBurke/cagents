@@ -1841,7 +1841,7 @@ pub(super) fn paint(
         (design::selection_wash(theme), iced::Border::default()),
     );
     for (ranges, (color, border)) in found.into_iter().chain([selected]) {
-        let ranges = super::selectable_prose::whole_formulas(ranges, &formulas);
+        let ranges = super::math::whole(ranges, &formulas);
         visit_range_bounds(projection, &ranges, |bounds| {
             renderer.fill_quad(
                 iced::advanced::renderer::Quad {
@@ -1912,16 +1912,17 @@ pub(super) fn paint(
         });
     }
     if let Some(inlines) = inlines {
-        super::selectable_prose::draw_formulas(
+        super::math::draw_all(
             renderer,
             &projection.buffer,
             spans,
-            inlines,
+            &inlines.formulas,
             translation,
             room,
             size,
             defaults.text_color,
             *viewport,
+            defaults.scale_factor,
         );
     }
     renderer.fill_raw(graphics_text::Raw {

@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import dev.cagents.mobile.client.AttentionInbox
 import dev.cagents.mobile.client.atWork
 import dev.cagents.mobile.client.inBackground
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.client.standingText
 import dev.cagents.mobile.protocol.Activity
@@ -68,7 +69,8 @@ internal fun SessionRow(
     val name = sessionName(session)
     val context = LocalContext.current
     val ahead = LocalClockAhead.current
-    val problem = remember(session, context, now, ahead) { problemText(session, localClock(context, now + ahead)) }
+    val clock = remember(context, now, ahead) { localClock(context, now + ahead) }
+    val problem = remember(session, clock) { problemText(session, clock) }
     val failure = problem?.takeIf { !waiting && !session.atWork }
     val provider = name.besideIt(session.providerLabel)
     val detail = listOfNotNull(
@@ -76,6 +78,7 @@ internal fun SessionRow(
             waiting -> askText(session)
             failure != null -> failure
             session.exited -> null
+            session.standing == AgentStanding.Limited -> limitHeadline(session, clock) ?: stateText(session)
             else -> standingText(session.standing, session.background)
         },
         provider?.takeIf { showProvider },
@@ -136,8 +139,17 @@ internal fun SessionRow(
             }
             detail?.let {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (failure != null) {
-                        Icon(if (session.limit != null) DesktopMark.UsageLimit else Icons.Outlined.ErrorOutline, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                    if (failure != null && session.standing != AgentStanding.Limited) {
+                        Icon(
+                            when {
+                                session.limit?.goesOn == true -> DesktopMark.UsageWait
+                                session.limit != null -> DesktopMark.UsageLimit
+                                else -> Icons.Outlined.ErrorOutline
+                            },
+                            null,
+                            Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                         Spacer(Modifier.width(4.dp))
                     }
                     Text(
@@ -176,7 +188,10 @@ private fun StateMark(session: Session) {
             session.exited -> Box(Modifier.size(10.dp).border(1.5.dp, MaterialTheme.colorScheme.outline, CircleShape))
             inBackground(session.activity, session.standing, session.background) ->
                 Icon(DesktopMark.Background, null, Modifier.size(18.dp), tint = status.working)
-            session.standing == AgentStanding.Limited -> ActivityMark(Activity.Idle, exited = false)
+            session.standing == AgentStanding.Limited && session.limit?.goesOn == true ->
+                Icon(DesktopMark.UsageWait, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            session.standing == AgentStanding.Limited ->
+                Icon(DesktopMark.UsageLimit, null, Modifier.size(18.dp), tint = status.attention)
             else -> ActivityMark(session.activity, exited = false)
         }
     }
