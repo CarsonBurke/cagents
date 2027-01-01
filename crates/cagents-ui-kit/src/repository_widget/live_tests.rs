@@ -2682,13 +2682,12 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         choice: CommittedChoice::LastCommit,
     });
     settle(&mut runtime, task).await;
-    assert_eq!(
-        runtime.diff_basis,
-        DiffBasis::CommitToParent {
-            oid: two.clone(),
-            parent: Some(base.clone()),
-        }
-    );
+    let second = DiffBasis::CommitToParent {
+        oid: two.clone(),
+        parent: Some(base.clone()),
+    };
+    assert_eq!(runtime.diff_basis, second);
+    assert_eq!(runtime.opened_commit_label(), None, "it is the last one");
 
     let three = commit(root, "three\n");
     let task = runtime.refresh_visible(card);
@@ -2746,7 +2745,17 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         "Branch follows HEAD from the same base"
     );
 
-    // A commit opened from History is the one meant.
+    // An older commit opened beside the file's open buffer is the one meant.
+    let task = runtime.update(RepositoryAction::ApplyDiffBasis {
+        card,
+        basis: second.clone(),
+    });
+    settle(&mut runtime, task).await;
+    let task = runtime.refresh_visible(card);
+    settle(&mut runtime, task).await;
+    assert_eq!(runtime.diff_basis, second, "not taken for Last commit");
+
+    // So is one opened from History in the buffer's place.
     let opened = DiffBasis::CommitToParent {
         oid: five,
         parent: Some(base),
@@ -2758,10 +2767,19 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
         basis: opened.clone(),
     });
     settle(&mut runtime, task).await;
+    assert_eq!(runtime.opened_commit_label(), None, "`HEAD` is at it");
     commit(root, "six\n");
     let task = runtime.refresh_visible(card);
     settle(&mut runtime, task).await;
     assert_eq!(runtime.diff_basis, opened, "an opened commit stays put");
+    let DiffBasis::CommitToParent { oid, .. } = &opened else {
+        unreachable!()
+    };
+    assert_eq!(
+        runtime.opened_commit_label(),
+        Some(format!("Commit {}", oid.short())),
+        "and is no longer the last one"
+    );
 }
 
 /// The file an agent goes on working on while its change is read: line 120 of

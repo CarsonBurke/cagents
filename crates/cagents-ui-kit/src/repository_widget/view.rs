@@ -3669,9 +3669,13 @@ fn chosen_basis(runtime: &RepositoryRuntime) -> Option<BasisChoice> {
 
 /// What a diff compares its file against, as the header's own choice. It
 /// lists what can be chosen now; the choice on screen stays listed while it
-/// can't be, as during a save.
+/// can't be, as during a save. An older commit or a stash the file was opened
+/// from is listed by its own name while it is on screen.
 fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, RepositoryAction> {
-    let chosen = chosen_basis(runtime);
+    let opened = (runtime.basis_resolution.is_none())
+        .then(|| runtime.opened_commit_label())
+        .flatten();
+    let chosen = chosen_basis(runtime).filter(|_| opened.is_none());
     let scopes = [
         (
             BasisChoice::Unstaged,
@@ -3706,8 +3710,8 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
             },
         ),
     ];
-    let mut names = Vec::with_capacity(scopes.len());
-    let mut actions = Vec::with_capacity(scopes.len());
+    let mut names: Vec<Cow<'static, str>> = Vec::with_capacity(scopes.len() + 1);
+    let mut actions = Vec::with_capacity(scopes.len() + 1);
     let mut selected = None;
     for (scope, available, action) in scopes {
         let current = chosen == Some(scope);
@@ -3716,13 +3720,21 @@ fn diff_scope(card: CardId, runtime: &RepositoryRuntime) -> Element<'_, Reposito
         } else if !available {
             continue;
         }
-        names.push(match scope {
+        names.push(Cow::Borrowed(match scope {
             BasisChoice::Unstaged => "Unstaged",
             BasisChoice::Staged => "Staged",
             BasisChoice::Committed(CommittedChoice::Branch) => "Branch",
             BasisChoice::Committed(CommittedChoice::LastCommit) => "Last commit",
-        });
+        }));
         actions.push(action);
+    }
+    if let Some(opened) = opened {
+        selected = Some(names.len());
+        names.push(opened.into());
+        actions.push(RepositoryAction::ApplyDiffBasis {
+            card,
+            basis: runtime.diff_basis.clone(),
+        });
     }
     crate::interaction::tooltip(
         crate::ui_controls::select::select(names, selected, move |index| actions[index].clone())
@@ -3825,11 +3837,8 @@ fn diff_counts(runtime: &RepositoryRuntime) -> Option<Element<'_, RepositoryActi
                     ..
                 },
                 _,
-            )) => format!(
-                "{}: {old_label} → {new_label}",
-                basis_label(&runtime.diff_basis)
-            ),
-            _ => basis_label(&runtime.diff_basis),
+            )) => format!("{}: {old_label} → {new_label}", runtime.comparison_label()),
+            _ => runtime.comparison_label(),
         },
     ))
 }

@@ -152,6 +152,8 @@ impl RepositoryRuntime {
             committed_selection: None,
             diff_mode: DiffMode::Inline,
             diff_basis: DiffBasis::IndexToWorktree,
+            last_commit: None,
+            stash_commits: Vec::new(),
             basis_resolution: None,
             auto_save: true,
             auto_close: true,
@@ -1619,6 +1621,43 @@ impl RepositoryRuntime {
             unchecked,
         });
         Some(task)
+    }
+
+    /// Records that `oid` is where Git keeps a stash, not a commit anyone
+    /// made, so the pane says that what it compares there is from a stash.
+    pub fn note_stash(&mut self, oid: Oid) {
+        if !self.stash_commits.contains(&oid) {
+            self.stash_commits.push(oid);
+        }
+    }
+
+    /// Whether the comparison on screen is of a stash's file.
+    pub(super) fn shows_stash(&self) -> bool {
+        matches!(&self.diff_basis, DiffBasis::CommitToParent { oid, .. }
+            if self.stash_commits.contains(oid))
+    }
+
+    /// The comparison on screen, in words.
+    pub(super) fn comparison_label(&self) -> String {
+        if self.shows_stash() {
+            "Stash".into()
+        } else {
+            basis_label(&self.diff_basis)
+        }
+    }
+
+    /// What the header calls the commit on screen, unless it is the last one,
+    /// which is a choice there by that name.
+    pub fn opened_commit_label(&self) -> Option<String> {
+        let DiffBasis::CommitToParent { oid, .. } = &self.diff_basis else {
+            return None;
+        };
+        if self.shows_stash() {
+            return Some("Stash".into());
+        }
+        let last = self.last_commit.as_ref() == Some(&self.diff_basis)
+            || matches!(&self.list_head, Some(Some(head)) if head == oid.as_str());
+        (!last).then(|| format!("Commit {}", oid.short()))
     }
 
     /// The commit that `basis` is of, or that the change on screen was in

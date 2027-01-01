@@ -2309,6 +2309,8 @@ impl RepositoryRuntime {
                 match result {
                     Ok(ResolvedBasis::Ready(basis)) => {
                         self.basis_resolution = None;
+                        self.last_commit =
+                            (choice == CommittedChoice::LastCommit).then(|| basis.clone());
                         return cosmic::task::message(RepositoryAction::ApplyDiffBasis {
                             card: identity.card,
                             basis,
@@ -2383,6 +2385,9 @@ impl RepositoryRuntime {
                 // read, and the reader on their line.
                 let follows = self.hand_over_rows(&basis);
                 self.diffs.retain(|(candidate, _)| *candidate != previous);
+                if self.last_commit.as_ref() == Some(&previous) {
+                    self.last_commit = Some(basis.clone());
+                }
                 self.diff_basis = basis;
                 self.review_line_anchor = None;
                 if !follows {
@@ -2401,6 +2406,9 @@ impl RepositoryRuntime {
                 self.basis_resolution = None;
                 self.followed = None;
                 self.departed = None;
+                if self.last_commit.as_ref() != Some(&basis) {
+                    self.last_commit = None;
+                }
                 self.set_source_surface(SourceSurface::Diff);
                 self.diff_basis = basis;
                 self.review_line_anchor = None;

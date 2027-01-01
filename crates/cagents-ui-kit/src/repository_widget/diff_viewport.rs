@@ -324,8 +324,13 @@ impl RepositoryRuntime {
                 .find_committed_change(card, old_path)
                 .unwrap_or_else(Task::none);
         }
+        // A commit opened beside the file's open buffer is no selection of its
+        // own, and is still the one meant.
+        let opened_by_name = opened_directly
+            || (matches!(previous, DiffBasis::CommitToParent { .. })
+                && self.last_commit.as_ref() != Some(&previous));
         if named == head
-            || opened_directly
+            || opened_by_name
             || self.head_refresh.as_ref().is_some_and(|attempt| {
                 attempt.head == head && (attempt.running || attempt.basis == previous)
             })

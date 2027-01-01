@@ -3781,6 +3781,11 @@ pub struct RepositoryRuntime {
     diff_mode: DiffMode,
     committed_selection: Option<(DiffBasis, Option<PathBuf>)>,
     diff_basis: DiffBasis,
+    /// What Last commit, chosen in the header, compared when it was last
+    /// named. It follows `HEAD`, where a commit opened from a list does not.
+    last_commit: Option<DiffBasis>,
+    /// The commits Git keeps stashes in that files were opened from here.
+    stash_commits: Vec<Oid>,
     /// The committed comparison being resolved, or the reason one could not
     /// be, while that is the whole story of the diff surface.
     basis_resolution: Option<BasisResolution>,

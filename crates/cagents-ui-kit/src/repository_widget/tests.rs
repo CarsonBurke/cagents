@@ -16135,6 +16135,7 @@ fn a_committed_comparison_is_named_again_once_per_head() {
         parent: Some(fixture_oid(2)),
     };
     runtime.diff_basis = shown.clone();
+    runtime.last_commit = Some(shown.clone());
     runtime.list_head = Some(Some(fixture_oid(3).as_str().into()));
     let unchanged = |runtime: &mut RepositoryRuntime| {
         let identity = list_identity(runtime, card);
@@ -17565,6 +17566,62 @@ fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
             assert_eq!(at(name).y >= line, lines == 2, "{name} at {width}");
         }
     }
+}
+
+/// The header says which commit a file is compared in, and offers Last commit
+/// beside an older one. A stash's file is said to be from a stash: its commit
+/// is one nobody made.
+#[test]
+fn the_diff_header_names_the_commit_it_compares() {
+    use cosmic::iced::Size;
+    use cosmic::iced::advanced::{Layout, layout, mouse, widget::Tree};
+    let card = CardId::new();
+    let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
+    runtime.source_surface = SourceSurface::Diff;
+    let oid = fixture_oid(5);
+    runtime.diff_basis = DiffBasis::CommitToParent {
+        oid: oid.clone(),
+        parent: Some(fixture_oid(4)),
+    };
+    let compares = |runtime: &RepositoryRuntime| {
+        let mut header = diff_chrome(card, runtime, staging_review(card));
+        let renderer = headless_renderer();
+        let mut tree = Tree::new(header.as_widget());
+        let node = header.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1200.0, 400.0)),
+        );
+        let nodes =
+            header
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|node| node.node().label() == Some("Compare"))
+            .and_then(|node| node.node().value().map(str::to_owned))
+            .expect("the comparison is a control of the header")
+    };
+    let older = format!("Commit {}", oid.short());
+    assert_eq!(
+        compares(&runtime),
+        older,
+        "no list has said where `HEAD` is"
+    );
+    runtime.list_head = Some(Some(fixture_oid(6).as_str().into()));
+    assert_eq!(compares(&runtime), older);
+    assert!(runtime.can_select_committed_basis(CommittedChoice::LastCommit));
+    runtime.basis_resolution = Some(BasisResolution::Resolving(CommittedChoice::LastCommit));
+    assert_eq!(compares(&runtime), "Last commit");
+    runtime.basis_resolution = None;
+    runtime.list_head = Some(Some(oid.as_str().into()));
+    assert_eq!(compares(&runtime), "Last commit");
+    runtime.list_head = Some(Some(fixture_oid(6).as_str().into()));
+    runtime.note_stash(oid);
+    assert_eq!(compares(&runtime), "Stash");
+    assert_eq!(runtime.comparison_label(), "Stash");
 }
 
 /// The controls keep their places while a comparison is read, and as a file

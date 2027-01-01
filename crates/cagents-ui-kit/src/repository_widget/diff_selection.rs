@@ -683,6 +683,9 @@ impl RepositoryRuntime {
             DiffBasis::MergeBaseToHead { base_ref, .. } => {
                 format!("this branch compared with {}", base_ref.short_name())
             }
+            DiffBasis::CommitToParent { oid, .. } if self.shows_stash() => {
+                format!("commit {} of a stash", oid.short())
+            }
             DiffBasis::CommitToParent { oid, .. } => format!("commit {}", oid.short()),
             DiffBasis::PullRequest { number, .. } => format!("pull request #{number}"),
             DiffBasis::PullRequestSince { number, viewed, .. } => {
