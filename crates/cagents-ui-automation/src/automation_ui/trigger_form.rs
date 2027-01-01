@@ -137,10 +137,15 @@ impl TriggerForm {
                      id: widget::Id,
                      edit: fn(String) -> TriggerEdit|
          -> Element<'_, Action> {
+            // A command may be a script, which pasting keeps the lines of.
+            let script = id == command_id();
             let mut typed = inputs::text(placeholder, value.to_owned())
                 .name(name)
                 .id(id)
                 .on_input_maybe((!busy).then_some(move |value| Action::TriggerForm(edit(value))));
+            if script {
+                typed = typed.keeps_lines();
+            }
             if !busy {
                 typed = typed.on_submit(move |_| Action::AddTrigger { revision });
             }
