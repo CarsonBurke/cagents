@@ -252,12 +252,12 @@ pub(super) struct State {
     /// Providers the settings turn off: their accounts are neither listed
     /// nor checked, and nothing offers them for new work.
     turned_off: BTreeSet<Provider>,
-    /// How each account drains and when it runs out, read from the usage
-    /// history while an accounts surface is open.
     /// The account cagents would put first for each agent's next chat, by
     /// the latest readings, which the status bar speaks for whether or not
     /// anything shows the forecasts.
     leads: BTreeMap<Provider, AccountId>,
+    /// How each account drains and when it runs out, read from the usage
+    /// history while an accounts surface is open.
     forecasts: Arc<forecast::Forecasts>,
     /// Whether forecasts are being computed.
     forecasting: bool,
@@ -1115,16 +1115,27 @@ impl State {
         &self,
         accounts: impl IntoIterator<Item = &'a AccountState>,
     ) -> Vec<&'a AccountState> {
+        self.by(accounts, Self::short_name)
+    }
+
+    /// `accounts` in the order of `name`, for a list that shows another one
+    /// than [`Self::by_name`] goes by.
+    fn by<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a AccountState>,
+        name: fn(&Self, &AccountState) -> String,
+    ) -> Vec<&'a AccountState> {
         let mut accounts: Vec<_> = accounts.into_iter().collect();
-        accounts.sort_by_cached_key(|account| name_order(&self.short_name(account)));
+        accounts.sort_by_cached_key(|account| name_order(&name(self, account)));
         accounts
     }
 
     /// The accounts that can take a copy of `account`'s saved chats.
     fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
-        self.by_name(
+        self.by(
             self.of(account.account.provider)
                 .filter(|other| other.id != account.id && !other.account.is_brokered()),
+            Self::referred_name,
         )
     }
 
@@ -2802,8 +2813,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether this is the reader acting on the account surfaces, which a
-    /// dialog in front of them must stop. Closing a popup never is.
     /// Whether the action is one the status bar's accounts popup sends, which
     /// goes on while it holds the keyboard as the chrome popup open.
     pub(super) fn sent_by_popover(&self) -> bool {
@@ -2814,6 +2823,7 @@ impl Action {
                 | Self::Dismiss(_)
                 | Self::AccountList(_)
                 | Self::SetDefault(_)
+                | Self::SetAutomatic(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
                 | Self::Install(_)
@@ -2831,6 +2841,8 @@ impl Action {
         )
     }
 
+    /// Whether this is the reader acting on the account surfaces, which a
+    /// dialog in front of them must stop. Closing a popup never is.
     pub(super) fn blocked_while_modal(&self) -> bool {
         matches!(
             self,

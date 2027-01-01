@@ -684,7 +684,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout) -> Element<'a, Message> {
 /// The accounts hidden from new work, folded away until asked for, each with
 /// the way to list it again.
 fn archived_section(state: &State) -> Option<Element<'_, Message>> {
-    let accounts = state.by_name(state.archived());
+    let accounts = state.by(state.archived(), State::display_name);
     if accounts.is_empty() {
         return None;
     }

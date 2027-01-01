@@ -329,7 +329,7 @@ impl State {
         self.scroll_to_highlighted = false;
     }
 
-    fn open(&mut self, len: usize, selected: Option<usize>) {
+    pub(super) fn open(&mut self, len: usize, selected: Option<usize>) {
         if len == 0 {
             return;
         }
@@ -441,8 +441,17 @@ where
         let metrics_changed = !state.measured_at(self.text_size);
         if options_changed || state.selected != self.selected || metrics_changed {
             // An option whose words changed is still the one at its place, as
-            // when a figure in it moves, so an open menu stays open.
+            // when a figure in it moves, so an open menu stays open. Where the
+            // options changed places, the highlight goes with its own.
             let count_changed = state.source.len() != self.options.len();
+            let moved = self.options.iter().enumerate().any(|(index, option)| {
+                state.source.get(index).map(String::as_str) != Some(option.as_ref())
+                    && state.source.iter().any(|was| was == option.as_ref())
+            });
+            let highlight = moved
+                .then(|| state.source.get(state.highlighted?))
+                .flatten()
+                .and_then(|was| self.options.iter().position(|now| now.as_ref() == was));
             if options_changed || metrics_changed {
                 state.source = self
                     .options
@@ -456,8 +465,10 @@ where
             if self.options.is_empty() {
                 state.focused = false;
                 state.close();
-            } else if count_changed {
+            } else if count_changed || (moved && highlight.is_none()) {
                 state.close();
+            } else if moved {
+                state.highlighted = highlight;
             }
         }
     }
@@ -1644,6 +1655,17 @@ mod tests {
         let mut moved = build(&["Home", "Work · 42% left"]);
         tree.diff(moved.as_widget_mut());
         assert!(tree.state.downcast_ref::<State>().is_open);
+        // The highlight follows its option to another place.
+        let mut reordered = build(&["Work · 42% left", "Home"]);
+        tree.diff(reordered.as_widget_mut());
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.is_open);
+        assert_eq!(state.highlighted, Some(1));
+        // One that can't be told from the rest any more isn't guessed at.
+        let mut renamed = build(&["Personal", "Work · 42% left"]);
+        tree.diff(renamed.as_widget_mut());
+        assert!(!tree.state.downcast_ref::<State>().is_open);
+        tree.state.downcast_mut::<State>().open(2, Some(0));
         let mut shorter = build(&["Home"]);
         tree.diff(shorter.as_widget_mut());
         assert!(!tree.state.downcast_ref::<State>().is_open);

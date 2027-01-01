@@ -3,7 +3,7 @@
 //! The bar leads with an accounts icon, then shows one quiet preview (icon,
 //! weekly ring, and figure) for every enabled agent that has an account with
 //! figures, in [`Account::REPORTED`] order: the chat in front's account for
-//! its agent, and for every other agent the account new chats start on, or
+//! its agent, as its composer names it, and for every other agent the account new chats start on, or
 //! where cagents picks that, the one with the most to spare, unless the
 //! reader chose different rows or "Only when low" for that agent. A low main
 //! week says when it resets; any other account in use whose main week is low

@@ -740,6 +740,30 @@ fn the_bar_previews_the_account_with_the_most_to_spare_where_cagents_picks() {
     assert_eq!(named(&app), (vec![first], Vec::new()));
 }
 
+/// Every choice of where new chats start takes effect from the open popup,
+/// which holds the window's input.
+#[test]
+fn the_open_popup_chooses_where_new_chats_start() {
+    let mut app = app();
+    let first = weekly_account(&mut app, Provider::Claude, 1, 0.2, 0.2);
+    weekly_account(&mut app, Provider::Claude, 2, 0.4, 0.1);
+    drop(app.update(Message::AccountUi(Action::Popover(Some(first.clone())))));
+    assert!(app.accounts_popup_is_open());
+    for (action, automatic) in [
+        (Action::SetAutomatic(Provider::Claude), true),
+        (Action::SetDefault(first), false),
+        (Action::SetAutomatic(Provider::Claude), true),
+    ] {
+        let message = Message::AccountUi(action);
+        assert!(app.chrome_popup_answers(&message));
+        drop(app.update(message));
+        assert_eq!(
+            app.account_ui.registry.automatic(Provider::Claude),
+            automatic
+        );
+    }
+}
+
 /// "Running low" and the status bar go by the week of the main models only
 /// (or signed out), never because a shorter limit is next to its end or used
 /// up, and never because a special allowance ran out. Where an account is in
