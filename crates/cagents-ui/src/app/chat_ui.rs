@@ -229,6 +229,7 @@ mod make_default;
 pub use make_default::DefaultPart;
 mod new_chat_scope;
 mod new_defaults;
+mod next_account;
 use new_chat_scope::carry_project_unchosen;
 pub use new_chat_scope::{DeviceWindow, ScopeKind};
 mod opening_name;
@@ -863,10 +864,30 @@ struct AutomaticSend {
     /// The composer revision that was sent; an edit since then sends nothing.
     revision: u64,
     mode: PromptMode,
+    /// The person picked the account, so the chat keeps it.
+    chosen: bool,
+    /// It takes along what waits in the window, not what is in the composer.
+    queue: bool,
     settings: SendSettings,
     cancel: SwitchCancel,
     /// How far the switch had gone when the person cancelled the send.
     cancelled: Option<Cancelled>,
+}
+
+/// What a conversation was to change accounts for; see [`AutomaticSend`].
+#[derive(Clone, Copy)]
+struct MovePurpose {
+    chosen: bool,
+    queue: bool,
+}
+
+impl AutomaticSend {
+    fn purpose(&self) -> MovePurpose {
+        MovePurpose {
+            chosen: self.chosen,
+            queue: self.queue,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -4089,6 +4110,9 @@ struct Followup {
     /// Whether it was sent while its chat's agent was still connecting, which
     /// it goes to once that has.
     until_connected: bool,
+    /// Whether the provider held it until the chat was to move to another
+    /// account. It waited before anything written here.
+    left_provider: bool,
     /// How the transcript draws one that was sent to a chat whose agent had
     /// to come up for it: as said, while nothing else holds it.
     sent: Option<prompt::LocalPrompt>,
@@ -4112,6 +4136,7 @@ impl Followup {
             held_for_update: false,
             resumes_work: false,
             until_connected: false,
+            left_provider: false,
             sent: None,
         }
     }
@@ -4183,6 +4208,9 @@ struct Recall {
     /// The take-back of every waiting message it was asked back with, and
     /// its place among them, where it was.
     batch: Option<BatchMember>,
+    /// Set where the message goes on with the chat to another account: from
+    /// the queue held here, rather than back to the composer.
+    moves: Option<next_account::QueueMove>,
     /// Whether what came of asking was lost, with the connection or with an
     /// answer that never came. The provider may let go of the message yet,
     /// so its text still has a way back, but nobody waits for it: the
@@ -4258,6 +4286,13 @@ impl Recall {
     /// message: in its own words when it gave a reason (`detail`), and
     /// otherwise by whether it still lists the message (`listed`).
     fn refused(&self, label: &str, listed: bool, detail: Option<&str>) -> String {
+        if let Some(moves) = &self.moves {
+            return if listed {
+                moves.stays(1)
+            } else {
+                moves.already_started(label)
+            };
+        }
         let asked = if self.returns {
             "take that message back"
         } else {
@@ -4287,7 +4322,9 @@ impl Recall {
 
     /// What the composer says when nothing was heard of asking.
     fn unanswered(&self, label: &str) -> String {
-        if self.returns {
+        if let Some(moves) = &self.moves {
+            moves.unanswered(label)
+        } else if self.returns {
             format!(
                 "{label} didn't answer, so that message may still be sent. If {label} lets go of it, it comes back here."
             )
@@ -4299,6 +4336,9 @@ impl Recall {
     /// What the composer says when this version of the provider can't let go
     /// of any waiting message, which asking again wouldn't change.
     fn unsupported(&self, label: &str) -> String {
+        if let Some(moves) = &self.moves {
+            return moves.stays(1);
+        }
         let asked = if self.returns {
             "give queued messages back"
         } else {
@@ -4843,6 +4883,9 @@ pub(super) struct Runtime {
     /// The account the reader last moved this draft to, and the model it
     /// showed then, so that the composer can say when that one is replaced.
     moved_with_model: Option<(AccountId, String)>,
+    /// The account picked for this started chat's next message, while the
+    /// chat still runs on another.
+    next_account: Option<next_account::NextAccount>,
     preparation: preparation::State,
     find: Option<String>,
     /// The groups Find matched, in transcript order. Every turn asks whether

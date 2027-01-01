@@ -439,6 +439,7 @@ impl Cagents {
             self.say_in_chat(target.card, why);
             return Task::none();
         }
+        runtime.drop_waiting_message_note();
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
@@ -473,7 +474,7 @@ impl Cagents {
     /// Asks the provider to let go of its queued `message`, whose text comes
     /// back to the composer once it has if `returns`. Asking again for one
     /// whose answer was lost takes the place of having asked before.
-    fn recall_queued(
+    pub(super) fn recall_queued(
         &mut self,
         target: Target,
         message: chat::QueuedMessage,
@@ -505,6 +506,7 @@ impl Cagents {
                 answered,
                 returns,
                 batch,
+                moves: None,
                 doubtful: false,
                 again,
                 asked: Instant::now(),
@@ -1067,13 +1069,16 @@ impl Cagents {
                 } else {
                     None
                 };
+                let picks = self
+                    .chat_runtime(target)
+                    .is_some_and(|runtime| self.can_pick_next_account(runtime));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 runtime.close_footer_menus();
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
-                runtime.account_picker = listed.is_some() && runtime.choosing();
+                runtime.account_picker = listed.is_some() && (runtime.choosing() || picks);
                 runtime.model_picker = None;
                 runtime.close_scope_picker();
                 runtime.permission_picker = false;

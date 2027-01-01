@@ -9001,6 +9001,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         choices: Default::default(),
         held: None,
         rerouted: None,
+        movable: false,
+        leaves: None,
     }
 }
 
@@ -10089,6 +10091,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 choices: Default::default(),
                 held: None,
                 rerouted: None,
+                movable: false,
+                leaves: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
@@ -10159,6 +10163,8 @@ fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
             choices: Default::default(),
             held: None,
             rerouted: None,
+            movable: false,
+            leaves: None,
         };
         let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
         let expected_name =

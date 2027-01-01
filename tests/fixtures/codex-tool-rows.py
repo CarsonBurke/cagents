@@ -33,7 +33,8 @@ account has no name and no plan limits. With
 CODEX_HOME/fixture-rollouts present, starting the thread writes a minimal
 rollout for it under CODEX_HOME/sessions, as Codex keeps one; a peer asked to
 resume a thread it doesn't know adopts it when its own home has that rollout,
-as after an account switch copied it there. Without one the thread was never
+as after an account switch copied it there, and replays the prompts and answers
+recorded in it. Without one the thread was never
 used, and the resume, a read and its goal are refused in Codex's own words. The
 home that played the thread also keeps its last finished turn beside the
 rollout, which the peer that next resumes the thread there replays, as Codex
@@ -442,6 +443,35 @@ def rollout_item(item, cwd):
                 "cwd": item.get("cwd") or cwd, "status": status, "exit_code": item.get("exitCode"),
                 "aggregated_output": item.get("aggregatedOutput") or ""}
     return None
+
+
+def recorded_turns(codex_home, thread):
+    """The finished turns `append_turn` recorded in `thread`'s rollout, oldest
+    first, with their prompts and answers: what a home knows of a thread whose
+    rollout was copied there from another account's."""
+    path = rollout(codex_home, thread)
+    if path is None or path.suffix != ".jsonl":
+        return []
+    turns, turn = [], None
+    for line in path.read_text().splitlines():
+        entry = json.loads(line)
+        payload = entry.get("payload", {})
+        kind = payload.get("type")
+        if kind == "task_started":
+            turn = {"id": payload["turn_id"], "status": "completed", "items": []}
+        elif turn is None:
+            continue
+        elif kind == "message":
+            text = "".join(part.get("text", "") for part in payload["content"])
+            identifier = f"{turn['id']}-{len(turn['items'])}"
+            turn["items"].append(
+                {"id": identifier, "type": "userMessage", "content": [{"type": "text", "text": text}]}
+                if payload["role"] == "user" else
+                {"id": identifier, "type": "agentMessage", "text": text, "phase": None})
+        elif kind == "task_complete":
+            turns.append(turn)
+            turn = None
+    return turns
 
 
 def append_turn(codex_home, thread, turn, prompt):
@@ -1203,7 +1233,8 @@ class Scenario:
                 if saved:
                     self._restore(saved)
                 else:
-                    self.thread, self.latest, self.earlier = thread, None, []
+                    *self.earlier, self.latest = recorded_turns(codex_home, thread) or [None]
+                    self.thread = thread
             nested = thread == self.grandchild and (Path(codex_home) / "fixture-nested-child").is_file()
             if thread not in self._threads() and not nested:
                 # As Codex answers for a thread that never got a message.
