@@ -5070,7 +5070,9 @@ class Hold(Offload):
                     # lease their own.
                     status = lease.wait()
                     if not finished.is_set() and not self.cancelled:
-                        self.say_ended(status)
+                        # Nobody may be left to read it, and the lock goes all the same.
+                        with contextlib.suppress(OSError, ValueError):
+                            self.say_ended(status)
                     try:
                         fcntl.flock(descriptor, fcntl.LOCK_UN)
                     except OSError:
