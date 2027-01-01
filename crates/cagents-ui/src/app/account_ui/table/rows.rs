@@ -1251,7 +1251,7 @@ pub(super) fn account_cell<'a>(
             .width(Length::Fill)
             .into()
         }
-        None => crate::ui_controls::fade_text(row_name.clone()).into(),
+        None => account_name(row_name.clone()).into(),
     };
     let mut marks: Vec<Element<'a, Message>> = Vec::new();
     if renaming.is_none() {
@@ -1823,7 +1823,7 @@ fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, M
     } else {
         format!("{count} saved chats")
     };
-    let choices: Vec<_> = state.copy_targets(account).collect();
+    let choices = state.copy_targets(account);
     let chosen = state.table.confirm_copy_to.as_ref();
     if choices.is_empty() && chosen.is_none() {
         return caption(format!(
@@ -1907,6 +1907,7 @@ pub(super) fn menu<'a>(
         let settled = state.table.confirm_copy_to.as_ref().is_none_or(|chosen| {
             state
                 .copy_targets(account)
+                .iter()
                 .any(|target| target.id == *chosen)
         });
         let mut rows = vec![
