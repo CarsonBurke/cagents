@@ -486,6 +486,8 @@ fn a_muse_lead_has_full_access_only_where_its_process_has_no_sandbox() {
         );
     }
     helper.script.lock().unwrap().sandbox_lifted = Some(true);
+    retained.refresh_retained_state().unwrap();
+    assert_eq!(retained.permission_mode().as_deref(), Some(bypass));
     assert_eq!(ceiling().tier(), Tier::Full);
     let mut script = helper.script.lock().unwrap();
     script.sandbox_lifted = Some(false);
