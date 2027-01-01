@@ -469,7 +469,10 @@ fn forecast(
             };
             let chart = chart_data(&plot, &names, run_out, now_secs);
             // Asked of the plot itself: it leaves out a reading newer than
-            // its last step, so the first one of all is not yet a chart.
+            // its last step, so the first one of all is not yet a chart. Only
+            // an observed sample strictly before the chosen range's start
+            // counts as history further back, so coarser-grid aliasing on a
+            // brand-new reading does not claim "nothing from the last 3 days".
             let longest = ChartRange::longest();
             let charts_further_back = chart.is_none()
                 && range != longest
@@ -479,7 +482,9 @@ fn forecast(
                     longest.seconds(),
                     longest.seconds(),
                 )
-                .has_history();
+                .samples
+                .iter()
+                .any(|(at, sample)| *at < plot.start && matches!(sample, Sample::Observed { .. }));
             let accounts = members.into_iter().map(|(id, _)| id).collect();
             (
                 provider,
@@ -1549,8 +1554,12 @@ mod tests {
             let provider = &forecasts.providers[&Provider::Claude];
             (provider.chart.is_some(), provider.has_history())
         };
-        // The first reading of all, newer than the chart's last step.
+        // The first reading of all, newer than the chart's last step, and a
+        // recent reading (`NOW - 4320`, aligned with the 7-day 42-minute grid
+        // but missed by the 3-day 18-minute grid) must not claim history
+        // further back.
         assert_eq!(read(NOW, NOW), (false, false));
+        assert_eq!(read(NOW - 4_320, NOW - 4_320), (false, false));
         assert_eq!(read(NOW - 2 * DAY, NOW), (true, true));
         // Only the longer range reaches this one, and no range that one.
         assert_eq!(read(NOW - 6 * DAY, NOW - 5 * DAY), (false, true));

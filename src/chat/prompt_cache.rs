@@ -165,22 +165,30 @@ impl Tracker {
 
     /// The conversation reported running `model`, where it says. Another
     /// model keeps a cache of its own, so the request after a switch
-    /// measures nothing about the earlier model's. Only the model is
+    /// measures nothing about the earlier model's, and observations recorded
+    /// under the earlier model do not belong to the new one. Only the model is
     /// compared: OpenAI caches across reasoning efforts, and Claude's
     /// estimate rests on the lifetime it reports, not on measurement.
-    pub fn model(&mut self, model: Option<&str>) {
+    /// Says whether the activity changed.
+    pub fn model(&mut self, model: Option<&str>) -> bool {
         let Some(model) = model else {
             // A provider may briefly not know, as Codex doesn't while a
             // selection waits on its reply. Should a turn's reading beat
             // that reply, it is judged against the earlier model's prompt;
             // calibration allows for one such stray miss.
-            return;
+            return false;
         };
+        let mut changed = false;
         if self.model.as_deref().is_some_and(|known| known != model) {
             self.prompt = None;
             self.measuring = None;
+            if !self.activity.observations.is_empty() {
+                self.activity.observations.clear();
+                changed = true;
+            }
         }
         self.model = Some(model.to_owned());
+        changed
     }
 
     /// The provider reported on the pending request, so it reached the
@@ -394,15 +402,18 @@ mod tests {
         tracker.observe(read(40_000, 39_000), 0);
         // Briefly unknown, then the same model: nothing changed.
         tracker.observe(Evidence::Request, 3 * MINUTE);
-        tracker.model(None);
-        tracker.model(Some("a"));
+        assert!(!tracker.model(None));
+        assert!(!tracker.model(Some("a")));
         tracker.observe(read(41_000, 2_000), 3 * MINUTE);
         assert_eq!(tracker.activity().observations.len(), 1);
+        // Switching models clears observations recorded under the earlier model
+        // and does not measure the next request against the earlier prompt.
         tracker.observe(Evidence::Request, 6 * MINUTE);
-        tracker.model(None);
-        tracker.model(Some("b"));
+        assert!(!tracker.model(None));
+        assert!(tracker.model(Some("b")));
+        assert!(tracker.activity().observations.is_empty());
         tracker.observe(read(42_000, 2_000), 6 * MINUTE);
-        assert_eq!(tracker.activity().observations.len(), 1);
+        assert!(tracker.activity().observations.is_empty());
     }
 
     #[test]

@@ -177,8 +177,50 @@ pub(super) struct SidebarProjectsProps {
     /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,
     /// so dragging the pane's edge rebuilds the list only as a name changes
     /// how it is shortened.
-    names_alike: BTreeSet<ProjectId>,
+    names_alike: NamesAlike,
     projects: ProjectsProp,
+}
+
+#[derive(Debug, Clone)]
+struct NamesAlike(std::sync::Arc<BTreeSet<ProjectId>>);
+
+impl PartialEq for NamesAlike {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for NamesAlike {}
+
+impl NamesAlike {
+    fn empty() -> Self {
+        Self(std::sync::Arc::new(BTreeSet::new()))
+    }
+
+    fn contains(&self, id: &ProjectId) -> bool {
+        self.0.contains(id)
+    }
+
+    fn cached(projects: &SharedRevisioned<Vec<SidebarProject>>, width: f32) -> Self {
+        let shown = names_shown_width(width);
+        let revision = SharedRevisioned::revision(projects);
+        thread_local! {
+            static CACHE: std::cell::RefCell<Option<(u64, usize, std::sync::Arc<BTreeSet<ProjectId>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some((cached_rev, cached_shown, set)) = slot.as_ref()
+                && *cached_rev == revision
+                && *cached_shown == shown
+            {
+                return Self(std::sync::Arc::clone(set));
+            }
+            let set = std::sync::Arc::new(names_alike_at_the_start(projects, width));
+            *slot = Some((revision, shown, std::sync::Arc::clone(&set)));
+            Self(set)
+        })
+    }
 }
 
 impl SidebarProjectsProps {
@@ -206,7 +248,7 @@ impl SidebarProjectsProps {
             other_folders: FastEq(model.other_folders.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
-            names_alike: BTreeSet::new(),
+            names_alike: NamesAlike::empty(),
             projects: ProjectsProp {
                 projects: model.projects.clone(),
                 checkout_status: compact || state.nav.default_worktree_display().shows_checkouts(),
@@ -218,7 +260,7 @@ impl SidebarProjectsProps {
     /// read apart. The rail draws no names.
     fn with_width(mut self, width: f32) -> Self {
         if !self.compact {
-            self.names_alike = names_alike_at_the_start(&self.projects.projects, width);
+            self.names_alike = NamesAlike::cached(&self.projects.projects, width);
         }
         self
     }
@@ -2026,15 +2068,19 @@ fn name_label(
 /// An estimate, since the names are not laid out yet. It errs towards
 /// keeping the end, as names alike at their start differ at it, and a name
 /// that fits is drawn whole either way.
-pub(super) fn names_alike_at_the_start(
-    projects: &[SidebarProject],
-    width: f32,
-) -> BTreeSet<ProjectId> {
+fn names_shown_width(width: f32) -> usize {
     /// What a header draws beside its name, with the stretch that fades.
     const BESIDE: f32 = 104.0;
     /// A character of a name, on average, in the usual interface fonts.
     const CHARACTER: f32 = 7.2;
-    let shown = ((width - BESIDE) / CHARACTER).max(1.0) as usize;
+    ((width - BESIDE) / CHARACTER).max(1.0) as usize
+}
+
+pub(super) fn names_alike_at_the_start(
+    projects: &[SidebarProject],
+    width: f32,
+) -> BTreeSet<ProjectId> {
+    let shown = names_shown_width(width);
     let mut names: Vec<_> = projects
         .iter()
         .filter(|project| project.name.chars().nth(shown).is_some())
@@ -3002,7 +3048,7 @@ impl MemberViews<'_> {
         let (content, deletion) = match member {
             Member::Channel(at) => {
                 let channel = &project.channels[at];
-                let content = channel_view(
+                let content = retained_channel_view(
                     project,
                     channel,
                     nav.channel_listing(channel),
@@ -3010,7 +3056,7 @@ impl MemberViews<'_> {
                     modal_open,
                     false,
                     selected,
-                    &nav.query,
+                    Arc::from(nav.query.as_str()),
                     nav.channel_offers(channel.id),
                 );
                 (content, &channel.deletion)
@@ -3730,10 +3776,11 @@ fn compact_project<'a>(
             )
         })
         .collect();
+    let query: Arc<str> = Arc::from(nav.query.as_str());
     let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
         let row = SelectionRow::Channel(channel.id);
         let element = RowInteraction::selectable(
-            channel_view(
+            retained_channel_view(
                 entity,
                 channel,
                 nav.channel_listing(channel),
@@ -3741,7 +3788,7 @@ fn compact_project<'a>(
                 modal_open,
                 true,
                 nav.rows.group_size(row),
-                &nav.query,
+                Arc::clone(&query),
                 nav.channel_offers(channel.id),
             ),
             row,
@@ -4704,9 +4751,88 @@ fn with_deletion_name(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ChannelRowProps {
+    open: navigation::Activation,
+    channel: SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: Arc<str>,
+    offers: ChannelOffers,
+}
+
+fn build_retained_channel_row(props: &ChannelRowProps) -> Element<'static, SidebarAction> {
+    channel_view_with_open(
+        props.open.clone(),
+        &props.channel,
+        props.listing,
+        props.attention,
+        props.modal_open,
+        props.compact,
+        props.selection_count,
+        &props.query,
+        props.offers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retained_channel_view(
+    project: &SidebarProject,
+    channel: &SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: Arc<str>,
+    offers: ChannelOffers,
+) -> Element<'static, SidebarAction> {
+    let props = ChannelRowProps {
+        open: navigation::Activation::open(navigation::Current::Channel(project, channel)),
+        channel: channel.clone(),
+        listing,
+        attention,
+        modal_open,
+        compact,
+        selection_count,
+        query,
+        offers,
+    };
+    crate::retained_subtree::view_pure_nested(props, build_retained_channel_row)
+}
+
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
+#[cfg(test)]
 pub(super) fn channel_view(
     project: &SidebarProject,
+    channel: &SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: &str,
+    offers: ChannelOffers,
+) -> Element<'static, SidebarAction> {
+    channel_view_with_open(
+        navigation::Activation::open(navigation::Current::Channel(project, channel)),
+        channel,
+        listing,
+        attention,
+        modal_open,
+        compact,
+        selection_count,
+        query,
+        offers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_view_with_open(
+    open: navigation::Activation,
     channel: &SidebarChannel,
     listing: Listing,
     attention: AttentionSummary,
@@ -4797,10 +4923,7 @@ pub(super) fn channel_view(
             &channel.title,
             deletion,
         ))
-        .on_press_maybe(gated(
-            row_open(navigation::Current::Channel(project, channel)),
-            inert,
-        ))
+        .on_press_maybe(gated(SidebarAction::ActivateRow(open), inert))
         .acts_on_press(true);
     let controls = failed_deletion_controls(
         deletion,
