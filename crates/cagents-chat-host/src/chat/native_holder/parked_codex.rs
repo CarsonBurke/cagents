@@ -114,7 +114,9 @@ impl CodexParkedProof {
         if self.launch.account != scope.queue_fingerprint() {
             return Err("The original Codex account home changed".into());
         }
-        if self.launch.environment != environment_fingerprint(environment) {
+        if self.launch.environment != environment_fingerprint(environment)
+            && self.launch.environment != legacy_environment_fingerprint(environment)
+        {
             return Err("The original Codex launch settings cannot be restored".into());
         }
         Ok(())
@@ -122,6 +124,21 @@ impl CodexParkedProof {
 }
 
 fn environment_fingerprint(environment: &BTreeMap<String, String>) -> [u8; 32] {
+    fingerprint_excluding(environment, crate::instance::is_session_runtime_variable)
+}
+
+/// Fingerprint format used by v0.2.25–v0.2.26 before `DBUS_SESSION_BUS_ADDRESS`
+/// and `SSH_AGENT_PID` were excluded alongside `GRAPHICAL_SESSION_VARIABLES`.
+fn legacy_environment_fingerprint(environment: &BTreeMap<String, String>) -> [u8; 32] {
+    fingerprint_excluding(environment, |name| {
+        crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+    })
+}
+
+fn fingerprint_excluding(
+    environment: &BTreeMap<String, String>,
+    skip_session: impl Fn(&str) -> bool,
+) -> [u8; 32] {
     // These keys have the same normalized value in both environments in
     // account::same_execution_settings. Only the remaining entries vary.
     let pinned: BTreeSet<_> = crate::account::all_credential_storage()
@@ -130,9 +147,7 @@ fn environment_fingerprint(environment: &BTreeMap<String, String>) -> [u8; 32] {
     let mut digest = Sha256::new();
     digest.update(b"cagents:parked-codex-environment:v1");
     for (name, value) in environment {
-        if crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
-            || pinned.contains(name.as_str())
-        {
+        if skip_session(name.as_str()) || pinned.contains(name.as_str()) {
             continue;
         }
         for part in [name, value] {
@@ -160,11 +175,51 @@ mod tests {
         for &name in crate::instance::GRAPHICAL_SESSION_VARIABLES {
             changed.insert(name.into(), "different login".into());
         }
+        changed.insert(
+            "DBUS_SESSION_BUS_ADDRESS".into(),
+            "unix:path=/run/user/1000/bus-new".into(),
+        );
+        changed.insert("SSH_AGENT_PID".into(), "424242".into());
         assert!(crate::account::same_execution_settings(&baseline, &changed));
         assert_eq!(
             environment_fingerprint(&baseline),
             environment_fingerprint(&changed)
         );
+        // A legacy proof captured in the same desktop session (hashing
+        // DBUS_SESSION_BUS_ADDRESS) and a boot-daemon proof without it both
+        // validate cleanly against a desktop successor.
+        let scope = LaunchAccountScope {
+            provider: Provider::Codex,
+            canonical_home: std::path::PathBuf::from("/tmp/codex-home"),
+            device: 1,
+            inode: 2,
+            registered_id: None,
+            purge_ids: vec![],
+        };
+        let policy: IdleResumePolicy = serde_json::from_value(serde_json::json!({
+            "approval": "on-request",
+            "sandbox": {"type": "workspaceWrite"},
+            "service_tier": null
+        }))
+        .unwrap();
+        let boot_proof = CodexParkedLaunch::capture(&scope, &baseline).park(
+            "t".into(),
+            None,
+            None,
+            policy.clone(),
+        );
+        assert!(boot_proof.validate_execution(&scope, &changed).is_ok());
+        let legacy_desktop = CodexParkedProof {
+            launch: CodexParkedLaunch {
+                account: scope.queue_fingerprint(),
+                environment: legacy_environment_fingerprint(&changed),
+            },
+            thread: "t".into(),
+            model: None,
+            reasoning: None,
+            policy,
+        };
+        assert!(legacy_desktop.validate_execution(&scope, &changed).is_ok());
         changed.insert("OPENAI_API_KEY".into(), "different credential".into());
         assert!(!crate::account::same_execution_settings(
             &baseline, &changed
@@ -173,6 +228,8 @@ mod tests {
             environment_fingerprint(&baseline),
             environment_fingerprint(&changed)
         );
+        assert!(boot_proof.validate_execution(&scope, &changed).is_err());
+        assert!(legacy_desktop.validate_execution(&scope, &changed).is_err());
         changed.remove("OPENAI_API_KEY");
         assert_ne!(
             environment_fingerprint(&baseline),

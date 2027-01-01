@@ -379,3 +379,10 @@ horizontal whitespace on the current line and then cross either one UAX #29 word
 or one contiguous run of punctuation/symbols, stopping at line breaks. Both
 `Buffer::cursor_motion` and libcosmic's `TextInput` `Value` call these helpers so
 single-line inputs and multi-line editors agree on every word boundary.
+
+A selection that holds nothing (`Editor::delete_selection`)
+
+A double or triple click on an empty line leaves a word or line selection with
+no text in it. `delete_selection` reported that as deleted, so Backspace and
+Delete did nothing. It now clears such a selection and returns `false`, and the
+key takes the character beside the cursor.

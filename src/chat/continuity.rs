@@ -133,6 +133,20 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     original == candidate
 }
 
+/// Whether a chat opened again may have `next` where it had `saved`. A Codex
+/// that ended can come back as the release installed since.
+fn continuity_may_become(saved: &NativeContinuity, next: &NativeContinuity) -> bool {
+    saved == next
+        || matches!(
+            (saved, next),
+            (NativeContinuity::ReconnectOnly, _)
+                | (
+                    NativeContinuity::Durable { .. },
+                    NativeContinuity::Durable { .. }
+                )
+        )
+}
+
 /// The narrow descriptor change an authenticated daemon upgrade may commit.
 /// This predicate is not provenance: callers must also have resolved the exact
 /// source through ResolveUpgradeChat and attached its confirmed replacement.
@@ -165,8 +179,7 @@ pub fn is_upgrade_recovery(source: &Session, replacement: &Session) -> bool {
         || (source.native_continuity.is_retained_actor() && old.boot_id != new.boot_id)
         || !upgrade_recipe_matches(source, replacement)
         || source.owned_codex_listener != replacement.owned_codex_listener
-        || (source.native_continuity != replacement.native_continuity
-            && !matches!(source.native_continuity, NativeContinuity::ReconnectOnly))
+        || !continuity_may_become(&source.native_continuity, &replacement.native_continuity)
         || !replacement.has_valid_native_continuity()
         || (!unnamed_retained
             && !source

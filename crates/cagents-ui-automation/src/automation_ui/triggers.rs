@@ -464,6 +464,17 @@ mod tests {
         bot.bot.extra_triggers = vec![command(60)];
         let merged = builtin::description(builtin::MERGED_WORKTREES).unwrap();
         assert_eq!(said(&bot).unwrap(), format!("{merged} {command_runs}"));
+
+        // The PR merger says what it may merge before it is turned on.
+        let target = bot.agent.target.clone();
+        let merger = builtin::default(builtin::PR_MERGER, target).unwrap();
+        assert_eq!(
+            said(&merger).unwrap(),
+            format!(
+                "{} May merge what you mark “Steward and merge”.",
+                builtin::description(builtin::PR_MERGER).unwrap()
+            )
+        );
     }
 
     #[test]
