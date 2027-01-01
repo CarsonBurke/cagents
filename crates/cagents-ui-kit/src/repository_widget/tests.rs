@@ -17565,6 +17565,15 @@ fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
             assert_eq!(at(name).y >= line, lines == 2, "{name} at {width}");
         }
     }
+    // A control that doesn't fit moves to the other line, and is on one of them.
+    for width in (240..=1400).step_by(20) {
+        let header = diff_chrome(card, &runtime, staging_review(card));
+        let staging = control_bounds(header, width as f32)
+            .into_iter()
+            .filter(|(name, _)| name == "Stage file")
+            .count();
+        assert_eq!(staging, 1, "at {width}");
+    }
 }
 
 /// The controls keep their places while a comparison is read, and as a file
