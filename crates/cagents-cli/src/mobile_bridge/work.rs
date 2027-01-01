@@ -1358,6 +1358,7 @@ fn choosable_accounts(
                 allowance: standing.allowance,
                 limited: standing.limited,
                 signed_out: standing.signed_out,
+                usage_state: standing.usage_state,
                 offer: Some(offer(
                     settings,
                     accounts,

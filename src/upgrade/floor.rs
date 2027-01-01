@@ -1675,6 +1675,7 @@ pub(crate) fn retain_reader_fields(snapshot: &mut crate::chat::Snapshot) {
     take(&mut snapshot.plan);
     take(&mut snapshot.plan_turn);
     take(&mut snapshot.next_permission_mode);
+    take(&mut snapshot.granted_access);
     take(&mut snapshot.refused_permission_mode);
     take(&mut snapshot.left_to_do);
     take(&mut snapshot.fork_made);

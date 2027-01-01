@@ -198,6 +198,35 @@ impl Snapshot {
             .or_else(|| candidates().next())
     }
 
+    /// Builds an O(1)-lookup index of pull requests belonging to this
+    /// project's remotes, grouped by `head_ref_name`.
+    pub(super) fn branch_index(&self) -> BranchIndex<'_> {
+        let mut by_branch: HashMap<&str, Vec<&PullRequest>> =
+            HashMap::with_capacity(self.pull_requests.len() + self.others.len());
+        let belongs = |pull_request: &PullRequest| {
+            self.remotes
+                .iter()
+                .any(|remote| pull_request.belongs_to_head(remote))
+        };
+        for pull_request in &self.pull_requests {
+            if belongs(pull_request) {
+                by_branch
+                    .entry(pull_request.head_ref_name.as_str())
+                    .or_default()
+                    .push(pull_request);
+            }
+        }
+        for (branch, pull_request) in &self.others {
+            if pull_request.head_ref_name == *branch && belongs(pull_request) {
+                by_branch
+                    .entry(branch.as_str())
+                    .or_default()
+                    .push(pull_request);
+            }
+        }
+        BranchIndex { by_branch }
+    }
+
     /// The pull requests opened from `branch` of one of the project's remotes.
     pub fn of_branch<'a>(&'a self, branch: &str) -> impl Iterator<Item = &'a PullRequest> {
         self.pull_requests
@@ -265,6 +294,37 @@ impl Snapshot {
             }
         }
         hints
+    }
+}
+
+/// Pre-filtered per-branch index of pull requests belonging to a project's
+/// remotes, built once in O(P) so assembling a board with thousands of
+/// worktrees and branches avoids repeated linear scans of `pull_requests`.
+pub(super) struct BranchIndex<'a> {
+    by_branch: HashMap<&'a str, Vec<&'a PullRequest>>,
+}
+
+impl<'a> BranchIndex<'a> {
+    pub(super) fn of_branch(&self, branch: &str) -> &[&'a PullRequest] {
+        self.by_branch.get(branch).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn for_branch(
+        &self,
+        branch: &str,
+        local_oid: Option<&str>,
+    ) -> Option<&'a PullRequest> {
+        let candidates = self.of_branch(branch);
+        let mut first_open = None;
+        for &pull_request in candidates {
+            if local_oid.is_some_and(|oid| pull_request.head_ref_oid == oid) {
+                return Some(pull_request);
+            }
+            if first_open.is_none() && pull_request.state.0 == "OPEN" {
+                first_open = Some(pull_request);
+            }
+        }
+        first_open.or_else(|| candidates.first().copied())
     }
 }
 

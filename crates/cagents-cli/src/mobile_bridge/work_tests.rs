@@ -163,7 +163,7 @@ impl Computer {
             model,
             settings,
             accounts: json!({
-                "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+                "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false, "OpenCode": false},
                 "registry": cagents::account::registry::Registry::default(),
                 "homes": null,
             }),
@@ -2128,7 +2128,7 @@ fn claude_accounts(
     models: serde_json::Value,
 ) -> serde_json::Value {
     json!({
-        "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+        "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false, "OpenCode": false},
         "registry": registry,
         "homes": null,
         "system_homes": {"Claude": home},

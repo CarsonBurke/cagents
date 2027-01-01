@@ -102,6 +102,8 @@ const BUNDLED: &[&str] = &[
     "d387bad01665f66b1f184be1818c4371ab6085d7e1ee086c1cd9b42d51c20f7b",
     // Agents with full approvals resume any chat and type to other agents.
     "b13a1195c46b3f0a8e3a9c3b7456a00c03c6a1ac48d04b801f1b815f86213082",
+    // #12302: transcript range and search flags in cagents skill.
+    "ee449c7f173658b00753134b26866f6d5d802d06c23e5c21590b4a52c9c5298e",
 ];
 
 /// Antigravity's plugin that gives an agent in a cagents terminal its
@@ -252,7 +254,7 @@ fn share_with_account(
     let skills = match provider {
         Provider::Claude => Some((home, system.to_owned())),
         Provider::Antigravity => Some((home.join("config"), system.join("config"))),
-        Provider::Codex | Provider::Omp | Provider::Muse => None,
+        Provider::Codex | Provider::Omp | Provider::Muse | Provider::OpenCode => None,
     };
     if let Some((root, system)) = skills
         && let Err(error) = share_managed_skills(&root, &system)

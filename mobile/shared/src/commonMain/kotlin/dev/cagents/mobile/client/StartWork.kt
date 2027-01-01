@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.AccountUsageState
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Catalog
 import dev.cagents.mobile.protocol.ErrorCode
@@ -942,6 +943,48 @@ private fun modelName(name: String): String = when (val of = DEFAULT_OF.matchEnt
 fun modelLabel(name: String, effort: String?, usual: String?, fast: Boolean = false): String =
     listOfNotNull(modelName(name), effort?.takeIf { it.isNotBlank() && it != usual }?.let(::reasoningLabel), "Fast".takeIf { fast }).joinToString(" · ")
 
+/**
+ * A saved conversation's model as people call it, such as "Sonnet 4.5" or
+ * "GPT-5.4"; null when unknown or when it is only a placeholder such as
+ * "Default model" or "Set in Claude's settings".
+ */
+fun savedModelLabel(raw: String?): String? {
+    val trimmed = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val unwrapped = DEFAULT_OF.matchEntire(trimmed)?.groupValues?.get(1)?.trim() ?: trimmed
+    if (
+        unwrapped.isEmpty() ||
+        unwrapped.equals(DEFAULT_ALIAS, ignoreCase = true) ||
+        unwrapped.equals("recommended", ignoreCase = true) ||
+        unwrapped.equals(UNNAMED_DEFAULT, ignoreCase = true) ||
+        unwrapped.equals("Set in Claude's settings", ignoreCase = true)
+    ) {
+        return null
+    }
+    val plain = MODEL_DATE_SUFFIX.replace(unwrapped, "")
+    return when {
+        plain.startsWith("claude-", ignoreCase = true) ->
+            formatModelParts(plain.substring("claude-".length)).ifEmpty { unwrapped }
+        plain.startsWith("gpt-", ignoreCase = true) ->
+            formatModelParts(plain.substring("gpt-".length)).let { if (it.isEmpty()) unwrapped else "GPT-$it" }
+        plain.startsWith("gemini-", ignoreCase = true) ->
+            formatModelParts(plain.substring("gemini-".length)).let { if (it.isEmpty()) unwrapped else "Gemini $it" }
+        else -> unwrapped
+    }
+}
+
+private val MODEL_DATE_SUFFIX = Regex("""-\d{8}$""")
+
+private fun formatModelParts(rest: String): String = buildString {
+    var afterNumber = false
+    rest.split('-').filter { it.isNotEmpty() }.forEachIndexed { index, part ->
+        val number = part.all(Char::isDigit)
+        if (index > 0) append(if (number && afterNumber) '.' else ' ')
+        append(part[0].uppercaseChar())
+        append(part.substring(1))
+        afterNumber = number
+    }
+}
+
 /** What [this] row's own effort is called: "Default (High)" where the provider says what it is. */
 val ModelRow.defaultReasoningLabel: String
     get() = defaultReasoning?.let { "Default (${reasoningLabel(it)})" } ?: "Default"
@@ -953,6 +996,9 @@ fun StartAccount.standing(now: Long): String? = listOfNotNull(
         signedOut -> "Signed out"
         allowance != null -> "${allowance.label}: ${allowance.leftPercent}% left"
         limited -> "Limited"
+        usageState == AccountUsageState.Unread -> "Usage not read yet"
+        usageState == AccountUsageState.Unavailable -> "Usage unavailable"
+        usageState == AccountUsageState.Unreported -> "Usage not reported"
         else -> null
     },
     allowance?.resetsAt?.takeIf { it > now && (limited || allowance.leftPercent == 0) }?.let { "resets in ${shortSpan(it - now)}" },

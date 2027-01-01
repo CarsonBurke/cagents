@@ -813,6 +813,9 @@ impl Cagents {
         if chat_drafts_sending != self.durable.chat_drafts_sending {
             Arc::make_mut(&mut self.durable).chat_drafts_sending = chat_drafts_sending;
         }
+        self.chat_ui
+            .returned_queue_messages
+            .checkpoint(&mut self.durable, &defaults);
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
         }
@@ -1695,7 +1698,8 @@ impl Cagents {
         }
         let target = self.chat_ui.next_target(card);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-            || self.quick_chat.shown_card() == Some(card);
+            || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1704,6 +1708,7 @@ impl Cagents {
             self.settings.syntax_theme(),
         );
         runtime.draft_model_chosen = model_chosen;
+        runtime.page_commands = self.page_boxes.commands(card);
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
         self.draft_saved_queue(card);
@@ -1976,7 +1981,7 @@ impl Cagents {
         let restored = RestoredWaiting::collect_queues(
             queues,
             delivery,
-            &mut self.chat_ui.returned_queue_messages,
+            Some((card, &mut self.chat_ui.returned_queue_messages)),
             |message| {
                 if receipt.contains(&message.id) {
                     return false;
@@ -2296,7 +2301,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
             self.chat_ui.unsent_attachments.insert(canonical, unsent);
         }
-        self.carried.move_unread_attachments(alias, canonical);
+        self.move_draft_recovery(alias, canonical);
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2392,7 +2397,7 @@ impl Cagents {
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
-        self.carried.move_unread_attachments(from, to);
+        self.move_draft_recovery(from, to);
         let aside = self.chat_ui.aside_drafts.remove(&from);
         if aside.is_some() {
             self.carried.note_reopened_aside_origin(from, to);

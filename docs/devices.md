@@ -116,11 +116,11 @@ Named windows are scoped to their device; the internal `device-` namespace is re
 Settings such as Appearance, Editor, and Keyboard are saved on this computer.
 What the device's own daemon reads is set in cagents on the device, or in its
 [`settings.toml`](configuration.md), and shows **Chosen on DEVICE** here: where
-new worktrees go, when work is stale, deleting finished worktrees, crediting
+new worktrees go, when work is stale, crediting
 cagents, sending problems back, reopening chats and agents, and the notice
 about a merged worktree that still has your files.
-**Settings → Projects → Trust** is the exception: it shows and changes which
-projects the device's chats [trust](user-guide.md#trust-a-project-in-chats). If
+**Settings → Projects → Trust** and **Settings → Projects → Work → Delete finished worktrees** are the exceptions: they show and change which
+projects the device's chats [trust](user-guide.md#trust-a-project-in-chats) and whether that Linux computer [deletes finished worktrees](user-guide.md#delete-finished-worktrees-by-themselves) and how long it waits. If
 the device can't be reached, or runs a cagents too old to be asked, it says so,
 and **Chosen on DEVICE**.
 Under **Settings → Accounts**, provider switches and usage display are also
@@ -573,7 +573,7 @@ computer's agents or somebody else's, but not where it works or whose agent
 another computer's is. A title can quote a chat's first prompt. The list leaves
 out the agents of automations that answer permission prompts, whose titles
 quote other sessions' requests. A plain shell on the device is listed by its
-full ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
+ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
 
 Your own commands need no link. With `--device`, a command acts on the device
 as you when you run it in a system terminal outside cagents, or type it in an

@@ -22,7 +22,7 @@ use std::{
 
 const MINUTE_MS: u64 = 60 * 1000;
 const FILE_NAME: &str = "prompt-cache.json";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_BYTES: u64 = 1024 * 1024;
 /// Observations kept per account, newest last.
 const KEPT: usize = 64;
@@ -228,7 +228,11 @@ impl Calibration {
         let requested_at = activity.requested_at?;
         let assumed = match provider {
             Provider::Codex => model.and_then(codex_ttl),
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+            Provider::Claude
+            | Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode => None,
         };
         let (ttl_ms, basis) = match (activity.ttl_ms, provider) {
             (Some(ttl_ms), _) => (ttl_ms, TtlBasis::Reported),

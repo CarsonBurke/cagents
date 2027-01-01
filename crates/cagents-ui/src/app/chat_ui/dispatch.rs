@@ -233,7 +233,7 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.quick_chat.card(target.card).is_some() {
+                let save = if self.is_boxed_draft(target.card) {
                     self.save_unsent_text_soon()
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
@@ -1986,7 +1986,7 @@ impl Cagents {
                     // says it is leaving, and it lands in the composer.
                     if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
-                            composer_note::Cause::Recalling,
+                            composer_note::Cause::Returning,
                             "That message is already on its way back to the composer.",
                         );
                     } else if runtime.awaits_recall() {
@@ -2441,6 +2441,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.reads_saved_view_again() {
+                    return Task::none();
+                }
                 if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }

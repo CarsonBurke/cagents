@@ -3195,20 +3195,11 @@ pub(super) struct ShorterSummary {
     /// e.g. `"5-hour: 80% left"`, `"5-hour: 6% left · 55m"`, or
     /// `"5-hour: out until 11:56"`.
     pub text: String,
-    /// Where the figure ends, before a possible reset countdown.
-    figure_end: usize,
     /// `Stale` when calm or stale, `Low` past `BUDGET_CRITICAL`, and
     /// `Exhausted` when used up.
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
-}
-
-impl ShorterSummary {
-    /// The limit and its figure, when a forecast takes the countdown's place.
-    pub(super) fn figure(&self) -> &str {
-        &self.text[..self.figure_end]
-    }
 }
 
 fn shorter_summary(
@@ -3255,7 +3246,6 @@ fn shorter_summary_from(
             false,
         ),
     };
-    let figure_end = text.len();
     if let Some(countdown) = countdown {
         text.push_str(" · ");
         text.push_str(&countdown);
@@ -3263,7 +3253,6 @@ fn shorter_summary_from(
     Some(ShorterSummary {
         preview_key: preview_window_key(account.account.provider, shorter),
         text,
-        figure_end,
         tone,
         warns,
     })
@@ -3328,7 +3317,11 @@ fn unread_usage(account: &AccountState, now: Millis) -> String {
 fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
     let key = match provider {
         Provider::Claude => account::claude::stable_window_key(&window.key),
-        Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => &window.key,
+        Provider::Codex
+        | Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode => &window.key,
     };
     format!("window:{key}")
 }
@@ -4464,10 +4457,9 @@ struct ProviderChoices {
 /// How long an account's leading limit has until it resets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResetCountdown {
-    /// Such as `2d 16h`, or `resets in 2d 16h` where it follows the age of an
-    /// old figure, which a bare time would read as part of.
+    /// Such as `resets in 2d 16h`.
     pub text: String,
-    /// Which limit it is of, such as `5-hour: resets in 2h 14m`.
+    /// Which limit it is of and the moment, such as `5-hour: resets 18:00`.
     pub tip: String,
 }
 
@@ -4575,11 +4567,11 @@ impl ProviderChoices {
                             .is_some_and(|at| at > unix_seconds(state.now_ms))
                 })
                 .and_then(|window| {
-                    let left = reset_countdown(window, state.now_ms)?;
-                    let sentence = format!("resets in {left}");
+                    let moment =
+                        account::format_local_moment(window.resets_at?, unix_seconds(state.now_ms));
                     Some(ResetCountdown {
-                        tip: format!("{}: {sentence}", account::summary_label(window)),
-                        text: if age.is_some() { sentence } else { left },
+                        text: format!("resets in {}", reset_countdown(window, state.now_ms)?),
+                        tip: format!("{}: resets {moment}", account::summary_label(window)),
                     })
                 });
             let readings = match (snapshot, summary) {
@@ -4688,8 +4680,8 @@ pub(super) struct ChatAccount<'a> {
 }
 
 impl ChatAccount<'_> {
-    /// When the first limit will run out at the current pace.
-    pub(super) fn outlook(&self) -> Option<forecast::Outlook> {
+    /// Where the first limit to run out is heading, in a sentence.
+    pub(super) fn outlook(&self) -> Option<String> {
         forecast::outlook(self.forecasts, now_ms() / 1_000)
     }
 }

@@ -1231,6 +1231,7 @@ dependencies = [
  "notify",
  "p256",
  "postcard",
+ "regex",
  "rusqlite",
  "rustix 1.1.4",
  "semver",

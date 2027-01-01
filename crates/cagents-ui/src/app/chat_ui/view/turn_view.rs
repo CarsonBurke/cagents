@@ -1551,14 +1551,23 @@ impl Runtime {
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
         let mut lines = self.composer_note_lines();
-        let (mut note, dismiss, provider_action): (Cow<'_, str>, bool, Option<MissingCliAction>) =
-            match lines.next() {
-                Some(note) => (note.into(), true, None),
-                None => {
-                    let provider_note = provider_note?;
-                    (provider_note.text.into(), false, Some(provider_note.action))
-                }
-            };
+        let (mut note, dismiss, provider_action, tone): (
+            Cow<'_, str>,
+            bool,
+            Option<MissingCliAction>,
+            composer_note::NoteTone,
+        ) = match lines.next() {
+            Some(note) => (note.into(), true, None, self.composer_note_tone()),
+            None => {
+                let provider_note = provider_note?;
+                (
+                    provider_note.text.into(),
+                    false,
+                    Some(provider_note.action),
+                    composer_note::NoteTone::Warning,
+                )
+            }
+        };
         let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
             None
         } else if can_copy_draft {
@@ -1572,15 +1581,31 @@ impl Runtime {
             None
         };
         // Nothing can be done about it, and nothing waits for the person.
-        let gone = note == chat::failure::HISTORY_NOT_SAVED;
+        let tone = if note == chat::failure::HISTORY_NOT_SAVED {
+            composer_note::NoteTone::Info
+        } else {
+            tone
+        };
+        let text_color: fn(&cosmic::Theme) -> iced::widget::text::Style = match tone {
+            composer_note::NoteTone::Progress | composer_note::NoteTone::Info => design::muted_text,
+            composer_note::NoteTone::Warning => design::warning_text,
+        };
+        let leading: Element<'_, Message> = match tone {
+            composer_note::NoteTone::Progress => crate::ui_controls::activity_spinner(
+                f32::from(design::COMPACT_ICON_SIZE),
+                design::muted_icon_color,
+            ),
+            composer_note::NoteTone::Info => {
+                crate::ui_controls::passive_icon(Icon::Info, design::COMPACT_ICON_SIZE)
+            }
+            composer_note::NoteTone::Warning => {
+                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
+            }
+        };
         let said = move |line: Cow<'_, str>| {
             design::caption(line.into_owned())
                 .live(if dismiss { Live::Polite } else { Live::Off })
-                .class(cosmic::theme::Text::Custom(if gone {
-                    design::muted_text
-                } else {
-                    design::warning_text
-                }))
+                .class(cosmic::theme::Text::Custom(text_color))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1589,10 +1614,7 @@ impl Runtime {
         said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
-                crate::ui_controls::passive_icon(
-                    if gone { Icon::Info } else { Icon::Warning },
-                    design::COMPACT_ICON_SIZE,
-                ),
+                leading,
                 widget::column::with_children(said_lines)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)

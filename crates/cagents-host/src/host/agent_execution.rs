@@ -4115,6 +4115,7 @@ pub(super) fn persist_confirmed_identity(
             crate::agent::Provider::Codex
                 | crate::agent::Provider::Antigravity
                 | crate::agent::Provider::Muse
+                | crate::agent::Provider::OpenCode
         )
     {
         return Ok(false);
@@ -6117,6 +6118,16 @@ pub(in crate::host) fn resume_ended(
     conversation: &str,
 ) -> Result<crate::agent_execution::resume::Resumed, String> {
     resume::resume_for_phone(host, id, conversation)
+}
+
+/// Finds a conversation to read a part of; see
+/// [`crate::terminal_ipc::named::FindInTranscript`].
+pub(in crate::host) fn locate_transcript(
+    host: &SharedHost,
+    authority: &Authority,
+    session: &str,
+) -> Result<transcript::Located, String> {
+    transcript::locate(host, authority, session)
 }
 
 /// What every agent is doing that is hosted or was stopped by something; see

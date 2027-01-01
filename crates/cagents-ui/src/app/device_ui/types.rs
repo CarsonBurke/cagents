@@ -88,6 +88,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker
         | SidebarAction::NewChannel { .. }
+        | SidebarAction::NewChannelChat(_)
+        | SidebarAction::NewChannelTerminal(_)
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)
         | SidebarAction::ReopenTabs(_)

@@ -260,7 +260,7 @@ impl Candidate {
                     .map(|cache| cache.expires_at())
             }
             Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
-            Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+            Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
         };
         now >= deadline(self.finished_at.unwrap_or(observed_idle_at), due_at)
     }
@@ -2246,9 +2246,40 @@ mod tests {
             ""
         );
 
+        // A window still open on the stopped provider loses its old
+        // subscription. It must learn this without sending a command.
+        let reader = 23;
+        let read = |request| crate::host::chat::process(&host, reader, request);
+        read(ClientRequest::ChatAttach {
+            session: source.clone(),
+        })
+        .unwrap();
+        let updates = {
+            let mut state = host.lock().unwrap();
+            state.chats[&source.id]
+                .stream()
+                .set_visibility(reader, true)
+                .unwrap();
+            state.register_client(reader)
+        };
         let runtime = root.join("receipts");
         keep_receipts(&host, &runtime);
         let resumed = resume().unwrap();
+        updates.close_after_drain();
+        assert!(std::iter::from_fn(|| updates.pop()).any(|frame| matches!(
+            frame.into_message(),
+            ServerMessage::ChatChanged { chat_id } if chat_id == source.id
+        )));
+        let denied = read(ClientRequest::ChatRead {
+            chat_id: source.id,
+            after_generation: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            denied.code,
+            crate::terminal_ipc::ProtocolErrorCode::PermissionDenied
+        );
+        assert_eq!(denied.message, chat::failure::NOT_ATTACHED);
         assert!(!resumed.already_running);
         assert_eq!(
             resumed.note.as_deref(),

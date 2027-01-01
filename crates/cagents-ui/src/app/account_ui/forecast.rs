@@ -497,7 +497,10 @@ fn forecast(
             };
             let chart = chart_data(&plot, &names, run_out, now_secs);
             // Asked of the plot itself: it leaves out a reading newer than
-            // its last step, so the first one of all is not yet a chart.
+            // its last step, so the first one of all is not yet a chart. Only
+            // an observed sample strictly before the chosen range's start
+            // counts as history further back, so coarser-grid aliasing on a
+            // brand-new reading does not claim "nothing from the last 3 days".
             let longest = ChartRange::longest();
             let charts_further_back = chart.is_none()
                 && range != longest
@@ -507,7 +510,9 @@ fn forecast(
                     longest.seconds(),
                     longest.seconds(),
                 )
-                .has_history();
+                .samples
+                .iter()
+                .any(|(at, sample)| *at < plot.start && matches!(sample, Sample::Observed { .. }));
             let accounts = members.into_iter().map(|(id, _)| id).collect();
             (
                 provider,
@@ -766,20 +771,10 @@ impl Reading {
     }
 }
 
-/// Where a limit is heading, beside an account to choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::app) struct Outlook {
-    /// When it runs out, if it does before its reset: `out in ≈ 3 h`.
-    pub runs_out: Option<String>,
-    /// Whether that time belongs beside the shorter limit's figure.
-    pub shorter: bool,
-    pub detail: String,
-}
-
-/// The first limit to run out, or what the leading one has left where
-/// neither will. Never describe the previous period while waiting for a
-/// fresh forecast.
-pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<Outlook> {
+/// Where the first limit to run out is heading, or the leading one where
+/// neither will, for the tip of an account to choose. Never describe the
+/// previous period while waiting for a fresh forecast.
+pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<String> {
     let [lead, short] = windows.map(|window| {
         window.filter(|window| {
             window.resets_at.is_none_or(|reset| reset > now)
@@ -794,20 +789,13 @@ pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option
     let shorter =
         runs_out_at(short).is_some_and(|at| runs_out_at(lead).is_none_or(|later| at < later));
     let forecast = if shorter { short? } else { lead? };
-    let runs_out = match forecast.verdict {
-        Verdict::Unknown { .. } | Verdict::Exhausted { .. } => return None,
-        Verdict::RunsOut { at, .. } if at <= now => Some("out now".to_owned()),
-        Verdict::RunsOut { at, .. } => Some(format!(
-            "out {}",
-            cagents_ui_accounts::forecast::approximate_moment(at, now)
-        )),
-        _ => None,
-    };
-    Some(Outlook {
-        runs_out,
-        shorter,
-        detail: verdict_words(forecast, now)?.detail,
-    })
+    if matches!(
+        forecast.verdict,
+        Verdict::Unknown { .. } | Verdict::Exhausted { .. }
+    ) {
+        return None;
+    }
+    Some(verdict_words(forecast, now)?.detail)
 }
 
 /// `forecast`'s verdict in words as of `now`, Unix seconds, or `None` when
@@ -1197,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_limit_to_run_out_is_the_one_the_picker_names() {
+    fn the_first_limit_to_run_out_is_the_one_a_choice_describes() {
         let running_out = |in_seconds| Verdict::RunsOut {
             at: NOW + in_seconds,
             earliest: NOW + in_seconds,
@@ -1210,19 +1198,20 @@ mod tests {
             verdict: running_out(1_800),
             ..week.clone()
         };
-        let earliest = |week: &WindowForecast, session: &WindowForecast| {
-            outlook([Some(week), Some(session)], NOW).unwrap()
+        let names = |week: &WindowForecast, session: &WindowForecast, limit: &str| {
+            let detail = outlook([Some(week), Some(session)], NOW).unwrap();
+            assert!(detail.contains(limit), "{detail}");
         };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         week.verdict = running_out(300);
-        assert!(!earliest(&week, &session).shorter);
+        names(&week, &session, "weekly usage limit");
         week.verdict = Verdict::LastsUntilReset { resets_at: None };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         session.resets_at = Some(NOW);
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
         session.resets_at = None;
         session.observed_at = NOW - account::schedule::DISPLAY_STALE_AFTER / 1_000 - 1;
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
     }
 
     const NOW_MS: u64 = NOW * 1_000;
@@ -1591,8 +1580,12 @@ mod tests {
             let provider = &forecasts.providers[&Provider::Claude];
             (provider.chart.is_some(), provider.has_history())
         };
-        // The first reading of all, newer than the chart's last step.
+        // The first reading of all, newer than the chart's last step, and a
+        // recent reading (`NOW - 4320`, aligned with the 7-day 42-minute grid
+        // but missed by the 3-day 18-minute grid) must not claim history
+        // further back.
         assert_eq!(read(NOW, NOW), (false, false));
+        assert_eq!(read(NOW - 4_320, NOW - 4_320), (false, false));
         assert_eq!(read(NOW - 2 * DAY, NOW), (true, true));
         // Only the longer range reaches this one, and no range that one.
         assert_eq!(read(NOW - 6 * DAY, NOW - 5 * DAY), (false, true));

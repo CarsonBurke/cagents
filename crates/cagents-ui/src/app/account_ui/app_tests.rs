@@ -4560,8 +4560,9 @@ fn figures_that_land_while_forecasting_are_forecast_again() {
     assert!(app.account_ui.forecasting);
 }
 
-/// The account choice of a composer says where each account is heading, which
-/// is worked out only while it is open.
+/// The account choice of a composer says where each account is heading in its
+/// ring's tip, which is worked out only while it is open. The row itself says
+/// when the limit resets, also for one that runs out before that.
 #[test]
 fn an_open_account_choice_is_forecast() {
     let directory = tempfile::tempdir().unwrap();
@@ -4616,7 +4617,9 @@ fn an_open_account_choice_is_forecast() {
         .choices;
     let choice = |id: &AccountId| choices.iter().find(|choice| choice.id == id).unwrap();
     let outlook = choice(&id).outlook().unwrap();
-    assert!(outlook.runs_out.unwrap().starts_with("out in "));
+    assert!(outlook.contains("it runs out "), "{outlook}");
+    let resets_in = choice(&id).resets_in.unwrap();
+    assert!(resets_in.text.starts_with("resets in "), "{resets_in:?}");
     assert_eq!(choice(&id).unread, None);
     // One nothing is known of says why its ring is empty.
     assert_eq!(choice(&unread).usage_fraction, None);
@@ -4643,8 +4646,8 @@ fn an_open_account_choice_is_forecast() {
     let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
     let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
     assert!(row.detail.contains("Weekly"));
-    assert_eq!(row.shorter.unwrap().figure(), "5-hour: 60% left");
-    assert!(row.outlook().unwrap().shorter);
+    assert_eq!(row.shorter.unwrap().text, "5-hour: 60% left");
+    assert!(row.outlook().unwrap().contains("session usage limit"));
 
     // Never put the previous forecast beside a new figure, even when two
     // readings arrived in the same second.

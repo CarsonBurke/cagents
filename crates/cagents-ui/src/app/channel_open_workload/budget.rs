@@ -54,25 +54,25 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 60.5, 17.8),
-    Budget::of("switch between two long chats", 26.0, 14.2),
+    Budget::of("open a long chat for the first time", 48.5, 17.8),
+    Budget::of("switch between two long chats", 18.0, 6.3),
     Budget::of("a frame in which nothing changed", 3.8, 3.8),
     Budget::of("type a key, nothing else at work", 4.1, 3.8),
     Budget::of("save a message being written", 5.1, 3.8),
     Budget::of("one of three visible chats says more", 11.0, 4.6),
     Budget::of("a hidden chat says more", 4.1, 3.8),
-    Budget::of("a hidden chat starts and stops working", 37.3, 14.9),
+    Budget::of("a hidden chat starts and stops working", 18.0, 6.9),
     Budget::of("type a key while twenty chats answer", 23.7, 6.9),
     Budget::of("an agent in another channel changes", 20.8, 16.9),
     Budget::of("the pointer moves down a sidebar row", 8.8, 4.9),
     Budget::of("scroll a long chat up and down again", 24.3, 9.0),
-    Budget::of("type a letter in the sidebar's search", 37.1, 34.2),
-    Budget::of("a chat starts and stops beside scheduled ones", 48.3, 15.6),
-    Budget::of("open the resume picker on 2,000 chats", 130.0, 15.0),
-    Budget::of("type a key in the resume picker", 23.0, 8.2),
+    Budget::of("type a letter in the sidebar's search", 17.5, 17.0),
+    Budget::of("a chat starts and stops beside scheduled ones", 24.0, 7.4),
+    Budget::of("open the resume picker on 2,000 chats", 117.0, 15.0),
+    Budget::of("type a key in the resume picker", 20.0, 6.8),
     Budget::of("type a key in a new chat", 4.5, 4.2),
     Budget::of("a frame beside an open inspector", 2.5, 2.5),
-    Budget::of("a hidden chat works beside an open inspector", 44.2, 13.7),
+    Budget::of("a hidden chat works beside an open inspector", 20.0, 5.3),
 ];
 
 /// How far over its budget a scene may run: hash seeds and allocation differ

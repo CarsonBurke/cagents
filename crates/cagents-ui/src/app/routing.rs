@@ -208,7 +208,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
         | Message::OpenDocumentLink(..)
-        | Message::PreviewLocalFile(_)
+        | Message::OpenPageInBrowser(_)
         | Message::OpenTerminalOutput(_)
         | Message::NewBrowser
         | Message::RetryCard(_)
@@ -236,6 +236,13 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+        | Message::DeviceWorktreeCleanup(
+            device_worktree_cleanup::Action::Retry
+                | device_worktree_cleanup::Action::CheckOtherComputers
+                | device_worktree_cleanup::Action::SetOtherComputerEnabled { .. }
+                | device_worktree_cleanup::Action::SetOtherComputerAfterHours { .. }
+                | device_worktree_cleanup::Action::ApplyToAllComputers,
+        )
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
         | Message::ReopenWindow
@@ -261,7 +268,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_)
+        // They answer what the box asked.
+        Message::SelectionChat(_)
+        | Message::CandidatesSelection(_)
         | Message::MergePullRequest(_)
         | Message::Steward(_)
         | Message::BotChatFound(_) => false,
@@ -468,6 +477,13 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+                | Message::DeviceWorktreeCleanup(
+                    device_worktree_cleanup::Action::Retry
+                        | device_worktree_cleanup::Action::CheckOtherComputers
+                        | device_worktree_cleanup::Action::SetOtherComputerEnabled { .. }
+                        | device_worktree_cleanup::Action::SetOtherComputerAfterHours { .. }
+                        | device_worktree_cleanup::Action::ApplyToAllComputers,
+                )
                 | Message::SettingsDraftChanged { .. }
                 | Message::SettingsFontPicker(_)
                 | Message::ResetSettings
@@ -527,16 +543,18 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
     matches!(
         message,
         Message::NewTerminal
+            | Message::TerminalFind(terminal_ui::Action::NewTerminal(_))
             | Message::NewEditor
             | Message::InspectorToolbar(
                 inspector_toolbar::Action::NewTerminal(_)
                     | inspector_toolbar::Action::ViewChanges(_)
+                    | inspector_toolbar::Action::ShowFiles(_)
             )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
-            | Message::PreviewLocalFile(_)
+            | Message::OpenPageInBrowser(_)
             | Message::ChatUi(chat_ui::Action::OpenUrl(_) | chat_ui::Action::ReviewTurnEdits(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
@@ -579,6 +597,8 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                         ..
                     }
                     | SidebarAction::NewChannel { .. }
+                    | SidebarAction::NewChannelChat(_)
+                    | SidebarAction::NewChannelTerminal(_)
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
                     | SidebarAction::OpenInNewSlot(_)

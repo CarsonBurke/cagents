@@ -1057,6 +1057,8 @@ fn to_motion(motion: Motion) -> cosmic_text::Motion {
         Motion::Down => cosmic_text::Motion::Down,
         Motion::WordLeft => cosmic_text::Motion::LeftWord,
         Motion::WordRight => cosmic_text::Motion::RightWord,
+        Motion::PreviousWord => cosmic_text::Motion::PreviousWord,
+        Motion::NextWord => cosmic_text::Motion::NextWord,
         Motion::Home => cosmic_text::Motion::Home,
         Motion::End => cosmic_text::Motion::End,
         Motion::PageUp => cosmic_text::Motion::PageUp,

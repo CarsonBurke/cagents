@@ -224,6 +224,10 @@ pub(in crate::host) fn agent_acceptance_refusal(
         AcceptanceError::MailboxFull(message) => {
             ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
         }
+        // Only a sender that asked for it meets this, in its reply.
+        AcceptanceError::WakesCold { .. } => {
+            ProtocolError::new(ProtocolErrorCode::InvalidRequest, error.to_string(), false)
+        }
         // Its sentence carries the counts and holders which the CLI reads.
         AcceptanceError::LimitReached(refusal) => {
             ProtocolError::new(ProtocolErrorCode::QueueFull, refusal.to_string(), true)

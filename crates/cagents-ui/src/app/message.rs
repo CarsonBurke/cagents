@@ -15,6 +15,7 @@ pub enum Message {
     Phone(phone_ui::Action),
     Start(start_ui::Action),
     QuickChat(chat_ui::composer_box::BoxAction),
+    SelectionChat(chat_ui::selection_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
@@ -516,6 +517,8 @@ pub enum Message {
     /// The modifier holding the workspace switcher open since this instant
     /// was released.
     WorkspaceSwitcherReleased(Instant),
+    /// The hold that began then has gone on long enough for its panel.
+    WorkspaceSwitcherDue(Instant),
     /// The scrim around the workspace switcher held open since this instant
     /// was clicked.
     WorkspaceSwitcherDismissed(Instant),
@@ -618,7 +621,7 @@ pub enum Message {
     },
     OpenLink(CardId, Url, LinkOpenGesture),
     OpenDocumentLink(CardId, String),
-    PreviewLocalFile(CardId),
+    OpenPageInBrowser(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
@@ -926,6 +929,7 @@ pub enum Message {
         trusted: bool,
     },
     DeviceProjectTrust(device_project_trust::Action),
+    DeviceWorktreeCleanup(device_worktree_cleanup::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,

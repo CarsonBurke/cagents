@@ -34,42 +34,17 @@ impl Value {
     /// Returns the position of the previous start of a word from the given
     /// grapheme `index`.
     pub fn previous_start_of_word(&self, index: usize) -> usize {
-        let previous_string =
-            &self.graphemes[..index.min(self.graphemes.len())].concat();
-
-        UnicodeSegmentation::split_word_bound_indices(previous_string as &str)
-            .filter(|(_, word)| !word.trim_start().is_empty())
-            .next_back()
-            .map(|(i, previous_word)| {
-                index
-                    - UnicodeSegmentation::graphemes(previous_word, true)
-                        .count()
-                    - UnicodeSegmentation::graphemes(
-                        &previous_string[i + previous_word.len()..] as &str,
-                        true,
-                    )
-                    .count()
-            })
-            .unwrap_or(0)
+        let text = self.to_string();
+        let byte = self.byte_index_at_grapheme(index);
+        self.grapheme_index_at_byte(previous_word_boundary(&text, byte))
     }
 
     /// Returns the position of the next end of a word from the given grapheme
     /// `index`.
     pub fn next_end_of_word(&self, index: usize) -> usize {
-        let next_string = &self.graphemes[index..].concat();
-
-        UnicodeSegmentation::split_word_bound_indices(next_string as &str)
-            .find(|(_, word)| !word.trim_start().is_empty())
-            .map(|(i, next_word)| {
-                index
-                    + UnicodeSegmentation::graphemes(next_word, true).count()
-                    + UnicodeSegmentation::graphemes(
-                        &next_string[..i] as &str,
-                        true,
-                    )
-                    .count()
-            })
-            .unwrap_or(self.len())
+        let text = self.to_string();
+        let byte = self.byte_index_at_grapheme(index);
+        self.grapheme_index_at_byte(next_word_boundary(&text, byte))
     }
 
     /// Returns a new [`Value`] containing the graphemes from `start` until the
@@ -152,5 +127,124 @@ impl Value {
 impl std::fmt::Display for Value {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.graphemes.concat())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordRunKind {
+    Space,
+    Word,
+    Punct,
+}
+
+fn classify_word_segment(segment: &str) -> WordRunKind {
+    if segment.chars().all(char::is_whitespace) {
+        WordRunKind::Space
+    } else if segment.chars().any(char::is_alphanumeric) {
+        WordRunKind::Word
+    } else {
+        WordRunKind::Punct
+    }
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn line_slice_around(text: &str, index: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut start = index;
+    while start > 0 && !matches!(bytes[start - 1], b'\n' | b'\r') {
+        start -= 1;
+    }
+    let mut end = index;
+    while end < bytes.len() && !matches!(bytes[end], b'\n' | b'\r') {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn word_runs(line: &str) -> Vec<(usize, usize, WordRunKind)> {
+    let mut runs: Vec<(usize, usize, WordRunKind)> = Vec::new();
+    for (start, segment) in line.split_word_bound_indices() {
+        let end = start + segment.len();
+        let kind = classify_word_segment(segment);
+        if matches!(kind, WordRunKind::Space | WordRunKind::Punct)
+            && let Some((_, last_end, last_kind)) = runs.last_mut()
+            && *last_kind == kind
+        {
+            *last_end = end;
+            continue;
+        }
+        runs.push((start, end, kind));
+    }
+    runs
+}
+
+fn previous_word_boundary(text: &str, index: usize) -> usize {
+    let index = floor_char_boundary(text, index);
+    if index == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    if bytes[index - 1] == b'\n' {
+        return if index >= 2 && bytes[index - 2] == b'\r' {
+            index - 2
+        } else {
+            index - 1
+        };
+    }
+    if bytes[index - 1] == b'\r' {
+        return index - 1;
+    }
+    let (line_start, line_end) = line_slice_around(text, index);
+    let rel = index - line_start;
+    let runs = word_runs(&text[line_start..line_end]);
+    let mut iter = runs.into_iter().filter(|(start, _, _)| *start < rel).rev();
+    let Some((start, _, kind)) = iter.next() else {
+        return line_start;
+    };
+    if kind != WordRunKind::Space {
+        return line_start + start;
+    }
+    match iter.next() {
+        Some((prev_start, _, _)) => line_start + prev_start,
+        None => line_start,
+    }
+}
+
+fn next_word_boundary(text: &str, index: usize) -> usize {
+    let index = floor_char_boundary(text, index);
+    if index >= text.len() {
+        return text.len();
+    }
+    let bytes = text.as_bytes();
+    if bytes[index] == b'\r' {
+        return if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+            index + 2
+        } else {
+            index + 1
+        };
+    }
+    if bytes[index] == b'\n' {
+        return index + 1;
+    }
+    let (line_start, line_end) = line_slice_around(text, index);
+    let rel = index - line_start;
+    let runs = word_runs(&text[line_start..line_end]);
+    let mut iter = runs.into_iter().filter(|(_, end, _)| *end > rel);
+    let Some((_, end, kind)) = iter.next() else {
+        return line_end;
+    };
+    if kind != WordRunKind::Space {
+        return line_start + end;
+    }
+    match iter.next() {
+        Some((_, next_end, _)) => line_start + next_end,
+        None => line_end,
     }
 }

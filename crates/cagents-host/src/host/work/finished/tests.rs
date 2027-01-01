@@ -67,7 +67,7 @@ fn only_a_landed_worktree_nobody_touched_for_a_day_is_finished() {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let (board, now) = board(&root);
-    let path = |board: &Board, now| finished(board, &board.items[0], MANAGED, now);
+    let path = |board: &Board, now| finished(board, &board.items[0], MANAGED, now, UNTOUCHED);
     assert_eq!(path(&board, now), Some(root.join(".worktrees/a")));
     assert_eq!(path(&board, now - Duration::from_millis(1)), None);
 
@@ -118,7 +118,7 @@ fn a_worktree_somewhere_else_is_never_finished() {
     let (mut board, now) = board(&root);
     let mut finished_at = |path: PathBuf| {
         board.items[0].worktree.as_mut().unwrap().path = path;
-        finished(&board, &board.items[0], MANAGED, now)
+        finished(&board, &board.items[0], MANAGED, now, UNTOUCHED)
     };
     let elsewhere = root.join("elsewhere");
     std::fs::create_dir(&elsewhere).unwrap();
@@ -174,6 +174,7 @@ impl Idle {
             &self.worktree,
             &self.admin,
             self.now,
+            UNTOUCHED,
             &CancellationToken::new(),
         )
     }
@@ -271,15 +272,21 @@ fn gc_rewriting_the_log_is_no_activity() {
 #[test]
 fn a_worktree_changed_lately_is_not_read_again_until_its_day_is_up() {
     let now = SystemTime::now();
-    let rest = |left| Rest::after(&Stays::Until(left), (None, None), None, now).length;
+    let rest = |left| Rest::after(&Stays::Until(left), (None, None), None, now, UNTOUCHED).length;
     assert_eq!(rest(UNTOUCHED - HOUR), UNTOUCHED - HOUR);
     assert_eq!(rest(Duration::ZERO), USED);
     assert_eq!(rest(2 * UNTOUCHED), UNTOUCHED);
 
+    // A longer configured wait lets `Stays::Until` rest up to that wait.
+    let week = 7 * UNTOUCHED;
+    let rest_week = |left| Rest::after(&Stays::Until(left), (None, None), None, now, week).length;
+    assert_eq!(rest_week(5 * UNTOUCHED), 5 * UNTOUCHED);
+    assert_eq!(rest_week(10 * UNTOUCHED), week);
+
     // It says nothing about how long the next reason lasts.
-    let changed = Rest::after(&Stays::Until(20 * HOUR), (None, None), None, now);
+    let changed = Rest::after(&Stays::Until(20 * HOUR), (None, None), None, now, UNTOUCHED);
     let clash = Stays::Lasting("another Git operation is running".into());
-    let after = Rest::after(&clash, (None, None), Some(&changed), now);
+    let after = Rest::after(&clash, (None, None), Some(&changed), now, UNTOUCHED);
     assert_eq!(after.length, STAYS);
     // A clock set back doesn't draw a rest out.
     assert!(changed.lasts(&(None, None), now + 19 * HOUR));
@@ -292,7 +299,7 @@ fn a_worktree_that_holds_work_is_read_ever_less_often() {
     let now = SystemTime::now();
     let holds = Stays::Lasting("it holds ignored files".into());
     let after = |stays: &Stays, oid: &str, before: Option<&Rest>| {
-        Rest::after(stays, facts(oid), before, now)
+        Rest::after(stays, facts(oid), before, now, UNTOUCHED)
     };
 
     let first = after(&holds, "a", None);
@@ -318,7 +325,7 @@ fn a_look_is_skipped_after_a_refused_stop_and_never_begins_once_stopped() {
     let host = crate::host::worktree_removal::tests::host();
     let inner = Inner {
         host: Arc::downgrade(&host),
-        wake: Wake::default(),
+        wake: Arc::new(Wake::default()),
     };
     let look = inner.begin(&host).unwrap();
     host.unattended_removals().cancel();
@@ -327,4 +334,79 @@ fn a_look_is_skipped_after_a_refused_stop_and_never_begins_once_stopped() {
     assert!(!inner.begin(&host).unwrap().is_cancelled());
     inner.wake.stop();
     assert!(inner.begin(&host).is_none());
+}
+
+#[test]
+fn shortening_the_wait_evicts_only_non_lasting_rests() {
+    let now = SystemTime::now();
+    let facts = (Some("a".into()), Some(1));
+    let mut stayed = Stayed::new();
+    stayed.insert(
+        PathBuf::from("/wt/recent"),
+        Rest::after(
+            &Stays::Until(10 * HOUR),
+            facts.clone(),
+            None,
+            now,
+            UNTOUCHED,
+        ),
+    );
+    stayed.insert(
+        PathBuf::from("/wt/busy"),
+        Rest::after(
+            &Stays::Passing("in use".into()),
+            facts.clone(),
+            None,
+            now,
+            UNTOUCHED,
+        ),
+    );
+    stayed.insert(
+        PathBuf::from("/wt/dirty"),
+        Rest::after(&Stays::Lasting("dirty".into()), facts, None, now, UNTOUCHED),
+    );
+    let mut last = None;
+    note_after_hours(&mut stayed, &mut last, 24);
+    assert_eq!(stayed.len(), 3);
+    // Lengthening keeps all cached entries.
+    note_after_hours(&mut stayed, &mut last, 72);
+    assert_eq!(stayed.len(), 3);
+    // Shortening drops time-based/passing rests without re-walking lasting blockers.
+    note_after_hours(&mut stayed, &mut last, 6);
+    assert_eq!(stayed.len(), 1);
+    assert!(stayed.contains_key(Path::new("/wt/dirty")));
+}
+
+#[test]
+fn custom_wait_period_governs_finished_and_quiet() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path().canonicalize().unwrap();
+    let (board, now) = board(&root);
+    let six_hours = untouched_duration(6);
+    // Item is 24h old at `now`; with a 6h wait it is ready 18h earlier,
+    // and with a 48h wait it is not ready yet.
+    assert_eq!(
+        finished(&board, &board.items[0], MANAGED, now - 18 * HOUR, six_hours),
+        Some(root.join(".worktrees/a"))
+    );
+    assert_eq!(
+        finished(
+            &board,
+            &board.items[0],
+            MANAGED,
+            now - 18 * HOUR - Duration::from_millis(1),
+            six_hours,
+        ),
+        None
+    );
+    assert_eq!(
+        finished(
+            &board,
+            &board.items[0],
+            MANAGED,
+            now,
+            untouched_duration(48),
+        ),
+        None
+    );
 }

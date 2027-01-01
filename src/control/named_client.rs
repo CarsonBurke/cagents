@@ -136,6 +136,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Reads or changes automatic finished-worktree deletion on the daemon's
+    /// computer; see [`crate::device_service::worktree_cleanup`]. `Ok(None)`
+    /// from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worktree_cleanup(
+        &mut self,
+        request: crate::device_service::worktree_cleanup::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::worktree_cleanup::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(
@@ -542,6 +554,32 @@ impl ControlClient {
         Ok(handed.map(|handed| handed.0))
     }
 
+    /// [`Self::send_once`] that leaves nothing, and says why, where the
+    /// message would wake a session at a cost worth asking about; see
+    /// [`crate::terminal_ipc::named::SendAsking`]. A daemon that predates it
+    /// asks nothing.
+    pub fn send_asking(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::terminal_ipc::named::SendAskingReply>, ControlError> {
+        use crate::terminal_ipc::named::{Recorded, SendAsking, SendAskingReply, SendOnce};
+        if !self.supports(SendAsking::CAPABILITY) {
+            let handed = self.send_once(authority, id, outgoing)?;
+            return Ok(handed.map(|handed| SendAskingReply::Handed(Box::new(Recorded(handed)))));
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            SendAsking(SendOnce {
+                authority,
+                id,
+                outgoing,
+            }),
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )
+    }
+
     /// Interrupts an agent the caller owns; see
     /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
     /// daemon that predates it, which a caller asks through `Control` instead.
@@ -810,6 +848,26 @@ impl ControlClient {
         } else {
             self.request_named(request)?.map(|reply| reply.0)
         })
+    }
+
+    /// The part of a conversation that `wanted` asks for; see
+    /// [`crate::terminal_ipc::named::FindInTranscript`]. `Ok(None)` from a
+    /// daemon that predates it, which is sent nothing.
+    pub fn find_in_transcript(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        wanted: crate::agent_execution::transcript::search::Wanted,
+    ) -> Result<Option<crate::agent_execution::transcript::search::Found>, ControlError> {
+        use crate::terminal_ipc::named::FindInTranscript;
+        if !self.supports(FindInTranscript::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let found = self.request_named_until(
+            FindInTranscript { authority, wanted },
+            Instant::now() + super::TRANSCRIPT_TIMEOUT,
+        )?;
+        Ok(found.map(|found| found.0))
     }
 
     /// The sessions on the devices agents on the daemon's computer may use;

@@ -834,14 +834,10 @@ impl Runtime {
             let page = self.empty_page();
             // Where the line above the composer already explains how to
             // continue, omit a second contradictory empty-page caption
-            // ("once you send a new one" / "Send a message to begin").
+            // ("Send a message to begin").
             if self.disconnected
                 && !self.comes_back_on_send(self.offers_fresh_conversation())
-                && matches!(
-                    page,
-                    super::super::saved_view::EmptyPage::NeedsConnection
-                        | super::super::saved_view::EmptyPage::Unbegun
-                )
+                && page == super::super::saved_view::EmptyPage::Unbegun
             {
                 super::super::saved_view::EmptyPage::Quiet
             } else {
@@ -2047,6 +2043,15 @@ impl Runtime {
                 paging_earlier,
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
+            RowBuild::EmptyState {
+                page: super::saved_view::EmptyPage::Unread { retries: true },
+            } => widget::container(self.history_notice(HistoryNotice::Failed {
+                page: Page::Earlier,
+                cause: Cause::Refused,
+                retries: true,
+            }))
+            .padding(space::XXL)
+            .into(),
             RowBuild::EmptyState { page } => widget::container(
                 design::transcript(page.says())
                     .class(cosmic::theme::Text::Custom(design::muted_text)),
@@ -3649,6 +3654,7 @@ mod tests {
                 vec![],
                 None,
                 1.0,
+                None,
             )
         }
 

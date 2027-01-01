@@ -50,6 +50,9 @@ pub(super) struct State {
     on_page: bool,
     generation: u64,
     pub(super) query: String,
+    /// Precompiled matcher for `query`, kept in sync with it so view and
+    /// incremental updates never recompile it while the query is unchanged.
+    compiled_query: Option<(String, Query)>,
     /// What was said of it, beyond what the rows keep.
     listening: heard::Listening,
     rows: Vec<Row>,
@@ -61,6 +64,9 @@ pub(super) struct State {
     in_terminals: HashSet<(Identity, PathBuf)>,
     /// Indices of the rows the query and scope admit, best first.
     visible: Vec<usize>,
+    /// Match quality for each entry in `visible` while a query is active,
+    /// avoiding repeated `Query::fit_with` calls during view rendering.
+    visible_fits: Vec<Fit>,
     /// How many rows the query admits at each reach, for the scope choice.
     counts: [usize; Reach::ALL.len()],
     /// The sessions found conversations resume with, and their accounts' names.
@@ -70,6 +76,9 @@ pub(super) struct State {
     pub(super) scope: Option<Scope>,
     /// Memoized folder-to-scope membership for the active `PlacesTable`.
     within_cache: (u64, HashMap<PathBuf, Within>),
+    /// Memoized directory-to-place labels across `Saved` and `Found` batches
+    /// for the current listing.
+    place_cache: HashMap<PathBuf, CachedPlace>,
     /// Directories conversations ran in that no longer exist.
     pub(super) missing: HashSet<PathBuf>,
     /// The untouched draft `/resume` was asked from, which the resumed
@@ -174,6 +183,38 @@ impl Selection {
 }
 
 impl State {
+    /// Returns the cached compiled query when it matches `self.query`.
+    pub(super) fn cached_query(&self) -> Option<&Query> {
+        self.compiled_query
+            .as_ref()
+            .filter(|(raw, _)| raw == &self.query)
+            .map(|(_, query)| query)
+    }
+
+    /// Compiles and caches `self.query` when it is non-empty and changed.
+    pub(super) fn sync_compiled_query(&mut self) -> Option<&Query> {
+        if self.query.trim().is_empty() {
+            self.compiled_query = None;
+            return None;
+        }
+        let stale = self
+            .compiled_query
+            .as_ref()
+            .is_none_or(|(raw, _)| raw != &self.query);
+        if stale {
+            let compiled = Query::new(&self.query);
+            self.compiled_query = Some((self.query.clone(), compiled));
+        }
+        self.compiled_query.as_ref().map(|(_, query)| query)
+    }
+
+    /// Match quality cached for `visible[index]` while searching.
+    pub(super) fn visible_fit(&self, index: usize) -> Option<Fit> {
+        (self.visible_fits.len() == self.visible.len())
+            .then(|| self.visible_fits.get(index).copied())
+            .flatten()
+    }
+
     /// Takes back what the picker said about a chat that was opening.
     pub(super) fn withdraw_wait(&mut self) {
         self.error
@@ -1820,11 +1861,13 @@ impl Cagents {
         }
         state.generation = state.generation.wrapping_add(1);
         state.query.clear();
+        state.compiled_query = None;
         state.emptied = false;
         state.listening.clear();
         state.rows.clear();
         state.discarded.clear();
         state.visible.clear();
+        state.visible_fits.clear();
         state.top = None;
         state.seeds = Arc::from([]);
         state.seed_accounts.clear();
@@ -1834,6 +1877,7 @@ impl Cagents {
         state.hidden = None;
         state.scope = scope;
         state.within_cache = (0, HashMap::new());
+        state.place_cache.clear();
         state.missing.clear();
         state.counts = Default::default();
         state.replace = None;
@@ -2084,6 +2128,7 @@ impl Cagents {
             Action::Query(query) => {
                 self.resume_ui.emptied = query.is_empty();
                 self.resume_ui.query = query;
+                self.resume_ui.sync_compiled_query();
                 let listening = self.listen();
                 self.refilter_resume();
                 Task::batch([self.reveal_resume_selection(), listening])
@@ -2543,8 +2588,8 @@ impl Cagents {
                     .collect();
                 self.resume_ui.in_terminals = self.conversations_in_terminals();
                 let asked_from = self.resume_ui.asked_from;
+                let mut place_cache = std::mem::take(&mut self.resume_ui.place_cache);
                 let shared_titles = self.shared_pane_given_names();
-                let mut place_cache = HashMap::new();
                 let mut rows = Vec::with_capacity(entries.len());
                 let mut hidden = None;
                 for (entry, identity) in entries {
@@ -2607,6 +2652,7 @@ impl Cagents {
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
+                state.place_cache = place_cache;
                 if let Some(hidden) = hidden {
                     state.hidden = Some(hidden);
                 }
@@ -2699,7 +2745,7 @@ impl Cagents {
                         })
                         .collect::<HashMap<_, _>>()
                 };
-                let mut place_cache = HashMap::new();
+                let mut place_cache = std::mem::take(&mut self.resume_ui.place_cache);
                 // Saved conversations learn what their transcripts say.
                 let matched = matched
                     .into_iter()
@@ -2787,6 +2833,7 @@ impl Cagents {
                     rows.push(row);
                 }
                 let state = &mut self.resume_ui;
+                state.place_cache = place_cache;
                 if !replaced_listed.is_empty() {
                     let mut index = 0;
                     state.rows.retain(|_| {
@@ -3098,15 +3145,20 @@ impl Cagents {
         let chosen = selected
             .as_ref()
             .and_then(|selection| selection.position(state.rows.iter()));
-        let (visible, counts) = resume_matches_cached(
+        let compiled = state.sync_compiled_query().is_some();
+        let (visible, visible_fits, counts) = resume_matches_cached(
             &state.rows,
             &state.query,
+            compiled
+                .then(|| state.compiled_query.as_ref().map(|(_, query)| query))
+                .flatten(),
             &state.listening,
             state.scope.as_ref(),
             &mut state.within_cache,
             chosen,
         );
         state.visible = visible;
+        state.visible_fits = visible_fits;
         state.counts = counts;
         state.selected = selected.and_then(|selection| {
             selection.position(state.visible.iter().map(|&index| &state.rows[index]))
@@ -3124,6 +3176,10 @@ impl Cagents {
             let row = state.visible.remove(now);
             let at = highlighted.min(state.visible.len());
             state.visible.insert(at, row);
+            if state.visible_fits.len() == state.visible.len() {
+                let fit = state.visible_fits.remove(now);
+                state.visible_fits.insert(at, fit);
+            }
             state.selected = Some(at);
         }
         state.note_top();
@@ -3195,15 +3251,20 @@ impl Cagents {
         state.results.reset();
         state.selected = None;
         state.returning = None;
-        let (visible, counts) = resume_matches_cached(
+        let compiled = state.sync_compiled_query().is_some();
+        let (visible, visible_fits, counts) = resume_matches_cached(
             &state.rows,
             &state.query,
+            compiled
+                .then(|| state.compiled_query.as_ref().map(|(_, query)| query))
+                .flatten(),
             &state.listening,
             state.scope.as_ref(),
             &mut state.within_cache,
             None,
         );
         state.visible = visible;
+        state.visible_fits = visible_fits;
         state.counts = counts;
         state.note_top();
     }
@@ -5167,7 +5228,10 @@ impl Cagents {
         // reopening needs.
         state.rows = Vec::new();
         state.visible = Vec::new();
+        state.visible_fits = Vec::new();
+        state.compiled_query = None;
         state.within_cache = (0, HashMap::new());
+        state.place_cache.clear();
         state.listening.clear();
         state.selected = None;
         state.returning = None;
@@ -5262,17 +5326,20 @@ fn resume_matches(
     chosen: Option<usize>,
 ) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
     let mut within_cache = (0, HashMap::new());
-    resume_matches_cached(rows, query, heard, scope, &mut within_cache, chosen)
+    let (visible, _, counts) =
+        resume_matches_cached(rows, query, None, heard, scope, &mut within_cache, chosen);
+    (visible, counts)
 }
 
 fn resume_matches_cached(
     rows: &[Row],
     query: &str,
+    compiled_query: Option<&Query>,
     heard: &heard::Listening,
     scope: Option<&Scope>,
     within_cache: &mut (u64, HashMap<PathBuf, Within>),
     chosen: Option<usize>,
-) -> (Vec<usize>, [usize; Reach::ALL.len()]) {
+) -> (Vec<usize>, Vec<Fit>, [usize; Reach::ALL.len()]) {
     let mut counts = [0; Reach::ALL.len()];
     let reach = scope.map_or(Reach::Everywhere, |scope| scope.reach);
     let table = scope.map(Scope::places_table);
@@ -5302,16 +5369,23 @@ fn resume_matches_cached(
                 visible.push(index);
             }
         }
-        return (visible, counts);
+        return (visible, Vec::new(), counts);
     }
 
-    let query = Query::new(query);
+    let owned_query;
+    let query = match compiled_query {
+        Some(query) => query,
+        None => {
+            owned_query = Query::new(query);
+            &owned_query
+        }
+    };
     let mut ranked = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| !row.gone)
         .filter_map(|(index, row)| {
-            let fit = query.fit_with(&row.keys, || heard.told(row, &query))?;
+            let fit = query.fit_with(&row.keys, || heard.told(row, query))?;
             Some((fit, index))
         })
         .collect::<Vec<_>>();
@@ -5337,7 +5411,13 @@ fn resume_matches_cached(
     }
     // Stable, so equally good matches stay newest first.
     ranked.sort_by_key(|(fit, _)| *fit);
-    (ranked.into_iter().map(|(_, index)| index).collect(), counts)
+    let mut visible = Vec::with_capacity(ranked.len());
+    let mut fits = Vec::with_capacity(ranked.len());
+    for (fit, index) in ranked {
+        visible.push(index);
+        fits.push(fit);
+    }
+    (visible, fits, counts)
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ fn routing_intent(probe_only: bool, saved: Option<TerminalSession>) -> CloseInte
         allow_active: false,
         unconfirmed: false,
         leaves_running: false,
+        belongs_to_chat: false,
         restore_keyboard_nav: false,
     }
 }
@@ -3686,6 +3687,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
         allow_active: true,
         unconfirmed: false,
         leaves_running: false,
+        belongs_to_chat: false,
         restore_keyboard_nav: false,
     });
     app.terminal_close_state.hidden.insert(live_card);
@@ -3736,6 +3738,7 @@ fn unconfirmed_exited_terminal_brings_pane_back_names_processes_and_offers_leave
                 allow_active: true,
                 unconfirmed: false,
                 leaves_running: false,
+                belongs_to_chat: false,
                 restore_keyboard_nav: false,
             });
             app.terminal_close_state.hidden.insert(card);
@@ -3874,4 +3877,116 @@ fn rejected_abandon_exited_clears_attempt_fence_for_subsequent_close() {
     assert!(!intent.pending);
     assert!(!intent.abandon_exited);
     assert!(intent.detail.is_some());
+}
+
+#[test]
+fn kept_terminal_report_right_aligns_dismiss_at_dialog_edge() {
+    let (mut app, card) = retry_close_fixture();
+    drop(app.begin_card_close(card));
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("close intent");
+    drop(app.terminal_close_finished(
+        card,
+        intent.terminal,
+        intent.proof,
+        intent.generation,
+        CloseOutcome::Kept("The terminal is still starting.".to_owned().into()),
+    ));
+    let dialog = super::super::dialog_ui::overlay(
+        app.terminal_close_dialog()
+            .expect("kept-terminal report dialog"),
+        None,
+        1.0,
+    );
+    let window = cosmic::iced::Size::new(1200.0, 900.0);
+    let (_, _, _, dismiss) =
+        super::super::dialog_ui::tests::action_geometry(dialog, window, &cancel_id());
+    let edge = (window.width + 560.0) / 2.0 - space::L;
+    assert!(
+        (dismiss.x + dismiss.width - edge).abs() < 1.0,
+        "Dismiss must sit at the dialog's right edge ({edge}), got {}",
+        dismiss.x + dismiss.width
+    );
+}
+
+#[test]
+fn active_terminal_close_copy_branches_for_standalone_shell_vs_chat_terminal() {
+    let (mut app, card) = retry_close_fixture();
+    drop(app.begin_card_close(card));
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("close intent");
+    drop(app.terminal_close_finished(
+        card,
+        intent.terminal,
+        intent.proof,
+        intent.generation,
+        CloseOutcome::Active,
+    ));
+    let standalone = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("active close intent");
+    assert!(!standalone.belongs_to_chat);
+    assert_eq!(
+        standalone.body(),
+        "Closing stops what is still running in this terminal."
+    );
+    assert!(!standalone.body().contains("chat it belongs to"));
+
+    let (mut app, card) = retry_close_fixture();
+    if let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|c| &mut c.kind) {
+        session.launch.program = "claude".into();
+    }
+    drop(app.begin_card_close(card));
+    let intent = app
+        .terminal_close_state
+        .intent
+        .clone()
+        .expect("close intent");
+    drop(app.terminal_close_finished(
+        card,
+        intent.terminal,
+        intent.proof,
+        intent.generation,
+        CloseOutcome::Active,
+    ));
+    let agent = app
+        .terminal_close_state
+        .intent
+        .as_ref()
+        .expect("active agent close intent");
+    assert!(agent.belongs_to_chat);
+    assert_eq!(
+        agent.body(),
+        "Closing stops what this terminal, or the chat it belongs to, is still running."
+    );
+}
+
+#[test]
+fn lingering_process_copy_states_plain_user_impact() {
+    use crate::terminal::ipc::{LostProcess, ProcessStart};
+
+    let empty = format_unconfirmed_exited_detail("unconfirmed", &[]);
+    assert!(!empty.contains("prove"), "{empty}");
+    assert!(empty.contains("background processes"), "{empty}");
+
+    let process = LostProcess {
+        process: ProcessStart {
+            pid: 4242,
+            start: 100,
+        },
+        name: "worker".into(),
+        command: "python3 worker.py".into(),
+        proved: false,
+    };
+    let listed = format_unconfirmed_exited_detail("unconfirmed", &[process]);
+    assert!(!listed.contains("prove"), "{listed}");
+    assert!(listed.contains("won't be stopped"), "{listed}");
 }
