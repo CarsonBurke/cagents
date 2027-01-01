@@ -638,14 +638,7 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
-                    }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
-                    }
-                    // The person closed the desktop's chooser: nothing to report.
-                    Ok(file_manager::Opened::Dismissed) => {}
+                    Ok(opened) => self.note_system_open(opened),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
@@ -658,32 +651,23 @@ impl Cagents {
             }
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
-                self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "Opened in your system browser because the integrated browser wasn't available",
-                        )
-                        .with_details(reason.to_string())
+                match result {
+                    // The page opened, as from any other link. What is wrong
+                    // with the integrated browser has a notice of its own.
+                    Ok(opened) => {
+                        tracing::info!(%reason, "a page for a browser pane went to the system browser");
+                        self.note_system_open(opened);
                     }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
-                            .with_details(reason.to_string())
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::error(
+                                Raised::Asked,
+                                "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
+                            )
+                            .with_details(format!("{reason}\n{error}")),
+                        );
                     }
-                    // The chooser the person closed came from the fallback,
-                    // so the notice still says why it appeared, without
-                    // claiming the page opened.
-                    Ok(file_manager::Opened::Dismissed) => TransientNotice::warning(
-                        Raised::Asked,
-                        "The integrated browser wasn't available, so the page was offered to your system browser",
-                    )
-                    .with_details(reason.to_string()),
-                    Err(error) => TransientNotice::error(
-                        Raised::Asked,
-                        "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
-                    )
-                    .with_details(format!("{reason}\n{error}")),
-                });
+                }
                 Task::none()
             }
             Message::FileRevealed(result) => {
@@ -4075,6 +4059,20 @@ impl Cagents {
         task
             })();
         Task::batch([settled, task])
+    }
+
+    /// Says what the system did with a page it was handed.
+    pub(super) fn note_system_open(&mut self, opened: file_manager::Opened) {
+        self.status = Some(match opened {
+            file_manager::Opened::WithApplication => {
+                TransientNotice::success(Raised::Asked, "Opened in the system browser")
+            }
+            file_manager::Opened::ShownInFolder(held) => {
+                TransientNotice::warning(Raised::Asked, held.notice("This file"))
+            }
+            // The person closed the desktop's chooser: nothing to report.
+            file_manager::Opened::Dismissed => return,
+        });
     }
 
     pub(super) fn owe_projection(&mut self, owed: OwedProjection) {

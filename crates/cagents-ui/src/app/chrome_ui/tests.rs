@@ -4303,13 +4303,13 @@ fn arrow_keys_step_focus_in_list_popups() {
 
 #[test]
 fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
-    let mut app = tab_fixture(4, 900.0);
+    let mut app = tab_fixture(4, 500.0);
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
     assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
 
-    // Widening past NARROW_TITLEBAR_WIDTH closes the overflow popover so focus
-    // is never stranded in an unanchored menu.
+    // Widening until the tools fit closes the overflow popover so focus is
+    // never stranded in an unanchored menu.
     let generation = app.workspace_view_generation;
     drop(app.update(Message::Viewport {
         generation,
@@ -4325,11 +4325,44 @@ fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
     // Narrowing again allows opening the overflow menu and running an action.
     drop(app.update(Message::Viewport {
         generation,
-        event: WorkspaceViewportEvent::Resized(900.0),
+        event: WorkspaceViewportEvent::Resized(500.0),
     }));
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
     assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
     let _ = app.update_chrome(Action::RunOverflow(OverflowCommand::ToggleInspectors));
     assert_eq!(app.chrome_ui.popup, None);
+}
+
+#[test]
+fn title_bar_tools_show_wherever_two_tabs_can_be_read_beside_them() {
+    let shown = |app: &Cagents| !app.titlebar_overflow_folded();
+    // Half a 1920 px screen with the projects beside it, and a laptop's
+    // whole one: the tools are there, however many tabs there are.
+    for width in [700.0, 940.0] {
+        for count in [0, 1, 4, 20] {
+            assert!(
+                shown(&tab_fixture(count, width)),
+                "{count} tabs in {width} px"
+            );
+        }
+    }
+    assert!(!shown(&tab_fixture(1, 400.0)));
+
+    // At every width, tools that show leave room to read two tabs, and a
+    // notice neither folds them nor brings them back.
+    let mut app = tab_fixture(4, 400.0);
+    for width in (400..1_200).step_by(10) {
+        app.workspace.resize_viewport(width as f32);
+        let before = shown(&app);
+        if before {
+            assert!(
+                app.last_tab_strip_width() >= crate::tab_strip::narrowest_strip(2),
+                "{width} px"
+            );
+        }
+        app.notices
+            .record(TransientNotice::warning(Raised::Background, "Something"));
+        assert_eq!(shown(&app), before, "{width} px");
+    }
 }
