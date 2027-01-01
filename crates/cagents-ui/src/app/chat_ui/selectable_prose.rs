@@ -1267,11 +1267,16 @@ fn build_text(
     flow: Option<flow_layout::Handle>,
     display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
 ) -> Element<'static, Message> {
-    let plain: Arc<str> = spans
-        .iter()
-        .map(|span| span.text.as_ref())
-        .collect::<String>()
-        .into();
+    let plain: Arc<str> = if spans.len() == 1 {
+        Arc::from(spans[0].text.as_ref())
+    } else {
+        let total: usize = spans.iter().map(|span| span.text.len()).sum();
+        let mut text = String::with_capacity(total);
+        for span in spans.iter() {
+            text.push_str(span.text.as_ref());
+        }
+        Arc::from(text)
+    };
     let highlights = if find.is_some() {
         super::find_navigation::inline_highlights(target, &plain)
     } else {
@@ -2190,6 +2195,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         state.settle_keyed();
         operation.custom(None, layout.bounds(), state);
         if state.stops.is_empty() {
+            return;
+        }
+        let mut skip = virtualized::SkipsFocusable(false);
+        operation.custom(None, Rectangle::default(), &mut skip);
+        if skip.0 {
             return;
         }
         state.stop_lines();

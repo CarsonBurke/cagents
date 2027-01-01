@@ -5569,6 +5569,8 @@ impl Runtime {
             }
         }
         let calendar = crate::ui_controls::Calendar::now();
+        let mut stamp_cache: HashMap<u64, Option<((String, String), Option<jiff::Timestamp>)>> =
+            HashMap::new();
         let mut changes = self.stamps_change_at;
         for position in returning.iter().copied().chain(start..end) {
             let index = newest - position;
@@ -5577,7 +5579,15 @@ impl Runtime {
             if let Some(cached) = cache.get_mut(key)
                 && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
             {
-                let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
+                let stamp = item.at.and_then(|at| {
+                    let entry = stamp_cache.entry(at / 1_000).or_insert_with(|| {
+                        recorded_message_stamp(at, &calendar)
+                            .map(|((_, label, full), next)| ((label, full), next))
+                    });
+                    entry
+                        .as_ref()
+                        .map(|((label, full), next)| ((at, label.clone(), full.clone()), *next))
+                });
                 changes = sooner(changes, stamp.as_ref().and_then(|(_, changes)| *changes));
                 cached.stamp = stamp.map(|(stamp, _)| stamp);
                 if is_parent {

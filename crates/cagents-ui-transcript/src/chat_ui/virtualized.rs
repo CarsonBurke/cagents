@@ -23,6 +23,10 @@ use std::{
 };
 
 const OVERSCAN: f32 = 600.0;
+/// Extra retention band beyond [`OVERSCAN`] before evicting already-mounted
+/// rows. Small back-and-forth scrolls near an overscan boundary keep those
+/// rows mounted instead of repeatedly tearing down and re-shaping them.
+const EVICT_HYSTERESIS: f32 = 300.0;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static CONSTRUCTED: Cell<usize> = const { Cell::new(0) }; }
 /// How many rows this thread has built, without the gaps between them, which
@@ -40,7 +44,73 @@ thread_local! {
     static LAYOUT_CHANGE_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Incremented each time any virtualized column runs `Widget::layout`.
     static COLUMN_LAYOUTS: Cell<u64> = const { Cell::new(0) };
+    /// When true, `Column::layout` updates descriptor offsets without mounting
+    /// any rows (used while an enclosing reader is still hidden behind its
+    /// cold-restoration veil and draws nothing from its content).
+    static DEFER_MOUNTING: Cell<bool> = const { Cell::new(false) };
+    /// Enclosing vertical column's viewport `(top, height)` relative to the
+    /// child row currently being laid out, so newly mounted nested vertical
+    /// columns size their initial window to the real clipped band instead of
+    /// mounting every block with a default `800px` bottom viewport.
+    static ACTIVE_VERTICAL_VIEWPORT: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    /// Actual viewport height of the enclosing anchored scrollable, used by an
+    /// unobserved top-level vertical column instead of the `800.0` fallback.
+    static ANCHORED_VIEWPORT_HEIGHT: Cell<Option<f32>> = const { Cell::new(None) };
 }
+
+/// Guard that suppresses row mounting inside nested virtualized columns while
+/// held, leaving estimated `PrefixSums` intact for scrollable sizing.
+pub struct DeferMountingGuard(bool);
+
+impl Drop for DeferMountingGuard {
+    fn drop(&mut self) {
+        DEFER_MOUNTING.with(|flag| flag.set(self.0));
+    }
+}
+
+/// Suppresses row mounting in virtualized columns for the duration of the guard.
+pub fn defer_mounting() -> DeferMountingGuard {
+    let previous = DEFER_MOUNTING.with(|flag| flag.replace(true));
+    DeferMountingGuard(previous)
+}
+
+/// Guard supplying the enclosing scrollable's viewport height to an unobserved
+/// top-level vertical column during layout.
+pub struct ViewportHeightGuard(Option<f32>);
+
+impl Drop for ViewportHeightGuard {
+    fn drop(&mut self) {
+        ANCHORED_VIEWPORT_HEIGHT.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Supplies `height` as the initial viewport height for unobserved top-level
+/// vertical columns for the duration of the guard.
+pub fn with_viewport_height(height: f32) -> ViewportHeightGuard {
+    let previous = ANCHORED_VIEWPORT_HEIGHT.with(|slot| slot.replace(Some(height)));
+    ViewportHeightGuard(previous)
+}
+
+struct VerticalViewportGuard(Option<(f32, f32)>);
+
+impl VerticalViewportGuard {
+    fn enter(top: f32, height: f32) -> Self {
+        let previous = ACTIVE_VERTICAL_VIEWPORT.with(|slot| slot.replace(Some((top, height))));
+        Self(previous)
+    }
+}
+
+impl Drop for VerticalViewportGuard {
+    fn drop(&mut self) {
+        ACTIVE_VERTICAL_VIEWPORT.with(|slot| slot.set(self.0));
+    }
+}
+
+/// Probe handed to `Operation::custom` by widgets that would otherwise do
+/// expensive focusable-only geometry work (such as laying out link bounds).
+/// Operations that never visit `Operation::focusable` (like [`UpdateViewport`]
+/// or bounds scans) set `.0 = true`.
+pub struct SkipsFocusable(pub bool);
 
 pub(super) fn note_layout_change() {
     LAYOUT_CHANGE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
@@ -1160,6 +1230,7 @@ impl State {
                     })
                     .collect(),
             );
+            self.realized = 0..0;
             self.descriptors = stamp.revision;
             self.shape_revision = stamp.shape;
         }
@@ -1196,6 +1267,7 @@ impl State {
             self.aliases.clear();
             self.aliased.clear();
             self.logical.take();
+            self.realized = 0..0;
             return;
         }
 
@@ -1357,16 +1429,49 @@ impl PrefixSums {
     }
 }
 
-fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize> {
+fn visible_with_margin(
+    offsets: &PrefixSums,
+    top: f32,
+    height: f32,
+    margin: f32,
+) -> std::ops::Range<usize> {
     let count = offsets.len();
     let first = offsets
-        .partition_point(|offset| offset < top - OVERSCAN)
+        .partition_point(|offset| offset < top - margin)
         .saturating_sub(1)
         .min(count);
     let end = offsets
-        .partition_point(|offset| offset <= top + height + OVERSCAN)
+        .partition_point(|offset| offset <= top + height + margin)
         .min(count);
     first..end.max(first)
+}
+
+fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize> {
+    visible_with_margin(offsets, top, height, OVERSCAN)
+}
+
+/// Rows required within [`OVERSCAN`] of the viewport, while keeping already-
+/// mounted rows that still lie within `OVERSCAN + EVICT_HYSTERESIS` so small
+/// back-and-forth scrolls do not immediately evict and re-mount boundary rows.
+fn retained_range(
+    offsets: &PrefixSums,
+    top: f32,
+    height: f32,
+    current: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let must = visible(offsets, top, height);
+    let count = offsets.len();
+    let current = current.start.min(count)..current.end.min(count);
+    if current.is_empty() {
+        return must;
+    }
+    let keep = visible_with_margin(offsets, top, height, OVERSCAN + EVICT_HYSTERESIS);
+    if current.end <= keep.start || current.start >= keep.end {
+        return must;
+    }
+    let retained_start = current.start.max(keep.start);
+    let retained_end = current.end.min(keep.end);
+    must.start.min(retained_start)..must.end.max(retained_end)
 }
 
 fn record_height(
@@ -1498,6 +1603,21 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 state.prepare_rows(descriptors, self.stamp, constraint_changed);
             }
         }
+        if DEFER_MOUNTING.with(Cell::get) {
+            if !state.mounted.is_empty()
+                || !tree.children.is_empty()
+                || state.mounted_elements.is_some()
+            {
+                state.mounted.clear();
+                tree.children.clear();
+                state.mounted_elements = None;
+                state.realized = 0..0;
+                note_layout_change();
+            }
+            state.observed = None;
+            let total = state.offsets.total();
+            return layout::Node::with_children(self.axis.size(total, width), Vec::new());
+        }
         let child_max = match self.axis {
             Axis::Vertical => Size::new(limits.max().width, f32::INFINITY),
             Axis::Horizontal => Size::new(f32::INFINITY, f32::INFINITY),
@@ -1526,17 +1646,38 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             let mut element_scratch: HashMap<u64, Element<'static, Message>> = HashMap::new();
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
-                    top: 0.0,
-                    height: 800.0,
-                    bottom: self.axis == Axis::Vertical,
+                let viewport = state.observed.or(self.window.get()).unwrap_or_else(|| {
+                    if self.axis == Axis::Vertical {
+                        if let Some((parent_top, parent_height)) =
+                            ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)
+                        {
+                            Viewport {
+                                top: parent_top,
+                                height: parent_height,
+                                bottom: false,
+                            }
+                        } else {
+                            Viewport {
+                                top: 0.0,
+                                height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
+                                bottom: true,
+                            }
+                        }
+                    } else {
+                        Viewport {
+                            top: 0.0,
+                            height: 800.0,
+                            bottom: false,
+                        }
+                    }
                 });
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
                     viewport.top
                 };
-                let range = visible(&state.offsets, top, viewport.height);
+                let range =
+                    retained_range(&state.offsets, top, viewport.height, state.realized.clone());
                 if range.is_empty() && !nodes.is_empty() {
                     break;
                 }
@@ -1554,6 +1695,12 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 let mut changed = false;
                 if same_mounted {
                     for (slot, index) in range.enumerate() {
+                        let _vp = (self.axis == Axis::Vertical).then(|| {
+                            VerticalViewportGuard::enter(
+                                (top - state.offsets.prefix(index)).max(0.0),
+                                viewport.height,
+                            )
+                        });
                         let desc = &shared.descriptors[index];
                         let key = desc.key;
                         let revision = desc.revision;
@@ -1637,6 +1784,12 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                         );
                     }
                     for index in range {
+                        let _vp = (self.axis == Axis::Vertical).then(|| {
+                            VerticalViewportGuard::enter(
+                                (top - state.offsets.prefix(index)).max(0.0),
+                                viewport.height,
+                            )
+                        });
                         let desc = &shared.descriptors[index];
                         let key = desc.key;
                         let revision = desc.revision;
@@ -1753,17 +1906,38 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         } else {
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
-                    top: 0.0,
-                    height: 800.0,
-                    bottom: self.axis == Axis::Vertical,
+                let viewport = state.observed.or(self.window.get()).unwrap_or_else(|| {
+                    if self.axis == Axis::Vertical {
+                        if let Some((parent_top, parent_height)) =
+                            ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)
+                        {
+                            Viewport {
+                                top: parent_top,
+                                height: parent_height,
+                                bottom: false,
+                            }
+                        } else {
+                            Viewport {
+                                top: 0.0,
+                                height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
+                                bottom: true,
+                            }
+                        }
+                    } else {
+                        Viewport {
+                            top: 0.0,
+                            height: 800.0,
+                            bottom: false,
+                        }
+                    }
                 });
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
                     viewport.top
                 };
-                let range = visible(&state.offsets, top, viewport.height);
+                let range =
+                    retained_range(&state.offsets, top, viewport.height, state.realized.clone());
                 // A measurement in this layout can shrink the mounted source
                 // below the old observed viewport. Keep this pass's native owners
                 // until the parent refreshes that viewport; dropping them here can
@@ -1786,6 +1960,12 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 let mut changed = false;
                 if same_mounted {
                     for (slot, index) in range.enumerate() {
+                        let _vp = (self.axis == Axis::Vertical).then(|| {
+                            VerticalViewportGuard::enter(
+                                (top - state.offsets.prefix(index)).max(0.0),
+                                viewport.height,
+                            )
+                        });
                         let row = &mut self.rows[index];
                         let key = row.key;
                         let revision = row.revision;
@@ -1819,6 +1999,12 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                             .map(|((_, key), child)| (key, child)),
                     );
                     for index in range {
+                        let _vp = (self.axis == Axis::Vertical).then(|| {
+                            VerticalViewportGuard::enter(
+                                (top - state.offsets.prefix(index)).max(0.0),
+                                viewport.height,
+                            )
+                        });
                         let row = &mut self.rows[index];
                         let key = row.key;
                         let revision = row.revision;
@@ -2505,6 +2691,7 @@ pub struct UpdateViewport {
     clip: Option<Rectangle>,
     pending: Option<(Rectangle, Vector)>,
     pub changed: bool,
+    pub has_horizontal: bool,
 }
 impl Operation for UpdateViewport {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
@@ -2539,11 +2726,18 @@ impl Operation for UpdateViewport {
         self.pending = Some((bounds, translation));
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(skip) = state.downcast_mut::<SkipsFocusable>() {
+            skip.0 = true;
+            return;
+        }
         if let Some(policy) = state.downcast_mut::<PlaceholderPolicy>() {
             policy.visit = false;
             return;
         }
         if let (Some(state), Some(viewport)) = (state.downcast_mut::<State>(), self.clip) {
+            if state.axis == Axis::Horizontal {
+                self.has_horizontal = true;
+            }
             let (top, height) = match state.axis {
                 Axis::Vertical => (
                     (viewport.y + self.translation.y - bounds.y).max(0.0),
@@ -2554,7 +2748,7 @@ impl Operation for UpdateViewport {
                     viewport.width,
                 ),
             };
-            let wanted = visible(&state.offsets, top, height);
+            let wanted = retained_range(&state.offsets, top, height, state.realized.clone());
             if wanted != state.realized {
                 self.changed = true;
                 operation::invalidate_layout();

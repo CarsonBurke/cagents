@@ -116,6 +116,8 @@ struct ReaderState {
     says_loading: bool,
     a11y_id: Id,
     ticks: std::cell::RefCell<ticks::Drawn>,
+    has_horizontal: bool,
+    last_viewport_size: Option<Size>,
 }
 
 /// How long a conversation being prepared stays blank before it says so. It
@@ -1621,6 +1623,10 @@ impl Operation for ItemBounds<'_> {
         self.in_placeholders = false;
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(skip) = state.downcast_mut::<virtualized::SkipsFocusable>() {
+            skip.0 = true;
+            return;
+        }
         if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
             policy.visit = true;
             self.in_placeholders = true;
@@ -3002,6 +3008,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             says_loading: false,
             a11y_id: Id::unique(),
             ticks: Default::default(),
+            has_horizontal: false,
+            last_viewport_size: None,
         })
     }
 
@@ -3052,7 +3060,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             state.steady = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
-            // exact selected source is prepared; never retain its old widgets.
+            // exact selected source is prepared; never retain its old widgets
+            // or spend layout mounting placeholder rows hidden behind the veil.
+            let _defer = state.revealing.then(virtualized::defer_mounting);
             return self
                 .content
                 .as_widget_mut()
@@ -3092,6 +3102,11 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         }
         drop(read_part);
         let _relayout_stand_ins = flow_layout::hold_relayout_stand_ins();
+        let _viewport_height = limits
+            .max()
+            .height
+            .is_finite()
+            .then(|| virtualized::with_viewport_height(limits.max().height));
         let content_part = layout_part("anchored content");
         let layouts_before = virtualized::column_layouts();
         let changes_before = virtualized::layout_change_epoch();
@@ -3275,6 +3290,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut viewport,
                 );
+                state.has_horizontal = viewport.has_horizontal;
+                state.last_viewport_size = Some(node.size());
                 if !viewport.changed {
                     break;
                 }
@@ -3355,6 +3372,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 renderer,
                 &mut virtual_viewport,
             );
+            state.has_horizontal = virtual_viewport.has_horizontal;
+            state.last_viewport_size = Some(node.size());
             drop(viewport_part);
             if !virtual_viewport.changed {
                 if estimated {
@@ -3667,15 +3686,56 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 viewport,
             );
         }
-        let mut virtual_viewport = virtualized::UpdateViewport::default();
-        self.content.as_widget_mut().operate(
-            &mut tree.children[0],
-            layout,
-            renderer,
-            &mut virtual_viewport,
-        );
-        if virtual_viewport.changed && (!revealing || !self.restoration_pending) {
-            shell.invalidate_layout();
+        let mut after = ReadAnchorTop::default();
+        if self.target.is_some() {
+            self.content.as_widget_mut().operate(
+                &mut tree.children[0],
+                layout,
+                renderer,
+                &mut after,
+            );
+        }
+        if !(revealing && self.restoration_pending) {
+            let (has_horizontal, last_viewport_size) = {
+                let state = tree.state.downcast_ref::<ReaderState>();
+                (state.has_horizontal, state.last_viewport_size)
+            };
+            let outer_moved = self.target.is_none()
+                || revealing
+                || before.0 != after.0
+                || before.2
+                || after.2
+                || last_viewport_size != Some(layout.bounds().size());
+            let inner_could_scroll = has_horizontal
+                && matches!(
+                    event,
+                    Event::Mouse(
+                        mouse::Event::WheelScrolled { .. }
+                            | mouse::Event::CursorMoved { .. }
+                            | mouse::Event::ButtonPressed(_)
+                            | mouse::Event::ButtonReleased(_)
+                    ) | Event::Touch(_)
+                        | Event::Keyboard(_)
+                        | Event::Window(
+                            iced::window::Event::RedrawRequested(_)
+                                | iced::window::Event::Resized(_)
+                        )
+                );
+            if outer_moved || inner_could_scroll {
+                let mut virtual_viewport = virtualized::UpdateViewport::default();
+                self.content.as_widget_mut().operate(
+                    &mut tree.children[0],
+                    layout,
+                    renderer,
+                    &mut virtual_viewport,
+                );
+                let state = tree.state.downcast_mut::<ReaderState>();
+                state.has_horizontal = virtual_viewport.has_horizontal;
+                state.last_viewport_size = Some(layout.bounds().size());
+                if virtual_viewport.changed {
+                    shell.invalidate_layout();
+                }
+            }
         }
         if tree.state.downcast_ref::<ReaderState>().needs_layout {
             shell.invalidate_layout();
@@ -3684,10 +3744,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if self.target.is_none() {
             return;
         }
-        let mut after = ReadAnchorTop::default();
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, &mut after);
         if let Some(top) = after.0 {
             let geometry = Geometry {
                 viewport: layout.bounds().size(),

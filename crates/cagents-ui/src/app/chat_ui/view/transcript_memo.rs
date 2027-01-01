@@ -55,9 +55,20 @@ impl DirtyTranscript {
     }
 }
 
-fn history_space(key: u64, height: f32, notice: Option<HistoryNotice>) -> LogicalRowSpec {
+const EARLIER_HISTORY_KEY: u64 = 0x6561_726c_6965_7200;
+const EMPTY_STATE_KEY: u64 = 0x656d_7074_7973_7400;
+const CLOSING_CAPTION_KEY: u64 = 0x636c_6f73_696e_6700;
+const CLOSING_ACTIVITY_KEY: u64 = 0x636c_6f73_696e_6701;
+
+fn history_space(
+    key: u64,
+    height: f32,
+    notice: Option<HistoryNotice>,
+    theme_key: u64,
+    target: Target,
+) -> LogicalRowSpec {
     let mut revision = crate::fingerprint::hasher();
-    (height.to_bits(), &notice).hash(&mut revision);
+    (theme_key, target, height.to_bits(), &notice).hash(&mut revision);
     LogicalRowSpec {
         key,
         revision: revision.finish(),
@@ -732,6 +743,15 @@ impl Runtime {
                 (TurnPart::Edits, _) => self.turn_edits_estimate(turn),
                 (TurnPart::Worked, _) => timeline_row(),
                 (TurnPart::Card(_), Some(_)) => coordination::card_estimate(cached),
+                (TurnPart::Prose(_), Some(item)) if rhythm != Rhythm::Line => {
+                    let fallback = row_estimate(item, rhythm, 0.0, content_width);
+                    let drawn = cached
+                        .and_then(|cached| cached.document.as_ref())
+                        .map_or(fallback, |document| {
+                            document.stats(&[]).estimate(settings).max(fallback)
+                        });
+                    drawn + footer
+                }
                 (_, Some(item)) => row_estimate(item, rhythm, footer, content_width),
                 (_, None) => self.steps_row_estimate(turn),
             };
@@ -804,6 +824,7 @@ impl Runtime {
     fn build_prefix_specs(
         &self,
         unloaded: Unloaded,
+        theme_key: u64,
         reset_controls: Option<&crate::app::account_ui::resets::Controls>,
     ) -> (PrefixKey, Vec<LogicalRowSpec>) {
         let mut specs = Vec::new();
@@ -815,11 +836,13 @@ impl Runtime {
                 HISTORY_BEFORE_KEY,
                 unloaded.before,
                 history_notice.clone(),
+                theme_key,
+                self.target,
             ));
         } else if self.snapshot.has_earlier {
             specs.push(LogicalRowSpec {
-                key: 0,
-                revision: 0,
+                key: EARLIER_HISTORY_KEY,
+                revision: hash_value(&(theme_key, self.target, paging_earlier, paging_disabled)),
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
@@ -850,8 +873,8 @@ impl Runtime {
         });
         if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
-                key: 0,
-                revision: 0,
+                key: EMPTY_STATE_KEY,
+                revision: hash_value(&(theme_key, std::mem::discriminant(&page))),
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
@@ -882,6 +905,7 @@ impl Runtime {
     fn build_suffix_specs(
         &self,
         unloaded: Unloaded,
+        theme_key: u64,
         transitioning: bool,
     ) -> (SuffixKey, Vec<LogicalRowSpec>) {
         fn hash_local_prompt(prompt: &super::prompt::LocalPrompt, hasher: &mut impl Hasher) {
@@ -1018,8 +1042,13 @@ impl Runtime {
             });
         } else if let Some((_, caption, full, again, _)) = &closing_caption {
             specs.push(LogicalRowSpec {
-                key: 0,
-                revision: 0,
+                key: CLOSING_CAPTION_KEY,
+                revision: hash_value(&(
+                    theme_key,
+                    self.target,
+                    &closing_caption,
+                    self.finished_stamp.is_some(),
+                )),
                 estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
@@ -1037,6 +1066,8 @@ impl Runtime {
                 HISTORY_AFTER_KEY,
                 unloaded.after,
                 history_notice.clone(),
+                theme_key,
+                self.target,
             ));
         }
         let queued_hash = self.queued.as_ref().map(|queued| {
@@ -1191,8 +1222,15 @@ impl Runtime {
             });
         if closing_activity.is_some() {
             specs.push(LogicalRowSpec {
-                key: 0,
-                revision: 0,
+                key: CLOSING_ACTIVITY_KEY,
+                revision: hash_value(&(
+                    theme_key,
+                    self.target,
+                    &closing_activity,
+                    self.snapshot.busy,
+                    self.snapshot.has_later,
+                    self.stopping_turn(),
+                )),
                 estimate: timeline_row(),
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Line),
@@ -1289,8 +1327,11 @@ impl Runtime {
             schedule_stops_hash,
         };
 
-        let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
-        let (suffix_key, suffix_specs) = self.build_suffix_specs(unloaded, transitioning);
+        let theme_key = hash_value(&(dark, global.prose_inks));
+        let (prefix_key, prefix_specs) =
+            self.build_prefix_specs(unloaded, theme_key, reset_controls);
+        let (suffix_key, suffix_specs) =
+            self.build_suffix_specs(unloaded, theme_key, transitioning);
 
         let find_state = self.find.as_ref().map(|_| {
             (
@@ -2011,6 +2052,24 @@ impl Runtime {
                 virtualized::BuiltRow::Retained {
                     fingerprint: revision,
                     build: Box::new(move || self.turn_part_view(turn, part, markdown_settings)),
+                }
+            }
+            RowBuild::HistorySpace { .. }
+            | RowBuild::EarlierHistory { .. }
+            | RowBuild::EmptyState { .. }
+            | RowBuild::ClosingCaption { .. }
+            | RowBuild::ClosingActivity => {
+                let row = row.clone();
+                virtualized::BuiltRow::Retained {
+                    fingerprint: revision,
+                    build: Box::new(move || {
+                        self.build_owned_transcript_row(
+                            &row,
+                            markdown_settings,
+                            transitioning,
+                            None,
+                        )
+                    }),
                 }
             }
             _ => virtualized::BuiltRow::Owned(self.build_owned_transcript_row(
@@ -3984,6 +4043,105 @@ mod tests {
             hash_value(&prose::appearance(&base)),
             hash_value(&prose::appearance(&serif)),
             "changing chat font family must invalidate retained prose rows"
+        );
+    }
+
+    #[test]
+    fn closing_activity_row_is_retained_across_unchanged_relayouts_and_invalidates_on_change() {
+        let items = seeded_turns(4);
+        let (mut runtime, handle) = frame_cost::live_runtime(&items);
+        let mut busy = chat::Snapshot::clone(&handle.snapshot());
+        busy.busy = true;
+        busy.generation += 1;
+        handle.publish_delta_snapshot_for_test(busy);
+        runtime.refresh();
+        let shortcuts = crate::settings::KeyboardShortcuts::default();
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(720.0, 600.0));
+        let theme = cosmic::theme::active();
+        let settings = design::markdown_settings(&theme, design::TEXT_TRANSCRIPT);
+
+        // Build the live layout column directly to exercise unchanged relayout
+        // without RetainedSubtree short-circuiting Column::layout.
+        let built = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            true,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        assert!(
+            matches!(built.builds.last(), Some(RowBuild::ClosingActivity)),
+            "busy transcript should end with ClosingActivity"
+        );
+        fn make_col<'a>(
+            rt: &'a Runtime,
+            built: &TranscriptBuild,
+            settings: markdown::Settings,
+        ) -> Element<'a, Message> {
+            let builds = Rc::clone(&built.builds);
+            virtualized::observed_retained_shared_column(
+                Rc::clone(&built.descriptors),
+                built.stamp,
+                Default::default(),
+                move |index, revision| {
+                    rt.build_transcript_row_built(&builds[index], revision, settings, false, None)
+                },
+                || {},
+                None,
+                |_| {},
+            )
+        }
+        let mut col1 = make_col(&runtime, &built, settings);
+        let mut tree = Tree::new(&col1);
+        let _ = col1.as_widget_mut().layout(&mut tree, &renderer, &limits);
+
+        let rows_before = virtualized::constructed_rows();
+        let epoch_before = virtualized::layout_change_epoch();
+        let mut col2 = make_col(&runtime, &built, settings);
+        let _ = col2.as_widget_mut().layout(&mut tree, &renderer, &limits);
+        assert_eq!(
+            virtualized::constructed_rows(),
+            rows_before,
+            "unchanged relayout must retain ClosingActivity without rebuilding it"
+        );
+        assert_eq!(
+            virtualized::layout_change_epoch(),
+            epoch_before,
+            "unchanged relayout with retained ClosingActivity must stay steady"
+        );
+        drop(col2);
+        drop(col1);
+
+        // Changing busy -> idle replaces ClosingActivity with ClosingCaption and
+        // updates the descriptors cleanly.
+        let mut idle = chat::Snapshot::clone(&handle.snapshot());
+        idle.busy = false;
+        idle.finished_at = Some(1_700_000_000_000);
+        idle.generation += 1;
+        handle.publish_delta_snapshot_for_test(idle);
+        runtime.refresh();
+        let _ = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let built_idle = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            true,
+            Unloaded::default(),
+            false,
+            None,
+        );
+        assert!(
+            matches!(
+                built_idle.builds.last(),
+                Some(RowBuild::ClosingCaption { .. })
+            ),
+            "settled transcript should end with ClosingCaption"
+        );
+        assert_ne!(
+            built_idle.descriptors.last().unwrap().revision,
+            0,
+            "ClosingCaption must carry a content-derived non-zero revision"
         );
     }
 }

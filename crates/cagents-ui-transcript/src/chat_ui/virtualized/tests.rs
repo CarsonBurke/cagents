@@ -1,5 +1,9 @@
 use super::*;
-use std::{cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+};
 
 type Message = ();
 
@@ -1365,4 +1369,207 @@ fn a_press_elsewhere_takes_the_keyboard_from_a_row_out_of_view() {
         assert!(!focused(&mut ui, &renderer), "shared: {shared}");
         assert_eq!(messages, [], "shared: {shared}");
     }
+}
+
+#[test]
+fn hysteresis_retains_boundary_rows_on_small_scroll_and_evicts_past_band() {
+    let renderer = crate::tests::headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+    let built = Rc::new(Cell::new(0usize));
+    let window = Window::default();
+    let descriptors: Rc<Vec<Descriptor>> = Rc::new(
+        (0..100u64)
+            .map(|index| Descriptor {
+                key: index + 1,
+                revision: 1,
+                estimate: 100.0,
+                aliases: Rc::from([]),
+                anchor: false,
+                logical: None,
+                descendants: LogicalRanges::default(),
+                space: false,
+            })
+            .collect(),
+    );
+    let stamp = DescriptorStamp {
+        shape: next_revision(),
+        revision: next_revision(),
+        transition: None,
+    };
+    let make = || -> Element<'static, Message> {
+        let built = Rc::clone(&built);
+        observed_retained_shared_column(
+            Rc::clone(&descriptors),
+            stamp,
+            window.clone(),
+            move |_index, revision| {
+                let built = Rc::clone(&built);
+                BuiltRow::Retained {
+                    fingerprint: revision,
+                    build: Box::new(move || {
+                        built.set(built.get() + 1);
+                        widget::Space::new().width(100.0).height(100.0).into()
+                    }),
+                }
+            },
+            || {},
+            None,
+            |_| {},
+        )
+    };
+
+    // Start at top=1000, height=400 -> required range covers [400, 2000] (rows 3..=20).
+    window.set(Some(Viewport {
+        top: 1_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let mut tree = Tree::new(&col);
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_start = tree.state.downcast_ref::<State>().realized.clone();
+
+    // Scroll up by 120px: mounts newly entering row(s) at the top.
+    window.set(Some(Viewport {
+        top: 880.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_up = tree.state.downcast_ref::<State>().realized.clone();
+    assert!(range_up.start < range_start.start);
+    let builds_after_up = built.get();
+
+    // Scroll back down by 120px: rows just mounted stay inside EVICT_HYSTERESIS,
+    // so nothing is evicted and no row is rebuilt.
+    window.set(Some(Viewport {
+        top: 1_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_back = tree.state.downcast_ref::<State>().realized.clone();
+    assert_eq!(range_back, range_up);
+    assert_eq!(built.get(), builds_after_up);
+
+    // Scrolling far past OVERSCAN + EVICT_HYSTERESIS still evicts old rows cleanly.
+    window.set(Some(Viewport {
+        top: 5_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_far = tree.state.downcast_ref::<State>().realized.clone();
+    assert!(range_far.start > range_up.end);
+}
+
+#[test]
+fn defer_mounting_preserves_estimated_extent_without_constructing_rows() {
+    let renderer = crate::tests::headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+    let built = Rc::new(Cell::new(0usize));
+    let descriptors: Rc<Vec<Descriptor>> = Rc::new(
+        (0..20u64)
+            .map(|index| Descriptor {
+                key: index + 1,
+                revision: 1,
+                estimate: 100.0,
+                aliases: Rc::from([]),
+                anchor: false,
+                logical: None,
+                descendants: LogicalRanges::default(),
+                space: false,
+            })
+            .collect(),
+    );
+    let stamp = DescriptorStamp {
+        shape: next_revision(),
+        revision: next_revision(),
+        transition: None,
+    };
+    let make = || -> Element<'static, Message> {
+        let built = Rc::clone(&built);
+        observed_retained_shared_column(
+            Rc::clone(&descriptors),
+            stamp,
+            Default::default(),
+            move |_index, revision| {
+                let built = Rc::clone(&built);
+                BuiltRow::Retained {
+                    fingerprint: revision,
+                    build: Box::new(move || {
+                        built.set(built.get() + 1);
+                        widget::Space::new().width(100.0).height(100.0).into()
+                    }),
+                }
+            },
+            || {},
+            None,
+            |_| {},
+        )
+    };
+
+    let mut col = make();
+    let mut tree = Tree::new(&col);
+    let deferred_node = {
+        let _defer = defer_mounting();
+        col.as_widget_mut().layout(&mut tree, &renderer, &limits)
+    };
+    assert_eq!(deferred_node.size().height, 2_000.0);
+    assert_eq!(built.get(), 0, "deferred pass must not construct rows");
+    assert!(tree.state.downcast_ref::<State>().observed.is_none());
+
+    // Once the veil lifts, ordinary layout mounts rows normally.
+    let mut col = make();
+    let ready_node = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    assert_eq!(ready_node.size().height, 2_000.0);
+    assert!(built.get() > 0);
+}
+
+#[test]
+fn nested_vertical_column_inherits_parent_viewport_on_initial_mount() {
+    let renderer = crate::tests::headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+    let outer_window = Window::default();
+    // Outer viewport shows y=2000..2400; row 0 occupies y=0..2000 (entirely
+    // above viewport, only its bottom 600px within OVERSCAN).
+    outer_window.set(Some(Viewport {
+        top: 2_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let inner_mounted = Rc::new(RefCell::new(Vec::<usize>::new()));
+    let inner_mounted_ref = Rc::clone(&inner_mounted);
+    let outer_rows: Vec<Row<'static, Message>> = vec![
+        Row::new(1, 1, 2_000.0, None, move || {
+            let inner_rows: Vec<Row<'static, Message>> = (0..20usize)
+                .map(|block| {
+                    let inner_mounted = Rc::clone(&inner_mounted_ref);
+                    Row::new((block + 1) as u64, 1, 100.0, None, move || {
+                        inner_mounted.borrow_mut().push(block);
+                        widget::Space::new().width(100.0).height(100.0).into()
+                    })
+                })
+                .collect();
+            column(inner_rows, Default::default())
+        }),
+        Row::new(2, 1, 600.0, None, || {
+            widget::Space::new().width(100.0).height(600.0).into()
+        }),
+    ];
+    let mut outer = column(outer_rows, outer_window);
+    let mut tree = Tree::new(&outer);
+    let _ = outer.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let built = inner_mounted.borrow();
+    assert!(
+        !built.contains(&0),
+        "upper offscreen blocks of row 0 must not mount on initial layout, got: {built:?}"
+    );
+    assert!(
+        built.contains(&19),
+        "lower blocks within outer overscan must still mount, got: {built:?}"
+    );
 }
