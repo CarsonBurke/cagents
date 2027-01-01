@@ -10,7 +10,8 @@ use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
-    ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
+    ChatDraftDelivery, ChatDraftModel, DraftedQueue, ExitedQueueKey, QueueConversation,
+    RestoredQueue, SavedQueue, SentAfter,
 };
 use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
@@ -215,7 +216,7 @@ mod kept_place;
 pub(in crate::app) mod limit_wait;
 use field_value::FieldValue;
 pub(super) use kept_draft::KeptWork;
-use kept_draft::{ConfirmedLoss, QueueConversation, ReturnedQueueMessages};
+use kept_draft::{ConfirmedLoss, ReturnedQueueMessages};
 use revised::Revised;
 mod held_choice;
 mod held_first_send;
@@ -1299,7 +1300,7 @@ pub(super) struct State {
     /// The conversation each of the workspace's `returned_chat_queues` was left
     /// in, where this window knows it. The saved checkpoint doesn't name it, so
     /// after a restart it is known only while the pane still has that chat.
-    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
+    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), QueueConversation>,
     /// The messages of those receipts by ID, since this window opened. Another
     /// receipt of the conversation can hold some of them among others.
     returned_queue_messages: ReturnedQueueMessages,
@@ -1518,9 +1519,14 @@ impl State {
             .clone_from(&workspace.chat_update_held);
         state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
         for card in workspace.cards.iter() {
+            if let Some(receipt) = workspace.drafted_chat_queues.get(&card.id)
+                && let Some(receipt) = receipt.opened(workspace, card)
+            {
+                state.returned_queue_messages.restore(card.id, receipt);
+            }
             if let CardKind::Chat(session) = &card.kind
                 && let Some(queues) = workspace.returned_chat_queues.get(&card.id)
-                && let Some(conversation) = kept_draft::QueueConversation::of(session)
+                && let Some(conversation) = QueueConversation::of(session)
             {
                 state.returned_queue_conversations.extend(
                     queues
@@ -4496,18 +4502,15 @@ impl RestoredWaiting {
         messages: &[chat::QueuedMessage],
         delivery: RecoveredDelivery,
     ) -> Option<(String, Vec<Attachment>, Self)> {
-        Self::collect_queues(
-            &[QueueForDraft::unnamed(messages)],
-            delivery,
-            &mut Default::default(),
-            |_| true,
-        )
+        Self::collect_queues(&[QueueForDraft::unnamed(messages)], delivery, None, |_| {
+            true
+        })
     }
 
     fn collect_queues(
         queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
-        returned: &mut ReturnedQueueMessages,
+        mut recipient: Option<(CardId, &mut ReturnedQueueMessages)>,
         mut wanted: impl FnMut(&chat::QueuedMessage) -> bool,
     ) -> Option<(String, Vec<Attachment>, Self)> {
         let mut text = String::new();
@@ -4520,7 +4523,6 @@ impl RestoredWaiting {
             delivery,
         };
         for queue in queues {
-            let mut ids = returned.for_conversation(queue.conversation.clone());
             for message in queue.messages.iter().filter(|message| wanted(message)) {
                 if message.cut_text().is_some() {
                     notice.cut.push(message.clone());
@@ -4534,13 +4536,14 @@ impl RestoredWaiting {
                 // A preview or a notice about somebody else's message never
                 // entered the draft. Its full text may still turn up later.
                 if message.editable
-                    && let Some(ids) = ids.as_deref_mut()
+                    && let Some((card, returned)) = recipient.as_mut()
+                    && let Some(conversation) = &queue.conversation
                     && (!body.is_empty()
                         || message.attachments.iter().any(|attachment| {
                             attachment.reference.is_some()
                                 || !attachment.path.as_os_str().is_empty()
                         }))
-                    && !ids.insert(message.id.clone())
+                    && !returned.take(*card, conversation, &message.id)
                 {
                     continue;
                 }

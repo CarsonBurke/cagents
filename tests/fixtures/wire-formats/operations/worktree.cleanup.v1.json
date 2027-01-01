@@ -1,0 +1,77 @@
+{
+  "client": {
+    "Container": "cagents::device_service::worktree_cleanup::Request"
+  },
+  "server": {
+    "Container": "cagents::device_service::worktree_cleanup::Reply"
+  },
+  "containers": {
+    "cagents::device_service::worktree_cleanup::Policy": {
+      "Struct": [
+        [
+          "supported",
+          "Bool"
+        ],
+        [
+          "enabled",
+          "Bool"
+        ],
+        [
+          "after_hours",
+          "U16"
+        ]
+      ]
+    },
+    "cagents::device_service::worktree_cleanup::Reply": {
+      "Enum": [
+        [
+          "Policy",
+          {
+            "Newtype": {
+              "Container": "cagents::device_service::worktree_cleanup::Policy"
+            }
+          }
+        ],
+        [
+          "Unusable",
+          "Unit"
+        ]
+      ]
+    },
+    "cagents::device_service::worktree_cleanup::Request": {
+      "Enum": [
+        [
+          "Read",
+          "Unit"
+        ],
+        [
+          "SetEnabled",
+          {
+            "Newtype": "Bool"
+          }
+        ],
+        [
+          "SetAfterHours",
+          {
+            "Newtype": "U16"
+          }
+        ],
+        [
+          "Apply",
+          {
+            "Struct": [
+              [
+                "enabled",
+                "Bool"
+              ],
+              [
+                "after_hours",
+                "U16"
+              ]
+            ]
+          }
+        ]
+      ]
+    }
+  }
+}

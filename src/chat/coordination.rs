@@ -425,6 +425,8 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                     | "send_session_message"
                     | "list_peer_sessions"
             ),
+            // Its coordination tools aren't read yet.
+            Provider::OpenCode => false,
         },
         _ => false,
     }
@@ -1386,6 +1388,7 @@ fn native(
         Provider::Omp => omp(name, input, output),
         Provider::Antigravity => antigravity(id, name, input),
         Provider::Muse => muse(id, name, input, output),
+        Provider::OpenCode => None,
     }
 }
 

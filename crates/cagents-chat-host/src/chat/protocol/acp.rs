@@ -56,6 +56,7 @@ mod antigravity_rules;
 pub use antigravity_records::AntigravityTranscriptHome;
 mod history;
 pub mod muse;
+pub mod opencode;
 mod prompt;
 mod rpc;
 pub(super) mod saved_history;
@@ -196,6 +197,7 @@ pub fn profile(provider: crate::agent::Provider) -> Option<&'static Profile> {
     match provider {
         crate::agent::Provider::Antigravity => Some(&antigravity::PROFILE),
         crate::agent::Provider::Muse => Some(&muse::PROFILE),
+        crate::agent::Provider::OpenCode => Some(&opencode::PROFILE),
         _ => None,
     }
 }
@@ -435,6 +437,11 @@ fn prepare_startup(
     }
     let prepared = startup.clone();
     let mut spec = ProcessSpec::from(&launch.recipe);
+    if profile.provider == crate::agent::Provider::OpenCode {
+        spec.environment
+            .entry(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV.into())
+            .or_insert_with(|| "1".into());
+    }
     spec.program = startup.program;
     spec.arguments = startup.arguments;
     if launch.provider == crate::agent::Provider::Muse {

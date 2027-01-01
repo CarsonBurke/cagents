@@ -5855,7 +5855,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     assert!(handle.resident_snapshot_with_clock().is_some());
     // Only once the daemon was told, so that asking again is another edge.
     let hidden = || {
-        while handle.inner.wire.lock().unwrap().announced {
+        while handle.inner.wire.lock().unwrap().shown_by.is_some() {
             thread::yield_now();
         }
     };
@@ -8511,9 +8511,9 @@ fn attached_for_find(
     (client, peer)
 }
 
-/// A bot's run that ends while nobody looks leaves its chat to its transcript.
-#[test]
-fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+/// The daemon refuses the first visible frame or the read prompted by a
+/// change on an already visible stream, keeping the socket open either way.
+fn refused_presentation(refusal: ipc::ProtocolError, already_visible: bool) -> (String, bool) {
     let (client, mut server) = UnixStream::pair().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let peer = thread::spawn(move || {
@@ -8536,16 +8536,44 @@ fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
             },
         );
         let shown: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatVisibility {
+            chat_id,
+            visible: true,
+        } = shown.request
+        else {
+            panic!("the chat is being shown");
+        };
+        let request = if already_visible {
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(shown.request_id),
+                &handoff_proof(),
+                ServerMessage::Response {
+                    response: ServerResponse::Accepted,
+                },
+            );
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                None,
+                &handoff_proof(),
+                ServerMessage::ChatChanged { chat_id },
+            );
+            let read: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert!(
+                matches!(read.request, ClientRequest::ChatRead { chat_id: id, .. } if id == chat_id)
+            );
+            read.request_id
+        } else {
+            shown.request_id
+        };
         handoff_reply(
             &mut server,
             &mut codec,
-            Some(shown.request_id),
+            Some(request),
             &handoff_proof(),
-            ServerMessage::Error(ipc::ProtocolError::new(
-                ipc::ProtocolErrorCode::TerminalUnavailable,
-                crate::chat::failure::NOT_HOSTED,
-                false,
-            )),
+            ServerMessage::Error(refusal),
         );
         // The refusal ends the connection, not the socket's end.
         let _ = finished.recv();
@@ -8571,8 +8599,67 @@ fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
             break why;
         }
     };
-    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
     assert!(!client.is_connected());
+    drop(done);
+    peer.join().unwrap();
+    (why, client.lost_attachment())
+}
+
+/// A bot's run that ends while nobody looks leaves its chat to its transcript.
+#[test]
+fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+    let refusal = ipc::ProtocolError::new(
+        ipc::ProtocolErrorCode::TerminalUnavailable,
+        crate::chat::failure::NOT_HOSTED,
+        false,
+    );
+    let (why, detached) = refused_presentation(refusal, false);
+    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
+    assert!(!detached);
+}
+
+fn missing_subscription() -> ipc::ProtocolError {
+    ipc::ProtocolError::new(
+        ipc::ProtocolErrorCode::PermissionDenied,
+        crate::chat::failure::NOT_ATTACHED,
+        false,
+    )
+}
+
+#[test]
+fn a_chat_that_outlived_its_subscription_disconnects_on_show_or_read() {
+    for visible in [false, true] {
+        let (why, detached) = refused_presentation(missing_subscription(), visible);
+        assert_eq!(why, crate::chat::failure::NOT_ATTACHED);
+        assert!(detached);
+    }
+}
+
+#[test]
+fn a_prompt_refusal_alone_never_makes_the_reader_reattach() {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let (client, peer) = attached_for_find(false, move |server, codec| {
+        let sent: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(sent.request, ClientRequest::ChatCommand { .. }));
+        handoff_reply(
+            server,
+            codec,
+            Some(sent.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(missing_subscription()),
+        );
+        let _ = finished.recv();
+    });
+    let error = client
+        .send(Command::Prompt {
+            text: "held by the other reader".into(),
+            attachments: vec![],
+            mode: crate::chat::PromptMode::Send,
+        })
+        .unwrap_err();
+    assert_eq!(error, crate::chat::failure::NOT_ATTACHED);
+    assert!(client.is_connected());
+    assert!(!client.lost_attachment());
     drop(done);
     peer.join().unwrap();
 }
@@ -9447,7 +9534,7 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
         stream,
         codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
         body_requested: Arc::new(AtomicBool::new(true)),
-        announced: false,
+        shown_by: None,
         hidings: 0,
         waiting_finds: Vec::new(),
     });
@@ -9483,7 +9570,7 @@ fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
         stream,
         codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
         body_requested: Arc::new(AtomicBool::new(true)),
-        announced: false,
+        shown_by: None,
         hidings: 0,
         waiting_finds: Vec::new(),
     });

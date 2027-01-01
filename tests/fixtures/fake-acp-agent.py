@@ -275,6 +275,24 @@ MUSE_LEVELS = {
 }
 # Muse names a new session with two random words before it is asked anything.
 MUSE_NAMES = ["cyan-wezen", "quiet-heron", "weathered-planetesimal"]
+OPENCODE_MODES = [
+    ("build", "Build", "Default interactive coding agent"),
+    ("plan", "Plan", "Read-only exploration and planning mode"),
+]
+OPENCODE_MODELS = [
+    ("opencode/big-pickle", "Fixture Big Pickle"),
+    ("openai/gpt-5", "Fixture GPT-5"),
+]
+# Matches OpenCode 1.17.13: `effort` is omitted for models without variants
+# (`opencode/big-pickle`) and dynamically appears when selecting `openai/gpt-5`.
+OPENCODE_LEVELS = {
+    "openai/gpt-5": [
+        ("minimal", "Minimal"),
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+    ],
+}
 # The agent's own commands, then the skills it can be asked for, which ACP
 # lists alike: Antigravity lists its commands first, Muse 1.4.24 marks those
 # taking an argument with an input hint. Antigravity's are 1.6.4's.
@@ -297,6 +315,11 @@ OWN_COMMANDS = {
         {"name": "compact", "description": "Summarize the conversation to free context"},
         {"name": "review", "description": "Review the current changes",
          "input": {"hint": "what to review"}},
+    ],
+    "opencode": [
+        {"name": "init", "description": "Initialize project instructions"},
+        {"name": "review", "description": "Review current changes"},
+        {"name": "compact", "description": "Compact conversation history"},
     ],
 }
 SHARED_SKILLS = [
@@ -358,6 +381,38 @@ SHAPES = {
         "usage": {"used": 0, "size": 0, "_meta": {"dev.muse": {"contextSizeUnknown": True}}},
         "prompt_usage": None,
         "picks_names": True,
+    },
+    "opencode": {
+        "program_prefixes": ("opencode",),
+        "agent_name": "OpenCode",
+        "default_version": "1.17.13",
+        "auth_methods": [
+            {
+                "id": "opencode-login",
+                "name": "Login with opencode",
+                "description": "Run `opencode auth login` in the terminal",
+            }
+        ],
+        "signed_out_message": "Authentication required: run `opencode auth login`",
+        "modes": OPENCODE_MODES,
+        "default_mode": "build",
+        "models": OPENCODE_MODELS,
+        "default_model": "opencode/big-pickle",
+        "default_level": None,
+        "reasoning_option_id": "effort",
+        "reasoning_option_name": "Effort",
+        "all_levels": None,
+        "model_levels": OPENCODE_LEVELS,
+        "combined_models": False,
+        "resets_level_on_model_change": True,
+        "steers": False,
+        "auto_approve_modes": set(),
+        "own_commands": OWN_COMMANDS["opencode"],
+        "session_meta": None,
+        "session_capabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}},
+        "usage": {"used": 1400, "size": 200000},
+        "prompt_usage": None,
+        "picks_names": False,
     },
 }
 
@@ -707,8 +762,10 @@ class Session:
             return
         if SHAPE == "muse":
             path = self.muse_folder() / ".session.lock"
-        else:
+        elif SHAPE == "agy":
             path = AGY_DATA / "presence" / (self.id + ".lock")
+        else:
+            return
         self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
@@ -982,7 +1039,9 @@ class Agent:
             "loadSession": load,
             "promptCapabilities": {"image": not marked("no-images"), "audio": False,
                                    "embeddedContext": True},
-            "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
+            "sessionCapabilities": PROFILE.get(
+                "session_capabilities", {"list": {}, "resume": {}, "close": {}}
+            ),
         }
         reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
                    "agentInfo": {"name": PROFILE["agent_name"], "version": version()},
@@ -2182,6 +2241,28 @@ def command_line(arguments):
                 print("Override disabled slash commands in the quota probe settings.", file=sys.stderr)
                 return 1
             return antigravity_usage()
+        return None
+    if SHAPE == "opencode":
+        if arguments in (["--version"], ["-v"]):
+            print(version())
+            return 0
+        marker = Path(STATE) / "signed-out"
+        if arguments[:2] == ["auth", "login"]:
+            require_fixture_home("FAKE_ACP_STATE", marker)
+            unlink_fixture_file("FAKE_ACP_STATE", marker)
+            print("Logged in to OpenCode (fixture).")
+            return 0
+        if arguments[:2] == ["auth", "logout"]:
+            with open_fixture_write("FAKE_ACP_STATE", marker, "wb"):
+                pass
+            print("Logged out of OpenCode.")
+            return 0
+        if arguments[:2] in (["auth", "list"], ["auth", "ls"]):
+            if AUTH or marker.exists():
+                print("0 credentials")
+            else:
+                print("1 credentials")
+            return 0
         return None
     if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout"):
         return None

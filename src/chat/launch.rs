@@ -359,6 +359,21 @@ pub fn apply_terminal_permission_mode(
         if confirmed || !named_acp_permission_modes(recipe, acp).eq([terminal]) {
             write_acp_permission_mode(recipe, provider, acp, Some(terminal));
         }
+    } else if provider == Provider::OpenCode {
+        let acp = provider.acp().expect("OpenCode has an ACP adapter");
+        let confirmed = mode.is_some();
+        let Some(mode) = mode.or_else(|| named_acp_permission_modes(recipe, acp).last()) else {
+            return Ok(());
+        };
+        let Some(meaning) = crate::agent::opencode::approval_meaning(mode) else {
+            return Err(
+                "OpenCode's mode is unknown. Choose a supported mode in chat before switching to terminal.",
+            );
+        };
+        let terminal = acp.own_mode(meaning);
+        if confirmed || !named_acp_permission_modes(recipe, acp).eq([terminal]) {
+            write_acp_permission_mode(recipe, provider, acp, Some(terminal));
+        }
     } else if provider == Provider::Claude {
         if let Some(mode) = mode {
             apply_claude_permission_mode(recipe, mode);
@@ -469,6 +484,11 @@ pub fn apply_acp_permission_mode(
             return false;
         };
         acp.own_mode(meaning)
+    } else if provider == Provider::OpenCode {
+        let Some(meaning) = crate::agent::opencode::approval_meaning(meaning) else {
+            return false;
+        };
+        acp.own_mode(meaning)
     } else {
         let own = acp.own_mode(meaning);
         if !acp.modes.iter().any(|(mode, _)| *mode == own) {
@@ -476,9 +496,11 @@ pub fn apply_acp_permission_mode(
         }
         own
     };
-    // Muse accepts an explicit default, which pins the chosen policy over
-    // configuration and switches. Antigravity's CLI requires it to be omitted.
-    let mode = (provider == Provider::Muse || own != acp.default_mode).then_some(own);
+    // Muse and OpenCode accept an explicit default, which pins the chosen
+    // policy over configuration and switches. Antigravity's CLI requires it to
+    // be omitted.
+    let mode = (matches!(provider, Provider::Muse | Provider::OpenCode) || own != acp.default_mode)
+        .then_some(own);
     write_acp_permission_mode(recipe, provider, acp, mode);
     true
 }

@@ -1603,6 +1603,9 @@ impl Cagents {
         if let Some(trust) = &mut self.settings_ui.device_trust {
             trust.reconnected();
         }
+        if let Some(cleanup) = &mut self.settings_ui.device_worktree_cleanup {
+            cleanup.reconnected();
+        }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
             && let Some(report) = registry_report()

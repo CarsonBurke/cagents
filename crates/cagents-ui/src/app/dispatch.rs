@@ -1149,7 +1149,15 @@ impl Cagents {
                 }
                 handled!(flow)
             }
-            Message::Sidebar(action) => handled!(self.update_sidebar(action)),
+            Message::Sidebar(action) => {
+                let narrow = matches!(action, SidebarAction::SearchChanged(_))
+                    && !self.update_tail_may_close_or_commit();
+                let task = handled!(self.update_sidebar(action));
+                if narrow {
+                    projection = Projection::Unchanged;
+                }
+                task
+            }
             Message::InspectorSidebar(card, action) => {
                 let previous = self.inspector_action_card.replace(card);
                 let result = self.update_sidebar(action);
@@ -1790,9 +1798,9 @@ impl Cagents {
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 self.dialogs.update_losing_changes = None;
-                self.keep_unsent_changes(LeavingBy::Close);
+                let kept = self.keep_unsent_changes(LeavingBy::Close);
                 if self.dialogs.close_save_error.take().is_some() {
-                    return self.focus_after_dialog();
+                    return Task::batch([kept, self.focus_after_dialog()]);
                 }
                 let target = if self.automation_ui.draft_dialog_open() {
                     crate::automation_ui::draft_dialog_focus_id()
@@ -1803,9 +1811,9 @@ impl Cagents {
                 } else if self.device_ui.open && self.device_ui.dirty() {
                     device_ui::file_editor_id()
                 } else {
-                    return self.focus_after_dialog();
+                    return Task::batch([kept, self.focus_after_dialog()]);
                 };
-                iced::widget::operation::focus(target).map(cosmic::Action::App)
+                Task::batch([kept, iced::widget::operation::focus(target).map(cosmic::Action::App)])
             }
             Message::ReturnToAutomationBeforeClose => {
                 if self.dialogs.transient_work_close.is_none()
@@ -1819,6 +1827,7 @@ impl Cagents {
                     self.automation_ui.update(action);
                 }
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.open_automations(),
                     iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())
                         .map(cosmic::Action::App),
@@ -1849,6 +1858,7 @@ impl Cagents {
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.show_commands(),
                     iced::widget::operation::focus(crate::command_ui::name_id())
                         .map(cosmic::Action::App),
@@ -1877,7 +1887,7 @@ impl Cagents {
                 }
                 self.window_exit.reopen_on_exit = false;
                 self.dialogs.transient_work_close = None;
-                self.return_to_feedback()
+                Task::batch([self.keep_unsent_changes(LeavingBy::Close), self.return_to_feedback()])
             }
             Message::DiscardFeedbackAndClose(generation) => {
                 if generation != self.dialogs.automation_close_generation {
@@ -1935,6 +1945,7 @@ impl Cagents {
                 }
                 self.device_ui.open = true;
                 Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
                     self.update_device(device_ui::Action::BackToFile),
                     iced::widget::operation::focus(device_ui::file_editor_id())
                         .map(cosmic::Action::App),
@@ -3264,6 +3275,7 @@ impl Cagents {
             }
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
+            Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
             Message::SettingsDraftChanged { field, value } => {
                 if SettingsField::SHORTCUTS.contains(&field) {
                     self.palette.stop_listening();
@@ -4295,6 +4307,10 @@ impl Cagents {
         let start_page = projection_stage!("start_page", self.sync_start_page());
         let device_trust =
             projection_stage!("device_project_trust", self.sync_device_project_trust());
+        let device_worktree_cleanup = projection_stage!(
+            "device_worktree_cleanup",
+            self.sync_device_worktree_cleanup()
+        );
         // Last, after everything above that may change the accounts, so the
         // frame this update ends in reads its conversations' account choices.
         projection_stage!(
@@ -4325,6 +4341,7 @@ impl Cagents {
             start_page,
             device_trust,
             takeover_reveal,
+            device_worktree_cleanup,
         ])
     }
 }

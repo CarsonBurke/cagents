@@ -2,6 +2,7 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.Decision
 import dev.cagents.mobile.protocol.AccountState
+import dev.cagents.mobile.protocol.AccountUsageState
 import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentOwner
 import dev.cagents.mobile.protocol.AgentStanding
@@ -343,6 +344,10 @@ class RecordedMessagesTest {
             SessionLimit(resetsAt = 1_700_009_000_000, reset = "3am (UTC)"),
             event<Event.Sessions>("event sessions out of usage").sessions.single().limit,
         )
+        assertEquals(
+            SessionLimit(resetsAt = 1_700_009_000_000, goesOn = true),
+            event<Event.Sessions>("event sessions waiting for usage").sessions.single().limit,
+        )
     }
 
     @Test
@@ -666,6 +671,12 @@ class RecordedMessagesTest {
         assertEquals(StartAccount("codex/system", "Personal", "Pro", Allowance("Weekly", 57, 1700000000000)), personal)
         assertTrue(work.limited && work.signedOut)
         assertEquals(listOf("gpt-5.5-mini"), work.offer?.models?.map { it.id })
+        val states = assertNotNull(assertIs<ServerLine.Ok>(server("ok work options with account usage states")).start)
+            .providers.single().accounts
+        assertEquals(
+            listOf(AccountUsageState.Unread, AccountUsageState.Unavailable, AccountUsageState.Unreported),
+            states.map { it.usageState },
+        )
     }
 
     @Test

@@ -396,12 +396,13 @@ internal fun heldUp(item: WorkItem, state: RowState?): HeldUp? {
     val pullRequest = item.pullRequest
     if (pullRequest != null && pullRequest.state != PullRequestState.Open) return null
     // Not where its computer asks for the person.
-    val waitsForUsage = state == RowState.Limited && !item.stepNeedsYou
+    val waitsForUsage = (state == RowState.Limited || state == RowState.UsageWait) && !item.stepNeedsYou
     if (state?.needsYou == true || waitsForUsage) {
         val (text, tone) = when (state) {
             RowState.Failed -> "Its agent stopped on an error." to HeldUp.Tone.Problem
             // It goes on without the person once there is usage again.
-            RowState.Limited -> "Its agent is out of usage." to HeldUp.Tone.Quiet
+            RowState.UsageWait -> "Its agent is waiting for usage." to HeldUp.Tone.Quiet
+            RowState.Limited -> "Its agent is out of usage." to HeldUp.Tone.NeedsYou
             else -> "${rowStateLabel(state)}." to HeldUp.Tone.NeedsYou
         }
         return HeldUp(text, tone, HeldUp.Mark.Agent)
