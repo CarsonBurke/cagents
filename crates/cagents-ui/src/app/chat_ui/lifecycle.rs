@@ -3029,6 +3029,15 @@ impl Cagents {
         card: CardId,
         source: &chat::Session,
     ) -> Option<&crate::agent_execution::Agent> {
+        self.open_agent_hosted(card, source.id)
+    }
+
+    /// The open agent in `card`, whose chat or terminal is `hosted`.
+    fn open_agent_hosted(
+        &self,
+        card: CardId,
+        hosted: TerminalId,
+    ) -> Option<&crate::agent_execution::Agent> {
         let managed = crate::model::AgentId::from_uuid(card.as_uuid());
         self.workspace_model.agents.iter().find(|agent| {
             !agent.closed
@@ -3036,7 +3045,20 @@ impl Cagents {
                     || agent
                         .session
                         .as_ref()
-                        .is_some_and(|owner| owner.id() == source.id))
+                        .is_some_and(|owner| owner.id() == hosted))
+        })
+    }
+
+    /// Whether another chat started the agent in `card`, a chat or a
+    /// terminal, to have it do something.
+    pub(in crate::app) fn agent_works_for_another(&self, card: CardId) -> bool {
+        let hosted = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => session.id,
+            Some(CardKind::Terminal(terminal)) => terminal.id,
+            _ => return false,
+        };
+        self.open_agent_hosted(card, hosted).is_some_and(|agent| {
+            matches!(agent.origin, crate::agent_execution::Origin::Child { .. })
         })
     }
 
@@ -3659,12 +3681,13 @@ impl Cagents {
             return Some((session.id, true));
         }
         let certain = match self.cards.get(&card) {
-            // The handle's snapshot, not the runtime's copy: that one is only
-            // refreshed while the pane is on screen, and a tab can be closed
-            // without ever being shown.
+            // What the handle heard last, not the runtime's copy: that one is
+            // only refreshed while the pane is on screen, and a tab can be
+            // closed without ever being shown.
             Some(CardRuntime::Chat(runtime)) if runtime.connected() && !pending => {
-                let snapshot = runtime.handle()?.snapshot();
-                match snapshot.activity() {
+                let handle = runtime.handle()?;
+                let snapshot = handle.snapshot();
+                match handle.latest_status().0 {
                     crate::agent::ActivityState::Working
                     | crate::agent::ActivityState::Waiting
                     | crate::agent::ActivityState::Approval
@@ -3735,7 +3758,7 @@ impl Cagents {
             && runtime.connected()
             && let Some(handle) = runtime.handle()
         {
-            return handle.snapshot().activity().waits_on_user();
+            return handle.latest_status().0.waits_on_user();
         }
         let before_disconnect = match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => self.decision_inbox.disconnected_activity(session.id),
@@ -3755,11 +3778,12 @@ impl Cagents {
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
             return None;
         };
-        let snapshot = runtime.handle().filter(|_| runtime.connected())?.snapshot();
-        let state = snapshot.activity();
+        let (state, background) = runtime
+            .handle()
+            .filter(|_| runtime.connected())?
+            .latest_status();
         state.runs_in_background().then(|| {
-            let sentence = snapshot
-                .background()
+            let sentence = background
                 .unwrap_or_default()
                 .sentence(state, chat::now_ms().unwrap_or_default());
             (sentence, !state.is_unfinished())

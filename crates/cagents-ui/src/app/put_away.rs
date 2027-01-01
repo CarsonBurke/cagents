@@ -13,10 +13,11 @@
 //! connection is lost or its projects load, may be at work, so it only loses
 //! its tab too.
 //!
-//! A chat that waits for the person does nothing until they answer, and
-//! closing its tab is their answer: it ends as by End chat, which asks first.
-//! Without a tab it would go on counting as waiting for them, and Next
-//! decision would bring back what they just closed.
+//! A chat that waits for the person, or did when this window last heard from
+//! it, goes no further without them, and closing its tab is their answer: it
+//! ends as by End chat, which asks first. Without a tab it would go on
+//! counting as waiting for them, and Next decision would bring back what they
+//! just closed.
 //!
 //! Which tabs are away belongs to this window and is saved with it. The strip
 //! still holds the pane, hidden as a closing one is, so everything that counts

@@ -18,6 +18,10 @@ use crate::{agent::Provider, chat};
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
 const QUESTION: settings::Confirmation = settings::Confirmation::StopWorkingChat;
+
+/// What a question before ending an agent says of the chat that started it.
+pub(super) const HANDED_OUT: &str =
+    "Another chat gave it this work and may be waiting for the result.";
 const _: () = assert!(matches!(
     dialog_ui::Question::StopWorkingChat.skippable(),
     Some(QUESTION)
@@ -387,8 +391,12 @@ impl Cagents {
                 .into()
         } else {
             match working {
-                Some(_) if asks_person => {
+                Some((_, true)) if asks_person => {
                     "It is waiting for your answer. Closing it stops it and closes it in every window."
+                }
+                // What it was last heard to do. It may have its answer since.
+                Some((_, false)) if asks_person => {
+                    "It was waiting for your answer when cagents last heard from it. Closing it stops it and closes it in every window."
                 }
                 Some((_, true)) => {
                     "It is still working. Closing it stops it and closes it in every window."
@@ -403,8 +411,8 @@ impl Cagents {
         let handed_out = (question == dialog_ui::Question::StopWorkingChat && working.is_some())
             .then_some(intent)
             .flatten()
-            .filter(|intent| self.chat_works_for_another(intent.card))
-            .map(|_| "Another chat gave it this work and may be waiting for the result.");
+            .filter(|intent| self.agent_works_for_another(intent.card))
+            .map(|_| HANDED_OUT);
         // What isn't lost, the reader should know where to find.
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
@@ -460,17 +468,6 @@ impl Cagents {
             Some(Message::CancelChatClose),
             1.0,
         )
-    }
-
-    /// Whether another chat started the one in `card`, to have it do
-    /// something.
-    fn chat_works_for_another(&self, card: CardId) -> bool {
-        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
-            return false;
-        };
-        self.open_agent(card, session).is_some_and(|agent| {
-            matches!(agent.origin, crate::agent_execution::Origin::Child { .. })
-        })
     }
 
     fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {

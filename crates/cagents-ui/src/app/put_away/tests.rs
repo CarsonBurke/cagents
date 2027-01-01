@@ -169,6 +169,42 @@ fn closing_a_chat_that_waits_for_the_person_ends_it() {
     }
 }
 
+/// What a chat out of sight said of its request stands still, while what its
+/// agent does is still reported. One answered elsewhere works again and only
+/// loses its tab. One that began to ask since is asked about, whatever it was
+/// last seen doing.
+#[test]
+fn closing_a_chat_out_of_sight_goes_by_what_its_agent_does_now() {
+    let mut app = context_inspector_test_app(false);
+    let answered = working_chat(&mut app, "answered elsewhere");
+    let asking = live_chat(&mut app, Some("asks since"));
+    let shown = live_chat(&mut app, Some("shown"));
+    in_channels(&mut app, &[answered, asking, shown], &[]);
+    hold_up(&mut app, answered, Some(crate::chat::RequestKind::Approval));
+    drop(app.focus_workspace_card(shown));
+    for (card, state) in [
+        (answered, ActivityState::Working),
+        (asking, ActivityState::Question),
+    ] {
+        let handle = chat_runtime_mut(&mut app, card).handle().unwrap().clone();
+        assert!(handle.observe_activity_for_test(state));
+        assert_ne!(handle.snapshot().activity(), state);
+        app.sidebar_state.set_card_activity(
+            card,
+            crate::agent::Activity::new(crate::agent::Provider::Claude, state),
+        );
+    }
+
+    drop(app.update(Message::CloseCard(answered)));
+    assert!(app.is_put_away(answered) && is_open(&app, answered));
+    drop(app.update(Message::CloseCard(asking)));
+    assert!(app.chat_close_asked(asking) && !app.is_put_away(asking));
+    let lines = texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0)).join("\n");
+    assert!(lines.contains("It is waiting for your answer"), "{lines}");
+    drop(app.update(Message::ConfirmChatClose));
+    assert!(!is_open(&app, asking) && is_open(&app, answered));
+}
+
 /// A chat whose tab closed while it worked comes back once it asks something.
 /// Closing it then ends it.
 #[test]
@@ -256,6 +292,8 @@ fn a_chat_last_heard_to_wait_ends_when_closed() {
         assert!(app.put_away.cards.is_empty(), "{attachment:?}");
         if attachment != Attachment::GivenUp {
             assert!(app.chat_close_asked(card), "{attachment:?}");
+            let lines = texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0)).join("\n");
+            assert!(lines.contains("when cagents last heard from it"), "{lines}");
             drop(app.update(Message::ConfirmChatClose));
         }
         assert!(!is_open(&app, card), "{attachment:?}");
