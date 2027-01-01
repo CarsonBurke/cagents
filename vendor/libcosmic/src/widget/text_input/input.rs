@@ -1933,7 +1933,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         Some(Chord::Copy)
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete)
-                        if held == keyboard::Modifiers::SHIFT =>
+                        if held == keyboard::Modifiers::SHIFT && !is_secure =>
                     {
                         Some(Chord::Cut)
                     }

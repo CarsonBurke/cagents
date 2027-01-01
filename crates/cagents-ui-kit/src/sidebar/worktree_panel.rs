@@ -6160,7 +6160,7 @@ mod commit_editor_key_binding_tests {
     use super::*;
     use cosmic::iced::{
         keyboard::{Key, Modifiers, key::Named},
-        widget::text_editor::{Binding, KeyPress, Motion, Status},
+        widget::text_editor::{Binding, KeyPress, Status},
     };
 
     fn focused(named: Named, modifiers: Modifiers) -> KeyPress {
