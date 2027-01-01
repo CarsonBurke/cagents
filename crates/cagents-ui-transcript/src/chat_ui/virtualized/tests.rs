@@ -1573,3 +1573,78 @@ fn nested_vertical_column_inherits_parent_viewport_on_initial_mount() {
         "lower blocks within outer overscan must still mount, got: {built:?}"
     );
 }
+
+/// A reader that leaves rows as they are while the transcript stands still has
+/// to know of the columns that move on their own.
+#[test]
+fn a_column_that_scrolls_on_its_own_inside_the_transcript_is_noticed() {
+    use iced::widget::scrollable::Direction;
+    let renderer = crate::tests::headless_renderer();
+    let rows = |count: u64| {
+        (0..count)
+            .map(|index| {
+                Row::new(index + 1, 1, 20.0, None, || {
+                    widget::Space::new().width(20.0).height(20.0).into()
+                })
+            })
+            .collect::<Vec<Row<'static, Message>>>()
+    };
+    let across = || Direction::Horizontal(Default::default());
+    let down = || Direction::Vertical(Default::default());
+    let cases: [(&str, Element<'static, Message>, bool); 5] = [
+        ("none inside", column(rows(300), Default::default()), false),
+        (
+            "columns of code wider than the pane",
+            widget::scrollable(row(rows(300), 20.0, Default::default()))
+                .direction(across())
+                .width(200.0)
+                .into(),
+            true,
+        ),
+        (
+            "columns of code that fit",
+            widget::scrollable(row(rows(3), 20.0, Default::default()))
+                .direction(across())
+                .width(200.0)
+                .into(),
+            false,
+        ),
+        (
+            "rows in a box of their own",
+            widget::scrollable(column(rows(300), Default::default()))
+                .direction(down())
+                .height(200.0)
+                .into(),
+            true,
+        ),
+        (
+            "rows that only move sideways",
+            widget::scrollable(
+                widget::container(column(rows(300), Default::default())).width(800.0),
+            )
+            .direction(across())
+            .width(200.0)
+            .into(),
+            false,
+        ),
+    ];
+    for (case, inside, moves) in cases {
+        let mut element: Element<'static, Message> =
+            widget::scrollable(inside).width(600.0).height(400.0).into();
+        let mut tree = Tree::new(&element);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, 400.0));
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        let mut viewport = UpdateViewport::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut viewport);
+        assert_eq!(viewport.moves_within, moves, "{case}");
+        assert_eq!(
+            viewport.outer.map(|(size, _)| size),
+            Some(Size::new(600.0, 400.0)),
+            "{case}"
+        );
+    }
+}

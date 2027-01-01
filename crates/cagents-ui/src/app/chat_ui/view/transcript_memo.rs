@@ -55,8 +55,6 @@ impl DirtyTranscript {
     }
 }
 
-const EARLIER_HISTORY_KEY: u64 = 0x6561_726c_6965_7200;
-const EMPTY_STATE_KEY: u64 = 0x656d_7074_7973_7400;
 const CLOSING_CAPTION_KEY: u64 = 0x636c_6f73_696e_6700;
 const CLOSING_ACTIVITY_KEY: u64 = 0x636c_6f73_696e_6701;
 
@@ -841,8 +839,8 @@ impl Runtime {
             ));
         } else if self.snapshot.has_earlier {
             specs.push(LogicalRowSpec {
-                key: EARLIER_HISTORY_KEY,
-                revision: hash_value(&(theme_key, self.target, paging_earlier, paging_disabled)),
+                key: 0,
+                revision: 0,
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
@@ -869,8 +867,8 @@ impl Runtime {
         });
         if let Some(page) = empty_state {
             specs.push(LogicalRowSpec {
-                key: EMPTY_STATE_KEY,
-                revision: hash_value(&(theme_key, std::mem::discriminant(&page))),
+                key: 0,
+                revision: 0,
                 estimate: 80.0,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
@@ -996,6 +994,7 @@ impl Runtime {
                     (
                         id,
                         self.row_owners.identity(item),
+                        requires_row_identity(&self.colliding_row_ids, &item.id),
                         source.map(|source| {
                             (source.cache, source.token, source.revision, source.bytes)
                         }),
@@ -1229,7 +1228,7 @@ impl Runtime {
                     (
                         TurnStateGlyph::Icon(Icon::Ended),
                         String::new(),
-                        hash_value(&tasks),
+                        hash_value(&(&tasks, self.snapshot.left_running.more)),
                     )
                 })
             });
@@ -2068,8 +2067,6 @@ impl Runtime {
                 }
             }
             RowBuild::HistorySpace { .. }
-            | RowBuild::EarlierHistory { .. }
-            | RowBuild::EmptyState { .. }
             | RowBuild::ClosingCaption { .. }
             | RowBuild::ClosingActivity => {
                 let row = row.clone();
