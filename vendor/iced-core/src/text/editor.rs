@@ -203,6 +203,10 @@ pub enum Motion {
     WordLeft,
     /// Move to the right boundary of a word.
     WordRight,
+    /// Move backward by one word in logical text order (even on RTL lines).
+    PreviousWord,
+    /// Move forward by one word in logical text order (even on RTL lines).
+    NextWord,
     /// Move to the start of the line.
     Home,
     /// Move to the end of the line.
@@ -235,12 +239,14 @@ impl Motion {
             Self::Left
             | Self::Up
             | Self::WordLeft
+            | Self::PreviousWord
             | Self::Home
             | Self::PageUp
             | Self::DocumentStart => Direction::Left,
             Self::Right
             | Self::Down
             | Self::WordRight
+            | Self::NextWord
             | Self::End
             | Self::PageDown
             | Self::DocumentEnd => Direction::Right,
