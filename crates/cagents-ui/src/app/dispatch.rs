@@ -326,7 +326,11 @@ impl Cagents {
         );
         let reconcile_row_selection = !matches!(
             &message,
-            Message::Sidebar(SidebarAction::ScrollProjects(_) | SidebarAction::NavigateRow { .. })
+            Message::Sidebar(
+                SidebarAction::ScrollProjects(_)
+                    | SidebarAction::NavigateRow { .. }
+                    | SidebarAction::FocusProjectGrip(_)
+            )
         ) && matches!(
             &message,
             Message::RepositoryLoaded { .. }

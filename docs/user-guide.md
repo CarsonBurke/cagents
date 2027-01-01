@@ -218,7 +218,10 @@ What the project forbids still holds where the agent has a way to be told, and c
 
 ### Read and order the project list
 
-- Drag a project header to reorder projects; every window on the computer, and a remote window viewing it, shows the same order, and it survives restarts.
+- To reorder projects, point at a project's row and drag its grip, or press
+  **Alt+Up** or **Alt+Down** while the grip has focus. Every window on the
+  computer, and a remote window viewing it, shows the same order, and it
+  survives restarts. A search has no grips: it lists the best match first.
   Project headers stay visible while scrolling. **Order worktrees by** under
   **Settings → Projects** changes the order of the worktrees listed there.
 - Worktree labels prefer the matching pull request title and fall back to a
