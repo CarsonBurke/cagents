@@ -7850,8 +7850,16 @@ impl PanelKeys {
         self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
-        messages
-            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
+        messages.retain(|message| {
+            !matches!(
+                message,
+                SidebarAction::CommitSubjectEditorAction { .. }
+                    | SidebarAction::CommitEditorAction {
+                        action: widget::text_editor::Action::ClearSelection,
+                        ..
+                    }
+            )
+        });
         messages
     }
 
@@ -8345,8 +8353,8 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
-/// The commit box goes with the last change, its description with the
-/// message, and the publish form with what it was opened for.
+/// The commit box goes with the last change, and the publish form with what it
+/// was opened for.
 #[test]
 fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     let key = main_key();
@@ -8381,7 +8389,11 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
         &PanelScope::Standalone.entity("panel.commit.description", id),
     );
     panel.state.apply(&message(""));
-    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+    assert_eq!(
+        panel.focused_id(&left),
+        Some(PanelScope::Standalone.entity("panel.commit.description", id)),
+        "the description stays while there are files to commit"
+    );
 
     let mut panel = PanelKeys::new();
     panel.state.apply(&SidebarAction::OpenPublish {
