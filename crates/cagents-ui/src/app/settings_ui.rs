@@ -16,6 +16,10 @@ pub(super) struct State {
     pub(super) generation: u64,
     pub(super) invalid: HashMap<SettingsField, String>,
     pub(super) font_picker: cagents_ui_settings::FontPicker,
+    pub(super) composer_status_bar:
+        crate::ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+    pub(super) trusted_projects: crate::ui_controls::MultiSelectState<String>,
+    pub(super) dictation_confirm_remove: Option<&'static str>,
     pub(super) save_error: Option<String>,
     /// Resetting settings discards every customization at once, so it
     /// confirms first like every other destructive action in the shell.
@@ -46,6 +50,9 @@ impl State {
             generation: 0,
             invalid: HashMap::new(),
             font_picker: cagents_ui_settings::FontPicker::default(),
+            composer_status_bar: crate::ui_controls::MultiSelectState::default(),
+            trusted_projects: crate::ui_controls::MultiSelectState::default(),
+            dictation_confirm_remove: None,
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
@@ -54,6 +61,15 @@ impl State {
             device_worktree_cleanup: None,
             fleet_worktree_cleanup: Default::default(),
         }
+    }
+
+    /// Closes ephemeral pickers and inline confirmations inside the Settings
+    /// pane when switching pages, searching, blurring, or resetting.
+    pub(super) fn close_popups(&mut self) {
+        self.font_picker.close();
+        self.composer_status_bar.close();
+        self.trusted_projects.close();
+        self.dictation_confirm_remove = None;
     }
 
     /// Reports how the last change stands. While there was none to report,
@@ -748,6 +764,8 @@ impl Cagents {
                 feedback: self.settings_ui.feedback.as_ref(),
                 invalid: &self.settings_ui.invalid,
                 font_picker: &self.settings_ui.font_picker,
+                composer_status_bar: &self.settings_ui.composer_status_bar,
+                trusted_projects: &self.settings_ui.trusted_projects,
                 pressed_key: self.palette.pressed_key_filter(),
                 keys: self.palette.key_listener(),
                 active_layout: self.keyboard_layout.as_deref(),
@@ -810,6 +828,8 @@ fn message(action: cagents_ui_settings::Action) -> Message {
             Message::SettingsDraftChanged { field, value }
         }
         Action::FontPicker(action) => Message::SettingsFontPicker(action),
+        Action::ComposerStatusBar(action) => Message::SettingsComposerStatusBar(action),
+        Action::TrustedProjects(action) => Message::SettingsTrustedProjects(action),
         Action::ResetSettings => Message::ResetSettings,
         Action::SetDefaultAccount(id) => Message::AccountUi(account_ui::Action::SetDefault(id)),
         Action::SetAutomaticAccount(provider) => {
@@ -831,6 +851,8 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CancelDictationDownload => {
             Message::ChatUi(chat_ui::Action::DictationCancelDownload)
         }
+        Action::AskRemoveDictationModel(id) => Message::SettingsDictationConfirmRemove(Some(id)),
+        Action::CancelRemoveDictationModel => Message::SettingsDictationConfirmRemove(None),
         Action::RemoveDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationRemove(id)),
         Action::InstallDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationInstall(id)),
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
@@ -982,4 +1004,32 @@ fn settings_pressed_key_filter_keeps_its_keys_until_search_or_category_changes()
     drop(app.palette_key_event(&shifted));
     drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Keyboard)));
     assert!(app.palette.pressed_key_filter().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn settings_dictation_confirm_remove_clears_on_category_change_and_reset() {
+    let mut app = super::tests::context_inspector_test_app(false);
+    let model = "parakeet-tdt-0.6b-v2";
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, Some(model));
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::CancelRemoveDictationModel,
+    )));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    drop(app.update(Message::SelectSettingsCategory(SettingsCategory::General)));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
 }

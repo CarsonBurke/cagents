@@ -1930,7 +1930,7 @@ fn assert_codex_started(fixture: &Fixture, root: &std::path::Path) {
 
 /// A readable same-user process with a Codex executable name and controlled
 /// arguments. It never contacts a provider; stdin keeps it alive until drop.
-struct CodexProcess(std::process::Child);
+pub(super) struct CodexProcess(std::process::Child);
 
 #[cfg(target_os = "macos")]
 const CODEX_WRITER_MARKER: &str = "CAGENTS_TEST_CODEX_WRITER_FIXTURE";
@@ -1961,7 +1961,7 @@ extern "C" fn hold_codex_writer() {
 static OFFLINE_CODEX_WRITER: extern "C" fn() = hold_codex_writer;
 
 impl CodexProcess {
-    fn new(root: &std::path::Path, arguments: &[&str]) -> Self {
+    pub(super) fn new(root: &std::path::Path, arguments: &[&str]) -> Self {
         use std::io::Read;
         let program = root.join("writer/codex");
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();

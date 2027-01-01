@@ -124,10 +124,17 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
 /// off could come back, and even be on; they can add one from the list. Nor
 /// are the rules added again that they may have taken out of an automation.
 fn add_no_builtin(db: &Connection, now_ms: u64) -> rusqlite::Result<()> {
-    use crate::automations::prompts::{FORMER_RULES_KEY, FORMER_TASK_RULES_KEY};
+    use crate::automations::{
+        builtin,
+        prompts::{FORMER_RULES_KEY, FORMER_TASK_RULES_KEY},
+    };
 
     let rules = [FORMER_RULES_KEY, FORMER_TASK_RULES_KEY];
-    for key in crate::automations::builtin::KEYS.iter().chain(&rules) {
+    let retired = builtin::RETIRED
+        .iter()
+        .flat_map(|key| [(*key).to_owned(), builtin::retirement(key)]);
+    let kept = builtin::KEYS.iter().chain(&rules).map(|key| (*key).into());
+    for key in kept.chain(retired) {
         db.execute(
             "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
             (key, now_ms),

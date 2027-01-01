@@ -123,7 +123,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         }
         // Keys move through the list or fold it; Enter activates the row,
         // which answers for itself.
-        A::NavigateRow { .. } => Reach::Window,
+        A::NavigateRow { .. } | A::FocusProjectGrip(_) => Reach::Window,
         // Closing a pane is the pane's own, as its toolbar's close is.
         A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),

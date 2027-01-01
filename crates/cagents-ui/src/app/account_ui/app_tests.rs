@@ -9375,6 +9375,7 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
         let state = &app.account_ui;
         state
             .copy_targets(state.account(&source).unwrap())
+            .into_iter()
             .map(|account| account.id.clone())
             .collect()
     };

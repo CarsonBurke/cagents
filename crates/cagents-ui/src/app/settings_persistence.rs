@@ -896,7 +896,7 @@ impl Cagents {
         if blurred {
             // The keys are for the pane that has the keyboard now.
             self.palette.stop_listening();
-            self.settings_ui.font_picker.close();
+            self.settings_ui.close_popups();
             self.flush_settings_drafts()
         } else {
             Task::none()
@@ -1585,7 +1585,7 @@ impl Cagents {
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();
-        self.settings_ui.font_picker.close();
+        self.settings_ui.close_popups();
         self.settings_write_blocked = false;
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();

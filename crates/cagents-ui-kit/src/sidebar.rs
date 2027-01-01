@@ -97,9 +97,9 @@ use project_list::{
     channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
     end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
     header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
-    project_header_row, project_heading_action, project_identity_row, project_menu_commands,
-    project_scroll, project_view, rail_deletion_badges, row_open, search, search_toggle_lit,
-    titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
+    project_grip, project_header_row, project_heading_action, project_identity_row,
+    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
+    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
     worktree_status, worktree_tooltip, worktree_view,
 };
@@ -159,6 +159,11 @@ pub fn selection_row_focus_id(row: SelectionRow) -> Id {
     }
 }
 
+/// The grip a project's row is dragged by, and moved by from the keyboard.
+pub fn project_grip_id(project: ProjectId) -> Id {
+    entity_id("project.grip", project)
+}
+
 /// Two projects can list one worktree: Git keeps the record of a directory that
 /// was deleted and then made again by another repository.
 fn worktree_row_id(kind: &str, project: ProjectId, worktree: WorktreeId) -> Id {
@@ -211,11 +216,9 @@ const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
-/// The project header's hover-revealed commands: disclose, new channel, new
-/// worktree. Reserved inside the header row so a long project name fades
-/// instead of running under them, and read by `row_interaction::header_at` so
-/// the same three controls stay out of the group's drag region.
-const HEADER_ACTION_WIDTH: f32 = 3.0 * ICON_CONTROL_SIZE;
+/// The trailing edge of a channel's or worktree's row, where its controls are
+/// pressed rather than the row dragged; see `row_interaction::member_at`.
+const MEMBER_ACTION_WIDTH: f32 = 3.0 * ICON_CONTROL_SIZE;
 
 /// The glyph for "a worktree on a branch": [`Icon::Worktree`], wherever a
 /// worktree is shown, so the same idea is not drawn two ways.
@@ -360,7 +363,7 @@ pub struct BotList {
 
 impl BotList {
     /// Whether every bot is loaded, so that one not listed isn't there.
-    fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.loaded && !self.more
     }
 }
@@ -1360,6 +1363,8 @@ pub struct SidebarChannel {
     pub deletion: Option<RowDeletion>,
     navigation_binding: Option<navigation::ChannelBinding>,
     folded_title: Box<str>,
+    /// Names the row, and `open_id` the button in it.
+    row_id: Id,
     open_id: Id,
     delete_id: Id,
     delete_name: Box<str>,
@@ -1568,6 +1573,7 @@ impl SidebarChannel {
             deletion: None,
             navigation_binding: None,
             folded_title: fold(&title),
+            row_id: entity_id("channel.row", id),
             open_id: entity_id("channel.open", id),
             delete_id: entity_id("channel.delete", id),
             delete_name: format!("Delete channel {title}").into_boxed_str(),
@@ -2280,7 +2286,6 @@ struct ProjectChrome {
     folded_repository: Box<str>,
     open_id: Id,
     toggle_id: Id,
-    new_worktree_id: Id,
     new_channel_id: Id,
     retry_id: Id,
     close_panes_id: Id,
@@ -2291,7 +2296,6 @@ struct ProjectChrome {
     heading_name: Box<str>,
     collapse_name: Box<str>,
     expand_name: Box<str>,
-    new_worktree_name: Box<str>,
     new_channel_name: Box<str>,
 }
 
@@ -2302,7 +2306,6 @@ impl ProjectChrome {
             folded_repository: fold(&repository.to_string_lossy()),
             open_id: entity_id("project.open", id),
             toggle_id: entity_id("project.toggle", id),
-            new_worktree_id: entity_id("project.new_worktree", id),
             new_channel_id: entity_id("project.new_channel", id),
             retry_id: entity_id("project.retry", id),
             close_panes_id: entity_id("project.close_panes", id),
@@ -2310,7 +2313,6 @@ impl ProjectChrome {
             heading_name: format!("Project {name}").into_boxed_str(),
             collapse_name: format!("Collapse {name} project").into_boxed_str(),
             expand_name: format!("Expand {name} project").into_boxed_str(),
-            new_worktree_name: format!("New worktree for {name}").into_boxed_str(),
             new_channel_name: format!("New channel for {name}").into_boxed_str(),
         }
     }
@@ -4997,6 +4999,8 @@ pub enum SidebarAction {
     },
     OpenFirstSearchResult,
     FocusFirstSearchResult,
+    /// Gives a project's grip the keyboard, where its row is now.
+    FocusProjectGrip(ProjectId),
     ScrollProjects(f32),
     ToggleProjects,
     /// Folds the pane to its rail or unfolds it, as dragging its edge does.

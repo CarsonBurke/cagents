@@ -2007,4 +2007,129 @@ mod tests {
         assert_eq!(text.trim_end_matches('\n'), "hello world");
         assert_eq!(selection, None);
     }
+
+    /// A double or triple click on an empty line selects nothing, so the next
+    /// deletion still reaches across the line's edge, in form editors and in
+    /// the composer's and ceditor's alike.
+    #[test]
+    fn deletions_at_line_edges_also_work_after_a_click_that_selects_nothing() {
+        use crate::repository_widget::text_editor as editor_widget;
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key, key::Named};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use text_editor::Action;
+
+        const TEXT: &str = "one\n\ntwo";
+        const JOINED: &str = "one\ntwo";
+        let word = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        let plain = Modifiers::empty();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+        macro_rules! after {
+            ($content:ty, $editor:expr, $at:expr, $click:expr, $named:expr, $modifiers:expr) => {{
+                let mut content = <$content>::with_text(TEXT);
+                content.move_to(text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: $at.0,
+                        column: $at.1,
+                    },
+                    selection: None,
+                });
+                if let Some(click) = $click.clone() {
+                    content.perform(click);
+                }
+                let id = Id::new("line-edge-deletion");
+                let mut ui = UserInterface::build(
+                    $editor(&content, id.clone()),
+                    Size::new(400.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+                let mut actions = Vec::new();
+                let _ = ui.update(
+                    &[Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: Key::Named($named),
+                        modified_key: Key::Named($named),
+                        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                        location: Location::Standard,
+                        modifiers: $modifiers,
+                        text: None,
+                        repeat: false,
+                    })],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut actions,
+                );
+                drop(ui);
+                for action in actions {
+                    content.perform(action);
+                }
+                content.text().trim_end_matches('\n').to_owned()
+            }};
+        }
+        fn form(content: &text_editor::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            TextEditor::new("Description", content)
+                .id(id)
+                .on_action(|action| action)
+                .into()
+        }
+        fn native(content: &editor_widget::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            editor_widget::TextEditor::new(content)
+                .id(id)
+                .on_action(|action| action)
+                .key_binding(|press| editor_widget::default_bindings(press, false))
+                .into()
+        }
+
+        let clicks = [None, Some(Action::SelectWord), Some(Action::SelectLine)];
+        for (at, clicks, named, modifiers, expected) in [
+            // The empty line, which a click of any kind leaves unselected.
+            ((1, 0), &clicks[..], Named::Backspace, word, JOINED),
+            ((1, 0), &clicks[..], Named::Delete, word, JOINED),
+            ((1, 0), &clicks[..], Named::Backspace, plain, JOINED),
+            ((1, 0), &clicks[..], Named::Delete, plain, JOINED),
+            // The start and the end of a line with text.
+            ((2, 0), &clicks[..1], Named::Backspace, word, JOINED),
+            ((0, 3), &clicks[..1], Named::Delete, word, JOINED),
+            ((2, 0), &clicks[1..], Named::Backspace, word, "one"),
+            ((0, 3), &clicks[1..], Named::Delete, word, "\n\ntwo"),
+            // The edges of the text.
+            ((0, 0), &clicks[..1], Named::Backspace, word, TEXT),
+            ((2, 3), &clicks[..1], Named::Delete, word, TEXT),
+        ] {
+            for click in clicks {
+                let what = format!("{modifiers:?} {named:?} at {at:?} after {click:?}");
+                assert_eq!(
+                    after!(
+                        text_editor::Content<Renderer>,
+                        form,
+                        at,
+                        click,
+                        named,
+                        modifiers
+                    ),
+                    expected,
+                    "form editor: {what}"
+                );
+                assert_eq!(
+                    after!(
+                        editor_widget::Content<Renderer>,
+                        native,
+                        at,
+                        click,
+                        named,
+                        modifiers
+                    ),
+                    expected,
+                    "native editor: {what}"
+                );
+            }
+        }
+    }
 }

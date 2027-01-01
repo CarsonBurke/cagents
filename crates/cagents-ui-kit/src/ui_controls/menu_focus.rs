@@ -27,7 +27,9 @@ use super::pointed::Pointer;
 ///
 /// A row spans the list, or nearly: a narrower control among the rows, such
 /// as a checkbox, an inline button or a row's own pop-out, is left to the
-/// keyboard, so hovering it never rings it. Nor does the pointer take the
+/// keyboard, so hovering it never rings it. While a select among the rows has
+/// its menu open, the pointer moves nothing: taking the keyboard would close
+/// that menu as the pointer crossed a row on its way there. Nor does the pointer take the
 /// keyboard to a row that can't be pressed, where no row would show it.
 ///
 /// A list that opens beneath a resting pointer keeps the keyboard where it
@@ -64,6 +66,8 @@ struct Driver {
 struct Probe {
     controls: Vec<(Rectangle, bool)>,
     focused: Option<usize>,
+    /// Whether a select among them has its menu open.
+    choosing: bool,
 }
 
 /// How much of the list's width a control spans to count as one of its rows.
@@ -84,6 +88,11 @@ impl Operation for Probe {
             self.focused = Some(self.controls.len());
         }
         self.controls.push((bounds, state.is_focus_stop()));
+    }
+
+    // A select reports its state this way while its menu is open.
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.choosing |= state.is::<super::select::State>();
     }
 }
 
@@ -128,7 +137,7 @@ impl<Message> PointerFocus<'_, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
-        let Some(focused) = probe.focused else {
+        let Some(focused) = probe.focused.filter(|_| !probe.choosing) else {
             return false;
         };
         // A row reports what is inside it before itself, so the last
@@ -477,6 +486,80 @@ mod tests {
 
         focus(&mut element, &mut tree, None);
         assert_eq!(move_to(&mut element, &mut tree, 15.0), None);
+
+        // A narrow control gives the keyboard up to a row as another row does.
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Retarget {
+                target: 4,
+                index: 0,
+            },
+        );
+        assert_eq!(
+            move_to(&mut element, &mut tree, 46.0),
+            Some(rows[1].clone())
+        );
+    }
+
+    /// A select among the rows keeps the keyboard while its menu is open, and
+    /// gives it up to a row once that closes.
+    #[test]
+    fn the_pointer_leaves_the_keyboard_with_an_open_select() {
+        use crate::ui_controls::select;
+        let renderer = headless_renderer();
+        let mut element: Element<'static, usize> =
+            pointer_moves_focus(widget::column::with_children(vec![
+                widget::button::custom(widget::text("Row"))
+                    .height(30.0)
+                    .width(Length::Fill)
+                    .on_press(0)
+                    .into(),
+                select::select(vec!["Auto", "Work"], Some(0), |index| index).into(),
+            ]));
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().diff(&mut tree);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Retarget {
+                target: 1,
+                index: 0,
+            },
+        );
+        for (open, x, focused) in [(true, 10.0, 1), (true, 11.0, 1), (false, 12.0, 0)] {
+            let select = &mut tree.children[0].children[1];
+            let state = select.state.downcast_mut::<select::State>();
+            if open {
+                state.open(2, Some(0));
+            } else {
+                state.close();
+            }
+            let position = Point::new(x, 15.0);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            let mut probe = Probe::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+            assert_eq!(probe.focused, Some(focused), "open: {open}");
+        }
     }
 
     /// A key hides the hover of the row the pointer rests on, so the
