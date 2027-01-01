@@ -40,7 +40,7 @@ mod publication;
 mod retirement;
 
 use handshake::*;
-pub use handshake::{Cancelled, SwitchCancel, is_parked_codex_retry_source, says_not_reopened};
+pub use handshake::{Cancelled, SwitchCancel, is_stopped_codex_retry_source, says_not_reopened};
 pub use places::Place;
 use places::Places;
 use publication::*;
@@ -2378,8 +2378,8 @@ impl ClientHandle {
                 "Read-only history must name a conversation that its provider saved".into(),
             );
         }
-        let parked_codex_retry =
-            intent == Intent::RetryStart && is_parked_codex_retry_source(&session);
+        let stopped_codex_retry =
+            intent == Intent::RetryStart && is_stopped_codex_retry_source(&session);
         if intent == Intent::RetryStart
             && (source.is_some()
                 || terminate_source
@@ -2387,7 +2387,7 @@ impl ClientHandle {
                 || attachment.is_some()
                 || session.terminal.is_some()
                 || session.launch.session_id.is_none()
-                || (session.native_continuity.retains_provider() && !parked_codex_retry))
+                || (session.native_continuity.retains_provider() && !stopped_codex_retry))
         {
             return Err("Only an exact explicit history start can be retried".into());
         }
@@ -2945,7 +2945,7 @@ impl ClientHandle {
                 "The original conversation did not reopen.",
             ));
         }
-        if parked_codex_retry
+        if stopped_codex_retry
             && (initial.exited || !initial.ready || initial.read_only_reason.is_some())
         {
             return Err(StartFailure::retry(

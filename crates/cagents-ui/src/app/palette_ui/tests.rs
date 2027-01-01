@@ -3369,3 +3369,108 @@ fn deleting_slash_on_large_workspace_virtualizes_results_without_rebuilding_cand
         "only the virtualized viewport window of rows should mount"
     );
 }
+
+#[test]
+fn palette_offers_rename_and_delete_for_active_channel_only() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let has_label = |app: &Cagents, label: &str| {
+        app.palette_entries()
+            .into_iter()
+            .any(|(entry_label, _, _)| entry_label == label)
+    };
+    assert!(!has_label(&app, "Rename channel"));
+    assert!(!has_label(&app, "Delete channel"));
+
+    let project_id = ProjectId::new();
+    let channel_id = crate::model::ChannelId::new();
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            project_id,
+            crate::repository::RepositoryId::new(),
+            "Acme".into(),
+            "/tmp/acme".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel_id,
+            project_id,
+            title: "Release".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            checkout: None,
+            cards: Vec::new(),
+            focused: None,
+        });
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel_id);
+
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Rename channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::RenameChannel(id)) if *id == channel_id
+                )
+        }),
+        "Rename channel should be offered for the active channel"
+    );
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Delete channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::DeleteChannel { channel_id: id })
+                        if *id == channel_id
+                )
+        }),
+        "Delete channel should be offered for the active channel"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn palette_gates_import_browser_logins_and_relabels_new_browser_when_unavailable() {
+    use crate::capability::{BrowserUnavailable, MissingWaylandProtocols};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "New browser" && matches!(message, Message::NewBrowser)
+        }),
+        "integrated Linux build should offer New browser when available"
+    );
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Import browser logins"
+                && matches!(
+                    message,
+                    Message::BrowserImport(browser_import_ui::Action::Open)
+                )
+        }),
+        "integrated Linux build should offer Import browser logins when available"
+    );
+
+    let missing = MissingWaylandProtocols::from_advertised([]);
+    drop(app.browser_factory_unavailable(BrowserUnavailable::MissingProtocols(missing)));
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Open in system browser" && matches!(message, Message::NewBrowser)
+        }),
+        "unavailable Linux browser should relabel New browser to Open in system browser"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(label, _, _)| label == "New browser" || label == "Import browser logins"),
+        "unavailable Linux browser must hide New browser and Import browser logins"
+    );
+}

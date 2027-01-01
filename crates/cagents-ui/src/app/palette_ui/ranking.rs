@@ -281,7 +281,21 @@ pub(super) fn other_names(message: &Message) -> &'static [&'static str] {
         Message::Sidebar(SidebarAction::NewWorktree { .. }) => {
             &["worktree", "create worktree", "new checkout", "new branch"]
         }
-        Message::NewBrowser => &["browser", "new browser", "web page"],
+        Message::Sidebar(SidebarAction::RenameChannel(_)) => {
+            &["rename", "channel", "rename channel"]
+        }
+        Message::Sidebar(SidebarAction::DeleteChannel { .. }) => {
+            &["delete", "remove channel", "delete channel"]
+        }
+        Message::NewBrowser => &["browser", "new browser", "web page", "system browser"],
+        #[cfg(target_os = "linux")]
+        Message::BrowserImport(browser_import_ui::Action::Open) => &[
+            "import",
+            "cookies",
+            "logins",
+            "browser logins",
+            "import cookies",
+        ],
         Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => &["path", "copy folder"],
         Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => {
             &["close others", "close all others"]

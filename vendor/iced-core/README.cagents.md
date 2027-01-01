@@ -2,7 +2,7 @@
 
 Source: `iced/core` from [pop-os/libcosmic](https://github.com/pop-os/libcosmic/tree/caec74c2559924443f12fc6faf97a5bcefe6271d/iced/core), revision `caec74c2559924443f12fc6faf97a5bcefe6271d`. The upstream MIT license is included. The manifest preserves the pinned dependency graph outside its upstream workspace.
 
-`Tree::diff_children_custom` now assembles reconciled children in widget order. The pinned implementation diffs named children at their old indices and truncates before matching. Reordering a named button across an unnamed spacer leaves the spacer's childless tree under the button, which panics during layout. Reordering, inserting, and removing children must retain each surviving named tree at its new index. Unnamed children retain positional matching; repeated names are consumed in order instead of overwriting a prior tree. Custom names must still be unique within a native frame because the runtime named-state cache is keyed by name.
+`Tree::diff_children_custom` now assembles reconciled children in widget order. The pinned implementation diffs named children at their old indices and truncates before matching. Reordering a named button across an unnamed spacer leaves the spacer's childless tree under the button, which panics during layout. Reordering, inserting, and removing children must retain each surviving named tree at its new index. Unnamed children retain positional matching; repeated names are consumed in order instead of overwriting a prior tree. Custom names must still be unique within a native frame because the runtime named-state cache is keyed by name. Children whose names already stand in the new order are diffed in place, without building that index.
 
 Regression coverage includes core tree state continuity and a native `UserInterface` rebuild of mixed named buttons and spacers in `crates/cagents-ui/src/interaction.rs`. Remove this patch when the pinned upstream core provides equivalent reconciliation.
 
@@ -299,3 +299,11 @@ changes a window's fill state (maximized or full screen) on a platform whose
 toolkit does not report state changes directly, such as X11 `_NET_WM_STATE`
 in `vendor/iced-winit`. Remove this when upstream emits window state changes
 on X11.
+
+## Logical word motions in `text::editor::Motion`
+
+`Motion::PreviousWord` and `Motion::NextWord` move backward and forward by one
+word in logical text order (mapping to `cosmic_text::Motion::PreviousWord` /
+`NextWord`), unlike `WordLeft` / `WordRight` which mirror visually on RTL lines.
+Word deletion chords use these so Ctrl+Backspace / Option+Backspace always delete
+backward in logical text order.

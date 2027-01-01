@@ -44,6 +44,7 @@ pub mod install;
 pub mod login;
 pub mod login_activity;
 pub mod login_history;
+pub mod name_order;
 pub mod observations;
 pub mod omp;
 pub mod preferences;
@@ -551,9 +552,7 @@ pub fn same_execution_settings(
 ) -> bool {
     let settings = |environment: &std::collections::BTreeMap<String, String>| {
         let mut environment = environment.clone();
-        environment.retain(|name, _| {
-            !crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
-        });
+        environment.retain(|name, _| !crate::instance::is_session_runtime_variable(name));
         for (name, value) in all_credential_storage() {
             environment.insert(name.to_owned(), value.to_owned());
         }

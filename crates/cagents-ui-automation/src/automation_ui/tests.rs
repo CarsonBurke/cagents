@@ -11742,3 +11742,191 @@ fn a_form_is_left_while_the_page_beneath_it_is_read() {
     assert!(state.is_all_history());
     assert_eq!(state.page_bot(), None);
 }
+
+#[test]
+fn decisions_rows_use_semantic_icons_and_tones_matching_runs() {
+    use crate::ui_controls::Icon;
+    use draft_view::{DecisionTone, decision_icon_kind};
+
+    assert_eq!(
+        decision_icon_kind(Outcome::Approved),
+        (Icon::Check, DecisionTone::Muted)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Answered),
+        (Icon::Check, DecisionTone::Muted)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Failed),
+        (Icon::Error, DecisionTone::Destructive)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::TimedOut),
+        (Icon::Error, DecisionTone::Destructive)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Deferred),
+        (Icon::Question, DecisionTone::Warning)
+    );
+    for outcome in [Outcome::Denied, Outcome::Superseded, Outcome::Withdrawn] {
+        assert_eq!(
+            decision_icon_kind(outcome),
+            (Icon::Cancel, DecisionTone::Muted),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn decisions_section_shows_loading_and_retry_on_error() {
+    fn rendered_texts(state: &State, width: f32) -> Vec<String> {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{Layout, layout, widget::Tree},
+        };
+        #[derive(Default)]
+        struct Collector(Vec<String>);
+        impl cosmic::iced::advanced::widget::Operation for Collector {
+            fn traverse(
+                &mut self,
+                visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+            ) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = state.view();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
+        );
+        let mut out = Collector::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut out);
+        out.0
+    }
+
+    let mut state = reviewing(Vec::new());
+    let id = state.selected.as_ref().unwrap().id;
+    state.decisions = Some(Decisions {
+        automation: id,
+        all: false,
+        list: None,
+        error: None,
+    });
+    let loading = rendered_texts(&state, 900.0);
+    assert!(
+        loading.iter().any(|text| text == "Loading decisions…"),
+        "loading decisions should show a quiet loading state: {loading:?}"
+    );
+
+    state.decisions.as_mut().unwrap().error = Some("Daemon unreachable".into());
+    let failed_buttons = buttons(&state, 900.0);
+    assert!(
+        failed_buttons
+            .iter()
+            .any(|(label, usable)| label == "Try again" && *usable),
+        "failed decisions read must offer Try again: {failed_buttons:?}"
+    );
+    let retry = state.update(Action::RetryDecisions);
+    assert!(
+        matches!(
+            retry,
+            Some(Effect::Request {
+                request: Request::PromptDecisions {
+                    automation: Some(asked),
+                    ..
+                },
+                ..
+            }) if asked == id
+        ),
+        "RetryDecisions should request PromptDecisions for the selected bot"
+    );
+    assert!(state.decisions.as_ref().unwrap().error.is_none());
+
+    // A refresh failure while older decisions are visible also offers Try again.
+    state.pending = None;
+    state.decisions = Some(Decisions {
+        automation: id,
+        all: false,
+        list: Some(vec![decision(Outcome::Approved, "Edit a.rs", "")]),
+        error: Some("Temporary timeout".into()),
+    });
+    let stale_buttons = buttons(&state, 900.0);
+    assert!(
+        stale_buttons
+            .iter()
+            .any(|(label, usable)| label == "Try again" && *usable),
+        "stale decisions with error must offer Try again: {stale_buttons:?}"
+    );
+}
+
+#[test]
+fn automation_ui_jargon_cleanup_progress_precheck_and_removal_question() {
+    assert_eq!(
+        progress_label(Pending::Lifecycle {
+            id: Uuid::nil(),
+            append: false,
+        }),
+        "Loading changes…"
+    );
+    assert_eq!(
+        progress_label(Pending::RefreshLifecycle { id: Uuid::nil() }),
+        "Loading changes…"
+    );
+    assert_eq!(permission_label(Provider::Claude, None), "Default");
+
+    // Precheck validation avoids leaking "Precheck" in UI error copy.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Precheck(true));
+    let empty_err = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap_err();
+    assert!(
+        !empty_err.to_lowercase().contains("precheck"),
+        "{empty_err}"
+    );
+    state.update(Action::Shell(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("test -f Cargo.toml".into())),
+    )));
+    state.update(Action::Field(Field::Timeout, "0".into()));
+    let timeout_err = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap_err();
+    assert!(
+        !timeout_err.to_lowercase().contains("precheck"),
+        "{timeout_err}"
+    );
+    assert!(timeout_err.contains("first command"), "{timeout_err}");
+
+    // Removal confirmation omits the dead "Active or uncertain work" sentence.
+    let mut removing = State::default();
+    let bot = automation();
+    removing.selected = Some(bot);
+    removing.update(Action::Remove);
+    let shown = controls(&removing, 900.0);
+    assert!(
+        shown
+            .iter()
+            .any(|(_, label, ..)| label.contains("stay in history for")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|(_, label, ..)| label.contains("Active or uncertain work")),
+        "{shown:?}"
+    );
+}

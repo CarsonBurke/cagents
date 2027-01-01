@@ -102,7 +102,8 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
-        self.account_ui
+        let mut choices: Vec<_> = self
+            .account_ui
             .accounts
             .iter()
             .filter(|state| !state.account.is_brokered())
@@ -120,7 +121,21 @@ impl Cagents {
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
             })
-            .collect()
+            .collect();
+        // Each provider's stay together, in the order the providers came.
+        let mut providers: Vec<Provider> = Vec::new();
+        for choice in &choices {
+            if !providers.contains(&choice.provider) {
+                providers.push(choice.provider);
+            }
+        }
+        choices.sort_by_cached_key(|choice| {
+            let provider = providers
+                .iter()
+                .position(|provider| *provider == choice.provider);
+            (provider, name_order(&choice.label))
+        });
+        choices
     }
 
     pub(in crate::app) fn automation_archived_account_choices(
@@ -572,29 +587,10 @@ impl Cagents {
         })
     }
 
-    /// Computes the forecasts again on the blocking pool, while the pane, a
-    /// popover or a composer's account choice shows them: the figures may
-    /// have moved, the history file may have grown, and a reading ages into
-    /// staleness by itself.
-    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
-        let shown = self.utility_card(&CardKind::Accounts).is_some()
-            || self.accounts_popup_is_open()
-            || self.chat_account_choice_is_open();
-        if !shown {
-            return Task::none();
-        }
-        let remote = crate::device::is_remote();
-        let cache = self.account_ui.cache.clone();
-        if !remote && cache.is_none() {
-            return Task::none();
-        }
-        if self.account_ui.forecasting {
-            self.account_ui.forecast_again = true;
-            return Task::none();
-        }
-        self.account_ui.forecasting = true;
+    /// What the forecasts and the ranking of accounts go by.
+    pub(super) fn forecast_inputs(&self) -> Vec<forecast::Input> {
         let state = &self.account_ui;
-        let inputs: Vec<forecast::Input> = state
+        state
             .accounts
             .iter()
             .filter(|account| !account.account.is_brokered())
@@ -617,9 +613,37 @@ impl Cagents {
                             .is_some_and(|snapshot| snapshot.status != UsageStatus::NeedsLogin),
                 }
             })
-            .collect();
-        let previous = state.forecasts.clone();
-        let range = state.table.range;
+            .collect()
+    }
+
+    /// Computes the forecasts again on the blocking pool, while the pane, a
+    /// popover or a composer's account choice shows them: the figures may
+    /// have moved, the history file may have grown, and a reading ages into
+    /// staleness by itself.
+    ///
+    /// Which account comes first follows the readings whatever is shown,
+    /// since the status bar always is.
+    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
+        let inputs = self.forecast_inputs();
+        self.account_ui.leads = forecast::leads(&inputs, now_ms());
+        let shown = self.utility_card(&CardKind::Accounts).is_some()
+            || self.accounts_popup_is_open()
+            || self.chat_account_choice_is_open();
+        if !shown {
+            return Task::none();
+        }
+        let remote = crate::device::is_remote();
+        let cache = self.account_ui.cache.clone();
+        if !remote && cache.is_none() {
+            return Task::none();
+        }
+        if self.account_ui.forecasting {
+            self.account_ui.forecast_again = true;
+            return Task::none();
+        }
+        self.account_ui.forecasting = true;
+        let previous = self.account_ui.forecasts.clone();
+        let range = self.account_ui.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
                 if remote {
@@ -2087,7 +2111,10 @@ impl Cagents {
                 self.account_ui.popover_bar_choices = false;
                 let open = self.open_chrome_popup(chrome_ui::Popup::Accounts(scope));
                 let probe = self.probe_accounts(Trigger::Focus);
-                Task::batch([open, probe, self.refresh_forecasts()])
+                // It says where new chats start, which `cagents account` may
+                // have changed since the last tick.
+                let registry = self.follow_registry();
+                Task::batch([open, registry, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
                 let Some(account) = self.account_ui.account(&id) else {
@@ -5275,16 +5302,38 @@ impl Cagents {
         if !self.account_ui.registry.automatic(provider) || self.project_decides(provider) {
             return None;
         }
-        // The forecast is a tick old at most; an account archived or found
-        // in conflict since then is no longer one work can start on.
+        self.account_ui
+            .forecasts
+            .next_up
+            .get(&provider)
+            .filter(|next| self.still_takes_work(&next.account))
+    }
+
+    /// The account cagents would put the next chat of `provider` on, where
+    /// the reader leaves the choice to it.
+    pub(super) fn automatic_lead(&self, provider: Provider) -> Option<&AccountId> {
         let state = &self.account_ui;
-        state.forecasts.next_up.get(&provider).filter(|next| {
-            state.account(&next.account).is_some_and(|account| {
-                table::listed(state, account)
-                    && state.listed(account)
-                    && state.login_conflict(account).is_none()
-            })
+        state
+            .leads
+            .get(&provider)
+            .filter(|id| state.registry.automatic(provider) && self.still_takes_work(id))
+    }
+
+    /// Whether work can still start on an account ranked a tick ago at most:
+    /// it may have been archived or found in conflict since.
+    fn still_takes_work(&self, id: &AccountId) -> bool {
+        let state = &self.account_ui;
+        state.account(id).is_some_and(|account| {
+            table::listed(state, account)
+                && state.listed(account)
+                && state.login_conflict(account).is_none()
         })
+    }
+
+    /// The account of `provider` the pane's project chose for its own work.
+    pub(super) fn pane_project_account(&self, provider: Provider) -> Option<Account> {
+        let (_, _, repository) = self.accounts_project()?;
+        self.project_account(provider, repository)
     }
 
     /// Whether the pane's project chose an account of `provider` for its own
@@ -5813,6 +5862,7 @@ impl Cagents {
             choosable,
             choices: AccountChoices {
                 accounts: &offered.accounts,
+                order: &offered.order,
                 current: running,
                 says_reset: self.settings.show_reset_countdown,
                 forecasts: Some(&self.account_ui.forecasts),
@@ -5888,27 +5938,27 @@ impl Cagents {
             .into_iter()
             .filter(|provider| state.uses(*provider))
             .map(|provider| {
-                (
-                    provider,
-                    state
-                        .of(provider)
+                let mut choices: Vec<_> = state
+                    .of(provider)
+                    .filter(|account| {
                         // The default is always listed, so the choice shows
                         // what new conversations actually start on.
-                        .filter(|account| {
-                            account.usage().present
-                                || !account.account.is_system()
-                                || state.registry.is_default(&account.account)
-                        })
-                        .map(|account| DefaultChoice {
-                            id: account.id.clone(),
-                            label: state.display_name(account),
-                            standing: state
-                                .choice_standing(account, self.settings.account_usage_display),
-                            selected: !state.registry.automatic(provider)
-                                && state.registry.is_default(&account.account),
-                        })
-                        .collect(),
-                )
+                        account.usage().present
+                            || !account.account.is_system()
+                            || state.registry.is_default(&account.account)
+                    })
+                    .map(|account| DefaultChoice {
+                        id: account.id.clone(),
+                        label: state.display_name(account),
+                        standing: state
+                            .choice_standing(account, self.settings.account_usage_display),
+                        selected: !state.registry.automatic(provider)
+                            && state.registry.is_default(&account.account),
+                    })
+                    .collect();
+                // By the name each is shown under.
+                choices.sort_by_cached_key(|choice| name_order(&choice.label));
+                (provider, choices)
             })
             .collect()
     }
