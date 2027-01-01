@@ -18,6 +18,11 @@ fn transfer_row<'a>(
         .into()
 }
 
+/// Said of a setting that nothing has told of a chat, whose agent isn't there
+/// to ask.
+const UNHEARD: &str = "Shown after your next message";
+/// Said of such a setting while the chat's agent is coming.
+const UNHEARD_YET: &str = "Shown once this chat is connected";
 /// Said of the account of a chat that nobody tied to it.
 const MOVES_WHEN_OUT: &str =
     "If this account runs out, your next message moves to one with usage left.";
@@ -1210,8 +1215,9 @@ impl Runtime {
             controls.account = Some(self.account_picker(accounts, transitioning, shortcuts, fit));
         }
         let draft = self.is_draft();
+        let listed = snapshot.capabilities.model_selection && !snapshot.models.is_empty();
         if (status_bar.model || self.model_picker.is_some())
-            && ((snapshot.capabilities.model_selection && !snapshot.models.is_empty()) || draft)
+            && (listed || draft || self.settings_unheard())
         {
             let own = offers
                 .iter()
@@ -1219,16 +1225,26 @@ impl Runtime {
             let default_effort = own
                 .and_then(|offer| offer.catalog)
                 .and_then(|catalog| catalog.default_effort(self.shown_model().id));
-            let label = footer_model_label(
-                snapshot,
-                self.shown_model(),
-                draft,
-                self.session.launch.provider,
-                fit,
-                own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
-                default_effort,
-            );
-            controls.model = Some(if transitioning {
+            let unheard = self.model_unheard();
+            let label = if unheard {
+                Cow::Borrowed("Model")
+            } else {
+                footer_model_label(
+                    snapshot,
+                    self.shown_model(),
+                    draft,
+                    self.session.launch.provider,
+                    fit,
+                    own.and_then(|offer| advertised_default(offer.models, offer.catalog)),
+                    default_effort,
+                )
+            };
+            controls.model = Some(if unheard && (transitioning || !listed) {
+                crate::interaction::tooltip_above(
+                    footer_cell(crate::ui_controls::FadeText::caption(label)),
+                    if transitioning { UNHEARD_YET } else { UNHEARD },
+                )
+            } else if transitioning || !(listed || draft) {
                 // Named as the picker names it, so it doesn't change for the
                 // moment this takes.
                 if fit == FooterFit::Tight {
@@ -1278,6 +1294,7 @@ impl Runtime {
                 }
                 None => None,
             };
+            let unheard = known.is_none() && self.settings_unheard();
             let next = self.permission_mode_from_next_turn();
             let (label, name) = if must_choose {
                 (
@@ -1308,7 +1325,12 @@ impl Runtime {
                 let label = known.unwrap_or(Cow::Borrowed("Permissions"));
                 (label, name)
             };
-            controls.permissions = Some(if transitioning {
+            controls.permissions = Some(if transitioning && unheard {
+                crate::interaction::tooltip_above(
+                    footer_cell(crate::ui_controls::FadeText::caption(label)),
+                    UNHEARD_YET,
+                )
+            } else if transitioning {
                 footer_cell(crate::ui_controls::FadeText::caption(label))
             } else {
                 let open = self.permission_picker;
@@ -1342,6 +1364,9 @@ impl Runtime {
                 );
                 if let Some(keeps) = self.turn_keeps_mode() {
                     tooltip = tooltip.note(keeps);
+                }
+                if unheard {
+                    tooltip = tooltip.note(UNHEARD);
                 }
                 // A narrower pane has no room for it, and the menu offers the
                 // same.
@@ -1830,7 +1855,12 @@ impl Runtime {
             tip
         };
         // As the account picker's, the name says the choice at every width.
-        let name = format!("Choose a model, now {label}");
+        let name = if self.model_unheard() {
+            tooltip = tooltip.note(UNHEARD);
+            "Choose a model".to_owned()
+        } else {
+            format!("Choose a model, now {label}")
+        };
         if !self.is_draft()
             && let Some(choice) = staged_model_choice(&self.snapshot, self.chosen_model())
         {
@@ -1924,10 +1954,12 @@ impl Runtime {
             draft,
             (
                 provider,
-                self.shown_model()
-                    .model(&self.snapshot)
-                    .map(|model| model.id.as_str())
-                    .or(self.shown_model().id),
+                (!self.model_unheard())
+                    .then(|| self.shown_model())
+                    .and_then(|shown| {
+                        let listed = shown.model(&self.snapshot);
+                        listed.map(|model| model.id.as_str()).or(shown.id)
+                    }),
             ),
             query,
             browsing,
@@ -1993,7 +2025,7 @@ impl Runtime {
                 self.target,
                 model,
                 default_effort,
-                self.shown_model().reasoning,
+                (!self.effort_unheard()).then_some(self.shown_model().reasoning),
             ));
         }
         if own && let Some(mode) = &self.snapshot.fast_mode {
