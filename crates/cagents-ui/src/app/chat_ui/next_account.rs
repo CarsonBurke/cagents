@@ -460,14 +460,32 @@ impl Cagents {
         Task::batch(moves.collect::<Vec<_>>())
     }
 
+    /// Whether the account `runtime`'s chat ran on is among those removed from
+    /// this computer, which its daemon hasn't had to say yet.
+    fn own_account_removed(&self, runtime: &Runtime) -> bool {
+        let launch = &runtime.session.launch;
+        self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
+            && self
+                .chat_account(launch.provider, &launch.recipe)
+                .is_some_and(|_| !self.chat_account_is_listed(launch.provider, &launch.recipe))
+    }
+
+    /// Where `card`'s chat goes on, once its daemon said that its own account
+    /// was removed.
+    fn account_after_removal(&self, card: CardId) -> Option<(Account, bool)> {
+        self.chat_ui
+            .removed_accounts
+            .contains(&card)
+            .then(|| self.account_to_go_on_with(card))
+            .flatten()
+    }
+
     /// The account that `card`'s chat, whose own was removed, goes on with:
     /// the one picked for it, or the one a new chat there would start on.
     /// `None` where there is none, or where going there failed and the person
     /// decides.
-    fn account_after_removal(&self, card: CardId) -> Option<(Account, bool)> {
-        if !self.chat_ui.removed_accounts.contains(&card)
-            || self.chat_ui.failed_moves.contains(&card)
-        {
+    fn account_to_go_on_with(&self, card: CardId) -> Option<(Account, bool)> {
+        if self.chat_ui.failed_moves.contains(&card) {
             return None;
         }
         let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
@@ -506,7 +524,7 @@ impl Cagents {
     /// Has the composer of `card`'s chat, whose account was removed, show the
     /// account that its next message goes to.
     pub(super) fn show_account_after_removal(&mut self, card: CardId) {
-        let Some((account, chosen)) = self.account_after_removal(card) else {
+        let Some((account, chosen)) = self.account_to_go_on_with(card) else {
             return;
         };
         let label = self.account_label(&account.id());
@@ -565,6 +583,11 @@ impl Cagents {
         self.leave_removed_choice(target);
         let runtime = self.chat_runtime(target)?;
         let next = runtime.next_account.as_ref()?;
+        // Nothing runs there to move from. Opened again, it goes on with
+        // `next`.
+        if self.own_account_removed(runtime) {
+            return None;
+        }
         let text = runtime.composer.text();
         if mode != PromptMode::Send
             || self.chat_start_pending(target.card)
@@ -695,6 +718,9 @@ impl Cagents {
             || self.shared_views.reopening.is_some()
             || self.chat_has_reopening_attachment(target.card);
         let names = self.queue_move(target)?;
+        if self.own_account_removed(self.chat_runtime(target)?) {
+            return None;
+        }
         let runtime = self.chat_card_runtime_mut(target)?;
         let latest = runtime.handle()?.snapshot();
         let next = runtime.next_account.as_ref()?;
@@ -781,6 +807,21 @@ impl Cagents {
         Some(moving)
     }
 
+    /// The started chats whose daemon hasn't refused them their own account,
+    /// each with whether that was removed.
+    fn chats_by_own_account(&self) -> Vec<(Target, bool)> {
+        self.cards
+            .iter()
+            .filter(|(card, _)| !self.chat_ui.removed_accounts.contains(card))
+            .filter_map(|(_, card)| match card {
+                CardRuntime::Chat(runtime) if self.can_pick_next_account(runtime) => {
+                    Some((runtime.target, self.own_account_removed(runtime)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Gives up the account picked for `target`'s next message once it was
     /// removed. The chat goes on where it is, as the footer then shows.
     pub(super) fn leave_removed_choice(&mut self, target: Target) -> bool {
@@ -805,7 +846,13 @@ impl Cagents {
             return false;
         };
         // Its own is gone as well, and it goes on with another.
-        self.show_account_after_removal(target.card);
+        if self.chat_ui.removed_accounts.contains(&target.card)
+            || self
+                .chat_runtime(target)
+                .is_some_and(|runtime| self.own_account_removed(runtime))
+        {
+            self.show_account_after_removal(target.card);
+        }
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return true;
         };
@@ -819,9 +866,11 @@ impl Cagents {
         true
     }
 
-    /// Has every chat give up an account picked for it that was removed, here
-    /// or in another window, and lets open chats whose last account was removed
-    /// pick up a newly added account and drop their stale removal error.
+    /// Has the composer of every chat show the account its next message goes
+    /// to now that the accounts changed: one picked for it may have been
+    /// removed, here or in another window, or the chat's own. Chats that had
+    /// nowhere to go on pick up a newly added account and drop their stale
+    /// removal error.
     pub(in crate::app) fn leave_removed_choices(&mut self) -> Task<Message> {
         let picked: Vec<Target> = self
             .cards
@@ -834,6 +883,19 @@ impl Cagents {
             })
             .collect();
         let mut tasks = Vec::new();
+        for (target, removed) in self.chats_by_own_account() {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                continue;
+            };
+            match &runtime.next_account {
+                None if removed => self.show_account_after_removal(target.card),
+                // Its own was restored before anything went elsewhere.
+                Some(next) if !next.chosen && !removed => {
+                    runtime.forget_next_account();
+                }
+                _ => {}
+            }
+        }
         for target in picked {
             if self.leave_removed_choice(target) {
                 tasks.push(self.dispatch_queued(target));

@@ -885,6 +885,48 @@ fn only_a_chat_that_works_is_in_the_way_of_a_removal() {
     assert_eq!(app.cards_in_the_way(&removed), [card]);
 }
 
+/// An open chat that rests shows where its next message goes as soon as its
+/// account is removed, and its own again once that is restored.
+#[test]
+fn an_open_chat_shows_where_it_goes_on_once_its_account_is_removed() {
+    let mut chat = Healthy::new();
+    let (system, removed) = (chat.own.clone(), chat.other.clone());
+    // The footer names an account only where there are several.
+    chat.app
+        .account_ui
+        .add_managed_fixture(Provider::Codex, 106);
+    chat.app.account_ui.set_cli_for_test(Provider::Codex, true);
+    let account = chat.app.known_account(&removed).unwrap();
+    let mut session = chat_runtime(&chat.app, chat.card).session.clone();
+    bind_chat_account(&mut session.launch.recipe, &account).unwrap();
+    chat.app.install_chat_session(chat.card, session.clone());
+    let target = chat.target();
+    chat.app.chat_runtime_mut(target).unwrap().session = session;
+    assert_eq!(chat.shown().as_ref(), Some(&removed));
+
+    chat.remove(105);
+    assert_eq!(chat.shown().as_ref(), Some(&system));
+    assert_eq!(chat.note(), None);
+
+    // Its daemon says first that the account is gone, as it alone knows
+    // whether anything still runs there.
+    write(&mut chat.app, chat.card, "Carry on");
+    chat.send();
+    assert!(!chat.moving());
+    assert!(
+        chat_runtime(&chat.app, chat.card)
+            .commands
+            .in_flight()
+            .is_some()
+    );
+
+    chat.app.choose_accounts_for_test(|registry| {
+        assert!(registry.unarchive(uuid::Uuid::from_u128(105)))
+    });
+    drop(chat.app.leave_removed_choices());
+    assert_eq!(chat.shown().as_ref(), Some(&removed));
+}
+
 /// A draft shows the account it would start on, so it leaves one that was
 /// removed right away.
 #[test]
