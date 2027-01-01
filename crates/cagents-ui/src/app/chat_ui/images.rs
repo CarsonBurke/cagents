@@ -447,48 +447,6 @@ fn file_bytes_with_request(
     })
 }
 
-/// Explicit device-file links share transcript image admission, without
-/// listing the containing directory or trying the displaying computer.
-pub(in crate::app) async fn file_preview(
-    path: PathBuf,
-    device: Option<String>,
-) -> Result<iced::widget::image::Handle, String> {
-    let origin = Origin {
-        root: PathBuf::from("/"),
-        child: false,
-        device,
-    };
-    let description = format!(
-        "{} on {}",
-        path.display(),
-        origin.device.as_deref().unwrap_or("this device")
-    );
-    if !path.is_absolute() {
-        return Err(format!(
-            "Cannot preview {description}: an absolute device path is required."
-        ));
-    }
-    match worker(move || {
-        load_file_with_request(
-            &path,
-            &origin,
-            Fit::Full,
-            DecodeAdmission::Wait,
-            crate::device_service::request,
-        )
-    })
-    .await
-    {
-        Loaded::Ready(handle) => Ok(handle),
-        Loaded::Failed(error) => Err(error),
-        Loaded::Unavailable => Err(format!(
-            "Cannot preview {description}: unsupported, damaged or oversized image."
-        )),
-        Loaded::Deferred(_) => Err(format!(
-            "Cannot preview {description}: image preview capacity is full. Close other image previews and try again."
-        )),
-    }
-}
 /// Managed image identity is resolved by its owning backend. UI path hints
 /// never authorize a read, including after history restoration across roots.
 fn managed_with_request(
@@ -1225,8 +1183,7 @@ struct Entry {
     /// read found. Kept while a read tries again, so another app isn't
     /// offered a copy that may not be there until the read says it is.
     unreadable: Option<Unreadable>,
-    /// The item the whole picture is read from; a device file is opened
-    /// whole already.
+    /// The transcript item the whole picture is read from, if it has one.
     source: Option<Arc<chat::Item>>,
     /// Where an attachment or an answer's picture, which has no item of its
     /// own, is read from.
@@ -1442,8 +1399,8 @@ pub(in crate::app) struct Gallery {
     /// conversation's own. A pane viewer belongs to that transcript and
     /// closes when the pane shows another ([`sync`]).
     transcript: Option<String>,
-    /// Whether the images are the transcript's own, rather than a draft's,
-    /// an answer's or a device's.
+    /// Whether the images are the transcript's own, rather than a draft's or
+    /// an answer's.
     from_transcript: bool,
     /// Where the conversation's pictures are read from.
     origin: Option<Origin>,
@@ -1461,30 +1418,6 @@ pub(in crate::app) struct Gallery {
     opener: Option<iced::widget::Id>,
 }
 impl Gallery {
-    pub(in crate::app) fn file(
-        path: PathBuf,
-        device: Option<&str>,
-        handle: iced::widget::image::Handle,
-    ) -> Self {
-        let mut entry = Entry::file(&path, device);
-        entry.set_full(Some(handle));
-        Self {
-            entries: vec![entry],
-            selected: 0,
-            remote: device.is_some(),
-            reset: 0,
-            geometry: Default::default(),
-            transcript: None,
-            from_transcript: false,
-            origin: None,
-            serial: 0,
-            reading: None,
-            answer: None,
-            suspended: false,
-            keyboard: None,
-            opener: None,
-        }
-    }
     /// The pictures of one answer in this transcript, opened at the one at
     /// `selected`, which `handle` holds. The others hold no pixels until they
     /// are shown.
@@ -1790,10 +1723,10 @@ impl Gallery {
     }
 
     /// Read the whole of the shown picture, unless it is already. The viewer
-    /// `host` shows is told when it is, or that the read waits for memory, so
+    /// over `target` is told when it is, or that the read waits for memory, so
     /// previews can make room for it.
-    pub(in crate::app) fn read(&mut self, host: ViewerHost) -> Task<Message> {
-        self.read_whole(host, None)
+    pub(in crate::app) fn read(&mut self, target: Target) -> Task<Message> {
+        self.read_whole(target, None)
     }
     /// The memory its read waits for, until enough was given back for it.
     fn lacking(&self) -> Option<&Pressure> {
@@ -1816,7 +1749,7 @@ impl Gallery {
         reading.give_up = Some(tokio::time::Instant::now());
     }
     /// [`Self::read`], once the memory `wait` names is free.
-    fn read_whole(&mut self, host: ViewerHost, wait: Option<Pressure>) -> Task<Message> {
+    fn read_whole(&mut self, target: Target, wait: Option<Pressure>) -> Task<Message> {
         let entry = &self.entries[self.selected];
         // Pixels a stored copy found unreadable came with are read again,
         // so Open can be offered again once the copy is back.
@@ -1845,12 +1778,12 @@ impl Gallery {
                 && let Err(pressure) = freed_by(give_up, pressure).await
             {
                 let deferred = Viewed::Loaded(Loaded::Deferred(pressure));
-                return action(Action::ViewerLoaded(host, serial, id, deferred));
+                return action(Action::ViewerLoaded(target, serial, id, deferred));
             }
             let loaded = run_worker(move || source.read())
                 .await
                 .unwrap_or(Viewed::Loaded(Loaded::Unavailable));
-            action(Action::ViewerLoaded(host, serial, id, loaded))
+            action(Action::ViewerLoaded(target, serial, id, loaded))
         })
         .abortable();
         self.reading = Some(Reading {
@@ -1946,7 +1879,7 @@ impl Gallery {
     pub(in crate::app) fn position(&self) -> (usize, usize) {
         (self.selected + 1, self.entries.len())
     }
-    pub(in crate::app) fn next(&mut self, host: ViewerHost, forward: bool) -> Task<Message> {
+    pub(in crate::app) fn next(&mut self, target: Target, forward: bool) -> Task<Message> {
         // A lone picture has nowhere to go; moving "to" it again would drop
         // its pixels and the reader's zoom only to read it back.
         if self.suspended || self.entries.len() < 2 {
@@ -1977,7 +1910,7 @@ impl Gallery {
         {
             entry.set_full(Some(handle));
         }
-        self.read(host)
+        self.read(target)
     }
     fn reset_view(&mut self) {
         self.geometry.tiled_offset.set(iced::Vector::default());
@@ -2024,7 +1957,7 @@ impl Gallery {
     }
     /// Zoom out, the zoom readout that fits the picture when pressed, and
     /// zoom in.
-    fn zoom_controls(&self, host: ViewerHost) -> Element<'_, Message> {
+    fn zoom_controls(&self, target: Target) -> Element<'_, Message> {
         let scale = self.zoom_scale();
         let fitted = self.geometry.fitted();
         let percent = self.geometry.percent.get();
@@ -2041,7 +1974,7 @@ impl Gallery {
                 .keep_room_for(["Fit", "100%", "10000%"])
                 .name("Fit to the viewer")
                 .description(description)
-                .on_press(action(Action::ImageFit(host))),
+                .on_press(action(Action::ImageFit(target))),
             crate::interaction::RichTip::new("Fit to the viewer").shortcut(primary_chord("0")),
         );
         crate::ui_controls::toolbar_actions(vec![
@@ -2049,7 +1982,7 @@ impl Gallery {
                 Icon::ZoomOut,
                 crate::interaction::RichTip::new("Zoom out").shortcut(primary_chord("-")),
             )
-            .on_press_maybe((scale > MIN_ZOOM).then(|| action(Action::ImageZoom(host, false))))
+            .on_press_maybe((scale > MIN_ZOOM).then(|| action(Action::ImageZoom(target, false))))
             .disabled_reason("Zoomed out as far as it goes")
             .into(),
             readout,
@@ -2057,7 +1990,7 @@ impl Gallery {
                 Icon::ZoomIn,
                 crate::interaction::RichTip::new("Zoom in").shortcut(primary_chord("=")),
             )
-            .on_press_maybe((scale < MAX_ZOOM).then(|| action(Action::ImageZoom(host, true))))
+            .on_press_maybe((scale < MAX_ZOOM).then(|| action(Action::ImageZoom(target, true))))
             .disabled_reason("Zoomed in as far as it goes")
             .into(),
         ])
@@ -2106,12 +2039,12 @@ impl Gallery {
             External::Url(Url::from_file_path(&file).ok()?)
         })
     }
-    /// The pixels the viewer `host` shows now, which Ctrl+C copies; none
+    /// The pixels the viewer over `target` shows now, which Ctrl+C copies; none
     /// while the picture is still being read.
-    pub(in crate::app) fn selected_image(&self, host: ViewerHost) -> Option<ImageRef> {
+    pub(in crate::app) fn selected_image(&self, target: Target) -> Option<ImageRef> {
         self.entries[self.selected]
             .shown()
-            .map(|handle| ImageRef::Viewer(host, handle.id()))
+            .map(|handle| ImageRef::Viewer(target, handle.id()))
     }
     /// The viewer entry drawn with `image`, if it is still the one shown. A
     /// menu left open across navigation must not act on another image; one
@@ -2154,7 +2087,7 @@ impl Gallery {
         pane_has_keyboard: bool,
     ) -> Element<'_, Message> {
         let trailing = step::GAP_M.max(clearance);
-        let [toolbar, label, canvas] = self.parts(ViewerHost::Pane(target));
+        let [toolbar, label, canvas] = self.parts(target);
         // Escape closes the image from the composer too, which keeps the
         // other keys for the draft. The line keeps the room it needs with all
         // of them, so the image doesn't move as the keyboard does.
@@ -2222,31 +2155,14 @@ impl Gallery {
             format!("{place}, {label}")
         }
     }
-    /// The viewer as a dialog over the workspace, for an image that no
-    /// conversation shows. It answers Escape itself, so nothing focused
-    /// beneath it can claim the key first.
-    pub(in crate::app) fn dialog_view(&self) -> Element<'_, Message> {
-        let host = ViewerHost::Dialog;
-        let [toolbar, label, canvas] = self.parts(host);
-        dialog_ui::overlay(
-            dialog_ui::surface(
-                widget::column::with_children(vec![toolbar, label, canvas, self.hint(true, true)])
-                    .spacing(step::GAP_S)
-                    .height(Length::Fill),
-                f32::MAX,
-            ),
-            Some(action(Action::CloseImage(host))),
-            1.0,
-        )
-    }
     /// The toolbar, the image's label and the canvas, each acting on the
-    /// viewer `host` shows. Every command is an icon with a tooltip, so a
+    /// viewer over `target`. Every command is an icon with a tooltip, so a
     /// narrow pane keeps all of them.
-    fn parts(&self, host: ViewerHost) -> [Element<'_, Message>; 3] {
+    fn parts(&self, target: Target) -> [Element<'_, Message>; 3] {
         let entry = &self.entries[self.selected];
         let image = entry
             .shown()
-            .map(|handle| ImageRef::Viewer(host, handle.id()));
+            .map(|handle| ImageRef::Viewer(target, handle.id()));
         // A lone image has nothing to browse to, so it draws no "1 / 1"
         // between two arrows that could never be pressed. The browsing keeps
         // its one slot either way, so a picture joining or leaving the gallery
@@ -2257,7 +2173,7 @@ impl Gallery {
                     Icon::ChevronLeft,
                     crate::interaction::RichTip::new("Previous image").shortcut("Left"),
                     true,
-                    Action::ImageNext(host, false),
+                    Action::ImageNext(target, false),
                 ),
                 design::caption(format!("{} / {}", self.selected + 1, self.entries.len()))
                     .wrapping(iced::widget::text::Wrapping::None)
@@ -2266,7 +2182,7 @@ impl Gallery {
                     Icon::ChevronRight,
                     crate::interaction::RichTip::new("Next image").shortcut("Right"),
                     true,
-                    Action::ImageNext(host, true),
+                    Action::ImageNext(target, true),
                 ),
             ])
             .spacing(step::GAP_S)
@@ -2277,7 +2193,10 @@ impl Gallery {
         };
         let open_externally: Element<'_, Message> =
             crate::ui_controls::icon_button(Icon::PopOut, "Open in another app")
-                .on_press_maybe(self.external().map(|_| action(Action::ImageExternal(host))))
+                .on_press_maybe(
+                    self.external()
+                        .map(|_| action(Action::ImageExternal(target))),
+                )
                 .disabled_reason(
                     entry
                         .unreadable
@@ -2287,14 +2206,11 @@ impl Gallery {
                         }),
                 )
                 .into();
-        let mut close = crate::ui_controls::icon_button(
+        let close = crate::ui_controls::icon_button(
             Icon::Close,
             crate::interaction::RichTip::new("Close image").shortcut("Escape"),
         )
-        .on_press(action(Action::CloseImage(host)));
-        if host == ViewerHost::Dialog {
-            close = close.id(dialog_focus());
-        }
+        .on_press(action(Action::CloseImage(target)));
         let toolbar = vec![
             navigation,
             iced::widget::Space::new().width(Length::Fill).into(),
@@ -2312,7 +2228,7 @@ impl Gallery {
                 .into(),
                 open_externally,
             ]),
-            self.zoom_controls(host),
+            self.zoom_controls(target),
             close.into(),
         ];
         // Tab reaches each command in turn, and Space presses the focused
@@ -2328,7 +2244,7 @@ impl Gallery {
                     canvas::resettable_tiled(
                         self.reset,
                         self.geometry.clone(),
-                        move |percent| action(Action::ImageZoomed(host, percent)),
+                        move |percent| action(Action::ImageZoomed(target, percent)),
                         tiled.clone(),
                         MIN_ZOOM,
                         MAX_ZOOM,
@@ -2345,7 +2261,7 @@ impl Gallery {
                     canvas::resettable(
                         self.reset,
                         self.geometry.clone(),
-                        move |percent| action(Action::ImageZoomed(host, percent)),
+                        move |percent| action(Action::ImageZoomed(target, percent)),
                         handle.clone(),
                         viewer,
                     )
@@ -2425,27 +2341,6 @@ const MAX_ZOOM: f32 = 20.0;
 /// How far one press of Zoom in or Zoom out goes.
 const ZOOM_STEP: f32 = 1.25;
 
-/// Where an open image viewer is drawn, and so which one an action means.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ViewerHost {
-    /// Over the transcript of the conversation `Target` shows. The pane's
-    /// composer and the rest of the workspace stay usable around it.
-    Pane(Target),
-    /// A dialog over the workspace, for an image no conversation shows: a
-    /// file opened from the device browser, itself a dialog.
-    Dialog,
-}
-
-impl ViewerHost {
-    /// The pane the viewer is open in.
-    pub(super) fn card(self) -> Option<CardId> {
-        match self {
-            Self::Pane(target) => Some(target.card),
-            Self::Dialog => None,
-        }
-    }
-}
-
 /// What in a pane's image viewer has the keyboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewerFocus {
@@ -2468,27 +2363,19 @@ impl ViewerFocus {
     }
 }
 
-/// Where the keyboard starts in the viewer shown as a dialog.
-pub(in crate::app) fn dialog_focus() -> iced::widget::Id {
-    iced::widget::Id::new("dialog.image-viewer.close")
-}
-
 /// The control that holds a pane's keyboard while its image viewer is open.
 pub(in crate::app) fn viewer_focus(card: CardId) -> iced::widget::Id {
     card_control_id(card, "image-viewer")
 }
 
 impl Cagents {
-    /// The gallery the viewer `host` shows, if it is open.
-    pub(in crate::app) fn image_viewer(&self, host: ViewerHost) -> Option<&Gallery> {
-        match host {
-            ViewerHost::Pane(target) => match self.cards.get(&target.card) {
-                Some(CardRuntime::Chat(runtime)) if runtime.target == target => {
-                    runtime.image_viewer.as_ref()
-                }
-                _ => None,
-            },
-            ViewerHost::Dialog => self.chat_ui.image_dialog.as_ref(),
+    /// The gallery the viewer over `target` shows, if it is open.
+    pub(in crate::app) fn image_viewer(&self, target: Target) -> Option<&Gallery> {
+        match self.cards.get(&target.card) {
+            Some(CardRuntime::Chat(runtime)) if runtime.target == target => {
+                runtime.image_viewer.as_ref()
+            }
+            _ => None,
         }
     }
     /// Every open viewer of the stored image `reference` names offers it to
@@ -2508,10 +2395,7 @@ impl Cagents {
             .parked
             .values_mut()
             .filter_map(|runtime| runtime.image_viewer.as_mut());
-        for gallery in panes
-            .chain(parked)
-            .chain(self.chat_ui.image_dialog.as_mut())
-        {
+        for gallery in panes.chain(parked) {
             gallery.readable(reference, unreadable);
         }
         // A preview that couldn't be drawn no longer offers another app a
@@ -2556,26 +2440,19 @@ impl Cagents {
             }
         }
     }
-    fn image_viewer_mut(&mut self, host: ViewerHost) -> Option<&mut Gallery> {
-        match host {
-            ViewerHost::Pane(target) => self.chat_runtime_mut(target)?.image_viewer.as_mut(),
-            ViewerHost::Dialog => self.chat_ui.image_dialog.as_mut(),
-        }
+    fn image_viewer_mut(&mut self, target: Target) -> Option<&mut Gallery> {
+        self.chat_runtime_mut(target)?.image_viewer.as_mut()
     }
-    /// Makes room for the picture the viewer `host` shows, if its read lacks
+    /// Makes room for the picture the viewer over `target` shows, if its read lacks
     /// memory, and says whether it still does. The reader asked for the whole
     /// picture, so, like a preview they asked for, it outranks the previews
     /// transcripts read on their own: theirs go, those out of sight first and
     /// the pane's own last, until it fits.
-    fn make_viewer_room(&mut self, host: ViewerHost) -> bool {
-        let Some(pressure) = self.image_viewer(host).and_then(Gallery::lacking) else {
+    fn make_viewer_room(&mut self, target: Target) -> bool {
+        let Some(pressure) = self.image_viewer(target).and_then(Gallery::lacking) else {
             return false;
         };
-        let own = match host {
-            ViewerHost::Pane(target) => Some(target),
-            ViewerHost::Dialog => None,
-        };
-        let missing = self.release_unseen_figures(pressure.missing(), own);
+        let missing = self.release_unseen_figures(pressure.missing(), Some(target));
         let mut panes: Vec<_> = self
             .cards
             .values_mut()
@@ -2584,11 +2461,11 @@ impl Cagents {
                 _ => None,
             })
             .collect();
-        panes.sort_by_key(|runtime| Some(runtime.target) == own);
+        panes.sort_by_key(|runtime| runtime.target == target);
         let missing = make_room(panes, missing);
         if missing == 0
             && let Some(reading) = self
-                .image_viewer_mut(host)
+                .image_viewer_mut(target)
                 .and_then(|gallery| gallery.reading.as_mut())
         {
             reading.lacking = None;
@@ -2604,7 +2481,7 @@ impl Cagents {
                 let Some(mut gallery) = Gallery::new(runtime, runtime.cache_key(item)) else {
                     return Some(Task::none());
                 };
-                let read = gallery.read(ViewerHost::Pane(target));
+                let read = gallery.read(target);
                 let opener = crate::interaction::key_pressed_control();
                 Some(Task::batch([
                     read,
@@ -2616,7 +2493,7 @@ impl Cagents {
                 let mut gallery = runtime.image_viewer.take()?;
                 let read = if gallery.resume(serial, runtime.is_visible()) {
                     gallery.refresh(runtime);
-                    gallery.read(ViewerHost::Pane(target))
+                    gallery.read(target)
                 } else {
                     Task::none()
                 };
@@ -2625,54 +2502,47 @@ impl Cagents {
             }
             Action::FocusImage(target) => Some(self.focus_image_viewer(target)),
             Action::ImageKeyboard(target, keyboard) => {
-                self.image_viewer_mut(ViewerHost::Pane(target))?.keyboard = keyboard;
+                self.image_viewer_mut(target)?.keyboard = keyboard;
                 Some(Task::none())
             }
-            Action::CloseImage(host) => {
-                match host {
-                    ViewerHost::Pane(target) => {
-                        let runtime = self.chat_runtime_mut(target)?;
-                        // Closed from the composer, it leaves the keyboard
-                        // there, and closed with the pointer there is no
-                        // place on the keyboard to go back to.
-                        let opener = runtime
-                            .image_viewer
-                            .as_ref()
-                            .filter(|gallery| gallery.keyboard.is_some())
-                            .and_then(|gallery| gallery.opener.clone())
-                            .filter(|_| !crate::interaction::pointer_pressed_last());
-                        runtime.dismiss_image_viewer();
-                        // Its controls go with it, so the keyboard returns
-                        // to what a key opened it from, or to the pane's own
-                        // control: the composer, usually.
-                        if self.card_holds_keyboard(target.card) {
-                            // The key that closed it, pressed twice, is no
-                            // message to send from the composer below.
-                            self.rest_pane_keys(target.card);
-                            let pane = self.card_keyboard_focus(target.card);
-                            let focus = match opener {
-                                // It may have been scrolled out of view
-                                // while the image covered it.
-                                Some(opener) => crate::workspace_widget::focus_or(opener, pane)
-                                    .chain(crate::interaction::reveal_focused()),
-                                None => iced::widget::operation::focus(pane),
-                            };
-                            return Some(focus.map(cosmic::Action::App));
-                        }
-                    }
-                    ViewerHost::Dialog => return Some(self.close_device_image()),
+            Action::CloseImage(target) => {
+                let runtime = self.chat_runtime_mut(target)?;
+                // Closed from the composer, it leaves the keyboard
+                // there, and closed with the pointer there is no
+                // place on the keyboard to go back to.
+                let opener = runtime
+                    .image_viewer
+                    .as_ref()
+                    .filter(|gallery| gallery.keyboard.is_some())
+                    .and_then(|gallery| gallery.opener.clone())
+                    .filter(|_| !crate::interaction::pointer_pressed_last());
+                runtime.dismiss_image_viewer();
+                // Its controls go with it, so the keyboard returns
+                // to what a key opened it from, or to the pane's own
+                // control: the composer, usually.
+                if self.card_holds_keyboard(target.card) {
+                    // The key that closed it, pressed twice, is no
+                    // message to send from the composer below.
+                    self.rest_pane_keys(target.card);
+                    let pane = self.card_keyboard_focus(target.card);
+                    let focus = match opener {
+                        // It may have been scrolled out of view
+                        // while the image covered it.
+                        Some(opener) => crate::workspace_widget::focus_or(opener, pane)
+                            .chain(crate::interaction::reveal_focused()),
+                        None => iced::widget::operation::focus(pane),
+                    };
+                    return Some(focus.map(cosmic::Action::App));
                 }
                 Some(Task::none())
             }
-            Action::ImageNext(host, forward) => {
+            Action::ImageNext(target, forward) => {
                 let read = self
-                    .image_viewer_mut(host)
-                    .map_or_else(Task::none, |gallery| gallery.next(host, forward));
+                    .image_viewer_mut(target)
+                    .map_or_else(Task::none, |gallery| gallery.next(target, forward));
                 // The image it moves off keeps its own pixels only while
                 // shown: one the transcript has let go leaves the viewer now.
-                if let ViewerHost::Pane(target) = host
-                    && let Some(runtime) = self.chat_runtime_mut(target)
-                {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
                     sync_viewer(runtime);
                 }
                 // One the transcript still holds is out of sight now, so its
@@ -2681,42 +2551,42 @@ impl Cagents {
                 Some(read)
             }
             Action::ViewerLoaded(
-                host,
+                target,
                 serial,
                 ref id,
                 Viewed::Loaded(Loaded::Deferred(ref pressure)),
             ) if self
-                .image_viewer(host)
+                .image_viewer(target)
                 .is_some_and(|gallery| gallery.awaits(serial, id) && !gallery.gave_up()) =>
             {
                 let read = self
-                    .image_viewer_mut(host)
+                    .image_viewer_mut(target)
                     .map_or_else(Task::none, |gallery| {
-                        gallery.read_whole(host, Some(pressure.clone()))
+                        gallery.read_whole(target, Some(pressure.clone()))
                     });
                 self.make_image_room();
                 Some(read)
             }
-            Action::ViewerLoaded(host, serial, ref id, ref loaded) => {
-                if let Some(gallery) = self.image_viewer_mut(host) {
+            Action::ViewerLoaded(target, serial, ref id, ref loaded) => {
+                if let Some(gallery) = self.image_viewer_mut(target) {
                     gallery.loaded(serial, id, loaded.clone());
                 }
                 Some(Task::none())
             }
-            Action::ImageFit(host) => {
-                if let Some(gallery) = self.image_viewer_mut(host) {
+            Action::ImageFit(target) => {
+                if let Some(gallery) = self.image_viewer_mut(target) {
                     gallery.reset_view();
                 }
                 Some(Task::none())
             }
-            Action::ImageZoom(host, zoom_in) => {
-                if let Some(gallery) = self.image_viewer_mut(host) {
+            Action::ImageZoom(target, zoom_in) => {
+                if let Some(gallery) = self.image_viewer_mut(target) {
                     gallery.zoom(zoom_in);
                 }
                 Some(Task::none())
             }
-            Action::ImageZoomed(host, percent) => {
-                if let Some(gallery) = self.image_viewer(host) {
+            Action::ImageZoomed(target, percent) => {
+                if let Some(gallery) = self.image_viewer(target) {
                     gallery.geometry.percent.set(percent);
                 }
                 Some(Task::none())
@@ -2724,12 +2594,12 @@ impl Cagents {
             // The file opens elsewhere whether or not its pixels decoded
             // here: one too large to show is exactly the one to open
             // externally.
-            Action::ImageExternal(host) => {
-                Some(match self.image_viewer(host).and_then(Gallery::external) {
-                    Some(external) => self.open_image_externally(external, host.card()),
+            Action::ImageExternal(target) => Some(
+                match self.image_viewer(target).and_then(Gallery::external) {
+                    Some(external) => self.open_image_externally(external, Some(target.card)),
                     None => Task::none(),
-                })
-            }
+                },
+            ),
             _ => None,
         }
     }
@@ -2785,7 +2655,7 @@ impl Cagents {
             _ => return None,
         };
         runtime.image_viewer.as_ref()?;
-        self.image_key(ViewerHost::Pane(runtime.target), event)
+        self.image_key(runtime.target, event)
     }
     /// Ctrl+C over the image file pane `card` shows; other keys are the
     /// pane's.
@@ -2801,13 +2671,12 @@ impl Cagents {
             (self.copy_pane_image(card), Projection::Full)
         })
     }
-    /// What `event` does in the open viewer `host`: Left and Right browse,
+    /// What `event` does in the viewer open over `target`: Left and Right browse,
     /// Ctrl+C copies the image shown, Ctrl+=, Ctrl+- and Ctrl+0 zoom in, out
-    /// and to fit, and Escape closes a pane's viewer. The dialog is closed
-    /// as every dialog is (see [`Cagents::dismiss_top_modal`]).
+    /// and to fit, and Escape closes it.
     pub(in crate::app) fn image_key(
         &mut self,
-        host: ViewerHost,
+        target: Target,
         event: &iced::keyboard::Event,
     ) -> Option<(Task<Message>, Projection)> {
         use iced::keyboard::{Key, key::Named};
@@ -2820,13 +2689,13 @@ impl Cagents {
         else {
             return None;
         };
-        let image = self.image_viewer(host)?.selected_image(host);
+        let image = self.image_viewer(target)?.selected_image(target);
         // The chords that size an editor's or a terminal's text zoom the
         // picture, fitting it again for 0. Plain keys stay the draft's.
         if let Some(delta) = crate::interaction::font_zoom_chord(key, *physical_key, *modifiers) {
             let zoom = match delta {
-                0 => Action::ImageFit(host),
-                delta => Action::ImageZoom(host, delta > 0),
+                0 => Action::ImageFit(target),
+                delta => Action::ImageZoom(target, delta > 0),
             };
             let task = self.image_viewer_action(&zoom).unwrap_or_else(Task::none);
             // The toolbar shows the new zoom.
@@ -2845,14 +2714,17 @@ impl Cagents {
         }
         let plain = modifiers.is_empty();
         match key {
-            Key::Named(Named::Escape) if plain && matches!(host, ViewerHost::Pane(_)) => Some((
-                self.image_viewer_action(&Action::CloseImage(host))
+            Key::Named(Named::Escape) if plain => Some((
+                self.image_viewer_action(&Action::CloseImage(target))
                     .unwrap_or_else(Task::none),
                 Projection::Full,
             )),
             Key::Named(direction @ (Named::ArrowLeft | Named::ArrowRight)) if plain => {
                 let read = self
-                    .image_viewer_action(&Action::ImageNext(host, *direction == Named::ArrowRight))
+                    .image_viewer_action(&Action::ImageNext(
+                        target,
+                        *direction == Named::ArrowRight,
+                    ))
                     .unwrap_or_else(Task::none);
                 // Stepping through the gallery changes only the viewer.
                 Some((read, Projection::Unchanged))

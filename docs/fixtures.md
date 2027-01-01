@@ -2401,6 +2401,7 @@ The first of these words a prompt contains chooses what it does:
 | `edits` | edits three files in one step (a two-hunk change to `src/config.rs`, a new `src/error.rs` and a deleted `docs/legacy-config.md`), then rewrites `src/handlers.rs` with a long patch |
 | `permission` | asks to edit `config.toml` with allow once, allow always and reject options, then acts on the answer |
 | `hold` | runs a long step and thinks until stopped |
+| `unshown` | waits for an answer it asked nobody for, refusing messages sent into the turn as Antigravity refuses them then, until stopped |
 | `background` | starts a build in the background, says it is waiting, and stays silent until the build ends after `FAKE_ACP_BACKGROUND_SECONDS` (default 20); Stop fails the build |
 | `foreground` | runs `cargo test` in the foreground and waits for it, `FAKE_ACP_FOREGROUND_SECONDS` (default 8) or until `release-foreground` exists; a message sent meanwhile is read only after the command returns. Stop fails the command |
 | `status` | starts a subagent, which stays at work without reporting, then streams a long Markdown status reply under one message ID; the subagent's usage arrives mid-reply, inside a code span. A message sent meanwhile joins the transcript after the whole reply, before its answer. `FAKE_ACP_STATUS_CHUNK_SECONDS` (or `acp/agy/status-chunk-seconds`) paces each 12 characters (default 0.08); `FAKE_ACP_STATUS_HOLD_SECONDS` (or `acp/agy/status-hold-seconds`) holds the reply there until a message arrives |

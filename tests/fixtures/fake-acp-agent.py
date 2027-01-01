@@ -97,6 +97,10 @@ For a failed first prompt followed by a successful steer in Antigravity,
 send "Wait for a steer after a prompt failure", then steer with
 "Continue after the first prompt fails".
 
+While a turn waits for an answer, a prompt sent into it is refused as
+Antigravity refuses one. An "unshown" prompt's turn waits so for an answer
+it asked nobody for, until it is stopped.
+
 Environment switches:
   FAKE_ACP_SHAPE=agy|muse   which agent's replies to copy
   FAKE_ACP_STATE=DIR        where conversations are saved
@@ -963,6 +967,9 @@ class Agent:
         # messages sent into the turn that it has yet to answer.
         self.owed = {}
         self.steered = {}
+        # The conversations whose turn waits for an answer, which take no
+        # message meanwhile.
+        self.awaiting = set()
         self.prompt_pipe_closed = threading.Event()
         self.broken_pipe_exit_gate = None
         # Whether the client offered form elicitation in `initialize`.
@@ -1030,8 +1037,10 @@ class Agent:
 
     def wait_response(self, id, session, deadline=60):
         end = time.time() + deadline
+        self.awaiting.add(session.id)
         while id not in self.responses and time.time() < end:
             self.pump(0.1)
+        self.awaiting.discard(session.id)
         return self.responses.pop(id, None)
 
     def pause(self, seconds, session):
@@ -1074,6 +1083,10 @@ class Agent:
         session = self.sessions.get(params.get("sessionId"))
         if not PROFILE["steers"] or session is None or session.id not in self.owed:
             return fail(id, -32600, "A prompt is already running")
+        if session.id in self.awaiting:
+            return fail(id, -32603, f"Can't add this prompt to session {session.id}: the running "
+                        "prompt is waiting for a permission or question answer; answer it or "
+                        "send session/cancel, then send this prompt again")
         blocks = params.get("prompt") or []
         text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
         if text.strip() == "Continue after the first prompt fails":
@@ -1404,6 +1417,11 @@ class Agent:
             session.update({"sessionUpdate": "config_option_update",
                             "configOptions": session.config_options()}, record=False)
             self.say(session, f"Switched to {session.mode}.")
+        elif "unshown" in words:
+            self.say(session, "Working on that.")
+            self.awaiting.add(session.id)
+            self.pause(600, session)
+            self.awaiting.discard(session.id)
         elif "form" in words:
             stop = self.form(session)
         elif "question" in words or "questions" in words:

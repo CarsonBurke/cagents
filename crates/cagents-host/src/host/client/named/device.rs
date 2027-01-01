@@ -261,15 +261,40 @@ pub(super) fn sessions(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::Sessions;
+    let answer = sessions_answer(host, client_id, payload::<Sessions>(frame)?, false)?;
+    reply::<Sessions>(frame, proof, answer, Vec::new())
+}
+
+/// [`sessions`] with what waking each costs.
+pub(super) fn sessions_v2(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::device_trust::{SessionsReplyV2, SessionsV2};
+    let SessionsV2(request) = payload(frame)?;
+    let answer = sessions_answer(host, client_id, request, true)?;
+    let answer = SessionsReplyV2::of(answer, crate::host::agent_execution::now());
+    reply::<SessionsV2>(frame, proof, answer, Vec::new())
+}
+
+/// `rests` says the reply has room for what waking each session costs.
+fn sessions_answer(
+    host: &SharedHost,
+    client_id: ClientId,
+    request: crate::device_trust::Sessions,
+    rests: bool,
+) -> Result<crate::device_trust::SessionsReply, ProtocolError> {
     use crate::device_trust::{Sessions, SessionsReply};
     // Each kind is admitted by itself.
-    let answer = match payload::<Sessions>(frame)? {
-        Sessions::Watch(watch) => SessionsReply::News(relay_watch(host, client_id, watch)?),
+    Ok(match request {
+        Sessions::Watch(watch) => SessionsReply::News(relay_watch(host, client_id, watch, rests)?),
         Sessions::Elsewhere { authority } => {
             SessionsReply::Elsewhere(elsewhere(host, client_id, authority)?)
         }
-    };
-    reply::<Sessions>(frame, proof, answer, Vec::new())
+    })
 }
 
 /// Waits, as [`relay`]'s watch does, for mail and changes to the sessions
@@ -278,6 +303,7 @@ fn relay_watch(
     host: &SharedHost,
     client_id: ClientId,
     request: crate::device_trust::RelayWatch,
+    rests: bool,
 ) -> Result<crate::device_trust::RelayNews, ProtocolError> {
     use crate::device_trust::Relay;
     // Only waits and reads, so it is admitted as the watch it extends.
@@ -286,7 +312,7 @@ fn relay_watch(
     };
     crate::host::recovery_admission::admit_relay(host, &watch)?;
     crate::host::parting::owes_nothing();
-    crate::host::agent_execution::mailbox::relay::serve_watch(host, client_id, request)
+    crate::host::agent_execution::mailbox::relay::serve_watch(host, client_id, request, rests)
 }
 
 /// The sessions on the devices agents here may use, for this computer's own

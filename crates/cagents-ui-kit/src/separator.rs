@@ -69,11 +69,9 @@ pub(crate) fn horizontal<'a, Message: 'a>() -> Element<'a, Message> {
     Element::new(Separator(Axis::Horizontal, crate::design::rule))
 }
 
-/// A horizontal rule in the window's own tone, wherever it is drawn: one
-/// that continues a rule drawn on the window's background across a pane on
-/// another layer.
-pub(crate) fn window_horizontal<'a, Message: 'a>() -> Element<'a, Message> {
-    Element::new(Separator(Axis::Horizontal, crate::design::window_rule))
+/// The line where the window's chrome meets the panes.
+pub(crate) fn chrome_horizontal<'a, Message: 'a>() -> Element<'a, Message> {
+    Element::new(Separator(Axis::Horizontal, crate::design::chrome_rule))
 }
 
 pub(crate) fn vertical<'a, Message: 'a>() -> Element<'a, Message> {

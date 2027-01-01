@@ -19,8 +19,8 @@ use iced::widget::image::Handle;
 pub enum ImageRef {
     /// A transcript preview of the conversation `Target` shows.
     Transcript(Target, Id),
-    /// An entry of the image viewer open in `ViewerHost`.
-    Viewer(ViewerHost, Id),
+    /// An entry of the image viewer open over the conversation `Target` shows.
+    Viewer(Target, Id),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -312,8 +312,8 @@ impl Cagents {
         command: ImageCommand,
     ) -> Task<Message> {
         let resolved = match image {
-            ImageRef::Viewer(host, id) => self
-                .image_viewer(host)
+            ImageRef::Viewer(target, id) => self
+                .image_viewer(target)
                 .and_then(|gallery| gallery.resolve(id)),
             ImageRef::Transcript(target, id) => self
                 .chat_runtime_mut(target)
@@ -358,11 +358,8 @@ impl Cagents {
             },
             ImageCommand::OpenExternally => match resolved.external {
                 Some(external) => {
-                    let asker = match image {
-                        ImageRef::Viewer(host, _) => host.card(),
-                        ImageRef::Transcript(target, _) => Some(target.card),
-                    };
-                    self.open_image_externally(external, asker)
+                    let (ImageRef::Viewer(target, _) | ImageRef::Transcript(target, _)) = image;
+                    self.open_image_externally(external, Some(target.card))
                 }
                 None => Task::none(),
             },
@@ -536,7 +533,7 @@ mod tests {
         };
         let id = Handle::from_rgba(1, 1, vec![0; 4]).id();
         let preview = ImageRef::Transcript(target, id);
-        let viewer = ImageRef::Viewer(ViewerHost::Pane(target), id);
+        let viewer = ImageRef::Viewer(target, id);
         assert_eq!(
             entries(preview, true, false),
             [

@@ -770,27 +770,18 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     // Open image from the menu opens the viewer on the same pixels, in the
     // pane that shows them.
     drop(app.image_command(preview, images::ImageCommand::Open));
-    let host = images::ViewerHost::Pane(target);
     let viewer = app
-        .image_viewer(host)
+        .image_viewer(target)
         .unwrap()
-        .selected_image(host)
+        .selected_image(target)
         .unwrap();
-    assert_eq!(viewer, images::ImageRef::Viewer(host, shown.id()));
+    assert_eq!(viewer, images::ImageRef::Viewer(target, shown.id()));
     assert!(
         !app.modal_is_open(),
         "the viewer is the pane's, not a dialog"
     );
-    // Its controls sit under a dialog like the rest of the pane, while the
-    // dialog viewer's are the dialog's own.
+    // Its controls sit under a dialog like the rest of the pane.
     assert!(Action::Image(viewer, images::ImageCommand::Copy).is_from_reader());
-    assert!(
-        !Action::Image(
-            images::ImageRef::Viewer(images::ViewerHost::Dialog, shown.id()),
-            images::ImageCommand::Copy
-        )
-        .is_from_reader()
-    );
     assert!(!Action::ImageCopied(text_copy::Intent::begin(), Ok(None)).is_from_reader());
     assert!(Action::Image(preview, images::ImageCommand::Copy).is_from_reader());
 
@@ -823,7 +814,7 @@ fn image_actions_follow_the_displayed_pixels_into_the_clipboard() {
     assert_eq!(copied(&mut app, run(press), Ok(())), ["image/png"]);
     assert_eq!(notice(&app).1, "Copied image");
     assert!(
-        app.image_viewer(host).is_some(),
+        app.image_viewer(target).is_some(),
         "copying keeps the viewer open"
     );
     // A text field that took the chord, such as the composer copying its

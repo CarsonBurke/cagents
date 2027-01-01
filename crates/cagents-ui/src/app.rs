@@ -434,6 +434,8 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
+/// The room the title bar leaves beneath its tabs.
+const TAB_CLEARANCE: f32 = (design::HEADER_HEIGHT - design::PRIMARY_CONTROL_SIZE) / 2.0;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
@@ -2457,6 +2459,7 @@ impl Application for Cagents {
         // reader has: hiding the last one shows the empty workspace.
         let has_multiple_panes = self.workspace.shown().nth(1).is_some();
 
+        let mut strip_shown = false;
         let workspace: Element<'_, Message> = if self.slots_shown()
             && self.workspace.shown().next().is_none()
         {
@@ -2464,6 +2467,7 @@ impl Application for Cagents {
         } else if let Some(page) = self.start_page() {
             self.start_page_view(page)
         } else {
+            strip_shown = true;
             let pane_env = self.global_pane_env(has_multiple_panes);
             workspace_widget::view(
                 &self.workspace,
@@ -2496,10 +2500,33 @@ impl Application for Cagents {
             )
         };
 
-        // The strip keeps its scrollbars and trailing controls out of the
-        // window's resize border, as the rightmost surface.
+        let tiling = strip_shown.then(|| self.pane_tiling()).flatten();
+        let padding = self.strip_padding(tiling);
+        // With no status bar beneath it, the ground ends in the window's corner.
+        let window_corner = !self.settings.show_status_bar && !self.window_corners_sharp();
         let workspace: Element<'_, Message> = widget::container(workspace)
-            .padding(Padding::ZERO.right(self.trailing_edge_inset()))
+            .class(cosmic::theme::Container::custom(move |theme| {
+                widget::container::Style {
+                    // A pane alone reaches the window's edge, past the inset.
+                    background: strip_shown.then(|| {
+                        iced::Background::Color(if tiling.is_some() {
+                            design::chrome(theme)
+                        } else {
+                            design::pane_surface(theme)
+                        })
+                    }),
+                    border: iced::Border {
+                        radius: iced::border::Radius::default().bottom_right(if window_corner {
+                            design::window_corner_radius(theme)
+                        } else {
+                            0.0
+                        }),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+            }))
+            .padding(padding)
             .width(Length::Fill)
             .height(Length::Fill)
             .into();
@@ -3069,11 +3096,6 @@ const fn effective_surface_scale(display_scale: f32, ui_scale: f32) -> f32 {
     display_scale * ui_scale
 }
 
-/// The opaque surface `workspace_card_view` lays under every pane.
-fn pane_surface(theme: &cosmic::cosmic_theme::Theme) -> iced::Color {
-    theme.bg_color().into()
-}
-
 /// The colors a terminal following the app theme is drawn with: the pane's
 /// surface and the text the app draws on it, so the terminal is not a
 /// different-colored hole in it.
@@ -3083,7 +3105,7 @@ fn terminal_pane_colors(theme: &cosmic::cosmic_theme::Theme) -> crate::terminal:
         crate::terminal::ThemeColor::from_rgb(r, g, b)
     };
     crate::terminal::PaneColors {
-        background: color(pane_surface(theme)),
+        background: color(theme.bg_color().into()),
         foreground: color(theme.on_bg_color().into()),
     }
 }

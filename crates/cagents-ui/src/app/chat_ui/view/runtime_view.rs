@@ -1195,6 +1195,28 @@ impl Runtime {
             && self.send_now_count() > 0
     }
 
+    /// Whether the turn takes no message, as Antigravity's doesn't, until a
+    /// question or approval shown in the chat is answered.
+    pub(super) fn waits_for_answer_above(&self) -> bool {
+        self.waits_for_answer() && !self.snapshot.requests.is_empty()
+    }
+
+    /// Whether Antigravity says it waits for an answer, with nothing in the
+    /// chat to give it to.
+    pub(super) fn waits_for_unshown_answer(&self) -> bool {
+        self.waits_for_answer() && self.snapshot.requests.is_empty()
+    }
+
+    fn waits_for_answer(&self) -> bool {
+        self.session.launch.provider == Provider::Antigravity
+            && self.snapshot.busy
+            && self.snapshot.waiting
+            && !self.snapshot.capabilities.steer
+            && !self.snapshot.stopping()
+            && !self.disconnected
+            && !self.provider_stopped()
+    }
+
     /// Whether Send now can be asked for this moment: one already on its way
     /// is not asked for twice, one Claude declined is not asked again until
     /// the queue changes, and a turn being stopped takes nothing until it
@@ -1303,6 +1325,7 @@ impl Runtime {
                 queued("not taken yet, try again")
             }
             _ if self.update_holds && !self.followups.is_empty() => queued("held for the update"),
+            _ if self.waits_for_answer_above() => queued("waiting for your answer above"),
             _ if access_wait == Some(chat::failure::FailureKind::Authentication) => {
                 queued("waiting for sign-in")
             }
@@ -4164,7 +4187,7 @@ impl Runtime {
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
                         return Some(text_editor::Binding::Custom(action(Action::CloseImage(
-                            images::ViewerHost::Pane(target),
+                            target,
                         ))));
                     }
                     // A side question's card is above the draft too, and
@@ -4387,6 +4410,7 @@ impl Runtime {
                         self.queue_view(transitioning, enter_sends, content_width)
                             .map(|queue| self.with_keys_resting(queue))
                             .into_iter()
+                            .chain(self.unshown_answer_notice(transitioning))
                             .chain(self.restored_waiting_notice())
                             .chain(self.dictation_view())
                             .chain(self.side_question_view())

@@ -1807,6 +1807,7 @@ impl Runtime {
         let overdue = self.send_now_overdue();
         let compacting = self.waiting_for_compaction();
         let after_stop = self.queue_after_stop();
+        let waits_for_answer = self.waits_for_answer_above();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -1886,6 +1887,7 @@ impl Runtime {
                     after_stop,
                 ) {
                     QueueTiming::Leaving if overdue => QueueTiming::Overdue,
+                    QueueTiming::NextTurn if waits_for_answer => QueueTiming::WaitingForAnswer,
                     timing => timing,
                 },
                 text: preview.as_ref().map_or_else(
@@ -2213,6 +2215,7 @@ impl Runtime {
                     | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
                     | QueueTiming::OnceConnected
+                    | QueueTiming::WaitingForAnswer
                     | QueueTiming::Held
                     | QueueTiming::Check,
                 ) => send_now != Some(chat::SendNow::Declined),
@@ -2269,6 +2272,41 @@ impl Runtime {
             );
         }
         Some(docked(widget::column::with_children(panel).into()))
+    }
+
+    /// That the agent waits for an answer that can't be given here, with the
+    /// one way out.
+    pub(super) fn unshown_answer_notice(
+        &self,
+        transitioning: bool,
+    ) -> Option<Element<'_, Message>> {
+        if !self.waits_for_unshown_answer() {
+            return None;
+        }
+        let target = self.target;
+        let text = design::caption(
+            "Antigravity is waiting for an answer cagents can't show. Stop it, then send your \
+             message.",
+        );
+        let stop = crate::ui_controls::button::secondary("Stop")
+            .compact()
+            .id(card_control_id(target.card, "chat-unshown-answer-stop"))
+            .name("Stop Antigravity")
+            .on_press_maybe((!transitioning).then(|| action(Action::Interrupt(target))));
+        Some(
+            widget::container(
+                crate::ui_controls::labeled_controls(text, vec![stop.into()])
+                    .min_label(160.0)
+                    .spacing(space::S)
+                    .label_gap(space::M)
+                    .stacked_gap(space::XS)
+                    .stacked_align(iced::alignment::Horizontal::Left)
+                    .stack_if_shorter(),
+            )
+            .padding([step::GAP_XS, COMPOSER_PADDING])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 
     /// Whether item `id`'s own Copy is saying what its copy did.

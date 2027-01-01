@@ -1207,9 +1207,6 @@ pub(super) struct State {
     opening_names: HashMap<(CardId, String), opening_name::ReadState>,
     /// The Muse conversations whose saved titles were checked.
     checked_titles: HashSet<String>,
-    /// The image viewer as a dialog, for an image no conversation shows. A
-    /// conversation's own images open in its pane: [`Runtime::image_viewer`].
-    pub(super) image_dialog: Option<images::Gallery>,
     sender: async_channel::Sender<(Target, Wake)>,
     receiver: async_channel::Receiver<(Target, Wake)>,
     generation: u64,
@@ -1446,7 +1443,6 @@ impl Default for State {
     fn default() -> Self {
         let (sender, receiver) = async_channel::unbounded();
         Self {
-            image_dialog: None,
             channel_names: HashMap::new(),
             projected_readings: HashMap::new(),
             opening_names: HashMap::new(),
@@ -1666,7 +1662,6 @@ impl State {
             // chat reopens with, or window-wide state):
             kept_attachments: _,
             checked_titles: _,
-            image_dialog: _,
             sender: _,
             receiver: _,
             generation: _,

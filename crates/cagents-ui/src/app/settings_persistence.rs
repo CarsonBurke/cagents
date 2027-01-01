@@ -686,7 +686,6 @@ impl Cagents {
                 CardRuntime::Repository(editor) => editor.unwritten_edits(),
                 _ => None,
             })
-            .chain(self.device_ui.unwritten_edits())
             .collect();
         self.capture_workspace_save()
             .map(|save| WorkspaceSave { edits, ..save })
@@ -1355,7 +1354,6 @@ impl Cagents {
                 tasks.push(repository_task(runtime.refresh_diff_presentation(card)));
             }
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
-            self.device_ui.set_syntax_theme(syntax_theme);
             self.automation_ui.set_syntax_theme(syntax_theme);
             self.project_page.set_syntax_theme(syntax_theme);
         }

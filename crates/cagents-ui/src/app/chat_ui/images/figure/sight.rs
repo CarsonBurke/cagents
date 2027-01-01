@@ -214,9 +214,9 @@ impl Cagents {
                 _ => None,
             })
             .collect();
-        let mut lacking = self.make_viewer_room(ViewerHost::Dialog);
+        let mut lacking = false;
         for (target, _) in &panes {
-            lacking |= self.make_viewer_room(ViewerHost::Pane(*target));
+            lacking |= self.make_viewer_room(*target);
         }
         for (target, figures) in &panes {
             for (id, pressure) in figures.shortages() {

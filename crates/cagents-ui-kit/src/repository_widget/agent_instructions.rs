@@ -161,7 +161,7 @@ fn look(host: &FileHost, root: &Path) -> Result<Found, String> {
         {
             return Ok(Holds::Missing);
         }
-        match host.read(root, path, PdfTone::Original, None) {
+        match host.read(root, path, PdfTone::Original, None, None) {
             Ok(read) => match read.into_parts().1 {
                 Ok(file) => {
                     if file.source != path {
