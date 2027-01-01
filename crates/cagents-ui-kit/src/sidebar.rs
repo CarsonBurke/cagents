@@ -363,7 +363,7 @@ pub struct BotList {
 
 impl BotList {
     /// Whether every bot is loaded, so that one not listed isn't there.
-    fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.loaded && !self.more
     }
 }

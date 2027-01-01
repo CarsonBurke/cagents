@@ -2293,12 +2293,18 @@ request's page, in a worktree's menu in the sidebar, or with
 `cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
-starts nothing by itself: an automation of yours does, once you choose **The
-steward queue has items** as its **Trigger** and turn it on.
+starts nothing by itself: an automation does. Turn on the built-in
+[PR merger](#built-in-automations), which the menu of an item that nothing takes also
+leads to. Or write one of your own: choose **The steward queue has items** as its
+**Trigger** and turn it on.
+
+If several are on, one for the item's own project takes it before one for every
+project, and otherwise the one you have had the longest. Hovering over an item that
+waits names the one that will take it.
 
 Each run takes one item, in the order you queued them, and works in that item's
-worktree. What stewarding means is up to your prompt, which is sent as you wrote
-it, with these filled in:
+worktree. What stewarding means is up to the automation's prompt, which is sent as it
+is written, with these filled in:
 
 | In your prompt | In the run |
 | --- | --- |
@@ -2363,10 +2369,18 @@ Codex, which has to be installed and signed in.
   denies what's plainly harmful and leaves to you resetting a project's main checkout
   and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
   It's told not to run what it judges, but nothing blocks it from doing so.
-- **Merged worktree check** tells you whether a merged worktree is safe to delete, or
-  still has uncommitted changes, commits the pull request doesn't have, or ignored
-  files worth keeping, such as `.env`. It runs read-only on Codex, in any project in
-  your sidebar, also with no window open.
+- **PR merger** works through the
+  [steward queue](#automations-that-work-through-the-steward-queue), in every project.
+  Mark a pull request **Steward** and it brings the branch up to date, resolves
+  conflicts, fixes failing checks, answers review comments and has the change reviewed,
+  then leaves merging to you. Mark it **Steward and merge** and it also merges it. It's
+  told to touch nothing you didn't mark, to land changes the way the repository's own
+  instructions say, such as those in `AGENTS.md` or `CLAUDE.md`, to never force its way
+  past a check, a review or a reviewer's objection, and to stop and say why when it
+  needs you. Such a run may say **Finished**, so hover over it or open its chat to see
+  how it ended. It runs with full access, since it pushes, merges and runs the
+  project's scripts, on the model and reasoning effort Codex is set to use; edit it to
+  choose others.
 
 A built-in you haven't edited is improved by later versions of cagents, also with
 another account, reuse time or place to show its runs. So is one with other triggers,
@@ -2375,9 +2389,13 @@ left it. Its page notes when a newer default exists, and **Restore default** in 
 **⋯** menu opens the editor with the default filled in, to review and save. That keeps
 the account, the reuse time and where its runs are shown, and removes the triggers you
 added. A removed built-in isn't added back on its own: the Automations list offers
-**Add Permission reviewer** or **Add Merged worktree check**. The Permission
+**Add Permission reviewer** or **Add PR merger**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.
+
+Earlier versions also came with a **Merged worktree check**. An update removes it if it
+is off, never ran and you didn't change it. Otherwise it goes on as it was. **Tell me when
+a merged worktree still has my files** in Settings does its work without an agent.
 
 ## Saved commands
 
