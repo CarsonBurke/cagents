@@ -147,7 +147,7 @@ impl Cause {
             Self::FindingOwnMessage | Self::StartingEdited | Self::StartingAnother => {
                 NoteTone::Progress
             }
-            Self::Stopping | Self::Returning => NoteTone::Info,
+            Self::Stopping | Self::Returning | Self::Reopening(_) => NoteTone::Info,
             Self::Recalling | Self::Sending(_) | Self::ProviderStopped => NoteTone::Warning,
         }
     }
