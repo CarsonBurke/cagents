@@ -416,7 +416,7 @@ impl Cagents {
 
     /// The listed project each bot works in, for those that work in one. Bots
     /// run on the primary, so another device's project has none.
-    fn bot_projects(&self) -> std::collections::HashMap<Uuid, ProjectId> {
+    fn bot_projects(&self) -> std::collections::HashMap<uuid::Uuid, ProjectId> {
         let mut listed = None;
         self.automation_ui
             .summaries()
