@@ -466,11 +466,16 @@ fn failed_initial_registry_reads_stay_unready_until_a_successful_retry() {
         "still unreadable".into(),
     )))));
     assert!(!app.account_ui.registry_ready);
+    assert!(app.notices.has(NoticeKey::AccountsRead));
     drop(app.update(Message::AccountUi(Action::RegistryLoaded(Ok(
         Box::default(),
     )))));
     assert_eq!(app.account_ui.accounts.len(), count);
     assert!(app.account_ui.registry_ready);
+    assert!(
+        !app.notices.has(NoticeKey::AccountsRead),
+        "the accounts are listed now"
+    );
     let other = Account::system(Provider::Codex).id();
     assert!(
         app.account_ui

@@ -1738,11 +1738,14 @@ impl Cagents {
                         let requested = !self.account_ui.discovery_manual.is_empty();
                         self.account_ui.discovery_manual.clear();
                         self.account_ui.focus_discovery_pending = false;
-                        self.status = Some(TransientNotice::failure(
-                            Raised::asked_if(requested),
-                            "Couldn't read the device's accounts. Try again.",
-                            error,
-                        ));
+                        self.status = Some(
+                            TransientNotice::failure(
+                                Raised::asked_if(requested),
+                                "Couldn't read the device's accounts. Try again.",
+                                error,
+                            )
+                            .with_key(NoticeKey::AccountsRead),
+                        );
                         return self
                             .settle_resume_unread_accounts()
                             .unwrap_or_else(Task::none);
@@ -1876,6 +1879,7 @@ impl Cagents {
                             );
                         }
                         self.account_ui.set_registry(registry);
+                        self.resolve_notice(NoticeKey::AccountsRead);
                         recovery = self.recover_logins();
                     }
                     Err(error) if current_discovery => {
@@ -1884,8 +1888,10 @@ impl Cagents {
                         } else {
                             "Couldn't read your added accounts, so they aren't listed yet."
                         };
-                        self.status =
-                            Some(TransientNotice::failure(Raised::Background, message, error));
+                        self.status = Some(
+                            TransientNotice::failure(Raised::Background, message, error)
+                                .with_key(NoticeKey::AccountsRead),
+                        );
                         if let Some(settled) = self.settle_resume_unread_accounts() {
                             recovery = settled;
                         }
@@ -2215,6 +2221,7 @@ impl Cagents {
             }
             Action::RegistryLoaded(result) => {
                 if let Ok(mut registry) = result {
+                    self.resolve_notice(NoticeKey::AccountsRead);
                     let projects = self
                         .sidebar_model
                         .projects
@@ -2268,6 +2275,9 @@ impl Cagents {
             }
             Action::Saved { origin, result } => {
                 let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
+                if result.is_ok() {
+                    self.resolve_notice(NoticeKey::AccountsRead);
+                }
                 match result {
                     Ok(registry) => self.account_ui.set_registry(*registry),
                     // Refused before anything was saved: the accounts still

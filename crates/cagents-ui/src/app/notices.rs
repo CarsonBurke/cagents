@@ -114,6 +114,9 @@ pub(super) enum NoticeKey {
     AccountSignIn(crate::account::AccountId),
     /// Adding an existing account home from the accounts table.
     AccountLink,
+    /// Reading the added accounts. The next read, or a saved change to them,
+    /// withdraws it.
+    AccountsRead,
     /// Removing or forgetting this account.
     AccountRemove(crate::account::AccountId),
     /// Telling panes whether they are on screen.
