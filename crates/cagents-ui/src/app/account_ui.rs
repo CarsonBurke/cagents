@@ -931,6 +931,23 @@ impl State {
         .then_some(SignInLapsed::OtherLogin)
     }
 
+    /// Whether a report that `id` is signed in to another login than it was
+    /// added with still holds. What was last seen stands until the account
+    /// says again who it is.
+    fn login_change_stands(&self, id: &AccountId) -> bool {
+        self.account(id)
+            .filter(|account| self.listed(account))
+            .is_some_and(|account| {
+                account.usage().identity.as_ref().is_none_or(|identity| {
+                    account
+                        .account
+                        .registry_key()
+                        .and_then(|key| self.registry.find(key))
+                        .is_some_and(|registered| registered.conflicts_with(identity))
+                })
+            })
+    }
+
     /// Why `account` cannot be trusted to be the login it is listed as, if
     /// it cannot: each account is a home of its own holding a login of its
     /// own, and two rows that are one home, or one login, count one

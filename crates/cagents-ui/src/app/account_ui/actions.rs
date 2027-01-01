@@ -3317,12 +3317,37 @@ impl Cagents {
             account = %id,
             "account home reports a different login than it was added with"
         );
-        self.status = Some(TransientNotice::error(
-            Raised::Background,
-            format!(
-                "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
-            ),
-        ));
+        self.status = Some(
+            TransientNotice::error(
+                Raised::Background,
+                format!(
+                    "{name} is now signed in to a different login ({now}) than it was added with. Sign it in again, or remove it."
+                ),
+            )
+            .with_key(NoticeKey::AccountLogin(id.clone())),
+        );
+    }
+
+    /// Withdraws what [`Self::report_login_change`] said of accounts it no
+    /// longer holds for. Run after every update, as another window can have
+    /// signed the account in, accepted its login or removed it.
+    pub(in crate::app) fn resolve_login_notices(&mut self) {
+        let over: Vec<_> = self
+            .notices
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.notice.key {
+                Some(key @ NoticeKey::AccountLogin(id))
+                    if !self.account_ui.login_change_stands(id) =>
+                {
+                    Some(key.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        for key in over {
+            self.notices.resolve(key);
+        }
     }
 
     /// A synchronous fence covering discovery and terminals awaiting spawn.

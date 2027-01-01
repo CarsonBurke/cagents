@@ -2252,10 +2252,55 @@ fn signing_a_signed_out_account_back_in_to_its_login_ends_the_watch() {
     let reply = signed_in_as(&mut app, &id, "personal@example.com");
     let _ = app.update(reply);
     assert_eq!(login_changes_noticed(&app), 1, "once per login");
-    // Replaced again, by yet another login: that is a change of its own.
+    // Replaced again, by yet another login: that is a change of its own, and
+    // the account is no longer signed in to the one before.
     let reply = signed_in_as(&mut app, &id, "other@example.com");
     let _ = app.update(reply);
-    assert_eq!(login_changes_noticed(&app), 2);
+    assert_eq!(login_changes_noticed(&app), 1);
+    let newest = app.notices.recent().next().unwrap();
+    assert!(
+        newest.notice.message.contains("other@example.com"),
+        "{}",
+        newest.notice.message
+    );
+}
+
+/// The report that an account holds another login asks for one of these, and
+/// goes once it is done.
+#[test]
+fn a_login_change_is_no_longer_reported_once_it_is_dealt_with() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut app = context_inspector_test_app(false);
+    let (key, id) = linked_logins(&mut app, directory.path(), &["work@example.com"])
+        .pop()
+        .unwrap();
+    let signs_in = |app: &mut Cagents, email| {
+        let reply = signed_in_as(app, &id, email);
+        let _ = app.update(reply);
+        login_changes_noticed(app)
+    };
+    assert_eq!(signs_in(&mut app, "work@example.com"), 0);
+    assert_eq!(signs_in(&mut app, "personal@example.com"), 1);
+    // Signed in to its own login again.
+    assert_eq!(signs_in(&mut app, "work@example.com"), 0);
+
+    // The new login accepted as the account's own.
+    assert_eq!(
+        signs_in(&mut app, "personal@example.com"),
+        1,
+        "a new change"
+    );
+    accept_reported_login(&mut app, &id);
+    assert_eq!(login_changes_noticed(&app), 0);
+
+    // Removed, in this window or another.
+    assert_eq!(signs_in(&mut app, "other@example.com"), 1);
+    let mut removed = app.account_ui.registry.clone();
+    assert!(removed.unregister(key).is_some());
+    let _ = app.update(Message::AccountUi(Action::RegistryLoaded(Ok(Box::new(
+        removed,
+    )))));
+    assert_eq!(login_changes_noticed(&app), 0);
 }
 
 fn login_changes_noticed(app: &Cagents) -> usize {
