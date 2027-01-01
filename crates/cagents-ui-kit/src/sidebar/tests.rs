@@ -28309,8 +28309,8 @@ fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
     }
 }
 
-/// A project's bots are always listed there, so neither their rows nor their
-/// menus offer to pin them.
+/// A project's bots are always listed there, so their rows don't offer to pin
+/// them.
 #[test]
 fn a_projects_bot_has_no_pin() {
     for (project, pins) in [(None, true), (Some(project().id), false)] {
