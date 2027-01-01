@@ -2420,16 +2420,22 @@ impl Cagents {
         };
         // The header starts where the traffic lights end, should they reach
         // past the projects pane.
-        widget::container(header)
+        let header = widget::container(header)
             .center_y(design::HEADER_CONTENT_HEIGHT)
             .padding(
                 Padding::ZERO
                     .left(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading))
                     .right(inset),
             )
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::Background)
-            .into()
+            .width(Length::Fill);
+        let rounded = window_controls && !self.window_corners_sharp();
+        design::chrome_layer(
+            widget::column::with_children(vec![header.into(), design::chrome_horizontal_rule()]),
+            move |radius| {
+                iced::border::Radius::default().top_right(if rounded { radius } else { 0.0 })
+            },
+        )
+        .into()
     }
 
     fn workspace_base_header_width(&self) -> f32 {
@@ -2720,7 +2726,7 @@ impl Cagents {
         // the window draws.
         #[cfg(target_os = "linux")]
         let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
-        widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
+        widget::column::with_children(vec![header, content])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()

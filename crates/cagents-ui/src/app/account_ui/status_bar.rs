@@ -390,10 +390,14 @@ impl Cagents {
             ..Padding::from([0.0, space::S])
         })
         .align_y(Alignment::Center);
+        let rounded = !self.window_corners_sharp();
         Some(
-            widget::column::with_children(vec![design::horizontal_rule(), bar.into()])
-                .width(Length::Fill)
-                .into(),
+            design::chrome_layer(
+                widget::column::with_children(vec![design::chrome_horizontal_rule(), bar.into()])
+                    .width(Length::Fill),
+                move |radius| iced::border::bottom(if rounded { radius } else { 0.0 }),
+            )
+            .into(),
         )
     }
 

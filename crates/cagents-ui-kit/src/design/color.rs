@@ -114,12 +114,47 @@ pub fn rule(theme: &Theme) -> Color {
     soften(theme, base(theme), container.divider.into())
 }
 
-/// A [`rule`] as the window's background layer draws it, for a rule that
-/// runs on from the window's across a pane on another layer, such as the
-/// one beneath the header.
-pub fn window_rule(theme: &Theme) -> Color {
+/// A [`rule`] as the window's background layer draws it.
+fn window_rule(theme: &Theme) -> Color {
     let window = theme.cosmic().background(theme.transparent);
     soften(theme, window.base.into(), window.divider.into())
+}
+
+/// The window's own frame around the panes: the header, the status bar and
+/// the ground tiled panes lie on, all in the sidebar's tone. Opaque even
+/// while the system theme is frosted, as panes' corners are covered in it.
+pub fn chrome(theme: &Theme) -> Color {
+    theme.cosmic().primary(false).base.into()
+}
+
+/// The line where the window's [`chrome`] meets the panes. Their fills
+/// already tell them apart, so only a high-contrast theme draws one.
+pub fn chrome_rule(theme: &Theme) -> Color {
+    if theme.cosmic().is_high_contrast {
+        window_rule(theme)
+    } else {
+        Color::TRANSPARENT
+    }
+}
+
+/// The opaque surface under every pane's content. The window's own
+/// background is translucent while the system theme is frosted.
+pub fn pane_surface(theme: &Theme) -> Color {
+    theme.cosmic().bg_color().into()
+}
+
+/// The outline of a tiled pane, and of the one that is `active`: neutral,
+/// and no more than it takes to tell which that is.
+pub fn pane_edge(theme: &Theme, active: bool) -> Color {
+    if !active {
+        return window_rule(theme);
+    }
+    let on: Color = theme.cosmic().on_bg_color().into();
+    if theme.cosmic().is_high_contrast {
+        on
+    } else {
+        mix(pane_surface(theme), on, 0.34)
+    }
 }
 
 /// The black laid over the window behind a modal surface, such as a dialog

@@ -1095,8 +1095,8 @@ impl Cagents {
             .collect()
     }
 
-    /// `card`'s inspector card: its sections at their content's height,
-    /// which scroll as one past the height the card is given, and move
+    /// What `card`'s inspector holds: its sections at their content's height,
+    /// which scroll as one past the height the pane has, and move
     /// where the reader drags them, beneath one header that stays at the
     /// top and ends with `toggle`. That is Environment's, naming where the
     /// pane works, or, where the workspace section comes first and shows the
@@ -3265,9 +3265,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn inspector_ground_matches_floating_primary_layer() {
+    fn inspector_ground_is_the_pane_it_is_part_of() {
         let theme = cosmic::Theme::dark();
-        let expected: iced::Color = theme.cosmic().primary(false).base.into();
+        let expected: iced::Color = theme.cosmic().bg_color().into();
         assert_eq!(super::pane_inspector::inspector_ground(&theme), expected);
     }
 

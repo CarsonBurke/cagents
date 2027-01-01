@@ -12,6 +12,7 @@
 use std::{
     collections::{HashMap, HashSet},
     ffi::c_void,
+    io::Write as _,
     os::fd::{AsFd, AsRawFd, OwnedFd},
     sync::{Arc, OnceLock},
 };
@@ -35,7 +36,7 @@ use wayland_protocols::wp::{
 };
 
 use super::super::{
-    SurfacePlacement,
+    PageCorners, SurfacePlacement,
     subsurface::{SharedWayland, SubsurfacePosition, placement_delta},
 };
 
@@ -363,6 +364,18 @@ impl Presenter {
         // Frames are physical pixels, scaled to the pane by the viewport.
         surface.set_buffer_scale(1);
         let pane = PaneSurface {
+            corners: Corners {
+                maker: CornerMaker {
+                    compositor: self.compositor.clone(),
+                    subcompositor: self.subcompositor.clone(),
+                    viewporter: self.viewporter.clone(),
+                    shm: self.shm.clone(),
+                    handle: handle.clone(),
+                },
+                drawn: None,
+                left: None,
+                right: None,
+            },
             surface,
             subsurface,
             viewport,
@@ -457,6 +470,8 @@ struct Waiting {
 
 /// One pane's child surface and the buffers it presents.
 pub(super) struct PaneSurface {
+    /// Above the page, and gone before it.
+    corners: Corners,
     surface: wl_surface::WlSurface,
     subsurface: wl_subsurface::WlSubsurface,
     viewport: wp_viewport::WpViewport,
@@ -679,8 +694,164 @@ impl PaneSurface {
             );
             self.latched_source = Some(source);
         }
+        let corners = self
+            .corners
+            .apply(&self.surface, self.placement)
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not round a browser pane's corners");
+                false
+            });
         let moved = self.position.take_uncommitted();
-        moved || delta.destination.is_some() || delta.source.is_some()
+        corners || moved || delta.destination.is_some() || delta.source.is_some()
+    }
+}
+
+/// What a corner's surface is made with.
+struct CornerMaker {
+    compositor: wl_compositor::WlCompositor,
+    subcompositor: wl_subcompositor::WlSubcompositor,
+    viewporter: wp_viewporter::WpViewporter,
+    shm: wl_shm::WlShm,
+    handle: QueueHandle<State>,
+}
+
+/// The corners of the pane drawn over a page that reaches them, each a child
+/// surface of the page's. They stay synchronized with it, so what changes of
+/// them shows with the page's next commit, and they move, show and hide with
+/// it.
+struct Corners {
+    maker: CornerMaker,
+    /// The corners and the place for them, as last sent.
+    drawn: Option<(PageCorners, (i32, i32))>,
+    left: Option<Corner>,
+    right: Option<Corner>,
+}
+
+impl Corners {
+    /// Makes the corners those of `placement`, before a commit of `page`.
+    /// Returns whether that commit has any of it to apply.
+    fn apply(
+        &mut self,
+        page: &wl_surface::WlSurface,
+        placement: SurfacePlacement,
+    ) -> Result<bool, String> {
+        let size = (placement.logical_width, placement.logical_height);
+        // A sliver has no room for them.
+        let wanted = placement
+            .corners
+            .filter(|corners| size.0 >= 2 * corners.side && size.1 >= corners.side)
+            .map(|corners| (corners, size));
+        if self.drawn == wanted {
+            return Ok(false);
+        }
+        let Some((corners, _)) = wanted else {
+            self.clear();
+            return Ok(true);
+        };
+        if !self
+            .drawn
+            .is_some_and(|(drawn, _)| drawn.same_picture(&corners))
+        {
+            self.clear();
+        }
+        // Before drawing: a failure isn't tried again until something changes.
+        self.drawn = wanted;
+        let top = size.1 - corners.side;
+        for (corner, shown, mirrored, x) in [
+            (&mut self.left, corners.left, false, 0),
+            (&mut self.right, corners.right, true, size.0 - corners.side),
+        ] {
+            if !shown {
+                *corner = None;
+                continue;
+            }
+            let corner = match corner {
+                Some(corner) => corner,
+                None => corner.insert(self.maker.corner(page, &corners, mirrored)?),
+            };
+            corner.subsurface.set_position(x, top);
+        }
+        Ok(true)
+    }
+
+    fn clear(&mut self) {
+        self.drawn = None;
+        self.left = None;
+        self.right = None;
+    }
+}
+
+impl CornerMaker {
+    fn corner(
+        &self,
+        page: &wl_surface::WlSurface,
+        corners: &PageCorners,
+        mirrored: bool,
+    ) -> Result<Corner, String> {
+        let picture = corners.draw(mirrored);
+        let memory = cagents_browser::transport::frame_memory(picture.len() as u64)
+            .map_err(|error| format!("share a corner's picture: {error}"))?;
+        std::fs::File::from(
+            memory
+                .try_clone()
+                .map_err(|error| format!("share a corner's picture: {error}"))?,
+        )
+        .write_all(&picture)
+        .map_err(|error| format!("draw a corner: {error}"))?;
+        let side = corners.pixels as i32;
+        let pool = self
+            .shm
+            .create_pool(memory.as_fd(), picture.len() as i32, &self.handle, ());
+        // It names no buffer of a pane's pool, so nothing waits for its
+        // release.
+        let buffer = pool.create_buffer(
+            0,
+            side,
+            side,
+            side * 4,
+            wl_shm::Format::Argb8888,
+            &self.handle,
+            BufferData::default(),
+        );
+        pool.destroy();
+
+        let surface = self.compositor.create_surface(&self.handle, ());
+        let subsurface = self
+            .subcompositor
+            .get_subsurface(&surface, page, &self.handle, ());
+        let viewport = self.viewporter.get_viewport(&surface, &self.handle, ());
+        // Input goes to the window, as the page's does.
+        let region = self.compositor.create_region(&self.handle, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        surface.set_buffer_scale(1);
+        viewport.set_destination(corners.side, corners.side);
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, side, side);
+        surface.commit();
+        Ok(Corner {
+            surface,
+            subsurface,
+            viewport,
+            buffer,
+        })
+    }
+}
+
+/// One corner's surface, which shows one picture for as long as it exists.
+struct Corner {
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    viewport: wp_viewport::WpViewport,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl Drop for Corner {
+    fn drop(&mut self) {
+        self.viewport.destroy();
+        self.subsurface.destroy();
+        self.surface.destroy();
+        self.buffer.destroy();
     }
 }
 
@@ -690,6 +861,7 @@ impl Drop for PaneSurface {
         // while the parent is still alive.
         self.surface.attach(None, 0, 0);
         self.surface.commit();
+        self.corners.clear();
         for slot in self.slots.values_mut() {
             if let Some(buffer) = slot.buffer.take() {
                 buffer.destroy();

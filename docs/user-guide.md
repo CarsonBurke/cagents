@@ -422,6 +422,11 @@ determine which models and permissions are available.
   width, putting as many side by side as fit, up to **Most panes side by side**.
   Panes beyond those keep the same width and are reached by scrolling, and
   the focused pane stays in view.
+- Panes side by side are separate tiles on the window's background, and the one
+  you're in has a brighter outline. Settings → Appearance sets the **Space
+  between panes**, the **Pane corner radius** and the **Pane outline**, each
+  down to nothing, and turns off **Highlight the active pane**. Drag the space
+  between two panes to change their widths. A pane alone fills the window.
 - Settings → Appearance → **Most panes side by side** (6 by default, 2–8) caps how
   many panes **Fit panes to window** puts across the viewport, and the
   narrowest **Cycle pane width** preset: 1/7 and 1/8 appear only at 7 or 8,
@@ -3686,8 +3691,6 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   - A **small dot**: something finished, and you haven't looked at it. The
     row's tooltip says how much is new. Unread work isn't listed under
     **Show projects needing attention**, which is for the first two.
-- With panes side by side, a pane you aren't in has a yellow frame while its
-  agent waits for you or its last turn went wrong.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
   and every window shows it. It goes once you retry or continue the chat, or
   choose **Mark as done** in the row's menu.

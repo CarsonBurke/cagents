@@ -21,8 +21,8 @@ use cosmic::iced::{
 use cosmic::{Element, Renderer, Theme};
 
 use super::{
-    BrowserError, BrowserHandle, BrowserInput, ButtonState, ImeInput, InputMethodState,
-    PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
+    BrowserError, BrowserHandle, BrowserInput, ButtonState, CornerStyle, ImeInput,
+    InputMethodState, PageCorners, PhysicalViewport, SurfacePlacement, TouchState, WheelUnit,
     handle::CommandMailbox,
     input::{iced_key, iced_mouse_button, local_device_point, wheel_pixels},
 };
@@ -60,7 +60,7 @@ struct FileDrag {
 
 /// Native geometry for one frame: the full buffer the browser renders, the
 /// clipped region actually presented, and whether anything is presented at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct NativePlacement {
     /// Full physical size of the widget rectangle. The browser lays the page
     /// out at this size regardless of clipping.
@@ -130,9 +130,25 @@ fn native_placement(
             source_width: source.width.min(buffer.width - source_x),
             source_height: source.height.min(buffer.height - source_y),
             scrolled_by: (virtual_offset * ui_scale).round() as i32,
+            corners: None,
         },
         presented,
     }
+}
+
+/// Which bottom corners of a page at `bounds` are the corners of the pane
+/// seen in `clip`, the left and the right. One beside an open inspector is
+/// not, nor is one above the pane's foot.
+fn pane_corners(bounds: Rectangle, clip: Rectangle) -> (bool, bool) {
+    // Layout sums fractions of pixels.
+    const NEAR: f32 = 0.5;
+    let (right, bottom) = (bounds.x + bounds.width, bounds.y + bounds.height);
+    let (clip_right, clip_bottom) = (clip.x + clip.width, clip.y + clip.height);
+    let foot = bottom >= clip_bottom - NEAR;
+    (
+        foot && bounds.x <= clip.x + NEAR,
+        foot && right >= clip_right - NEAR,
+    )
 }
 
 type ErrorMapper<Message> = dyn Fn(BrowserError) -> Message + Send + Sync + 'static;
@@ -150,6 +166,7 @@ pub struct BrowserWidget<'a, Message> {
     obscured: bool,
     inert: bool,
     virtual_offset: f32,
+    corners: Option<CornerStyle>,
     /// Names the page as where files may be dropped, if they may.
     file_drop: Option<u64>,
     on_focus: Option<Message>,
@@ -179,6 +196,7 @@ impl<'a, Message> BrowserWidget<'a, Message> {
             scale_factor: 1.0,
             ui_scale: 1.0,
             virtual_offset: 0.0,
+            corners: None,
             model_focused: false,
             shortcuts_focused: false,
             obscured: false,
@@ -219,6 +237,13 @@ impl<'a, Message> BrowserWidget<'a, Message> {
         } else {
             0.0
         };
+        self
+    }
+
+    /// How the corners look of the pane whose foot the page reaches, if they
+    /// are round.
+    pub fn corners(mut self, corners: Option<CornerStyle>) -> Self {
+        self.corners = corners;
         self
     }
 
@@ -514,13 +539,21 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
         let bounds = layout.bounds();
         let state = tree.state.downcast_mut::<WidgetState>();
         self.synchronize_page(state);
-        let native = native_placement(
+        let mut native = native_placement(
             bounds,
             *viewport,
             self.virtual_offset,
             self.scale_factor,
             self.ui_scale,
         );
+        native.placement.corners = self.corners.and_then(|style| {
+            PageCorners::new(
+                style,
+                pane_corners(bounds, *viewport),
+                self.scale_factor,
+                self.ui_scale,
+            )
+        });
         if state.last_scale_factor != Some(self.scale_factor) {
             state.last_scale_factor = Some(self.scale_factor);
             if let Err(error) = self.handle.set_scale_factor(self.scale_factor)
@@ -1979,8 +2012,32 @@ mod tests {
                 source_width: 600,
                 source_height: 469,
                 scrolled_by: 125,
+                corners: None,
             }
         );
+    }
+
+    #[test]
+    fn a_page_has_the_corners_it_shares_with_its_pane() {
+        let pane = Rectangle::new(Point::new(100.0, 40.0), Size::new(400.0, 300.0));
+        let page = Rectangle::new(Point::new(100.0, 80.0), Size::new(400.0, 260.0));
+        assert_eq!(pane_corners(page, pane), (true, true));
+        // An inspector takes the pane's right side.
+        let beside = Rectangle {
+            width: 250.0,
+            ..page
+        };
+        assert_eq!(pane_corners(beside, pane), (true, false));
+        // Something lies under the page.
+        let above = Rectangle {
+            height: 200.0,
+            ..page
+        };
+        assert_eq!(pane_corners(above, pane), (false, false));
+        // A pane cut off by the strip is round where it is cut.
+        let cut = Rectangle::new(Point::new(260.0, 40.0), Size::new(240.0, 300.0));
+        assert_eq!(pane_corners(page, cut), (true, true));
+        assert_eq!(pane_corners(beside, cut), (true, false));
     }
 
     #[test]

@@ -1515,9 +1515,8 @@ impl EdgeDrag {
     }
 
     fn press(&mut self, app: &mut Cagents) {
-        // The handle runs down the gap before the card, beside a short card
-        // too.
-        let inward = app.pane_inspector_width(self.card) - CARD_GAP / 2.0;
+        // The handle runs down the inspector's leading edge.
+        let inward = app.pane_inspector_width(self.card) - crate::splitter::WIDTH / 2.0;
         let press = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
         self.send(app, press, inward);
     }
@@ -1527,7 +1526,7 @@ impl EdgeDrag {
         let moved = iced::mouse::Event::CursorMoved {
             position: iced::Point::ORIGIN,
         };
-        self.send(app, moved, width - CARD_GAP / 2.0);
+        self.send(app, moved, width - crate::splitter::WIDTH / 2.0);
     }
 
     fn release(&mut self, app: &mut Cagents) {
@@ -1648,10 +1647,10 @@ fn the_handle_runs_along_the_inspectors_whole_edge() {
             .find(|(id, _)| id.as_ref() == Some(&handle))
             .expect("the inspector has its handle");
         assert_eq!((handle.y, handle.height), (0.0, size.height));
-        let middle = panel.x + CARD_GAP / 2.0;
+        let middle = panel.x + crate::splitter::WIDTH / 2.0;
         assert!(
             (handle.center_x() - middle).abs() <= 0.5,
-            "{handle:?} in the gap before {panel:?}"
+            "{handle:?} on the leading edge of {panel:?}"
         );
     }
 }
@@ -1841,11 +1840,10 @@ fn pressing_the_content_beneath_an_overlay_puts_it_back() {
             .iter()
             .any(|message| matches!(message, Message::ClosePaneInspector(id) if *id == card))
     };
-    // The card is as tall as what it holds, so the pane's foot is the
-    // dimmed content, which answers the press as Escape does, and
-    // nothing of the content beneath it.
+    // The dimmed content beside the inspector answers the press as Escape
+    // does, and nothing of the content beneath it.
     assert!(press(iced::Point::new(20.0, narrow.height - 4.0)));
-    // The card's own top edge, between its controls, does not.
+    // The inspector's own top edge, above its controls, does not.
     let panel = app.pane_inspector_width(card);
     assert!(!press(iced::Point::new(
         narrow.width - panel / 2.0,
@@ -1854,7 +1852,7 @@ fn pressing_the_content_beneath_an_overlay_puts_it_back() {
 }
 
 #[test]
-fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
+fn a_docked_inspector_lies_on_the_panes_surface() {
     use cosmic::iced::advanced::{
         Renderer as _,
         renderer::{self, Headless as _},
@@ -1905,12 +1903,12 @@ fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
             pixels[start + 3],
         ]
     };
-    // Below the card, which is as tall as its content, and in the gap
-    // beside it: the slot is the pane's, so it shows the pane's surface.
+    // Below its content and in the margin before it, past the rule that
+    // tells it from the pane's content.
     let width = app.pane_inspector_width(card);
     for (x, y) in [
         (size.width - width / 2.0, size.height - 40.0),
-        (size.width - width + CARD_GAP / 2.0, size.height / 2.0),
+        (size.width - width + CARD_GAP - 1.0, size.height / 2.0),
     ] {
         let pixel = at(x, y);
         assert!(
@@ -1918,7 +1916,7 @@ fn a_docked_card_floats_on_the_panes_surface_not_the_window() {
                 .iter()
                 .zip(surface)
                 .all(|(drawn, wanted)| drawn.abs_diff(wanted) <= 2),
-            "the slot at ({x}, {y}) is {pixel:?}, not the pane's {surface:?}"
+            "the inspector at ({x}, {y}) is {pixel:?}, not the pane's {surface:?}"
         );
     }
 }

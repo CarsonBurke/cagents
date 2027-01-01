@@ -1741,7 +1741,7 @@ impl Cagents {
         }
     }
 
-    /// Wraps a workspace slot's pane with the soft picker-target fill overlay
+    /// Wraps what a workspace slot's pane holds with the soft picker-target fill overlay
     /// (transparent at rest, tinted only while the slot picker targets it).
     pub(super) fn slot_frame<'a>(
         &self,

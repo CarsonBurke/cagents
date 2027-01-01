@@ -59,6 +59,7 @@ pub struct Splitter<'a, Message> {
     modal_open: bool,
     /// Whether it draws its rule while nothing hovers, focuses or drags it.
     rule_at_rest: bool,
+    hit_width: f32,
     id: Id,
     label: Cow<'a, str>,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
@@ -88,6 +89,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             edge,
             modal_open,
             rule_at_rest: true,
+            hit_width: HIT_WIDTH,
             id,
             label: label.into(),
             on_resize: Box::new(on_resize),
@@ -131,15 +133,21 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
         self
     }
 
+    /// Takes the pointer across a gap this wide, if that is more than usual.
+    pub fn across(mut self, gap: f32) -> Self {
+        self.hit_width = gap.max(HIT_WIDTH);
+        self
+    }
+
     pub fn default_width(mut self, width: f32) -> Self {
         self.default_width = clamp(width, self.min, self.max);
         self
     }
 
-    fn hit_bounds(bounds: Rectangle) -> Rectangle {
+    fn hit_bounds(&self, bounds: Rectangle) -> Rectangle {
         Rectangle {
-            x: bounds.center_x() - HIT_WIDTH / 2.0,
-            width: HIT_WIDTH,
+            x: bounds.center_x() - self.hit_width / 2.0,
+            width: self.hit_width,
             ..bounds
         }
     }
@@ -451,7 +459,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        let bounds = Self::hit_bounds(layout.bounds());
+        let bounds = self.hit_bounds(layout.bounds());
         let state = tree.state.downcast_mut::<SplitterState>();
         let hovered = !self.modal_open && cursor.is_over(bounds);
         match event {
@@ -512,7 +520,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         if state.drag.is_some()
             || (!self.modal_open
                 && state.hover_shown
-                && cursor.is_over(Self::hit_bounds(layout.bounds())))
+                && cursor.is_over(self.hit_bounds(layout.bounds())))
         {
             mouse::Interaction::ResizingHorizontally
         } else {
@@ -548,7 +556,7 @@ impl<'view, Message: 'view> Widget<Message, Theme, Renderer> for Splitter<'view,
         let state = tree.state.downcast_ref::<SplitterState>();
         let active = !self.modal_open
             && (state.drag.is_some()
-                || (state.hover_shown && cursor.is_over(Self::hit_bounds(layout.bounds()))));
+                || (state.hover_shown && cursor.is_over(self.hit_bounds(layout.bounds()))));
         let keyboard_focused = state.is_focused && !crate::interaction::pointer_pressed_last();
         let color: Color = if active || keyboard_focused {
             crate::design::focus_edge(theme)

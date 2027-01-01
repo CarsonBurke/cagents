@@ -135,6 +135,10 @@ sidebar_width = 260.0
 inspector_width = 380.0
 default_column_fraction = 0.5
 panes_side_by_side = 6
+pane_gap = 8
+pane_corner_radius = 10
+pane_outline_width = 1
+pane_highlight_active = true
 terminal_scrollback_mib = 16
 link_open_destination = "integrated_browser"
 link_open_gesture = "control_click"
@@ -256,6 +260,10 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
+| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and around them (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
+| `pane_corner_radius` | integer | `10` | `0` through `24` logical pixels. How round the corners of panes that share the workspace are |
+| `pane_outline_width` | integer | `1` | `0` through `4` logical pixels. The outline of panes that share the workspace; `0` draws none |
+| `pane_highlight_active` | boolean | `true` | Draws the active pane's outline brighter than the others' |
 | `terminal_scrollback_mib` | integer | `16` | `0` through `1024` MiB, allocated lazily. Applies to terminals started after the change. Legacy line preferences migrate at 1 KiB per requested line, rounded up to MiB; an explicit MiB value wins |
 | `link_open_destination` | string | `"integrated_browser"` | Where an ordinary link click opens: `"integrated_browser"` or `"system_default"` |
 | `link_open_gesture` | string | `"control_click"` | The gesture that always opens a link in the system browser, and a file link in a chat in the file's default application: `"control_click"` or `"control_shift_click"`. The other gesture always opens a link in the in-app browser and a file in the app |
