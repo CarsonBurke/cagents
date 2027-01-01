@@ -174,6 +174,22 @@ pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
     peer_credentials(stream).map(|credentials| credentials.uid)
 }
 
+/// The terminal `/dev/tty` stands for in this process.
+///
+/// # Errors
+///
+/// Returns `NotFound` when this process has no controlling terminal, and the
+/// underlying error when its record cannot be read.
+#[cfg(target_os = "macos")]
+pub fn controlling_terminal() -> io::Result<libc::dev_t> {
+    // Darwin's `NODEV`.
+    const NONE: libc::dev_t = -1;
+    match imp::bsd_info(std::process::id())?.e_tdev as libc::dev_t {
+        NONE => Err(io::Error::from(io::ErrorKind::NotFound)),
+        terminal => Ok(terminal),
+    }
+}
+
 /// Which of two processes [`peer_credentials`] names for the end of a
 /// socketpair that `creator` made and handed to `recipient`, once `recipient`
 /// has used it. Linux records the creator when the pair is made and never
