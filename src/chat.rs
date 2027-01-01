@@ -347,8 +347,8 @@ impl LocalTime {
 /// time the calendar cannot represent.
 ///
 /// It is not asked of the C library: glibc parses the zone's rules again for
-/// each time past the changes its file lists, which took a third of the work
-/// of redrawing a sidebar with scheduled chats.
+/// each time past the changes its file lists, which took an eighth of the
+/// work of redrawing a sidebar with scheduled chats.
 pub fn local_time(unix_seconds: i64) -> Option<LocalTime> {
     let at = jiff::Timestamp::from_second(unix_seconds)
         .ok()?
