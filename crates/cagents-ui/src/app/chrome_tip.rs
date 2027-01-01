@@ -9,6 +9,9 @@
 //! goes, as it does in the window; the popup takes neither the keyboard nor
 //! the pointer, which stay where they were.
 //!
+//! The status bar's tooltips open upward, over the panes, so they are shown
+//! that way too.
+//!
 //! There is one tip surface at a time. The window's popup surfaces form one
 //! chain, from the window, and a popup asked for from the window closes the
 //! others: while any other surface is open, or a chrome popup
@@ -39,6 +42,8 @@ pub enum TipSource {
     TitleBar,
     /// Browser pane `0`'s toolbar.
     Toolbar(CardId),
+    /// The bar along the bottom of the window.
+    StatusBar,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +101,7 @@ fn positioner(tip: &SurfaceTip, window: iced::Size, scale: f32) -> SctkPositione
     let px = |length: f32| (length * scale).round() as i32;
     let (x, y) = (px(beside.x), px(beside.y));
     let (anchor, gravity, constraint_adjustment) = match tip.side {
+        TipSide::Below if tip.opens_above(window) => (Anchor::Top, Gravity::Top, SLIDE_X | FLIP_Y),
         TipSide::Below => (Anchor::Bottom, Gravity::Bottom, SLIDE_X | FLIP_Y),
         TipSide::Above => (Anchor::Top, Gravity::Top, SLIDE_X | FLIP_Y),
         TipSide::Leading => (Anchor::Left, Gravity::Left, SLIDE_Y | FLIP_X),
@@ -290,6 +296,7 @@ impl Cagents {
             return false;
         }
         match source {
+            TipSource::StatusBar => self.settings.show_status_bar,
             TipSource::TitleBar => true,
             TipSource::Toolbar(card) => {
                 matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))
@@ -421,6 +428,21 @@ mod tests {
         assert_eq!(placed.size, Some((60, 35)));
     }
 
+    /// The status bar is at the window's bottom edge, which a popup doesn't
+    /// mind: its tips are placed above it, as they are in the window.
+    #[test]
+    fn a_status_bar_tip_is_placed_above_its_control() {
+        let window = iced::Size::new(800.0, 600.0);
+        let control =
+            iced::Rectangle::new(iced::Point::new(10.0, 574.0), iced::Size::new(80.0, 24.0));
+        let placed = positioner(&tip(TipSide::Below, control), window, 1.0);
+        assert_eq!(placed.anchor, Anchor::Top);
+        assert_eq!(placed.gravity, Gravity::Top);
+        assert_eq!(placed.constraint_adjustment, SLIDE_X | FLIP_Y);
+        let gap = crate::design::space::XS as i32;
+        assert_eq!(placed.anchor_rect.y, 574 - gap);
+    }
+
     /// A tip beside a tall control opens at its leading side, level with
     /// where the pointer rested, flipping to the trailing one.
     #[test]
@@ -490,6 +512,20 @@ mod tests {
                 .is_some_and(|shown| shown.source == toolbar)
         );
         assert!(app.chrome_tip.withheld.is_none());
+    }
+
+    /// A bar that isn't shown tells of no tip going, so none may be kept.
+    #[test]
+    fn the_status_bar_hosts_its_tips_only_while_it_shows() {
+        let _surfaces = super::super::chrome_popup::tests::WithSurfaces::on();
+        let (mut app, _) = super::super::browser_menu::tests::app_with_page();
+        app.settings.show_status_bar = true;
+        let tip = Some(Box::new(a_tip()));
+        drop(app.update_chrome_tip(Action::Shown(TipSource::StatusBar, tip)));
+        assert!(app.chrome_tip.shown.is_some());
+        app.settings.show_status_bar = false;
+        drop(app.reconcile_chrome_tip(Task::none()));
+        assert!(app.chrome_tip.shown.is_none());
     }
 
     /// A withheld tip goes when its own source tells of none, as the
