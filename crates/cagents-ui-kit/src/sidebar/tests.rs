@@ -6203,17 +6203,12 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
             ProjectIdentityDetails::default(),
         ),
         vec![
+            project_grip(&model.projects[0], false),
             icon_action(
                 Icon::ChannelAdd,
                 "New channel",
                 None,
                 Id::new("test.channel"),
-            ),
-            icon_action(
-                Icon::WorktreeAdd,
-                "New worktree",
-                None,
-                Id::new("test.worktree"),
             ),
         ],
         icon_action(
@@ -11898,6 +11893,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 
     for expanded in [true, false] {
         let mut sidebar = Sidebar::roomy();
+        sidebar.model.projects.push(other_project());
         let project = sidebar.model.projects[0].id;
         let chrome = sidebar.model.projects[0].chrome.clone();
         if !expanded {
@@ -11913,7 +11909,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
         assert_eq!(
             hovered_identity.width,
             resting_identity.width - 2.0 * ICON_CONTROL_SIZE,
-            "pointer movement alone reveals creation commands (expanded={expanded})",
+            "pointer movement alone reveals the grip and New channel (expanded={expanded})",
         );
         assert_eq!(
             hovered_disclosure, resting_disclosure,
@@ -11936,7 +11932,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 }
 
 #[test]
-fn project_drag_does_not_activate_the_pressed_header() {
+fn only_a_projects_grip_drags_it() {
     use cosmic::iced::{
         Event, Point, Rectangle,
         advanced::{Shell, clipboard},
@@ -11944,15 +11940,16 @@ fn project_drag_does_not_activate_the_pressed_header() {
     };
     let renderer = headless_renderer();
     let content = widget::column::with_children((1..=2).map(|id| {
-        button::custom(design::body("Project"))
-            .height(PROJECT_HEADER_HEIGHT)
-            .width(240)
-            .on_press(SidebarAction::ToggleProject(project_id(id)))
-            .into()
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
     }));
     let mut element = RowInteraction::projects(
         content.into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -11963,18 +11960,19 @@ fn project_drag_does_not_activate_the_pressed_header() {
         &renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
-    let origin = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let heading = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let origin = Point::new(GRIP_X, PROJECT_HEADER_HEIGHT / 2.0);
     let end = Point::new(100.0, 1.9 * PROJECT_HEADER_HEIGHT);
-    assert_eq!(
+    assert_ne!(
         element.as_widget().mouse_interaction(
             &tree,
             Layout::new(&node),
-            mouse::Cursor::Available(origin),
+            mouse::Cursor::Available(heading),
             &viewport,
             &renderer,
         ),
         mouse::Interaction::Grab,
-        "project titles expose their existing drag gesture",
+        "a heading is pressed, never dragged",
     );
     let mut dispatch = |event: Event, point: Point| {
         let mut messages = Vec::new();
@@ -11990,6 +11988,21 @@ fn project_drag_does_not_activate_the_pressed_header() {
         );
         messages
     };
+    // A press on the heading that slips stays a press of the heading.
+    let slipped = Point::new(heading.x + 40.0, heading.y);
+    for (event, point) in [
+        (mouse::Event::ButtonPressed(mouse::Button::Left), heading),
+        (mouse::Event::CursorMoved { position: slipped }, slipped),
+    ] {
+        assert!(dispatch(Event::Mouse(event), point).is_empty());
+    }
+    assert_eq!(
+        dispatch(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            slipped
+        ),
+        vec![SidebarAction::ToggleProject(project_id(1))],
+    );
     // A scrollable translates the cursor but not CursorMoved's raw position.
     // Jitter below the threshold must remain a click even after scrolling.
     assert!(
@@ -12015,7 +12028,7 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             jitter
         ),
-        vec![SidebarAction::ToggleProject(project_id(1))],
+        vec![SidebarAction::FocusProjectGrip(project_id(1))],
     );
     assert!(
         dispatch(
@@ -12037,10 +12050,13 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     // A release outside the pane cancels instead of using a stale target.
     assert!(
@@ -12064,6 +12080,166 @@ fn project_drag_does_not_activate_the_pressed_header() {
         )
         .is_empty()
     );
+}
+
+/// Where [`heading_with_grip`] puts its grip's middle.
+const GRIP_X: f32 = 240.0 - ICON_CONTROL_SIZE / 2.0;
+
+/// A project heading 240 wide, ending in the project's grip.
+fn heading_with_grip(
+    heading: button::Button<'static, SidebarAction>,
+    id: u128,
+) -> Element<'static, SidebarAction> {
+    let mut entry = project();
+    entry.id = project_id(id);
+    widget::row::with_children(vec![
+        heading
+            .width(240.0 - ICON_CONTROL_SIZE)
+            .height(PROJECT_HEADER_HEIGHT)
+            .into(),
+        project_grip(&entry, false),
+    ])
+    .height(PROJECT_HEADER_HEIGHT)
+    .into()
+}
+
+fn other_project() -> SidebarProject {
+    SidebarProject::new(
+        project_id(99),
+        RepositoryId(Uuid::from_u128(99)),
+        "Notes".into(),
+        "/repo/notes".into(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn alt_arrows_move_the_project_whose_grip_has_the_keyboard() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard::{self, key::Named},
+        mouse,
+    };
+    let renderer = headless_renderer();
+    let headings = [1, 2, 9, 3].map(|id| {
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .id(selection_row_focus_id(SelectionRow::Project(project_id(
+                    id,
+                ))))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
+    });
+    // The third row is a project that could not be read, which has no place
+    // of its own to move past.
+    let mut element = RowInteraction::projects(
+        widget::column::with_children(headings).into(),
+        vec![
+            Some(project_id(1)),
+            Some(project_id(2)),
+            None,
+            Some(project_id(3)),
+        ],
+        // A filter hides the one after them.
+        Some(project_id(4)),
+        true,
+        row_interaction::StickyViewport::default(),
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(240.0, 4.0 * PROJECT_HEADER_HEIGHT));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut press = |focus: Id, key: Named, modifiers: keyboard::Modifiers| {
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(focus),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let captured = shell.is_event_captured();
+        (messages, captured)
+    };
+    let moved = |id, before: Option<u128>| {
+        (
+            vec![
+                SidebarAction::ReorderProject {
+                    project: project_id(id),
+                    before: before.map(project_id),
+                },
+                SidebarAction::FocusProjectGrip(project_id(id)),
+            ],
+            true,
+        )
+    };
+    let alt = keyboard::Modifiers::ALT;
+    let grip = |id| project_grip_id(project_id(id));
+    assert_eq!(press(grip(2), Named::ArrowUp, alt), moved(2, Some(1)));
+    assert_eq!(press(grip(2), Named::ArrowDown, alt), moved(2, Some(4)));
+    assert_eq!(press(grip(1), Named::ArrowDown, alt), moved(1, Some(3)));
+    // At either end the keys are still the grip's, rather than a shortcut's.
+    assert_eq!(press(grip(1), Named::ArrowUp, alt), (Vec::new(), true));
+    assert_eq!(press(grip(3), Named::ArrowDown, alt), (Vec::new(), true));
+    let heading = selection_row_focus_id(SelectionRow::Project(project_id(2)));
+    assert_eq!(press(heading, Named::ArrowUp, alt), (Vec::new(), false));
+    assert_eq!(
+        press(grip(2), Named::ArrowUp, alt | keyboard::Modifiers::SHIFT),
+        (Vec::new(), false),
+    );
+}
+
+/// A grip is offered only where moving the project means something: beside
+/// another project, in the projects' own order, with room for it. One that
+/// could not be read moves as any other does.
+#[test]
+fn a_grip_shows_only_where_its_project_can_move() {
+    let renderer = headless_renderer();
+    let grips = |model: &SidebarModel, state: &SidebarState, compact| {
+        accessible_names(&renderer, body(model, state, compact, false))
+            .into_iter()
+            .filter(|name| name.ends_with("project, Alt with an arrow key"))
+            .count()
+    };
+    let alone = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let mut unread = other_project();
+    unread.unreachable = Some("Git is not installed".into());
+    unread.channels.clear();
+    unread.panes.clear();
+    let pair = SidebarModel::ready(SidebarMode::Expanded, vec![project(), unread]);
+    let mut state = SidebarState::default();
+    assert_eq!(grips(&alone, &state, false), 0);
+    assert_eq!(grips(&pair, &state, false), 2);
+    assert_eq!(grips(&pair, &state, true), 0);
+    // Both are in it.
+    state.apply(&SidebarAction::SearchChanged("/repo/".into()));
+    assert_eq!(grips(&pair, &state, false), 0, "a search has its own order");
 }
 
 #[test]
@@ -12796,6 +12972,7 @@ fn nested_member_drag_translates_accessibility_bounds_once_when_scrolled() {
     let mut element = RowInteraction::projects(
         widget::column::with_children(vec![members]).into(),
         vec![Some(project_id(9))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -13053,18 +13230,17 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
                 Id::unique()
             })
             .name(format!("Sticky project {id}"))
-            .width(240)
-            .height(PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::ToggleProject(project_id(id)));
         let member = button::custom(design::body("Worktree"))
             .width(240)
             .height(3.0 * PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::OpenRepositoryPicker);
-        RowInteraction::group(header.into(), member.into(), sticky.clone())
+        RowInteraction::group(heading_with_grip(header, id), member.into(), sticky.clone())
     });
     let mut element = RowInteraction::projects(
         widget::column::with_children(groups).into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         sticky,
     );
@@ -13133,7 +13309,7 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             "the displayed header owns the click, not the worktree underneath",
         );
     }
-    let origin = Point::new(100.0, 80.0);
+    let origin = Point::new(GRIP_X, 80.0);
     let end = Point::new(100.0, 150.0);
     assert!(
         dispatch(
@@ -13159,10 +13335,13 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             64.0,
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     element.as_widget_mut().operate(
         &mut tree,
@@ -17116,8 +17295,8 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
             &viewport,
             &renderer
         ),
-        mouse::Interaction::Grab,
-        "the cached project header keeps its existing reorder gesture"
+        mouse::Interaction::Pointer,
+        "the cached project header is pressed, and only its grip drags"
     );
     element.as_widget_mut().update(
         &mut tree,
@@ -25270,6 +25449,7 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
         ])
         .into(),
         vec![None, Some(project_id(1))],
+        None,
         true,
         sticky,
     );
