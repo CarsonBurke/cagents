@@ -752,6 +752,9 @@ mod tests {
 
 impl Cagents {
     pub(super) fn settings_pane(&self) -> Element<'_, Message> {
+        if let Some(page) = self.project_page_view() {
+            return page;
+        }
         #[cfg(target_os = "linux")]
         let browser_frames = crate::browser::frame_mode_diagnostic().map(std::borrow::Cow::Owned);
         #[cfg(not(target_os = "linux"))]
@@ -792,7 +795,7 @@ impl Cagents {
     }
 }
 
-fn message(action: cagents_ui_settings::Action) -> Message {
+pub(super) fn message(action: cagents_ui_settings::Action) -> Message {
     use cagents_ui_settings::Action;
     match action {
         Action::SelectSettingsCategory(category) => Message::SelectSettingsCategory(category),
@@ -800,6 +803,7 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SelectConflictLayout(layout) => Message::SelectConflictLayout(layout),
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
+        Action::Project(command) => Message::ProjectPage(project_page::Action::Asked(command)),
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
         Action::ReadDeviceWorktreeCleanup => {
             Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::Retry)

@@ -34,7 +34,7 @@ pub fn exact_session(
             .map_err(|_| "Claude could not report an unambiguous live session through `claude agents --json`.".into()),
         Provider::Antigravity => crate::model::agent_recovery::antigravity_live_conversation(process)
             .map_err(str::to_owned),
-        Provider::Codex | Provider::Omp | Provider::Muse | Provider::OpenCode => Ok(None),
+        Provider::Codex | Provider::Omp | Provider::Muse | Provider::OpenCode | Provider::Vibe => Ok(None),
     }
 }
 
@@ -422,7 +422,11 @@ impl Observer {
                 entry.census = match provider {
                     Provider::Claude => claude::census(recipe, &key.home).map(Inventory::Claude),
                     Provider::Codex => codex::census(&key).map(Inventory::Codex),
-                    Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+                    Provider::Omp
+                    | Provider::Antigravity
+                    | Provider::Muse
+                    | Provider::OpenCode
+                    | Provider::Vibe => {
                         unreachable!()
                     }
                 }
@@ -581,7 +585,11 @@ fn key(provider: Provider, recipe: &LaunchRecipe) -> ProbeResult<Key> {
     let variable = match provider {
         Provider::Claude => "CLAUDE_CONFIG_DIR",
         Provider::Codex => "CODEX_HOME",
-        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+        Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => {
             return Err(());
         }
     };

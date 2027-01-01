@@ -16,20 +16,20 @@ use super::*;
 /// How the rows of each provider are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
-    /// The account with the most left in its headline window first: the one
-    /// to start the next conversation on.
+    /// Alphabetically, as every other list of accounts is.
     #[default]
+    Name,
+    /// The account with the most left in its headline window first.
     Headroom,
     /// The account whose headline window resets soonest first.
     Reset,
-    Name,
 }
 
 impl Sort {
-    const ALL: [Self; 3] = [Self::Headroom, Self::Reset, Self::Name];
+    const ALL: [Self; 3] = [Self::Name, Self::Headroom, Self::Reset];
     /// What the sort picker says for each order in [`Self::ALL`]: the order
     /// itself, so the closed picker reads as the order the rows are in.
-    const LABELS: [&'static str; 3] = ["Most usage left", "Soonest reset first", "By name"];
+    const LABELS: [&'static str; 3] = ["By name", "Most usage left", "Soonest reset first"];
 }
 
 /// What is known of the saved chats of an account being removed.
@@ -387,7 +387,7 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
 /// How one account compares with another under `sort`, ties broken by
 /// name so the order never flickers between two equal rows.
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
-    let name = |account: &AccountState| state.display_name(account).to_lowercase();
+    let name = |account: &AccountState| name_order(&state.short_name(account));
     let by_name = || name(left).cmp(&name(right));
     // Rows with no figures go last in either figure order, and so does one
     // whose figure isn't a number: calling it equal to every other would
@@ -684,7 +684,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout) -> Element<'a, Message> {
 /// The accounts hidden from new work, folded away until asked for, each with
 /// the way to list it again.
 fn archived_section(state: &State) -> Option<Element<'_, Message>> {
-    let accounts: Vec<&AccountState> = state.archived().collect();
+    let accounts = state.by(state.archived(), State::display_name);
     if accounts.is_empty() {
         return None;
     }
@@ -1015,7 +1015,7 @@ fn heading<'a>(
     // a card under it says so itself.
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
-        if missing {
+        if missing && !state.is_unsupported(provider) {
             name.push(install_button(state, provider));
         }
     }
@@ -1152,7 +1152,7 @@ fn group<'a>(
         && (provider != Provider::Omp || state.omp_problem().is_none())
     {
         let notice = match crate::device::selected() {
-            Some(device) => super::missing_device_cli(provider, &device.name),
+            Some(device) => state.missing_on_device(provider, &device.name),
             None => format!("{} isn’t installed", probe::cli_name(provider)),
         };
         return heading(app, provider, layout, false, Some(notice));
@@ -1221,6 +1221,7 @@ fn group<'a>(
     // A missing CLI stops every account of the provider, so the group says
     // so once, with its remedy, rather than each row reporting a failed check.
     if lines.is_empty() || missing {
+        let installable = missing && !state.is_unsupported(provider);
         let notice = match state
             .omp_problem()
             .filter(|_| provider == Provider::Omp && lines.is_empty())
@@ -1230,10 +1231,11 @@ fn group<'a>(
                 probe::cli_name(provider)
             ),
             None if missing => match crate::device::selected() {
-                Some(device) => format!(
+                Some(device) if installable => format!(
                     "{}. Install runs its maker's own command there.",
-                    super::missing_device_cli(provider, &device.name)
+                    state.missing_on_device(provider, &device.name)
                 ),
+                Some(device) => format!("{}.", state.missing_on_device(provider, &device.name)),
                 None => format!(
                     "{} isn't installed on this computer. Install runs its maker's own command in a terminal.",
                     probe::cli_name(provider)
@@ -1251,7 +1253,7 @@ fn group<'a>(
                 .width(Length::Fill)
                 .into(),
         ];
-        if missing {
+        if installable {
             notice.push(install_button(state, provider));
         }
         lines.push(

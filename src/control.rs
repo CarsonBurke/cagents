@@ -4912,8 +4912,27 @@ fn write_frame_for<T: serde::Serialize>(
     protocol: u16,
     writer: &mut impl std::io::Write,
     value: &T,
-) -> Result<(), crate::terminal_ipc::FrameError> {
+) -> Result<(), ControlError> {
     crate::terminal_ipc::encoding_for(protocol, || write_frame(writer, value))
+        .map_err(|error| unwritten(protocol, error))
+}
+
+/// Why a request to a daemon of `protocol` was not written. An older daemon
+/// has no encoding for what was added since, such as a provider. Refusing that
+/// is the daemon's to do, and as final as its own refusal: the same request
+/// fails on every connection to it, so whoever holds one for a retry must drop
+/// it.
+fn unwritten(protocol: u16, error: FrameError) -> ControlError {
+    if protocol < PROTOCOL_VERSION && matches!(error, FrameError::InvalidPayload(_)) {
+        return ControlError::Remote {
+            code: ProtocolErrorCode::InvalidRequest,
+            message: "The background service runs an older cagents that doesn't support this. \
+                      Update it, then try again."
+                .into(),
+            retryable: false,
+        };
+    }
+    error.into()
 }
 
 /// Reads a daemon's message as a daemon of `protocol` encoded it, which is

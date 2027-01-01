@@ -19,8 +19,8 @@ pub use pane::{
     FontPicker, FontPickerAction, FontPickerEffect, KeyListener, Listening, OtherComputerCleanup,
     OtherComputerStatus, OtherComputers, PressedKey, ProjectAnswer, Recording, SettingsContext,
     Trust, UpdateFace, UpdateSummary, WorktreeCleanup, add_shortcut_button, category_icon,
-    format_wait_hours, key_filter_button, key_listener, reassign_button, reset_trust_detail,
-    settings_pane, shortcut_button,
+    format_wait_hours, key_filter_button, key_listener, project_page, reassign_button,
+    reset_trust_detail, settings_pane, shortcut_button,
 };
 
 cagents::test_binary_setup!();

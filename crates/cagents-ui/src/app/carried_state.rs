@@ -57,6 +57,7 @@ const FACETS: &[&str] = &[
     open::RENAME,
     open::PALETTE,
     open::AUTOMATIONS,
+    open::PROJECT_PAGE,
 ];
 
 /// Those of them that hold what a person typed and hasn't sent.

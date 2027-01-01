@@ -1,9 +1,10 @@
 use super::*;
 
 pub(crate) use crate::dialog_ui::{
-    MAX_HEIGHT, closing_actions, confirmation_actions, confirmation_actions_beside,
-    scrolled_region, scrolling_surface_with_actions, scrolling_with_actions,
-    scrolling_with_actions_at_bottom, surface,
+    MAX_HEIGHT, around_scrolling, closing_actions, confirmation_actions,
+    confirmation_actions_beside, headed_scrolling_surface_with_actions, scrolled_region,
+    scrolling_surface_with_actions, scrolling_with_actions, scrolling_with_actions_at_bottom,
+    surface,
 };
 
 pub(crate) use crate::question::{
@@ -693,12 +694,12 @@ pub(super) mod tests {
         assert_eq!(viewport.y, dialog.y + design::BORDER_WIDTH);
         assert_eq!(viewport.height, dialog.height - 2.0 * design::BORDER_WIDTH);
         assert_eq!(content, 1000.0 + 2.0 * (space::L - design::BORDER_WIDTH));
-        // The sides keep the dialog's inset, which keeps the scrollbar's
-        // thumb clear of the rounded corners.
+        // The sides keep the dialog's inset, and the scrollbar's rail lies in
+        // the trailing one.
         assert_eq!(viewport.x, dialog.x + space::L);
         assert_eq!(
             dialog.x + dialog.width - (viewport.x + viewport.width),
-            space::L
+            space::L - design::SCROLLBAR_GUTTER
         );
         // Short content: the dialog fits it, with the same padding as an
         // ordinary dialog.

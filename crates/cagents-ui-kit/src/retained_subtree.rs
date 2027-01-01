@@ -23,6 +23,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 use cosmic::iced::advanced::widget::{Operation, Tree, operation, tree};
 use cosmic::iced::advanced::{Clipboard, Layout, Shell, Widget, layout, mouse, overlay, renderer};
@@ -66,16 +67,15 @@ where
     RetainedSubtree::pure(props, build).into()
 }
 
-/// Like [`view_pure`], for a subtree nested inside an enclosing isolated
-/// [`RetainedSubtree`] (such as an individual row inside the cached project
-/// list).
+/// Like [`view_pure`], for a row of a vertical list that is itself retained:
+/// as tall as its content.
 ///
-/// The child `Tree` is kept non-isolated so the enclosing subtree's
-/// `diff_isolated` can still transfer named widget state (such as keyboard
-/// focus) when a row moves across rebuilds, and the parent receives the cached
-/// `layout::Node` directly so row layout inspection sees the row's content.
-/// Defaults to `(Length::Fill, Length::Shrink)` for vertical lists.
-pub fn view_pure_nested<'a, D, Message>(
+/// What is inside the row is its own, so when the list is rebuilt, the
+/// list's sweep for named states and its layout stop at each row. Put the row
+/// directly in a widget named for it, by which the list moves the two as one:
+/// a row that moved keeps its widgets, their state (such as keyboard focus)
+/// and its layout.
+pub fn view_pure_row<'a, D, Message>(
     props: D,
     build: fn(&D) -> Element<'static, Message>,
 ) -> Element<'a, Message>
@@ -83,7 +83,9 @@ where
     D: PartialEq + 'static,
     Message: 'static,
 {
-    RetainedSubtree::pure_nested(props, build).into()
+    RetainedSubtree::pure(props, build)
+        .with_size(Size::new(Length::Fill, Length::Shrink))
+        .into()
 }
 
 /// Like [`view`], for a subtree whose `layout()` may lazily materialize rows
@@ -150,16 +152,17 @@ pub(crate) fn content_layout(tree: &Tree) -> &layout::Node {
     (holder.layout_node)(holder.inner.as_ref()).expect("retained subtree has been laid out")
 }
 
+/// What a retained subtree hands a test's operation: the layout it keeps,
+/// which begins where the bounds passed with it do.
+#[cfg(test)]
+pub(crate) struct KeptLayout(pub(crate) layout::Node);
+
 /// A widget that retains an owned `Element<'static, Message>` and its
 /// `layout::Node` across frames while its dependency `D` is unchanged, keeping
 /// its child `Tree` isolated in `tree.children[0]`.
 pub struct RetainedSubtree<'a, D, Message> {
     source: Source<'a, D, Message>,
     size: Size<Length>,
-    /// Whether the child `Tree` is isolated from enclosing `take_all_named()`
-    /// sweeps and returns a leaf layout node. `false` for rows nested inside
-    /// an already-isolated retained list.
-    isolated: bool,
     /// Child `Tree` constructed during `state()` and handed to `children()`
     /// immediately afterward by `Tree::new`.
     pending: RefCell<Option<Tree>>,
@@ -171,7 +174,7 @@ enum Source<'a, D, Message> {
         build: RefCell<Option<Box<dyn FnOnce() -> Element<'static, Message> + 'a>>>,
     },
     RetainedPure {
-        props: RefCell<Option<D>>,
+        props: Rc<D>,
         build: fn(&D) -> Element<'static, Message>,
     },
     RetainedWithLayout {
@@ -195,7 +198,6 @@ where
                 build: RefCell::new(Some(Box::new(build))),
             },
             size: Size::new(Length::Fill, Length::Fill),
-            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -203,23 +205,10 @@ where
     pub fn pure(props: D, build: fn(&D) -> Element<'static, Message>) -> Self {
         Self {
             source: Source::RetainedPure {
-                props: RefCell::new(Some(props)),
+                props: Rc::new(props),
                 build,
             },
             size: Size::new(Length::Fill, Length::Fill),
-            isolated: true,
-            pending: RefCell::new(None),
-        }
-    }
-
-    pub fn pure_nested(props: D, build: fn(&D) -> Element<'static, Message>) -> Self {
-        Self {
-            source: Source::RetainedPure {
-                props: RefCell::new(Some(props)),
-                build,
-            },
-            size: Size::new(Length::Fill, Length::Shrink),
-            isolated: false,
             pending: RefCell::new(None),
         }
     }
@@ -240,7 +229,6 @@ where
                 build_layout: Box::new(build_layout),
             },
             size: Size::new(Length::Fill, Length::Fill),
-            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -250,7 +238,6 @@ where
         Self {
             source: Source::Live(element),
             size,
-            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -276,7 +263,7 @@ where
                 let child = Tree::new_isolated(&element);
                 (
                     State {
-                        retained: Some((dep, element)),
+                        retained: Some((Rc::new(dep), element)),
                         layout: None,
                         typography,
                         stale: false,
@@ -286,25 +273,11 @@ where
                 )
             }
             Source::RetainedPure { props, build } => {
-                let props = props
-                    .borrow_mut()
-                    .take()
-                    .expect("retained subtree props consumed once");
-                let mut element = build(&props);
-                let child = if self.isolated {
-                    Tree::new_isolated(&element)
-                } else {
-                    // When nested inside an enclosing `diff_isolated` pass,
-                    // `take_all_named()` has already harvested moved widgets'
-                    // states (such as keyboard focus); reconciling once restores
-                    // them into a freshly mounted row slot.
-                    let mut child = Tree::new(&element);
-                    child.diff(element.as_widget_mut());
-                    child
-                };
+                let element = build(props);
+                let child = Tree::new_isolated(&element);
                 (
                     State {
-                        retained: Some((props, element)),
+                        retained: Some((Rc::clone(props), element)),
                         layout: None,
                         typography,
                         stale: false,
@@ -324,7 +297,7 @@ where
                 let child = Tree::new_isolated(&element);
                 (
                     State {
-                        retained: Some((dep, element)),
+                        retained: Some((Rc::new(dep), element)),
                         layout: None,
                         typography,
                         stale: false,
@@ -406,7 +379,7 @@ impl Holder {
 struct State<D, Message> {
     /// The retained `(dependency, element)` pair while driven by a retained
     /// source, or `None` while driven by `Source::Live`.
-    retained: Option<(D, Element<'static, Message>)>,
+    retained: Option<(Rc<D>, Element<'static, Message>)>,
     /// The subtree's kept layout, until rebuilt or invalidated.
     layout: Option<Kept>,
     /// The typography the retained element was built in. Any text in it may
@@ -447,27 +420,18 @@ impl<D, Message> State<D, Message> {
             && self
                 .retained
                 .as_ref()
-                .is_some_and(|(kept, _)| kept == dependency)
+                .is_some_and(|(kept, _)| **kept == *dependency)
     }
 
     /// Reconciles a rebuilt retained element with the isolated child `Tree`,
     /// moving named states only among this subtree's own widgets.
-    fn rebuild(&mut self, child: &mut Tree, dependency: D, element: Element<'static, Message>) {
-        self.rebuild_with(child, dependency, element, true);
-    }
-
-    fn rebuild_with(
+    fn rebuild(
         &mut self,
         child: &mut Tree,
-        dependency: D,
+        dependency: Rc<D>,
         mut element: Element<'static, Message>,
-        isolated: bool,
     ) {
-        if isolated {
-            child.diff_isolated(element.as_widget_mut());
-        } else {
-            child.diff(element.as_widget_mut());
-        }
+        child.diff_isolated(element.as_widget_mut());
         self.retained = Some((dependency, element));
         self.layout = None;
         self.typography = crate::design::typography_epoch();
@@ -480,7 +444,7 @@ impl<D, Message> State<D, Message> {
     fn rebuild_in_place(
         &mut self,
         child: &mut Tree,
-        dependency: D,
+        dependency: Rc<D>,
         mut element: Element<'static, Message>,
     ) {
         child.diff_in_place_isolated(element.as_widget_mut());
@@ -571,33 +535,22 @@ where
                             .take()
                             .expect("retained subtree builder invoked at most once")(
                         );
-                        state.rebuild(child, dep, element);
+                        state.rebuild(child, Rc::new(dep), element);
                     }
                 }
                 Source::RetainedPure { props, build } => {
-                    let needs_rebuild = {
-                        let props_ref = props.borrow();
-                        let Some(props) = props_ref.as_ref() else {
-                            crate::reorder::diff_retained(child);
-                            return;
-                        };
-                        !state.keeps(props)
-                    };
-                    if needs_rebuild {
-                        let props = props
-                            .borrow_mut()
-                            .take()
-                            .expect("retained subtree props present during diff");
-                        let element = build(&props);
-                        state.rebuild_with(child, props, element, self.isolated);
-                    } else if let Some((kept_props, _)) = &mut state.retained
-                        && let Some(fresh_props) = props.borrow_mut().take()
-                    {
+                    // `state` need not be what `state()` built from these
+                    // props: a row that moved to another parent is mounted
+                    // afresh, then given the state it had, from older props.
+                    if !state.keeps(props) {
+                        let element = build(props);
+                        state.rebuild(child, Rc::clone(props), element);
+                    } else if let Some((kept, _)) = &mut state.retained {
                         // Adopt the equal incoming props so revision-fast
                         // wrappers (like `SharedRevisioned`) pick up a new
                         // revision after a no-op mutable borrow and release
                         // older shared allocations immediately.
-                        *kept_props = fresh_props;
+                        *kept = Rc::clone(props);
                     }
                 }
                 Source::RetainedWithLayout {
@@ -609,7 +562,7 @@ where
                     if !state.keeps(dependency) {
                         let dep = clone_dependency(dependency);
                         let element = build_retained();
-                        state.rebuild_in_place(child, dep, element);
+                        state.rebuild_in_place(child, Rc::new(dep), element);
                     }
                 }
                 Source::Live(element) => {
@@ -647,9 +600,7 @@ where
             Some(kept) if !state.stale && kept.limits == *limits => kept,
             _ => {
                 #[cfg(test)]
-                if self.isolated {
-                    LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
-                }
+                LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
                 // Free the stale layout first so the new one can reuse its
                 // memory.
                 state.layout = None;
@@ -678,11 +629,7 @@ where
                 })
             }
         };
-        if self.isolated {
-            layout::Node::new(kept.node.size())
-        } else {
-            kept.node.clone()
-        }
+        layout::Node::new(kept.node.size())
     }
 
     fn operate(
@@ -705,6 +652,8 @@ where
             return;
         };
         let child = &mut children[0];
+        #[cfg(test)]
+        operation.custom(None, layout.bounds(), &mut KeptLayout(kept.node.clone()));
         let placed = kept.place(layout);
         let widget: &mut dyn Widget<Message, Theme, Renderer> = match &mut self.source {
             Source::Live(element) => element.as_widget_mut(),

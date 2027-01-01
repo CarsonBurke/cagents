@@ -255,6 +255,7 @@ fn open_existing(path: &Path) -> Result<(Connection, i64), String> {
     let other = additions::note_opening(&tx)?;
     if other.is_some() || !current {
         super::automations::resume(&tx)?;
+        super::project_names::restore(&tx)?;
     }
     // Path-based chmod does not open/close an additional database descriptor.
     // External namespace replacement is outside this same-file admission scope.

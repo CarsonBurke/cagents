@@ -220,12 +220,6 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
-    /// What the list draws under `project`'s heading, and so whether pressing
-    /// the heading has anything to fold.
-    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        self.nav.listed_under(project)
-    }
-
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     pub(super) fn draws_pane_rows(&self) -> bool {
@@ -1080,6 +1074,19 @@ impl SidebarState {
         }
         self.nav.project_requests = requests;
         true
+    }
+
+    /// Lists each of `bots` that has a project under it, in the order given.
+    pub fn set_project_bots(&mut self, bots: &[SidebarBot]) {
+        let mut placed = BTreeMap::<_, Vec<_>>::new();
+        for bot in bots {
+            if let Some(project) = bot.project {
+                placed.entry(project).or_default().push(bot.clone());
+            }
+        }
+        if *self.nav.project_bots != placed {
+            self.nav.project_bots = Arc::new(placed);
+        }
     }
 
     /// Replaces the cards whose agent goes on by itself once its account has
@@ -3383,6 +3390,7 @@ impl SidebarState {
             | SidebarAction::ResizeFinished
             | SidebarAction::SelectRows { .. }
             | SidebarAction::NavigateRow { .. }
+            | SidebarAction::OpenProjectPage(_)
             | SidebarAction::FocusProjectGrip(_)
             | SidebarAction::OpenFirstSearchResult
             | SidebarAction::FocusFirstSearchResult
@@ -3402,7 +3410,7 @@ impl SidebarState {
             | SidebarAction::ClearRowSelection
             | SidebarAction::OpenBot(_)
             | SidebarAction::TogglePinBot { .. }
-            | SidebarAction::NewBot
+            | SidebarAction::NewBot { .. }
             | SidebarAction::AddBuiltinBot(_) => {}
         }
     }

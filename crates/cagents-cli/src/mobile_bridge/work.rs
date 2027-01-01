@@ -1146,7 +1146,7 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
         .filter(|provider| {
             provider.has_native_chat()
                 && settings.uses_provider(*provider)
-                && accounts.computer.installed.get(provider) != Some(&false)
+                && accounts.computer.lacks(*provider).is_none()
         })
         .collect()
 }
@@ -1344,7 +1344,9 @@ fn choosable_accounts(
         entries: &accounts.entries,
         now: cagents::chat::now_ms().unwrap_or_default(),
     };
-    view.names(&choosable)
+    // Numbered by the registry's order, then listed by name.
+    let mut offered: Vec<_> = view
+        .names(&choosable)
         .into_iter()
         .zip(choosable)
         .map(|(label, account)| {
@@ -1367,7 +1369,9 @@ fn choosable_accounts(
                 .filter(|own| own != usual),
             }
         })
-        .collect()
+        .collect();
+    offered.sort_by_cached_key(|account| cagents::account::name_order::name_order(&account.label));
+    offered
 }
 
 /// What can start in `project`, with the permission modes allowed in

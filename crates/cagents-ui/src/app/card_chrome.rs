@@ -24,6 +24,12 @@ impl Cagents {
                 starting: "Loading commands…",
                 unavailable: "Commands unavailable",
             },
+            Some(CardKind::Settings) if self.project_page.project().is_some() => CardLabels {
+                type_label: "Project",
+                icon: Icon::Folder,
+                starting: "Loading project…",
+                unavailable: "Project unavailable",
+            },
             _ => card_kind_labels(kind),
         }
     }
@@ -454,7 +460,9 @@ impl Cagents {
         }
         // After the titles above, which set the width a renewed hold takes.
         self.refresh_tabs_hold();
-        self.sync_window_title()
+        // The tools the title bar shows follow the panes, and so does whether
+        // they all fit.
+        Task::batch([self.reconcile_overflow_popup(), self.sync_window_title()])
     }
 
     pub(super) fn sync_terminal_ordinals(&mut self) {
@@ -974,6 +982,11 @@ impl Cagents {
         {
             return CaptionSource::Directory(Cow::Borrowed(directory));
         }
+        if card.kind == CardKind::Settings
+            && let Some(folder) = self.project_page_folder()
+        {
+            return CaptionSource::Directory(Cow::Borrowed(folder));
+        }
         #[cfg(target_os = "linux")]
         if let Some(session) = self.browser_own_session(card.id) {
             return CaptionSource::Location(Cow::Borrowed(&session.current_url));
@@ -1194,6 +1207,11 @@ impl Cagents {
         // The bots' pane is named for the bot it shows, or the page of them all.
         if card.kind == CardKind::Automations {
             return self.automation_ui.title();
+        }
+        if card.kind == CardKind::Settings
+            && let Some(project) = self.project_page_title()
+        {
+            return project;
         }
         // So is a pull request pane, for what it is on.
         if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card.id) {

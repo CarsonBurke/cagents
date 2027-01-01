@@ -65,6 +65,7 @@ pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod status_bar;
 mod table;
 mod views;
+use crate::account::name_order::name_order;
 use address_display::AddressDisplay;
 pub(super) use readiness::Readiness;
 #[cfg(test)]
@@ -96,6 +97,20 @@ fn remote_lifecycle<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) use table::Sort;
+
+/// An account's `name` on one line, an address with what follows its `@`
+/// receding: the part before it is what tells a person's accounts apart.
+fn account_name<'a>(name: String) -> crate::ui_controls::FadeText<'a> {
+    let domain = name
+        .split_once('@')
+        .filter(|(user, domain)| !user.is_empty() && !domain.contains(['@', ' ']))
+        .map(|(user, _)| user.len()..name.len());
+    let text = crate::ui_controls::fade_text(name);
+    match domain {
+        Some(domain) => text.tint(domain, cosmic::theme::Text::Custom(design::secondary_text)),
+        None => text,
+    }
+}
 
 /// How tall the popover's weekly chart is, axis labels included: compact,
 /// beside the window rows it sits under.
@@ -144,6 +159,9 @@ pub(super) struct State {
     /// Whether `installed` was judged on this process's own `PATH` before the
     /// shell's was read, so that a CLI only the shell finds reads as absent.
     installed_provisional: bool,
+    /// The providers the device's cagents is too old to run, which `installed`
+    /// lists as missing.
+    unsupported: BTreeSet<Provider>,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
     /// Whether the read `discovery_generation` counts has yet to answer.
@@ -237,6 +255,10 @@ pub(super) struct State {
     /// Providers the settings turn off: their accounts are neither listed
     /// nor checked, and nothing offers them for new work.
     turned_off: BTreeSet<Provider>,
+    /// The account cagents would put first for each agent's next chat, by
+    /// the latest readings, which the status bar speaks for whether or not
+    /// anything shows the forecasts.
+    leads: BTreeMap<Provider, AccountId>,
     /// How each account drains and when it runs out, read from the usage
     /// history while an accounts surface is open.
     forecasts: Arc<forecast::Forecasts>,
@@ -474,7 +496,7 @@ impl State {
     pub(super) fn provider_settings_status(&self, provider: Provider) -> Cow<'static, str> {
         match crate::device::selected() {
             Some(device) if self.installed.get(&provider) == Some(&false) => {
-                missing_device_cli(provider, &device.name).into()
+                self.missing_on_device(provider, &device.name).into()
             }
             _ => self.provider_status(provider).into(),
         }
@@ -524,6 +546,7 @@ impl State {
             accounts: Vec::new(),
             installed: BTreeMap::new(),
             installed_provisional: false,
+            unsupported: BTreeSet::new(),
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
@@ -566,12 +589,21 @@ impl State {
             saving_live: false,
             omp: OmpRecord::default(),
             turned_off: BTreeSet::new(),
+            leads: BTreeMap::new(),
             forecasts: Arc::default(),
             forecasting: false,
             forecast_again: false,
         };
         state.sync_accounts();
         state
+    }
+
+    /// Whether the project that `repository` records chose account `id`.
+    pub(super) fn is_project_default(&self, repository: &std::path::Path, id: &AccountId) -> bool {
+        self.account(id).is_some_and(|account| {
+            self.registry
+                .is_project_default(repository, &account.account)
+        })
     }
 
     fn account(&self, id: &AccountId) -> Option<&AccountState> {
@@ -1089,13 +1121,34 @@ impl State {
             .filter(|account| self.listed(account))
     }
 
+    /// `accounts` in the order every list of them is in: by the name each
+    /// goes by under its provider's heading.
+    fn by_name<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a AccountState>,
+    ) -> Vec<&'a AccountState> {
+        self.by(accounts, Self::short_name)
+    }
+
+    /// `accounts` in the order of `name`, for a list that shows another one
+    /// than [`Self::by_name`] goes by.
+    fn by<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a AccountState>,
+        name: fn(&Self, &AccountState) -> String,
+    ) -> Vec<&'a AccountState> {
+        let mut accounts: Vec<_> = accounts.into_iter().collect();
+        accounts.sort_by_cached_key(|account| name_order(&name(self, account)));
+        accounts
+    }
+
     /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets<'a>(
-        &'a self,
-        account: &'a AccountState,
-    ) -> impl Iterator<Item = &'a AccountState> {
-        self.of(account.account.provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
+    fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
+        self.by(
+            self.of(account.account.provider)
+                .filter(|other| other.id != account.id && !other.account.is_brokered()),
+            Self::referred_name,
+        )
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -1141,6 +1194,9 @@ impl State {
         };
         let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
             .contains(&provider);
+        if self.uses(provider) && self.is_unsupported(provider) {
+            return Standing::Unavailable(Unavailable::Unsupported);
+        }
         if let Some(why) = Unavailable::of(
             self.uses(provider),
             self.cli_missing(provider).then_some(false),
@@ -1769,6 +1825,21 @@ impl State {
     /// absence.
     pub(super) fn cli_missing(&self, provider: Provider) -> bool {
         !self.installed_provisional && self.cli_installed(provider) == Some(false)
+    }
+
+    /// Whether the device's cagents is too old to run `provider`, so that
+    /// installing its CLI there wouldn't help.
+    pub(super) fn is_unsupported(&self, provider: Provider) -> bool {
+        self.unsupported.contains(&provider)
+    }
+
+    /// Why `provider` can't run on `device`, where [`Self::cli_missing`].
+    fn missing_on_device(&self, provider: Provider, device: &str) -> String {
+        if self.is_unsupported(provider) {
+            format!("{} needs a newer cagents on {device}", provider.label())
+        } else {
+            format!("{} isn’t installed on {device}", probe::cli_name(provider))
+        }
     }
 
     /// Whether the last discovery found a CLI for `provider`, if it has
@@ -2772,8 +2843,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether this is the reader acting on the account surfaces, which a
-    /// dialog in front of them must stop. Closing a popup never is.
     /// Whether the action is one the status bar's accounts popup sends, which
     /// goes on while it holds the keyboard as the chrome popup open.
     pub(super) fn sent_by_popover(&self) -> bool {
@@ -2784,6 +2853,7 @@ impl Action {
                 | Self::Dismiss(_)
                 | Self::AccountList(_)
                 | Self::SetDefault(_)
+                | Self::SetAutomatic(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
                 | Self::Install(_)
@@ -2801,6 +2871,8 @@ impl Action {
         )
     }
 
+    /// Whether this is the reader acting on the account surfaces, which a
+    /// dialog in front of them must stop. Closing a popup never is.
     pub(super) fn blocked_while_modal(&self) -> bool {
         matches!(
             self,
@@ -3279,7 +3351,8 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
         | Provider::Omp
         | Provider::Antigravity
         | Provider::Muse
-        | Provider::OpenCode => &window.key,
+        | Provider::OpenCode
+        | Provider::Vibe => &window.key,
     };
     format!("window:{key}")
 }
@@ -4400,6 +4473,8 @@ struct ProviderChoices {
     /// Every account of the provider in list order, archived ones too,
     /// which a conversation can still be running on.
     accounts: Vec<Choice>,
+    /// The places of `accounts` in the order they are offered: by name.
+    order: Vec<usize>,
     /// The first account at each home.
     by_home: BTreeMap<PathBuf, usize>,
     system: Option<usize>,
@@ -4455,6 +4530,7 @@ impl ProviderChoices {
         let mut choices = Self {
             provider,
             accounts: Vec::new(),
+            order: Vec::new(),
             by_home: BTreeMap::new(),
             system: None,
             system_exports_home: false,
@@ -4593,6 +4669,10 @@ impl ProviderChoices {
                 conflict_free: state.login_conflict(account).is_none(),
             });
         }
+        choices.order = (0..choices.accounts.len()).collect();
+        choices
+            .order
+            .sort_by_cached_key(|index| name_order(&choices.accounts[*index].label));
         choices
     }
 
@@ -4642,6 +4722,8 @@ impl ChatAccount<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct AccountChoices<'a> {
     accounts: &'a [Choice],
+    /// Their places, in the order they are offered.
+    order: &'a [usize],
     current: Option<usize>,
     /// Whether each says how long it has until its limit resets.
     says_reset: bool,
@@ -4656,7 +4738,8 @@ impl<'a> AccountChoices<'a> {
 
     pub(super) fn iter(self) -> AccountChoicesIter<'a> {
         AccountChoicesIter {
-            accounts: self.accounts.iter().enumerate(),
+            accounts: self.accounts,
+            order: self.order.iter(),
             current: self.current,
             says_reset: self.says_reset,
             forecasts: self.forecasts,
@@ -4678,7 +4761,8 @@ impl<'a> IntoIterator for AccountChoices<'a> {
 }
 
 pub(super) struct AccountChoicesIter<'a> {
-    accounts: std::iter::Enumerate<std::slice::Iter<'a, Choice>>,
+    accounts: &'a [Choice],
+    order: std::slice::Iter<'a, usize>,
     current: Option<usize>,
     says_reset: bool,
     forecasts: Option<&'a forecast::Forecasts>,
@@ -4690,7 +4774,10 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let (current, says_reset) = (self.current, self.says_reset);
         let forecasts = self.forecasts;
-        self.accounts
+        let accounts = self.accounts;
+        self.order
+            .by_ref()
+            .map(|index| (*index, &accounts[*index]))
             .find(|(index, choice)| choice.listed && (choice.present || current == Some(*index)))
             .map(|(index, choice)| ChatAccount {
                 id: &choice.id,
@@ -4740,10 +4827,6 @@ pub(super) struct ChatAccounts<'a> {
     /// Why a new conversation starts on another account than the reader's
     /// default, where this is that default or the account in its place.
     pub rerouted: Option<&'static str>,
-}
-
-fn missing_device_cli(provider: Provider, device: &str) -> String {
-    format!("{} isn’t installed on {device}", probe::cli_name(provider))
 }
 
 /// The settings, by name, that the new account at `home` was made without.

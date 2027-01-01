@@ -44,6 +44,7 @@ pub mod install;
 pub mod login;
 pub mod login_activity;
 pub mod login_history;
+pub mod name_order;
 pub mod observations;
 pub mod omp;
 pub mod preferences;
@@ -262,6 +263,29 @@ fn opencode_data(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf
         .map(|data| data.join("opencode"))
 }
 
+/// Where Mistral Vibe keeps its configuration and sign-in tokens:
+/// `$VIBE_HOME`, or `~/.vibe`. An API key is in the desktop keyring instead.
+fn vibe_home(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let set = |name| environment(name).filter(|value| !value.is_empty());
+    set(crate::agent::vibe::HOME_VARIABLE)
+        .map(PathBuf::from)
+        .or_else(|| Some(Path::new(&set("HOME")?).join(".vibe")))
+}
+
+/// Where a provider keeps its sign-in, by the environment it runs in.
+type SignInHome = fn(&dyn Fn(&str) -> Option<String>) -> Option<PathBuf>;
+
+/// Where a provider whose conversations all run on its system sign-in keeps
+/// it. None for one that has accounts of their own homes, or brokered ones.
+fn only_home(provider: Provider) -> Option<SignInHome> {
+    match provider {
+        Provider::Muse => Some(muse_config),
+        Provider::OpenCode => Some(opencode_data),
+        Provider::Vibe => Some(vibe_home),
+        Provider::Claude | Provider::Codex | Provider::Antigravity | Provider::Omp => None,
+    }
+}
+
 /// The environment variable a provider's CLI reads its home from.
 pub fn home_variable(provider: Provider) -> Option<&'static str> {
     provider.home_variable()
@@ -270,7 +294,10 @@ pub fn home_variable(provider: Provider) -> Option<&'static str> {
 /// Whether a provider reports its accounts' usage limits. One that does not
 /// has limits all the same; cagents just cannot show them.
 pub fn reports_usage_limits(provider: Provider) -> bool {
-    !matches!(provider, Provider::Muse | Provider::OpenCode)
+    !matches!(
+        provider,
+        Provider::Muse | Provider::OpenCode | Provider::Vibe
+    )
 }
 
 /// Whether every signed-in account of a provider that reports its limits
@@ -482,7 +509,7 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
         ],
-        Provider::Omp | Provider::Muse | Provider::OpenCode => &[],
+        Provider::Omp | Provider::Muse | Provider::OpenCode | Provider::Vibe => &[],
     }
 }
 
@@ -510,7 +537,8 @@ pub fn credential_storage(provider: Provider) -> &'static [(&'static str, &'stat
         | Provider::Codex
         | Provider::Omp
         | Provider::Muse
-        | Provider::OpenCode => &[],
+        | Provider::OpenCode
+        | Provider::Vibe => &[],
     }
 }
 
@@ -820,14 +848,15 @@ impl Account {
     /// The system accounts, which every installation reports on whether or
     /// not it added any account of its own. Omp brokers its own accounts,
     /// which are found in its usage record rather than listed here.
-    /// Muse has only its system sign-in.
-    pub fn system_accounts() -> [Self; 5] {
+    /// Muse, OpenCode and Mistral Vibe have only their system sign-in.
+    pub fn system_accounts() -> [Self; 6] {
         [
             Self::system(Provider::Claude),
             Self::system(Provider::Codex),
             Self::system(Provider::Antigravity),
             Self::system(Provider::Muse),
             Self::system(Provider::OpenCode),
+            Self::system(Provider::Vibe),
         ]
     }
 
@@ -937,11 +966,8 @@ impl Account {
             | AccountHome::Managed { path, .. }
             | AccountHome::Linked { path, .. } => Some(path.clone()),
             AccountHome::System => {
-                if self.provider == Provider::Muse {
-                    return muse_config(environment);
-                }
-                if self.provider == Provider::OpenCode {
-                    return opencode_data(environment);
+                if let Some(only) = only_home(self.provider) {
+                    return only(environment);
                 }
                 if let Some(variable) = home_variable(self.provider)
                     && let Some(explicit) = environment(variable).filter(|value| !value.is_empty())
@@ -955,7 +981,9 @@ impl Account {
                     Provider::Codex => ".codex",
                     // Its sign-in, beside every Gemini CLI's.
                     Provider::Antigravity => ".gemini",
-                    Provider::Omp | Provider::Muse | Provider::OpenCode => return None,
+                    Provider::Omp | Provider::Muse | Provider::OpenCode | Provider::Vibe => {
+                        return None;
+                    }
                 };
                 Some(Path::new(&home).join(directory))
             }

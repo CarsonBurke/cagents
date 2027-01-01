@@ -239,7 +239,7 @@ fn the_format_stays_as_it_is() {
     });
     assert_eq!(
         providers,
-        ["omp", "claude", "codex", "agy", "muse", "opencode"]
+        ["omp", "claude", "codex", "agy", "muse", "opencode", "vibe"]
     );
 }
 

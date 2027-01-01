@@ -1677,6 +1677,107 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     );
 }
 
+/// A device whose cagents predates a provider can't run it whatever is
+/// installed there, so its window names the cagents, in Accounts and in a
+/// chat's notice, and offers no installation that wouldn't help.
+#[test]
+fn a_provider_a_devices_cagents_predates_asks_for_a_newer_cagents() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_PREDATES_PROVIDER";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_provider_a_devices_cagents_predates_asks_for_a_newer_cagents"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use crate::new_agents::{Standing, Unavailable};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"laptop","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only: no SSH is started.
+    crate::device::select(Some("laptop")).unwrap();
+    let read = |app: &mut Cagents, installed| {
+        let generation = app.account_ui.discovery_generation;
+        drop(app.update(Message::AccountUi(Action::RemoteLoaded(
+            generation,
+            Ok(Box::new(
+                crate::app::account_ui::app_tests::accounts_snapshot(
+                    Registry::default(),
+                    installed,
+                ),
+            )),
+        ))));
+    };
+    let mut listed: std::collections::BTreeMap<_, _> = Provider::ALL
+        .into_iter()
+        .map(|provider| (provider, true))
+        .collect();
+    listed.remove(&Provider::Vibe);
+    read(&mut app, listed.clone());
+    assert_eq!(
+        app.account_ui.standing(Provider::Vibe),
+        Standing::Unavailable(Unavailable::Unsupported)
+    );
+    assert_eq!(
+        app.account_ui.provider_settings_status(Provider::Vibe),
+        "Mistral Vibe needs a newer cagents on laptop"
+    );
+    assert_eq!(
+        app.missing_provider_note(Provider::Vibe, true, false),
+        "Mistral Vibe needs a newer cagents on laptop. Update cagents there, or choose another model."
+    );
+    let texts = rendered_texts(group(&app, Provider::Vibe, &layout(1_100.0), None), 1_100.0);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("needs a newer cagents on laptop")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Install")),
+        "{texts:?}"
+    );
+
+    // Updated, it says whether the CLI is there like any other.
+    listed.insert(Provider::Vibe, false);
+    read(&mut app, listed);
+    assert_eq!(
+        app.account_ui.standing(Provider::Vibe),
+        Standing::Unavailable(Unavailable::NotInstalled)
+    );
+    let texts = rendered_texts(group(&app, Provider::Vibe, &layout(1_100.0), None), 1_100.0);
+    assert!(
+        texts.iter().any(|text| text.starts_with("Install")),
+        "{texts:?}"
+    );
+}
+
 /// A window with a linked Codex home, whose menu can offer to forget it,
 /// and the directory holding the home.
 pub(in crate::app) fn linked_home(app: &mut Cagents) -> (AccountId, tempfile::TempDir) {
@@ -2106,6 +2207,31 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
             );
         }
     }
+}
+
+/// What the status bar's accounts list says new chats start on, by its
+/// control, which is named for the agent after the label drawn beside it.
+fn new_chats_start_on(app: &Cagents) -> Option<String> {
+    use iced::advanced::mouse;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let ui = UserInterface::build(
+        app.account_popover_content(),
+        iced::Size::new(420.0, 900.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    tree.root()
+        .iter()
+        .chain(tree.children())
+        .map(|node| node.node())
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.starts_with("New chats start on, "))
+        })
+        .and_then(|node| node.value().map(str::to_owned))
 }
 
 /// What `element`, laid out in `size`, names for a screen reader: each
@@ -2898,10 +3024,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list puts "Auto" on the provider heading and uses
+    // The status bar's list says "Auto" beneath the accounts and uses
     // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Auto".to_owned()), "{list:?}");
+    assert_eq!(new_chats_start_on(&app).as_deref(), Some("Auto"));
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
     assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
@@ -2978,9 +3104,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         ),
         (false, None)
     );
-    let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
-    assert!(!list.contains(&"Auto".to_owned()), "{list:?}");
+    let chosen = app
+        .account_ui
+        .short_name(app.account_ui.account(&first).unwrap());
+    assert_eq!(new_chats_start_on(&app), Some(chosen));
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
         !chosen.iter().any(|(label, _, _)| *label == use_it),
@@ -3138,23 +3265,28 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         let starts = app.starts_new_work(provider).unwrap();
         [&default, &other].map(|id| choice_of(&starts, app.account_ui.account(id).unwrap()))
     };
-    let tags = |app: &Cagents| {
-        let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "New chats", "Auto"]
-            .into_iter()
-            .filter(|tag| texts.iter().any(|text| text == tag))
-            .collect::<Vec<_>>()
+    // The list names the reader's choice throughout, and says where new
+    // chats start while it can't take them.
+    let instead = |app: &Cagents| {
+        assert_eq!(
+            new_chats_start_on(app),
+            Some(
+                app.account_ui
+                    .short_name(app.account_ui.account(&default).unwrap())
+            )
+        );
+        rendered_texts(app.account_popover_content(), 420.0)
+            .iter()
+            .any(|text| text.contains(" is out, so they start on "))
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    // Only the single account new chats actually start on carries "New chats"
-    // in the list; the out default's explanation lives in its details.
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(instead(&app));
     let default_details = rendered_texts(
         widget::column::with_children(
             app.account_popover_details(app.account_ui.account(&default).unwrap()),
@@ -3202,7 +3334,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 }
 
 /// A new chat's composer says why it starts on another account than the

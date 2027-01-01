@@ -637,7 +637,7 @@ pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
         SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
         SelectionRow::Channel(id) => Some(format!("channel:{id}")),
         SelectionRow::Project(id) => Some(format!("folder:{id}")),
-        SelectionRow::Card(_) => None,
+        SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
     }
 }
 
@@ -710,7 +710,7 @@ impl RecentKey {
                 SelectionRow::Worktree(_, id) => Some(Self::Worktree(id)),
                 SelectionRow::Channel(id) => Some(Self::Channel(id)),
                 SelectionRow::Project(id) => Some(Self::Folder(id)),
-                SelectionRow::Card(_) => None,
+                SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
@@ -2871,11 +2871,11 @@ impl Cagents {
             )
         }));
         for project in &self.sidebar_model.projects {
-            if project.kind == ProjectKind::Folder {
+            if let Some(page) = Activation::project_heading(project).filter(Activation::navigates) {
                 entries.push((
                     format!("Open project: {}", project.name),
                     String::new().into(),
-                    open(Current::Project(project)),
+                    Message::Sidebar(SidebarAction::ActivateRow(page)),
                 ));
             }
             if project.lists_pull_requests() {
@@ -3103,12 +3103,9 @@ impl Cagents {
             .focused()
             .and_then(|card| self.cards.get(&card));
         match runtime {
-            Some(
-                CardRuntime::Settings
-                | CardRuntime::Work
-                | CardRuntime::Chat(_)
-                | CardRuntime::Terminal(_),
-            ) => true,
+            // A project's page takes the settings' place without their search.
+            Some(CardRuntime::Settings) => self.project_page.project().is_none(),
+            Some(CardRuntime::Work | CardRuntime::Chat(_) | CardRuntime::Terminal(_)) => true,
             #[cfg(target_os = "linux")]
             Some(CardRuntime::Browser(_)) => true,
             _ => false,
@@ -3747,8 +3744,7 @@ impl Cagents {
         let scope = self.active_workspace_destination();
         let (card, saved_scope) = self.recently_closed[index].clone();
         if self.workspace_write_held() && card.kind.is_utility() {
-            self.recently_closed.remove(index);
-            return self.open_utility_card(card.kind);
+            return self.reopen_utility_pane(index);
         }
         // Asked for from another folder than it was closed in, as from the
         // notice of its close, a chat goes back to its own.
@@ -3787,8 +3783,7 @@ impl Cagents {
                 .unwrap_or_else(Task::none);
         }
         if card.kind.is_utility() {
-            self.recently_closed.remove(index);
-            return self.open_utility_card(card.kind);
+            return self.reopen_utility_pane(index);
         }
         // Close retires the old card's filing. The matching saved
         // destination identifies the workspace being reopened in;
@@ -3832,6 +3827,15 @@ impl Cagents {
         Task::batch([scope, reopened, abandoned])
     }
 
+    /// Brings back what the utility pane closed at `index` showed.
+    fn reopen_utility_pane(&mut self, index: usize) -> Task<Message> {
+        let (card, _) = self.recently_closed.remove(index);
+        match self.closed_page(card.id) {
+            Some(project) => self.open_project_page(project),
+            None => self.open_utility_card(card.kind),
+        }
+    }
+
     fn closed_pane_reopen_admitted(&self, id: CardId) -> bool {
         if !self.workspace_write_held() {
             return true;
@@ -3854,7 +3858,10 @@ impl Cagents {
         let recent = self
             .recently_closed
             .iter()
-            .rposition(|(_, destination)| self.reopens_from_anywhere(*destination));
+            .rposition(|(card, destination)| {
+                // A project's page goes to its project.
+                self.closed_page(card.id).is_some() || self.reopens_from_anywhere(*destination)
+            });
         self.last_put_away(recent)
             .or_else(|| recent.map(|at| self.returned_reopen_origin(&self.recently_closed[at].0)))
             .or_else(|| self.latest_kept_chat_here())

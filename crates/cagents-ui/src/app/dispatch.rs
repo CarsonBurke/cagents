@@ -642,14 +642,7 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
-                    }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
-                    }
-                    // The person closed the desktop's chooser: nothing to report.
-                    Ok(file_manager::Opened::Dismissed) => {}
+                    Ok(opened) => self.note_system_open(opened, None),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
@@ -662,32 +655,21 @@ impl Cagents {
             }
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
-                self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "Opened in your system browser because the integrated browser wasn't available",
-                        )
-                        .with_details(reason.to_string())
+                match result {
+                    // The page opened, as from any other link, so nothing is
+                    // wrong to warn of: why it isn't in a pane is in the
+                    // notice's details.
+                    Ok(opened) => self.note_system_open(opened, Some(reason.to_string())),
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::error(
+                                Raised::Asked,
+                                "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
+                            )
+                            .with_details(format!("{reason}\n{error}")),
+                        );
                     }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
-                            .with_details(reason.to_string())
-                    }
-                    // The chooser the person closed came from the fallback,
-                    // so the notice still says why it appeared, without
-                    // claiming the page opened.
-                    Ok(file_manager::Opened::Dismissed) => TransientNotice::warning(
-                        Raised::Asked,
-                        "The integrated browser wasn't available, so the page was offered to your system browser",
-                    )
-                    .with_details(reason.to_string()),
-                    Err(error) => TransientNotice::error(
-                        Raised::Asked,
-                        "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
-                    )
-                    .with_details(format!("{reason}\n{error}")),
-                });
+                }
                 Task::none()
             }
             Message::FileRevealed(result) => {
@@ -3270,6 +3252,7 @@ impl Cagents {
             }
             Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
+                self.leave_project_page();
                 self.forget_project_trust_answers();
                 self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
@@ -3304,6 +3287,7 @@ impl Cagents {
                 self.apply_setting_input(field, value)
             }
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
+            Message::ProjectPage(action) => self.update_project_page(action),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
             Message::SettingsDraftChanged { field, value } => {
@@ -4208,6 +4192,29 @@ impl Cagents {
         Task::batch([settled, task])
     }
 
+    /// Says what the system did with a page it was handed, with any `details`
+    /// of why it was.
+    pub(super) fn note_system_open(
+        &mut self,
+        opened: file_manager::Opened,
+        details: Option<String>,
+    ) {
+        let notice = match opened {
+            file_manager::Opened::WithApplication => {
+                TransientNotice::success(Raised::Asked, "Opened in the system browser")
+            }
+            file_manager::Opened::ShownInFolder(held) => {
+                TransientNotice::warning(Raised::Asked, held.notice("This file"))
+            }
+            // The person closed the desktop's chooser: nothing to report.
+            file_manager::Opened::Dismissed => return,
+        };
+        self.status = Some(match details {
+            Some(details) => notice.with_details(details),
+            None => notice,
+        });
+    }
+
     pub(super) fn owe_projection(&mut self, owed: OwedProjection) {
         self.owed_projection = Some(match self.owed_projection.take() {
             Some(earlier) => earlier.merge(owed),
@@ -4475,6 +4482,7 @@ impl Cagents {
         let installs = projection_stage!("installs", self.sync_installs());
         let bot_place = projection_stage!("bot_place", self.sync_bot_place());
         let start_page = projection_stage!("start_page", self.sync_start_page());
+        let project_page = projection_stage!("project_page", self.sync_project_page());
         let device_trust =
             projection_stage!("device_project_trust", self.sync_device_project_trust());
         let device_worktree_cleanup = projection_stage!(
@@ -4508,6 +4516,7 @@ impl Cagents {
             form_models,
             installs,
             bot_place,
+            project_page,
             start_page,
             device_trust,
             takeover_reveal,

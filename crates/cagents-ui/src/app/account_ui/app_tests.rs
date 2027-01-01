@@ -8417,7 +8417,7 @@ fn a_change_to_a_devices_accounts_is_made_to_those_it_has_now() {
     assert_eq!(updates.get(), 3);
 }
 
-fn accounts_snapshot(
+pub(super) fn accounts_snapshot(
     registry: Registry,
     installed: BTreeMap<Provider, bool>,
 ) -> crate::device_service::AccountSnapshot {
@@ -9375,6 +9375,7 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
         let state = &app.account_ui;
         state
             .copy_targets(state.account(&source).unwrap())
+            .into_iter()
             .map(|account| account.id.clone())
             .collect()
     };

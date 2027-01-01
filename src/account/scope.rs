@@ -94,16 +94,10 @@ impl LaunchAccountScope {
                     cwd.join(home).join(".gemini")
                 }
             }
-        } else if provider == Provider::Muse {
-            super::muse_config(&|name| environment(name).and_then(|value| value.into_string().ok()))
+        } else if let Some(only) = super::only_home(provider) {
+            only(&|name| environment(name).and_then(|value| value.into_string().ok()))
                 .map(|path| cwd.join(path))
                 .ok_or("The provider launch has no effective credential home")?
-        } else if provider == Provider::OpenCode {
-            super::opencode_data(&|name| {
-                environment(name).and_then(|value| value.into_string().ok())
-            })
-            .map(|path| cwd.join(path))
-            .ok_or("The provider launch has no effective credential home")?
         } else {
             let variable = super::home_variable(provider)
                 .ok_or("This provider has no attested credential-directory scope")?;

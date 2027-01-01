@@ -405,6 +405,7 @@ pub enum Action {
     /// a neighbour can deliver the neighbour's entry first.
     UnhoverTab(CardId),
     RenameChannel(crate::model::ChannelId),
+    RenameProject(crate::model::ProjectId),
     Rename(CardId),
     RenameChanged(String),
     RenameSubmit,
@@ -413,6 +414,9 @@ pub enum Action {
     /// registry's edge renames the pane or channel, so only a refusal says
     /// anything.
     AgentNameRemoved(Result<(), super::request_failure::Failure>),
+    /// The daemon answered a rename of a project, whose name the registry's
+    /// edge changes too.
+    ProjectRenamed(Result<(), super::request_failure::Failure>),
     CloseOthers(CardId),
     CloseToRight(CardId),
     Clone(CardId),
@@ -447,6 +451,7 @@ pub enum Action {
 enum RenameTarget {
     Pane(CardId),
     Channel(crate::model::ChannelId),
+    Project(crate::model::ProjectId),
 }
 
 /// What submitting a rename's draft does.
@@ -724,10 +729,6 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
 
-/// Window width below which the title bar's right-hand workflow tools fold
-/// into a single `···` menu so narrow windows keep readable tabs.
-const NARROW_TITLEBAR_WIDTH: f32 = 1000.0;
-
 const TITLEBAR_OVERFLOW_CONTROL_ID: &str = "chrome.overflow.control";
 
 /// Narrowest tab width that still shows a close control on hover for an
@@ -952,9 +953,9 @@ impl Cagents {
         Task::none()
     }
 
-    /// Closes the narrow-window overflow popover once the workspace widens past
-    /// [`NARROW_TITLEBAR_WIDTH`] and its opener button unmounts, so keyboard
-    /// focus is never stranded inside an unanchored popup.
+    /// Closes the overflow popover once the title bar has room for its tools
+    /// again and the popover's button goes, so keyboard focus is never
+    /// stranded inside an unanchored popup.
     pub(super) fn reconcile_overflow_popup(&mut self) -> Task<Message> {
         if self.chrome_ui.popup != Some(Popup::TitleBarOverflow) || self.titlebar_overflow_folded()
         {
@@ -1146,6 +1147,19 @@ impl Cagents {
                 return Some(row);
             }
         }
+        // A bot's panes are behind its row, which is the project's if it works
+        // in one.
+        if let Some(id) = self.card_bot_place(card)
+            && let Some(project) = self
+                .sidebar_model
+                .bots
+                .iter()
+                .find(|bot| bot.id == id)
+                .and_then(|bot| bot.project)
+        {
+            self.sidebar_state.reveal_project(project);
+            return Some(sidebar::SelectionRow::Bot(id));
+        }
         let destination = self.active_workspace_destination()?;
         let (project, row) = self.sidebar_model.projects.iter().find_map(|project| {
             let row = match destination {
@@ -1271,6 +1285,13 @@ impl Cagents {
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
                 self.enter_rename()
             }
+            Action::RenameProject(id) => {
+                let Some(project) = self.sidebar_model.project(id) else {
+                    return Task::none();
+                };
+                self.chrome_ui.rename = Some((RenameTarget::Project(id), project.name.clone()));
+                self.enter_rename()
+            }
             Action::Rename(id) => {
                 let Some(card) = self.card_state(id) else {
                     return Task::none();
@@ -1297,6 +1318,15 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::ProjectRenamed(result) => {
+                if let Err(failure) = result {
+                    self.status = Some(
+                        TransientNotice::error(Raised::Asked, "Couldn't rename the project.")
+                            .with_details(failure.cause()),
+                    );
+                }
+                Task::none()
+            }
             Action::RenameSubmit => {
                 if self.chrome_ui.rename.is_some() && self.refuse_workspace_write() {
                     return Task::none();
@@ -1317,9 +1347,16 @@ impl Cagents {
                         target if self.agent_name(target).is_some() => {
                             self.remove_agent_name(target)
                         }
+                        RenameTarget::Project(id) => match self.project_folder_name(id) {
+                            Some(folder) => self.rename_project(id, folder),
+                            None => Task::none(),
+                        },
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
+                if let RenameTarget::Project(id) = target {
+                    return self.rename_project(id, title);
+                }
                 // Submitting the agent's name as the field opened with it
                 // makes it the person's, which no agent then changes.
                 let restore = self.dismiss_rename();
@@ -1341,6 +1378,7 @@ impl Cagents {
                         self.persist();
                         return restore;
                     }
+                    RenameTarget::Project(_) => unreachable!("asked of the daemon above"),
                 };
                 // The card keeps its own title, which clearing the name shows.
                 self.chrome_ui.user_titles.insert(id, title.clone());
@@ -2413,8 +2451,7 @@ impl Cagents {
         // fill runs to the window edge and the controls stay out of the
         // resize border.
         let inset = if window_controls {
-            self.trailing_edge_inset()
-                .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
+            self.header_trailing_inset()
         } else {
             0.0
         };
@@ -2438,7 +2475,31 @@ impl Cagents {
         .into()
     }
 
+    /// What the header holding the window controls leaves free at its end:
+    /// the resize border, or the window controls drawn over it.
+    fn header_trailing_inset(&self) -> f32 {
+        self.trailing_edge_inset()
+            .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
+    }
+
     fn workspace_base_header_width(&self) -> f32 {
+        // Same predicate `workflow_header` mounts the notice control behind.
+        let notice = if self.has_chrome_notices() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            0.0
+        };
+        let tools = if self.titlebar_overflow_folded() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            self.workflow_tools_width()
+        };
+        self.fixed_header_width() + notice + tools
+    }
+
+    /// The width of what the header always shows beside its tabs: the window
+    /// controls, the update control and the padding around them.
+    fn fixed_header_width(&self) -> f32 {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
@@ -2455,17 +2516,11 @@ impl Cagents {
                 0.0
             }
             + 12.0;
-        let update = self.update_control_width();
-        // Same predicate `workflow_header` mounts the notice control behind.
-        let notice = if self.has_chrome_notices() {
-            design::PRIMARY_CONTROL_SIZE + 2.0
-        } else {
-            0.0
-        };
-        if self.titlebar_overflow_folded() {
-            let overflow = design::PRIMARY_CONTROL_SIZE + 2.0;
-            return controls + update + notice + overflow + 16.0;
-        }
+        controls + self.update_control_width() + 16.0
+    }
+
+    /// The width of the workflow tools while the header shows each of them.
+    fn workflow_tools_width(&self) -> f32 {
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
@@ -2492,7 +2547,7 @@ impl Cagents {
         } else {
             0.0
         };
-        controls + update + notice + commands + candidates + inspectors + slots + 16.0
+        commands + candidates + inspectors + slots
     }
 
     fn workspace_header_width(&self) -> f32 {
@@ -2588,7 +2643,7 @@ impl Cagents {
             self.workspace.viewport_width()
                 - self.workspace_header_width()
                 - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+                - self.header_trailing_inset()
         })
     }
 
@@ -2732,16 +2787,27 @@ impl Cagents {
             .into()
     }
 
-    /// Whether the workspace header is narrow enough (`< 1000 px`) to fold the
-    /// title bar's right-hand workflow tools into a single `···` overflow menu.
+    /// Whether the title bar's workflow tools fold into a single `···` menu:
+    /// only where too little room is left beside them to read two tabs. How
+    /// many tabs are open doesn't matter, since the strip scrolls, so the
+    /// tools stay put as tabs come and go.
     pub(super) fn titlebar_overflow_folded(&self) -> bool {
+        const READABLE_TABS: usize = 2;
         let width = self.workspace.viewport_width();
-        width > 0.0 && width < NARROW_TITLEBAR_WIDTH
+        // The notice control's room is always kept, so a notice that comes
+        // or goes never folds the tools or brings them back.
+        let notice = design::PRIMARY_CONTROL_SIZE + 2.0;
+        let strip = width
+            - self.fixed_header_width()
+            - notice
+            - self.workflow_tools_width()
+            - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+            - self.header_trailing_inset();
+        width > 0.0 && strip < crate::tab_strip::narrowest_strip(READABLE_TABS)
     }
 
-    /// Single `···` button that holds the folded title-bar tools on narrow
-    /// windows, preserving mouse, keyboard, and screen-reader access to every
-    /// action.
+    /// Single `···` button that holds the folded title-bar tools, preserving
+    /// mouse, keyboard, and screen-reader access to every action.
     fn titlebar_overflow_control(&self) -> Element<'_, Message> {
         let reviews = self.review_requests_waiting();
         let name: Cow<'static, str> = match reviews {
@@ -2926,9 +2992,9 @@ impl Cagents {
 
     /// The header's controls beside the window controls: the workspace
     /// controls (separated from global tools by a crisp hairline), the pane
-    /// tools and notices, then the update control right of them. Below
-    /// [`NARROW_TITLEBAR_WIDTH`] the workflow tools fold into a single `···`
-    /// button so narrow windows keep readable tabs.
+    /// tools and notices, then the update control right of them. Where
+    /// they would leave the tabs too little room, the workflow tools fold into
+    /// a single `···` button (see [`Self::titlebar_overflow_folded`]).
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.titlebar_overflow_folded() {
@@ -2967,6 +3033,8 @@ impl Cagents {
         match target {
             RenameTarget::Pane(id) => self.chrome_ui.agent_names.get(&id),
             RenameTarget::Channel(id) => self.channel_ui.agent_names.get(&id),
+            // No agent names a project.
+            RenameTarget::Project(_) => None,
         }
         .map(String::as_str)
     }
@@ -2976,7 +3044,7 @@ impl Cagents {
     fn rename_draft(&self, target: RenameTarget, draft: &str) -> RenameDraft {
         // The daemon stores a channel's name shortened, as the agent's was.
         let name = match target {
-            RenameTarget::Pane(_) => normalize_card_name(draft),
+            RenameTarget::Pane(_) | RenameTarget::Project(_) => normalize_card_name(draft),
             RenameTarget::Channel(_) => crate::workspace_model::channel_title(draft),
         };
         let Some(name) = name else {
@@ -2985,6 +3053,7 @@ impl Cagents {
         let given = match target {
             RenameTarget::Pane(id) => self.chrome_ui.user_titles.contains_key(&id),
             RenameTarget::Channel(id) => self.channel_has_given_name(id),
+            RenameTarget::Project(id) => self.project_folder_name(id).is_some(),
         };
         if !given && self.agent_name(target) == Some(name.as_str()) {
             RenameDraft::AgentsName
@@ -3003,6 +3072,7 @@ impl Cagents {
         let target = match target {
             RenameTarget::Pane(id) => RemoveAgentName::Pane(id),
             RenameTarget::Channel(id) => RemoveAgentName::Channel(id),
+            RenameTarget::Project(_) => return restore,
         };
         let context = transport::Context::capture();
         let removal = cosmic::task::future(async move {
@@ -3032,6 +3102,58 @@ impl Cagents {
             Message::ChromeUi(Action::AgentNameRemoved(result))
         });
         Task::batch([restore, removal])
+    }
+
+    /// The name of the project's folder, where the project is called something
+    /// else.
+    fn project_folder_name(&self, id: crate::model::ProjectId) -> Option<String> {
+        let project = self.sidebar_model.project(id)?;
+        let folder = crate::workspace_model::repository_display_name(
+            &project.repository,
+            project.primary.as_deref(),
+        );
+        (folder != project.name).then_some(folder)
+    }
+
+    /// Asks the daemon, as the person, to name project `id`. Every window, this
+    /// one too, then shows the name as the registry's edge arrives.
+    fn rename_project(&mut self, id: crate::model::ProjectId, name: String) -> Task<Message> {
+        use super::{
+            request_failure::{Activity, Failure},
+            work_ui::transport,
+        };
+        let restore = self.dismiss_rename();
+        let Some(project) = self.sidebar_model.project(id) else {
+            return restore;
+        };
+        if project.name == name {
+            return restore;
+        }
+        let request = crate::terminal_ipc::named::RenameProject {
+            repository: project.repository.clone(),
+            name,
+        };
+        let context = transport::Context::capture();
+        let rename = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let activity = Activity::RenameProject;
+                let scoped = context.is_scoped();
+                let mut client =
+                    context.connect_for(false, transport::Purpose::Mutation, activity)?;
+                match client.rename_project(request) {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err(crate::device_service::selected_outdated(
+                        "can't rename projects",
+                    )
+                    .into()),
+                    Err(error) => Err(Failure::control(error, activity, scoped)),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(Failure::of(Activity::RenameProject, error)));
+            Message::ChromeUi(Action::ProjectRenamed(result))
+        });
+        Task::batch([restore, rename])
     }
 
     /// Gives channel `id` back the name its conversation gives it, which an
@@ -3256,6 +3378,32 @@ impl Cagents {
         )
     }
 
+    fn project_rename_copy(
+        &self,
+        id: crate::model::ProjectId,
+        draft: RenameDraft,
+    ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
+        let folder = self.project_folder_name(id);
+        let (caption, submit) = match draft {
+            RenameDraft::Blank => (
+                "The project takes its folder's name.",
+                folder.is_some().then_some("Use folder's name"),
+            ),
+            RenameDraft::AgentsName | RenameDraft::Named => {
+                ("The folder itself keeps its name.", Some("Rename"))
+            }
+        };
+        let placeholder = folder.map_or_else(
+            || {
+                (self.sidebar_model.project(id)).map_or("Project name".into(), |project| {
+                    project.name.as_str().into()
+                })
+            },
+            Cow::Owned,
+        );
+        (placeholder, caption, submit)
+    }
+
     pub(super) fn pane_rename_surface(&self) -> Option<Element<'_, Message>> {
         let (target, draft) = self.chrome_ui.rename.as_ref()?;
         let kind = self.rename_draft(*target, draft);
@@ -3264,6 +3412,7 @@ impl Cagents {
         let (placeholder, caption, submit) = match target {
             RenameTarget::Pane(id) => self.pane_rename_copy(*id, kind),
             RenameTarget::Channel(id) => self.channel_rename_copy(*id, kind),
+            RenameTarget::Project(id) => self.project_rename_copy(*id, kind),
         };
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
@@ -3276,6 +3425,7 @@ impl Cagents {
                     design::heading(match target {
                         RenameTarget::Pane(_) => "Rename pane",
                         RenameTarget::Channel(_) => "Rename channel",
+                        RenameTarget::Project(_) => "Rename project",
                     })
                     .into(),
                     crate::ui_controls::field::text(placeholder, draft)

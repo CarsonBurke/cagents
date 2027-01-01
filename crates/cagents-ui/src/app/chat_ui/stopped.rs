@@ -53,6 +53,7 @@ pub(in crate::app::chat_ui) fn install_provider_label(provider: Provider) -> &'s
         Provider::Antigravity => "Install Antigravity",
         Provider::Muse => "Install Muse",
         Provider::OpenCode => "Install OpenCode",
+        Provider::Vibe => "Install Mistral Vibe",
     }
 }
 
