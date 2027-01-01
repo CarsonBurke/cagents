@@ -323,7 +323,11 @@ enum EntryIdentity {
     NextFailed,
     MarkAllRead,
     NewWorktree(ProjectId),
+    RenameChannel(crate::model::ChannelId),
+    DeleteChannel(crate::model::ChannelId),
     NewBrowser,
+    #[cfg(target_os = "linux")]
+    ImportBrowserLogins,
     CopyPath(CardId),
     CloseOtherPanes(CardId),
     ForkChat(CardId),
@@ -365,7 +369,13 @@ impl EntryIdentity {
             Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }) => {
                 Self::NewWorktree(*project_id)
             }
+            Message::Sidebar(SidebarAction::RenameChannel(id)) => Self::RenameChannel(*id),
+            Message::Sidebar(SidebarAction::DeleteChannel { channel_id }) => {
+                Self::DeleteChannel(*channel_id)
+            }
             Message::NewBrowser => Self::NewBrowser,
+            #[cfg(target_os = "linux")]
+            Message::BrowserImport(browser_import_ui::Action::Open) => Self::ImportBrowserLogins,
             Message::ChromeUi(chrome_ui::Action::CopyPath(card)) => Self::CopyPath(*card),
             Message::ChromeUi(chrome_ui::Action::CloseOthers(card)) => Self::CloseOtherPanes(*card),
             Message::ChatUi(chat_ui::Action::BranchPicker(target, true)) => {
@@ -417,7 +427,20 @@ impl EntryIdentity {
                 Self::NewWorktree(expected),
                 Message::Sidebar(SidebarAction::NewWorktree { project_id, .. }),
             ) => expected == project_id,
+            (
+                Self::RenameChannel(expected),
+                Message::Sidebar(SidebarAction::RenameChannel(actual)),
+            ) => expected == actual,
+            (
+                Self::DeleteChannel(expected),
+                Message::Sidebar(SidebarAction::DeleteChannel { channel_id }),
+            ) => expected == channel_id,
             (Self::NewBrowser, Message::NewBrowser) => true,
+            #[cfg(target_os = "linux")]
+            (
+                Self::ImportBrowserLogins,
+                Message::BrowserImport(browser_import_ui::Action::Open),
+            ) => true,
             (Self::CopyPath(expected), Message::ChromeUi(chrome_ui::Action::CopyPath(actual)))
             | (
                 Self::CloseOtherPanes(expected),
@@ -629,7 +652,10 @@ enum RecentKey {
     NextFailed,
     MarkAllRead,
     NewWorktree,
+    RenameChannel,
     NewBrowser,
+    #[cfg(target_os = "linux")]
+    ImportBrowserLogins,
     CopyPath,
     CloseOtherPanes,
     ForkChat,
@@ -658,7 +684,10 @@ impl RecentKey {
             Self::NextFailed => "command:next_failed".into(),
             Self::MarkAllRead => "command:mark_all_read".into(),
             Self::NewWorktree => "command:new_worktree".into(),
+            Self::RenameChannel => "command:rename_channel".into(),
             Self::NewBrowser => "command:new_browser".into(),
+            #[cfg(target_os = "linux")]
+            Self::ImportBrowserLogins => "command:import_browser_logins".into(),
             Self::CopyPath => "command:copy_path".into(),
             Self::CloseOtherPanes => "command:close_other_panes".into(),
             Self::ForkChat => "command:fork_chat".into(),
@@ -687,7 +716,12 @@ impl RecentKey {
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),
             Message::Sidebar(SidebarAction::MarkAllRead) => Some(Self::MarkAllRead),
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Some(Self::NewWorktree),
+            Message::Sidebar(SidebarAction::RenameChannel(_)) => Some(Self::RenameChannel),
             Message::NewBrowser => Some(Self::NewBrowser),
+            #[cfg(target_os = "linux")]
+            Message::BrowserImport(browser_import_ui::Action::Open) => {
+                Some(Self::ImportBrowserLogins)
+            }
             Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Some(Self::CopyPath),
             Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Some(Self::CloseOtherPanes),
             Message::ChatUi(chat_ui::Action::BranchPicker(_, true)) => Some(Self::ForkChat),
@@ -717,7 +751,10 @@ impl RecentKey {
                 "next_failed" => Some(Self::NextFailed),
                 "mark_all_read" => Some(Self::MarkAllRead),
                 "new_worktree" => Some(Self::NewWorktree),
+                "rename_channel" => Some(Self::RenameChannel),
                 "new_browser" => Some(Self::NewBrowser),
+                #[cfg(target_os = "linux")]
+                "import_browser_logins" => Some(Self::ImportBrowserLogins),
                 "copy_path" => Some(Self::CopyPath),
                 "close_other_panes" => Some(Self::CloseOtherPanes),
                 "fork_chat" => Some(Self::ForkChat),
@@ -2705,11 +2742,36 @@ impl Cagents {
                 }),
             ));
         }
+        if let Some((channel_id, channel_title)) = self.active_palette_channel() {
+            entries.push((
+                "Rename channel".into(),
+                channel_title.clone().into(),
+                Message::Sidebar(SidebarAction::RenameChannel(channel_id)),
+            ));
+            entries.push((
+                "Delete channel".into(),
+                channel_title.into(),
+                Message::Sidebar(SidebarAction::DeleteChannel { channel_id }),
+            ));
+        }
         entries.push((
-            start_ui::NEW_BROWSER.into(),
+            if self.browser_is_external_only() {
+                "Open in system browser"
+            } else {
+                start_ui::NEW_BROWSER
+            }
+            .into(),
             String::new().into(),
             Message::NewBrowser,
         ));
+        #[cfg(target_os = "linux")]
+        if !self.browser_is_external_only() {
+            entries.push((
+                "Import browser logins".into(),
+                "Copy cookies from other browsers".into(),
+                Message::BrowserImport(browser_import_ui::Action::Open),
+            ));
+        }
         if let Some(card) = self.workspace.focused() {
             entries.extend(self.pane_menu_palette_entries(card));
         }
@@ -2847,6 +2909,29 @@ impl Cagents {
             }
         }
         entries
+    }
+
+    /// The channel currently shown in the workspace, when the palette may
+    /// rename or delete it.
+    fn active_palette_channel(&self) -> Option<(crate::model::ChannelId, String)> {
+        if self.slots_shown() {
+            return None;
+        }
+        let id = self.durable.active_channel?;
+        if self.channel_ui.is_deleting(id) || self.channel_elsewhere(id) {
+            return None;
+        }
+        let channel = self
+            .durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)?;
+        let title = channel_ui::channel_display_title(
+            channel,
+            self.sidebar_model.project(channel.project_id),
+        )
+        .into_owned();
+        Some((id, title))
     }
 
     /// What the tab menu of `card`, the pane in front, offers that no
@@ -3505,7 +3590,11 @@ impl Cagents {
             Message::Sidebar(SidebarAction::NextFailed) => Icon::Warning,
             Message::Sidebar(SidebarAction::MarkAllRead) => Icon::Check,
             Message::Sidebar(SidebarAction::NewWorktree { .. }) => Icon::WorktreeAdd,
+            Message::Sidebar(SidebarAction::RenameChannel(_)) => Icon::Rename,
+            Message::Sidebar(SidebarAction::DeleteChannel { .. }) => Icon::Delete,
             Message::NewBrowser => Icon::Browser,
+            #[cfg(target_os = "linux")]
+            Message::BrowserImport(browser_import_ui::Action::Open) => Icon::Import,
             Message::ChromeUi(chrome_ui::Action::CopyPath(_)) => Icon::CopyPath,
             Message::ChromeUi(chrome_ui::Action::CloseOthers(_)) => Icon::Close,
             Message::ChatUi(chat_ui::Action::BranchPicker(..)) => Icon::Branch,

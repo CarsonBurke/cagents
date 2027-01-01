@@ -93,17 +93,20 @@ impl PortablePermission {
     pub fn resolve(self, provider: Provider) -> Result<&'static str, String> {
         match (self, provider) {
             (Self::ReadOnly, Provider::Claude) => Ok(READ_ONLY),
-            (Self::ReadOnly, Provider::Antigravity | Provider::OpenCode) => Ok("plan"),
+            (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
             (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
             (Self::ReadOnly, Provider::Muse) => Ok(crate::agent::muse::READ_ONLY),
-            (Self::ReadOnly, Provider::Omp) => Err(format!(
+            (Self::ReadOnly, Provider::Omp | Provider::OpenCode) => Err(format!(
                 "{} has no read-only permission mode; choose {}",
                 provider.label(),
                 provider.permission_mode_choices()
             )),
-            (Self::Ask, Provider::Claude | Provider::Antigravity | Provider::OpenCode) => {
-                Ok("default")
-            }
+            (Self::Ask, Provider::Claude | Provider::Antigravity) => Ok("default"),
+            (Self::Ask, Provider::OpenCode) => Err(format!(
+                "{} has no permission mode that always asks; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
             (Self::Ask, Provider::Codex) => Ok("untrusted/workspace-write"),
             (Self::Ask, Provider::Muse) => Ok("manual"),
             (Self::Ask, Provider::Omp) => Ok("always-ask"),
@@ -436,9 +439,12 @@ impl Mode {
     /// more than that tier says. Oh My Pi's `write` approves a write to any
     /// path, outside the workspace too, and every MCP tool, which can come
     /// to as much as running commands, so only a session where nothing asks
-    /// gives it.
-    fn reach(self) -> Tier {
+    /// gives it. Nor does any mode of OpenCode's: unless its own settings say
+    /// otherwise, `build` edits and runs commands without asking, and `plan`
+    /// withholds only the tools that edit, and still runs any command.
+    fn reach(self, provider: Provider) -> Tier {
         match self {
+            _ if provider == Provider::OpenCode => Tier::Full,
             Self::Omp(Omp::Write) => Tier::Full,
             mode => mode.tier(),
         }
@@ -454,7 +460,8 @@ impl Mode {
                 approval.rank() <= ceiling_approval.rank() && sandbox <= ceiling_sandbox
             }
             (Self::Omp(mode), Self::Omp(ceiling)) => mode <= ceiling,
-            _ => self.reach() <= ceiling.tier(),
+            // A provider's modes are all of one kind.
+            _ => false,
         }
     }
 
@@ -515,8 +522,12 @@ impl Mode {
 }
 
 /// Whether an agent started in `provider`'s `mode` asks a person before going
-/// beyond it, when cagents can rank the mode.
+/// beyond it, when cagents can tell: what OpenCode asks about, in any mode,
+/// is for its own settings to say, and by default is almost nothing.
 pub fn asks(provider: Provider, mode: &str) -> Option<bool> {
+    if provider == Provider::OpenCode {
+        return None;
+    }
     Mode::parse(provider, mode).map(Mode::asks)
 }
 
@@ -817,6 +828,10 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
+        // What an agent the person defined in OpenCode may do, its settings
+        // say, and every mode OpenCode has lets a child of its own run
+        // commands unasked, so neither counts in the other's place.
+        let other_agent = provider == Provider::OpenCode && confirmed.is_some();
         let options = launched_options(provider, &recipe.arguments);
         let muse_sandboxed = muse_sandbox(provider, options.as_deref());
         let confirmed = Self {
@@ -849,7 +864,7 @@ impl Ceiling {
                 unproven_origin: false,
                 keeps_sandbox: KeepsSandbox::No,
             };
-            if launched.mode.is_some() && launched.tier() <= Tier::Ask {
+            if !other_agent && launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
             } else {
                 confirmed
@@ -971,6 +986,20 @@ impl Ceiling {
         };
         if looser.provider_sandbox && stricter.provider == looser.provider {
             stricter.provider_sandbox = true;
+        }
+        // It starts its own provider's agents in its own mode, which can
+        // allow more than its tier says, and so more than the other could
+        // give them ([`Mode::reach`]). Then only its tier counts, as Claude's
+        // mode of that tier, which goes to a linked device as well.
+        if let (Some(provider), Some(mode)) = (stricter.provider, stricter.mode)
+            && mode.reach(provider) > mode.tier()
+            && !looser.admits(provider, mode)
+        {
+            stricter.provider = Some(Provider::Claude);
+            stricter.mode = Mode::strictest(Provider::Claude)
+                .into_iter()
+                .rev()
+                .find(|claude| claude.tier() <= mode.tier());
         }
         if stricter.sandbox().is_none()
             && let Some(sandbox) = looser.sandbox()
@@ -1294,7 +1323,7 @@ impl Ceiling {
                 if child_sandboxed {
                     self.admits(provider, mode)
                 } else {
-                    self.admits(provider, mode) && mode.reach() <= self.tier()
+                    self.admits(provider, mode) && mode.reach(provider) <= self.tier()
                 }
             }
             Some(mode) => self.admits(provider, mode),
@@ -1305,8 +1334,13 @@ impl Ceiling {
                 || "a mode cagents can't confirm".to_owned(),
                 |mode| format!("{} mode", mode.name()),
             );
+            let instead = if self.omitted(provider).is_ok() {
+                "Start it in a mode within this agent's own, or ask"
+            } else {
+                "Ask"
+            };
             return Err(format!(
-                "{}, {so} it can't start a terminal running {} in {mode}. Start it in a mode within this agent's own, or ask the person to start the terminal.",
+                "{}, {so} it can't start a terminal running {} in {mode}. {instead} the person to start the terminal.",
                 self.describe("This agent"),
                 provider.label(),
             ));
@@ -1427,9 +1461,9 @@ impl Ceiling {
         match self.mode.filter(|_| self.provider == Some(provider)) {
             Some(own) => {
                 mode.within(own)
-                    && (self.same_provider_keeps_sandbox() || mode.reach() <= self.tier())
+                    && (self.same_provider_keeps_sandbox() || mode.reach(provider) <= self.tier())
             }
-            None => mode.reach() <= self.tier(),
+            None => mode.reach(provider) <= self.tier(),
         }
     }
 
@@ -1796,6 +1830,11 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
+            // OpenCode's settings may start it in any agent when its command
+            // line names none.
+            if provider == Provider::OpenCode && named.is_none() {
+                return None;
+            }
             // Only the options cagents launches Muse with make it read-only.
             if provider == Provider::Muse && named == Some(crate::agent::muse::READ_ONLY) {
                 return None;
@@ -1897,6 +1936,9 @@ fn names_unranked_permissions(
         Provider::Muse => {
             configures(names_permission) || named(&["--permission-profile"]).is_some()
         }
+        // `--auto` approves what the mode would ask about, and its settings
+        // say what any other agent it starts in may do.
+        Provider::OpenCode => mode.is_none() || options.iter().any(|(flag, _)| *flag == "--auto"),
         _ => false,
     }
 }

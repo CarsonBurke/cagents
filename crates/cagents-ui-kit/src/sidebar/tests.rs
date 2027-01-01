@@ -35,6 +35,20 @@ fn in_progress_rows<'a>(
     super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
+fn in_progress_section_of(
+    rows: &[InProgressRow<'_>],
+    state: &SidebarState,
+) -> Element<'static, SidebarAction> {
+    in_progress_section(
+        rows,
+        &state.nav,
+        &BTreeSet::new(),
+        state.drawn_followed_card(),
+        false,
+        false,
+    )
+}
+
 fn header_selection(
     project: &SidebarProject,
     state: &SidebarState,
@@ -7850,8 +7864,16 @@ impl PanelKeys {
         self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
-        messages
-            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
+        messages.retain(|message| {
+            !matches!(
+                message,
+                SidebarAction::CommitSubjectEditorAction { .. }
+                    | SidebarAction::CommitEditorAction {
+                        action: cosmic::iced::widget::text_editor::Action::ClearSelection,
+                        ..
+                    }
+            )
+        });
         messages
     }
 
@@ -8345,8 +8367,8 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
-/// The commit box goes with the last change, its description with the
-/// message, and the publish form with what it was opened for.
+/// The commit box goes with the last change, and the publish form with what it
+/// was opened for.
 #[test]
 fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     let key = main_key();
@@ -8381,7 +8403,11 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
         &PanelScope::Standalone.entity("panel.commit.description", id),
     );
     panel.state.apply(&message(""));
-    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+    assert_eq!(
+        panel.focused_id(&left),
+        Some(PanelScope::Standalone.entity("panel.commit.description", id)),
+        "the description stays while there are files to commit"
+    );
 
     let mut panel = PanelKeys::new();
     panel.state.apply(&SidebarAction::OpenPublish {
@@ -8403,6 +8429,8 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
 fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     let stash = |seed: u8| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some("main".into()),
         message: format!("stash {seed}"),
         unix_seconds: 0,
@@ -14417,10 +14445,9 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each Working row
-/// names the project and the checkout its pane runs in, and is drawn as
-/// every other row is, its kind first and its work in the indicator slot,
-/// where the header keeps its count too.
+/// Two working panes in one project read apart: each Working row names the
+/// checkout its pane runs in, under the project's name, and is drawn as every
+/// other row is, its kind first and its work in the indicator slot.
 #[test]
 fn in_progress_rows_say_where_they_are() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -14455,8 +14482,7 @@ fn in_progress_rows_say_where_they_are() {
     }
 
     let rows = in_progress_rows(&model, &state, false);
-    let section =
-        || in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = || in_progress_section_of(&rows, &state);
     let mut element = section();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -14466,33 +14492,27 @@ fn in_progress_rows_say_where_they_are() {
     );
     let mut grid = Vec::new();
     navigation_rows(Layout::new(&node), &mut grid);
-    assert_eq!(grid.len(), 3, "the header and two rows");
-    let status = grid[0].1[2];
-    let chevron = grid[0].1[3];
-    let count = drawn_texts(section(), 260.0)
-        .into_iter()
-        .find(|(text, _)| text == "2")
-        .expect("the header's count")
-        .1;
-    let label = grid[0].1[1];
+    assert_eq!(grid.len(), 2, "the two rows");
+    let drawn = drawn_texts(section(), 260.0);
+    let text = |wanted: &str| {
+        let found: Vec<_> = drawn.iter().filter(|(text, _)| text == wanted).collect();
+        assert_eq!(found.len(), 1, "{wanted}: {drawn:?}");
+        found[0].1
+    };
+    // The project is named once, above its rows, which say only their checkout.
+    let (header, count, heading) = (text("Working"), text("2"), text("Cagents"));
     assert!(
-        label.contains(count.center()) && count.x + count.width <= status.x,
-        "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
+        header.x + header.width <= count.x,
+        "the count follows the label"
     );
-    assert!(
-        chevron.x >= status.x + status.width,
-        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
-    );
-    // The header's disclosure chevron sits at the trailing edge where its
-    // rows' spinners end.
-    for (_, slots) in &grid[1..] {
-        assert_eq!(
-            slots[2].x + slots[2].width,
-            chevron.x + chevron.width,
-            "one trailing column"
-        );
-        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
+    assert!(header.y < heading.y && heading.y < grid[0].0.y);
+    assert!((header.x - heading.x).abs() < 0.5, "one leading edge");
+    for checkout in [main.label(), feature.label()] {
+        text(&format!(" · {checkout}"));
     }
+    // Every row's spinner is in one trailing column.
+    assert_eq!(grid[0].1[2].width, ROW_STATUS_WIDTH);
+    assert_eq!(grid[0].1[2].x, grid[1].1[2].x);
     assert!(draws_work_spinner(&section()));
 
     state.set_agent_activity(root, project, main.id, activity(ActivityState::Idle));
@@ -14502,6 +14522,62 @@ fn in_progress_rows_say_where_they_are() {
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
+}
+
+/// Working rows of several projects stand under each project's name, in the
+/// list's order, and a pane outside them under Other folders. Folded, none of
+/// them is named, and the header's spinner speaks for them.
+#[test]
+fn in_progress_rows_stand_under_their_project() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut checkout = worktree(40, "main", false);
+    checkout.path = "/repo/santa".into();
+    let other = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Santa".into(),
+        "/repo/santa".into(),
+        vec![checkout],
+        Vec::new(),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project(), other]);
+    let cards = [201, 202, 203, 204].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let first = model.projects[0].worktrees[0].clone();
+    let second = model.projects[1].worktrees[0].clone();
+    let durable = pane_workspace(&[
+        (cards[0], &first.path),
+        (cards[1], &second.path),
+        (cards[2], &first.path),
+        (cards[3], Path::new("/srv/notes")),
+    ]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let working = || Activity::new(Provider::Codex, ActivityState::Working);
+    for (card, project, worktree) in [
+        (cards[0], project_id(1), first.id),
+        (cards[1], project_id(2), second.id),
+        (cards[2], project_id(1), first.id),
+    ] {
+        state.set_agent_activity(card, project, worktree, working());
+    }
+    state.set_card_activity(cards[3], working());
+    refresh_attention(&mut state, &mut model, &durable);
+
+    let headings = |state: &SidebarState| {
+        let rows = in_progress_rows(&model, state, false);
+        assert_eq!(rows.len(), 4);
+        drawn_texts(in_progress_section_of(&rows, state), 260.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| ["Cagents", "Santa", OTHER_FOLDERS].contains(&text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headings(&state), ["Cagents", "Santa", OTHER_FOLDERS]);
+
+    state.apply(&SidebarAction::ToggleInProgress);
+    assert!(headings(&state).is_empty());
+    let rows = in_progress_rows(&model, &state, false);
+    assert!(draws_work_spinner(&in_progress_section_of(&rows, &state)));
 }
 
 #[test]
@@ -14559,7 +14635,7 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
     // Working channel row renders its members' counted mark rather than a
     // generic channel icon.
     let rows = in_progress_rows(&model, &state, false);
-    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = in_progress_section_of(&rows, &state);
     let texts: Vec<String> = drawn_texts(section, 260.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -21329,6 +21405,8 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
     let stash = |seed: u8, branch: &str, message: &str| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some(branch.into()),
         message: message.into(),
         unix_seconds: 0,
@@ -22106,10 +22184,10 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
-/// Until a message is begun, the box is the line it is written on. Amending
-/// needs none, so it is offered apart.
+/// Subject, Description, Commit and Amend stay visible before and after a
+/// message is typed so typing never shifts the file list beneath the box.
 #[test]
-fn an_empty_commit_box_is_one_line() {
+fn an_empty_commit_box_keeps_controls_visible() {
     let renderer = headless_renderer();
     let mut staged = snapshot();
     staged
@@ -22132,7 +22210,7 @@ fn an_empty_commit_box_is_one_line() {
             commands.iter().any(|label| label == "Amend last commit"),
         )
     };
-    assert_eq!(shown(&state), (true, false, true));
+    assert_eq!(shown(&state), (true, true, false));
     state.apply(&SidebarAction::CommitMessageChanged {
         key: main_key(),
         message: "Say something".into(),
@@ -27984,4 +28062,65 @@ fn hovering_actions_row_relays_base_locally_without_invalidating_layout() {
         "hover leave must not invalidate surrounding layout"
     );
     assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+}
+
+#[test]
+fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_terminal() {
+    use super::project_list::MARK_READ_LABEL;
+    let menu_for = |unread: usize| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = unread;
+        let id = channel.id;
+        let build = || {
+            channel_view(
+                &project(),
+                &channel,
+                Listing::Live,
+                channel.attention,
+                false,
+                false,
+                Some(1),
+                "",
+                ChannelOffers::default(),
+            )
+        };
+        (
+            id,
+            chosen_in_menu(build(), MARK_READ_LABEL),
+            chosen_in_menu(build(), "New chat"),
+            chosen_in_menu(build(), "New terminal"),
+        )
+    };
+
+    let (read_channel, read_mark, read_chat, read_terminal) = menu_for(0);
+    assert_eq!(
+        read_mark, None,
+        "Mark as read must be hidden when channel has no unread items"
+    );
+    assert_eq!(
+        read_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(read_channel))
+    );
+    assert_eq!(
+        read_terminal.expect("New terminal in channel menu").last(),
+        Some(&SidebarAction::NewChannelTerminal(read_channel))
+    );
+
+    let (unread_channel, unread_mark, unread_chat, unread_terminal) = menu_for(2);
+    assert_eq!(
+        unread_mark
+            .expect("Mark as read when channel is unread")
+            .last(),
+        Some(&SidebarAction::MarkChannelRead(unread_channel))
+    );
+    assert_eq!(
+        unread_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(unread_channel))
+    );
+    assert_eq!(
+        unread_terminal
+            .expect("New terminal in channel menu")
+            .last(),
+        Some(&SidebarAction::NewChannelTerminal(unread_channel))
+    );
 }

@@ -191,6 +191,194 @@ pub fn word_selection_end(text: &str, index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WordRunKind {
+    Space,
+    Word,
+    Punct,
+}
+
+fn classify_word_segment(segment: &str) -> WordRunKind {
+    if segment.chars().all(char::is_whitespace) {
+        WordRunKind::Space
+    } else if segment.chars().any(char::is_alphanumeric) {
+        WordRunKind::Word
+    } else {
+        WordRunKind::Punct
+    }
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn line_slice_around(text: &str, index: usize) -> (usize, usize) {
+    let bytes = text.as_bytes();
+    let mut start = index;
+    while start > 0 && !matches!(bytes[start - 1], b'\n' | b'\r') {
+        start -= 1;
+    }
+    let mut end = index;
+    while end < bytes.len() && !matches!(bytes[end], b'\n' | b'\r') {
+        end += 1;
+    }
+    (start, end)
+}
+
+fn word_runs(line: &str) -> Vec<(usize, usize, WordRunKind)> {
+    let mut runs: Vec<(usize, usize, WordRunKind)> = Vec::new();
+    for (start, segment) in line.split_word_bound_indices() {
+        let end = start + segment.len();
+        let kind = classify_word_segment(segment);
+        if matches!(kind, WordRunKind::Space | WordRunKind::Punct) {
+            if let Some((_, last_end, last_kind)) = runs.last_mut() {
+                if *last_kind == kind {
+                    *last_end = end;
+                    continue;
+                }
+            }
+        }
+        runs.push((start, end, kind));
+    }
+    runs
+}
+
+/// Where a word step backward from byte `index` in `text` lands.
+///
+/// Within a line, this skips any horizontal whitespace immediately before
+/// `index`, then crosses one UAX #29 word or one contiguous run of
+/// punctuation/symbols. When `text` holds multiple lines, a step never
+/// crosses a line break except when `index` is immediately after one, in
+/// which case it steps over that single break.
+#[must_use]
+pub fn previous_word_boundary(text: &str, index: usize) -> usize {
+    let index = floor_char_boundary(text, index);
+    if index == 0 {
+        return 0;
+    }
+    let bytes = text.as_bytes();
+    if bytes[index - 1] == b'\n' {
+        return if index >= 2 && bytes[index - 2] == b'\r' {
+            index - 2
+        } else {
+            index - 1
+        };
+    }
+    if bytes[index - 1] == b'\r' {
+        return index - 1;
+    }
+    let (line_start, line_end) = line_slice_around(text, index);
+    let rel = index - line_start;
+    let runs = word_runs(&text[line_start..line_end]);
+    let mut iter = runs.into_iter().filter(|(start, _, _)| *start < rel).rev();
+    let Some((start, _, kind)) = iter.next() else {
+        return line_start;
+    };
+    if kind != WordRunKind::Space {
+        return line_start + start;
+    }
+    match iter.next() {
+        Some((prev_start, _, _)) => line_start + prev_start,
+        None => line_start,
+    }
+}
+
+/// Where a word step forward from byte `index` in `text` lands.
+///
+/// Mirror of [`previous_word_boundary`].
+#[must_use]
+pub fn next_word_boundary(text: &str, index: usize) -> usize {
+    let index = floor_char_boundary(text, index);
+    if index >= text.len() {
+        return text.len();
+    }
+    let bytes = text.as_bytes();
+    if bytes[index] == b'\r' {
+        return if index + 1 < bytes.len() && bytes[index + 1] == b'\n' {
+            index + 2
+        } else {
+            index + 1
+        };
+    }
+    if bytes[index] == b'\n' {
+        return index + 1;
+    }
+    let (line_start, line_end) = line_slice_around(text, index);
+    let rel = index - line_start;
+    let runs = word_runs(&text[line_start..line_end]);
+    let mut iter = runs.into_iter().filter(|(_, end, _)| *end > rel);
+    let Some((_, end, kind)) = iter.next() else {
+        return line_end;
+    };
+    if kind != WordRunKind::Space {
+        return line_start + end;
+    }
+    match iter.next() {
+        Some((_, next_end, _)) => line_start + next_end,
+        None => line_end,
+    }
+}
+
+#[cfg(test)]
+mod word_boundary_tests {
+    use super::{next_word_boundary, previous_word_boundary};
+
+    #[test]
+    fn word_boundaries_handle_punctuation_spaces_multiline_and_rtl() {
+        // Trailing and internal spaces: skip horizontal whitespace then cross one run.
+        assert_eq!(previous_word_boundary("hello   ", 8), 0);
+        assert_eq!(previous_word_boundary("hello   world", 8), 0);
+        assert_eq!(previous_word_boundary("hello   world", 13), 8);
+        assert_eq!(previous_word_boundary("   ", 3), 0);
+        assert_eq!(next_word_boundary("   hello", 0), 8);
+        assert_eq!(next_word_boundary("hello   world", 5), 13);
+        assert_eq!(next_word_boundary("hello   ", 5), 8);
+
+        // Punctuation stops separately from words, and contiguous punctuation groups together.
+        assert_eq!(previous_word_boundary("hello, world!", 13), 12);
+        assert_eq!(previous_word_boundary("hello, world!", 12), 7);
+        assert_eq!(previous_word_boundary("hello, world!", 7), 5);
+        assert_eq!(previous_word_boundary("hello, world!", 5), 0);
+        assert_eq!(previous_word_boundary("foo -> ", 7), 4);
+        assert_eq!(previous_word_boundary("foo...", 6), 3);
+        assert_eq!(previous_word_boundary("foo(bar)", 8), 7);
+        assert_eq!(previous_word_boundary("foo(bar)", 7), 4);
+        assert_eq!(previous_word_boundary("foo(bar)", 4), 3);
+        assert_eq!(next_word_boundary("foo(bar)", 0), 3);
+        assert_eq!(next_word_boundary("foo(bar)", 3), 4);
+        assert_eq!(next_word_boundary("foo(bar)", 4), 7);
+        assert_eq!(next_word_boundary("foo(bar)", 7), 8);
+        assert_eq!(next_word_boundary("foo -> bar", 3), 6);
+        assert_eq!(next_word_boundary("...foo", 0), 3);
+
+        // Whole-line UAX #29 words stay intact from mid-word carets.
+        assert_eq!(previous_word_boundary("can't", 4), 0);
+        assert_eq!(next_word_boundary("can't", 2), 5);
+
+        // Multiline strings stop at line breaks instead of crossing into another line.
+        assert_eq!(previous_word_boundary("hello\n   world", 9), 6);
+        assert_eq!(previous_word_boundary("hello\n   world", 6), 5);
+        assert_eq!(previous_word_boundary("hello\r\nworld", 7), 5);
+        assert_eq!(next_word_boundary("hello   \nworld", 5), 8);
+        assert_eq!(next_word_boundary("hello   \nworld", 8), 9);
+        assert_eq!(next_word_boundary("hello\r\nworld", 5), 7);
+
+        // Edges and RTL text.
+        assert_eq!(previous_word_boundary("hello", 0), 0);
+        assert_eq!(next_word_boundary("hello", 5), 5);
+        let rtl = "אחת שתים שלוש";
+        let second = rtl.find("שתים").expect("second Hebrew word");
+        let third = rtl.find("שלוש").expect("third Hebrew word");
+        assert_eq!(previous_word_boundary(rtl, rtl.len()), third);
+        assert_eq!(previous_word_boundary(rtl, third), second);
+        assert_eq!(next_word_boundary(rtl, 0), "אחת".len());
+    }
+}
+
 /// A trait to allow easy replacements of [`Editor`], like `SyntaxEditor`
 pub trait Edit<'buffer> {
     /// Mutably borrows `self` together with an [`FontSystem`] for more convenient methods

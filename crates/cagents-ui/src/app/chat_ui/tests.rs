@@ -2403,8 +2403,15 @@ fn streaming_wakes_skip_the_workspace_projection() {
         reset: None,
         resets_at: None,
     }));
+    let refreshes = crate::app::terminal_output_tests::sidebar_refreshes();
     drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Limit))));
-    assert_eq!(projections(), before + 1);
+    assert_eq!(projections(), before);
+    // `refresh_limit_rows()` refreshes once inside the handler, then
+    // `Projection::SidebarStatus` refreshes once at the end of the update.
+    assert_eq!(
+        crate::app::terminal_output_tests::sidebar_refreshes(),
+        refreshes + 2
+    );
     assert_eq!(
         app.sidebar_state.card_attention(card).state(),
         Some(crate::sidebar::AttentionState::Limited)
@@ -2443,9 +2450,15 @@ fn the_wake_of_a_slow_start_that_finished_changes_its_row() {
         });
         assert_eq!(standing(&app), Standing::Starting, "until its wake");
         let before = projections();
+        let refreshes = crate::app::terminal_output_tests::sidebar_refreshes();
         drop(app.update(Message::ChatUi(Action::Wake(target, Wake::Changed))));
         assert_ne!(standing(&app), Standing::Starting);
-        assert_eq!(projections(), before + 1, "gave up: {gave_up}");
+        assert_eq!(projections(), before, "gave up: {gave_up}");
+        assert_eq!(
+            crate::app::terminal_output_tests::sidebar_refreshes(),
+            refreshes + 1,
+            "gave up: {gave_up}"
+        );
     }
 }
 
@@ -2559,9 +2572,14 @@ fn scrolling_a_stopping_chat_away_changes_its_row() {
     assert_eq!(row_says(&app, card), "1 agent working");
     assert_eq!(projections(), before + 1);
 
+    let refreshes = crate::app::terminal_output_tests::sidebar_refreshes();
     learns_that_nothing_happened(&mut app, card, target);
     assert_eq!(row_says(&app, card), "1 agent stopping");
-    assert_eq!(projections(), before + 2);
+    assert_eq!(projections(), before + 1);
+    assert_eq!(
+        crate::app::terminal_output_tests::sidebar_refreshes(),
+        refreshes + 1
+    );
 }
 
 /// Another chat's change can refresh the rows alone while this one's snapshot
@@ -2591,11 +2609,16 @@ fn losing_the_connection_of_a_stopping_chat_changes_its_row() {
     let handle = chat_runtime(&app, card).handle().unwrap().clone();
     handle.disconnect_for_test();
     let before = projections();
+    let refreshes = crate::app::terminal_output_tests::sidebar_refreshes();
     let lost = Wake::Disconnected("fixture: the daemon went away".into());
     drop(app.update(Message::ChatUi(Action::Wake(target, lost))));
     assert!(app.chat_reconnects_quietly(card), "its last report stands");
     assert_eq!(row_says(&app, card), "1 agent working");
-    assert_eq!(projections(), before + 1);
+    assert_eq!(projections(), before);
+    assert_eq!(
+        crate::app::terminal_output_tests::sidebar_refreshes(),
+        refreshes + 1
+    );
 }
 
 /// Looking at a chat with news saves its read mark. The answer that this
@@ -27577,6 +27600,7 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
                     runtime.composer_note(),
                     Some("Wait for confirmation of your settings change, then try again.")
                 );
+                assert_eq!(runtime.composer_note_tone(), composer_note::NoteTone::Info);
                 assert!(runtime.commands.finish(id).is_some());
                 assert_eq!(runtime.composer_note(), None);
             }

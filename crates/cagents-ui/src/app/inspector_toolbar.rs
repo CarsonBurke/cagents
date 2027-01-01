@@ -239,13 +239,13 @@ impl Cagents {
         .into()
     }
 
-    /// Whether `card`'s bar is too narrow for every icon a checkout's may
-    /// hold, so Show files is in its menu instead. That goes by the
-    /// width alone: nothing moves as an arrow comes and goes.
+    /// Whether `card`'s bar is too narrow for every icon it may hold, so Show
+    /// files is in its menu instead. That goes by the width alone: nothing
+    /// moves as an arrow comes and goes.
     fn bar_is_short(&self, card: CardId) -> bool {
         const NEEDED: f32 = MOST_ICONS * (design::PRIMARY_CONTROL_SIZE + space::XXS)
             + 2.0 * (super::pane_inspector::CARD_GAP + super::pane_inspector::CARD_PADDING);
-        self.inspects_checkout(card) && self.pane_inspector_width(card) < NEEDED
+        self.pane_inspector_width(card) < NEEDED
     }
 
     /// The button at the end of the bar that opens `card`'s inspector's
@@ -442,8 +442,7 @@ impl Cagents {
                     let first = editors.first();
                     Entry {
                         kind,
-                        icon: first
-                            .map_or_else(|| Icon::Edit.handle(), crate::external_editor::icon),
+                        icon: Icon::Edit.handle(),
                         title: first.map_or_else(
                             || "Open in editor".to_owned(),
                             |editor| format!("Open in {}", editor.name),
@@ -1017,5 +1016,71 @@ mod tests {
         let entries = app.inspector_toolbar_entries(card, true);
         assert!(matches!(entries[0].press, Ok(Action::NewTerminal(id)) if id == card));
         assert!(matches!(entries[2].press, Ok(Action::ShowFiles(id)) if id == card));
+    }
+
+    #[test]
+    fn editor_toolbar_button_uses_monochrome_symbolic_icon() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        app.sidebar_model.external_editors = vec![sidebar::SidebarEditor {
+            id: "code".into(),
+            name: "VS Code".into(),
+            icon: "visual-studio-code".into(),
+        }]
+        .into();
+        let card = app.workspace.focused().unwrap();
+        let entries = app.inspector_toolbar_entries(card, false);
+        let editor = entries
+            .iter()
+            .find(|entry| entry.kind == Kind::OpenInEditor)
+            .expect("editor action is present");
+        assert!(
+            editor.icon.symbolic,
+            "toolbar OpenInEditor icon must stay monochrome symbolic"
+        );
+        assert_eq!(
+            format!("{:?}", editor.icon),
+            format!("{:?}", Icon::Edit.handle())
+        );
+    }
+
+    #[test]
+    fn narrow_chat_pane_overflows_show_files_into_more_menu() {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let recipe = crate::model::LaunchRecipe {
+            program: "/bin/sh".into(),
+            arguments: Vec::new(),
+            working_directory: PathBuf::from("/repo/main"),
+            environment: Default::default(),
+            unset_environment: Default::default(),
+        };
+        app.card_state_mut(card).unwrap().kind = CardKind::Chat(crate::chat::Session {
+            id: TerminalId::new(),
+            launch: crate::chat::Launch {
+                provider: crate::agent::Provider::Omp,
+                recipe,
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        });
+        assert!(!app.inspects_checkout(card));
+        app.settings.inspector_width = design::INSPECTOR_MIN_WIDTH;
+        drop(app.workspace.resize_viewport(1400.0));
+        app.open_pane_inspector_now(card);
+
+        assert!(
+            app.bar_is_short(card),
+            "narrow chat inspector must overflow ShowFiles into More"
+        );
+        let menu_names =
+            context_sections::tests::names_in(app.inspector_menu_items(card, None, Vec::new()));
+        assert!(
+            menu_names.iter().any(|name| name == "Show files"),
+            "{menu_names:?}"
+        );
     }
 }

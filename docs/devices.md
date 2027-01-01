@@ -574,7 +574,7 @@ computer's agents or somebody else's, but not where it works or whose agent
 another computer's is. A title can quote a chat's first prompt. The list leaves
 out the agents of automations that answer permission prompts, whose titles
 quote other sessions' requests. A plain shell on the device is listed by its
-full ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
+ID alone, as `cagents --device build-host terminal snapshot ID` takes it.
 
 Your own commands need no link. With `--device`, a command acts on the device
 as you when you run it in a system terminal outside cagents, or type it in an

@@ -607,32 +607,6 @@ fn source_control_header_parts_scoped<'a>(
         // offers the tree/flat switch: the flat list exists for reading
         // diffs, not for browsing. An empty list has nothing to arrange.
         PanelView::Git(tab) if lists_changed_files(source, tab) => {
-            // The commit box offers Amend beside a message; this is the way
-            // to it without one, to add these changes to the last commit.
-            let draft = state.commit_draft_for(key);
-            if tab == ChangesTab::Changes
-                && source.head_oid.is_some()
-                && source.operation.is_none()
-                && !draft.amend
-                && draft.message.trim().is_empty()
-            {
-                commands.push(PanelCommand {
-                    icon: Icon::Commit,
-                    label: "Amend last commit".into(),
-                    press: if source.busy() {
-                        Err("Git operation in progress".into())
-                    } else {
-                        Ok(gated(
-                            SidebarAction::AmendChanged {
-                                key: key.clone(),
-                                amend: true,
-                            },
-                            modal_open,
-                        ))
-                    },
-                    id: scope.entity("panel.amend", key.worktree_id),
-                });
-            }
             if tab == ChangesTab::Changes && state.stashes(key).is_some() {
                 let refusal = source.stash_refusal().or_else(|| {
                     // It would take files along that nobody was shown.
@@ -2828,7 +2802,7 @@ fn changes_section<'a>(
             expanded,
             modal_open,
             None,
-            || stashes_view(source, stashes, modal_open, scope),
+            || stashes_view(state, source, stashes, modal_open, scope),
         ));
     }
     column.into()
@@ -2837,6 +2811,7 @@ fn changes_section<'a>(
 /// The repository's stashes, newest first, with this branch's before those
 /// another branch or worktree put aside.
 fn stashes_view<'a>(
+    state: &'a SidebarState,
     source: &'a SourceControlModel,
     stashes: &'a [Stash],
     modal_open: bool,
@@ -2852,6 +2827,7 @@ fn stashes_view<'a>(
         .iter()
         .map(|stash| stash_mark(&source.key, stash))
         .collect();
+    let expanded_stash = state.expanded_stash(&source.key);
     let rows = listed
         .into_iter()
         .enumerate()
@@ -2866,21 +2842,60 @@ fn stashes_view<'a>(
                 _ => when,
             };
             let suffix = format!("{}.{}", source.key.worktree_id, stash.oid.as_str());
+            let expandable = stash.parent.is_some();
+            let is_expanded =
+                expandable && expanded_stash.is_some_and(|open| open.oid == stash.oid);
+            let summary = widget::column::with_children(vec![
+                crate::ui_controls::fade_text(&*stash.message)
+                    .width(Length::Fill)
+                    .into(),
+                crate::ui_controls::FadeText::caption(detail)
+                    .width(Length::Fill)
+                    .into(),
+            ])
+            .width(Length::Fill);
+            let heading: Element<'a, SidebarAction> = if expandable {
+                let chevron = widget::icon(
+                    if is_expanded {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    }
+                    .handle(),
+                )
+                .size(design::COMPACT_ICON_SIZE);
+                button::custom(
+                    widget::row::with_children(vec![chevron.into(), summary.into()])
+                        .spacing(space::XS)
+                        .align_y(Alignment::Center)
+                        .width(Length::Fill),
+                )
+                .padding([space::XXS, space::XS])
+                .width(Length::Fill)
+                .class(sidebar_button_style(false))
+                .name(format!(
+                    "{} {}",
+                    if is_expanded { "Collapse" } else { "Inspect" },
+                    stash.message
+                ))
+                .id(scope.entity("panel.stash.toggle", &suffix))
+                .on_press_maybe(gated(
+                    SidebarAction::ToggleStash {
+                        key: source.key.clone(),
+                        stash: stash.clone(),
+                    },
+                    modal_open,
+                ))
+                .into()
+            } else {
+                summary.into()
+            };
             let restore =
                 crate::ui_controls::icon_button(Icon::Undo, format!("Restore {}", stash.message))
                     .dense()
                     .id(scope.entity("panel.stash.restore", &suffix));
-            widget::row::with_children(vec![
-                widget::column::with_children(vec![
-                    crate::ui_controls::fade_text(&*stash.message)
-                        .width(Length::Fill)
-                        .into(),
-                    crate::ui_controls::FadeText::caption(detail)
-                        .width(Length::Fill)
-                        .into(),
-                ])
-                .width(Length::Fill)
-                .into(),
+            let header = widget::row::with_children(vec![
+                heading,
                 command(
                     STASH_RESTORE,
                     match source.stash_refusal() {
@@ -2913,8 +2928,87 @@ fn stashes_view<'a>(
             ])
             .spacing(space::XS)
             .padding([space::XXS, space::XS])
-            .align_y(Alignment::Center)
-            .into()
+            .align_y(Alignment::Center);
+            if !is_expanded {
+                return header.into();
+            }
+            let mut body: Vec<Element<'a, SidebarAction>> = vec![header.into()];
+            match expanded_stash.and_then(|open| open.result.as_ref()) {
+                None => {
+                    body.push(
+                        widget::container(design::caption("Loading stashed files…"))
+                            .padding([space::XXS, space::L])
+                            .into(),
+                    );
+                }
+                Some(Err(error)) => {
+                    body.push(
+                        widget::container(
+                            design::caption(error)
+                                .class(theme::Text::Custom(design::warning_text))
+                                .width(Length::Fill),
+                        )
+                        .padding([space::XXS, space::L])
+                        .into(),
+                    );
+                }
+                Some(Ok(entries)) if entries.is_empty() => {
+                    body.push(
+                        widget::container(design::caption("No file changes in this stash."))
+                            .padding([space::XXS, space::L])
+                            .into(),
+                    );
+                }
+                Some(Ok(entries)) => {
+                    for file in entries {
+                        let entry = &file.entry;
+                        let label = entry.old_path.as_ref().map_or_else(
+                            || entry.path.display().into_owned(),
+                            |old| format!("{} → {}", old.display(), entry.path.display()),
+                        );
+                        let tone = match entry.kind {
+                            ChangeKind::Added => BadgeTone::Success,
+                            _ => BadgeTone::Neutral,
+                        };
+                        let selected = matches!(
+                            &state.worktree_view.panel_selection,
+                            Some(PanelSelection {
+                                path,
+                                basis: Some(DiffBasis::CommitToParent { oid, .. }),
+                            }) if oid == &file.basis_oid && path == &entry.path
+                        );
+                        body.push(panel_row(
+                            label.clone(),
+                            1,
+                            widget::row::with_children(vec![
+                                crate::file_icon::icon(entry.path.as_path()).into(),
+                                crate::ui_controls::file_label(label.clone())
+                                    .width(Length::Fill)
+                                    .into(),
+                                semantic_caption(change_kind_label(entry.kind), tone),
+                                design::caption(crate::repository::line_change_counts(
+                                    entry.added_lines,
+                                    entry.removed_lines,
+                                ))
+                                .into(),
+                            ])
+                            .spacing(space::XS)
+                            .align_y(Alignment::Center),
+                            Some(SidebarAction::OpenStashFile {
+                                key: source.key.clone(),
+                                path: entry.path.clone(),
+                                old_path: entry.old_path.clone(),
+                                oid: file.basis_oid.clone(),
+                                parent: file.basis_parent.clone(),
+                            }),
+                            selected,
+                            modal_open,
+                            Some(Cow::Owned(label)),
+                        ));
+                    }
+                }
+            }
+            widget::column::with_children(body).into()
         });
     widget::column::with_children(rows.collect::<Vec<_>>()).into()
 }
@@ -4814,11 +4908,6 @@ fn changes_footer<'a>(
         .spacing(space::S)
         .push(passing_to_rows(key, subject_input));
     let has_subject = !draft.subject.trim().is_empty();
-    // An empty message commits nothing, so until one is begun the box is the
-    // line it is written on, and what to do with it comes with it.
-    if draft.message.trim().is_empty() && !amending && !continuing {
-        return column.into();
-    }
 
     let description_selected = draft.composer.0.selection_span().selection.is_some();
     let mut commit_input =
@@ -4955,9 +5044,7 @@ fn changes_footer<'a>(
         crate::interaction::disabled_tooltip(commit, commit_hint)
     };
 
-    if has_subject {
-        column = column.push(passing_to_rows(key, commit_input));
-    }
+    column = column.push(passing_to_rows(key, commit_input));
     let warning = if amends_another {
         Some(
             "The last commit has changed since you began this message. To amend the new one, untick Amend and tick it again.",
@@ -6186,7 +6273,7 @@ mod commit_editor_key_binding_tests {
     use super::*;
     use cosmic::iced::{
         keyboard::{Key, Modifiers, key::Named},
-        widget::text_editor::{Binding, KeyPress, Motion, Status},
+        widget::text_editor::{Binding, KeyPress, Status},
     };
 
     fn focused(named: Named, modifiers: Modifiers) -> KeyPress {
@@ -6224,13 +6311,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::WordLeft),
-                    Binding::Backspace,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteWordBackward));
         }
 
         for binding in [
@@ -6249,13 +6330,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::Home),
-                    Binding::Backspace,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteLineBackward));
         }
 
         for binding in [
@@ -6274,13 +6349,7 @@ mod commit_editor_key_binding_tests {
                 true,
             ),
         ] {
-            assert_eq!(
-                binding,
-                Some(Binding::Sequence(vec![
-                    Binding::Select(Motion::End),
-                    Binding::Delete,
-                ])),
-            );
+            assert_eq!(binding, Some(Binding::DeleteLineForward));
         }
 
         assert_eq!(
@@ -6291,7 +6360,7 @@ mod commit_editor_key_binding_tests {
                 true,
                 true,
             ),
-            Some(Binding::Backspace),
+            Some(Binding::DeleteWordBackward),
         );
         assert_eq!(
             commit_description_key_binding_for(
@@ -6301,10 +6370,7 @@ mod commit_editor_key_binding_tests {
                 false,
                 false,
             ),
-            Some(Binding::Sequence(vec![
-                Binding::Select(Motion::WordLeft),
-                Binding::Backspace,
-            ])),
+            Some(Binding::DeleteWordBackward),
         );
         assert_eq!(
             commit_subject_key_binding_for(

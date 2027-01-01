@@ -12,6 +12,9 @@ pub struct ChatPlaces<'a> {
     projects: &'a [SidebarProject],
     conversations: OnceCell<Conversations>,
     roots: OnceCell<ListedRoots>,
+    /// `(is_git, primary_worktree_id)` per project, indexed once per refresh so
+    /// [`Self::is_linked`] avoids scanning `projects` for every chat.
+    primary_worktrees: OnceCell<HashMap<ProjectId, (bool, Option<WorktreeId>)>>,
 }
 
 struct Conversations {
@@ -29,6 +32,7 @@ impl<'a> ChatPlaces<'a> {
             projects,
             conversations: OnceCell::new(),
             roots: OnceCell::new(),
+            primary_worktrees: OnceCell::new(),
         }
     }
 
@@ -80,12 +84,22 @@ impl<'a> ChatPlaces<'a> {
     /// Whether `worktree` is one of `project`'s linked worktrees, for which its
     /// Worktrees row speaks while folded.
     fn is_linked(&self, project: ProjectId, worktree: WorktreeId) -> bool {
-        self.projects
-            .iter()
-            .find(|entity| entity.id == project)
-            .is_some_and(|entity| {
-                entity.kind == ProjectKind::Git && primary_worktree_id(entity) != Some(worktree)
-            })
+        let primary = self.primary_worktrees.get_or_init(|| {
+            let mut map = HashMap::with_capacity(self.projects.len());
+            for entity in self.projects {
+                map.entry(entity.id).or_insert_with(|| {
+                    let is_git = entity.kind == ProjectKind::Git;
+                    (
+                        is_git,
+                        is_git.then(|| primary_worktree_id(entity)).flatten(),
+                    )
+                });
+            }
+            map
+        });
+        primary
+            .get(&project)
+            .is_some_and(|&(is_git, primary)| is_git && primary != Some(worktree))
     }
 }
 
@@ -1661,25 +1675,28 @@ impl SidebarState {
         durable: &Arc<crate::model::WorkspaceState>,
         projects: &[SidebarProject],
     ) {
-        if let Some(cache) = &mut self.attention_projection
-            && !cache.dirty
-            && cache.roots.still_describe(projects)
-            && cache
-                .retained_cards
-                .iter()
-                .copied()
-                .eq(retained_cards(&self.nav.retained_attention))
-            && cache.reuse_workspace_inputs(durable, &self.bot_places)
-        {
-            #[cfg(all(test, debug_assertions))]
-            self.assert_attention_projection_current(durable, projects);
-            return;
-        }
-        self.fold_attention(
-            durable,
-            attention_inputs::Inputs::read(durable, &self.bot_places),
-            projects,
-        );
+        let reused_inputs = if let Some(cache) = &mut self.attention_projection {
+            let inputs_ok = cache.reuse_workspace_inputs(durable, &self.bot_places);
+            if !cache.dirty
+                && cache.roots.still_describe(projects)
+                && cache
+                    .retained_cards
+                    .iter()
+                    .copied()
+                    .eq(retained_cards(&self.nav.retained_attention))
+                && inputs_ok
+            {
+                #[cfg(all(test, debug_assertions))]
+                self.assert_attention_projection_current(durable, projects);
+                return;
+            }
+            inputs_ok.then(|| std::mem::take(&mut cache.inputs))
+        } else {
+            None
+        };
+        let inputs = reused_inputs
+            .unwrap_or_else(|| attention_inputs::Inputs::read(durable, &self.bot_places));
+        self.fold_attention(durable, inputs, projects);
     }
 
     /// Fails unless folding attention again would give what the cache holds:
@@ -2331,6 +2348,11 @@ impl SidebarState {
     /// The stash as last read for `key`; `None` where it can't be used.
     pub fn stashes(&self, key: &ActiveWorktreeKey) -> Option<&[Stash]> {
         self.stashes.get(key).map(Vec::as_slice)
+    }
+
+    /// The expanded stash and its loaded files for `key`.
+    pub fn expanded_stash(&self, key: &ActiveWorktreeKey) -> Option<&StashFiles> {
+        self.expanded_stash.get(key)
     }
 
     /// The Git command awaiting confirmation, which the application mounts
@@ -3202,9 +3224,40 @@ impl SidebarState {
             }
             SidebarAction::StashesRead { key, stashes } => {
                 if let Some(stashes) = stashes {
+                    if let Some(expanded) = self.expanded_stash.get(key)
+                        && !stashes.iter().any(|stash| stash.oid == expanded.oid)
+                    {
+                        self.expanded_stash.remove(key);
+                    }
                     self.stashes.insert(key.clone(), stashes.clone());
                 }
             }
+            SidebarAction::ToggleStash { key, stash } => {
+                if self
+                    .expanded_stash
+                    .get(key)
+                    .is_some_and(|open| open.oid == stash.oid)
+                {
+                    self.expanded_stash.remove(key);
+                } else {
+                    self.expanded_stash.insert(
+                        key.clone(),
+                        StashFiles {
+                            oid: stash.oid.clone(),
+                            result: None,
+                        },
+                    );
+                }
+            }
+            SidebarAction::StashFilesRead { key, oid, result } => {
+                if let Some(open) = self.expanded_stash.get_mut(key)
+                    && open.oid == *oid
+                    && open.result.is_none()
+                {
+                    open.result = Some(result.clone());
+                }
+            }
+            SidebarAction::OpenStashFile { .. } => {}
             // Its new row shows where the changes went.
             SidebarAction::Stash { .. } => {
                 self.worktree_view
@@ -3336,6 +3389,8 @@ impl SidebarState {
             | SidebarAction::ToggleProjects
             | SidebarAction::SetProjectsCollapsed(_)
             | SidebarAction::RenameChannel(_)
+            | SidebarAction::NewChannelChat(_)
+            | SidebarAction::NewChannelTerminal(_)
             | SidebarAction::MarkChannelRead(_)
             | SidebarAction::ReopenTabs(_)
             | SidebarAction::MarkWorktreeRead(..)

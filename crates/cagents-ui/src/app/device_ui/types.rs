@@ -88,6 +88,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker
         | SidebarAction::NewChannel { .. }
+        | SidebarAction::NewChannelChat(_)
+        | SidebarAction::NewChannelTerminal(_)
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)
         | SidebarAction::ReopenTabs(_)
@@ -164,6 +166,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ConfirmAbortOperation { .. }
         | SidebarAction::StashesRead { .. }
         | SidebarAction::Stash { .. }
+        | SidebarAction::ToggleStash { .. }
+        | SidebarAction::StashFilesRead { .. }
+        | SidebarAction::OpenStashFile { .. }
         | SidebarAction::RestoreStash { .. }
         | SidebarAction::RequestDropStash { .. }
         | SidebarAction::ConfirmDropStash { .. }
