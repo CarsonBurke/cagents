@@ -405,26 +405,13 @@ enum Place {
 const OWN_WINDOW_ITEMS: usize = 1024;
 const OWN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
+/// A row of the presented window, and what it took to build.
+#[derive(Clone, Copy)]
 struct PresentedCursor {
     cursor: Cursor,
     size: usize,
+    /// How many parts its item had.
     parts: usize,
-    metadata_len: usize,
-    metadata_hash: u64,
-    /// Set only when `cursor.1 > 0` so the reuse fast path verifies the owning
-    /// item ID even for multi-part rows whose `Item::id` is a `TranscriptPart`.
-    owner_id: Option<String>,
-}
-
-fn metadata_fingerprint(metadata: &[u8]) -> (usize, u64) {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for &byte in metadata {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    (metadata.len(), hash)
 }
 
 /// Everything about the window readers share that building one reads or
@@ -2347,10 +2334,7 @@ impl Store {
                 let now = observed_at();
                 if let Some(Pending::Append(pending)) = &mut self.pending
                     && pending.id == id
-                    && let AppendKind::Output {
-                        field: _,
-                        offset: base,
-                    } = pending.kind
+                    && let AppendKind::Output { offset: base, .. } = pending.kind
                     && base + pending.body.len() == offset
                     && pending.body.len() + delta.len() <= APPEND_BATCH_BYTES
                 {
@@ -3667,35 +3651,17 @@ impl Store {
         let mut copy_projection = Vec::new();
         // The provider can choose the same ID as a generated part. The
         // database record and part index name the resident allocation.
-        let mut old: std::collections::HashMap<
-            Cursor,
-            (
-                &std::sync::Arc<Item>,
-                &Option<crate::chat::TextCopySource>,
-                usize,
-                (usize, u64),
-                Option<&str>,
-            ),
-        > = std::collections::HashMap::with_capacity(self.presented_cursors.len());
-        let mut old_parts: std::collections::HashMap<i64, usize> =
-            std::collections::HashMap::with_capacity(self.presented_cursors.len());
-        for (entry, (item, source)) in self
+        let old: std::collections::HashMap<_, _> = self
             .presented_cursors
             .iter()
             .zip(previous.iter().zip(&self.copy_projection))
-        {
-            old.insert(
-                entry.cursor,
-                (
-                    item,
-                    source,
-                    entry.size,
-                    (entry.metadata_len, entry.metadata_hash),
-                    entry.owner_id.as_deref(),
-                ),
-            );
-            old_parts.entry(entry.cursor.0).or_insert(entry.parts);
-        }
+            .map(|(row, (item, source))| (row.cursor, (*row, item, source)))
+            .collect();
+        let old_parts: std::collections::HashMap<_, _> = self
+            .presented_cursors
+            .iter()
+            .map(|row| (row.cursor.0, row.parts))
+            .collect();
         let mut reused = std::collections::HashSet::new();
         let copy_cache = self.copy_cache;
         let records = {
@@ -3761,36 +3727,26 @@ impl Store {
         let mut full = false;
         // Whether that was the budget for bytes, which more rows don't help.
         let mut heavy = false;
-        'records: for (id, ordinal, metadata, len0, len1, len2, spans_bytes, joined_copy_source) in
+        'records: for (id, ordinal, metadata, len0, len1, len2, spans, joined_copy_source) in
             records
         {
             let unchanged = self
                 .changed
                 .as_ref()
                 .is_some_and(|changed| !changed.contains(&id));
-            let fingerprint = metadata_fingerprint(&metadata);
             let mut decoded: Option<Item> = None;
-            let mut decoded_spans: Option<Vec<usize>> = None;
-            let parts = if unchanged
-                && let Some(&cached_parts) = old_parts.get(&ordinal)
-                && old
-                    .get(&(ordinal, 0))
-                    .is_none_or(|(_, _, _, prev_fp, _)| *prev_fp == fingerprint)
-            {
-                cached_parts
-            } else {
-                let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
-                let excerpted = matches!(
-                    base.content,
-                    ItemContent::Command { .. } | ItemContent::Tool { .. }
-                );
-                let parts = if excerpted {
-                    1
-                } else {
-                    len0.max(1).div_ceil(PART_BYTES)
-                };
-                decoded = Some(base);
-                parts
+            let parts = match old_parts.get(&ordinal) {
+                Some(parts) if unchanged => *parts,
+                _ => {
+                    let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
+                    let parts = if excerpted(&base.content) {
+                        1
+                    } else {
+                        len0.max(1).div_ceil(PART_BYTES)
+                    };
+                    decoded = Some(base);
+                    parts
+                }
             };
             let until =
                 if self.forward.is_none() && self.end.is_some_and(|cursor| cursor.0 == ordinal) {
@@ -3808,53 +3764,39 @@ impl Store {
                 } else {
                     until - index - 1
                 };
-                // Fast path: unchanged rows already in the previous window keep
-                // their resident Arc without deserializing metadata, spans, or
-                // re-querying UTF-8/line chunk boundaries.
+                // A row that stands as it was presented is kept without
+                // decoding it or looking up where its part is cut.
                 if unchanged
-                    && let Some(&(previous_item, prev_source, cached_size, prev_fp, prev_owner)) =
-                        old.get(&(ordinal, part))
-                    && prev_fp == fingerprint
-                    && (if part == 0 {
-                        previous_item.id == id
-                    } else {
-                        prev_owner == Some(id.as_str())
-                    })
-                    && *prev_source == joined_copy_source
+                    && let Some(&(row, item, source)) = old.get(&(ordinal, part))
+                    && presents(item, &id, part)
+                    // An item without a copy source gains one only by changing.
+                    && (source.is_none() || *source == joined_copy_source)
                 {
                     if !items.is_empty()
-                        && (bytes + cached_size > extent.bytes || items.len() >= extent.rows)
+                        && (bytes + row.size > extent.bytes || items.len() >= extent.rows)
                     {
                         full = true;
-                        heavy = bytes + cached_size > extent.bytes;
+                        heavy = bytes + row.size > extent.bytes;
                         break 'records;
                     }
-                    reused.insert((ordinal, part));
-                    newest = Some(
-                        newest.map_or((ordinal, part), |old: Cursor| old.max((ordinal, part))),
-                    );
-                    if newest == Some((ordinal, part)) {
+                    reused.insert(row.cursor);
+                    newest = Some(newest.map_or(row.cursor, |old: Cursor| old.max(row.cursor)));
+                    if newest == Some(row.cursor) {
                         newest_parts = parts;
                     }
-                    first =
-                        Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
-                    bytes += cached_size;
-                    copy_projection.push(joined_copy_source.clone());
-                    cursors.push(PresentedCursor {
-                        cursor: (ordinal, part),
-                        size: cached_size,
-                        parts,
-                        metadata_len: fingerprint.0,
-                        metadata_hash: fingerprint.1,
-                        owner_id: (part > 0).then(|| id.clone()),
-                    });
-                    items.push(std::sync::Arc::clone(previous_item));
+                    first = Some(first.map_or(row.cursor, |old: Cursor| old.min(row.cursor)));
+                    bytes += row.size;
+                    copy_projection.push(source.clone());
+                    cursors.push(row);
+                    items.push(std::sync::Arc::clone(item));
                     continue;
                 }
-                if decoded.is_none() {
-                    decoded = Some(postcard::from_bytes(&metadata).map_err(|e| e.to_string())?);
-                }
-                let base = decoded.as_ref().unwrap();
+                let base: &Item = match &mut decoded {
+                    Some(base) => &*base,
+                    none => {
+                        none.insert(postcard::from_bytes(&metadata).map_err(|e| e.to_string())?)
+                    }
+                };
                 let patch = matches!(base.content, ItemContent::Changes { .. });
                 let cut = |target: usize| {
                     if patch {
@@ -3863,12 +3805,7 @@ impl Store {
                         self.boundary(&id, 0, target)
                     }
                 };
-                // A step is one row whatever it printed; a long input or output
-                // is shown as an excerpt. Everything else pages its one body.
-                let excerpted = matches!(
-                    base.content,
-                    ItemContent::Command { .. } | ItemContent::Tool { .. }
-                );
+                let excerpted = excerpted(&base.content);
                 let total = if excerpted { len0 + len1 } else { len0 };
                 let kind = layout(&base.content);
                 let (start, end) = if excerpted {
@@ -3923,33 +3860,6 @@ impl Store {
                 } else {
                     None
                 };
-                if unchanged
-                    && let Some(&(previous_item, source, _, _, _)) = old.get(&(ordinal, part))
-                    && previous_item.id == item_id
-                    && *source == copy_source
-                {
-                    reused.insert((ordinal, part));
-                    newest = Some(
-                        newest.map_or((ordinal, part), |old: Cursor| old.max((ordinal, part))),
-                    );
-                    if newest == Some((ordinal, part)) {
-                        newest_parts = parts;
-                    }
-                    first =
-                        Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
-                    bytes += size;
-                    copy_projection.push(copy_source);
-                    cursors.push(PresentedCursor {
-                        cursor: (ordinal, part),
-                        size,
-                        parts,
-                        metadata_len: fingerprint.0,
-                        metadata_hash: fingerprint.1,
-                        owner_id: (part > 0).then(|| id.clone()),
-                    });
-                    items.push(std::sync::Arc::clone(previous_item));
-                    continue;
-                }
                 let mut item = base.clone();
                 if part > 0 {
                     item.id = item_id.into_owned();
@@ -3985,12 +3895,9 @@ impl Store {
                     // unlike a command's label it does not say which part
                     // this is.
                     ItemContent::Changes { changes, .. } => {
-                        if decoded_spans.is_none() {
-                            decoded_spans = Some(
-                                postcard::from_bytes(&spans_bytes).map_err(|e| e.to_string())?,
-                            );
-                        }
-                        let mut lengths = decoded_spans.as_deref().unwrap().iter();
+                        let spans: Vec<usize> =
+                            postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
+                        let mut lengths = spans.iter();
                         let mut from = 0;
                         changes.retain_mut(|change| {
                             let length = lengths.next().copied().unwrap_or(0);
@@ -4059,9 +3966,6 @@ impl Store {
                     cursor: (ordinal, part),
                     size,
                     parts,
-                    metadata_len: fingerprint.0,
-                    metadata_hash: fingerprint.1,
-                    owner_id: (part > 0).then(|| id.clone()),
                 });
                 items.push(std::sync::Arc::new(item));
             }
@@ -4214,7 +4118,7 @@ impl Store {
             .map(|(item, entry)| {
                 let previous = old
                     .get(&entry.cursor)
-                    .map(|(item, _, _, _, _)| item.as_ref())
+                    .map(|(_, item, _)| item.as_ref())
                     .filter(|previous| previous.id == item.id);
                 crate::chat::presentation::ItemChange::between(previous, item)
             })
@@ -4394,6 +4298,23 @@ fn excerpt_bytes(length: usize) -> usize {
     } else {
         EXCERPT_HEAD_BYTES + EXCERPT_TAIL_BYTES + EXCERPT_GAP_BYTES
     }
+}
+/// Whether an item is one row however long its bodies are, each shown as an
+/// excerpt. Any other item pages its one body.
+fn excerpted(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Command { .. } | ItemContent::Tool { .. }
+    )
+}
+/// Whether `item` is the `part` of the item `id` that a window presented. A
+/// provider can choose a part's ID for an item of its own.
+fn presents(item: &Item, id: &str, part: usize) -> bool {
+    if part == 0 {
+        return item.id == id;
+    }
+    crate::chat::TranscriptPart::parse(&item.id)
+        .is_some_and(|shown| shown.item == id && shown.index == part)
 }
 /// Names how a variant's payload is spread across the chunk fields, for the
 /// part IDs of a paged item. Which field a byte offset belongs to is decided by

@@ -5049,7 +5049,6 @@ fn batched_output_deltas_coalesce_chunks_and_preserve_offset_errors() {
     let line = format!("{}\n", "x".repeat(99));
     let mut offset = "start\n".len();
     let mut expected = String::from("start\n");
-    let started = std::time::Instant::now();
     for _ in 0..1_000 {
         store
             .apply(Event::OutputDelta {
@@ -5072,7 +5071,6 @@ fn batched_output_deltas_coalesce_chunks_and_preserve_offset_errors() {
             })
             .is_err()
     );
-    let elapsed = started.elapsed();
 
     let (inserted_bytes, inserted, replaced): (usize, usize, usize) = store
         .db
@@ -5094,10 +5092,6 @@ fn batched_output_deltas_coalesce_chunks_and_preserve_offset_errors() {
     assert_eq!(
         store.field("cmd", 0, 0, expected.len()).unwrap(),
         expected.as_bytes()
-    );
-    eprintln!(
-        "batched 1,000 OutputDelta (100 KiB): {inserted} chunk inserts in {:?}",
-        elapsed
     );
 
     // Non-tool items still reject OutputDelta synchronously.
@@ -5160,7 +5154,6 @@ fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
         .map(std::sync::Arc::clone)
         .collect();
 
-    let started = std::time::Instant::now();
     for step in 0..100 {
         store
             .apply(Event::TextDelta {
@@ -5182,7 +5175,6 @@ fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
         }
         presented = next.items;
     }
-    let elapsed = started.elapsed();
     let reused_projection = store.copy_projection.clone();
     let cold = store.window().unwrap();
     assert_eq!(presented.len(), cold.items.len());
@@ -5190,9 +5182,78 @@ fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
         assert_eq!(reused.as_ref(), fresh.as_ref());
     }
     assert_eq!(reused_projection, store.copy_projection);
-    eprintln!(
-        "window_reusing 100 streaming presentations on {} items: {:?}",
-        presented.len(),
-        elapsed
-    );
+}
+
+/// Wall time of what a working chat asks of its store, best of several rounds.
+/// It uses nothing but the store's own calls, so it runs on an older revision
+/// for comparison.
+#[test]
+#[ignore = "timing measurement; run optimized, on its own, with --ignored --nocapture"]
+fn measure_streaming_beside_a_full_window() {
+    const ROUNDS: usize = 15;
+    let command = || {
+        let mut item = history_item("cmd", "");
+        item.content = ItemContent::Command {
+            command: "cargo test".into(),
+            label: "Run tests".into(),
+            working_directory: "/project".into(),
+            action: crate::chat::CommandAction::Run,
+            status: crate::chat::ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        item
+    };
+    // How many deltas arrive between two presentations; none for a chat that
+    // nobody looks at.
+    for presented_every in [None, Some(8)] {
+        for output in [false, true] {
+            let mut best = std::time::Duration::MAX;
+            let mut rows = 0;
+            for _ in 0..ROUNDS {
+                let root = tempfile::tempdir_in("/var/tmp").unwrap();
+                let mut store = Store::at(root.path().to_owned()).unwrap();
+                for index in 0..200 {
+                    store
+                        .apply(Event::Item(history_item(
+                            &format!("message-{index}"),
+                            &format!("A message of ordinary length, number {index}. ").repeat(8),
+                        )))
+                        .unwrap();
+                }
+                store.apply(Event::Item(command())).unwrap();
+                let mut presented = store.window().unwrap().items;
+                rows = presented.len();
+                let delta = format!("{}\n", "x".repeat(99));
+                let started = std::time::Instant::now();
+                for step in 0..1_000 {
+                    store
+                        .apply(if output {
+                            Event::OutputDelta {
+                                id: "cmd".into(),
+                                offset: step * delta.len(),
+                                delta: delta.clone(),
+                            }
+                        } else {
+                            Event::TextDelta {
+                                id: "answer".into(),
+                                role: Role::Assistant,
+                                thinking: false,
+                                delta: delta.clone(),
+                            }
+                        })
+                        .unwrap();
+                    if presented_every.is_some_and(|every| step % every == every - 1) {
+                        presented = store.window_reusing(&mut presented).unwrap().items;
+                    }
+                }
+                store.window_reusing(&mut presented).unwrap();
+                best = best.min(started.elapsed());
+            }
+            eprintln!(
+                "1,000 deltas, output={output}, presented every {presented_every:?}, {rows} rows: {best:?}"
+            );
+        }
+    }
 }
