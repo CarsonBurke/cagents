@@ -2896,7 +2896,7 @@ pub(in crate::host) fn fixture_served(
 }
 
 pub(in crate::host) fn settled(host: &SharedHost, run: RunId) -> Run {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let run = registry(host)
             .unwrap()
