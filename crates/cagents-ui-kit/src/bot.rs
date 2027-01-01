@@ -742,6 +742,9 @@ mod tests {
         );
         row.paused_because = Some("Its project was closed.".into());
         assert_eq!(stands(&row).0, Some(End::Paused));
+        // One started by hand since then is what its row tells of.
+        row.last_state = Some(FiringState::Waiting);
+        assert_eq!(stands(&row).0, Some(End::Asks(AttentionState::Waiting)));
         assert_eq!(
             stands(&off(queued(AWAITING_USAGE))),
             (
