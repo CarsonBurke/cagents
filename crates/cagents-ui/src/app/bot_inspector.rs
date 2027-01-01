@@ -813,12 +813,7 @@ impl Cagents {
             spoken,
             count: summary
                 .filter(|_| !open)
-                .and_then(|row| {
-                    let news = self.bot_places.news(bot_id);
-                    cagents_ui_kit::bot::Standing::of(row, news, None)
-                        .end?
-                        .off_label()
-                })
+                .and_then(|row| cagents_ui_kit::bot::off(row)?.off_label())
                 .map(|off| (off.into(), crate::ui_controls::CountTone::Neutral)),
             scope: None,
             description: None,

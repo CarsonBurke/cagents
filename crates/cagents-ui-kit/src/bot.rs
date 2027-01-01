@@ -214,7 +214,7 @@ impl End {
 }
 
 /// How `row` reads while it is off.
-fn off(row: &Summary) -> Option<End> {
+pub fn off(row: &Summary) -> Option<End> {
     if row.enabled {
         None
     } else if row.paused_because.is_some() {
@@ -276,7 +276,12 @@ impl Standing {
         };
         let doing = if asks.is_some() {
             None
-        } else if chats.working != 0 || row.active_firing.is_some() && waits.is_none() {
+        } else if chats.working != 0 {
+            Some(Doing::Working)
+        } else if chats.background > chats.left_running {
+            // A run's turn is still open while all it does is wait for this.
+            Some(Doing::Background)
+        } else if row.active_firing.is_some() && waits.is_none() {
             Some(Doing::Working)
         } else if chats.background != 0 {
             Some(Doing::Background)
@@ -324,15 +329,17 @@ fn run_due(row: &Summary) -> Option<String> {
         .waiting
         .as_deref()
         .filter(|_| waits_for_person(row).is_none())?;
-    Some(if waits != AWAITING_RETRY {
-        let mut rest = waits.chars();
-        let first = rest.next()?;
-        format!("Another run is {}{}", first.to_lowercase(), rest.as_str())
-    } else if row.reuse_agent.is_some() {
-        "Another run starts after that".to_owned()
-    } else {
-        "Another run hasn't started yet".to_owned()
-    })
+    // A retry has many causes, and what the chat is at is only one of them.
+    if waits == AWAITING_RETRY {
+        return Some("Another run is waiting to start".to_owned());
+    }
+    let mut rest = waits.chars();
+    let first = rest.next()?;
+    Some(format!(
+        "Another run is {}{}",
+        first.to_lowercase(),
+        rest.as_str()
+    ))
 }
 
 /// What `row` waits for that only the person can give. The rest it waits for
@@ -383,8 +390,8 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
 
 /// What tells `row` apart from another of its name, and how it stands: where,
 /// whether it is paused, what it does or how its last run went, and when it
-/// runs next or what starts it. Of several triggers it names the first and counts the rest,
-/// which [`trigger_words`] has for a search.
+/// runs next or what starts it. Of several triggers it names the first and
+/// counts the rest, which [`trigger_words`] has for a search.
 pub fn facts(row: &Summary, standing: &Standing, calendar: &Calendar) -> String {
     let started_by_hand = !row.enabled && row.waiting.is_some();
     let others = row.trigger_count.saturating_sub(1);
@@ -570,8 +577,13 @@ mod tests {
             ..AttentionSummary::default()
         };
         let busy = queued(AWAITING_RETRY);
-        let fresh = Summary {
-            reuse_agent: None,
+        let turn_open = AttentionSummary {
+            left_running: 0,
+            ..background
+        };
+        let under_way = Summary {
+            last_state: Some(FiringState::Running),
+            waiting: None,
             ..busy.clone()
         };
         let usage = queued(AWAITING_USAGE);
@@ -581,14 +593,14 @@ mod tests {
                 working,
                 None,
                 Doing::Working,
-                "Working · Another run starts after that".to_owned(),
+                "Working · Another run is waiting to start".to_owned(),
             ),
             (
                 &busy,
                 background,
                 Some(WAIT),
                 Doing::Background,
-                format!("{WAIT} · Another run starts after that"),
+                format!("{WAIT} · Another run is waiting to start"),
             ),
             (
                 &usage,
@@ -598,11 +610,18 @@ mod tests {
                 "Running something in the background · Another run is waiting for usage".into(),
             ),
             (
-                &fresh,
-                background,
+                &under_way,
+                turn_open,
                 Some(WAIT),
                 Doing::Background,
-                format!("{WAIT} · Another run hasn't started yet"),
+                WAIT.into(),
+            ),
+            (
+                &under_way,
+                background,
+                Some(WAIT),
+                Doing::Working,
+                format!("Working · {WAIT}"),
             ),
             (
                 &summary(),
@@ -675,7 +694,7 @@ mod tests {
                 queued(AWAITING_RETRY),
                 asks(approval),
                 AttentionState::Approval,
-                "Waiting for your permission · Another run starts after that",
+                "Waiting for your permission · Another run is waiting to start",
             ),
             (
                 off,
