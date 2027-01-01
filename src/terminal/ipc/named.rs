@@ -4526,6 +4526,7 @@ mod tests {
             builtin: None,
             pinned: false,
             project_agnostic: false,
+            repository: None,
             trigger_label: None,
             trigger_count: 0,
             other_triggers: Vec::new(),

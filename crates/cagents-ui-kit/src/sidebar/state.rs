@@ -1082,6 +1082,19 @@ impl SidebarState {
         true
     }
 
+    /// Lists each of `bots` that has a project under it, in the order given.
+    pub fn set_project_bots(&mut self, bots: &[SidebarBot]) {
+        let mut placed = BTreeMap::<_, Vec<_>>::new();
+        for bot in bots {
+            if let Some(project) = bot.project {
+                placed.entry(project).or_default().push(bot.clone());
+            }
+        }
+        if *self.nav.project_bots != placed {
+            self.nav.project_bots = Arc::new(placed);
+        }
+    }
+
     /// Replaces the cards whose agent goes on by itself once its account has
     /// usage again. Returns whether any card's attention changed.
     pub fn set_usage_waits(&mut self, cards: BTreeSet<CardId>) -> bool {
@@ -3402,7 +3415,7 @@ impl SidebarState {
             | SidebarAction::ClearRowSelection
             | SidebarAction::OpenBot(_)
             | SidebarAction::TogglePinBot { .. }
-            | SidebarAction::NewBot
+            | SidebarAction::NewBot { .. }
             | SidebarAction::AddBuiltinBot(_) => {}
         }
     }

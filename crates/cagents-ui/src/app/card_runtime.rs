@@ -711,6 +711,7 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
                 sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
                 sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
                 sidebar::SelectionRow::Channel(id) => Some(WorkspaceDestination::Channel(id)),
+                sidebar::SelectionRow::Bot(id) => Some(WorkspaceDestination::Bot(id)),
                 sidebar::SelectionRow::Card(_) => None,
             }
         }
