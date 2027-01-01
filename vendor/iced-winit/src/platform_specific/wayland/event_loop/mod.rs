@@ -72,6 +72,15 @@ pub struct SctkEventLoop {
     pub(crate) state: SctkState,
 }
 
+/// Winit's connection to the compositor, kept open.
+struct Display(#[allow(dead_code)] OwnedDisplayHandle);
+
+// SAFETY: the handle could be any platform's, so it can't say that it is
+// `Send`. Wayland's, the only one this is made with, is winit-wayland's and
+// holds a `Connection` and nothing else, which may be used and dropped on any
+// thread.
+unsafe impl Send for Display {}
+
 #[derive(Debug)]
 pub enum Error {
     Calloop(calloop::Error),
@@ -107,7 +116,7 @@ impl SctkEventLoop {
 
         let (action_tx, action_rx) = calloop::channel::channel();
         let res: std::thread::JoinHandle<Result<(), Error>> =
-            std::thread::spawn(move || {
+            crate::platform_thread::spawn(Display(display), move || {
                 let _display = connection.display();
                 let (globals, event_queue) =
                     registry_queue_init(&connection).map_err(Error::Global)?;
@@ -282,6 +291,7 @@ impl SctkEventLoop {
                         },
                         calloop::channel::Event::Closed => {
                             log::info!("Calloop channel closed.");
+                            state.shell_gone = true;
                         }
                     }
                 })
@@ -413,6 +423,7 @@ impl SctkEventLoop {
                         pending_delete: None,
                         pending_commit: None,
                         pending_blur: HashMap::new(),
+                        shell_gone: false,
                     },
                     _features: Default::default(),
                 };
@@ -476,7 +487,9 @@ impl SctkEventLoop {
                 log::info!("SCTK setup complete.");
                 let mut wayland_flush = WaylandFlush::default();
                 loop {
-                    if state.state.events_sender.is_closed() {
+                    if state.state.shell_gone
+                        || state.state.events_sender.is_closed()
+                    {
                         return Ok(());
                     }
 

@@ -196,6 +196,17 @@ dispatch immediately, so retrying would spin and flood the log while the app
 shuts down. A queue error on a healthy connection still allows dispatch to
 continue. Surfaces can still be dropped after the action channel closes.
 
+The thread reaches Winit's connection through a pointer, which doesn't keep it
+open. A window that closed with a menu open dropped the connection on the UI
+thread while this one still held the menu's popup, and letting go of that sent
+a request on the freed connection, which crashed (#12326). The thread now keeps
+a handle of Winit's display, and `platform_thread::spawn` drops it after
+everything that speaks on it. It also ends as soon as its action channel
+closes, rather than with the next event, so that the connection doesn't stay
+open for its sake. `crates/iced-contracts/tests/platform_thread.rs` covers the
+order. Remove this when the pinned dependency keeps the display open for its
+thread.
+
 A surface that sizes itself to its widgets, as libcosmic's `autosize` asks,
 is now asked for its size in physical pixels, rounded up from the widgets'
 own, on every update as on the Wayland surface paths. The pinned shell asked

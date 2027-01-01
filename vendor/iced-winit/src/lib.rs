@@ -43,6 +43,7 @@ pub mod handoff;
 pub mod input_hold;
 pub mod option_key;
 pub mod platform_specific;
+pub mod platform_thread;
 pub mod recovery;
 pub mod visibility;
 
