@@ -5328,15 +5328,9 @@ impl Cagents {
     }
 
     /// The account of `provider` the pane's project chose for its own work.
-    pub(super) fn project_account(&self, provider: Provider) -> Option<Account> {
+    pub(super) fn pane_project_account(&self, provider: Provider) -> Option<Account> {
         let (_, _, repository) = self.accounts_project()?;
-        let state = &self.account_ui;
-        state.registry.project_choice(repository, provider)?;
-        Some(
-            state
-                .registry
-                .project_default_account(repository, provider, state.homes.as_ref()),
-        )
+        self.project_account(provider, repository)
     }
 
     /// Whether the pane's project chose an account of `provider` for its own

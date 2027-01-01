@@ -673,7 +673,7 @@ impl Cagents {
     /// the one it would put first rather than the one the registry holds as
     /// the default, which only terminals start on then.
     fn next_chat_account(&self, provider: Provider, now: Millis) -> AccountId {
-        if let Some(chosen) = self.project_account(provider) {
+        if let Some(chosen) = self.pane_project_account(provider) {
             return chosen.id();
         }
         self.automatic_lead(provider)
@@ -1396,7 +1396,7 @@ impl Cagents {
         }
         // A project's own choice comes before this one.
         if let Some(own) = self
-            .project_account(provider)
+            .pane_project_account(provider)
             .and_then(|own| state.account(&own.id()))
         {
             lines.push(
