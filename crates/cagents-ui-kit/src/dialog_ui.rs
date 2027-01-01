@@ -81,8 +81,8 @@ fn held_off<'a, M: 'a>(
 
 /// A list inside a dialog's body that scrolls on its own once it is taller
 /// than `max_height`, fading into the dialog at its edges. Its scrollbar runs
-/// along the body's trailing edge. Like the body
-/// around it, it keeps the dialog's text color.
+/// along the body's trailing edge. Like the body around it, it keeps the
+/// dialog's text color.
 pub fn scrolled_region<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     max_height: f32,
@@ -469,8 +469,14 @@ mod tests {
             widget::Space::new().height(Length::Fixed(200.0)).into(),
         ]);
         let mut dialog: Element<'_, ()> = widget::container(
-            widget::container(scroller(scrolled_body(rows, Padding::ZERO)).id(list.clone()))
-                .max_height(80.0),
+            widget::container(
+                scroller(
+                    held_off(rows, INSET, Padding::ZERO).into(),
+                    design::scrollbar(),
+                )
+                .id(list.clone()),
+            )
+            .max_height(80.0),
         )
         .padding(INSET)
         .class(cosmic::theme::Container::custom(|_| Default::default()))
