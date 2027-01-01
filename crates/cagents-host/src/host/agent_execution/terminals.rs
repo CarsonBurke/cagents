@@ -103,6 +103,8 @@ pub(in crate::host) enum Guardrail {
     /// The name the person gave a pane or channel, which shows over any an
     /// agent gives it.
     Names,
+    /// What a project is called.
+    ProjectNames,
     /// Which projects chats trust, so that they start with what those bring.
     ProjectTrust,
     /// Whether this computer deletes finished worktrees automatically, and how
@@ -143,6 +145,10 @@ impl Guardrail {
             Self::Names => (
                 "Only the person gives or changes their own name for a pane or channel",
                 "Name it with `cagents pane rename` or `cagents channel rename`, which give the agent's name; it shows unless the person names it.",
+            ),
+            Self::ProjectNames => (
+                "Only the person names a project",
+                "Ask the person to rename it on the project's page in cagents.",
             ),
             Self::ProjectTrust => (
                 "Only the person says which projects chats trust",

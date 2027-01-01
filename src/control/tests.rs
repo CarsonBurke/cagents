@@ -4538,3 +4538,65 @@ fn a_timed_out_bounded_device_proof_does_not_mark_daemon_unresponsive() {
     drop(second);
     server.join().unwrap();
 }
+
+/// A request an older daemon has no encoding for is refused like one it turned
+/// away: nothing reaches it, and the connection serves the next request.
+/// Anything that retries a failed connection would otherwise hold the same
+/// request forever, with every later one behind it.
+#[test]
+fn a_request_naming_a_provider_the_daemon_predates_is_refused_and_the_next_one_is_served() {
+    use crate::{
+        agent::Provider,
+        terminal_ipc::{MISTRAL_VIBE, OPENCODE},
+    };
+    // The newest released daemon this client still connects to.
+    let protocol = crate::update::source::protocols()
+        .filter(|&protocol| protocol < OPENCODE.min(MISTRAL_VIBE))
+        .max()
+        .expect("a released daemon from before these providers");
+    let (client_stream, mut server_stream) = UnixStream::pair().unwrap();
+    let server = thread::spawn(move || {
+        let pinned = proof("session", "boot", "incarnation");
+        let connect: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        let mut connected = connected_envelope(connect.request_id, pinned.clone(), pinned.clone());
+        connected.version = protocol;
+        write_frame(&mut server_stream, &connected).unwrap();
+        let next: ClientEnvelope = read_frame(&mut server_stream).unwrap().unwrap();
+        assert_eq!(next.request, ClientRequest::ProviderStatus);
+        write_frame(
+            &mut server_stream,
+            &ServerEnvelope {
+                version: protocol,
+                request_id: Some(next.request_id),
+                proof: pinned,
+                message: ServerMessage::Response {
+                    response: ServerResponse::ProviderStatus(Vec::new()),
+                },
+            },
+        )
+        .unwrap();
+    });
+    let mut client = ControlClient::from_stream_at_source_protocol(
+        client_stream,
+        Instant::now() + Duration::from_secs(5),
+        protocol,
+    )
+    .unwrap();
+    for provider in [Provider::OpenCode, Provider::Vibe] {
+        let refused = client.provider_update(provider);
+        assert!(
+            matches!(
+                &refused,
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::InvalidRequest,
+                    retryable: false,
+                    ..
+                })
+            ),
+            "{provider:?}: {refused:?}"
+        );
+    }
+    assert!(client.provider_status().unwrap().is_empty());
+    drop(client);
+    server.join().unwrap();
+}

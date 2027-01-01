@@ -15,6 +15,7 @@ use crate::terminal_ipc::{
 
 use super::{
     ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+    unwritten,
 };
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
@@ -284,6 +285,16 @@ impl ControlClient {
         target: crate::terminal_ipc::named::RemoveAgentName,
     ) -> Result<Option<crate::terminal_ipc::named::RemoveAgentNameReply>, ControlError> {
         self.request_named(target)
+    }
+
+    /// Names a project for every window, as the person; see
+    /// [`crate::terminal_ipc::named::RenameProject`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn rename_project(
+        &mut self,
+        request: crate::terminal_ipc::named::RenameProject,
+    ) -> Result<Option<crate::terminal_ipc::named::RenameProjectReply>, ControlError> {
+        self.request_named(request)
     }
 
     /// The channel every window puts the panes it holds outside any channel
@@ -1201,7 +1212,8 @@ impl ControlClient {
             self.run.proof.clone(),
             capability,
             request,
-        )?;
+        )
+        .map_err(|error| unwritten(self.protocol, error))?;
         if budget.is_some_and(|budget| budget.reply.is_none()) {
             self.stream
                 .set_read_timeout(None)

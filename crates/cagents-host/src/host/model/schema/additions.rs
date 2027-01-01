@@ -64,6 +64,13 @@ const ADDITIONS: &[&str] = &[
          conversation BLOB PRIMARY KEY CHECK(length(conversation) = 32),
          settings TEXT NOT NULL
      ) STRICT, WITHOUT ROWID",
+    // The names the person gave projects. A release that doesn't know of them
+    // may put a folder's name back in `projects`, and closing a project doesn't
+    // forget its name, so this refers to no row there.
+    "CREATE TABLE IF NOT EXISTS project_names(
+         repository TEXT PRIMARY KEY,
+         name TEXT NOT NULL
+     ) STRICT, WITHOUT ROWID",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

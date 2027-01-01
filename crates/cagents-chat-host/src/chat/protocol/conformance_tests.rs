@@ -1,7 +1,7 @@
-//! 5-provider (6-profile) parameterized protocol conformance test suite.
+//! Parameterized protocol conformance test suite.
 //!
 //! Exercises real `Box<dyn Adapter>` instances for every supported provider
-//! profile (`Claude`, `Codex`, `Acp(Antigravity)`, `Acp(Muse)`, `Acp(OpenCode)`, and `Omp`)
+//! profile (`Claude`, `Codex`, `Acp(Antigravity)`, `Acp(Muse)`, `Acp(OpenCode)`, `Acp(Vibe)`, and `Omp`)
 //! through a shared [`ProviderDriver`] abstraction across 7 canonical protocol
 //! invariants:
 //! 1. Init & readiness (`initialization_pending`, pre-ready command rejection)
@@ -31,6 +31,7 @@ enum Profile {
     AcpAntigravity,
     AcpMuse,
     AcpOpenCode,
+    AcpVibe,
     Omp,
 }
 
@@ -134,6 +135,7 @@ fn new_driver(profile: Profile) -> Box<dyn ProviderDriver> {
         Profile::AcpAntigravity => Box::new(AcpDriver::new(Profile::AcpAntigravity)),
         Profile::AcpMuse => Box::new(AcpDriver::new(Profile::AcpMuse)),
         Profile::AcpOpenCode => Box::new(AcpDriver::new(Profile::AcpOpenCode)),
+        Profile::AcpVibe => Box::new(AcpDriver::new(Profile::AcpVibe)),
         Profile::Omp => Box::new(OmpDriver::new()),
     }
 }
@@ -938,7 +940,28 @@ impl AcpDriver {
                     super::acp::create(&super::acp::opencode::PROFILE, &launch).unwrap();
                 (adapter, "ses_0195f1a2b3c4d5e6f7a8b9c0".into())
             }
-            _ => unreachable!("AcpDriver only serves Antigravity, Muse, and OpenCode"),
+            Profile::AcpVibe => {
+                let mut vibe_env = env;
+                vibe_env.insert(
+                    "VIBE_HOME".into(),
+                    home.path().join("vibe").to_string_lossy().into_owned(),
+                );
+                let launch = Launch {
+                    provider: Provider::Vibe,
+                    recipe: LaunchRecipe {
+                        program: "vibe".into(),
+                        arguments: Vec::new(),
+                        working_directory: home.path().to_path_buf(),
+                        environment: vibe_env,
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                };
+                let (_, adapter) = super::acp::create(&super::acp::vibe::PROFILE, &launch).unwrap();
+                (adapter, "2b7a9c10-6f2d-4c8e-9b13-4d7e8a901234".into())
+            }
+            _ => unreachable!("AcpDriver only serves Antigravity, Muse, OpenCode, and Vibe"),
         };
         Self {
             _home: home,
@@ -978,6 +1001,28 @@ impl AcpDriver {
                     "sessionCapabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}}
                 },
                 "agentInfo": {"name": "OpenCode", "version": "1.17.13"}
+            }),
+            Profile::AcpVibe => json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "auth": {"logout": {}},
+                    "loadSession": true,
+                    "mcpCapabilities": {"http": true, "sse": false},
+                    "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+                    "sessionCapabilities": {
+                        "close": {},
+                        "delete": {},
+                        "list": {},
+                        "fork": {},
+                        "resume": {},
+                        "title": {}
+                    }
+                },
+                "agentInfo": {
+                    "name": "@mistralai/mistral-vibe",
+                    "title": "Mistral Vibe",
+                    "version": "3.2.10"
+                }
             }),
             _ => unreachable!(),
         }
@@ -1090,6 +1135,56 @@ impl AcpDriver {
                         "options": [
                             {"value": "opencode/big-pickle", "name": "Big Pickle"},
                             {"value": "openai/gpt-5", "name": "GPT-5"}
+                        ]
+                    }
+                ]
+            }),
+            Profile::AcpVibe => json!({
+                "sessionId": self.session_id,
+                "modes": {
+                    "currentModeId": "accept-edits",
+                    "availableModes": [
+                        {"id": "ask", "name": "Ask", "description": "Ask before edits and commands."},
+                        {"id": "accept-edits", "name": "Accept edits", "description": "Approve file edits without asking."},
+                        {"id": "smart-approve", "name": "Smart approve", "description": "Approve safe actions automatically."},
+                        {"id": "auto-approve", "name": "Auto-approve", "description": "Approve every action without asking."}
+                    ]
+                },
+                "configOptions": [
+                    {
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "accept-edits",
+                        "options": [
+                            {"value": "ask", "name": "Ask"},
+                            {"value": "accept-edits", "name": "Accept edits"},
+                            {"value": "smart-approve", "name": "Smart approve"},
+                            {"value": "auto-approve", "name": "Auto-approve"}
+                        ]
+                    },
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "devstral-2",
+                        "options": [
+                            {"value": "devstral-2", "name": "Devstral 2"}
+                        ]
+                    },
+                    {
+                        "id": "thinking",
+                        "name": "Thinking",
+                        "category": "thought_level",
+                        "type": "select",
+                        "currentValue": "medium",
+                        "options": [
+                            {"value": "off", "name": "Off"},
+                            {"value": "low", "name": "Low"},
+                            {"value": "medium", "name": "Medium"},
+                            {"value": "high", "name": "High"}
                         ]
                     }
                 ]
@@ -1243,6 +1338,7 @@ impl ProviderDriver for AcpDriver {
             Profile::AcpAntigravity => "Authentication required: please log in to Antigravity",
             Profile::AcpMuse => "Authentication required: please log in to Muse",
             Profile::AcpOpenCode => "Authentication required: run `opencode auth login`",
+            Profile::AcpVibe => "Authentication required: please log in to Mistral Vibe",
             _ => unreachable!(),
         };
         self.adapter
@@ -2495,6 +2591,7 @@ profile_conformance_suite!(codex, Profile::Codex);
 profile_conformance_suite!(acp_antigravity, Profile::AcpAntigravity);
 profile_conformance_suite!(acp_muse, Profile::AcpMuse);
 profile_conformance_suite!(acp_opencode, Profile::AcpOpenCode);
+profile_conformance_suite!(acp_vibe, Profile::AcpVibe);
 profile_conformance_suite!(omp, Profile::Omp);
 
 mod acp_muse_extensions {

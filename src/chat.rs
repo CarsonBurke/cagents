@@ -108,7 +108,7 @@ pub(crate) use session_launch::{
 #[cfg(feature = "host")]
 pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
-    managed_claude_attribution,
+    managed_claude_attribution, vibe_configured_bypass,
 };
 pub use session_launch::{
     antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,
@@ -315,10 +315,8 @@ mod authentication_tests;
 ///
 /// A transcript is read while the work is happening, so the hour and minute
 /// are what place an entry; the date would be noise in a conversation that
-/// lasts an afternoon. `localtime_r` is used because the reader's own
-/// timezone is the only one that answers "when did this happen", and the
-/// daemon that writes a stamp runs on the same machine as the surface that
-/// reads it.
+/// lasts an afternoon. It is in the reader's own timezone, the only one that
+/// answers "when did this happen".
 pub fn clock_label(unix_ms: u64) -> String {
     let seconds = i64::try_from(unix_ms / 1000).unwrap_or(i64::MAX);
     local_time(seconds).map_or_else(String::new, |time| time.clock())
@@ -346,23 +344,23 @@ impl LocalTime {
 }
 
 /// Where `unix_seconds` falls on the reader's local calendar, or `None` for a
-/// time the platform cannot represent.
+/// time the calendar cannot represent.
+///
+/// It is not asked of the C library: glibc parses the zone's rules again for
+/// each time past the changes its file lists, which took an eighth of the
+/// work of redrawing a sidebar with scheduled chats.
 pub fn local_time(unix_seconds: i64) -> Option<LocalTime> {
-    let seconds = unix_seconds as libc::time_t;
-    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `localtime_r` writes into the caller's `tm` and reads only the
-    // time it is given, so it is sound for any `time_t` value.
-    if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
-        return None;
-    }
+    let at = jiff::Timestamp::from_second(unix_seconds)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::system());
     Some(LocalTime {
-        day_of_year: parts.tm_yday,
-        year: parts.tm_year,
-        weekday: parts.tm_wday.clamp(0, 6) as usize,
-        month: parts.tm_mon.clamp(0, 11) as usize,
-        day: parts.tm_mday,
-        hour: parts.tm_hour,
-        minute: parts.tm_min,
+        day_of_year: i32::from(at.day_of_year()) - 1,
+        year: i32::from(at.year()) - 1900,
+        weekday: usize::from(at.weekday().to_sunday_zero_offset().unsigned_abs()),
+        month: usize::from((at.month() - 1).unsigned_abs()),
+        day: i32::from(at.day()),
+        hour: i32::from(at.hour()),
+        minute: i32::from(at.minute()),
     })
 }
 

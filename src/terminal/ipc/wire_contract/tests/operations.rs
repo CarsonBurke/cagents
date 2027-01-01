@@ -87,6 +87,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         PromptDevices,
         RecoverTerminal,
         RemoveAgentName,
+        RenameProject,
         ReopenObservedProject,
         ResolveExistingChat,
         RoutingUsage,

@@ -1,13 +1,16 @@
 //! Workspace SQL owns its own serialized connection. HostState is borrowed only
 //! for resident admission, subscription and publication, never for layout SQL.
 use super::{
-    model::{ChatSourceEdit, CreateChannelSpec, DeltaApplied, EditError, Registry, shows_resumed},
+    model::{
+        ChatSourceEdit, CreateChannelSpec, DeltaApplied, EditError, Registry, require_shown,
+        shows_resumed,
+    },
     state::{ClientId, SharedHost, TerminalAgent},
     torture_fault,
 };
 use crate::{
     model::{CardId, CardKind, HostSessionProof, TerminalId, TerminalSession},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode},
+    terminal_ipc::{PROTOCOL_VERSION, ProtocolError, ProtocolErrorCode},
     workspace_model::{
         ModelEdit, WORKSPACE_WRITER_UNAVAILABLE, WorkspaceModel,
         views::{Change, Pane, Scope},
@@ -60,7 +63,7 @@ pub(super) use file_open::open_file;
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
-pub(super) use rename::{remove_agent_name, rename};
+pub(super) use rename::{remove_agent_name, rename, rename_project};
 
 /// A store that has no room, or that another write holds, refused nothing
 /// about the request itself, so a window keeps its change and asks again.
@@ -512,6 +515,10 @@ fn commit_then_guarded_with_channel<T, G>(
     let creator = (matches!(&edit, ModelEdit::CreateChannel { .. }) || create_channel.is_some())
         .then(|| super::agent_execution::terminals::acting_for(host, origin))
         .flatten();
+    let speaks = host
+        .watchers()
+        .delivery(origin)
+        .map_or(PROTOCOL_VERSION, |delivery| delivery.protocol());
     let writer = writer(host)?;
     // Always acquire this mutex outside HostState. Retain it through
     // publication so concurrent layout requests publish in commit order.
@@ -647,6 +654,7 @@ fn commit_then_guarded_with_channel<T, G>(
             creator,
             create_channel.as_ref(),
             |seen, sql| {
+                require_shown(sql, &edit, speaks)?;
                 guard(seen, sql).map(|guard| {
                     (
                         guard,

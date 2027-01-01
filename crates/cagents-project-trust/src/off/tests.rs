@@ -1590,6 +1590,50 @@ fn codex_is_told_no_by_every_name_of_the_project() {
     );
 }
 
+/// Mistral Vibe goes by the closest folder it was told of, and by none it
+/// wasn't.
+#[test]
+fn mistral_vibe_says_what_a_project_it_trusts_still_brings() {
+    let fixture = Fixture::new();
+    let said_in = |folder| {
+        let recipe = fixture.recipe(folder, &[]);
+        let place = fixture.place(folder).unwrap();
+        start_off(Provider::Vibe, &recipe, &place, false).map(says)
+    };
+    let said = || said_in("project");
+    assert_eq!(said(), None);
+    fixture.write("project/.vibe/hooks.toml", "");
+    fixture.write("project/.vibe/tools/one.py", "");
+    fixture.write("project/AGENTS.md", "");
+    let brought = "hooks, tools and instructions";
+    let says = said().unwrap();
+    assert!(says.contains("started without"), "{says}");
+    assert!(says.contains(brought), "{says}");
+    let folder = |name: &str| fixture.path(name).to_string_lossy().into_owned();
+    let record = "home/.vibe/trusted_folders.toml";
+    let (around, project) = (
+        folder("").trim_end_matches('/').to_owned(),
+        folder("project"),
+    );
+    fixture.write(record, &format!("trusted = [{around:?}]"));
+    let says = said().unwrap();
+    assert!(says.starts_with("You trusted"), "{says}");
+    assert!(says.contains(brought), "{says}");
+    fixture.write(
+        record,
+        &format!("trusted = [{around:?}]\nuntrusted = [{project:?}]"),
+    );
+    assert!(said().unwrap().contains("started without"));
+    fixture.write(record, "[");
+    assert!(said().unwrap().starts_with("If you trusted"));
+    // From a folder in the project it reads only the instructions and
+    // settings around that.
+    fixture.write("project/inner/file", "");
+    let inner = said_in("project/inner").unwrap();
+    assert!(inner.contains("instructions"), "{inner}");
+    assert!(!inner.contains("hooks"), "{inner}");
+}
+
 #[test]
 fn a_provider_that_cannot_leave_a_project_out_says_what_still_runs() {
     let fixture = Fixture::new();

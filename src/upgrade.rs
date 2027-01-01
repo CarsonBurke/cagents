@@ -579,6 +579,12 @@ fn provider_running<'a>(
         | "codex-x86_64-unknown-linux-musl" => Some(Provider::Codex),
         // Meta's launcher, a script, execs this and is gone.
         name if name.starts_with("muse-bin-") => Some(Provider::Muse),
+        // A Python package installs its programs as scripts.
+        name if is_python(name) => arguments
+            .next()
+            .and_then(|script| std::str::from_utf8(script).ok())
+            .and_then(|script| Path::new(script).file_name()?.to_str())
+            .and_then(Provider::from_acp_program),
         ".claude-wrapped" if is_nix_wrapped_image(executable, "claude-code-") => {
             Some(Provider::Claude)
         }
@@ -593,8 +599,18 @@ fn provider_running<'a>(
         {
             Some(Provider::Claude)
         }
-        name => Provider::from_executable(&executable.with_file_name(name)),
+        name => Provider::from_executable(&executable.with_file_name(name))
+            .or_else(|| Provider::from_acp_program(name)),
     }
+}
+
+/// `python`, `python3` or `python3.13`.
+fn is_python(name: &str) -> bool {
+    name.strip_prefix("python").is_some_and(|version| {
+        version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    })
 }
 
 /// What a program was called before its own update moved it aside, which it goes

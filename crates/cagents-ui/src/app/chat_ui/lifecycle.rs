@@ -461,7 +461,7 @@ impl Cagents {
     /// That `provider` isn't installed where this window's conversations
     /// run, naming for a draft the provider the model menu can start instead.
     /// `tried` when a start has just failed for it.
-    pub(super) fn missing_provider_note(
+    pub(in crate::app) fn missing_provider_note(
         &self,
         provider: Provider,
         draft: bool,
@@ -469,6 +469,13 @@ impl Cagents {
     ) -> String {
         let name = provider.label();
         let remote = crate::device::selected().map(|device| device.name.as_str());
+        if let Some(device) = remote
+            && self.account_ui.is_unsupported(provider)
+        {
+            return format!(
+                "{name} needs a newer cagents on {device}. Update cagents there, or choose another model."
+            );
+        }
         let instead = draft
             .then(|| {
                 view::MODEL_FAMILIES.into_iter().find(|other| {

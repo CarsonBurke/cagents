@@ -159,6 +159,7 @@ pub fn selection_row_focus_id(row: SelectionRow) -> Id {
         SelectionRow::Worktree(project, id) => worktree_row_id("worktree.open", project, id),
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
+        SelectionRow::Bot(id) => bot_row_focus_id(id),
     }
 }
 
@@ -314,10 +315,15 @@ pub struct BotWarning {
     pub failed: bool,
 }
 
-/// One bot presented in the sidebar's Bots section or in Bot Mode.
+/// One bot presented in the sidebar: under its project, in the Bots section or
+/// in Bot Mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarBot {
     pub id: uuid::Uuid,
+    /// The listed project it works in, which its row is under. The Bots section
+    /// has those that work in none or in every one, and those whose project
+    /// isn't listed.
+    pub project: Option<ProjectId>,
     pub revision: u64,
     pub name: String,
     pub pinned: bool,
@@ -445,8 +451,9 @@ pub struct SidebarModel {
     /// Whether the daemon keeps a steward queue, which a worktree's menu then
     /// offers to put its work on.
     pub steward_queue: bool,
-    /// Daemon-owned bots shown in the Bots section above Projects (pinned)
-    /// and in full when the sidebar switches to Bot Mode.
+    /// Daemon-owned bots, shown in full when the sidebar switches to Bot Mode.
+    /// Otherwise each is under its project, which
+    /// [`SidebarState::set_project_bots`] has, or in the Bots section.
     pub bots: SharedRevisioned<Vec<SidebarBot>>,
     pub bot_list: BotList,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
@@ -730,6 +737,7 @@ impl SidebarModel {
             unborn: false,
             steward: self.steward_queue,
             pull_requests: None,
+            fold: None,
         }
     }
 
@@ -4153,6 +4161,9 @@ struct NavigationListState {
     /// The requests of each project that wait for the user's approval with no
     /// open pane to show them, oldest first.
     project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    /// The bots of each listed project that has any, in the order their rows
+    /// take.
+    project_bots: Arc<BTreeMap<ProjectId, Vec<SidebarBot>>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -4269,39 +4280,6 @@ impl NavigationListState {
     /// Whether `project`'s checkout rows are drawn.
     fn shows_checkouts(&self, project: ProjectId) -> bool {
         self.worktree_display(project).shows_checkouts()
-    }
-
-    /// What the list draws under `project`'s heading, and so whether pressing
-    /// the heading has anything to fold.
-    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        match self.filter {
-            // A repository's open pane has a row there, its own or its
-            // checkout's, unless its checkouts were never read. A folder's
-            // has none.
-            SidebarFilter::All => {
-                let checkouts = self.shows_checkouts(project.id);
-                navigation::Listed {
-                    search: self.has_search_query(),
-                    channels: true,
-                    checkouts,
-                    panes: self.lists_panes(project)
-                        || (project.kind == ProjectKind::Git
-                            && checkouts
-                            && !project.worktrees.is_empty()),
-                }
-            }
-            // It names the channels and panes that need the person, and keeps
-            // those at work apart from the heading, under Working.
-            SidebarFilter::Attention => navigation::Listed {
-                search: self.has_search_query(),
-                channels: project
-                    .channels
-                    .iter()
-                    .any(|channel| self.lists_channel(channel)),
-                checkouts: false,
-                panes: project.panes.iter().any(|card| self.lists_card(card)),
-            },
-        }
     }
 
     /// How many selected checkouts a deletion of the selection leaves out: a
@@ -4442,12 +4420,27 @@ impl NavigationListState {
         }
     }
 
+    /// What the project's linked worktrees ask for together.
+    ///
+    /// A repository can list thousands of worktrees and only a few have
+    /// anything to say, so each is looked up among those few.
     fn grouped_attention(&self, project: &SidebarProject) -> AttentionSummary {
         let primary = primary_worktree_id(project);
+        let first = WorktreeId::from_uuid(uuid::Uuid::nil());
+        let speaking: Vec<(WorktreeId, AttentionSummary)> = self
+            .worktree_attention_map()
+            .range((project.id, first)..)
+            .take_while(|((owner, _), _)| *owner == project.id)
+            .filter(|((_, worktree), _)| Some(*worktree) != primary)
+            .map(|((_, worktree), summary)| (*worktree, *summary))
+            .collect();
         let mut summary = AttentionSummary::default();
+        if speaking.is_empty() {
+            return summary;
+        }
         for worktree in &project.worktrees {
-            if Some(worktree.id) != primary {
-                summary.add(self.worktree_attention(project.id, worktree.id));
+            if let Ok(at) = speaking.binary_search_by_key(&worktree.id, |(id, _)| *id) {
+                summary.add(speaking[at].1);
             }
         }
         summary
@@ -4549,6 +4542,15 @@ impl NavigationListState {
             row,
             card.attention.needs_attention() || self.retained_in_attention(row),
             card.attention.waits_on_user(),
+        )
+    }
+
+    /// Whether the Attention list names `bot` under its project.
+    fn lists_bot(&self, bot: &SidebarBot) -> bool {
+        self.held_in_list(
+            SelectionRow::Bot(bot.id),
+            bot.needs_attention(),
+            bot.end == Some(crate::bot::End::WaitsForInput),
         )
     }
 
@@ -4666,6 +4668,14 @@ impl NavigationListState {
     /// header whether or not the project is folded.
     fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
         self.project_requests
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The bots that work in `project`.
+    fn project_bots(&self, project: ProjectId) -> &[SidebarBot] {
+        self.project_bots
             .get(&project)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -5002,6 +5012,8 @@ pub enum SidebarAction {
     },
     OpenFirstSearchResult,
     FocusFirstSearchResult,
+    /// Shows a project's own page.
+    OpenProjectPage(ProjectId),
     /// Gives a project's grip the keyboard, where its row is now.
     FocusProjectGrip(ProjectId),
     ScrollProjects(f32),
@@ -5108,7 +5120,10 @@ pub enum SidebarAction {
     BotSearchChanged(String),
     Bots(BotsAction),
     /// Starts creating a new bot.
-    NewBot,
+    NewBot {
+        /// The one it is to work in, chosen in its form otherwise.
+        project: Option<ProjectId>,
+    },
     /// Adds a built-in bot template by key.
     AddBuiltinBot(&'static str),
     /// Shows or hides the search controls. Hiding them returns the keyboard
@@ -5668,7 +5683,7 @@ pub fn hand_on_from_rows<T: Send + 'static>(
                     SelectionRow::Worktree(project, id) => {
                         Some(worktree_row_id("worktree.delete", project, id))
                     }
-                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                    SelectionRow::Project(_) | SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
                 };
                 std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
