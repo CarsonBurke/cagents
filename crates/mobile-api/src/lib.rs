@@ -2227,7 +2227,7 @@ pub enum SendNow {
     Delivering,
     /// The turn couldn't take them in, so it stopped and they start the next.
     Stopped,
-    /// Nothing was waiting that could go early; they go when the turn ends.
+    /// No message could go early. The queue keeps its original timing.
     Declined,
     #[serde(other)]
     Unknown,
@@ -2308,6 +2308,22 @@ pub struct QueuedMessage {
     /// step: it can no longer be removed, and Send now does not count it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub with_agent: bool,
+    /// Absent on older computers. This says when a message goes. Only
+    /// `with_agent` says whether the computer has already handed it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<QueueTiming>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueTiming {
+    NextStep,
+    NextTurn,
+    AfterCompaction,
+    /// A stop or refusal left the message waiting for the person to send it.
+    Held,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

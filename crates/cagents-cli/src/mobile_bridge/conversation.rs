@@ -2043,9 +2043,7 @@ pub(super) fn admissible(
             }
             if !snapshot.send_now_askable() {
                 return refuse(match snapshot.send_now {
-                    Some(chat::SendNow::Declined) => {
-                        "Nothing queued could go early; it goes when this turn ends."
-                    }
+                    Some(chat::SendNow::Declined) => "The agent couldn’t take the queue early.",
                     Some(_) => "The queue is already on its way.",
                     None if snapshot.stopping() && capabilities.queue_holds => {
                         "The turn is stopping; the queue then waits for you."
@@ -2053,7 +2051,7 @@ pub(super) fn admissible(
                     None if snapshot.stopping() => {
                         "The turn is stopping; the queue goes once it has."
                     }
-                    None => "The queue goes when this turn ends.",
+                    None => "This queue can’t be sent early.",
                 });
             }
             Ok(Command::SendQueuedNow)
