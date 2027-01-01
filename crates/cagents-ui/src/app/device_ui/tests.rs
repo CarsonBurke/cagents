@@ -4636,6 +4636,28 @@ fn the_file_an_older_dialog_had_open_opens_in_a_pane() {
     }
 }
 
+/// A restored pane that is still reading its file may have unsaved edits to
+/// put back, so the older dialog's file opens beside it, not in its place.
+#[test]
+fn the_older_dialogs_file_leaves_a_pane_that_is_still_reading() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.open_file_in_pane(None, "/remote/project/main.rs".into(), None));
+    let reading = app.workspace.focused().unwrap();
+    let kept = serde_json::json!({
+        "device": null, "directory": "/remote/project", "file": "logo.svg", "panel": "Files",
+    });
+    drop(app.reopen_files(serde_json::from_value(kept).unwrap()));
+    assert_ne!(app.workspace.focused(), Some(reading));
+    let CardKind::Repository(view) = &app.card_state(reading).unwrap().kind else {
+        panic!("the pane still shows a file");
+    };
+    assert!(
+        view.selected_file
+            .as_ref()
+            .is_some_and(|file| file.ends_with("main.rs"))
+    );
+}
+
 /// A copy whose pane closes just as it arrives has nobody to open it, so it
 /// doesn't stay in the cache.
 #[tokio::test]

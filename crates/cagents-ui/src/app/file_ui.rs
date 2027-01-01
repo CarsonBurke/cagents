@@ -968,7 +968,11 @@ impl Cagents {
                     .nth(1);
                 [Some(source), next].into_iter().flatten().find(|card| {
                     file_pane(*card).is_some_and(|runtime| {
-                        runtime.descriptor.selected_file.is_some() && !runtime.blocks_navigation()
+                        // Edits kept for a file come back once it is read, so
+                        // until then nothing says whether the pane has any.
+                        runtime.descriptor.selected_file.is_some()
+                            && !runtime.document_opening()
+                            && !runtime.blocks_navigation()
                     })
                 })
             });
