@@ -2033,6 +2033,9 @@ impl Server {
                     }
                     if request.method == "watch" {
                         let watch = self.invoke(request).and_then(|_| self.watcher.subscribe());
+                        if watch.is_ok() {
+                            self.actor.wake();
+                        }
                         reply.send(connections::Answer::Watch(watch));
                         orphans.run();
                         continue;
