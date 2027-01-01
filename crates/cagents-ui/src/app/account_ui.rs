@@ -99,7 +99,7 @@ fn remote_lifecycle<T: serde::de::DeserializeOwned>(
 pub(super) use table::Sort;
 
 /// An account's `name` on one line, an address with what follows its `@`
-/// muted: the part before it is what tells a person's accounts apart.
+/// receding: the part before it is what tells a person's accounts apart.
 fn account_name<'a>(name: String) -> crate::ui_controls::FadeText<'a> {
     let domain = name
         .split_once('@')
@@ -107,7 +107,7 @@ fn account_name<'a>(name: String) -> crate::ui_controls::FadeText<'a> {
         .map(|(user, _)| user.len()..name.len());
     let text = crate::ui_controls::fade_text(name);
     match domain {
-        Some(domain) => text.tint(domain, cosmic::theme::Text::Custom(design::muted_text)),
+        Some(domain) => text.tint(domain, cosmic::theme::Text::Custom(design::secondary_text)),
         None => text,
     }
 }

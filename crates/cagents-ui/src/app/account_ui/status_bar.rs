@@ -1362,7 +1362,7 @@ impl Cagents {
         let mut lines: Vec<Element<'_, Message>> = vec![
             widget::row::with_children(vec![
                 design::body(label)
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .class(cosmic::theme::Text::Custom(design::secondary_text))
                     .wrapping(cosmic::iced::widget::text::Wrapping::None)
                     .into(),
                 iced::widget::Space::new().width(Length::Fill).into(),
@@ -1467,7 +1467,7 @@ impl Cagents {
         if names_agent && !name.starts_with(provider.label()) {
             spoken.insert(0, provider.label().to_owned());
         }
-        let quiet = || cosmic::theme::Text::Custom(design::muted_text);
+        let quiet = || cosmic::theme::Text::Custom(design::secondary_text);
         let figure =
             |text: String| design::body(text).wrapping(cosmic::iced::widget::text::Wrapping::None);
 
@@ -1508,7 +1508,11 @@ impl Cagents {
             .class(if stopped.is_none() && !summary.known {
                 quiet()
             } else {
-                summary.tone.text_class()
+                match summary.tone.text_class() {
+                    // As strong as the name it is read with.
+                    cosmic::theme::Text::Default => full_ink(),
+                    class => class,
+                }
             })
             .into();
         let (amount_width, resets_width) = column_widths();
@@ -1673,13 +1677,16 @@ fn popover_heading<'a>(provider: Option<Provider>, title: &'static str) -> Eleme
     let mut items: Vec<Element<'a, Message>> = Vec::new();
     items.extend(provider.map(agent_icon));
     items.push(
-        widget::container(design::heading(title))
-            .width(Length::Fill)
-            .into(),
+        widget::container(
+            design::heading(title)
+                .font(design::section_heading_font())
+                .class(full_ink()),
+        )
+        .width(Length::Fill)
+        .into(),
     );
     items.push(
         crate::ui_controls::icon_button(Icon::PopOut, "Manage accounts")
-            .compact()
             .on_press(Message::AccountUi(Action::OpenPane))
             .into(),
     );
@@ -1690,9 +1697,27 @@ fn popover_heading<'a>(provider: Option<Provider>, title: &'static str) -> Eleme
     )
     .padding(Padding {
         left: design::list::INSET,
+        // The glyph, not the target around it, ends where the rows' content
+        // does.
+        right: design::list::INSET
+            - (design::PRIMARY_CONTROL_SIZE - f32::from(design::ROW_ICON_SIZE)) / 2.0,
         ..Padding::ZERO
     })
     .into()
+}
+
+/// The ink of a row's name, for the text that is read with it.
+fn full_ink() -> cosmic::theme::Text {
+    cosmic::theme::Text::Custom(|theme| cosmic::iced::widget::text::Style {
+        color: Some(theme.current_container().on.into()),
+        ..Default::default()
+    })
+}
+
+fn quiet_line<'a>(text: &'static str) -> Element<'a, Message> {
+    one_line(text)
+        .class(cosmic::theme::Text::Custom(design::secondary_text))
+        .into()
 }
 
 /// What the rows' columns are, over where each starts.
@@ -1701,13 +1726,13 @@ fn column_headings<'a>(mode: AccountUsageDisplay) -> Element<'a, Message> {
     widget::container(
         widget::row::with_children(vec![
             iced::widget::Space::new().width(Length::Fill).into(),
-            widget::container(one_line(match mode {
+            widget::container(quiet_line(match mode {
                 AccountUsageDisplay::Left => "Weekly limit left",
                 AccountUsageDisplay::Used => "Weekly limit used",
             }))
             .width(amount_width)
             .into(),
-            widget::container(one_line("Resets in"))
+            widget::container(quiet_line("Resets in"))
                 .width(resets_width)
                 .into(),
         ])

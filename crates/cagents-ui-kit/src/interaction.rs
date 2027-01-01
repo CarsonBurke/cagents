@@ -1574,6 +1574,8 @@ thread_local! {
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
+    /// A menu closed on an Escape the application is still to see.
+    static MENU_ESCAPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long after a key did something a second press of it is taken for the
@@ -1835,6 +1837,19 @@ pub(crate) fn rest_menu_key(event: &Event) {
             rest_answer_key(MENU_SECOND_PRESS.get());
         }
     }
+}
+
+/// Notes that Escape closed a menu that tells the application nothing of it.
+/// The application sees the press all the same, and asks
+/// [`take_menu_escape`] before it closes what the menu was open over.
+pub(crate) fn note_menu_escape() {
+    MENU_ESCAPED.set(true);
+}
+
+/// Whether the Escape that has just reached the application closed a menu,
+/// said once.
+pub fn take_menu_escape() -> bool {
+    MENU_ESCAPED.take()
 }
 
 /// Whether `event` is what is left of a press a menu took: a repeat, or the

@@ -454,7 +454,7 @@ pub fn scrolling_popover_surface<'a, Message: Clone + 'static>(
     close: Close<Message>,
     scale: f32,
 ) -> Element<'a, Message> {
-    framed_surface(content, close, scale, SCROLLING_PADDING)
+    framed_surface(content, close, scale, iced::Padding::new(SCROLLING_PADDING))
 }
 
 fn framed_surface<'a, Message: Clone + 'static>(
@@ -2106,8 +2106,8 @@ fn menu_hint(theme: &cosmic::Theme) -> iced::widget::text::Style {
 ///
 /// The viewport runs to the frame's border, so content leaves through the
 /// popover's edge and fades into it, rather than being cut off a padding's
-/// width short of it. The sides keep the frame's inset, which holds the fade
-/// and the scrollbar's thumb clear of the rounded corners.
+/// width short of it. The fade follows the frame's rounded corners, and the
+/// scrollbar floats in the trailing inset.
 pub fn scrolling_popover<'a, Message: Clone + 'static>(
     anchor: impl Into<Element<'a, Message>>,
     content: Option<Element<'a, Message>>,
@@ -2119,7 +2119,7 @@ pub fn scrolling_popover<'a, Message: Clone + 'static>(
         content,
         position,
         close,
-        SCROLLING_PADDING,
+        iced::Padding::new(SCROLLING_PADDING),
         design::elevated(),
     )
 }
@@ -2143,17 +2143,13 @@ pub(super) fn parted_popover<'a, Message: Clone + 'static>(
 }
 
 /// A [`scrolling_popover`]'s frame padding: its scroll region runs to the
-/// border above and below, and keeps [`SCROLLING_FRAME`] at the sides.
-const SCROLLING_PADDING: iced::Padding = iced::Padding {
-    top: design::BORDER_WIDTH,
-    bottom: design::BORDER_WIDTH,
-    left: SCROLLING_FRAME,
-    right: SCROLLING_FRAME,
-};
+/// border on every side, and [`popover_scroll`] insets what it scrolls.
+const SCROLLING_PADDING: f32 = design::BORDER_WIDTH;
 
 /// The scrolling body of a [`scrolling_popover`], at most `max_height` tall,
-/// with its content `inset` from every side of the popover's frame and the
-/// scrollbar's rail besides on the trailing side.
+/// with its content `inset` from every side of the popover's frame. The
+/// scrollbar's rail lies within the trailing inset, so what ends at the
+/// content's edges is as far from one side as from the other.
 ///
 /// The vertical inset scrolls with the content, so the first and last items
 /// sit `inset` from the frame until it scrolls, and what passes an edge fades
@@ -2164,38 +2160,48 @@ pub fn popover_scroll<'a, Message: 'a>(
     max_height: f32,
     inset: f32,
 ) -> Element<'a, Message> {
-    let side = (inset - SCROLLING_FRAME).max(0.0);
-    let end = inset - design::BORDER_WIDTH;
-    widget::container(crate::interaction::overflow_fade_y(
-        widget::scrollable(
-            widget::container(content).padding(design::with_vertical_rail(iced::Padding {
-                top: end,
-                bottom: end,
-                left: side,
-                right: side,
-            })),
-        )
+    const _: () = assert!(SCROLLING_FRAME >= design::SCROLLBAR_GUTTER);
+    let side = inset.max(SCROLLING_FRAME) - SCROLLING_PADDING;
+    let end = inset - SCROLLING_PADDING;
+    // The rail is left unfaded, so only the leading corners are the frame's.
+    let corner = design::RADIUS_M - SCROLLING_PADDING;
+    widget::container(crate::interaction::overflow_fade_y_rounded(
+        widget::scrollable(widget::container(content).padding(iced::Padding {
+            top: end,
+            bottom: end,
+            left: side,
+            right: side,
+        }))
         .id(id)
         .direction(iced::widget::scrollable::Direction::Vertical(
             design::scrollbar(),
         ))
         .height(Length::Shrink),
         design::floating_fill,
+        iced::border::Radius {
+            top_left: corner,
+            bottom_left: corner,
+            ..iced::border::Radius::default()
+        },
     ))
     .max_height(max_height)
     .into()
 }
 
-/// How far a [`scrolling_popover`]'s scroll region sits from each side of
-/// the frame. A fade or a scrollbar thumb this far in stays inside the
-/// rounded corners.
+/// The least a [`popover_scroll`]'s content is inset from each side of the
+/// frame, which leaves the scrollbar's rail its room.
 pub const SCROLLING_FRAME: f32 = space::S;
 
 /// The width to give a [`scrolling_popover`]'s body so the popover is as
-/// wide as a [`popover`] around content `width` wide: its frame is wider by
-/// the difference in their side insets.
+/// wide as a [`popover`] around content `width` wide. The body holds its
+/// insets itself, but for the frame's border.
 pub fn scrolling_width(width: f32) -> f32 {
-    (width - 2.0 * (SCROLLING_FRAME - space::XS)).max(0.0)
+    (width + 2.0 * (space::XS - SCROLLING_PADDING)).max(0.0)
+}
+
+/// How wide a [`scrolling_popover`] is around a body `width` wide.
+pub fn scrolling_popover_width(width: f32) -> f32 {
+    width + 2.0 * SCROLLING_PADDING
 }
 
 fn framed<'a, Message: Clone + 'static>(

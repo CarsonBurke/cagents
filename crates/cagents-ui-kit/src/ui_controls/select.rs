@@ -1179,6 +1179,9 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 }
                 match key {
                     keyboard::Key::Named(Named::Escape) => {
+                        if !repeat {
+                            crate::interaction::note_menu_escape();
+                        }
                         self.state.close();
                         shell.request_redraw();
                         shell.capture_event();

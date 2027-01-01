@@ -1582,8 +1582,12 @@ impl Cagents {
         // A surface answered this Escape before the window saw it: running
         // the chain too would answer it twice, such as by closing the menu
         // whose question an account popover withdrew, or the Files dialog
-        // the image viewer just closed back to.
-        if std::mem::take(&mut self.input_focus.escape_answered) && is_escape_press(&event) {
+        // the image viewer just closed back to. A select's menu answers it
+        // within its control, which sends nothing.
+        if is_escape_press(&event)
+            && (crate::interaction::take_menu_escape()
+                | std::mem::take(&mut self.input_focus.escape_answered))
+        {
             return (Task::none(), Projection::Unchanged);
         }
         if self.quick_chat_answered(&event) {

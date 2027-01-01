@@ -1980,3 +1980,90 @@ fn the_bar_takes_color_only_when_the_chat_in_front_cannot_go_on() {
         "another account takes over"
     );
 }
+
+/// What ends at the popover's edges is as far from one side as from the
+/// other, its scrollbar's room included, and the heading's icon and the
+/// choice of new chats' account end where the rows do.
+#[test]
+fn the_popover_is_even_on_both_sides() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.85);
+    let name = app
+        .account_ui
+        .display_name(app.account_ui.account(&id).unwrap());
+    account(&mut app, Provider::Claude, 2, 0.25);
+    drop(app.update(Message::AccountUi(Action::AccountList(
+        PopupScope::Provider(Provider::Claude),
+    ))));
+    let placed = places(app.account_popover_content(), 700.0);
+    let find = |start: &str| {
+        placed
+            .iter()
+            .find(|(label, ..)| label.starts_with(start))
+            .map(|(_, from, to)| (*from as f32, *to as f32))
+            .unwrap_or_else(|| panic!("{start}: {placed:?}"))
+    };
+    let choice = find("New chats start on");
+    let (manage_from, manage_to) = find("Manage accounts");
+    let row = find(&name);
+    let width = super::super::account_popover_width();
+    assert!((row.0 - (width - row.1)).abs() < 0.5, "{placed:?}");
+    assert!((choice.1 - row.1).abs() < 0.5, "{placed:?}");
+    let glyph_end = f32::midpoint(manage_from, manage_to) + f32::from(design::ROW_ICON_SIZE) / 2.0;
+    assert!(
+        (glyph_end - (row.1 - design::list::INSET)).abs() < 0.5,
+        "{placed:?}"
+    );
+}
+
+/// Escape in the open menu of where new chats start closes that menu, and
+/// only the next one the popover behind it.
+#[test]
+fn escape_closes_the_new_chats_menu_before_the_popover() {
+    use crate::app::dialog_ui::tests::key_press;
+    use iced::advanced::{clipboard, mouse, widget::operation};
+    use iced::keyboard::key::Named;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let mut app = app();
+    account(&mut app, Provider::Claude, 1, 0.85);
+    account(&mut app, Provider::Claude, 2, 0.25);
+    drop(app.update(Message::AccountUi(Action::AccountList(
+        PopupScope::Provider(Provider::Claude),
+    ))));
+    let mut renderer = crate::app::tests::headless_renderer();
+    let messages = {
+        let mut ui = UserInterface::build(
+            app.account_popover_content(),
+            iced::Size::new(700.0, 900.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus(new_chats_id(Provider::Claude)),
+        );
+        let mut messages = Vec::new();
+        for key in [Named::Enter, Named::Escape] {
+            let (_, statuses) = ui.update(
+                &[iced::Event::Keyboard(key_press(key))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(statuses, [iced::event::Status::Captured], "{key:?}");
+        }
+        messages
+    };
+    for message in messages {
+        drop(app.update(message));
+    }
+    for (captured, stays) in [(true, true), (false, false)] {
+        drop(app.update(Message::KeyEvent {
+            event: key_press(Named::Escape),
+            captured,
+        }));
+        assert_eq!(app.accounts_popup_is_open(), stays);
+    }
+}
