@@ -3157,11 +3157,14 @@ impl State {
             None => rows.into(),
         };
         // A low window has less room than it takes.
-        widget::container(widget::scrollable(rows))
-            .id(self.question_ids.review_popup.clone())
-            .padding(space::S)
-            .width(Length::Fixed(REVIEW_POPUP_WIDTH))
-            .into()
+        widget::container(widget::scrollable(
+            widget::container(rows)
+                .padding(space::S)
+                .class(design::transparent()),
+        ))
+        .id(self.question_ids.review_popup.clone())
+        .width(Length::Fixed(REVIEW_POPUP_WIDTH))
+        .into()
     }
 
     /// The review popover's content, as the pane's actions.

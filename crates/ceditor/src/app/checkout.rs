@@ -611,7 +611,7 @@ impl Editor {
             );
             return Some(dialog_overlay(
                 dialog_surface(
-                    widget::container(widget::scrollable(
+                    widget::container(design::scrolled(
                         widget::column::with_children(rows).spacing(12),
                     ))
                     .max_height(480.0),

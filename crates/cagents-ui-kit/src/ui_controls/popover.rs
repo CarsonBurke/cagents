@@ -2174,7 +2174,7 @@ pub fn popover_scroll<'a, Message: 'a>(
         }))
         .id(id)
         .direction(iced::widget::scrollable::Direction::Vertical(
-            design::scrollbar(),
+            design::scrollbar_in_frame(design::RADIUS_M),
         ))
         .height(Length::Shrink),
         design::floating_fill,

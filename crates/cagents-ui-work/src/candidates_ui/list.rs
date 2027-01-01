@@ -266,11 +266,10 @@ impl<'a> View<'a> {
                         ),
                     )
                 }));
-                widget::scrollable(pointer_moves_focus(
-                    widget::column::with_children(items).width(MENU_WIDTH),
-                ))
-                .height(Length::Shrink)
-                .into()
+                menu_list(
+                    pointer_moves_focus(widget::column::with_children(items)),
+                    MENU_WIDTH,
+                )
             },
             Action::ProjectMenu,
         ))
@@ -441,11 +440,10 @@ impl<'a> View<'a> {
             .description(format!("{project} #{}", review.number))
             .into()
         });
-        widget::scrollable(pointer_moves_focus(
-            widget::column::with_children(items).width(REVIEWS_WIDTH),
-        ))
-        .height(Length::Shrink)
-        .into()
+        menu_list(
+            pointer_moves_focus(widget::column::with_children(items)),
+            REVIEWS_WIDTH,
+        )
     }
 
     /// A choice that is on or off, pressed while it narrows the list.
@@ -1693,8 +1691,14 @@ pub(super) fn selected_list(state: &State) -> Element<'_, Action> {
             .align_y(Alignment::Center),
         )
     });
-    widget::scrollable(widget::column::with_children(entries).width(REVIEWS_WIDTH))
-        .height(Length::Shrink)
+    menu_list(widget::column::with_children(entries), REVIEWS_WIDTH)
+}
+
+/// A menu's `rows`, `width` wide, scrolling where the window is too short.
+fn menu_list<'a>(rows: impl Into<Element<'a, Action>>, width: f32) -> Element<'a, Action> {
+    widget::container(design::scrolled(rows).height(Length::Shrink))
+        .width(width + design::SCROLLBAR_GUTTER)
+        .class(design::transparent())
         .into()
 }
 
