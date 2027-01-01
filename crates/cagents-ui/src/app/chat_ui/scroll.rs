@@ -116,17 +116,25 @@ struct ReaderState {
     says_loading: bool,
     a11y_id: Id,
     ticks: std::cell::RefCell<ticks::Drawn>,
-    /// The viewport the mounted rows were last chosen for, while they still
-    /// cover it: its size, and how far the transcript was moved in it.
-    covered: Option<(Size, Vector)>,
+    mounted: Mounted,
+}
+
+/// What the mounted rows were last chosen for.
+#[derive(Default)]
+struct Mounted {
+    /// The viewport they still cover: its size, and how far the transcript
+    /// was moved in it.
+    covers: Option<(Size, Vector)>,
     /// Whether a row holds a virtualized column that scrolls by itself.
     moves_within: bool,
 }
 
-impl ReaderState {
-    fn saw(&mut self, viewport: &virtualized::UpdateViewport) {
-        self.covered = viewport.outer.filter(|_| !viewport.changed);
-        self.moves_within = viewport.moves_within;
+impl From<virtualized::UpdateViewport> for Mounted {
+    fn from(viewport: virtualized::UpdateViewport) -> Self {
+        Self {
+            covers: viewport.outer.filter(|_| !viewport.changed),
+            moves_within: viewport.moves_within,
+        }
     }
 }
 
@@ -3020,8 +3028,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             says_loading: false,
             a11y_id: Id::unique(),
             ticks: Default::default(),
-            covered: None,
-            moves_within: false,
+            mounted: Mounted::default(),
         })
     }
 
@@ -3070,7 +3077,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
             state.steady = None;
-            state.covered = None;
+            state.mounted.covers = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
             // exact selected source is prepared; never retain its old widgets
@@ -3303,8 +3310,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut viewport,
                 );
-                state.saw(&viewport);
-                if !viewport.changed {
+                let changed = viewport.changed;
+                state.mounted = viewport.into();
+                if !changed {
                     break;
                 }
                 let _relayout_part = layout_part("anchored relayout");
@@ -3384,9 +3392,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 renderer,
                 &mut virtual_viewport,
             );
-            state.saw(&virtual_viewport);
+            let changed = virtual_viewport.changed;
+            state.mounted = virtual_viewport.into();
             drop(viewport_part);
-            if !virtual_viewport.changed {
+            if !changed {
                 if estimated {
                     // Moving there mounts nothing more, so these rows are as
                     // measured as this layout gets: settle on them.
@@ -3707,10 +3716,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
         }
         if !(revealing && self.restoration_pending) {
-            let state = tree.state.downcast_ref::<ReaderState>();
+            let mounted = &tree.state.downcast_ref::<ReaderState>().mounted;
             // Rows are chosen anew only once something moved them in the
             // viewport; most events, such as a passing pointer, don't.
-            if after.3.is_none() || state.covered != after.3 || state.moves_within {
+            if after.3.is_none() || mounted.covers != after.3 || mounted.moves_within {
                 let mut virtual_viewport = virtualized::UpdateViewport::default();
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
@@ -3718,12 +3727,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut virtual_viewport,
                 );
-                tree.state
-                    .downcast_mut::<ReaderState>()
-                    .saw(&virtual_viewport);
                 if virtual_viewport.changed {
                     shell.invalidate_layout();
                 }
+                tree.state.downcast_mut::<ReaderState>().mounted = virtual_viewport.into();
             }
         }
         if tree.state.downcast_ref::<ReaderState>().needs_layout {
