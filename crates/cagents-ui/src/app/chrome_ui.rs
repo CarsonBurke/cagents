@@ -724,10 +724,6 @@ fn directory_label(path: &Path) -> Cow<'_, str> {
         .map_or_else(|| path.to_string_lossy(), std::ffi::OsStr::to_string_lossy)
 }
 
-/// Window width below which the title bar's right-hand workflow tools fold
-/// into a single `···` menu so narrow windows keep readable tabs.
-const NARROW_TITLEBAR_WIDTH: f32 = 1000.0;
-
 const TITLEBAR_OVERFLOW_CONTROL_ID: &str = "chrome.overflow.control";
 
 /// Narrowest tab width that still shows a close control on hover for an
@@ -952,9 +948,9 @@ impl Cagents {
         Task::none()
     }
 
-    /// Closes the narrow-window overflow popover once the workspace widens past
-    /// [`NARROW_TITLEBAR_WIDTH`] and its opener button unmounts, so keyboard
-    /// focus is never stranded inside an unanchored popup.
+    /// Closes the overflow popover once the title bar has room for its tools
+    /// again and the popover's button goes, so keyboard focus is never
+    /// stranded inside an unanchored popup.
     pub(super) fn reconcile_overflow_popup(&mut self) -> Task<Message> {
         if self.chrome_ui.popup != Some(Popup::TitleBarOverflow) || self.titlebar_overflow_folded()
         {
@@ -2413,8 +2409,7 @@ impl Cagents {
         // fill runs to the window edge and the controls stay out of the
         // resize border.
         let inset = if window_controls {
-            self.trailing_edge_inset()
-                .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
+            self.header_trailing_inset()
         } else {
             0.0
         };
@@ -2432,7 +2427,31 @@ impl Cagents {
             .into()
     }
 
+    /// What the header holding the window controls leaves free at its end:
+    /// the resize border, or the window controls drawn over it.
+    fn header_trailing_inset(&self) -> f32 {
+        self.trailing_edge_inset()
+            .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
+    }
+
     fn workspace_base_header_width(&self) -> f32 {
+        // Same predicate `workflow_header` mounts the notice control behind.
+        let notice = if self.has_chrome_notices() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            0.0
+        };
+        let tools = if self.titlebar_overflow_folded() {
+            design::PRIMARY_CONTROL_SIZE + 2.0
+        } else {
+            self.workflow_tools_width()
+        };
+        self.fixed_header_width() + notice + tools
+    }
+
+    /// The width of what the header always shows beside its tabs: the window
+    /// controls, the update control and the padding around them.
+    fn fixed_header_width(&self) -> f32 {
         let count = usize::from(self.core.window.show_close)
             + usize::from(self.core.window.show_maximize && cosmic::config::show_maximize())
             + usize::from(self.core.window.show_minimize && cosmic::config::show_minimize());
@@ -2449,17 +2468,11 @@ impl Cagents {
                 0.0
             }
             + 12.0;
-        let update = self.update_control_width();
-        // Same predicate `workflow_header` mounts the notice control behind.
-        let notice = if self.has_chrome_notices() {
-            design::PRIMARY_CONTROL_SIZE + 2.0
-        } else {
-            0.0
-        };
-        if self.titlebar_overflow_folded() {
-            let overflow = design::PRIMARY_CONTROL_SIZE + 2.0;
-            return controls + update + notice + overflow + 16.0;
-        }
+        controls + self.update_control_width() + 16.0
+    }
+
+    /// The width of the workflow tools while the header shows each of them.
+    fn workflow_tools_width(&self) -> f32 {
         let commands = design::PRIMARY_CONTROL_SIZE + 2.0;
         // Same controls `header_controls` mounts.
         let candidates = design::PRIMARY_CONTROL_SIZE + 2.0;
@@ -2486,7 +2499,7 @@ impl Cagents {
         } else {
             0.0
         };
-        controls + update + notice + commands + candidates + inspectors + slots + 16.0
+        commands + candidates + inspectors + slots
     }
 
     fn workspace_header_width(&self) -> f32 {
@@ -2582,7 +2595,7 @@ impl Cagents {
             self.workspace.viewport_width()
                 - self.workspace_header_width()
                 - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+                - self.header_trailing_inset()
         })
     }
 
@@ -2726,16 +2739,27 @@ impl Cagents {
             .into()
     }
 
-    /// Whether the workspace header is narrow enough (`< 1000 px`) to fold the
-    /// title bar's right-hand workflow tools into a single `···` overflow menu.
+    /// Whether the title bar's workflow tools fold into a single `···` menu:
+    /// only where too little room is left beside them to read two tabs. How
+    /// many tabs are open doesn't matter, since the strip scrolls, so the
+    /// tools stay put as tabs come and go.
     pub(super) fn titlebar_overflow_folded(&self) -> bool {
+        const READABLE_TABS: usize = 2;
         let width = self.workspace.viewport_width();
-        width > 0.0 && width < NARROW_TITLEBAR_WIDTH
+        // The notice control's room is always kept, so a notice that comes
+        // or goes never folds the tools or brings them back.
+        let notice = design::PRIMARY_CONTROL_SIZE + 2.0;
+        let strip = width
+            - self.fixed_header_width()
+            - notice
+            - self.workflow_tools_width()
+            - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
+            - self.header_trailing_inset();
+        width > 0.0 && strip < crate::tab_strip::narrowest_strip(READABLE_TABS)
     }
 
-    /// Single `···` button that holds the folded title-bar tools on narrow
-    /// windows, preserving mouse, keyboard, and screen-reader access to every
-    /// action.
+    /// Single `···` button that holds the folded title-bar tools, preserving
+    /// mouse, keyboard, and screen-reader access to every action.
     fn titlebar_overflow_control(&self) -> Element<'_, Message> {
         let reviews = self.review_requests_waiting();
         let name: Cow<'static, str> = match reviews {
@@ -2920,9 +2944,9 @@ impl Cagents {
 
     /// The header's controls beside the window controls: the workspace
     /// controls (separated from global tools by a crisp hairline), the pane
-    /// tools and notices, then the update control right of them. Below
-    /// [`NARROW_TITLEBAR_WIDTH`] the workflow tools fold into a single `···`
-    /// button so narrow windows keep readable tabs.
+    /// tools and notices, then the update control right of them. Where
+    /// they would leave the tabs too little room, the workflow tools fold into
+    /// a single `···` button (see [`Self::titlebar_overflow_folded`]).
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.titlebar_overflow_folded() {
