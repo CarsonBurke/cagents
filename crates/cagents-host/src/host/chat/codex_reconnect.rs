@@ -214,9 +214,16 @@ pub(in crate::host) fn reopen_stopped(
         )?;
         return super::resolve_upgrade(host, source).map(Some);
     }
-    let pane = pane.ok_or_else(|| {
-        retryable_unavailable("Reopen the stopped Codex conversation from its saved pane.")
-    })?;
+    let Some(pane) = pane else {
+        return match stopped {
+            Stopped::Parked(_) => Err(retryable_unavailable(
+                "Reopen the paused Codex conversation from its saved pane.",
+            )),
+            // Such as a chat that was closed since. The ordinary start reopens
+            // it, and asks for its own proof that the chat ended.
+            Stopped::Ended => Ok(None),
+        };
+    };
     if &pane.source != source {
         return Err(retryable_unavailable(
             "The pane changed before Codex could reopen.",
