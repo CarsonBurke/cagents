@@ -1556,7 +1556,7 @@ impl Runtime {
                         .open_choices()
                         .filter(|open| Some(open.serial) == serial),
                     since: self.asked_since(&request.id),
-                    prompt_answering: prompt_answering.and_then(|review| review.note(&request.id)),
+                    prompt_answering: prompt_answering.and_then(|review| review.note(request)),
                     directory: self.working_directory(),
                     files: self.patch_place(),
                     width,
@@ -1699,6 +1699,16 @@ pub(super) fn prompt_answering_view<'a>(
         ),
         PromptReview::Left => (
             format!("{name} left this for you"),
+            "Turn off for this chat",
+            false,
+        ),
+        PromptReview::Failed => (
+            format!("{name} couldn't decide this, so it's left for you"),
+            "Turn off for this chat",
+            false,
+        ),
+        PromptReview::Waited => (
+            format!("This was waiting before {name} was turned on or changed"),
             "Turn off for this chat",
             false,
         ),
@@ -1953,6 +1963,21 @@ mod tests {
             says(&asks(vec![edit("a.rs", 3)]), PromptReview::Left),
             (left, true)
         );
+        for (review, why) in [
+            (
+                PromptReview::Failed,
+                "Permission reviewer couldn't decide this, so it's left for you",
+            ),
+            (
+                PromptReview::Waited,
+                "This was waiting before Permission reviewer was turned on or changed",
+            ),
+        ] {
+            assert_eq!(
+                says(&asks(vec![edit("a.rs", 3)]), review),
+                (vec![why.to_owned()], true)
+            );
+        }
         assert_eq!(
             says(&asks(vec![too_large("b.rs")]), PromptReview::Left),
             (vec!["Too large for Permission reviewer".to_owned()], false)
