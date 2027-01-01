@@ -527,6 +527,28 @@ fn a_run_shown_before_a_restart_gives_way_to_the_next() {
     assert!(open(&app, after) && !open(&app, before));
 }
 
+/// A window started again counts every chat as shared with the others, and no
+/// view ever lists one in a bot's place to say otherwise.
+#[test]
+fn a_bots_chat_closes_at_the_first_try_after_the_window_started_again() {
+    let (mut app, mut runs, ..) = Runs::new();
+    let chat = runs.start(&mut app);
+    runs.list(&mut app);
+    press(&mut app, runs.bot.id);
+    app.shared_views = shared_views::State::for_workspace(&app.durable);
+    runs.publish(&mut app);
+    assert!(app.durable.local_only_cards.contains(&chat));
+    assert!(app.shared_views.attached.contains(&chat));
+
+    drop(app.request_chat_close(chat));
+    if app.dialogs.chat_close_confirm.is_some() {
+        drop(app.confirm_chat_close());
+    }
+    assert!(!open(&app, chat));
+    assert!(!app.notice_stands(notices::NoticeKey::CloseKept(chat)));
+    assert!(app.terminal_close_state.held_chats.is_empty());
+}
+
 #[test]
 fn a_place_left_on_a_run_comes_back_on_the_one_that_replaced_it() {
     let (mut app, mut runs, _, channel) = Runs::new();

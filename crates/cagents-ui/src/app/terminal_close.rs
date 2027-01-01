@@ -36,6 +36,8 @@ pub(super) struct State {
     /// must not start again.
     pub(super) proven_gone_cards: HashSet<CardId>,
     pub(super) uncertain_proofs: HashMap<CardId, HostSessionProof>,
+    /// Chats whose close their shared views hold up, which is made again.
+    pub(super) held_chats: HashMap<CardId, chat_close::HeldClose>,
 }
 
 #[cfg(test)]
@@ -56,6 +58,7 @@ mod state_tests {
         assert!(state.closed_cards.is_empty());
         assert!(state.proven_gone_cards.is_empty());
         assert!(state.uncertain_proofs.is_empty());
+        assert!(state.held_chats.is_empty());
     }
 }
 

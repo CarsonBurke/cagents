@@ -1463,6 +1463,123 @@ fn a_stopped_shared_chat_retries_removal_once_and_reports_only_the_final_refusal
     }
 }
 
+/// The registry's pane for `pane`, as another window changed it.
+fn changed_elsewhere(app: &mut Cagents, pane: &Pane) {
+    let listed = app
+        .workspace_model
+        .views
+        .iter_mut()
+        .flat_map(|view| &mut view.panes)
+        .find(|listed| listed.id == pane.id)
+        .expect("a view lists the chat");
+    let CardKind::Chat(session) = &mut listed.kind else {
+        panic!("the pane is a chat")
+    };
+    session.launch.session_id = Some("changed-elsewhere".into());
+}
+
+/// The registry's pane for `pane`, as this window has it again.
+fn settled_here(app: &mut Cagents, pane: &Pane) {
+    for view in &mut app.workspace_model.views {
+        for listed in &mut view.panes {
+            if listed.id == pane.id {
+                listed.clone_from(pane);
+            }
+        }
+    }
+}
+
+fn close_again(app: &mut Cagents, card: CardId) {
+    let held = app.terminal_close_state.held_chats[&card];
+    drop(app.update(Message::CloseChatAgain(card, held)));
+}
+
+/// What closing a chat takes out of its view can differ from it for a moment.
+/// The person closed it once, and that is enough.
+#[test]
+fn a_chat_its_views_hold_up_closes_by_itself_once_they_agree() {
+    for answered in [false, true] {
+        let (mut app, _, _, pane) = retained_chat_move_fixture();
+        let card = pane.id;
+        changed_elsewhere(&mut app, &pane);
+        drop(if answered {
+            app.begin_chat_close(card)
+        } else {
+            app.request_chat_close(card)
+        });
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+        let first = app.terminal_close_state.held_chats[&card];
+        close_again(&mut app, card);
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+        settled_here(&mut app, &pane);
+        // A timer that fires late does nothing.
+        drop(app.update(Message::CloseChatAgain(card, first)));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        close_again(&mut app, card);
+        if !answered && app.dialogs.chat_close_confirm.is_some() {
+            drop(app.confirm_chat_close());
+        }
+        assert!(app.dialogs.chat_close_confirm.is_none());
+        assert!(!app.card_state(card).unwrap().existence.is_open());
+        assert!(app.terminal_close_state.held_chats.is_empty());
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    }
+}
+
+#[test]
+fn a_chat_its_views_keep_holding_up_says_why_it_stays() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    changed_elsewhere(&mut app, &pane);
+    drop(app.request_chat_close(card));
+    let mut tries = 0;
+    while app.terminal_close_state.held_chats.contains_key(&card) {
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+        close_again(&mut app, card);
+        tries += 1;
+        assert!(tries < 20, "it gives up in the end");
+    }
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    let notices = notices(&app);
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert!(
+        notices[0].contains("keeps changing in another window"),
+        "{notices:?}"
+    );
+
+    // Closing it again starts anew.
+    settled_here(&mut app, &pane);
+    drop(app.begin_chat_close(card));
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+}
+
+/// The pane may hold another conversation by the time its views agree, which
+/// the person didn't close.
+#[test]
+fn a_held_up_close_keeps_a_pane_that_moved_on_to_another_conversation() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    changed_elsewhere(&mut app, &pane);
+    drop(app.request_chat_close(card));
+    settled_here(&mut app, &pane);
+    let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
+        panic!("the pane is a chat")
+    };
+    session.id = TerminalId::new();
+    close_again(&mut app, card);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(app.terminal_close_state.held_chats.is_empty());
+    let notices = notices(&app);
+    assert!(
+        notices.len() == 1 && notices[0].contains("moved on to another conversation"),
+        "{notices:?}"
+    );
+}
+
 /// A chat closed in a worktree's view never comes back there, so its refused
 /// removal is sent again only on its own account: once its conversation has
 /// stopped, and not while that goes on running (#9577).

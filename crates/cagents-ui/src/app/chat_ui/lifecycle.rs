@@ -3875,8 +3875,10 @@ impl Cagents {
             return ending;
         }
         if !self.prepare_shared_removal(card) {
-            return Task::none();
+            // Whatever this close asks was answered.
+            return self.close_chat_again_later(card, true);
         }
+        self.forget_held_chat_close(card);
         if let Some(Phase::Returning {
             target,
             close_requested,

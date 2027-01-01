@@ -15,6 +15,9 @@
 use super::*;
 use crate::{agent::Provider, chat};
 
+mod retry;
+pub use retry::HeldClose;
+
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
 const QUESTION: settings::Confirmation = settings::Confirmation::StopWorkingChat;
@@ -77,6 +80,7 @@ impl Cagents {
         // A discard confirmed for an earlier close that didn't go ahead
         // answers nothing about this one.
         self.forget_close_loss(card);
+        self.forget_held_chat_close(card);
         self.continue_chat_close(card)
     }
 
@@ -86,7 +90,7 @@ impl Cagents {
             return closed;
         }
         if !self.prepare_shared_removal(card) {
-            return Task::none();
+            return self.close_chat_again_later(card, false);
         }
         self.chat_close_question(card)
             .unwrap_or_else(|| self.begin_chat_close(card))
@@ -135,7 +139,7 @@ impl Cagents {
     pub(super) fn ask_before_chat_close(&mut self, card: CardId) -> Option<Task<Message>> {
         let (question, session) = self.chat_close_would_ask(card)?;
         if !self.prepare_shared_removal(card) {
-            return Some(Task::none());
+            return Some(self.close_chat_again_later(card, false));
         }
         let restore_keyboard_nav = self.core.keyboard_nav();
         let keeps_unsent = self.close_keeps_unsent(card, question);
