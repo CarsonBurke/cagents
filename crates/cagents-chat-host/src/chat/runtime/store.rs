@@ -253,6 +253,7 @@ struct HistoryRank(Option<(i64, u64)>);
 enum AppendKind {
     Text { role: Role, thinking: bool },
     ToolInput { offset: usize },
+    Output { field: i64, offset: usize },
 }
 
 /// What a streaming row still lacks in the database. Each write costs several
@@ -311,6 +312,13 @@ impl PendingAppend {
                 (AppendKind::ToolInput { offset }, AppendKind::ToolInput { offset: next }) => {
                     offset + self.body.len() == next
                 }
+                (
+                    AppendKind::Output { field, offset },
+                    AppendKind::Output {
+                        field: next_field,
+                        offset: next_offset,
+                    },
+                ) => field == next_field && offset + self.body.len() == next_offset,
                 _ => false,
             }
     }
@@ -397,6 +405,15 @@ enum Place {
 const OWN_WINDOW_ITEMS: usize = 1024;
 const OWN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
+/// A row of the presented window, and what it took to build.
+#[derive(Clone, Copy)]
+struct PresentedCursor {
+    cursor: Cursor,
+    size: usize,
+    /// How many parts its item had.
+    parts: usize,
+}
+
 /// Everything about the window readers share that building one reads or
 /// changes. A window built for one reader sets all of it aside, so a field
 /// of [`Store`] that a build uses belongs here too.
@@ -417,7 +434,7 @@ struct SharedWindow {
     window_rank: HistoryRank,
     changed: Option<HashSet<String>>,
     copy_projection: Vec<Option<crate::chat::TextCopySource>>,
-    presented_cursors: Vec<Cursor>,
+    presented_cursors: Vec<PresentedCursor>,
 }
 
 /// Where the earlier page that [`Store::fill`] asks for, which no reader
@@ -477,7 +494,7 @@ pub struct Store {
     copy_cache: uuid::Uuid,
     copy_revision: u64,
     copy_projection: Vec<Option<crate::chat::TextCopySource>>,
-    presented_cursors: Vec<Cursor>,
+    presented_cursors: Vec<PresentedCursor>,
     file_revision: u64,
     child_file_ordinal: i64,
     child_files_seen: bool,
@@ -2277,7 +2294,9 @@ impl Store {
         }
         let mut out = Vec::new();
         let can_keep_appending = match &event {
-            Event::TextDelta { .. } | Event::ToolInputDelta { .. } => true,
+            Event::TextDelta { .. } | Event::ToolInputDelta { .. } | Event::OutputDelta { .. } => {
+                true
+            }
             Event::Item(item) => {
                 repeats_whole(item)
                     && matches!(&self.pending, Some(Pending::Row(row)) if row.item.id == item.id)
@@ -2311,13 +2330,37 @@ impl Store {
         }
         match event {
             Event::OutputDelta { id, offset, delta } => {
+                let now = observed_at();
+                // What follows the output that waits belongs to its field.
+                // Other output names a step whose row says where it goes.
+                let waiting = match &self.pending {
+                    Some(Pending::Append(PendingAppend {
+                        id: waiting,
+                        kind:
+                            AppendKind::Output {
+                                field,
+                                offset: base,
+                            },
+                        body,
+                        ..
+                    })) if *waiting == id && base + body.len() == offset => Some(*field),
+                    _ => None,
+                };
+                if let Some(field) = waiting {
+                    self.buffer_append(PendingAppend {
+                        id,
+                        kind: AppendKind::Output { field, offset },
+                        body: delta,
+                        began: now,
+                        at: now,
+                    })?;
+                    return Ok(out);
+                }
+                self.flush_pending()?;
                 let cached: Option<(Vec<u8>, usize, usize)> = self
                     .db
-                    .query_row(
-                        "SELECT metadata,len0,len1 FROM items WHERE id=?1",
-                        [&id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
+                    .prepare_cached("SELECT metadata,len0,len1 FROM items WHERE id=?1")?
+                    .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                     .optional()?;
                 let Some((metadata, len0, len1)) = cached else {
                     // Oversized identities are replaced with a notice by
@@ -2329,7 +2372,7 @@ impl Store {
                     );
                     return Ok(out);
                 };
-                let mut item: Item = postcard::from_bytes(&metadata)?;
+                let item: Item = postcard::from_bytes(&metadata)?;
                 let (field, length) = match item.content {
                     ItemContent::Command { .. } => (0, len0),
                     ItemContent::Tool { .. } => (1, len1),
@@ -2338,23 +2381,14 @@ impl Store {
                 if length != offset {
                     return Err("Output delta does not follow the cached output".into());
                 }
-                let at = observed_at();
-                item.grew(at, at);
-                let metadata = postcard::to_stdvec(&item)?;
-                self.gather()?;
-                let transaction = self.db.savepoint()?;
-                insert_body(&transaction, &id, field, offset as i64, &delta)?;
-                let update = if field == 0 {
-                    "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1"
-                } else {
-                    "UPDATE items SET len1=len1+?2,metadata=?3 WHERE id=?1"
-                };
-                transaction.execute(update, params![id, delta.len(), metadata])?;
-                // The output is what Copy reads of a step, and grows in place.
-                Self::copy_parent_append(&transaction, &id, delta.len())?;
-                transaction.commit()?;
-                self.changed(&id);
-                self.dirty = true;
+                self.buffer_append(PendingAppend {
+                    id,
+                    kind: AppendKind::Output { field, offset },
+                    body: delta,
+                    began: now,
+                    at: now,
+                })?;
+                return Ok(out);
             }
             Event::Item(item) => {
                 // The first fragment is written, which gives the row its place.
@@ -2616,6 +2650,7 @@ impl Store {
                 self.copy_cache = copy_cache;
                 self.copy_revision = self.copy_revision.wrapping_add(1);
                 self.copy_projection.clear();
+                self.presented_cursors.clear();
                 self.end = None;
                 self.first = None;
                 self.newest = None;
@@ -2761,7 +2796,56 @@ impl Store {
                 self.append_tool_input(append, offset)?;
                 Ok(None)
             }
+            AppendKind::Output { field, offset } => {
+                self.append_output(append, field, offset)?;
+                Ok(None)
+            }
         }
+    }
+
+    fn append_output(
+        &mut self,
+        append: &PendingAppend,
+        field: i64,
+        offset: usize,
+    ) -> Result<(), StoreError> {
+        let (id, delta) = (append.id.as_str(), append.body.as_str());
+        let cached: Option<(Vec<u8>, usize, usize)> = self
+            .db
+            .prepare_cached("SELECT metadata,len0,len1 FROM items WHERE id=?1")?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        let Some((metadata, len0, len1)) = cached else {
+            return Ok(());
+        };
+        let mut item: Item = postcard::from_bytes(&metadata)?;
+        let (expected_field, length) = match item.content {
+            ItemContent::Command { .. } => (0, len0),
+            ItemContent::Tool { .. } => (1, len1),
+            _ => return Err("Output delta names a non-tool item".into()),
+        };
+        if expected_field != field || length != offset {
+            return Err("Output delta does not follow the cached output".into());
+        }
+        item.grew(append.began, append.at);
+        let metadata = postcard::to_stdvec(&item)?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
+        insert_body(&transaction, id, field, offset as i64, delta)?;
+        let update = if field == 0 {
+            "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1"
+        } else {
+            "UPDATE items SET len1=len1+?2,metadata=?3 WHERE id=?1"
+        };
+        transaction
+            .prepare_cached(update)?
+            .execute(params![id, delta.len(), metadata])?;
+        // The output is what Copy reads of a step, and grows in place.
+        Self::copy_parent_append(&transaction, id, delta.len())?;
+        transaction.commit()?;
+        self.changed(id);
+        self.trim_wal()?;
+        Ok(())
     }
 
     fn append_tool_input(
@@ -3577,17 +3661,31 @@ impl Store {
         let old: std::collections::HashMap<_, _> = self
             .presented_cursors
             .iter()
-            .copied()
             .zip(previous.iter().zip(&self.copy_projection))
+            .map(|(row, (item, source))| (row.cursor, (*row, item, source)))
+            .collect();
+        let old_parts: std::collections::HashMap<_, _> = self
+            .presented_cursors
+            .iter()
+            .map(|row| (row.cursor.0, row.parts))
             .collect();
         let mut reused = std::collections::HashSet::new();
+        let copy_cache = self.copy_cache;
         let records = {
             let query = if self.forward.is_some() {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT ?2"
+                "SELECT items.id,items.ordinal,items.metadata,items.len0,items.len1,items.len2,items.spans,
+                        copy_sources.token,copy_sources.revision,copy_sources.bytes
+                 FROM items
+                 LEFT JOIN copy_sources ON copy_sources.item=items.id
+                 WHERE items.ordinal>=?1 ORDER BY items.ordinal ASC LIMIT ?2"
             } else {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT ?2"
+                "SELECT items.id,items.ordinal,items.metadata,items.len0,items.len1,items.len2,items.spans,
+                        copy_sources.token,copy_sources.revision,copy_sources.bytes
+                 FROM items
+                 LEFT JOIN copy_sources ON copy_sources.item=items.id
+                 WHERE items.ordinal<=?1 ORDER BY items.ordinal DESC LIMIT ?2"
             };
-            let mut statement = self.db.prepare(query).map_err(|e| e.to_string())?;
+            let mut statement = self.db.prepare_cached(query).map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(
                     [
@@ -3598,6 +3696,16 @@ impl Store {
                         extent.rows as i64 + 1,
                     ],
                     |row| {
+                        let copy_source = match row.get::<_, Option<u64>>(7)? {
+                            Some(token) => Some(crate::chat::TextCopySource {
+                                cache: copy_cache,
+                                scope: crate::chat::TextCopyScope::Conversation,
+                                token,
+                                revision: row.get(8)?,
+                                bytes: row.get(9)?,
+                            }),
+                            None => None,
+                        };
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?,
@@ -3606,6 +3714,7 @@ impl Store {
                             row.get::<_, i64>(4)? as usize,
                             row.get::<_, i64>(5)? as usize,
                             row.get::<_, Vec<u8>>(6)?,
+                            copy_source,
                         ))
                     },
                 )
@@ -3614,7 +3723,7 @@ impl Store {
                 .map_err(|e| e.to_string())?
         };
         let mut items = Vec::new();
-        let mut cursors = Vec::new();
+        let mut cursors: Vec<PresentedCursor> = Vec::new();
         let mut bytes = 0;
         let mut first = None;
         let mut newest = None;
@@ -3625,29 +3734,26 @@ impl Store {
         let mut full = false;
         // Whether that was the budget for bytes, which more rows don't help.
         let mut heavy = false;
-        'records: for (id, ordinal, metadata, len0, len1, len2, spans) in records {
-            let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
-            let spans: Vec<usize> = postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
-            let patch = matches!(base.content, ItemContent::Changes { .. });
-            let cut = |target: usize| {
-                if patch {
-                    self.line_boundary(&id, 0, target)
-                } else {
-                    self.boundary(&id, 0, target)
+        'records: for (id, ordinal, metadata, len0, len1, len2, spans, joined_copy_source) in
+            records
+        {
+            let unchanged = self
+                .changed
+                .as_ref()
+                .is_some_and(|changed| !changed.contains(&id));
+            let mut decoded: Option<Item> = None;
+            let parts = match old_parts.get(&ordinal) {
+                Some(parts) if unchanged => *parts,
+                _ => {
+                    let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
+                    let parts = if excerpted(&base.content) {
+                        1
+                    } else {
+                        len0.max(1).div_ceil(PART_BYTES)
+                    };
+                    decoded = Some(base);
+                    parts
                 }
-            };
-            // A step is one row whatever it printed; a long input or output
-            // is shown as an excerpt. Everything else pages its one body.
-            let excerpted = matches!(
-                base.content,
-                ItemContent::Command { .. } | ItemContent::Tool { .. }
-            );
-            let total = if excerpted { len0 + len1 } else { len0 };
-            let kind = layout(&base.content);
-            let parts = if excerpted {
-                1
-            } else {
-                total.max(1).div_ceil(PART_BYTES)
             };
             let until =
                 if self.forward.is_none() && self.end.is_some_and(|cursor| cursor.0 == ordinal) {
@@ -3665,6 +3771,50 @@ impl Store {
                 } else {
                     until - index - 1
                 };
+                // A row that stands as it was presented is kept without
+                // decoding it or looking up where its part is cut.
+                if unchanged
+                    && let Some(&(row, item, source)) = old.get(&(ordinal, part))
+                    && presents(item, &id, part)
+                    // An item without a copy source gains one only by changing.
+                    && (source.is_none() || *source == joined_copy_source)
+                {
+                    if !items.is_empty()
+                        && (bytes + row.size > extent.bytes || items.len() >= extent.rows)
+                    {
+                        full = true;
+                        heavy = bytes + row.size > extent.bytes;
+                        break 'records;
+                    }
+                    reused.insert(row.cursor);
+                    newest = Some(newest.map_or(row.cursor, |old: Cursor| old.max(row.cursor)));
+                    if newest == Some(row.cursor) {
+                        newest_parts = parts;
+                    }
+                    first = Some(first.map_or(row.cursor, |old: Cursor| old.min(row.cursor)));
+                    bytes += row.size;
+                    copy_projection.push(source.clone());
+                    cursors.push(row);
+                    items.push(std::sync::Arc::clone(item));
+                    continue;
+                }
+                let base: &Item = match &mut decoded {
+                    Some(base) => &*base,
+                    none => {
+                        none.insert(postcard::from_bytes(&metadata).map_err(|e| e.to_string())?)
+                    }
+                };
+                let patch = matches!(base.content, ItemContent::Changes { .. });
+                let cut = |target: usize| {
+                    if patch {
+                        self.line_boundary(&id, 0, target)
+                    } else {
+                        self.boundary(&id, 0, target)
+                    }
+                };
+                let excerpted = excerpted(&base.content);
+                let total = if excerpted { len0 + len1 } else { len0 };
+                let kind = layout(&base.content);
                 let (start, end) = if excerpted {
                     (0, total)
                 } else {
@@ -3712,34 +3862,11 @@ impl Store {
                     heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
-                let copy_source = if text_copy::copy_field(&base).is_some() {
-                    self.copy_parent_source(&id)?
+                let copy_source = if text_copy::copy_field(base).is_some() {
+                    joined_copy_source.clone()
                 } else {
                     None
                 };
-                if self
-                    .changed
-                    .as_ref()
-                    .is_some_and(|changed| !changed.contains(&id))
-                    && let Some((previous, source)) = old.get(&(ordinal, part))
-                    && previous.id == item_id
-                    && *source == &copy_source
-                {
-                    reused.insert((ordinal, part));
-                    newest = Some(
-                        newest.map_or((ordinal, part), |old: Cursor| old.max((ordinal, part))),
-                    );
-                    if newest == Some((ordinal, part)) {
-                        newest_parts = parts;
-                    }
-                    first =
-                        Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
-                    bytes += size;
-                    copy_projection.push(copy_source);
-                    cursors.push((ordinal, part));
-                    items.push(std::sync::Arc::clone(previous));
-                    continue;
-                }
                 let mut item = base.clone();
                 if part > 0 {
                     item.id = item_id.into_owned();
@@ -3775,6 +3902,8 @@ impl Store {
                     // unlike a command's label it does not say which part
                     // this is.
                     ItemContent::Changes { changes, .. } => {
+                        let spans: Vec<usize> =
+                            postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
                         let mut lengths = spans.iter();
                         let mut from = 0;
                         changes.retain_mut(|change| {
@@ -3840,7 +3969,11 @@ impl Store {
                 bytes += size;
                 first = Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
                 copy_projection.push(copy_source);
-                cursors.push((ordinal, part));
+                cursors.push(PresentedCursor {
+                    cursor: (ordinal, part),
+                    size,
+                    parts,
+                });
                 items.push(std::sync::Arc::new(item));
             }
         }
@@ -3912,18 +4045,15 @@ impl Store {
         }
         // The UI measures the kept halves around the item at the same index
         // of the window (`scroll::Pivot`), so the two must agree.
-        self.middle = cursors.get(cursors.len() / 2).copied();
+        self.middle = cursors.get(cursors.len() / 2).map(|entry| entry.cursor);
         self.room = !full && items.len() < extent.rows && self.forward.is_none();
         self.cached_earlier = match first {
             Some((ordinal, part)) => {
                 part > 0
                     || self
                         .db
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)",
-                            [ordinal],
-                            |row| row.get::<_, bool>(0),
-                        )
+                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)")
+                        .and_then(|mut stmt| stmt.query_row([ordinal], |row| row.get::<_, bool>(0)))
                         .map_err(|e| e.to_string())?
             }
             None => false,
@@ -3939,17 +4069,13 @@ impl Store {
             part + 1 < newest_parts
                 || self
                     .db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal>?1)",
-                        [ordinal],
-                        |row| row.get::<_, bool>(0),
-                    )
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE ordinal>?1)")
+                    .and_then(|mut stmt| stmt.query_row([ordinal], |row| row.get::<_, bool>(0)))
                     .map_err(|e| e.to_string())?
         } else {
             self.db
-                .query_row("SELECT EXISTS(SELECT 1 FROM items)", [], |row| {
-                    row.get::<_, bool>(0)
-                })
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM items)")
+                .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
                 .map_err(|e| e.to_string())?
         };
         // The next live update may now use the regular trailing window. The
@@ -3974,7 +4100,9 @@ impl Store {
         let history = crate::chat::HistoryExtent {
             before,
             after: if has_later && newest.is_some() {
-                let shown = cursors.chunk_by(|left, right| left.0 == right.0).count() as u64;
+                let shown = cursors
+                    .chunk_by(|left, right| left.cursor.0 == right.cursor.0)
+                    .count() as u64;
                 self.item_count - before - shown
             } else {
                 0
@@ -3993,11 +4121,11 @@ impl Store {
         let changes = items
             .iter()
             .zip(&cursors)
-            .filter(|(_, cursor)| !reused.contains(cursor))
-            .map(|(item, cursor)| {
+            .filter(|(_, entry)| !reused.contains(&entry.cursor))
+            .map(|(item, entry)| {
                 let previous = old
-                    .get(cursor)
-                    .map(|(item, _)| item.as_ref())
+                    .get(&entry.cursor)
+                    .map(|(_, item, _)| item.as_ref())
                     .filter(|previous| previous.id == item.id);
                 crate::chat::presentation::ItemChange::between(previous, item)
             })
@@ -4177,6 +4305,23 @@ fn excerpt_bytes(length: usize) -> usize {
     } else {
         EXCERPT_HEAD_BYTES + EXCERPT_TAIL_BYTES + EXCERPT_GAP_BYTES
     }
+}
+/// Whether an item is one row however long its bodies are, each shown as an
+/// excerpt. Any other item pages its one body.
+fn excerpted(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Command { .. } | ItemContent::Tool { .. }
+    )
+}
+/// Whether `item` is the `part` of the item `id` that a window presented. A
+/// provider can choose a part's ID for an item of its own.
+fn presents(item: &Item, id: &str, part: usize) -> bool {
+    if part == 0 {
+        return item.id == id;
+    }
+    crate::chat::TranscriptPart::parse(&item.id)
+        .is_some_and(|shown| shown.item == id && shown.index == part)
 }
 /// Names how a variant's payload is spread across the chunk fields, for the
 /// part IDs of a paged item. Which field a byte offset belongs to is decided by
