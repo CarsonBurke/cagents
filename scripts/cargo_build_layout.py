@@ -533,7 +533,28 @@ class DatedOutput:
         `workspace_cutoff` when it is a workspace member's unit."""
         if self.used < cutoff:
             return True
-        return self.unit is not None and self.used < workspace_cutoff and _workspace_member(self.unit)
+        return self.used < workspace_cutoff and self.workspace_member()
+
+    def workspace_member(self):
+        return self.unit is not None and _workspace_member(self.unit)
+
+
+def date_next_use(unit):
+    """Has the next build that looks at `unit` leave the time it did.
+
+    Under relatime a read updates an access time only when that is a day old
+    or no later than the file's last change, so a small crate every build
+    needs, compiled yesterday, looks older than a large one nobody will use
+    again. Setting a file's times to what they are counts as such a change."""
+    for directory, _names, files in os.walk(unit.fingerprint):
+        for name in files:
+            path = os.path.join(directory, name)
+            try:
+                status = os.lstat(path)
+                if stat.S_ISREG(status.st_mode):
+                    os.utime(path, ns=(status.st_atime_ns, status.st_mtime_ns), follow_symlinks=False)
+            except OSError:
+                continue
 
 
 def dated_outputs(profile):
