@@ -252,7 +252,7 @@ fn allowing_edits_during_a_turn_is_sent_at_once() {
     allow_edits(&mut app, card);
     let runtime = chat_runtime(&app, card);
     assert_eq!(runtime.composer_note(), None);
-    assert!(!runtime.commands.is_idle());
+    assert!(runtime.commands.in_flight().unwrap().is_only_edits());
     assert_eq!(runtime.mode_to_remember, None);
     assert_eq!(runtime.chosen_permission_mode(), Some(EDITING_MODE));
     assert_eq!(app.settings.chat_permission_mode(Provider::Codex), None);
@@ -324,6 +324,8 @@ fn allowing_edits_checks_the_mode_a_parked_chat_wakes_in() {
 
         let runtime = chat_runtime(&app, card);
         assert_eq!(runtime.holds_until_connected(), goes, "{mode}");
+        let mut commands = runtime.commands.iter();
+        assert_eq!(commands.any(|sent| sent.is_only_edits()), goes, "{mode}");
         assert_eq!(!runtime.commands.is_idle(), goes, "{mode}");
         assert_eq!(runtime.composer.text().trim().is_empty(), goes, "{mode}");
         let expected = if goes { EDITING_MODE } else { mode };

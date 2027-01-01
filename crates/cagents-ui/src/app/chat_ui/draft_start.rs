@@ -3458,9 +3458,7 @@ impl Cagents {
             // Closed, so the note shows.
             runtime.permission_picker = false;
             runtime.composer_actions = false;
-            runtime.note_attempt(
-                "Allow edits no longer fits this chat's permissions, so they didn't change. Choose them in the permissions menu.",
-            );
+            runtime.note_attempt(EDITS_NO_LONGER_FIT);
         }
         offered
     }

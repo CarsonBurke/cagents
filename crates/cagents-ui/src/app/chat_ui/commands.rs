@@ -135,6 +135,9 @@ pub(super) struct PendingCommand {
     /// The publication on screen as the reader pressed Stop, where the turn
     /// it showed is all there was to stop; see [`Runtime::name_seen_turn`].
     pub(super) saw: Option<u64>,
+    /// Whether this was pressed as "Allow edits", so that it goes again only
+    /// where it still changes nothing else about the permissions.
+    only_edits: bool,
     /// The turns the provider had started when this was given, and then when
     /// it went.
     turns: u64,
@@ -206,6 +209,7 @@ impl PendingCommand {
             held: false,
             at_once: false,
             saw: None,
+            only_edits: false,
             turns: 0,
         }
     }
@@ -266,6 +270,12 @@ impl PendingCommand {
     #[cfg(test)]
     pub(super) fn went(&self) -> Option<&Command> {
         self.went.as_ref()
+    }
+
+    /// Whether this was pressed as "Allow edits".
+    #[cfg(test)]
+    pub(super) fn is_only_edits(&self) -> bool {
+        self.only_edits
     }
 
     /// Takes the message this command carried, with the command that sent
@@ -1212,6 +1222,22 @@ impl Commands {
             .chain(&mut self.ahead)
             .chain(self.waiting.back_mut().map(|(pending, _)| pending))
             .max_by_key(|pending| pending.id)
+    }
+
+    /// Notes that command `id`, if it is on its way, was pressed as "Allow
+    /// edits"; see [`PendingCommand::only_edits`].
+    pub(super) fn pressed_as_edits(&mut self, id: u64) {
+        let pending = self
+            .in_flight
+            .iter_mut()
+            .chain(&mut self.ahead)
+            .chain(self.waiting.iter_mut().map(|(pending, _)| pending))
+            .find(|pending| pending.id == id);
+        if let Some(pending) = pending
+            && matches!(&pending.choice, Some(Choice::PermissionMode(mode)) if mode == EDITING_MODE)
+        {
+            pending.only_edits = true;
+        }
     }
 
     /// Whether a Stop is on its way, which another Stop would only repeat.

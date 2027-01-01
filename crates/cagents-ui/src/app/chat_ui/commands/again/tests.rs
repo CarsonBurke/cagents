@@ -819,3 +819,74 @@ fn a_message_goes_again_after_the_mode_chosen_meanwhile() {
         }
     }
 }
+
+/// "Allow edits" caught by a lost connection goes again only where edits are
+/// still all it changes. Another window can have chosen other permissions, and
+/// what was written to be answered with edits allowed then stays unsent.
+#[test]
+fn allow_edits_goes_again_only_where_it_still_fits() {
+    let edits = Command::SetPermissionMode {
+        mode: EDITING_MODE.into(),
+    };
+    for (mode, goes, says) in [
+        ("on-request/read-only", true, false),
+        ("never/read-only", false, true),
+        ("yolo", false, true),
+        // The other window allowed them too.
+        (EDITING_MODE, false, false),
+    ] {
+        for (fate, written) in CAUGHT
+            .into_iter()
+            .flat_map(|fate| [(fate, false), (fate, true)])
+        {
+            let case = format!("{mode}, {fate:?}, written: {written}");
+            let mut chat = Chat::open();
+            chat.publish(|snapshot| snapshot.permission_mode = Some("readOnly".into()));
+            chat.give(edits.clone());
+            let runtime = chat_runtime_mut(&mut chat.app, chat.card);
+            runtime.commands.pressed_as_edits(runtime.next_command);
+            if written {
+                chat.say("Fix it");
+            }
+            chat.service_goes(fate, true);
+            chat.is_back(|snapshot| snapshot.permission_mode = Some(mode.into()));
+
+            assert_eq!(chat.goes(&edits), goes, "{case}: {:?}", chat.going());
+            let runtime = chat.runtime();
+            if !says {
+                assert_eq!(runtime.composer_note(), None, "{case}");
+                assert_eq!(runtime.composer.text().trim(), "", "{case}");
+                assert_eq!(runtime.commands.is_idle(), !goes && !written, "{case}");
+                continue;
+            }
+            assert!(runtime.commands.is_idle(), "{case}");
+            assert_eq!(runtime.chosen_permission_mode(), Some(mode), "{case}");
+            let (left, note) = if written {
+                (
+                    "Fix it",
+                    format!("{EDITS_NO_LONGER_FIT} Your message wasn't sent."),
+                )
+            } else {
+                ("", EDITS_NO_LONGER_FIT.to_owned())
+            };
+            assert_eq!(runtime.composer.text().trim(), left, "{case}");
+            assert_eq!(runtime.composer_note(), Some(note.as_str()), "{case}");
+        }
+    }
+}
+
+/// A mode chosen in the menu was chosen whatever the chat was in, so it goes
+/// again as it was.
+#[test]
+fn a_chosen_mode_goes_again_in_any_other() {
+    let chosen = Command::SetPermissionMode {
+        mode: EDITING_MODE.into(),
+    };
+    let mut chat = Chat::open();
+    chat.publish(|snapshot| snapshot.permission_mode = Some("readOnly".into()));
+    chat.give(chosen.clone());
+    chat.service_goes(Fate::NotTaken, true);
+    chat.is_back(|snapshot| snapshot.permission_mode = Some("yolo".into()));
+    assert!(chat.goes(&chosen));
+    chat.says_nothing();
+}

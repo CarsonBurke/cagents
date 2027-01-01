@@ -240,6 +240,12 @@ impl Cagents {
                 LatestReader::Follow,
             );
             if sent.is_some() {
+                if terms == Terms::OnlyEdits
+                    && let Some(runtime) = self.chat_runtime_mut(target)
+                    && let Some((id, _)) = &runtime.held_choices.going
+                {
+                    runtime.commands.pressed_as_edits(*id);
+                }
                 return sent;
             }
             let runtime = self.chat_runtime_mut(target)?;

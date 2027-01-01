@@ -5551,6 +5551,8 @@ pub(super) const PERMISSION_PICKER_CONTROL: &str = "chat-permission-picker";
 const ALLOW_EDITS_CONTROL: &str = "chat-allow-edits";
 /// The Codex mode that button changes to.
 const EDITING_MODE: &str = "workspaceWrite";
+/// Said at the composer where that button would change more than edits by now.
+const EDITS_NO_LONGER_FIT: &str = "Allow edits no longer fits this chat's permissions, so they didn't change. Choose them in the permissions menu.";
 /// The footer's control for permissions a conversation was refused.
 pub(super) const PERMISSION_RESOLVE_CONTROL: &str = "chat-permission-resolve";
 /// The `+` menu's search field.
