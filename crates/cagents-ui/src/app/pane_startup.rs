@@ -2069,7 +2069,7 @@ impl Cagents {
         page: Option<OpenedByPage>,
     ) -> Task<Message> {
         // A pane that cannot show the page is a dead end, so a page the
-        // system browser can show goes there. A
+        // system browser can show goes there, and the notice says why. A
         // check that might succeed on a second try starts again, so the next
         // page can open here.
         if let Some(reason) = self.browser_unavailable_reason()
