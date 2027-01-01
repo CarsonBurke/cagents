@@ -138,7 +138,7 @@ pub(super) struct DeviceFileOpen {
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
-    /// Whether the device dialog's Files started the copy: its notices go to
+    /// Whether the device dialog's Files asked for the copy: its notices go to
     /// the dialog while the dialog is open, since the window's notices can't
     /// be opened over it.
     pub(super) in_dialog: bool,
@@ -645,7 +645,7 @@ impl Cagents {
             .find(|(_, open)| open.source == source && open.edited.saved == edited.saved)
         {
             open.edited = edited;
-            // The dialog was told of the copy, so it is told how that ends.
+            // What now shows the copy on its way is told how it ends.
             open.in_dialog |= in_dialog;
             if open.asker != asker {
                 open.asker = None;
