@@ -1,5 +1,7 @@
 use super::*;
-use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat, texts, working_chat, write};
+use crate::app::chat_ui::tests::{
+    answer_on_its_way, chat_runtime_mut, live_chat, texts, working_chat, write,
+};
 use crate::app::decision_inbox::tests::sample_request;
 use crate::app::tests::context_inspector_test_app;
 use workspace_widget::GlobalShortcut as Command;
@@ -203,6 +205,50 @@ fn closing_a_chat_out_of_sight_goes_by_what_its_agent_does_now() {
     assert!(lines.contains("It is waiting for your answer"), "{lines}");
     drop(app.update(Message::ConfirmChatClose));
     assert!(!is_open(&app, asking) && is_open(&app, answered));
+}
+
+/// A chat goes on with what it was just told, though it still says that it
+/// waits: closing its tab before the answer is there doesn't end it and throw
+/// the answer away. That also holds while its connection comes back. One that
+/// still asks something else waits all the same.
+#[test]
+fn closing_a_chat_just_answered_lets_it_go_on() {
+    use crate::chat::{RequestKind::Approval, client::Wake};
+    for reconnects in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = working_chat(&mut app, "answered");
+        let other = live_chat(&mut app, Some("other"));
+        in_channels(&mut app, &[card, other], &[]);
+        hold_up(&mut app, card, Some(Approval));
+        let handle = chat_runtime_mut(&mut app, card).handle().unwrap().clone();
+        let mut snapshot = (*handle.snapshot()).clone();
+        snapshot.generation += 1;
+        snapshot
+            .requests
+            .push(sample_request(Approval, "second", "And this?", ""));
+        handle.publish_snapshot_for_test(snapshot);
+        answer_on_its_way(&mut app, card, "asked");
+        assert!(app.agent_waits_on_person(card), "it asks something else");
+        answer_on_its_way(&mut app, card, "second");
+        if reconnects {
+            let target = chat_runtime_mut(&mut app, card).target;
+            drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+                target,
+                Wake::Disconnected("fixture: the daemon went away".into()),
+            ))));
+        }
+        assert!(!app.agent_waits_on_person(card));
+
+        drop(app.end_chat_asking(card));
+        assert!(app.chat_close_asked(card));
+        let lines = texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0)).join("\n");
+        assert!(!lines.contains("waiting for your answer"), "{lines}");
+        drop(app.update(Message::CancelChatClose));
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(!app.chat_close_asked(card), "reconnects: {reconnects}");
+        assert!(app.is_put_away(card) && is_open(&app, card));
+    }
 }
 
 /// A chat whose tab closed while it worked comes back once it asks something.

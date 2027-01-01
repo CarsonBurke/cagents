@@ -870,6 +870,16 @@ impl Runtime {
     pub(in crate::app) fn message_on_its_way(&self) -> bool {
         self.queued.is_some() || self.commands.unsent().next().is_some() || self.followups_sending()
     }
+    /// Whether the person has answered all that the chat asks them, though it
+    /// goes on saying that it waits until the answers reach it.
+    pub(in crate::app) fn answers_on_their_way(&self) -> bool {
+        let snapshot = self.latest_snapshot();
+        !snapshot.requests.is_empty()
+            && snapshot
+                .requests
+                .iter()
+                .all(|request| self.commands.answering(&request.id))
+    }
     /// Ownership can become durable after the initial attachment, including
     /// while the pane is hidden. Preserve that confirmed capability before
     /// any reconnect or saved-descriptor update.

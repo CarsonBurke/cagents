@@ -3666,7 +3666,8 @@ A chat that waits for you, with a question, a plan or something to allow, ends
 with its tab. cagents asks first, unless you chose **Don't ask again**, and says
 so if another chat gave it the work. What it waited for is withdrawn without an
 answer, so nothing it asked to do is allowed, and **Next decision** no longer
-counts it. **Ctrl+Shift+Z** or **Resume chat** opens it again.
+counts it. **Ctrl+Shift+Z** or **Resume chat** opens it again. One that you have
+just answered goes on with your answer, as any chat that is working.
 
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents

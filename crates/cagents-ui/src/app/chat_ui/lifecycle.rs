@@ -3752,13 +3752,18 @@ impl Cagents {
 
     /// Whether `card`'s agent, in a chat or a terminal, is held up until the
     /// person answers it. A chat this window follows says so itself; of any
-    /// other, this is the last the window heard.
+    /// other, this is the last the window heard. One that was just answered
+    /// here goes on with that, and ending it would throw the answer away.
     pub(in crate::app) fn agent_waits_on_person(&self, card: CardId) -> bool {
-        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
-            && runtime.connected()
-            && let Some(handle) = runtime.handle()
-        {
-            return handle.latest_status().0.waits_on_user();
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) {
+            if runtime.answers_on_their_way() {
+                return false;
+            }
+            if runtime.connected()
+                && let Some(handle) = runtime.handle()
+            {
+                return handle.latest_status().0.waits_on_user();
+            }
         }
         let before_disconnect = match self.card_state(card).map(|state| &state.kind) {
             Some(CardKind::Chat(session)) => self.decision_inbox.disconnected_activity(session.id),
