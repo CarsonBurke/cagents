@@ -34,6 +34,7 @@ use cagents::{
         turn_outcome::{self, TurnOutcome},
     },
     notifications,
+    terminal::ipc::named::{LimitWaitState, LimitWaitView},
     workspace_model::{self, WorkspaceModel},
 };
 
@@ -99,10 +100,12 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
 }
 
 /// `asks` is what the daemon says it asked to save or schedule that waits for
-/// the person.
+/// the person, and `limit_wait` says whether a usage-limited chat goes on by
+/// itself once there is usage again.
 pub fn session(
     member: &directory::Member,
     asks: Option<&str>,
+    limit_wait: Option<&LimitWaitView>,
     name: &mut NameWorktree<'_>,
 ) -> api::Session {
     let entry = &member.session;
@@ -110,6 +113,25 @@ pub fn session(
         .filter(|_| waits_for_saved_request(member))
         .map(decided_on_the_computer);
     let asks_to_save = saved_request.is_some();
+    let standing = standing(member);
+    let goes_on = limit_wait.is_some_and(|wait| wait.state == LimitWaitState::Waiting);
+    let limit = match (&member.limit, limit_wait.filter(|_| goes_on)) {
+        (Some(limit), wait) => Some(api::SessionLimit {
+            resets_at: limit
+                .resets_at
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .map(|seconds| seconds.saturating_mul(1_000))
+                .or_else(|| wait.and_then(|wait| wait.until_ms)),
+            reset: limit.reset.clone(),
+            goes_on,
+        }),
+        (None, Some(wait)) if standing == Some(api::Standing::Limited) => Some(api::SessionLimit {
+            resets_at: wait.until_ms,
+            reset: None,
+            goes_on: true,
+        }),
+        (None, _) => None,
+    };
     api::Session {
         id: entry.id.to_string(),
         lineage: entry.lineage.to_string(),
@@ -140,7 +162,7 @@ pub fn session(
             waiting_for(entry.state)
         },
         background: background(entry.state, member.background.as_ref()),
-        standing: standing(member),
+        standing,
         request: member
             .request
             .as_ref()
@@ -149,13 +171,7 @@ pub fn session(
         saved_request,
         exited: member.exited,
         failure: member.failure.clone().filter(|_| !failure_over(member)),
-        limit: member.limit.as_ref().map(|limit| api::SessionLimit {
-            resets_at: limit
-                .resets_at
-                .and_then(|seconds| u64::try_from(seconds).ok())
-                .map(|seconds| seconds.saturating_mul(1_000)),
-            reset: limit.reset.clone(),
-        }),
+        limit,
         active_at: member.active_at,
         agent: entry.delegation.as_ref().map(|delegation| api::Agent {
             id: delegation.agent.to_string(),

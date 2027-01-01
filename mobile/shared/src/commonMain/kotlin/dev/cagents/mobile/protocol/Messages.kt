@@ -490,9 +490,27 @@ data class StartAccount(
     val limited: Boolean = false,
     /** It needs signing in again on the computer. */
     @SerialName("signed_out") val signedOut: Boolean = false,
+    /** Why no allowance is shown when the account is neither limited nor signed out; null when an allowance is shown or from an older computer. */
+    @SerialName("usage_state") val usageState: AccountUsageState? = null,
     /** What an agent on it can start with, where that isn't the provider's own [StartProvider.offer]. */
     val offer: StartOffer? = null,
 )
+
+/** Why a [StartAccount] has no allowance figure to show. */
+@Serializable(with = AccountUsageState.Serializer::class)
+enum class AccountUsageState(override val wire: String) : WireEnum {
+    /** The computer hasn't read its usage yet. */
+    Unread("unread"),
+
+    /** The computer couldn't read its usage. */
+    Unavailable("unavailable"),
+
+    /** Its provider doesn't report usage limits. */
+    Unreported("unreported"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<AccountUsageState>("AccountUsageState", entries, Unknown)
+}
 
 /** The limit an account is closest to, such as its week's. */
 @Serializable
@@ -1665,6 +1683,8 @@ data class SessionLimit(
     @SerialName("resets_at") val resetsAt: Long? = null,
     /** When the provider said it resets, in its own words, where the computer can't tell the moment. */
     val reset: String? = null,
+    /** Whether the conversation goes on by itself once there is usage again. */
+    @SerialName("goes_on") val goesOn: Boolean = false,
 )
 
 /** How a conversation that ran out of usage goes on. */
