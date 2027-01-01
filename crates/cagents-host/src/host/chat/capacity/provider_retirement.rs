@@ -1771,12 +1771,15 @@ mod tests {
                 chat::NativeContinuity::Durable { .. }
             )
         };
+        // Codex is ready before it has opened the conversation.
         agent_execution::tests::eventually(
-            || handle.is_ready(),
-            "the chat that was never used did not become ready",
+            || {
+                handle.is_ready()
+                    && handle.confirmed_session_id().as_deref() == Some(UNUSED)
+                    && handle.permission_mode().as_deref() == Some("yolo")
+            },
+            "the chat that was never used did not open under its own ID and mode",
         );
-        assert_eq!(handle.confirmed_session_id().as_deref(), Some(UNUSED));
-        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
         assert!(!durable());
 
         handle

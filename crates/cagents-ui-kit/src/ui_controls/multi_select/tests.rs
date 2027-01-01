@@ -788,12 +788,12 @@ fn a_long_list_builds_the_rows_in_view_and_shows_the_one_it_steps_to() {
 
 /// No accent is drawn around the value, wherever the keyboard is.
 #[test]
-fn the_value_has_no_outline_at_rest_or_open() {
+fn the_value_has_no_accent_outline_at_rest_or_open() {
     use widget::button::Catalog;
     let theme = cosmic::Theme::dark();
     let accent = design::accent_color(&theme);
     for (open, focused) in [(false, false), (false, true), (true, false), (true, true)] {
-        let style = theme.active(focused, false, &value_class(open));
+        let style = theme.active(focused, false, &value_class(open, false));
         assert_ne!(style.border_color, accent);
         assert_eq!(style.outline_width, 0.0);
         assert_eq!(
@@ -801,5 +801,17 @@ fn the_value_has_no_outline_at_rest_or_open() {
             open || focused,
             "open {open}, focused {focused}"
         );
+        let filled_style = theme.active(focused, false, &value_class(open, true));
+        assert_ne!(filled_style.border_color, accent);
+        // One with a fill of its own shows the keyboard by a neutral edge,
+        // until its open list does.
+        let edge = if focused && !open {
+            design::BORDER_WIDTH
+        } else {
+            0.0
+        };
+        assert_eq!(filled_style.outline_width, edge);
+        assert_ne!(filled_style.outline_color, accent);
+        assert!(filled_style.background.is_some());
     }
 }

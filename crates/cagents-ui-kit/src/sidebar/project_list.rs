@@ -1963,6 +1963,9 @@ pub(super) struct ProjectIdentityDetails<'a> {
     background: Option<&'a str>,
     /// Where its name gives way when it does not fit.
     name_edge: crate::ui_controls::FadeEdge,
+    /// How much of the header what follows its name takes up while the pointer
+    /// or the keyboard is on it.
+    rest: f32,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -2044,7 +2047,11 @@ pub(super) fn project_identity_row(
         tip.push('\n');
         tip.push_str(line);
     }
-    grid.mount(crate::interaction::tooltip_beside(control, tip))
+    grid.mount(crate::interaction::tooltip_beside_row(
+        control,
+        tip,
+        details.rest,
+    ))
 }
 
 /// A project's heading `row`, saying whether the project is open where
@@ -2597,9 +2604,10 @@ fn stand_in_row(
     if let Some(id) = row.open_id {
         control = control.id(id);
     }
-    let control = grid.mount(crate::interaction::tooltip_beside(
+    let control = grid.mount(crate::interaction::tooltip_beside_row(
         control,
         description.clone(),
+        row.grip.as_ref().map_or(0.0, |_| ICON_CONTROL_SIZE),
     ));
     let control = match row.grip {
         Some(grip) => revealed_commands(control, vec![grip]),
@@ -3114,7 +3122,8 @@ impl MemberViews<'_> {
                     Arc::from(nav.query.as_str()),
                     nav.channel_offers(channel.id),
                 );
-                (content, &channel.deletion)
+                let enabled = !modal_open && channel.deletion != Some(RowDeletion::Deleting);
+                return RowInteraction::channel(content, channel, nav, enabled);
             }
             Member::Worktree(at) => {
                 let worktree = &project.worktrees[at];
@@ -3396,23 +3405,6 @@ pub(super) fn project_view<'a>(
         folded_contents(entity.channels.len(), others, noun)
     });
     let heading_folds = navigation::heading_folds(entity, listed);
-    let project_identity = project_identity_row(
-        entity,
-        selection == Some(SidebarSelection::Project(project_id)),
-        modal_open,
-        false,
-        &nav.query,
-        ProjectIdentityDetails {
-            contents: contents.as_deref(),
-            listed,
-            scheduled,
-            attention: header_attention,
-            unfinished,
-            background,
-            name_edge: project.name_edge,
-        },
-    );
-    let project_identity = folding_heading(project_identity, heading_folds, expanded);
 
     // A search shows what it finds whether or not the project is folded, so
     // folding would do nothing but surprise the person once it ends. Where
@@ -3446,10 +3438,6 @@ pub(super) fn project_view<'a>(
         gated(SidebarAction::NewChannel { project_id }, modal_open),
         chrome.new_channel_id.clone(),
     );
-    let mut identity = widget::row::with_children(vec![project_identity])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
     // The indicator sits beside the header's control rather than in it, and
     // its name already says it, so assistive technology hears it once, as
     // part of the control it describes. The adjacent identity's tooltip shows
@@ -3474,25 +3462,49 @@ pub(super) fn project_view<'a>(
     } else {
         folded_project_indicator(header_attention)
     };
-    if let Some(indicator) = indicator.or_else(|| {
+    let indicator = indicator.or_else(|| {
         scheduled.map(|scheduled| {
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
-    }) {
+    });
+    let failure = entity.read_failure();
+    let commands = project
+        .movable
+        .then(|| project_grip(entity, modal_open))
+        .into_iter()
+        // A new channel needs the folder that could not be read.
+        .chain(failure.is_none().then_some(add_channel))
+        .collect::<Vec<_>>();
+    let controls = commands.len() + 1;
+    let project_identity = project_identity_row(
+        entity,
+        selection == Some(SidebarSelection::Project(project_id)),
+        modal_open,
+        false,
+        &nav.query,
+        ProjectIdentityDetails {
+            contents: contents.as_deref(),
+            listed,
+            scheduled,
+            attention: header_attention,
+            unfinished,
+            background,
+            name_edge: project.name_edge,
+            rest: controls as f32 * ICON_CONTROL_SIZE
+                + indicator
+                    .as_ref()
+                    .map_or(0.0, |_| space::XS + ROW_STATUS_WIDTH),
+        },
+    );
+    let project_identity = folding_heading(project_identity, heading_folds, expanded);
+    let mut identity = widget::row::with_children(vec![project_identity])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if let Some(indicator) = indicator {
         identity = identity.push(crate::ui_controls::decorative(indicator));
     }
-    let failure = entity.read_failure();
-    let header = project_header_row(
-        identity.into(),
-        project
-            .movable
-            .then(|| project_grip(entity, modal_open))
-            .into_iter()
-            // A new channel needs the folder that could not be read.
-            .chain(failure.is_none().then_some(add_channel))
-            .collect(),
-        disclosure,
-    );
+    let header = project_header_row(identity.into(), commands, disclosure);
     let header = project_menu(header, project, modal_open);
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
@@ -3829,7 +3841,7 @@ fn compact_project<'a>(
     let query: Arc<str> = Arc::from(nav.query.as_str());
     let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
         let row = SelectionRow::Channel(channel.id);
-        let element = RowInteraction::selectable(
+        let element = RowInteraction::channel(
             retained_channel_view(
                 entity,
                 channel,
@@ -3841,7 +3853,7 @@ fn compact_project<'a>(
                 Arc::clone(&query),
                 nav.channel_offers(channel.id),
             ),
-            row,
+            channel,
             nav,
             !modal_open && channel.deletion != Some(RowDeletion::Deleting),
         );
@@ -4851,7 +4863,7 @@ fn retained_channel_view(
         query,
         offers,
     };
-    crate::retained_subtree::view_pure_nested(props, build_retained_channel_row)
+    crate::retained_subtree::view_pure_row(props, build_retained_channel_row)
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
@@ -5639,26 +5651,36 @@ fn in_progress_row(
         tip,
         String::new(),
     ));
-    let control = match row.item {
-        InProgressItem::Channel(channel) => channel_context_controls(
-            control,
-            channel.id,
-            modal_open,
-            nav.rows.group_size(SelectionRow::Channel(channel.id)),
-            channel.attention.unread != 0,
-            channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.channel_offers(channel.id),
-        ),
-        InProgressItem::Card(card) => card_context_controls(
-            control,
-            card.id,
-            modal_open,
-            nav.row_unfinished(ChatRow::Card(card.id))
-                .is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Card(card.id)),
-        ),
-    };
-    RowInteraction::selectable(control, row.row(), nav, !modal_open)
+    match row.item {
+        InProgressItem::Channel(channel) => {
+            let control = channel_context_controls(
+                control,
+                channel.id,
+                modal_open,
+                nav.rows.group_size(SelectionRow::Channel(channel.id)),
+                channel.attention.unread != 0,
+                channel.unfinished.as_ref().is_some_and(|left| left.settles),
+                nav.channel_offers(channel.id),
+            );
+            RowInteraction::channel(
+                crate::retained_subtree::live::<ChannelRowProps, _>(control),
+                channel,
+                nav,
+                !modal_open,
+            )
+        }
+        InProgressItem::Card(card) => {
+            let control = card_context_controls(
+                control,
+                card.id,
+                modal_open,
+                nav.row_unfinished(ChatRow::Card(card.id))
+                    .is_some_and(|left| left.settles),
+                nav.opens_in_new_slot(SelectionRow::Card(card.id)),
+            );
+            RowInteraction::selectable(control, row.row(), nav, !modal_open)
+        }
+    }
 }
 
 /// One quick action at the end of a row; see [`with_end_controls`].

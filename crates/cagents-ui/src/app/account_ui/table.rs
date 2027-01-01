@@ -16,20 +16,20 @@ use super::*;
 /// How the rows of each provider are ordered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Sort {
-    /// The account with the most left in its headline window first: the one
-    /// to start the next conversation on.
+    /// Alphabetically, as every other list of accounts is.
     #[default]
+    Name,
+    /// The account with the most left in its headline window first.
     Headroom,
     /// The account whose headline window resets soonest first.
     Reset,
-    Name,
 }
 
 impl Sort {
-    const ALL: [Self; 3] = [Self::Headroom, Self::Reset, Self::Name];
+    const ALL: [Self; 3] = [Self::Name, Self::Headroom, Self::Reset];
     /// What the sort picker says for each order in [`Self::ALL`]: the order
     /// itself, so the closed picker reads as the order the rows are in.
-    const LABELS: [&'static str; 3] = ["Most usage left", "Soonest reset first", "By name"];
+    const LABELS: [&'static str; 3] = ["By name", "Most usage left", "Soonest reset first"];
 }
 
 /// What is known of the saved chats of an account being removed.
@@ -387,7 +387,7 @@ fn model_pools_of(account: &AccountState) -> Vec<&str> {
 /// How one account compares with another under `sort`, ties broken by
 /// name so the order never flickers between two equal rows.
 fn order(state: &State, sort: Sort, left: &AccountState, right: &AccountState) -> Ordering {
-    let name = |account: &AccountState| state.display_name(account).to_lowercase();
+    let name = |account: &AccountState| name_order(&state.short_name(account));
     let by_name = || name(left).cmp(&name(right));
     // Rows with no figures go last in either figure order, and so does one
     // whose figure isn't a number: calling it equal to every other would
@@ -684,7 +684,7 @@ fn toolbar<'a>(state: &'a State, layout: &Layout) -> Element<'a, Message> {
 /// The accounts hidden from new work, folded away until asked for, each with
 /// the way to list it again.
 fn archived_section(state: &State) -> Option<Element<'_, Message>> {
-    let accounts: Vec<&AccountState> = state.archived().collect();
+    let accounts = state.by(state.archived(), State::display_name);
     if accounts.is_empty() {
         return None;
     }
@@ -1049,6 +1049,11 @@ fn heading<'a>(
         );
     }
     controls.push(provider_menu(state, provider));
+    let actions_width = if controls.len() > 1 {
+        HEADING_ACTIONS_WIDTH
+    } else {
+        ACTIONS_WIDTH
+    };
     let controls = widget::row::with_children(controls)
         .spacing(design::GRID_UNIT)
         .align_y(Alignment::Center);
@@ -1066,10 +1071,10 @@ fn heading<'a>(
                 )
             })
             .collect();
-        // The heading's controls are wider than a row's, so they take
-        // their room from the last title's cell rather than moving it.
+        // When the heading has a second control beside its menu, it takes the
+        // extra room from the last title's cell rather than shifting columns.
         if let Some((width, _)) = cells.last_mut() {
-            *width -= HEADING_ACTIONS_WIDTH - ACTIONS_WIDTH;
+            *width = (*width - (actions_width - ACTIONS_WIDTH)).max(0.0);
         }
     }
     line(
@@ -1079,10 +1084,10 @@ fn heading<'a>(
         name.into(),
         cells,
         widget::container(controls)
-            .width(HEADING_ACTIONS_WIDTH)
+            .width(actions_width)
             .align_x(iced::alignment::Horizontal::Right)
             .into(),
-        HEADING_ACTIONS_WIDTH,
+        actions_width,
         design::ROW_HEIGHT,
     )
 }

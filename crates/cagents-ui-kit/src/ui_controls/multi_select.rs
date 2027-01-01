@@ -356,10 +356,23 @@ fn matching(name: &str, query: &str) -> Option<Range<usize>> {
     Some(from[found.start].start..from[found.end - 1].end)
 }
 
+/// The trigger button's widget ID for a [`multi_select`] with `id`.
+pub fn trigger_id(id: &str) -> widget::Id {
+    listbox::option_id(format!("{id}.value"))
+}
+
 /// What the reader did to a [`multi_select`], for
 /// [`MultiSelectState::update`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MultiSelectAction<K>(Act<K>);
+
+impl<K> MultiSelectAction<K> {
+    /// Whether this action only closes an open list (for example, on an
+    /// outside click or when a modal opens above it).
+    pub fn is_close(&self) -> bool {
+        matches!(self.0, Act::Close)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Act<K> {
@@ -649,21 +662,23 @@ fn pressed<K: Clone + Eq>(
 pub struct MultiSelect<'a, K> {
     offer: Offer<K>,
     name: Cow<'a, str>,
-    chosen: &'a Chosen<K>,
+    chosen: Chosen<K>,
     placeholder: Cow<'a, str>,
     search: Cow<'a, str>,
     footer: Option<Cow<'a, str>>,
     max_width: f32,
+    enabled: bool,
+    filled: bool,
 }
 
 /// Chooses `chosen` from `options`. `id` is the control's own in the window,
 /// and `name` what is being chosen: the words of the label beside it, for
 /// assistive technology.
-pub fn multi_select<'a, K>(
+pub fn multi_select<'a, K: Clone>(
     id: impl Into<Cow<'static, str>>,
     name: impl Into<Cow<'a, str>>,
     options: Vec<MultiOption<K>>,
-    chosen: &'a Chosen<K>,
+    chosen: &Chosen<K>,
 ) -> MultiSelect<'a, K> {
     MultiSelect {
         offer: Offer {
@@ -672,11 +687,13 @@ pub fn multi_select<'a, K>(
             options,
         },
         name: name.into(),
-        chosen,
+        chosen: chosen.clone(),
         placeholder: "None".into(),
         search: "Search".into(),
         footer: None,
         max_width: VALUE_MAX_WIDTH,
+        enabled: true,
+        filled: false,
     }
 }
 
@@ -715,6 +732,20 @@ where
         self
     }
 
+    /// Whether the control can be opened right now.
+    pub fn enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Draws the resting trigger on the shared lifted control surface, as
+    /// [`Select`](super::Select) does, so multi-selects and single-choice
+    /// selects in the same Settings group share one silhouette.
+    pub fn filled(mut self) -> Self {
+        self.filled = true;
+        self
+    }
+
     pub fn view(self, state: &MultiSelectState<K>) -> Element<'a, MultiSelectAction<K>> {
         let Self {
             offer,
@@ -724,15 +755,30 @@ where
             search,
             footer,
             max_width,
+            enabled,
+            filled,
         } = self;
         let offer = Arc::new(offer);
-        let trigger = value(&offer, name.clone(), chosen, placeholder, max_width, state);
+        let trigger = value(
+            &offer,
+            name.clone(),
+            &chosen,
+            placeholder,
+            max_width,
+            enabled,
+            filled,
+            state,
+        );
         let searched = state.open.as_ref().is_some_and(|open| open.searched);
         let room = room(&offer, searched, footer.is_some());
-        let popup = state
-            .open
-            .as_ref()
-            .map(|open| list(&offer, name, chosen, search, footer, open));
+        let popup = enabled
+            .then(|| {
+                state
+                    .open
+                    .as_ref()
+                    .map(|open| list(&offer, name, chosen, search, footer, open))
+            })
+            .flatten();
         parted_popover(
             trigger,
             popup,
@@ -764,19 +810,22 @@ fn room<K: Clone + Eq>(offer: &Offer<K>, searched: bool, footer: bool) -> f32 {
     room
 }
 
-/// The closed control: a quiet select's trigger around the value.
+/// The closed control: a select trigger around the value.
+#[allow(clippy::too_many_arguments)]
 fn value<'a, K>(
     offer: &Arc<Offer<K>>,
     name: Cow<'a, str>,
     chosen: &Chosen<K>,
     placeholder: Cow<'a, str>,
     max_width: f32,
+    enabled: bool,
+    filled: bool,
     state: &MultiSelectState<K>,
 ) -> Element<'a, MultiSelectAction<K>>
 where
     K: Clone + Eq + Send + Sync + 'static,
 {
-    let open = state.is_open();
+    let open = enabled && state.is_open();
     let names: Vec<_> = offer.chosen_names(chosen).map(str::to_owned).collect();
     let (words, spoken) = match (chosen, &offer.every) {
         (Chosen::All, Some((every, _))) => (
@@ -806,12 +855,12 @@ where
     let content = widget::container(trailing(words, chevron, TRIGGER_CHEVRON_GAP))
         .class(design::transparent())
         .center_y(Length::Fill);
-    let offers = !offer.options.is_empty() || offer.every.is_some();
+    let offers = enabled && (!offer.options.is_empty() || offer.every.is_some());
     let trigger = widget::button::custom(content)
         .id(offer.trigger())
         .name(name)
         .description(spoken)
-        .class(value_class(open))
+        .class(value_class(open, filled))
         .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
         .padding(iced::Padding {
             top: 0.0,
@@ -839,14 +888,14 @@ fn named(names: &[String]) -> String {
     }
 }
 
-/// A quiet select's trigger: no surface until the pointer or the keyboard is
-/// on it, or its list is open.
-fn value_class(open: bool) -> cosmic::theme::Button {
+/// A select trigger: quiet by default, or filled on the shared lifted surface
+/// when `filled` is set.
+fn value_class(open: bool, filled: bool) -> cosmic::theme::Button {
     let look = move |focused: bool, hovered: bool, theme: &cosmic::Theme| {
         let on: iced::Color = theme.current_container().on.into();
         let active = open || hovered;
         let style = widget::button::Style {
-            background: active
+            background: (filled || active)
                 .then(|| iced::Background::Color(secondary_fill(theme, hovered, open))),
             border_radius: design::RADIUS_S.into(),
             text_color: Some(on),
@@ -867,6 +916,8 @@ fn value_class(open: bool) -> cosmic::theme::Button {
         disabled: Box::new(move |theme| {
             let muted = Some(design::disabled_color(theme));
             widget::button::Style {
+                background: filled.then(|| iced::Background::Color(design::lift_disabled(theme))),
+                border_radius: design::RADIUS_S.into(),
                 text_color: muted,
                 icon_color: muted,
                 ..design::button_style()
@@ -938,7 +989,7 @@ fn pill<'a, Message: 'a>(
 fn list<'a, K>(
     offer: &Arc<Offer<K>>,
     name: Cow<'a, str>,
-    chosen: &'a Chosen<K>,
+    chosen: Chosen<K>,
     search: Cow<'a, str>,
     footer: Option<Cow<'a, str>>,
     open: &Open<K>,
@@ -950,8 +1001,10 @@ where
     let count = found.len();
     let highlighted = offer.highlighted(open, &found);
     let active = highlighted.map(|row| offer.row(found[row].option));
+    let chosen = Arc::new(chosen);
     let row = {
         let offer = offer.clone();
+        let chosen = chosen.clone();
         move |index: usize, found: &Found| {
             let place = offer.place(found.option);
             let (tick, icon, note) = match found.option {
@@ -966,7 +1019,7 @@ where
                 ),
                 Some(option) => {
                     let option = &offer.options[option];
-                    let tick = match (offer.is_chosen(option, chosen), option.fixed) {
+                    let tick = match (offer.is_chosen(option, &chosen), option.fixed) {
                         (false, _) => Tick::Off,
                         (true, false) => Tick::On,
                         (true, true) => Tick::Fixed,
