@@ -125,6 +125,9 @@ pub(super) struct State {
     /// When the hold that opened the workspace switcher began, which names
     /// the hold to the messages and timers that belong to it.
     pub(super) workspace_preview_since: Option<Instant>,
+    /// When the held switcher's panel came up: see
+    /// [`workspace_switcher::SHOW_DELAY`].
+    pub(super) workspace_switcher_shown: Option<Instant>,
     /// Where the switcher's list is scrolled, so following the selection
     /// moves it no further than the selection requires.
     pub(super) workspace_switcher_scroll: crate::interaction::ListScroll,
@@ -704,6 +707,10 @@ pub(super) fn notice_disk_settings_id(id: u64) -> String {
     format!("chrome.notices.disk-settings.{id}")
 }
 
+pub(super) fn notice_reopen_window_id(id: u64) -> String {
+    format!("chrome.notices.reopen-window.{id}")
+}
+
 pub(super) fn notice_open_pane_id(id: u64) -> String {
     format!("chrome.notices.open-pane.{id}")
 }
@@ -895,6 +902,12 @@ impl Cagents {
                     matches!(health.health, SessionSaveHealth::Recovered { .. })
                 }) {
                     ring.push(Cow::Borrowed("session-save.acknowledge-recovery"));
+                }
+                if health.is_some_and(|health| {
+                    matches!(health.health, SessionSaveHealth::WriterUnavailable)
+                }) && !self.is_reopening_window()
+                {
+                    ring.push(Cow::Borrowed("session-save.reopen"));
                 }
                 if health.is_some_and(SaveHealthState::offers_retry) {
                     ring.push(Cow::Borrowed("session-save.retry"));
@@ -1655,6 +1668,7 @@ impl Cagents {
     pub(super) fn popup_opened_for(&self) -> Option<CardId> {
         self.chrome_ui.opened_for.filter(|card| {
             self.quick_chat.shown_card() == Some(*card)
+                || self.page_box_on_screen(*card)
                 || self.workspace.shown().any(|shown| shown == *card)
         })
     }
@@ -2292,6 +2306,7 @@ impl Cagents {
                         .map(|card| self.card_display_title(card))
                 },
                 self.session_recovery_action(),
+                self.is_reopening_window(),
             ));
         }
         notices.extend(self.refused_view_seeds_notice());
@@ -3307,6 +3322,12 @@ impl Cagents {
         }
         if matches!(kind, Some(CardKind::Automations)) && self.automation_ui.shows_import() {
             return Icon::Download.handle();
+        }
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&id)
+            && pane.branch.is_none()
+            && pane.review.shows_issues()
+        {
+            return Icon::Issue.handle();
         }
         self.card_provider(id)
             .map_or_else(generic, crate::ui_controls::provider_icon)

@@ -980,18 +980,38 @@ fn what_a_chat_reports_in_a_row_is_written_once() {
     assert_eq!(on_disk(&path, "latest WHERE finished_at_unix_ms = 2"), 1);
 }
 
+/// Until the writer has written as many times without being asked to.
+fn written(handle: &Handle, writes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.lock().tried < writes {
+        assert!(Instant::now() < deadline, "never written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An update may leave no time to wait for a write that begins at its end.
+#[test]
+fn a_daemon_that_leaves_writes_everything_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let an_hour = Duration::from_secs(60 * 60);
+    let (handle, _writer) = Handle::gathering(&path, an_hour).unwrap();
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.stop_gathering();
+    written(&handle, 1);
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    // What still happens until it is gone doesn't wait either.
+    let _ = handle.observe(&chat, Some(false), None);
+    written(&handle, 2);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+}
+
 /// Nobody has to wait for a change for it to be written.
 #[test]
 fn what_nobody_waits_for_is_written_all_the_same() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join(FILE_NAME);
-    let written = |handle: &Handle, writes: u64| {
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while handle.lock().tried < writes {
-            assert!(Instant::now() < deadline, "never written");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
     let chat = session(Some("conversation"));
     {
         let soon = Duration::from_millis(20);

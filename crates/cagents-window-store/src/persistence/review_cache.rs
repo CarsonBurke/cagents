@@ -199,7 +199,9 @@ impl Store for StateStore {
         }
         tx.commit().map_err(|error| error.to_string())?;
         drop(inner);
-        self.sync_log().map_err(|error| error.to_string())?;
+        if snapshot.drafts_changed {
+            self.sync_log().map_err(|error| error.to_string())?;
+        }
         Ok(kept)
     }
 }
@@ -260,6 +262,24 @@ mod tests {
                 .drafts
                 .is_none()
         );
+    }
+
+    #[test]
+    fn background_review_refresh_persists_without_forcing_draft_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = StateStore::open(
+            directory.path().join("state.sqlite3"),
+            crate::model::BootId::new("boot"),
+        )
+        .unwrap();
+        let mut background = cache::fixture();
+        assert!(!background.drafts_changed);
+        background.files[0].viewed = true;
+        store
+            .save(&background, &cache::WriteOrder::fixture(1))
+            .unwrap();
+        let restored = store.load(&background.key).unwrap().unwrap();
+        assert!(restored.files[0].viewed);
     }
 
     #[test]
@@ -479,9 +499,25 @@ mod tests {
         let path = directory.path().join("state.sqlite3");
         let store = StateStore::open(&path, crate::model::BootId::new("boot")).unwrap();
         assert!(store.synced_wal_inode.lock().unwrap().is_none());
+
+        // Background cache refresh (`drafts_changed == false`) commits to WAL
+        // without forcing an fdatasync.
+        let background = cache::fixture();
+        assert!(!background.drafts_changed);
         store
-            .save(&cache::fixture(), &cache::WriteOrder::fixture(1))
+            .save(&background, &cache::WriteOrder::fixture(1))
             .unwrap();
+        assert!(
+            store.synced_wal_inode.lock().unwrap().is_none(),
+            "background review refresh without draft edits must not force sync_log"
+        );
+        assert!(store.load(&background.key).unwrap().is_some());
+
+        // User draft edit (`drafts_changed == true`) must sync the WAL for
+        // power-loss durability.
+        let mut draft = cache::fixture();
+        draft.drafts_changed = true;
+        store.save(&draft, &cache::WriteOrder::fixture(2)).unwrap();
         let metadata =
             std::fs::symlink_metadata(super::super::sqlite_sidecar_path(&path, "-wal")).unwrap();
         assert_eq!(

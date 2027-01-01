@@ -848,7 +848,19 @@ impl Cagents {
         }
         let blocker = self.window_close_transient_blocker();
         let closes_by_itself = blocker.is_some() && self.closes_once_chats_settle();
-        let (title, detail) = if let Some(blocker) = blocker {
+        let unposted = blocker.and_then(pull_request_review::issues::unposted);
+        let (title, detail) = if let Some(unposted) = unposted {
+            // The issue may be out of reach, or its project gone.
+            controls.push(
+                crate::ui_controls::button::destructive("Discard and close")
+                    .id(widget::Id::new(TRANSIENT_CLOSE_DISCARD))
+                    .on_press(Message::DiscardIssueCommentsAndClose(
+                        self.dialogs.automation_close_generation,
+                    ))
+                    .into(),
+            );
+            ("Keep unsaved work before closing", Cow::Owned(unposted))
+        } else if let Some(blocker) = blocker {
             ("Keep unsaved work before closing", Cow::Borrowed(blocker))
         } else if let Some(lost) = self.unsent_changes_lost_by(LeavingBy::Close) {
             controls.push(

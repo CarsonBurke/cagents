@@ -949,10 +949,26 @@ impl Runtime {
             && (self.commands.permission_mode_coming()
                 || self.snapshot.next_permission_mode.is_some()))
         .then(|| {
-            if self.permission_mode_from_next_turn().is_some() {
-                PERMISSION_TURN_BLOCKER
-            } else {
-                PERMISSION_BLOCKER
+            use chat::permission_mode::GrantHolder;
+            let Some(next) = self.permission_mode_from_next_turn() else {
+                return PERMISSION_BLOCKER;
+            };
+            let Some(access) = &self.snapshot.granted_access else {
+                return if self.snapshot.permission_mode.is_none() {
+                    PERMISSION_GRANT_BLOCKER
+                } else {
+                    PERMISSION_TURN_BLOCKER
+                };
+            };
+            match access.holder {
+                GrantHolder::Turn => PERMISSION_TURN_BLOCKER,
+                GrantHolder::Both => PERMISSION_BOTH_BLOCKER,
+                GrantHolder::Subagents
+                    if access.turn_mode.as_deref().is_some_and(|mode| mode != next) =>
+                {
+                    PERMISSION_BOTH_BLOCKER
+                }
+                GrantHolder::Subagents => PERMISSION_SUBAGENT_BLOCKER,
             }
         })
     }

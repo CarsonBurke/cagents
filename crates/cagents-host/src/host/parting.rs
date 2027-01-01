@@ -223,6 +223,12 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         return LetGo::Stopping;
     }
     let closed = started.elapsed();
+    // On its way to the disk while the rest is let go of, which can take all
+    // the time there is.
+    let unfinished = host.services().unfinished();
+    if let Some(unfinished) = &unfinished {
+        unfinished.stop_gathering();
+    }
 
     // Before they hear the last word, after which they leave.
     let connected = host.client_standing().connected_pids();
@@ -278,10 +284,7 @@ pub(super) fn let_go(host: &SharedHost) -> LetGo {
         .iter()
         .filter(|delivery| !delivery.settled_by(deadline))
         .count();
-    let remembered = host
-        .services()
-        .unfinished()
-        .is_none_or(|unfinished| unfinished.written_by(deadline));
+    let remembered = unfinished.is_none_or(|unfinished| unfinished.written_by(deadline));
     let modes_saved = modes.is_none_or(|saved| {
         let left = deadline.saturating_duration_since(Instant::now());
         saved.recv_timeout(left).is_ok()

@@ -148,44 +148,13 @@ struct Gauge {
     percent: Option<u8>,
 }
 
-/// How much a figure asks for attention.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum Level {
-    #[default]
-    Unknown,
-    Normal,
-    Warning,
-    Critical,
-}
-
 impl Gauge {
-    fn level(&self) -> Level {
-        match self.percent {
-            None => Level::Unknown,
-            Some(percent) if percent >= CRITICAL_PERCENT => Level::Critical,
-            Some(percent) if percent >= WARNING_PERCENT => Level::Warning,
-            Some(_) => Level::Normal,
-        }
-    }
-
-    /// Whether the figure asks for attention, having done so or not when it
-    /// was last laid out. One near the line keeps its answer, so a figure
-    /// that wavers there doesn't come and go.
+    /// Whether the figure is high, having been so or not when it was last laid
+    /// out. One near the line keeps its answer, so a figure that wavers there
+    /// doesn't come and go.
     fn is_high(&self, was: bool) -> bool {
         self.percent
             .is_some_and(|percent| percent >= if was { CALM_PERCENT } else { WARNING_PERCENT })
-    }
-
-    /// The ink of the ring and the words of a figure that asks for
-    /// attention, or None for one that doesn't. `high` is what the layout
-    /// made of it.
-    fn alert(&self, high: bool) -> Option<fn(&cosmic::Theme) -> iced::Color> {
-        match self.level() {
-            Level::Critical => Some(design::destructive_color),
-            Level::Warning => Some(design::warning_color),
-            Level::Normal if high => Some(design::warning_color),
-            Level::Normal | Level::Unknown => None,
-        }
     }
 }
 
@@ -199,6 +168,10 @@ const ALL_GAUGES_WIDTH: f32 = 1200.0;
 const GAUGE_LABELS: [&str; 3] = ["CPU", "RAM", "Disk"];
 /// Which figures fill up, and so read "92% full" once they are high.
 const FILLS: [bool; 3] = [false, true, true];
+/// The one figure whose ring takes a color: agents and builds fail once the
+/// disk is full, and only the person can make room. A busy processor or memory
+/// is ordinary while agents work.
+const DISK: usize = 2;
 const ITEM_GAP: f32 = space::XXS * 2.0;
 const GROUP_GAP: f32 = space::S + space::XXS;
 
@@ -623,7 +596,7 @@ struct TextCache {
     metrics_builds: usize,
     drawn_generation: Option<u64>,
     values: [Option<CaptionParagraph>; 3],
-    alerts: [Option<fn(&cosmic::Theme) -> iced::Color>; 3],
+    disk_full: bool,
     known: [bool; 3],
     fractions: [f32; 3],
 }
@@ -694,7 +667,7 @@ impl TextCache {
         self.metrics.as_ref().expect("caption metrics initialized")
     }
 
-    fn sync_values(&mut self, load: &SharedDeviceLoad, high: [bool; 3]) {
+    fn sync_values(&mut self, load: &SharedDeviceLoad) {
         let generation = load.generation();
         if self.drawn_generation == Some(generation) && self.values[0].is_some() {
             return;
@@ -709,7 +682,11 @@ impl TextCache {
                 .percent
                 .map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
             self.values[slot] = Some(shape_caption(&value, font));
-            self.alerts[slot] = gauge.alert(high[slot]);
+            if slot == DISK {
+                self.disk_full = gauge
+                    .percent
+                    .is_some_and(|percent| percent >= CRITICAL_PERCENT);
+            }
             self.known[slot] = gauge.percent.is_some();
             self.fractions[slot] = gauge
                 .percent
@@ -785,11 +762,8 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
     ) -> iced::advanced::layout::Node {
         let state = tree.state.downcast_mut::<DeviceLoadWidgetState>();
         let high = self.high(state.high);
+        state.high = high;
         let text = state.text.get_mut();
-        if std::mem::replace(&mut state.high, high) != high {
-            // A figure's ink follows whether it is high.
-            text.drawn_generation = None;
-        }
         // Reuse caption metrics while the font system version and default font
         // are unchanged so unrelated window layouts do zero text shaping.
         let metrics = text.ensure_metrics();
@@ -849,7 +823,7 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         let mut text = state.text.borrow_mut();
         text.ensure_metrics();
         let high = state.high;
-        text.sync_values(&self.load, high);
+        text.sync_values(&self.load);
         let metrics = text.metrics.as_ref().expect("caption metrics initialized");
 
         let muted = design::muted_text(theme).color.unwrap_or(style.text_color);
@@ -860,10 +834,12 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
         for slot in (0..3).filter(|slot| self.shows(*slot, high)) {
             let mut x = left;
             left += self.slot_width(slot, high, metrics) + GROUP_GAP;
-            let alert = text.alerts[slot];
-            // A figure that is fine is grey, so that one that isn't stands
-            // out.
-            let tone = alert.unwrap_or(design::muted_color);
+            // A ring is grey, so that a full disk's stands out.
+            let tone = if slot == DISK && text.disk_full {
+                design::warning_color
+            } else {
+                design::muted_color
+            };
             let ring_bounds = iced::Rectangle::new(
                 iced::Point::new(x, ring_y),
                 iced::Size::new(design::RADIAL_GAUGE_SIZE, design::RADIAL_GAUGE_SIZE),
@@ -878,11 +854,10 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             );
             x += design::RADIAL_GAUGE_SIZE + ITEM_GAP;
 
-            let alert = alert.map(|alert| alert(theme));
             renderer.fill_paragraph(
                 &metrics.labels[slot],
                 iced::Point::new(x, text_y),
-                alert.unwrap_or(muted),
+                muted,
                 clip,
             );
             x += metrics.label_widths[slot] + ITEM_GAP;
@@ -890,11 +865,11 @@ impl<Message> iced::advanced::Widget<Message, cosmic::Theme, cosmic::Renderer>
             let Some(value) = &text.values[slot] else {
                 continue;
             };
-            let ink = alert.unwrap_or(if text.known[slot] {
+            let ink = if text.known[slot] {
                 style.text_color
             } else {
                 muted
-            });
+            };
             renderer.fill_paragraph(value, iced::Point::new(x, text_y), ink, clip);
             if self.says_full(slot, high) {
                 x += value.min_bounds().width + ITEM_GAP;
@@ -1319,9 +1294,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn pressure_turns_amber_then_red() {
-        let levels = gauges(&reading(79, 80, 90)).map(|gauge| gauge.level());
-        assert_eq!(levels, [Level::Normal, Level::Warning, Level::Critical]);
+    fn only_a_full_disk_is_colored() {
+        let full = |cpu, memory, disk| {
+            let mut text = TextCache::default();
+            text.sync_values(&SharedDeviceLoad::new(reading(cpu, memory, disk)));
+            text.disk_full
+        };
+        assert!(!full(100, 100, u64::from(CRITICAL_PERCENT) - 1));
+        assert!(full(10, 10, u64::from(CRITICAL_PERCENT)));
     }
 
     #[test]
@@ -1403,11 +1383,7 @@ pub(super) mod tests {
     #[test]
     fn an_unknown_device_shows_no_figures() {
         for load in [DeviceLoad::Waiting, DeviceLoad::Unavailable("x".into())] {
-            assert!(
-                gauges(&load)
-                    .iter()
-                    .all(|gauge| gauge.level() == Level::Unknown)
-            );
+            assert!(gauges(&load).iter().all(|gauge| gauge.percent.is_none()));
         }
         assert_eq!(
             detail(
@@ -1637,10 +1613,7 @@ pub(super) mod tests {
             .downcast_ref::<DeviceLoadWidgetState>();
         let text = inner_state.text.borrow();
         assert_eq!(text.drawn_generation, Some(shared.generation()));
-        assert_eq!(
-            text.alerts.map(|alert| alert.is_some()),
-            [true, true, false]
-        );
+        assert!(!text.disk_full);
         assert!((text.fractions[0] - 1.0).abs() < f32::EPSILON);
         drop(text);
 
@@ -1984,7 +1957,7 @@ pub(super) mod tests {
         assert!(
             gauges(&app.device_ui.load.get())
                 .iter()
-                .all(|gauge| gauge.level() == Level::Unknown)
+                .all(|gauge| gauge.percent.is_none())
         );
         // Syncing while still unavailable does not restart a watch prematurely.
         drop(app.sync_device_load_watch());

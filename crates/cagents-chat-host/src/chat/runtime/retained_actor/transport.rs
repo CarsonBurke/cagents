@@ -54,6 +54,7 @@ use std::{
 pub mod startup_observation;
 
 mod commands;
+mod saved;
 pub use commands::RetirementUnconfirmed;
 mod server;
 use server::Server;
@@ -842,12 +843,15 @@ struct Remote {
     state: Mutex<Arc<Resident>>,
     publication: Mutex<()>,
     final_snapshot: Mutex<Option<Arc<Snapshot>>>,
-    /// The newest messages, where the final snapshot's window ends before
-    /// them and they were published. Set before the snapshot is.
+    /// The newest messages the helper left, unless they are unknown: the
+    /// final snapshot's window can end before them, and readers move it off
+    /// them. Set before the snapshot is.
     final_newest: Mutex<Option<Arc<final_snapshot::Newest>>>,
-    /// The final snapshot as it was published, where there are newest messages
-    /// beside it: readers move the one above between the two.
+    /// The final snapshot as it was published, where its window ended before
+    /// the newest messages: readers move the one above between the two.
     final_left: Mutex<Option<Arc<Snapshot>>>,
+    /// Reads the rest of the conversation once its helper ended.
+    saved: saved::Saved,
     environment: Mutex<crate::terminal_ipc::ChatExecutionEnvironment>,
     launch_account_scope: Result<crate::account::scope::LaunchAccountScope, String>,
     recovery_environment: BTreeMap<String, String>,
@@ -1291,6 +1295,7 @@ impl RemoteActor {
             final_snapshot: Mutex::new(None),
             final_newest: Mutex::new(None),
             final_left: Mutex::new(None),
+            saved: Default::default(),
             environment: Mutex::new(crate::terminal_ipc::ChatExecutionEnvironment(
                 Default::default(),
             )),
@@ -1442,6 +1447,22 @@ impl RemoteActor {
         actor
     }
 
+    /// One that ended as `source`, whose provider saved it, tells `notify`.
+    #[cfg(test)]
+    fn ended_saved_fixture(
+        source: chat::Session,
+        last: Snapshot,
+        newest: Option<Snapshot>,
+        notify: impl Fn(Update) + Send + Sync + 'static,
+    ) -> Self {
+        let mut actor = Self::fixture();
+        let remote = Arc::get_mut(&mut actor.0).unwrap();
+        remote.source = source;
+        remote.notify = Arc::new(notify);
+        actor.publish_closed_inner(last, newest.map(final_snapshot::Newest::of), None);
+        actor
+    }
+
     #[cfg(any(test, feature = "test-support"))]
     pub fn forget_end_fixture(&self) {
         *self.0.final_snapshot.lock().unwrap() = None;
@@ -1558,6 +1579,19 @@ impl RemoteActor {
         authorize_reader(proof)?;
         validate_evidence_record(record, proof)?;
         super::execution_exit::abandoned(&record.holder, &record.root)
+    }
+    /// [`Self::inspect_abandoned`] for each of `records`, with one look at the
+    /// running processes for all of them.
+    pub fn inspect_each_abandoned<'a>(
+        records: impl IntoIterator<Item = &'a Record>,
+        proof: &HostSessionProof,
+    ) -> Vec<Result<bool, String>> {
+        let authorized = authorize_reader(proof);
+        super::execution_exit::each_abandoned(records.into_iter().map(|record| {
+            authorized.clone()?;
+            validate_evidence_record(record, proof)?;
+            Ok((&record.holder, &record.root))
+        }))
     }
     /// Release the transcript a verified retirement's final receipt no longer
     /// needs. Returns the bytes released; anything not yet retired is kept.
@@ -1926,6 +1960,9 @@ impl RemoteActor {
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = Some(visible);
         self.0.wake.notify();
+        if !visible {
+            self.0.saved.leave();
+        }
     }
     pub fn observe_next_update(&self) -> u64 {
         self.0.desired_observe.store(true, Ordering::Release);
@@ -2014,6 +2051,7 @@ impl RemoteActor {
             return Err("Retained actors require a JsonLines provider transport".into());
         }
         spec.withhold_environment();
+        let messages = spec.messages.clone();
         let proof = source
             .proof
             .clone()
@@ -2207,6 +2245,9 @@ impl RemoteActor {
             committing: false,
         };
         let handle = Self::from_attached(attached, proof, Some(startup), notify)?;
+        if let Some(messages) = messages {
+            handle.0.saved.recognize_with(messages);
+        }
         let record = handle.identity().record;
         crate::daemon::process_scope::warn_if_shared(
             record.holder.pid as u32,
@@ -2384,6 +2425,7 @@ impl RemoteActor {
             final_snapshot: Mutex::new(None),
             final_newest: Mutex::new(None),
             final_left: Mutex::new(None),
+            saved: Default::default(),
             environment: Mutex::new(attached.execution_environment),
             launch_account_scope: attached.launch_account_scope,
             recovery_environment: attached.recovery_environment,
@@ -2867,19 +2909,31 @@ impl RemoteActor {
         }
         let snapshot_parked = snapshot.provider_parked;
         let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
-        let snapshot = Arc::new(snapshot);
-        *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
-            newest.is_some().then(|| snapshot.clone());
-        *self
-            .0
-            .final_newest
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = newest.map(Arc::new);
-        *self
-            .0
-            .final_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(snapshot);
+        {
+            let mut shown = self
+                .0
+                .final_snapshot
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            // A paused chat is closed once more to be resumed. The helper left
+            // the same as the first time, and readers have moved on from it.
+            if shown.is_none() {
+                let at_end = !snapshot.has_later;
+                let snapshot = Arc::new(snapshot);
+                *self.0.final_left.lock().unwrap_or_else(|p| p.into_inner()) =
+                    newest.is_some().then(|| snapshot.clone());
+                *self
+                    .0
+                    .final_newest
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = newest
+                    .or_else(|| {
+                        at_end.then(|| final_snapshot::Newest::of(snapshot.as_ref().clone()))
+                    })
+                    .map(Arc::new);
+                *shown = Some(snapshot);
+            }
+        }
         self.0.stop.store(true, Ordering::Release);
         self.0.wake.notify();
         self.notify_input_settled();

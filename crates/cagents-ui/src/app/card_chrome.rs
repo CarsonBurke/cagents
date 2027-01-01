@@ -32,6 +32,7 @@ impl Cagents {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
             .or_else(|| self.quick_chat.card(id))
+            .or_else(|| self.page_boxes.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -42,7 +43,10 @@ impl Cagents {
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
         let Some(index) = self.card_index(id) else {
-            return self.quick_chat.card_mut(id);
+            return self
+                .quick_chat
+                .card_mut(id)
+                .or_else(|| self.page_boxes.card_mut(id));
         };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
@@ -1187,6 +1191,10 @@ impl Cagents {
         // The bots' pane is named for the bot it shows, or the page of them all.
         if card.kind == CardKind::Automations {
             return self.automation_ui.title();
+        }
+        // So is a pull request pane, for what it is on.
+        if let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card.id) {
+            return pane.tab_title();
         }
         if let CardKind::Browser(session) = &card.kind {
             // An agent's page is named for its agent, as a delegated

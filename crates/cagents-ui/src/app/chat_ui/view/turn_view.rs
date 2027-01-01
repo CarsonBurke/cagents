@@ -158,7 +158,7 @@ impl Runtime {
     /// The notices of `turn`, each with the number of its rows drawn before
     /// it: those up to the last, in drawing order, that holds an item at or
     /// before the notice's own. A notice with no item of its own follows
-    /// them all.
+    /// them all, and so does what ended the conversation's last turn.
     pub(in crate::app::chat_ui) fn placed_turn_notices<'s>(
         &'s self,
         turn: &'s turn::Turn,
@@ -174,7 +174,10 @@ impl Runtime {
             }
         });
         notices
-            .map(|incident| (notice_rows_before(&firsts, incident.at), incident))
+            .map(|incident| {
+                let at = incident.at.filter(|_| !self.ends_with(incident));
+                (notice_rows_before(&firsts, at), incident)
+            })
             .collect()
     }
 
@@ -366,7 +369,9 @@ impl Runtime {
                     }
                 }
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Block,
+                // The next of several sent together leaves room for its
+                // actions above it.
+                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
@@ -1566,10 +1571,16 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        // Nothing can be done about it, and nothing waits for the person.
+        let gone = note == chat::failure::HISTORY_NOT_SAVED;
         let said = move |line: Cow<'_, str>| {
             design::caption(line.into_owned())
                 .live(if dismiss { Live::Polite } else { Live::Off })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .class(cosmic::theme::Text::Custom(if gone {
+                    design::muted_text
+                } else {
+                    design::warning_text
+                }))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1578,7 +1589,10 @@ impl Runtime {
         said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
-                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                crate::ui_controls::passive_icon(
+                    if gone { Icon::Info } else { Icon::Warning },
+                    design::COMPACT_ICON_SIZE,
+                ),
                 widget::column::with_children(said_lines)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)
@@ -3221,7 +3235,8 @@ impl Runtime {
             mark,
             elapsed,
         };
-        let heading_row = disclosure::row_named(
+        let room = Room::new(disclosure::HEADER_LABEL_LEFT, 0.0);
+        let heading_row = disclosure::row_full(
             headline,
             if disclosure {
                 format!(
@@ -3234,8 +3249,10 @@ impl Runtime {
             glyph,
             failed.then_some(chat::ToolStatus::Failed.into()),
             trailing,
+            None,
             disclosure.then_some(expanded),
             disclosure.then(|| Action::Toggle(self.target, self.row_target(item))),
+            disclosure::HeaderAction::Within(room.clone()),
         );
         let heading_row = crate::interaction::tooltip(heading_row, heading.clone());
         let mut rows = Vec::new();
@@ -3304,7 +3321,8 @@ impl Runtime {
         // timeline until its detail is open. Open, or when it has nothing to
         // open, the whole message, its row included, carries the message's
         // actions, so hovering the row shows them: beneath the detail within
-        // its card, or else at the row's end, clear of the row that follows.
+        // its card, or else at the end of the row's words, clear of the row
+        // that follows.
         debug_assert_eq!(
             !rows.is_empty(),
             (expanded || monitor) && has_body,
@@ -3343,7 +3361,7 @@ impl Runtime {
                     .padding(iced::Padding::ZERO.bottom(step::DETAIL_FOOT))
                     .into()
             } else {
-                row_actions(message, copy, disclosure, pinned)
+                row_actions(message, copy, room, pinned)
             };
             step::expanded_row_container(message, show_surface)
         };

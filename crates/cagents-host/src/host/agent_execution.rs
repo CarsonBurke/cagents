@@ -2490,11 +2490,15 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
     // spec names by what they mean.
     let acp = spec.provider.acp();
     // Antigravity's bypass is a switch the launch places, not a mode value,
-    // and Claude Code's read-only mode is the options that confine it.
+    // and Claude Code's and Muse's read-only modes are the options that confine them.
     if spec.provider == Provider::Claude
         && spec.permission_mode.as_deref() == Some(crate::agent::claude::READ_ONLY)
     {
         arguments.extend(crate::agent::claude::READ_ONLY_OPTIONS.map(str::to_owned));
+    } else if spec.provider == Provider::Muse
+        && spec.permission_mode.as_deref() == Some(crate::agent::muse::READ_ONLY)
+    {
+        arguments.extend(crate::agent::muse::READ_ONLY_OPTIONS.map(str::to_owned));
     } else if let Some(mode) = spec
         .permission_mode
         .as_ref()
@@ -2504,10 +2508,8 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
             Provider::Claude => "--permission-mode",
             Provider::Omp => "--approval-mode",
             Provider::Codex => "--ask-for-approval",
-            // Muse's own until it names its modes as an ACP agent.
-            Provider::Antigravity | Provider::Muse => {
-                acp.map_or("--approval-mode", |acp| acp.mode_option)
-            }
+            provider if provider.is_acp() => acp.map_or("--approval-mode", |acp| acp.mode_option),
+            _ => "--approval-mode",
         };
         let mode = acp.map_or(mode.as_str(), |acp| acp.own_mode(mode));
         // A Codex mode may name its sandbox after its approval policy.
@@ -2526,7 +2528,7 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
         arguments.extend(match spec.provider {
             Provider::Claude => ["--effort".into(), effort.clone()],
             Provider::Omp => ["--thinking".into(), effort.clone()],
-            Provider::Antigravity | Provider::Muse => [
+            provider if provider.is_acp() => [
                 acp.map_or("--reasoning-effort", |acp| acp.effort_option)
                     .into(),
                 effort.clone(),
@@ -2538,6 +2540,7 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
                     crate::chat::protocol::codex::REASONING_EFFORT_KEY
                 ),
             ],
+            _ => ["--effort".into(), effort.clone()],
         });
     }
     arguments
@@ -6114,6 +6117,16 @@ pub(in crate::host) fn resume_ended(
     conversation: &str,
 ) -> Result<crate::agent_execution::resume::Resumed, String> {
     resume::resume_for_phone(host, id, conversation)
+}
+
+/// Finds a conversation to read a part of; see
+/// [`crate::terminal_ipc::named::FindInTranscript`].
+pub(in crate::host) fn locate_transcript(
+    host: &SharedHost,
+    authority: &Authority,
+    session: &str,
+) -> Result<transcript::Located, String> {
+    transcript::locate(host, authority, session)
 }
 
 /// What every agent is doing that is hosted or was stopped by something; see

@@ -2821,11 +2821,17 @@ impl Runtime {
         if snapshot.permission_mode.as_deref() == Some(next) {
             return None;
         }
+        // A new local choice or outgoing message doesn't revoke the
+        // existing grant, even while the provider is taking that choice.
+        if snapshot.granted_access.is_some()
+            && (snapshot.busy || snapshot.waiting_on_subagent_access())
+        {
+            return Some(next);
+        }
         if !snapshot.busy {
-            // A subagent can outlast the turn with more access than the mode.
-            return (snapshot.permission_mode.is_none()
-                && snapshot.next_permission_mode.as_deref() == Some(next)
-                && snapshot.a_subagent_runs())
+            // With an older host, wait for the reported choice and child.
+            return (snapshot.next_permission_mode.as_deref() == Some(next)
+                && snapshot.waiting_on_subagent_access())
             .then_some(next);
         }
         // A turn that a message sent after the choice begins has it already.
@@ -2844,12 +2850,34 @@ impl Runtime {
             self.session.launch.provider,
             self.snapshot.permission_mode.as_deref(),
             self.permission_mode_from_next_turn()?,
+            self.snapshot.granted_access.as_ref(),
         )
     }
 
     /// Whether the turn under way can be stopped to have the mode chosen at once.
     pub(super) fn stop_brings_mode(&self) -> bool {
-        self.snapshot.busy && self.turn_keeps_mode().is_some()
+        let snapshot = &self.snapshot;
+        let next_skips = snapshot
+            .next_permission_mode
+            .as_deref()
+            .is_some_and(chat::permission_mode::skips_approvals);
+        // A busy turn can be newer than a subagent's grant. An older host
+        // cannot tell us whose grant it is, so don't promise to end it.
+        snapshot.busy
+            && snapshot.granted_access.as_ref().map_or_else(
+                || snapshot.permission_mode.is_some(),
+                |access| {
+                    access.holder == chat::permission_mode::GrantHolder::Turn
+                        || (next_skips
+                            && access.turn_mode.as_deref().is_some_and(|mode| {
+                                chat::permission_mode::never_asks(
+                                    self.session.launch.provider,
+                                    mode,
+                                )
+                            }))
+                },
+            )
+            && self.turn_keeps_mode().is_some()
     }
 
     /// The reader's own message this window draws in the transcript ahead of
@@ -3095,8 +3123,9 @@ mod tests {
                 }];
                 assert!(runtime.restore_confirmed_queue(
                     &Snapshot::default(),
-                    &queue,
+                    &[QueueForDraft::unnamed(&queue)],
                     RecoveredDelivery::for_provider_exit(crate::agent::Provider::Omp),
+                    &mut Default::default(),
                 ));
                 assert_eq!(runtime.composer.text(), expected);
                 assert!(runtime.attachments.is_empty());

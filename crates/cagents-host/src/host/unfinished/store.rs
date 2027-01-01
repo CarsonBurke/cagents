@@ -52,8 +52,9 @@ impl Store {
                 | OpenFlags::SQLITE_OPEN_URI,
         )
         .map_err(failed)?;
-        // A chat that settled just before a power cut must not come back as
-        // cut off, so each change is on disk before the next is taken.
+        // Each write is on disk before the next is taken, so a power cut takes
+        // no more than what the writer was still gathering. A chat that came to
+        // rest before that must not come back as cut off.
         connection
             .execute_batch(
                 "PRAGMA busy_timeout=1000;

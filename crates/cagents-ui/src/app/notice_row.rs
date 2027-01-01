@@ -603,6 +603,14 @@ impl Cagents {
             Some(NoticeKey::UpdateVerification(_)) => {
                 self.update_way_on(entry).into_iter().collect()
             }
+            Some(NoticeKey::WindowVersionMismatch) if !self.is_reopening_window() => {
+                vec![NoticeAction::new(
+                    "Reopen window",
+                    "Reopen this window",
+                    chrome_ui::notice_reopen_window_id(entry.id),
+                    Message::ReopenWindow,
+                )]
+            }
             _ => Vec::new(),
         }
     }
@@ -1337,5 +1345,52 @@ mod tests {
             assert!(shown("Hide"), "it can be put away");
             assert!(shown("Show the details in Notices"));
         }
+    }
+
+    #[test]
+    fn window_version_mismatch_notice_offers_reopen_window_action() {
+        let mut window = app();
+        raise(
+            &mut window,
+            TransientNotice::warning(
+                Raised::Asked,
+                "Dictation is from a different version of cagents.",
+            )
+            .with_key(NoticeKey::WindowVersionMismatch),
+        );
+        let entry = window.notices.recent().next().expect("mismatch notice");
+        let [action] = &window.entry_actions(entry)[..] else {
+            panic!("expected one Reopen window action");
+        };
+        assert_eq!(action.label, "Reopen window");
+        assert!(matches!(action.message, Message::ReopenWindow));
+
+        // Pressing Reopen window from inside the open Notices popover must
+        // close the popover and begin reopening rather than being dropped.
+        drop(window.update(Message::ChromeUi(chrome_ui::Action::ToggleNotices)));
+        assert_eq!(
+            window.chrome_ui.open_popup(),
+            Some(chrome_ui::Popup::Notices)
+        );
+        drop(window.update(Message::ReopenWindow));
+        assert_eq!(window.chrome_ui.open_popup(), None);
+        assert!(
+            window.window_exit.reopen_on_exit || window.window_exit.reopen_dispatched,
+            "ReopenWindow from Notices popover must initiate reopen"
+        );
+        if !window.window_exit.reopen_dispatched {
+            // `context_inspector_test_app(true)` has an open pane with no
+            // session writer, so close confirmation asks before exiting.
+            drop(window.update(Message::CloseWithoutSaving));
+            assert!(window.window_exit.reopen_dispatched);
+        }
+
+        // Other popups still block ReopenWindow.
+        let mut other = app();
+        drop(other.update(Message::ChromeUi(chrome_ui::Action::ToggleNewTab)));
+        assert_eq!(other.chrome_ui.open_popup(), Some(chrome_ui::Popup::NewTab));
+        drop(other.update(Message::ReopenWindow));
+        assert!(!other.window_exit.reopen_on_exit);
+        assert!(!other.window_exit.reopen_dispatched);
     }
 }

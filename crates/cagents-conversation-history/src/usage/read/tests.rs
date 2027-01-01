@@ -431,7 +431,8 @@ fn a_response_made_later_than_asked_for_is_left_for_the_next_read() {
         Some(1_796_119_201_500),
     );
     assert_eq!(first.used.len(), 1);
-    assert!(first.held && !first.more);
+    assert_eq!(first.held_at_ms, Some(1_796_119_202_000));
+    assert!(!first.more);
     let second = read(Provider::Claude, &path, &first.place, None);
     assert_eq!(second.used.len(), 1);
     assert_eq!(second.used[0].tokens.output, 6);
@@ -466,4 +467,333 @@ fn a_claude_turn_counts_what_answered_its_prompt() {
     assert_eq!(turn("third"), None);
     write(&path, &[asked("third")]);
     assert_eq!(turn("third"), None, "nothing answered it");
+}
+
+#[test]
+fn muse_session_jsonl_reports_real_token_usage_and_handles_corrupt_or_partial_lines() {
+    let folder = tempfile::tempdir().unwrap();
+    let muse_root = folder.path().join("muse");
+    let path = muse_root
+        .join("sessions/2026/12/30")
+        .join(CHAT)
+        .join("session.jsonl");
+    let envelope = |id: &str, seq: u64, recorded_at_us: i64, payload_type: &str, payload: Value| {
+        json!({
+            "schema_version": 1,
+            "id": id,
+            "stream": {"kind": "session", "id": CHAT},
+            "sequence": seq,
+            "recorded_at": recorded_at_us,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": payload_type,
+            "payload_schema_version": 1,
+            "payload": payload,
+        })
+    };
+    write(
+        &path,
+        &[
+            envelope(
+                "01a2c8e9-0001-7000-8000-000000000001",
+                7,
+                1_798_667_068_100_000,
+                "runtime.session.metadata",
+                json!({
+                    "kind": "metadata",
+                    "record": {
+                        "workspace_root": "/shop",
+                        "provider_id": "meta",
+                        "model_id": "muse-spark-1.2"
+                    }
+                }),
+            ),
+            // Zero-token echo turn is skipped.
+            envelope(
+                "01a2c8e9-0002-7000-8000-000000000002",
+                35,
+                1_798_667_068_707_962,
+                "runtime.session",
+                json!({
+                    "kind": "run",
+                    "run_id": "run-0",
+                    "event": {
+                        "kind": "model_completed",
+                        "usage": {
+                            "input_tokens": 0,
+                            "output_tokens": 0,
+                            "cached_tokens": 0,
+                            "reasoning_tokens": 0
+                        },
+                        "duration_ms": 5
+                    }
+                }),
+            ),
+            // Real token usage turn matching Muse 1.5.5 envelope.
+            envelope(
+                "01a2c8e9-0003-7000-8000-000000000003",
+                40,
+                1_798_667_092_500_000,
+                "runtime.session",
+                json!({
+                    "kind": "run",
+                    "run_id": "run-1",
+                    "event": {
+                        "kind": "model_completed",
+                        "usage": {
+                            "input_tokens": 5_000,
+                            "output_tokens": 420,
+                            "cached_tokens": 3_200,
+                            "reasoning_tokens": 120
+                        },
+                        "duration_ms": 810
+                    }
+                }),
+            ),
+            // Mirrored child stream record with different stream.id is ignored.
+            json!({
+                "schema_version": 1,
+                "id": "01a2c8e9-0004-7000-8000-000000000004",
+                "stream": {"kind": "session", "id": HELPER},
+                "sequence": 41,
+                "recorded_at": 1_798_667_093_000_000i64,
+                "record_type": "event",
+                "durability": "durable",
+                "payload_type": "runtime.session",
+                "payload_schema_version": 1,
+                "payload": {
+                    "kind": "run",
+                    "run_id": "run-child",
+                    "event": {
+                        "kind": "model_completed",
+                        "usage": {"input_tokens": 999, "output_tokens": 99, "cached_tokens": 0, "reasoning_tokens": 0}
+                    }
+                }
+            }),
+        ],
+    );
+    // Append a corrupt JSON line and an incomplete in-progress line without trailing newline.
+    let mut file = File::options().append(true).open(&path).unwrap();
+    writeln!(file, "{{not valid json \"model_completed\"").unwrap();
+    let next = envelope(
+        "01a2c8e9-0005-7000-8000-000000000005",
+        50,
+        1_798_667_095_000_000,
+        "runtime.session",
+        json!({
+            "kind": "run",
+            "run_id": "run-2",
+            "event": {
+                "kind": "model_completed",
+                "usage": {
+                    "input_tokens": 2_000,
+                    "output_tokens": 150,
+                    "cached_tokens": 500,
+                    "reasoning_tokens": 50
+                }
+            }
+        }),
+    )
+    .to_string();
+    let (half, rest) = next.split_at(next.len() / 2);
+    file.write_all(half.as_bytes()).unwrap();
+
+    let first = read(Provider::Muse, &path, &Place::default(), None);
+    assert_eq!(first.used.len(), 1);
+    assert_eq!(first.used[0].conversation, CHAT);
+    assert_eq!(first.used[0].directory, Path::new("/shop"));
+    assert_eq!(first.used[0].model, "muse-spark-1.2");
+    assert_eq!(first.used[0].at_ms, 1_798_667_092_500);
+    assert!(!first.used[0].helper);
+    assert_eq!(
+        first.used[0].tokens,
+        Response {
+            input: 1_800,
+            cached: 3_200,
+            written: 0,
+            written_long: 0,
+            output: 420,
+        }
+    );
+
+    // Finishing the partial line resumes cleanly from the saved Place.
+    writeln!(file, "{rest}").unwrap();
+    let second = read(Provider::Muse, &path, &first.place, None);
+    assert_eq!(second.used.len(), 1);
+    assert_eq!(second.used[0].model, "muse-spark-1.2");
+    assert_eq!(second.used[0].tokens.input, 1_500);
+    assert_eq!(second.used[0].tokens.cached, 500);
+    assert_eq!(second.used[0].tokens.output, 150);
+    assert_ne!(first.used[0].id, second.used[0].id);
+}
+
+#[test]
+fn muse_usage_falls_back_to_session_index_db_metadata_when_log_omits_model() {
+    let folder = tempfile::tempdir().unwrap();
+    let muse_root = folder.path().join("muse");
+    std::fs::create_dir_all(&muse_root).unwrap();
+    let index = muse_root.join("session-index.db");
+    let db = rusqlite::Connection::open(&index).unwrap();
+    db.execute(
+        "CREATE TABLE sessions (session_id TEXT PRIMARY KEY, workspace_root TEXT, model_id TEXT, msp_parent_session_id TEXT)",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO sessions (session_id, workspace_root, model_id, msp_parent_session_id) VALUES (?1, ?2, ?3, ?4)",
+        (HELPER, "/work/project", "muse-wonder-1.0", CHAT),
+    )
+    .unwrap();
+    drop(db);
+
+    let path = muse_root
+        .join("sessions/2026/12/30")
+        .join(HELPER)
+        .join("session.jsonl");
+    write(
+        &path,
+        &[json!({
+            "schema_version": 1,
+            "id": "01a2c8e9-0006-7000-8000-000000000006",
+            "stream": {"kind": "session", "id": HELPER},
+            "sequence": 10,
+            "recorded_at": 1_798_667_100_000_000i64,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": "runtime.session",
+            "payload_schema_version": 1,
+            "payload": {
+                "kind": "run",
+                "run_id": "run-helper",
+                "event": {
+                    "kind": "model_completed",
+                    "usage": {
+                        "input_tokens": 1_000,
+                        "output_tokens": 200,
+                        "cached_tokens": 400,
+                        "reasoning_tokens": 30
+                    }
+                }
+            }
+        })],
+    );
+
+    let used = all(Provider::Muse, &path);
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].conversation, CHAT);
+    assert!(used[0].helper);
+    assert_eq!(used[0].directory, Path::new("/work/project"));
+    assert_eq!(used[0].model, "muse-wonder-1.0");
+    assert_eq!(used[0].tokens.input, 600);
+    assert_eq!(used[0].tokens.cached, 400);
+    assert_eq!(used[0].tokens.output, 200);
+}
+
+#[test]
+fn muse_retained_frame_preserves_all_model_completed_children() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder
+        .path()
+        .join("muse/sessions/2026/12/30")
+        .join(CHAT)
+        .join("session.jsonl");
+    let meta = json!({
+        "schema_version": 1,
+        "id": "01a2c8e9-0010-7000-8000-000000000010",
+        "stream": {"kind": "session", "id": CHAT},
+        "sequence": 1,
+        "recorded_at": 1_798_667_000_000_000i64,
+        "record_type": "event",
+        "durability": "durable",
+        "payload_type": "runtime.session.metadata",
+        "payload_schema_version": 1,
+        "payload": {
+            "kind": "metadata",
+            "record": {"workspace_root": "/shop", "model_id": "muse-spark-1.2"}
+        }
+    });
+    let turn_one = json!({
+        "schema_version": 1,
+        "id": "01a2c8e9-0011-7000-8000-000000000011",
+        "stream": {"kind": "session", "id": CHAT},
+        "sequence": 2,
+        "recorded_at": 1_798_667_010_000_000i64,
+        "record_type": "event",
+        "durability": "durable",
+        "payload_type": "runtime.session",
+        "payload_schema_version": 1,
+        "payload": {
+            "kind": "run",
+            "run_id": "run-1",
+            "event": {
+                "kind": "model_completed",
+                "usage": {
+                    "input_tokens": 1_200,
+                    "output_tokens": 100,
+                    "cached_tokens": 200,
+                    "reasoning_tokens": 10
+                }
+            }
+        }
+    });
+    let turn_two = json!({
+        "schema_version": 1,
+        "id": "01a2c8e9-0012-7000-8000-000000000012",
+        "stream": {"kind": "session", "id": CHAT},
+        "sequence": 3,
+        "recorded_at": 1_798_667_020_000_000i64,
+        "record_type": "event",
+        "durability": "durable",
+        "payload_type": "runtime.session",
+        "payload_schema_version": 1,
+        "payload": {
+            "kind": "run",
+            "run_id": "run-2",
+            "event": {
+                "kind": "model_completed",
+                "usage": {
+                    "input_tokens": 3_000,
+                    "output_tokens": 250,
+                    "cached_tokens": 1_000,
+                    "reasoning_tokens": 40
+                }
+            }
+        }
+    });
+    write(
+        &path,
+        &[json!({
+            "retained_frame": "v1",
+            "children": [
+                {"record_json": meta.to_string()},
+                {"record_json": turn_one.to_string()},
+                {"record_json": turn_two.to_string()}
+            ]
+        })],
+    );
+
+    // Holding before the second child leaves the entire retained frame unread
+    // until `until_ms` advances past it.
+    let held = read(
+        Provider::Muse,
+        &path,
+        &Place::default(),
+        Some(1_798_667_015_000),
+    );
+    assert!(held.used.is_empty());
+    assert_eq!(held.held_at_ms, Some(1_798_667_020_000));
+
+    let used = all(Provider::Muse, &path);
+    assert_eq!(used.len(), 2);
+    assert_ne!(used[0].id, used[1].id);
+    assert_eq!(used[0].at_ms, 1_798_667_010_000);
+    assert_eq!(used[0].tokens.input, 1_000);
+    assert_eq!(used[0].tokens.cached, 200);
+    assert_eq!(used[0].tokens.output, 100);
+    assert_eq!(used[1].at_ms, 1_798_667_020_000);
+    assert_eq!(used[1].tokens.input, 2_000);
+    assert_eq!(used[1].tokens.cached, 1_000);
+    assert_eq!(used[1].tokens.output, 250);
+    assert_eq!(used[0].model, "muse-spark-1.2");
+    assert_eq!(used[1].model, "muse-spark-1.2");
 }

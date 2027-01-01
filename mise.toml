@@ -313,6 +313,15 @@ exec scripts/cargo-gate test --locked --no-default-features -p cagents-ui --feat
   app::channel_open_workload::budget -- --ignored --nocapture --test-threads=1
 """
 
+[tasks."budget:host"]
+description = "Fail when an idle daemon writes more to disk than its budget"
+usage = 'arg "[unexpected]..." var=#true hide=#true'
+run = """
+if [ -n "${usage_unexpected-}" ]; then echo "this task takes no arguments" >&2; exit 2; fi
+exec scripts/cargo-gate test --locked --no-default-features -p cagents-host \
+  --test host_contracts idle_write_budget_contract -- --nocapture --test-threads=1
+"""
+
 [tasks."test:scripts"]
 description = "Verify and run the script contract suites CI runs (optionally one GROUP, what a branch changes with --base, or a CI job's --units)"
 usage = '''

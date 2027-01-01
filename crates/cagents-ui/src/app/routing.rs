@@ -238,6 +238,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::SettingsDraftChanged { .. }
         | Message::ResetSettings
+        | Message::ReopenWindow
         | Message::DismissStatus => true,
         Message::SettingsFontPicker(action) => {
             !matches!(action, cagents_ui_settings::FontPickerAction::Close)
@@ -260,7 +261,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_)
+        // They answer what the box asked.
+        Message::SelectionChat(_)
+        | Message::CandidatesSelection(_)
         | Message::MergePullRequest(_)
         | Message::Steward(_)
         | Message::BotChatFound(_) => false,
@@ -420,6 +423,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::DiscardCommandAndClose(_)
                 | Message::ReturnToFeedbackBeforeClose
                 | Message::DiscardFeedbackAndClose(_)
+                | Message::DiscardIssueCommentsAndClose(_)
                 | Message::DiscardUnsentChangesAndClose(_)
                 | Message::CommitClose(_)
                 | Message::ConfirmTerminalClose
@@ -529,6 +533,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
             | Message::InspectorToolbar(
                 inspector_toolbar::Action::NewTerminal(_)
                     | inspector_toolbar::Action::ViewChanges(_)
+                    | inspector_toolbar::Action::ShowFiles(_)
             )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)

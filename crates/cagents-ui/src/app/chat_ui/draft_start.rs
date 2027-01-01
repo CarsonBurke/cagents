@@ -1901,10 +1901,11 @@ impl Cagents {
                     != stopped::Readiness::Cannot
             }
             _ => {
+                let elsewhere = self.card_elsewhere(card) || crate::device::selected().is_some();
                 starting
                     || self
                         .blocked_failure(card)
-                        .is_some_and(|blocked| blocked.reopen.reopens())
+                        .is_some_and(|blocked| blocked.reopen.reopens_from(elsewhere))
             }
         }
     }
@@ -3277,11 +3278,22 @@ impl Cagents {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
-        let returning = self.bring_back_for_message(target);
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.clear_stop_on_return();
-            runtime.queue_written(true);
-        }
+        let queue = |app: &mut Self| {
+            if let Some(runtime) = app.chat_runtime_mut(target) {
+                runtime.clear_stop_on_return();
+                runtime.queue_written(true);
+            }
+        };
+        // The window's own reconnect may start the agent only where a message
+        // already waits for it. Reconnect reads what the composer still has.
+        let returning = if self.chat_reconnects_quietly(target.card) {
+            queue(self);
+            self.bring_back_for_message(target)
+        } else {
+            let returning = self.bring_back_for_message(target);
+            queue(self);
+            returning
+        };
         self.persist();
         self.message_goes_or_returns(target);
         Task::batch([
@@ -4078,10 +4090,10 @@ impl Cagents {
             .unwrap_or_default();
 
         let complete_current = current_attached && receipts.iter().any(|receipt| receipt.current);
-        let mut messages = Vec::new();
+        let mut queues = Vec::new();
         let mut releases = Vec::new();
         let mut delivery = RecoveredDelivery::Undelivered;
-        for receipt in receipts {
+        for receipt in &receipts {
             let Some(key) = receipt.key else {
                 continue;
             };
@@ -4102,18 +4114,17 @@ impl Cagents {
                 .collect();
             let returned = self.returned_chat_queue(card, key)
                 || self.settle_queue_under_other_ids(card, &receipt.source, key);
-            let unreturned = self.take_unreturned_messages(&receipt.source, receipt.messages);
-            if !returned && !unreturned.is_empty() {
+            if !returned {
                 if RecoveredDelivery::for_provider_exit(receipt.source.launch.provider)
                     == RecoveredDelivery::Uncertain
                 {
                     delivery = RecoveredDelivery::Uncertain;
                 }
-                messages.extend(unreturned);
+                queues.push(QueueForDraft::of(&receipt.source, &receipt.messages));
             }
             let conversation = kept_draft::QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
-            releases.push((receipt.source, key, ids));
+            releases.push((receipt.source.clone(), key, ids));
         }
 
         let runtime = match self.cards.get_mut(&card) {
@@ -4122,13 +4133,18 @@ impl Cagents {
         };
         if let Some(runtime) = runtime {
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
+            runtime.restore_confirmed_queue(
+                &snapshot,
+                &queues,
+                delivery,
+                &mut self.chat_ui.returned_queue_messages,
+            );
             runtime.complete_exit_queue |= complete_current;
         } else {
-            self.restore_saved_exit_queue(card, source, &messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queues, delivery);
         }
         if complete_current {
-            self.chat_ui.settle_waiting(card, |id| {
+            self.chat_ui.settle_waiting(card, complete_current, |id| {
                 releases
                     .iter()
                     .any(|(_, _, ids)| ids.iter().any(|named| named == id))
@@ -4192,7 +4208,11 @@ impl Cagents {
         let key = completed_queue_key(source, messages);
         let returned = key.is_some_and(|key| self.returned_chat_queue(card, key));
         let complete = messages.iter().all(|message| message.editable);
+        // Codex never implements a current-actor recovery queue; any archive
+        // read before restarting Codex belongs to an earlier move.
+        let current = session.launch.provider != Provider::Codex;
         let delivery = RecoveredDelivery::for_provider_exit(session.launch.provider);
+        let queue = [QueueForDraft::of(session, messages)];
         let runtime = match self.cards.get_mut(&card) {
             Some(CardRuntime::Chat(runtime)) => Some(runtime),
             _ => self.chat_ui.parked.get_mut(&card),
@@ -4203,15 +4223,23 @@ impl Cagents {
             }
             if !returned {
                 let snapshot = runtime.latest_snapshot();
-                runtime.restore_confirmed_queue(&snapshot, messages, delivery);
+                runtime.restore_confirmed_queue(
+                    &snapshot,
+                    &queue,
+                    delivery,
+                    &mut self.chat_ui.returned_queue_messages,
+                );
             }
-            runtime.complete_exit_queue |= complete || returned;
+            runtime.complete_exit_queue |= current && complete;
         } else if !returned {
-            self.restore_saved_exit_queue(card, source, messages, delivery);
+            self.restore_saved_exit_queue(card, source, &queue, delivery);
         }
-        if complete || returned {
-            self.chat_ui
-                .settle_waiting(card, |id| messages.iter().any(|message| message.id == id));
+        // An old checkpoint can include messages that stayed with the
+        // replacement provider. A replay hasn't taken those into the draft.
+        if complete && (current || !returned) {
+            self.chat_ui.settle_waiting(card, current, |id| {
+                messages.iter().any(|message| message.id == id)
+            });
         }
         if !returned && let Some(key) = key {
             let conversation = kept_draft::QueueConversation::of(session);
@@ -4265,6 +4293,10 @@ impl Cagents {
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }
+        self.note_box_used(&action);
+        if let Some(sent) = self.send_page_box(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -4282,6 +4314,10 @@ impl Cagents {
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
             self.note_draft_stand_ins(Some(target.card));
+        }
+        if self.page_boxes.awaits_starts() {
+            let settled = self.settle_page_boxes();
+            return Task::batch([task, settled]);
         }
         task
     }

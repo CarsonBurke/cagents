@@ -17325,6 +17325,31 @@ fn retained_send_recovery_end_to_end_covers_kill_before_write_late_copy_legacy_a
         }
     };
 
+    // While the helper still decides about it, the start asks once, leaves the
+    // run as it is and goes on: nobody is served meanwhile.
+    {
+        let mut script = helper.script.lock().unwrap();
+        script.pending_names = vec![once1.clone()];
+        script.calls.clear();
+    }
+    let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
+    {
+        let mut script = helper.script.lock().unwrap();
+        assert_eq!(script.calls_of("taken_or_pending"), 1);
+        script.pending_names.clear();
+    }
+    {
+        let mut store = new_store.lock().unwrap();
+        store
+            .interrupt_unproven_agent_runs_except(now(), &retained)
+            .unwrap();
+        let run = store.agent_run(before_write.run.id).unwrap();
+        assert_eq!(run.state, State::Accepted);
+        assert!(!store.agent_run_is_queued(run.id).unwrap());
+        assert_eq!(store.pending_retained_sends(&new_proof).unwrap().len(), 1);
+    }
+
+    // Once the helper turned it down, it goes back in the queue.
     let retained = crate::host::chat::retained_actor::retained_runs(&new_host);
     new_store
         .lock()
@@ -18007,6 +18032,33 @@ fn a_claude_agent_that_only_reads_is_launched_confined() {
             .iter()
             .any(|argument| argument == "--tools")
     );
+}
+
+#[test]
+fn a_muse_agent_that_only_reads_is_launched_with_deny_unmatched_and_withheld_tools() {
+    use crate::agent::{
+        Provider,
+        muse::{READ_ONLY, READ_ONLY_OPTIONS},
+    };
+    use crate::agent_execution::{Spec, Surface, Target};
+    let spec = Spec {
+        provider: Provider::Muse,
+        account: None,
+        target: Target {
+            repository: "/work".into(),
+            directory: "/work".into(),
+            placement: None,
+        },
+        surface: Surface::Chat,
+        model: Some("muse-spark-1.2".into()),
+        permission_mode: Some(READ_ONLY.into()),
+        reasoning_effort: Some("high".into()),
+    };
+    let options = launch_options(&spec);
+    let mut expected = vec!["--model".to_owned(), "muse-spark-1.2".into()];
+    expected.extend(READ_ONLY_OPTIONS.map(str::to_owned));
+    expected.extend(["--reasoning-effort".into(), "high".into()]);
+    assert_eq!(options, expected);
 }
 
 /// A stop says who asked for it: the person, the agent by its tab's name,

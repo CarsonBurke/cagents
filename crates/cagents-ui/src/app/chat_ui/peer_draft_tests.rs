@@ -214,7 +214,7 @@ fn failing_to_attach_never_retires_the_other_windows_conversation() {
     assert!(peer.app.chat_ui.retiring.is_empty());
     assert!(matches!(
         peer.app.cards.get(&peer.card),
-        Some(CardRuntime::Failed(_))
+        Some(CardRuntime::Chat(runtime)) if runtime.never_attached()
     ));
     assert!(peer.app.card_state(peer.card).unwrap().existence.is_open());
 }
@@ -1365,7 +1365,7 @@ fn a_start_given_up_elsewhere_replaces_a_failed_attachment_with_the_draft() {
     )));
     assert!(matches!(
         peer.app.cards.get(&peer.card),
-        Some(CardRuntime::Failed(_))
+        Some(CardRuntime::Chat(runtime)) if runtime.never_attached()
     ));
 
     drop(project(
@@ -3561,4 +3561,79 @@ fn a_turned_away_send_says_its_message_was_kept_once_the_conversation_attaches()
     );
 
     assert!(peer.app.status.is_some());
+}
+
+/// A message from elsewhere resumes a paused chat in another session. Who read
+/// far back in it stays at those rows until the resumed agent has loaded them,
+/// and who was at the end goes on to what it says next.
+#[test]
+fn a_reader_far_back_stays_there_as_their_chat_is_resumed_elsewhere() {
+    use super::tests::{chat_runtime, chat_runtime_mut, presentation_text, publish};
+    use crate::workspace_widget::WorkspaceViewportEvent;
+    let name = |index: u64| format!("msg_{index}:0");
+    // The conversation has `newest` messages by then.
+    let show = |snapshot: &mut Snapshot, range: std::ops::Range<u64>, newest: u64| {
+        snapshot.has_earlier = range.start > 0;
+        snapshot.has_later = range.end < newest;
+        snapshot.history.before = range.start;
+        snapshot.history.after = newest.saturating_sub(range.end);
+        snapshot.items = range
+            .map(|index| presentation_text(&name(index), &format!("What {index} says")))
+            .collect();
+    };
+    for (reads_back, newer) in [(true, 20), (true, 0), (false, 20)] {
+        let mut peer = peer();
+        let size = |app: &mut Cagents| {
+            drop(app.update(Message::Viewport {
+                generation: app.workspace_view_generation,
+                event: WorkspaceViewportEvent::Resized(1_600.0),
+            }));
+        };
+        size(&mut peer.app);
+        let (paused, handle) = taking_back(&mut peer, &[]);
+        let target = chat_runtime(&peer.app, peer.card).target;
+        publish(&mut peer.app, target, &handle, |snapshot| {
+            show(snapshot, 200..328, 500);
+            snapshot.exited = true;
+        });
+        assert!(chat_runtime(&peer.app, peer.card).has_a_look());
+        if reads_back {
+            let memory = &chat_runtime(&peer.app, peer.card).scroll_memory;
+            memory.save_window(None, &[&name(205), &name(206)]);
+        }
+
+        let resumed = goes_on(&mut peer, &paused);
+        let mut newest = named(&resumed);
+        show(&mut newest, 480..500 + newer, 500 + newer);
+        let handle = Arc::new(ClientHandle::fixture(resumed.clone(), newest));
+        connect(&mut peer, &handle);
+        size(&mut peer.app);
+        let runtime = chat_runtime(&peer.app, peer.card);
+        assert_eq!(runtime.session.id, resumed.id);
+        assert!(!runtime.snapshot.exited);
+        let shows = |runtime: &Runtime, index: u64| {
+            (runtime.snapshot.items.iter()).any(|item| item.id == name(index))
+        };
+        assert_eq!(runtime.kept_place.is_some(), reads_back);
+        assert_eq!(shows(runtime, 205), reads_back);
+        assert_eq!(shows(runtime, 499 + newer), !reads_back);
+        if !reads_back {
+            continue;
+        }
+
+        let target = runtime.target;
+        // They are in the middle of what is drawn.
+        chat_runtime_mut(&mut peer.app, peer.card).scroll =
+            super::view::Scroll::new(4_000.0, 10_000.0, 400.0);
+        publish(&mut peer.app, target, &handle, |snapshot| {
+            show(snapshot, 190..318, 500 + newer);
+        });
+        let runtime = chat_runtime_mut(&mut peer.app, peer.card);
+        assert!(runtime.kept_place.is_none());
+        assert!(shows(runtime, 190) && shows(runtime, 317));
+        let reading = runtime.scroll_memory.reading(None).unwrap();
+        assert_eq!(reading.rows().next().unwrap().0, name(205));
+        // The answer that resumed it is new to them.
+        assert_eq!(runtime.unseen_activity, newer > 0);
+    }
 }

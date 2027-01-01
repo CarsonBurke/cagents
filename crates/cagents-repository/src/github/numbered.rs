@@ -51,7 +51,7 @@ pub struct Issue {
 }
 
 impl Issue {
-    fn decode(node: &serde_json::Value) -> Option<Self> {
+    pub(super) fn decode(node: &serde_json::Value) -> Option<Self> {
         let text = |field: &str| node.get(field)?.as_str().map(str::to_owned);
         Some(Self {
             number: node.get("number")?.as_u64()?,

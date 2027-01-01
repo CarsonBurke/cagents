@@ -1,21 +1,21 @@
-//! Has the disk keep what providers write of a person's turns.
+//! Has the disk keep what a person asked and what they were answered.
 //!
 //! Claude Code, Codex and Oh My Pi append to one file per conversation and
 //! never flush it, and Antigravity commits to one database per conversation
 //! without flushing that. So the kernel writes it out when it gets to it, up
-//! to half a minute later. If the power goes before that, the prompt or answer
-//! a person just sent is gone, and a young conversation altogether, while
-//! cagents' own records, which are flushed, still name both.
+//! to half a minute later. If the power goes before that, what a person just
+//! wrote is gone, or what they were just answered, and a young conversation
+//! altogether, while cagents' own records, which are flushed, still name them.
 //!
 //! Flushing a conversation file on every agent update causes severe filesystem
-//! write amplification (especially on copy-on-write filesystems such as btrfs)
-//! without protecting anything a person typed or decided. The daemon therefore
-//! flushes a conversation file only after a person writes to that chat (or once
-//! when reattaching to a provider that outlived an earlier daemon), stopping as
-//! soon as the write is on disk. What agents write on their own — ongoing tool
-//! calls, replies, autonomous runs and subagent files — is left to the kernel,
-//! while cagents' own flushed records replay unfinished agent and automation
-//! prompts after power loss. Muse flushes its own after every record.
+//! write amplification (especially on copy-on-write filesystems such as btrfs),
+//! for steps of a turn that the power cut ends anyway. The daemon therefore
+//! flushes the file where the conversation changes hands: after a person wrote
+//! to it, and when its agent's turn ends or waits for them. It does so once
+//! more when it reattaches to a provider that outlived an earlier daemon.
+//! What an agent writes in between, and its subagents' files, are left to the
+//! kernel, while cagents' own flushed records replay unfinished agent and
+//! automation prompts after power loss. Muse flushes its own after every record.
 //!
 //! Nothing waits for it: a trigger is handed to one thread, which alone looks
 //! for files and touches the disk. A disk that hangs holds up that thread and
@@ -37,7 +37,7 @@ use std::{
 
 use crate::{
     agent::Provider,
-    chat::Launch,
+    chat::{Launch, runtime::Update},
     host::{
         service::{self, Next},
         state::{HostLock, HostState},
@@ -48,17 +48,17 @@ use crate::{
 const SERVICE: &str = "cagents-transcript-flush";
 
 /// The wait before each look at a conversation waiting for a flush. Its
-/// provider can write a moment after it accepted the prompt, and one that is
-/// only starting has no file for a while. Each look skips flushing if the file
-/// has not grown since the last flush.
+/// provider can write a moment after it accepted the prompt or reported that it
+/// is done, and one that is only starting has no file for a while. Each look
+/// skips flushing if the file has not grown since the last flush.
 const LOOKS: [Duration; 3] = [
     Duration::from_millis(500),
     Duration::from_secs(5),
     Duration::from_secs(10),
 ];
 
-/// The least time between two looks at one conversation, however often a person
-/// writes to it.
+/// The least time between two looks at one conversation, however often it
+/// changes hands.
 const BETWEEN: Duration = Duration::from_secs(5);
 
 /// How long a conversation is remembered after its last look, so that the next
@@ -118,14 +118,9 @@ impl Pending {
 }
 
 enum Request {
-    PersonWrote {
+    Keep {
         chat: TerminalId,
         launch: Option<Launch>,
-        token: u64,
-    },
-    Reattached {
-        chat: TerminalId,
-        launch: Launch,
         token: u64,
     },
     Launch {
@@ -141,13 +136,14 @@ pub(in crate::host) struct Handle {
 }
 
 impl Handle {
-    /// A person just sent a prompt, slash command, or answer to `chat`. Never
-    /// waits, so it may be called under any lock.
-    pub(in crate::host) fn person_wrote(&self, chat: TerminalId, launch: Option<Launch>) {
+    /// What the provider of `chat` just wrote, or writes in a moment, is to be
+    /// kept. Without a `launch` it is the one last given. Never waits, so it may
+    /// be called under any lock.
+    pub(in crate::host) fn keep(&self, chat: TerminalId, launch: Option<Launch>) {
         let token = self.pending.mark(chat);
         if self
             .sender
-            .try_send(Request::PersonWrote {
+            .try_send(Request::Keep {
                 chat,
                 launch,
                 token,
@@ -159,26 +155,8 @@ impl Handle {
         }
     }
 
-    /// `chat` reattached to a provider that outlived an earlier daemon. Never
-    /// waits, so it may be called under any lock.
-    pub(in crate::host) fn reattached(&self, chat: TerminalId, launch: Launch) {
-        let token = self.pending.mark(chat);
-        if self
-            .sender
-            .try_send(Request::Reattached {
-                chat,
-                launch,
-                token,
-            })
-            .is_err()
-        {
-            self.pending.clear(chat, token);
-            tracing::debug!(%chat, "a conversation's file is left to the kernel to write out");
-        }
-    }
-
-    /// Whether `chat` is currently waiting for a person-triggered or reattach
-    /// flush. Fast-paths to one atomic load when no chat is pending.
+    /// Whether `chat` is currently waiting for a flush. Fast-paths to one
+    /// atomic load when no chat is pending.
     pub(in crate::host) fn is_pending(&self, chat: TerminalId) -> bool {
         self.pending.contains(chat)
     }
@@ -220,7 +198,19 @@ pub(in crate::host) fn person_wrote(host: &HostLock, id: TerminalId) {
             .chat_presentation()
             .stream(id)
             .map(|stream| stream.lock().current_session().launch);
-        flush.person_wrote(id, launch);
+        flush.keep(id, launch);
+    }
+}
+
+/// Whether `update` of a chat that is `idle` or not has its agent stop: its
+/// turn is over, though a subagent may work on, or waits for the person. They
+/// read then what it said last, and it may write nothing more for hours.
+pub(in crate::host) fn stops(update: &Update, idle: bool) -> bool {
+    match update {
+        // A turn under way that comes to take messages says so too.
+        Update::PromptAvailable => idle,
+        Update::Activity { state, .. } => state.waits_on_user(),
+        _ => false,
     }
 }
 
@@ -229,7 +219,7 @@ pub(in crate::host) fn person_wrote(host: &HostLock, id: TerminalId) {
 /// this one.
 pub(in crate::host) fn reattached(state: &HostState, id: TerminalId) {
     if let (Some(flush), Some(record)) = (state.services.transcript_flush(), state.chats.get(&id)) {
-        flush.reattached(id, record.current_session().launch);
+        flush.keep(id, Some(record.current_session().launch));
     }
 }
 
@@ -267,12 +257,8 @@ impl Worker {
         if let Some((&chat, conversation)) = due {
             // Before the look, so that one that panics isn't due again at once.
             conversation.looking(now);
-            let settled = conversation.look(chat);
-            if settled {
-                conversation.settle();
-            }
+            conversation.look(chat);
             if conversation.due.is_none() {
-                conversation.goal = None;
                 self.pending.clear(chat, conversation.token);
             }
         }
@@ -283,25 +269,15 @@ impl Worker {
         self.conversations
             .retain(|_, conversation| !conversation.is_forgotten(now));
         match request {
-            Request::PersonWrote {
+            Request::Keep {
                 chat,
                 launch,
                 token,
             } => {
                 self.conversations
                     .entry(chat)
-                    .or_insert_with(|| Conversation::new(launch.clone()))
-                    .person_wrote(launch, token, now);
-            }
-            Request::Reattached {
-                chat,
-                launch,
-                token,
-            } => {
-                self.conversations
-                    .entry(chat)
-                    .or_insert_with(|| Conversation::new(Some(launch.clone())))
-                    .reattached(launch, token, now);
+                    .or_default()
+                    .keep(launch, token, now);
             }
             Request::Launch { chat, launch } => {
                 if let Some(conversation) = self.conversations.get_mut(&chat) {
@@ -312,59 +288,27 @@ impl Worker {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Goal {
-    /// Run the bounded [`LOOKS`] window after a person writes so steered,
-    /// queued, or newly created transcripts are flushed even if the agent is
-    /// already streaming, without flushing ongoing agent output afterwards.
-    PersonWrite,
-    /// Flush once on reattach to a provider that outlived an earlier daemon.
-    Reattach,
-}
-
+#[derive(Default)]
 struct Conversation {
     launch: Option<Launch>,
-    /// When it is looked at next. `None` once it settled or exhausted its looks.
+    /// When it is looked at next. `None` once it had all its looks.
     due: Option<Instant>,
     /// How many of [`LOOKS`] it had since it was scheduled.
     looks: usize,
     looked: Option<Instant>,
     flushed: Option<Flushed>,
-    goal: Option<Goal>,
     token: u64,
 }
 
 impl Conversation {
-    fn new(launch: Option<Launch>) -> Self {
-        Self {
-            launch,
-            due: None,
-            looks: 0,
-            looked: None,
-            flushed: None,
-            goal: None,
-            token: 0,
-        }
-    }
-
-    /// A person wrote to this conversation. Schedules the bounded [`LOOKS`]
-    /// retry window so the prompt lands on disk even if the provider writes it
-    /// after an ongoing agent line or creates a new file a moment later.
-    fn person_wrote(&mut self, launch: Option<Launch>, token: u64, now: Instant) {
+    /// Schedules all of [`LOOKS`], so that what is to be kept lands on disk even
+    /// if the provider writes something else before it, or creates a new file a
+    /// moment later.
+    fn keep(&mut self, launch: Option<Launch>, token: u64, now: Instant) {
         if let Some(launch) = launch {
             self.launch = Some(launch);
         }
         self.token = token;
-        self.goal = Some(Goal::PersonWrite);
-        self.schedule(now);
-    }
-
-    fn reattached(&mut self, launch: Launch, token: u64, now: Instant) {
-        self.launch = Some(launch);
-        self.token = token;
-        if self.goal.is_none() {
-            self.goal = Some(Goal::Reattach);
-        }
         self.schedule(now);
     }
 
@@ -375,7 +319,7 @@ impl Conversation {
             .is_none_or(|old| old.session_id.is_none() || old.session_id != launch.session_id)
             && launch.session_id.is_some();
         self.launch = Some(launch);
-        if gained_session && self.goal.is_some() {
+        if gained_session && self.due.is_some() {
             self.schedule(now);
         }
     }
@@ -391,17 +335,11 @@ impl Conversation {
         self.looks = 0;
     }
 
-    /// It is looked at `now`, which settles when it is again unless [`Self::settle`]
-    /// cancels the remaining retries.
+    /// It is looked at `now`, which settles when it is again.
     fn looking(&mut self, now: Instant) {
         self.looked = Some(now);
         self.looks += 1;
         self.due = LOOKS.get(self.looks).map(|&wait| now + wait);
-    }
-
-    fn settle(&mut self) {
-        self.due = None;
-        self.goal = None;
     }
 
     fn is_forgotten(&self, now: Instant) -> bool {
@@ -411,21 +349,18 @@ impl Conversation {
                 .is_none_or(|looked| now.saturating_duration_since(looked) > REMEMBERED)
     }
 
-    /// Performs one look. Returns `true` when the current [`Goal`] is satisfied
-    /// and no further retry looks are needed.
-    fn look(&mut self, chat: TerminalId) -> bool {
+    /// Flushes its file if that has something new.
+    fn look(&mut self, chat: TerminalId) {
         let Some(launch) = &self.launch else {
-            return false;
+            return;
         };
         match flush(launch, self.flushed.as_ref()) {
-            Ok(FlushOutcome::Missing) => false,
+            Ok(FlushOutcome::Missing) => {}
             Ok(FlushOutcome::Unchanged(found) | FlushOutcome::Flushed(found)) => {
                 self.flushed = Some(found);
-                matches!(self.goal, Some(Goal::Reattach) | None)
             }
             Err(error) => {
                 tracing::debug!(%chat, %error, "a conversation's file could not be flushed");
-                false
             }
         }
     }

@@ -1488,7 +1488,9 @@ fn install_saved_history(
         .is_some()
         .then(|| std::sync::mpsc::sync_channel(1))
         .unzip();
+    let execution_instance = uuid::Uuid::new_v4();
     let handle = Handle::start_owned(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
@@ -1502,7 +1504,7 @@ fn install_saved_history(
             {
                 let _ = ready.try_send(());
             }
-            changed(&weak, id, update);
+            changed_owned(&weak, id, execution_instance, update);
         },
     )
     .map_err(retryable_unavailable)?;
@@ -1545,7 +1547,6 @@ fn install_saved_history(
                 after_generation: handle.observe_next_update(),
                 ..Observation::default()
             };
-            let execution_instance = uuid::Uuid::new_v4();
             let subscribers = if client == 0 {
                 BTreeMap::new()
             } else {

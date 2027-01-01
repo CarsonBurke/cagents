@@ -4,9 +4,9 @@
 //! servers of running chats and linked computers change over later, so the
 //! daemon answers each in the protocol it opened its connection with.
 //!
-//! From [`OLDEST_PROTOCOL`] on every client is served in full. It is refused
-//! only the requests that prepare the daemon for an update, since it was built
-//! for another one.
+//! From [`OLDEST_PROTOCOL`] on every client except one speaking a withdrawn
+//! protocol is served in full. It is refused only the requests that prepare
+//! the daemon for an update, since it was built for another one.
 //!
 //! Before that, only the CLI of the listed protocols is served. An older
 //! `cagents-ui` must keep failing its handshake: that is how it learns an
@@ -70,7 +70,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 332,
+    proven_at: 335,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -84,7 +84,7 @@ const CANDIDATE_LINE: OlderClient = OlderClient {
 /// and the tool servers of its running chats outlive the update.
 const RELEASE_0_2_19: OlderClient = OlderClient {
     protocol: 318,
-    proven_at: 332,
+    proven_at: 335,
     client_requests: 128,
     server_messages: 33,
     server_responses: 72,
@@ -129,7 +129,7 @@ const WORK_BOARD_MESSAGES: &[&str] = &["work_board"];
 /// The older protocol a client opened its connection with, when this daemon
 /// serves it.
 pub fn older_client(protocol: u16) -> Option<OlderClient> {
-    if (OLDEST_PROTOCOL..PROTOCOL_VERSION).contains(&protocol) {
+    if protocol < PROTOCOL_VERSION && crate::terminal_ipc::speaks_protocol(protocol) {
         return Some(OlderClient::in_range(protocol));
     }
     OLDER_CLIENTS
@@ -139,8 +139,8 @@ pub fn older_client(protocol: u16) -> Option<OlderClient> {
 }
 
 impl OlderClient {
-    /// A client from [`OLDEST_PROTOCOL`] on. No variant was added since, so it
-    /// knows every one there is.
+    /// A supported client from [`OLDEST_PROTOCOL`] on. No top-level variant
+    /// was added since. Nested variants are restated for older clients.
     const fn in_range(protocol: u16) -> Self {
         Self {
             protocol,

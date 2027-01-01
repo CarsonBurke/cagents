@@ -181,6 +181,14 @@ pub fn before_next_permission_mode<T>(_: &T) -> bool {
     encoding_before(NEXT_PERMISSION_MODE)
 }
 
+/// A client before this cannot distinguish a parent turn's grant from one
+/// held by its subagent. It still receives the next mode.
+pub const GRANTED_ACCESS: u16 = 335;
+
+pub fn before_granted_access<T>(_: &T) -> bool {
+    encoding_before(GRANTED_ACCESS)
+}
+
 /// The first protocol whose snapshots distinguish an unreported ACP model's
 /// levels from a confirmed empty list.
 pub const ACP_REASONING_OBSERVATIONS: u16 = 220;
@@ -402,11 +410,24 @@ pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
 pub struct WithoutTrailing<D> {
     inner: D,
     omitted: usize,
+    keep_names: bool,
 }
 
 impl<D> WithoutTrailing<D> {
     pub(crate) fn new(inner: D, omitted: usize) -> Self {
-        Self { inner, omitted }
+        Self {
+            inner,
+            omitted,
+            keep_names: false,
+        }
+    }
+
+    /// Some named capabilities recorded the original struct with field
+    /// names. Keep that shape for the tracer. Postcard reads the same fields
+    /// either way, but earlier capabilities recorded a positional tuple.
+    pub(crate) fn keeping_names(mut self) -> Self {
+        self.keep_names = true;
+        self
     }
 }
 
@@ -415,12 +436,16 @@ impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutTrail
 
     fn deserialize_struct<V: serde::de::Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.inner
-            .deserialize_tuple(fields.len().saturating_sub(self.omitted), visitor)
+        let len = fields.len().saturating_sub(self.omitted);
+        if self.keep_names {
+            self.inner.deserialize_struct(name, &fields[..len], visitor)
+        } else {
+            self.inner.deserialize_tuple(len, visitor)
+        }
     }
 
     fn deserialize_any<V: serde::de::Visitor<'de>>(
@@ -512,6 +537,21 @@ mod tests {
             host_incarnation: "incarnation".into(),
         };
         let mut cases = vec![
+            (
+                ProtocolError::new(
+                    ProtocolErrorCode::UntraceableChatOwner,
+                    "Diagnostic wording",
+                    false,
+                ),
+                "untraceable_chat_owner",
+                vec![
+                    (CANDIDATE_LINE_PROTOCOL, ProtocolErrorCode::InvalidRequest),
+                    (230, ProtocolErrorCode::InvalidRequest),
+                    (231, ProtocolErrorCode::UnprovenChatOwner),
+                    (332, ProtocolErrorCode::UnprovenChatOwner),
+                    (334, ProtocolErrorCode::UntraceableChatOwner),
+                ],
+            ),
             (
                 ProtocolError::new(ProtocolErrorCode::StoreBusy, "database is locked", true),
                 "store_busy",
@@ -683,6 +723,53 @@ mod tests {
         }
     }
 
+    /// A queued draft comes back on the same response as a refused resume.
+    /// The older client must still be able to read both, without a second call.
+    #[test]
+    fn an_untraceable_owner_is_restated_conservatively_inside_a_queued_resume() {
+        use crate::terminal_ipc::{
+            ExitedQueuePage, ServerEnvelope, ServerEnvelopeRef, ServerResponse, read_frame,
+            write_frame,
+        };
+        let proof = crate::model::HostSessionProof {
+            host_session_id: "queued-resume".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let source = crate::model::TerminalId::new();
+        let queued = ExitedQueuePage {
+            receipt: uuid::Uuid::new_v4(),
+            total: 3,
+            offset: 0,
+            bytes: vec![1, 2, 3],
+        };
+        let reply = |code| ServerMessage::Response {
+            response: ServerResponse::ChatResumePreparedWithQueue {
+                source,
+                queued: Some(queued.clone()),
+                prepared: Err(ProtocolError::new(code, "Diagnostic wording", false)),
+            },
+        };
+        for (version, expected) in [
+            (332, ProtocolErrorCode::UnprovenChatOwner),
+            (334, ProtocolErrorCode::UntraceableChatOwner),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &ServerEnvelopeRef {
+                    version,
+                    request_id: Some(17),
+                    proof: &proof,
+                    message: &reply(ProtocolErrorCode::UntraceableChatOwner),
+                },
+            )
+            .unwrap();
+            let decoded: ServerEnvelope = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+            assert_eq!(decoded.message, reply(expected), "at protocol {version}");
+        }
+    }
+
     #[test]
     fn an_older_client_reads_usage_without_resets_or_plan_details() {
         use crate::account::{
@@ -781,6 +868,11 @@ mod tests {
             plan_turn: Some(4),
             returned_draft: Some("Then the tests".into()),
             next_permission_mode: Some("readOnly".into()),
+            granted_access: Some(crate::chat::permission_mode::GrantedAccess {
+                holder: crate::chat::permission_mode::GrantHolder::Both,
+                turn_mode: Some("readOnly".into()),
+                workspace_edits: false,
+            }),
             refused_permission_mode: Some("plan".into()),
             left_to_do: Some("{}".into()),
             fork_made: Some(crate::chat::ForkMade {
@@ -839,6 +931,8 @@ mod tests {
             RETURNED_DRAFTS,
             NEXT_PERMISSION_MODE - 1,
             NEXT_PERMISSION_MODE,
+            GRANTED_ACCESS - 1,
+            GRANTED_ACCESS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -870,6 +964,9 @@ mod tests {
             }
             if protocol < RETURNED_DRAFTS {
                 expected.returned_draft = None;
+            }
+            if protocol < GRANTED_ACCESS {
+                expected.granted_access = None;
             }
             if protocol < NEXT_PERMISSION_MODE {
                 expected.next_permission_mode = None;
@@ -907,6 +1004,7 @@ mod tests {
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
         json.as_object_mut().unwrap().remove("returned_draft");
+        json.as_object_mut().unwrap().remove("granted_access");
         json.as_object_mut().unwrap().remove("next_permission_mode");
         json.as_object_mut()
             .unwrap()
@@ -917,6 +1015,7 @@ mod tests {
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
         assert_eq!(legacy.returned_draft, None);
+        assert_eq!(legacy.granted_access, None);
         assert_eq!(legacy.next_permission_mode, None);
         assert_eq!(legacy.refused_permission_mode, None);
         assert_eq!(legacy.left_to_do, None);

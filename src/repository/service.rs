@@ -1024,13 +1024,14 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         Ok(status)
     }
 
-    /// [`Self::status_with_untracked`] with the raw output it parsed.
+    /// [`Self::status_with_untracked`] with the streaming SHA-256 digest of
+    /// the raw status output it parsed.
     pub(super) fn status_with_output(
         &self,
         worktree: &Path,
         untracked: bool,
         cancellation: &CancellationToken,
-    ) -> Result<(StatusSnapshot, Vec<u8>), RepositoryError> {
+    ) -> Result<(StatusSnapshot, [u8; 32]), RepositoryError> {
         self.run_status_command(
             worktree,
             self.status_command_with_untracked(worktree, untracked),
@@ -1045,20 +1046,34 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         command: CommandSpec,
         untracked_omitted: bool,
         cancellation: &CancellationToken,
-    ) -> Result<(StatusSnapshot, Vec<u8>), RepositoryError> {
+    ) -> Result<(StatusSnapshot, [u8; 32]), RepositoryError> {
+        let command = command.output_limits(MAX_STREAMED_STATUS_BYTES, DEFAULT_STDERR_LIMIT);
         let (command, copy) = self.through_private_index(worktree, command, true);
-        let output = self.run_checked(&command, cancellation);
+        let mut parser = StatusStreamParser::new();
+        let streamed =
+            self.executor
+                .execute_streaming_stdout(&command, cancellation, &mut |chunk| {
+                    parser.push_chunk(chunk)
+                });
         drop(copy);
-        let output = output?;
-        let parsed = parse_status(&output.stdout);
+        let streamed = streamed?;
+        if (!streamed.stopped_early || (parser.has_error() && streamed.output.exit_code.is_some()))
+            && !streamed.output.success
+        {
+            return Err(RepositoryError::Process(git_failure(
+                &command,
+                streamed.output,
+            )));
+        }
+        let parsed = parser.finish(streamed.stopped_early);
         match parsed {
-            Ok(mut status) => {
+            Ok((mut status, status_hash)) => {
                 status.untracked_omitted = untracked_omitted;
-                Ok((status, output.stdout))
+                Ok((status, status_hash))
             }
             Err(error) => Err(RepositoryError::InvalidGitOutput {
                 error,
-                process: Box::new(output),
+                process: Box::new(streamed.output),
             }),
         }
     }
@@ -1198,16 +1213,16 @@ impl<E: ProcessExecutor> RepositoryService<E> {
     ) -> Result<SnapshotListing, RepositoryError> {
         // A folder of dependencies nobody ignored holds more files than are
         // worth listing. What Git tracks is still worth showing then.
-        let (status, status_output) =
+        let (status, status_hash) =
             match self.status_with_output(worktree, options.untracked_changes, cancellation) {
                 Err(RepositoryError::Process(failure))
                     if options.untracked_changes
                         && failure.kind == ProcessFailureKind::OutputLimit =>
                 {
-                    let (mut status, output) =
+                    let (mut status, hash) =
                         self.status_with_output(worktree, false, cancellation)?;
                     status.untracked_overflow = true;
-                    (status, output)
+                    (status, hash)
                 }
                 read => read?,
             };
@@ -1243,7 +1258,7 @@ impl<E: ProcessExecutor> RepositoryService<E> {
         };
         Ok(SnapshotListing {
             status,
-            status_output,
+            status_hash,
             files,
             remotes_command,
             remotes,

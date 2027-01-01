@@ -428,7 +428,10 @@ impl Cagents {
         let target = runtime.target;
         self.clear_chat_account_recovery(card);
         self.replace_chat_conversation(card, session);
-        Task::batch([self.load_draft_details(target), self.save_snapshot_soon()])
+        Task::batch([
+            self.load_draft_details(target),
+            self.save_durable_snapshot_soon(),
+        ])
     }
 
     /// A start the daemon refused because its provider isn't installed, in
@@ -1692,7 +1695,8 @@ impl Cagents {
         }
         let target = self.chat_ui.next_target(card);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-            || self.quick_chat.shown_card() == Some(card);
+            || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1701,6 +1705,7 @@ impl Cagents {
             self.settings.syntax_theme(),
         );
         runtime.draft_model_chosen = model_chosen;
+        runtime.page_commands = self.page_boxes.commands(card);
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
         self.draft_saved_queue(card);
@@ -1799,7 +1804,6 @@ impl Cagents {
             subscriptions.push(find_navigation::availability());
         }
         if visible().next().is_some() {
-            subscriptions.push(Subscription::run(math_rendered));
             subscriptions.push(Subscription::run(edit_previews_read));
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
@@ -1951,10 +1955,10 @@ impl Cagents {
         &mut self,
         card: CardId,
         source: TerminalId,
-        messages: &[chat::QueuedMessage],
+        queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
     ) {
-        if messages.is_empty() {
+        if queues.iter().all(|queue| queue.messages.is_empty()) {
             return;
         }
         let receipt = self
@@ -1971,17 +1975,21 @@ impl Cagents {
                 ids: Vec::new(),
             };
         }
-        let restored = messages.iter().filter(|message| {
-            if receipt.contains(&message.id) {
-                return false;
-            }
-            if message.editable {
-                receipt.remember(&message.id);
-            }
-            true
-        });
-        let Some((text, mut attachments, notice)) = RestoredWaiting::collect(restored, delivery)
-        else {
+        let restored = RestoredWaiting::collect_queues(
+            queues,
+            delivery,
+            &mut self.chat_ui.returned_queue_messages,
+            |message| {
+                if receipt.contains(&message.id) {
+                    return false;
+                }
+                if message.editable {
+                    receipt.remember(&message.id);
+                }
+                true
+            },
+        );
+        let Some((text, mut attachments, notice)) = restored else {
             return;
         };
         if !text.is_empty() || !attachments.is_empty() {
@@ -2035,12 +2043,12 @@ impl Cagents {
             && let Some(queue) = self.chat_ui.waiting.remove(&card)
         {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-                runtime.restore_waiting(queue.messages);
+                runtime.restore_waiting(queue.messages, &mut self.chat_ui.returned_queue_messages);
             } else {
                 self.restore_saved_exit_queue(
                     card,
                     source,
-                    &queue.messages,
+                    &[QueueForDraft::unnamed(&queue.messages)],
                     RecoveredDelivery::Uncertain,
                 );
             }
@@ -2562,7 +2570,8 @@ impl Cagents {
     /// that goes on shows that it neither holds nor received the message.
     pub(in crate::app) fn stash_for_successor(&mut self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            let returning = runtime.unanswered_take_backs();
+            let returning =
+                runtime.unanswered_take_backs(&mut self.chat_ui.returned_queue_messages);
             if !returning.is_empty() {
                 let queue = self.chat_ui.waiting.entry(card).or_default();
                 queue.stopped = true;
@@ -2581,7 +2590,7 @@ impl Cagents {
         self.checkpoint_card_recovered_prompts(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             self.chat_ui.recovered_draft_selections.remove(&card);
-            runtime.restore_exited_queue();
+            runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
             if let Some(receipt) = &runtime.restored_queue {
                 self.chat_ui.restored_queues.insert(card, receipt.clone());
             }

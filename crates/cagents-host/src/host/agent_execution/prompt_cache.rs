@@ -35,14 +35,18 @@ const SHORTEST_MEASURED_MS: u64 = 2 * MINUTE_MS;
 /// a changed system prompt or model.
 const DOCUMENTED_WEIGHT: usize = 1;
 
-/// How long `provider` documents keeping a cache, when it says and the
-/// conversation didn't. Codex keeps OpenAI's in-memory retention, five to
-/// ten minutes idle; Claude reports its lifetime with each request.
-fn assumed_ttl(provider: Provider) -> Option<u64> {
-    match provider {
-        Provider::Codex => Some(5 * MINUTE_MS),
-        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => None,
-    }
+/// How long OpenAI documents keeping what a request to `model` cached, where
+/// that rests on the model alone: at least 30 minutes from GPT-5.6 on, unless
+/// a request asks for 12 hours, which Codex doesn't by default, and typically
+/// around 30 for GPT-5.5, which has no shorter retention. Models before those
+/// keep it for 5 to 10 minutes or around 30, as the organization's data
+/// retention has it, which nothing here tells.
+/// See "Cache lifetime" in OpenAI's prompt caching guide.
+fn codex_ttl(model: &str) -> Option<u64> {
+    let version = model.strip_prefix("gpt-")?.split('-').next()?;
+    let (major, minor) = version.split_once('.').unwrap_or((version, "0"));
+    let version: (u32, u32) = (major.parse().ok()?, minor.parse().ok()?);
+    (version >= (5, 5)).then_some(30 * MINUTE_MS)
 }
 
 /// The lifetime `observations` contradict least, starting from `assumed`.
@@ -209,24 +213,35 @@ impl Calibration {
     /// where its provider doesn't say how long a cache lasts, from what is
     /// known about its account, which first learns what `activity` observed.
     /// `None` when no request was observed, or nothing says how long the
-    /// provider keeps a cache. Call [`Self::save`] once done estimating.
+    /// provider keeps a cache. A Codex conversation says so by `model`, which
+    /// it runs on; one on a model without a documented lifetime neither
+    /// learns from its account's others, which last another time, nor teaches
+    /// them. Call [`Self::save`] once done estimating.
     pub(in crate::host) fn estimate(
         &self,
         provider: Provider,
+        model: Option<&str>,
         account: Option<&SessionAccount>,
         activity: Activity,
         context_tokens: u64,
     ) -> Option<PromptCache> {
         let requested_at = activity.requested_at?;
+        let assumed = match provider {
+            Provider::Codex => model.and_then(codex_ttl),
+            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+        };
         let (ttl_ms, basis) = match (activity.ttl_ms, provider) {
             (Some(ttl_ms), _) => (ttl_ms, TtlBasis::Reported),
             // Claude reports how long each cache write lasts; what it hasn't
             // reported, such as for a prompt too short to cache, is unknown.
             (None, Provider::Claude) => return None,
+            (None, Provider::Codex) if assumed.is_none() => return None,
             (None, _) => match account {
-                Some(account) => self.calibrate(provider, account, activity.observations)?,
+                Some(account) => {
+                    self.calibrate(provider, assumed, account, activity.observations)?
+                }
                 // Observations filed under no account would mix accounts.
-                None => estimate(assumed_ttl(provider), &[])?,
+                None => estimate(assumed, &[])?,
             },
         };
         Some(PromptCache {
@@ -240,13 +255,14 @@ impl Calibration {
     fn calibrate(
         &self,
         provider: Provider,
+        assumed: Option<u64>,
         account: &SessionAccount,
         observations: Vec<Observation>,
     ) -> Option<(u64, TtlBasis)> {
         let mut state = self.accounts.lock().unwrap_or_else(|p| p.into_inner());
         let _ = state.load(self.path.as_deref());
         let observations = state.record(provider.executable(), &account.id, observations);
-        let estimated = estimate(assumed_ttl(provider), observations);
+        let estimated = estimate(assumed, observations);
         state.trim_accounts();
         estimated
     }
@@ -325,8 +341,9 @@ fn write_document(path: &Path, document: &Document) -> std::io::Result<()> {
         .prefix(".prompt-cache.")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
         .tempfile_in(directory)?;
+    // Reconstructible prompt-cache TTL calibration cache in `cache_dir()`;
+    // atomic rename prevents torn reads without paying an fsync per sample.
     temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }
@@ -334,6 +351,9 @@ fn write_document(path: &Path, document: &Document) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One OpenAI documents a lifetime for.
+    const MODEL: Option<&str> = Some("gpt-5.6-luna");
 
     fn observation(at: u64, gap_minutes: u64, hit: bool) -> Observation {
         Observation {
@@ -426,11 +446,70 @@ mod tests {
     }
 
     #[test]
+    fn codex_keeps_a_cache_as_long_as_its_model_is_documented_to() {
+        let half_hour = Some(30 * MINUTE_MS);
+        for (model, ttl) in [
+            ("gpt-5.5", half_hour),
+            ("gpt-5.5-pro", half_hour),
+            ("gpt-5.6-luna", half_hour),
+            ("gpt-5.10", half_hour),
+            ("gpt-6-sol", half_hour),
+            ("gpt-6.2-sol", half_hour),
+            // The organization's data retention decides.
+            ("gpt-5.4", None),
+            ("gpt-5.1-codex-max", None),
+            ("gpt-5-codex", None),
+            ("gpt-4.1", None),
+            // Not OpenAI's numbering, so nothing is known of it.
+            ("gpt-oss-120b", None),
+            ("o4-mini", None),
+            ("local-model", None),
+            ("", None),
+        ] {
+            assert_eq!(codex_ttl(model), ttl, "{model}");
+        }
+    }
+
+    /// What an account's conversations on documented models showed says
+    /// nothing of one on another model, nor the other way round.
+    #[test]
+    fn a_codex_model_without_a_documented_lifetime_is_unknown() {
+        let calibration = Calibration::in_memory();
+        let account = account();
+        let estimate = |model, observations| {
+            calibration
+                .estimate(
+                    Provider::Codex,
+                    model,
+                    Some(&account),
+                    requested(observations),
+                    0,
+                )
+                .map(|cache| (cache.ttl_ms, cache.basis))
+        };
+        let misses = vec![observation(1, 9, false), observation(2, 10, false)];
+        for model in [Some("gpt-5.4"), None] {
+            assert_eq!(estimate(model, misses.clone()), None);
+        }
+        assert_eq!(
+            estimate(MODEL, Vec::new()),
+            Some((30 * MINUTE_MS, TtlBasis::Assumed))
+        );
+        let longer = vec![observation(3, 40, true), observation(4, 50, true)];
+        assert_eq!(
+            estimate(MODEL, longer),
+            Some((50 * MINUTE_MS, TtlBasis::Observed))
+        );
+        assert_eq!(estimate(Some("gpt-5.4"), Vec::new()), None);
+    }
+
+    #[test]
     fn a_reported_lifetime_is_taken_as_reported() {
         let calibration = Calibration::in_memory();
         let estimated = calibration
             .estimate(
                 Provider::Claude,
+                None,
                 None,
                 Activity {
                     requested_at: Some(7),
@@ -451,17 +530,17 @@ mod tests {
             }
         );
         assert_eq!(
-            calibration.estimate(Provider::Claude, None, requested(Vec::new()), 0),
+            calibration.estimate(Provider::Claude, None, None, requested(Vec::new()), 0),
             None,
             "Claude has not said how long its cache lasts"
         );
         assert_eq!(
-            calibration.estimate(Provider::Codex, None, Activity::default(), 0),
+            calibration.estimate(Provider::Codex, MODEL, None, Activity::default(), 0),
             None,
             "no request was observed"
         );
         assert_eq!(
-            calibration.estimate(Provider::Omp, None, requested(Vec::new()), 0),
+            calibration.estimate(Provider::Omp, None, None, requested(Vec::new()), 0),
             None,
             "nothing says how long the cache lasts"
         );
@@ -476,12 +555,24 @@ mod tests {
         let old = observation(100, 9, true);
         let new = observation(200, 12, true);
         let saved = Calibration::kept_at(Some(backup.clone()));
-        saved.estimate(Provider::Codex, Some(&account), requested(vec![old]), 0);
+        saved.estimate(
+            Provider::Codex,
+            MODEL,
+            Some(&account),
+            requested(vec![old]),
+            0,
+        );
         saved.save();
 
         std::fs::create_dir(&path).unwrap();
         let calibration = Calibration::kept_at(Some(path.clone()));
-        calibration.estimate(Provider::Codex, Some(&account), requested(vec![new]), 0);
+        calibration.estimate(
+            Provider::Codex,
+            MODEL,
+            Some(&account),
+            requested(vec![new]),
+            0,
+        );
         calibration.save();
 
         std::fs::remove_dir(&path).unwrap();
@@ -516,6 +607,7 @@ mod tests {
         let new_observation = observation(300, 15, true);
         calibration.estimate(
             Provider::Codex,
+            MODEL,
             Some(&newcomer),
             requested(vec![new_observation]),
             0,
@@ -527,6 +619,7 @@ mod tests {
             };
             calibration.estimate(
                 Provider::Codex,
+                MODEL,
                 Some(&replay_account),
                 requested(vec![replayed]),
                 0,
@@ -552,20 +645,26 @@ mod tests {
     fn observations_are_collected_once_and_kept_across_restarts() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache").join(FILE_NAME);
-        let activity = requested(vec![observation(100, 9, true), observation(200, 12, true)]);
+        let activity = requested(vec![observation(100, 40, true), observation(200, 50, true)]);
         let calibration = Calibration::kept_at(Some(path.clone()));
         let estimated = calibration
-            .estimate(Provider::Codex, Some(&account()), activity.clone(), 120_000)
+            .estimate(
+                Provider::Codex,
+                MODEL,
+                Some(&account()),
+                activity.clone(),
+                120_000,
+            )
             .unwrap();
         assert_eq!(
             (estimated.ttl_ms, estimated.basis),
-            (12 * MINUTE_MS, TtlBasis::Observed)
+            (50 * MINUTE_MS, TtlBasis::Observed)
         );
         assert!(!path.exists(), "saved only once asked");
         calibration.save();
         let saved = std::fs::metadata(&path).unwrap().modified().unwrap();
         // Listing again collects nothing new, so nothing is written.
-        calibration.estimate(Provider::Codex, Some(&account()), activity, 120_000);
+        calibration.estimate(Provider::Codex, MODEL, Some(&account()), activity, 120_000);
         calibration.save();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), saved);
 
@@ -573,12 +672,13 @@ mod tests {
         let estimated = restarted
             .estimate(
                 Provider::Codex,
+                MODEL,
                 Some(&account()),
                 requested(Vec::new()),
                 1_000,
             )
             .unwrap();
-        assert_eq!(estimated.ttl_ms, 12 * MINUTE_MS);
+        assert_eq!(estimated.ttl_ms, 50 * MINUTE_MS);
         let saved = read_document(&path).unwrap().unwrap();
         assert_eq!(saved.accounts.len(), 1);
         assert_eq!(saved.accounts[0].observations.len(), 2);
@@ -587,17 +687,17 @@ mod tests {
     #[test]
     fn each_account_is_calibrated_on_its_own() {
         let calibration = Calibration::in_memory();
-        let observed = requested(vec![observation(1, 9, true), observation(2, 12, true)]);
+        let observed = requested(vec![observation(1, 40, true), observation(2, 50, true)]);
         let longer = calibration
-            .estimate(Provider::Codex, Some(&account()), observed, 0)
+            .estimate(Provider::Codex, MODEL, Some(&account()), observed, 0)
             .unwrap();
-        assert_eq!(longer.ttl_ms, 12 * MINUTE_MS);
+        assert_eq!(longer.ttl_ms, 50 * MINUTE_MS);
         let other = calibration
-            .estimate(Provider::Codex, None, requested(Vec::new()), 0)
+            .estimate(Provider::Codex, MODEL, None, requested(Vec::new()), 0)
             .unwrap();
         assert_eq!(
             (other.ttl_ms, other.basis),
-            (5 * MINUTE_MS, TtlBasis::Assumed)
+            (30 * MINUTE_MS, TtlBasis::Assumed)
         );
     }
 
@@ -611,11 +711,11 @@ mod tests {
                 .map(|at| observation(1_000 + at, 3, true))
                 .collect(),
         );
-        calibration.estimate(Provider::Codex, Some(&account()), newer, 0);
+        calibration.estimate(Provider::Codex, MODEL, Some(&account()), newer, 0);
         calibration.save();
         std::fs::remove_file(&path).unwrap();
         let old = requested(vec![observation(5, 3, true)]);
-        calibration.estimate(Provider::Codex, Some(&account()), old, 0);
+        calibration.estimate(Provider::Codex, MODEL, Some(&account()), old, 0);
         calibration.save();
         assert!(!path.exists(), "nothing changed, so nothing was written");
     }

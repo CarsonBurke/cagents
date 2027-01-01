@@ -55,14 +55,11 @@ const ELSEWHERE: &[(&str, &[&str], &str)] = &[
     ("provider", &["model", "models"], "models"),
     ("automation", &["start", "trigger"], "automation run-now"),
     ("automation", &["log", "logs"], "automation history"),
-    ("automation", &["reject"], "automation decline"),
     ("chat", &["list", "ls", "status"], "sessions"),
     ("command", &["start"], "command run"),
-    ("command", &["decline"], "command reject"),
     ("gh", &["pr", "checks"], "gh pr-status"),
     ("gh", &["issue"], "gh issue-status"),
     ("linear", &["show", "get", "view"], "linear issue"),
-    ("pane", &["list", "ls", "show"], "sessions"),
     ("terminal", &["output", "log", "logs"], "terminal snapshot"),
     ("terminal", &["send", "type"], "terminal write"),
     ("work comments", &["list", "ls", "show"], "work comments"),
@@ -149,8 +146,7 @@ fn instead(command: &Command, path: &[&str], word: &str) -> Vec<String> {
     {
         return vec![(*other).to_owned()];
     }
-    // `cagents agents` for `cagents agent`, and `cagents command` for
-    // `cagents commands`.
+    // `cagents daemons` for `cagents daemon`, or any unaliased plural/singular.
     let plural = format!("{word}s");
     let number = command.get_subcommands().find(|subcommand| {
         let name = subcommand.get_name();
@@ -243,23 +239,19 @@ mod tests {
             ("agent models", "`cagents models`"),
             ("account models", "`cagents models`"),
             ("provider models", "`cagents models`"),
-            ("agents", "`cagents agent`"),
-            ("providers", "`cagents provider`"),
-            ("candidate", "`cagents candidates`"),
+            ("daemons", "`cagents daemon`"),
             ("status", "`cagents sessions`"),
             ("account usage", "`cagents account info`"),
             ("channel add", "`cagents channel spawn`"),
             ("channel show", "`cagents channel list`"),
             ("candidates file", "`cagents candidates create`"),
+            ("pane show", "`cagents pane list`"),
             ("terminal launch", "`cagents terminal spawn`"),
             ("terminal logs", "`cagents terminal snapshot`"),
             ("project add", "`cagents project open`"),
-            ("provider list", "`cagents provider status`"),
             ("mobile status", "`cagents mobile phones`"),
             ("work delete", "`cagents work rm`"),
             ("work comments list", "`cagents work comments`"),
-            ("automation reject", "`cagents automation decline`"),
-            ("command decline", "`cagents command reject`"),
         ] {
             let error = refusal(typed);
             assert!(
@@ -297,6 +289,77 @@ mod tests {
             ("terminal read 1a2b", "terminal snapshot 1a2b"),
             ("model list", "models list"),
             ("model neon", "models neon"),
+            // Top-level plural/singular aliases
+            ("devices list", "device list"),
+            ("devices ls", "device list"),
+            ("agents list", "agent list"),
+            ("agents ls", "agent list"),
+            ("providers status", "provider status"),
+            ("providers list", "provider status"),
+            ("providers ls", "provider status"),
+            ("commands list", "command list"),
+            ("commands ls", "command list"),
+            ("panes list", "pane list"),
+            ("panes ls", "pane list"),
+            ("browsers list", "browser list"),
+            ("browsers ls", "browser list"),
+            (
+                "artifacts rm 00000000-0000-4000-8000-000000000001",
+                "artifact remove 00000000-0000-4000-8000-000000000001",
+            ),
+            ("candidate list", "candidates list"),
+            ("candidate ls", "candidates list"),
+            // Verb aliases across domains
+            ("project ls", "project list"),
+            ("channel ls", "channel list"),
+            ("terminal ls", "terminal list"),
+            ("account ls", "account list"),
+            ("automation ls", "automation list"),
+            ("bot ls", "automation list"),
+            ("linear ls", "linear list"),
+            ("linear team ls", "linear team list"),
+            ("linear project ls", "linear project list"),
+            ("chat image-assets ls", "chat image-assets list"),
+            ("mobile list", "mobile phones"),
+            ("mobile ls", "mobile phones"),
+            ("account rm plan1 --yes", "account remove plan1 --yes"),
+            (
+                "automation rm 00000000-0000-4000-8000-000000000001 --revision 1",
+                "automation remove 00000000-0000-4000-8000-000000000001 --revision 1",
+            ),
+            (
+                "command rm review --revision 1",
+                "command remove review --revision 1",
+            ),
+            ("mobile rm phone1", "mobile remove phone1"),
+            ("work comments rm 1a2b", "work comments remove 1a2b"),
+            ("work steward rm fix/login", "work steward remove fix/login"),
+            (
+                "chat image-assets rm 00000000-0000-4000-8000-000000000001 --sha256 abc",
+                "chat image-assets remove 00000000-0000-4000-8000-000000000001 --sha256 abc",
+            ),
+            ("linear key rm", "linear key remove"),
+            (
+                "linear label rm --current bug",
+                "linear label remove --current bug",
+            ),
+            (
+                "linear relation rm 00000000-0000-4000-8000-000000000001",
+                "linear relation remove 00000000-0000-4000-8000-000000000001",
+            ),
+            // Cross-aliased proposal rejection
+            (
+                "automation reject 00000000-0000-4000-8000-000000000001 --revision 1",
+                "automation decline 00000000-0000-4000-8000-000000000001 --revision 1",
+            ),
+            (
+                "bot reject 00000000-0000-4000-8000-000000000001 --revision 1",
+                "automation decline 00000000-0000-4000-8000-000000000001 --revision 1",
+            ),
+            (
+                "command decline 00000000-0000-4000-8000-000000000001 --revision 1",
+                "command reject 00000000-0000-4000-8000-000000000001 --revision 1",
+            ),
         ] {
             let parsed = |arguments: &str| {
                 let words = ["cagents"].into_iter().chain(arguments.split(' '));

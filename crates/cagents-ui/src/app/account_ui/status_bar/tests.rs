@@ -644,35 +644,153 @@ fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
     assert!(out[0].starts_with("Out of usage until "), "{out:?}");
 }
 
-/// The popup lists the accounts that are nearly out first, wherever their
-/// agents come, and every other one once under its agent.
+/// The list goes by whether an account can take work, not by how much it has
+/// left: those that can come first, in their usual order, under their agent.
 #[test]
-fn the_popup_lists_the_low_accounts_first() {
+fn the_popup_lists_accounts_that_take_no_work_last() {
     let mut app = app();
-    let fine = account(&mut app, Provider::Claude, 1, 0.41);
-    let low = account(&mut app, Provider::Codex, 2, 0.9);
-    chat_on(&mut app, &low);
+    let out = weekly_account(&mut app, Provider::Claude, 1, 1.0, 0.2);
+    let signed_out = weekly_account(&mut app, Provider::Claude, 2, 0.1, 0.1);
+    app.account_ui
+        .account_mut(&signed_out)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+    let session_out = weekly_account(&mut app, Provider::Claude, 3, 0.3, 1.0);
+    let low = weekly_account(&mut app, Provider::Claude, 4, 0.95, 0.2);
+    let fine = weekly_account(&mut app, Provider::Claude, 5, 0.41, 0.2);
+    let codex = weekly_account(&mut app, Provider::Codex, 6, 1.0, 0.2);
     chat_on(&mut app, &fine);
-    let name = |id: &AccountId| {
+    let row = |id: &AccountId| {
+        format!(
+            "{}, ",
+            app.account_ui
+                .short_name(app.account_ui.account(id).unwrap())
+        )
+    };
+    let labels = controls(app.account_popover_content(), 420.0);
+    let order = [&low, &fine, &out, &signed_out, &session_out, &codex];
+    let at: Vec<usize> = order
+        .iter()
+        .map(|id| {
+            let found: Vec<_> = (0..labels.len())
+                .filter(|index| labels[*index].starts_with(&row(id)))
+                .collect();
+            assert_eq!(found.len(), 1, "{id:?}: {labels:?}");
+            found[0]
+        })
+        .collect();
+    assert!(at.is_sorted(), "{labels:?}");
+    assert!(labels[at[0]].contains("5% left"), "{labels:?}");
+    assert!(labels[at[1]].contains("this chat"), "{labels:?}");
+    assert!(labels[at[2]].contains("Out of usage until "), "{labels:?}");
+    assert!(labels[at[3]].contains("Signed out"), "{labels:?}");
+    assert!(labels.contains(&"Manage accounts".to_owned()), "{labels:?}");
+
+    let now = app.account_ui.now_ms;
+    let stopped = |id: &AccountId| {
         app.account_ui
-            .display_name(app.account_ui.account(id).unwrap())
+            .stopped(app.account_ui.account(id).unwrap(), now)
+            .map(|stopped| (stopped.words, stopped.back))
     };
-    let labels = controls(app.account_popover_content(), 360.0);
-    let at = |id: &AccountId| {
-        let name = name(id);
-        let rows: Vec<_> = labels
+    assert_eq!(stopped(&low), None);
+    assert_eq!(stopped(&out), Some(("Out", Some(NOW + 5 * 86_400_000))));
+    assert_eq!(stopped(&signed_out), Some(("Signed out", None)));
+    // Its week has plenty left, but nothing runs until the shorter limit
+    // resets.
+    assert_eq!(
+        stopped(&session_out),
+        Some(("Out", Some(NOW + 2 * 3_600_000)))
+    );
+}
+
+/// Of two rows with one login, the one that takes work keeps its place: where
+/// the chat in front runs, or where new chats start, whoever chose that.
+#[test]
+fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
+    let mut app = app();
+    let shared = weekly_account(&mut app, Provider::Codex, 1, 0.4, 0.2);
+    let fine = weekly_account(&mut app, Provider::Codex, 2, 0.4, 0.2);
+    let system = Account::system(Provider::Codex).id();
+    let snapshot = app
+        .account_ui
+        .account(&shared)
+        .unwrap()
+        .usage()
+        .snapshot
+        .clone();
+    for id in [&shared, &system] {
+        let usage = app.account_ui.account_mut(id).unwrap().usage_for_test();
+        usage.present = true;
+        usage.identity = Some(account::Identity {
+            email: Some(format!("{}@example.com", uuid::Uuid::from_u128(1))),
+            organization: None,
+            plan: None,
+            disputed_by: None,
+        });
+        usage.snapshot = snapshot.clone();
+    }
+    // Which rows keep their place, and whether each row down the list says
+    // that it shares its login.
+    let list = |app: &Cagents, current: Option<&AccountId>| {
+        let works = [&system, &shared]
+            .map(|id| app.works_on_shared_login(app.account_ui.account(id).unwrap(), current));
+        let name = format!(
+            "{}, ",
+            app.account_ui
+                .short_name(app.account_ui.account(&fine).unwrap())
+        );
+        let rows: Vec<bool> = controls(app.account_popover_content(), 420.0)
             .iter()
-            .enumerate()
-            .filter(|(_, label)| label.contains(&format!("{name}, ")))
+            .filter(|label| label.contains(", Same login") || label.starts_with(&name))
+            .map(|label| label.contains("Same login"))
             .collect();
-        assert_eq!(rows.len(), 1, "{labels:?}");
-        rows[0]
+        (works, rows)
     };
-    let (low_at, low_row) = at(&low);
-    let (fine_at, fine_row) = at(&fine);
-    assert!(low_at < fine_at, "{labels:?}");
-    assert!(low_row.contains("10% left"), "{low_row}");
-    assert!(fine_row.contains("this chat"), "{fine_row}");
+    // Left to cagents, new chats start on the system account while it takes
+    // work.
+    assert_eq!(list(&app, None), ([true, false], vec![true, false, true]));
+    let mut out = snapshot.clone().unwrap();
+    out.status = UsageStatus::Limited;
+    for window in &mut out.windows {
+        window.used = 1.0;
+    }
+    let signed_out = UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW);
+    for stopped in [out, signed_out] {
+        let usage = app.account_ui.account_mut(&system).unwrap();
+        usage.usage_for_test().snapshot = Some(stopped);
+        assert_eq!(list(&app, None), ([false, false], vec![false, true, true]));
+    }
+    let usage = app.account_ui.account_mut(&system).unwrap();
+    usage.usage_for_test().snapshot = snapshot.clone();
+
+    let chosen = app.account_ui.account(&fine).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
+    assert_eq!(list(&app, None), ([false, false], vec![false, true, true]));
+
+    let chosen = app.account_ui.account(&shared).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
+    assert_eq!(list(&app, None), ([false, true], vec![true, false, true]));
+
+    // The chat goes on, though new ones start elsewhere.
+    let chosen = app.account_ui.account(&fine).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&chosen);
+    chat_on(&mut app, &shared);
+    assert_eq!(
+        list(&app, Some(&shared)),
+        ([false, true], vec![true, false, true])
+    );
+
+    // One that is signed out takes no work, whoever is on it.
+    app.account_ui
+        .account_mut(&shared)
+        .unwrap()
+        .usage_for_test()
+        .snapshot = Some(UsageSnapshot::state(UsageStatus::NeedsLogin, "", NOW));
+    assert_eq!(
+        list(&app, Some(&shared)),
+        ([false, false], vec![false, true, true])
+    );
 }
 
 /// "Running low" and the status bar go by the week of the main models only
@@ -793,9 +911,8 @@ fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowa
     assert!(app.low_accounts_in_use().is_empty());
     app.settings.usage_preview_rows.clear();
 
-    // Where the segment is drawn anyway, the ring stays at 54% in Current
-    // color, and 5-hour colours its own words ("out until …" in destructive
-    // ink, or "6% left · 55m" in warning ink).
+    // Where the segment is drawn anyway, the ring stays at 54%, and 5-hour
+    // has words of its own ("out until …", or "6% left · 55m").
     set_agy(&mut app, &low_5h, 0.46, 0.94, 0.10);
     let seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
     assert_eq!(seg.figures.len(), 2);
@@ -864,8 +981,8 @@ fn running_low_and_the_bar_follow_main_week_only_never_shorter_or_special_allowa
         vec![low_week]
     );
 
-    // Used-up 5-hour with 54% week left: ring stays at 54% in Current color,
-    // and 5-hour says "out until …" in destructive ink.
+    // Used-up 5-hour with 54% week left: ring stays at 54%, and 5-hour says
+    // "out until …".
     set_agy(&mut app, &low_5h, 0.46, 1.0, 0.10);
     let out_seg = app.segment(app.account_ui.account(&low_5h).unwrap(), false, NOW);
     assert_eq!(out_seg.figures.len(), 2);
@@ -1182,7 +1299,7 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
 
 /// Three enabled agents each get one preview in `Account::REPORTED` order
 /// regardless of which chat is in front; healthy previews omit names and reset
-/// times, low previews carry warning ink and reset times, the display setting
+/// times, low previews say when they reset, the display setting
 /// switches between "left" and "used", and the single control's tooltip lists
 /// every preview's agent, account, week, reset, and 5-hour figure.
 #[test]
@@ -1827,26 +1944,68 @@ fn an_account_opens_beside_the_control_that_speaks_for_it() {
     );
 }
 
-/// Only a spent allowance colors the bar's words: a low one has its ring, and
-/// "Signed out" and "No usage available" say what is wrong.
+/// The bar takes color only where the chat in front waits for the reader: its
+/// account takes no work and no other one takes over from it.
 #[test]
-fn only_a_spent_allowance_colors_the_bars_words() {
-    let theme = cosmic::Theme::dark();
-    let ink = |tone| match bar_figure_class(tone) {
-        cosmic::theme::Text::Custom(style) => style(&theme).color,
-        _ => None,
+fn the_bar_takes_color_only_when_the_chat_in_front_cannot_go_on() {
+    let theme = &cosmic::Theme::dark();
+    let muted = crate::design::muted_text(theme).color;
+    let warning = crate::design::warning_text(theme).color;
+    let inks = |app: &Cagents| -> Vec<Option<iced::Color>> {
+        app.bar_segments()
+            .iter()
+            .flat_map(|segment| {
+                segment
+                    .figures
+                    .iter()
+                    .map(move |figure| segment.ink(figure.tone)(theme).color)
+            })
+            .collect()
     };
-    let muted = crate::design::muted_text(&theme).color;
-    for tone in [
-        ChipTone::Current,
-        ChipTone::Stale,
-        ChipTone::Low,
-        ChipTone::Attention,
-    ] {
-        assert_eq!(ink(tone), muted, "{tone:?}");
-    }
+    // The routing the bar asks reads the clock.
+    let now = now_ms();
+    let mut app = app();
+    app.account_ui.now_ms = now;
+    let set = |app: &mut Cagents, id: &AccountId, used: f32| {
+        let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+        snapshot.detail = None;
+        snapshot.windows = vec![UsageWindow {
+            key: "weekly".into(),
+            kind: account::WindowKind::Weekly,
+            label: "Weekly".into(),
+            used,
+            resets_at: Some(unix_seconds(now) + 86_400),
+            span_secs: Some(7 * 86_400),
+            binding: false,
+        }];
+        snapshot.refresh_status(false, false);
+        app.account_ui
+            .account_mut(id)
+            .unwrap()
+            .usage_for_test()
+            .snapshot = Some(snapshot);
+    };
+    let front = weekly_account(&mut app, Provider::Claude, 1, 0.5, 0.1);
+    let codex = weekly_account(&mut app, Provider::Codex, 2, 0.5, 0.1);
+    set(&mut app, &front, 0.95);
+    set(&mut app, &codex, 1.0);
+    // Started on the reader's default, the chat may leave it.
+    let default = app.account_ui.account(&front).unwrap().account.clone();
+    app.account_ui.set_default_fixture(&default);
+    chat_on(&mut app, &front);
     assert_eq!(
-        ink(ChipTone::Exhausted),
-        crate::design::destructive_text(&theme).color
+        inks(&app),
+        [muted, muted],
+        "low, and another agent's that is out"
+    );
+
+    set(&mut app, &front, 1.0);
+    assert_eq!(inks(&app), [warning, muted], "out, with nowhere to go");
+
+    let other = weekly_account(&mut app, Provider::Claude, 3, 0.5, 0.1);
+    set(&mut app, &other, 0.2);
+    assert!(
+        inks(&app).iter().all(|ink| *ink == muted),
+        "another account takes over"
     );
 }

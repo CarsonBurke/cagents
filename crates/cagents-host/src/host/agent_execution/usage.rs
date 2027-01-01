@@ -250,6 +250,8 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
     let mut swept: Option<Instant> = None;
     // The latest turn taken of each chat.
     let mut taken: HashMap<(TerminalId, String), i64> = HashMap::new();
+    // Sessions already marked hosted in the usage store during this daemon run.
+    let mut hosted_seen: HashSet<(Provider, String)> = HashSet::new();
     let mut lowered = false;
     let mut pass = move |stopping: &AtomicBool| -> Result<Duration, String> {
         if !std::mem::replace(&mut lowered, true) {
@@ -270,9 +272,18 @@ fn count(path: PathBuf, watched: Arc<Mutex<Watched>>, stopping: Arc<AtomicBool>)
             (watched.chats.clone(), watched.ran.take())
         };
         if let Some(ran) = ran {
-            counter
-                .store()
-                .hosted(ran.iter().map(|ran| (ran.provider, ran.session.as_str())))?;
+            let pending_hosted: Vec<_> = ran
+                .into_iter()
+                .filter(|ran| !hosted_seen.contains(&(ran.provider, ran.session.clone())))
+                .collect();
+            if !pending_hosted.is_empty() {
+                let confirmed = counter.store().mark_hosted(
+                    pending_hosted
+                        .iter()
+                        .map(|ran| (ran.provider, ran.session.as_str())),
+                )?;
+                hosted_seen.extend(confirmed);
+            }
         }
         if swept.is_none_or(|at| at.elapsed() >= SWEEP) {
             match find_roots(homes.as_ref()) {
@@ -347,7 +358,9 @@ fn settle(
             account: &chat.account,
             directory: &chat.launch.recipe.working_directory,
             model: &chat.model,
-            counted: !matches!(provider, Provider::Antigravity | Provider::Muse),
+            // Muse keeps durable per-response token usage in `session.jsonl`,
+            // counted by `cagents_conversation_history::usage`.
+            counted: !provider.is_acp() || provider == Provider::Muse,
             since: first.then(|| Live {
                 at_ms: chat.seen.at_ms - SETTLING_MS,
                 ..Live::default()
@@ -369,17 +382,23 @@ fn known_accounts(homes: Option<&Homes>) -> Option<Vec<Account>> {
 /// Where the providers of every account on this computer keep their records,
 /// or `None` while the accounts can't be read.
 fn find_roots(homes: Option<&Homes>) -> Option<Vec<Root>> {
+    let environment = |name: &str| std::env::var(name).ok();
     let mut roots: Vec<Root> = known_accounts(homes)?
         .into_iter()
         .filter_map(|account| {
+            // Muse keeps its login in `$XDG_CONFIG_HOME/muse` (`resolved_home`),
+            // while its durable session logs live under `$XDG_DATA_HOME/muse`.
+            let path = match account.provider {
+                Provider::Muse => crate::agent::muse::data_root_in(&environment)?,
+                _ => account.resolved_home()?,
+            };
             Some(Root {
                 provider: account.provider,
                 account: account.cache_key()?.into(),
-                path: canonical(account.resolved_home()?),
+                path: canonical(path),
             })
         })
         .collect();
-    let environment = |name: &str| std::env::var(name).ok();
     if let Some(path) = crate::account::omp::data_root(&environment) {
         roots.push(Root {
             provider: Provider::Omp,
@@ -409,8 +428,12 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
         .unwrap_or_else(|p| p.into_inner())
         .path()
         .to_owned();
-    let (projects, ran) = ReadonlyRegistry::read_snapshot(&path, |snapshot| {
-        Ok((snapshot.projects()?, snapshot.conversations_ran()?))
+    let (projects, ran, bots) = ReadonlyRegistry::read_snapshot(&path, |snapshot| {
+        Ok((
+            snapshot.projects()?,
+            snapshot.conversations_ran()?,
+            snapshot.automation_names()?,
+        ))
     })?;
     let mut known = Known {
         accounts: known_accounts(Homes::installation().as_ref())
@@ -422,6 +445,7 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
             .into_iter()
             .map(|project| project.repository)
             .collect(),
+        bots,
         ..Known::default()
     };
     let period = query.from_ms()..query.until_ms();
@@ -447,9 +471,59 @@ pub(in crate::host) fn report(host: &SharedHost, query: &Query) -> Result<Report
     let now_ms = i64::try_from(now).unwrap_or(i64::MAX);
     let retention = i64::try_from(crate::account::history::RETENTION * 1_000).unwrap_or(0);
     let watched = store.read(now_ms - retention, now_ms)?;
-    Ok(counts::report::report(
-        query, &recorded, &known, &history, &watched,
-    ))
+    let mut report = counts::report::report(query, &recorded, &known, &history, &watched);
+    fill_untitled_conversations(&store, &mut report.conversations);
+    Ok(report)
+}
+
+/// Fills missing titles on the handful of top conversations from cached
+/// conversation-history catalogs or bounded head scans of their transcripts.
+fn fill_untitled_conversations(
+    store: &counts::store::Store,
+    conversations: &mut [crate::usage::Conversation],
+) {
+    let catalog_stores: Vec<PathBuf> = [
+        cagents_conversation_history::store_path(),
+        cagents_conversation_history::device::store_path(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    fill_untitled_conversations_with(store, &catalog_stores, conversations);
+}
+
+fn fill_untitled_conversations_with(
+    store: &counts::store::Store,
+    catalog_stores: &[PathBuf],
+    conversations: &mut [crate::usage::Conversation],
+) {
+    let untitled: Vec<&str> = conversations
+        .iter()
+        .filter(|chat| chat.title.is_none())
+        .map(|chat| chat.session.as_str())
+        .collect();
+    if untitled.is_empty() {
+        return;
+    }
+    let Ok(paths) = store.transcript_paths(&untitled) else {
+        return;
+    };
+    if paths.is_empty() {
+        return;
+    }
+    let targets: Vec<(Provider, &std::path::Path)> = conversations
+        .iter()
+        .filter(|chat| chat.title.is_none())
+        .filter_map(|chat| Some((chat.provider, paths.get(&chat.session)?.as_path())))
+        .collect();
+    let titles = cagents_conversation_history::fallback_titles(catalog_stores, targets);
+    for chat in conversations.iter_mut().filter(|chat| chat.title.is_none()) {
+        if let Some(path) = paths.get(&chat.session)
+            && let Some(title) = titles.get(path)
+        {
+            chat.title = Some(title.clone());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -475,10 +549,11 @@ mod tests {
     fn a_first_turn_a_crash_cuts_through_is_not_estimated_as_well() {
         const CHAT: &str = "11111111-1111-4111-8111-111111111111";
         let folder = tempfile::tempdir().unwrap();
+        let root_dir = folder.path().canonicalize().unwrap();
         let root = Root {
             provider: Provider::Claude,
             account: "claude:a".into(),
-            path: folder.path().join("claude"),
+            path: root_dir.join("claude"),
         };
         let path = root.path.join(format!("projects/-shop/{CHAT}.jsonl"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -530,5 +605,232 @@ mod tests {
         assert_eq!(recorded.rows.len(), 1);
         assert!(recorded.rows[0].reported);
         assert_eq!(recorded.reported[0].microusd, 1_000);
+    }
+
+    #[test]
+    fn muse_live_settle_does_not_double_count_session_jsonl_usage() {
+        const CHAT: &str = "22222222-2222-4222-8222-222222222222";
+        let folder = tempfile::tempdir().unwrap();
+        let root = Root {
+            provider: Provider::Muse,
+            account: "muse:/config/muse".into(),
+            path: folder.path().join("data/muse"),
+        };
+        let path = root
+            .path
+            .join(format!("sessions/2026/12/30/{CHAT}/session.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = serde_json::json!({
+            "schema_version": 1,
+            "id": "01a2c8e9-0001-7000-8000-000000000001",
+            "stream": {"kind": "session", "id": CHAT},
+            "sequence": 1,
+            "recorded_at": (BEGAN + 1_000) * 1_000,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": "runtime.session.metadata",
+            "payload_schema_version": 1,
+            "payload": {
+                "kind": "metadata",
+                "record": {"workspace_root": "/shop", "model_id": "muse-spark-1.2"}
+            }
+        });
+        let completed = serde_json::json!({
+            "schema_version": 1,
+            "id": "01a2c8e9-0002-7000-8000-000000000002",
+            "stream": {"kind": "session", "id": CHAT},
+            "sequence": 2,
+            "recorded_at": (BEGAN + 10_000) * 1_000,
+            "record_type": "event",
+            "durability": "durable",
+            "payload_type": "runtime.session",
+            "payload_schema_version": 1,
+            "payload": {
+                "kind": "run",
+                "run_id": "run-1",
+                "event": {
+                    "kind": "model_completed",
+                    "usage": {
+                        "input_tokens": 2_000,
+                        "output_tokens": 300,
+                        "cached_tokens": 500,
+                        "reasoning_tokens": 50
+                    }
+                }
+            }
+        });
+        std::fs::write(&path, format!("{meta}\n{completed}\n")).unwrap();
+
+        let now_ms = BEGAN + 60_000;
+        let cancel = AtomicBool::new(false);
+        let mut counter = Counter::open(&folder.path().join("usage.sqlite3")).unwrap();
+        let roots = [root];
+        counter
+            .sweep(
+                Sweep {
+                    roots: &roots,
+                    running: HashMap::new(),
+                    now_ms,
+                },
+                &cancel,
+            )
+            .unwrap();
+        while counter.step(now_ms, &cancel).unwrap().is_some() {}
+        // Live turn settlement marks Muse as `counted: true` (matching
+        // `usage::settle`) and passes `None` for `native_history_path`.
+        let turn = Turn {
+            provider: Provider::Muse,
+            session: CHAT,
+            account: "muse:/config/muse",
+            directory: Path::new("/shop"),
+            model: "muse-spark-1.2",
+            counted: true,
+            since: Some(Live {
+                at_ms: BEGAN - SETTLING_MS,
+                ..Live::default()
+            }),
+            now: Live {
+                cost: None,
+                input: 2_000,
+                output: 300,
+                at_ms: BEGAN + 12_000,
+            },
+        };
+        counter.settle(&turn, None, &roots, &cancel).unwrap();
+        let recorded = counter
+            .store()
+            .read(BEGAN - 60 * 60_000, now_ms + 60 * 60_000)
+            .unwrap();
+        assert_eq!(recorded.rows.len(), 1);
+        assert_eq!(recorded.rows[0].tokens.input, 1_500);
+        assert_eq!(recorded.rows[0].tokens.cached, 500);
+        assert_eq!(recorded.rows[0].tokens.output, 300);
+    }
+
+    #[test]
+    fn untitled_top_conversations_are_enriched_from_transcript_opening_prompt() {
+        const CHAT: &str = "22222222-2222-4222-8222-222222222222";
+        let folder = tempfile::tempdir().unwrap();
+        let root_dir = folder.path().canonicalize().unwrap();
+        let root = Root {
+            provider: Provider::Claude,
+            account: "claude:a".into(),
+            path: root_dir.join("claude"),
+        };
+        let path = root.path.join(format!("projects/-shop/{CHAT}.jsonl"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user = serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-12-01T10:00:00.000Z",
+            "sessionId": CHAT,
+            "cwd": "/shop",
+            "message": {
+                "role": "user",
+                "content": "Investigate checkout tax rounding mismatch"
+            }
+        });
+        let assistant = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-01T10:00:10.000Z",
+            "sessionId": CHAT,
+            "cwd": "/shop",
+            "message": {
+                "id": "one",
+                "model": "claude-opus-5-6",
+                "usage": {"input_tokens": 100, "output_tokens": 50}
+            }
+        });
+        std::fs::write(&path, format!("{user}\n{assistant}\n")).unwrap();
+
+        let now_ms = BEGAN + 20 * 60_000;
+        let cancel = AtomicBool::new(false);
+        let store_path = folder.path().join("usage.sqlite3");
+        let mut counter = Counter::open(&store_path).unwrap();
+        let roots = [root];
+        counter
+            .sweep(
+                Sweep {
+                    roots: &roots,
+                    running: HashMap::new(),
+                    now_ms,
+                },
+                &cancel,
+            )
+            .unwrap();
+        while counter.step(now_ms, &cancel).unwrap().is_some() {}
+
+        let store = counts::store::Store::open_to_read(&store_path)
+            .unwrap()
+            .unwrap();
+        let mut conversations = vec![
+            crate::usage::Conversation {
+                provider: Provider::Claude,
+                session: CHAT.into(),
+                title: None,
+                hosted: false,
+                project: "shop".into(),
+                worktree: None,
+                models: vec!["claude-opus-5-6".into()],
+                from_ms: BEGAN,
+                until_ms: now_ms,
+                figures: crate::usage::Figures::default(),
+            },
+            crate::usage::Conversation {
+                provider: Provider::Claude,
+                session: "already-titled".into(),
+                title: Some("Existing pane title".into()),
+                hosted: true,
+                project: "shop".into(),
+                worktree: None,
+                models: vec!["claude-opus-5-6".into()],
+                from_ms: BEGAN,
+                until_ms: now_ms,
+                figures: crate::usage::Figures::default(),
+            },
+        ];
+        fill_untitled_conversations_with(&store, &[], &mut conversations);
+        assert_eq!(
+            conversations[0].title.as_deref(),
+            Some("Investigate checkout tax rounding mismatch")
+        );
+        assert_eq!(
+            conversations[1].title.as_deref(),
+            Some("Existing pane title")
+        );
+
+        // When a resume catalog already holds a cached title for the path,
+        // fallback_titles resolves it directly from SQLite without reading the file.
+        let catalog_path = root_dir.join("resume-catalog");
+        let account = Account {
+            provider: Provider::Claude,
+            home: crate::account::AccountHome::Linked {
+                key: uuid::Uuid::new_v4(),
+                path: root_dir.join("claude"),
+            },
+        };
+        let seed = crate::chat::fresh_session(
+            Provider::Claude,
+            TerminalId::new(),
+            PathBuf::from("/shop"),
+            &account,
+        )
+        .unwrap();
+        let (mut listing, _) = cagents_conversation_history::Listing::open(
+            vec![seed.launch],
+            Default::default(),
+            Some(catalog_path.clone()),
+            &[],
+            &cancel,
+        );
+        let page = listing.read(0, 16, None, &cancel);
+        assert_eq!(page.conversations.len(), 1);
+        // Remove the raw transcript so the title can ONLY come from the SQLite catalog.
+        std::fs::remove_file(&path).unwrap();
+        conversations[0].title = None;
+        fill_untitled_conversations_with(&store, &[catalog_path], &mut conversations);
+        assert_eq!(
+            conversations[0].title.as_deref(),
+            Some("Investigate checkout tax rounding mismatch")
+        );
     }
 }

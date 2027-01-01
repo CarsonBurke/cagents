@@ -382,23 +382,38 @@ impl Cagents {
     /// or worktree, within [`NAVIGATION_SAVE_DELAY`], together with whatever
     /// else changes by then.
     pub(super) fn save_navigation_soon(&mut self) -> Task<Message> {
-        self.defer_save(DeferredSave::Views)
+        self.defer_save(DeferredSave::Views, false)
+    }
+
+    /// Saves a change of navigation that also carries user-authored state
+    /// (such as typing into a default placeholder chat) with power-loss
+    /// durability.
+    pub(super) fn save_durable_navigation_soon(&mut self) -> Task<Message> {
+        self.defer_save(DeferredSave::Views, true)
     }
 
     /// Saves a change no shared view reads within [`NAVIGATION_SAVE_DELAY`],
     /// as [`Self::save_navigation_soon`] does, but without projecting views
     /// unless navigation joins it before then.
     pub(super) fn save_snapshot_soon(&mut self) -> Task<Message> {
-        self.defer_save(DeferredSave::Snapshot)
+        self.defer_save(DeferredSave::Snapshot, false)
     }
 
-    pub(super) fn defer_save(&mut self, save: DeferredSave) -> Task<Message> {
+    /// As [`Self::save_snapshot_soon`], marking the deferred save as carrying
+    /// user-authored state that must be flushed for power-loss durability.
+    pub(super) fn save_durable_snapshot_soon(&mut self) -> Task<Message> {
+        self.defer_save(DeferredSave::Snapshot, true)
+    }
+
+    pub(super) fn defer_save(&mut self, save: DeferredSave, durable: bool) -> Task<Message> {
         if let Some(pending) = &mut self.navigation_save {
             // The burst's timer is already armed, and now saves both.
             *pending = (*pending).max(save);
+            self.navigation_save_durable |= durable;
             return Task::none();
         }
         self.navigation_save = Some(save);
+        self.navigation_save_durable = durable;
         self.navigation_save_generation = self.navigation_save_generation.wrapping_add(1);
         let generation = self.navigation_save_generation;
         cosmic::task::future(async move {
@@ -1429,7 +1444,17 @@ impl Cagents {
             }
             BrowserEvent::Unreached { reason } => {
                 // Its pane says why; nothing the person had running stopped,
-                // so a notice would add nothing.
+                // so a notice would add nothing — unless the helper is from a
+                // different version, where reopening the window resolves it.
+                if reason == crate::browser::HOST_VERSION_MISMATCH {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "The browser is from a different version of cagents.",
+                        )
+                        .with_key(NoticeKey::WindowVersionMismatch),
+                    );
+                }
                 let failure = terminal_failure::Failure::Browser(reason.clone());
                 self.fail_runtime_with(id, reason, failure);
                 durable_changed = true;

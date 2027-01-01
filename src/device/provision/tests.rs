@@ -1,4 +1,6 @@
 use super::*;
+use crate::terminal_ipc::OLDEST_PROTOCOL;
+use crate::test_fixture::write_script;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 struct Fake {
@@ -133,10 +135,7 @@ fn macos_shell_follows_installer_links_without_gnu_readlink() {
     let shim = home.path().join(".local/bin");
     fs::create_dir_all(cli.parent().unwrap()).unwrap();
     fs::create_dir_all(&shim).unwrap();
-    let script = |path: &Path, contents: &str| {
-        fs::write(path, contents).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-    };
+    let script = |path: &Path, contents: &str| write_script(path, contents).unwrap();
     script(
         &shim.join("uname"),
         r#"#!/bin/sh
@@ -281,6 +280,13 @@ fn a_compatible_device_is_left_alone() {
     let mut stopped = remote;
     stopped.protocol = Some(PROTOCOL_VERSION);
     assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
+    stopped.protocol = Some(OLDEST_PROTOCOL);
+    assert_eq!(action(&stopped, &Daemon::Stopped), Action::Nothing);
+    stopped.protocol = Some(333);
+    assert!(matches!(
+        action(&stopped, &Daemon::Stopped),
+        Action::Install { .. }
+    ));
     stopped.protocol = Some(OLDEST_PROTOCOL - 1);
     assert!(matches!(
         action(&stopped, &Daemon::Stopped),
@@ -475,12 +481,11 @@ fn the_device_shell_reports_its_installation() {
     )
     .unwrap();
     let cli = prefix.join("versions/0.2.4+local.old/bin/cagents");
-    fs::write(
+    write_script(
         &cli,
-        format!("#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo {PROTOCOL_VERSION}\n"),
+        &format!("#!/bin/sh\n[ \"$*\" = 'daemon protocol-version' ] && echo {PROTOCOL_VERSION}\n"),
     )
     .unwrap();
-    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
     let bin = home.path().join(".local/bin");
     fs::create_dir_all(&bin).unwrap();
     symlink(prefix.join("current/bin/cagents"), bin.join("cagents")).unwrap();

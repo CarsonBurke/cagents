@@ -1056,6 +1056,28 @@ impl Workspace {
         self.camera
     }
 
+    /// Where the strip is once nothing moves any more: what to keep of its
+    /// position for [`Self::rest_at`]. [`Camera::offset`] is where this frame
+    /// draws it, which during a slide is a place it only passes.
+    pub fn resting_offset(&self) -> f32 {
+        // While panes close, the strip is longer than it is going to be.
+        self.camera
+            .target()
+            .min(self.geometry.max_offset(self.viewport_width))
+    }
+
+    /// Puts the strip to rest at `offset`, or as near as its panes reach, with
+    /// every pane where it belongs: whatever was sliding is there at once.
+    pub fn rest_at(&mut self, offset: f32) -> ViewportUpdate {
+        let before = self.camera.offset();
+        self.scroll_sync = None;
+        self.layout_transition = None;
+        self.visibility_bands = None;
+        self.camera
+            .jump_to(offset.min(self.geometry.max_offset(self.viewport_width)));
+        self.refresh_visibility((self.camera.offset() - before).abs() > f32::EPSILON)
+    }
+
     pub fn is_animating(&self) -> bool {
         self.camera.is_animating() || self.layout_transition.is_some()
     }

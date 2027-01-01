@@ -26,18 +26,28 @@
 //! still hosts ([`chat::Intent::RestoreExisting`]): its attempts go over the
 //! bridge that never starts the device's daemon, and never start a provider.
 //!
-//! A pane can also be refused the first time it attaches, because the daemon
-//! names the chat to every window while it is still bringing it up. Such a
-//! pane is followed as if it had lost its connection, but its attempts only
-//! attach: whoever is starting the agent is the one to start it.
+//! A pane can also be refused the first time it attaches, as in a window that
+//! opens while the daemon still takes its chats over from the one before, or
+//! brings one up. Such a pane is followed as if it had lost its connection,
+//! but its attempts only attach once a daemon has answered for it: whoever is
+//! starting the agent is the one to start it. The same goes for an agent that
+//! runs apart from the daemon, which had ended if the next daemon doesn't have
+//! it. A message the reader sends meanwhile asks for the agent, so the attempt
+//! made for it may start one.
+//!
+//! An attempt that can start nothing is worth making for as long as the
+//! daemon may have the chat, so once its delays are spent it goes on, once a
+//! minute on screen and less often off it. It ends when the daemon says that
+//! it doesn't run the chat, or refuses it for good.
 //!
 //! An outage is not the conversation's failure. An attempt that can start
 //! nothing and found no daemon to ask, as across a night the window's
 //! computer slept or its device was gone, gives nothing up: once its delays
 //! are spent it keeps asking once a minute, and its pane waits under the
 //! window's banner rather than offering a button. One that may start the
-//! daemon stops after its delays, since a daemon that cannot start would be
-//! started again and again. Either is asked again at once when the daemon
+//! daemon stops after its delays, and all of the window's chats share one start
+//! of it: a daemon that cannot start would otherwise be started again and again
+//! ([`crate::terminal::connect_ready_daemon_for_restore_at`]). Either is asked again at once when the daemon
 //! answers again or the computer wakes. A conversation the daemon answers
 //! for, even to say it no longer hosts it, ends its attempts as before.
 //!
@@ -64,6 +74,15 @@ const DELAYS: [Duration; 5] = [
 /// the delays are spent. Asking costs a connection, and the daemon answering
 /// again or the computer waking asks at once.
 const WHILE_AWAY: Duration = Duration::from_secs(60);
+/// How long an attempt that can start nothing waits once the delays are
+/// spent, while the daemon answers and refuses it: on screen, and off it. A
+/// conversation that comes on screen is asked for at once.
+const WHILE_REFUSED: Duration = Duration::from_secs(60);
+const WHILE_REFUSED_HIDDEN: Duration = Duration::from_secs(5 * 60);
+/// How many of those attempts it makes, each on screen after twice the wait
+/// of the one before. What still refuses it half an hour on seldom passes by
+/// itself, so it is then asked for only when something changes.
+const REFUSED_ATTEMPTS: usize = 5;
 /// How many conversations attach at once. A restarted daemon may start a
 /// provider for each, and a window can hold many more than it shows. The ones
 /// in view go even when others hold every place.
@@ -91,6 +110,9 @@ enum Step {
     Attaching(Target),
     /// Back since this instant.
     Held(Instant),
+    /// The daemon went on refusing it. It is asked for again once it comes on
+    /// screen, the daemon answers again, or its pane's Retry is pressed.
+    Settled,
     /// Left to its pane's Reconnect. `again`: nothing said another attempt
     /// could not work, so a daemon that comes back is worth asking again.
     GaveUp { again: bool },
@@ -107,9 +129,12 @@ struct Lost {
     /// Its attempts only attach to what the daemon still hosts, so asking
     /// again costs a connection and can start nothing.
     attach_only: bool,
-    /// The daemon refused it because it was still bringing the chat up, so
-    /// these attempts wait for that and start nothing themselves.
+    /// The daemon refused to let the window in to a chat it never had, as it
+    /// does while it still brings the chat up, so these wait for that and
+    /// start nothing themselves.
     coming_up: bool,
+    /// Its next attempt is put off because it isn't on screen.
+    put_off_hidden: bool,
     /// Its last attempt could not reach the daemon at all: what it waits on
     /// is the outage, not anything of its own.
     away: bool,
@@ -120,6 +145,9 @@ struct Lost {
     /// refusing the chat, so the daemon becoming responsive again is worth
     /// asking once more.
     gave_up_unresponsive: bool,
+    /// The attempt that is out only asked to join, found no agent, and has a
+    /// message of the reader's waiting for one, so the next restores the chat.
+    restores_next: bool,
     /// Its pane has said that the connection is lost.
     told: bool,
     /// The automatic reconnect whose `Ready(Ok)` arrived while the pane was
@@ -141,6 +169,16 @@ impl Lost {
             && !(self.attempts == DELAYS.len() && matches!(self.step, Step::Attaching(_)))
     }
 
+    /// When it is asked for once something other than its timer asks, if that
+    /// can do anything.
+    fn asked_now(&self, now: Instant) -> Option<Instant> {
+        match self.step {
+            Step::Waiting(due) => Some(due.min(now)),
+            Step::Settled => Some(now),
+            Step::Attaching(_) | Step::Held(_) | Step::GaveUp { .. } => None,
+        }
+    }
+
     fn is_held_quiet(&self) -> bool {
         self.held_quiet
             .is_some_and(|target| self.step == Step::Attaching(target))
@@ -157,10 +195,13 @@ pub(super) enum Rejoin {
     /// On its way back: the pane shows what it last knew and says nothing of
     /// it.
     Quiet,
-    /// On its way back, but its quick attempts are spent and it asks once a
-    /// minute, without a banner to say why. The reader may make its next
+    /// On its way back, but its quick attempts are spent and it asks less
+    /// and less often, without a banner to say why. The reader may make its next
     /// attempt now.
     Lingering,
+    /// Refused for so long that nothing asks for it by itself any more. Its
+    /// pane says so, and the reader may ask again.
+    Settled,
     /// On its way back once the daemon or the device answers again, which the
     /// window's banner says is out of reach. The pane only says it waits.
     OutOfReach,
@@ -173,6 +214,18 @@ impl Rejoin {
     /// Whether the window is still bringing the conversation back.
     pub(super) fn follows(self) -> bool {
         matches!(self, Self::Quiet | Self::Lingering | Self::OutOfReach)
+    }
+
+    /// Whether the pane says that the conversation isn't connected, and its
+    /// controls can connect it now.
+    pub(super) fn is_for_the_reader(self) -> bool {
+        matches!(self, Self::Left | Self::Lingering | Self::Settled)
+    }
+
+    /// Whether the daemon refused the quick attempts, and may have the
+    /// conversation all the same.
+    pub(super) fn is_refused(self) -> bool {
+        matches!(self, Self::Lingering | Self::Settled)
     }
 }
 
@@ -203,7 +256,7 @@ impl Runtime {
     /// daemon. Raw transport words such as "Daemon disconnected" would only
     /// repeat the card in the transcript, and say less.
     fn rejoin_speaks_for_error(&self) -> bool {
-        self.disconnected && !matches!(self.rejoin, Rejoin::Left | Rejoin::Lingering)
+        self.disconnected && !self.rejoin.is_for_the_reader()
     }
 
     /// Whether the conversation has an error its transcript leaves to the
@@ -243,7 +296,10 @@ impl Reattach {
         self.chats.values().any(|lost| {
             matches!(
                 lost.step,
-                Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { again: true }
+                Step::Waiting(_)
+                    | Step::Attaching(_)
+                    | Step::Settled
+                    | Step::GaveUp { again: true }
             )
         })
     }
@@ -273,16 +329,20 @@ impl Reattach {
         self.chats.get(&card).is_some_and(|lost| {
             matches!(
                 lost.step,
-                Step::Waiting(_) | Step::Attaching(_) | Step::GaveUp { again: true }
+                Step::Waiting(_)
+                    | Step::Attaching(_)
+                    | Step::Settled
+                    | Step::GaveUp { again: true }
             )
         })
     }
 
-    /// Whether `card`'s conversation waits for an attempt still to come.
+    /// Whether `card`'s conversation waits for an attempt still to come, or
+    /// for someone to ask for it.
     pub(super) fn waits(&self, card: CardId) -> bool {
         self.chats
             .get(&card)
-            .is_some_and(|lost| matches!(lost.step, Step::Waiting(_)))
+            .is_some_and(|lost| matches!(lost.step, Step::Waiting(_) | Step::Settled))
     }
 
     #[cfg(test)]
@@ -325,10 +385,17 @@ impl Cagents {
         self.follow_disconnected(card, false, now)
     }
 
-    /// `card` was refused because the daemon is still bringing its chat up,
-    /// which nothing reports the end of.
-    pub(super) fn chat_still_coming_up(&mut self, card: CardId, now: Instant) -> Task<Message> {
-        self.follow_disconnected(card, true, now)
+    /// The window's own first attempt to attach `card` failed for a reason that
+    /// may pass, which nothing reports the end of. Once a daemon has `answered`
+    /// for the chat, asking again only joins it. Until one has, restoring it is
+    /// still to be done.
+    pub(super) fn chat_not_let_in(
+        &mut self,
+        card: CardId,
+        answered: bool,
+        now: Instant,
+    ) -> Task<Message> {
+        self.follow_disconnected(card, answered, now)
     }
 
     fn follow_disconnected(
@@ -347,9 +414,11 @@ impl Cagents {
             waiting_for_workspace: None,
             attach_only: false,
             coming_up: false,
+            put_off_hidden: false,
             away: false,
             stopped: false,
             gave_up_unresponsive: false,
+            restores_next: false,
             told: false,
             held_quiet: None,
             #[cfg(test)]
@@ -362,7 +431,7 @@ impl Cagents {
             // attempt at once, however many went before.
             Step::Attaching(_) => return Task::none(),
             // The attempt to come answers this loss.
-            Step::Waiting(_) | Step::GaveUp { .. } => {}
+            Step::Waiting(_) | Step::Settled | Step::GaveUp { .. } => {}
             Step::Held(since) => {
                 lost.gave_up_unresponsive = false;
                 lost.coming_up = coming_up;
@@ -431,10 +500,11 @@ impl Cagents {
                     if matches!(self.reattach_readiness(card), Readiness::Never(_)) {
                         continue;
                     }
+                    let never_attached = self.card_never_attached(card);
                     if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
                         lost.gave_up_unresponsive = false;
                         lost.attempts = 0;
-                        lost.coming_up = false;
+                        lost.coming_up &= never_attached;
                         lost.step = Step::Waiting(soon);
                         woke = true;
                     }
@@ -623,6 +693,7 @@ impl Cagents {
         ) {
             return Task::none();
         }
+        crate::terminal::allow_restore_start();
         self.reattach_now(card, now)
     }
 
@@ -700,15 +771,24 @@ impl Cagents {
             if !self.chat_ui.reattach.tracks(card) && self.page_awaits_connection(card) {
                 continue;
             }
+            // The window only ever asked to join one that was never connected
+            // here. The daemon answering again is no reason to start its agent.
+            let never_attached = self.card_never_attached(card);
+            let not_running = never_attached
+                && matches!(self.cards.get(&card),
+                    Some(CardRuntime::Chat(runtime))
+                        if runtime.error.as_deref().is_some_and(says_not_running));
             let lost = self.chat_ui.reattach.chats.entry(card).or_insert(Lost {
                 attempts: 0,
                 step: Step::GaveUp { again: true },
                 waiting_for_workspace: None,
                 attach_only: false,
-                coming_up: false,
+                coming_up: not_running,
+                put_off_hidden: false,
                 away: false,
                 stopped: false,
                 gave_up_unresponsive: false,
+                restores_next: false,
                 told: false,
                 held_quiet: None,
                 #[cfg(test)]
@@ -728,10 +808,9 @@ impl Cagents {
                     lost.attempts = 0;
                     lost.step = Step::Waiting(due.min(soon));
                 }
-                Step::GaveUp { again: true } => {
+                Step::Settled | Step::GaveUp { again: true } => {
                     lost.attempts = 0;
-                    // Whatever was bringing it up is long done.
-                    lost.coming_up = false;
+                    lost.coming_up &= never_attached;
                     lost.step = Step::Waiting(soon);
                 }
                 // An attempt that set out before the daemon was back
@@ -763,9 +842,9 @@ impl Cagents {
     /// The reader does not wait for `card`'s next attempt: it is made now.
     pub(super) fn reattach_now(&mut self, card: CardId, now: Instant) -> Task<Message> {
         if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card)
-            && let Step::Waiting(due) = lost.step
+            && let Some(due) = lost.asked_now(now)
         {
-            lost.step = Step::Waiting(due.min(now));
+            lost.step = Step::Waiting(due);
         }
         self.pump_reattach(now)
     }
@@ -818,6 +897,23 @@ impl Cagents {
             None => self.card_service_out_of_reach(card),
             Some(_) => false,
         };
+        let ended = refused.is_some()
+            && !blocked
+            && matches!(self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if runtime.error.as_deref().is_some_and(says_not_running));
+        // The daemon answered for a chat that no connection has brought here,
+        // so from now on this only asks to join it.
+        let joins = refused.is_some() && !unreached && self.card_never_attached(card);
+        let joined_before = matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if self.agent_outlives_daemon(card, &runtime.session));
+        // Where a message can't start the agent, it is given back at once.
+        let waited_for = self.reader_waits_for_agent(card)
+            && matches!(self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore);
+        let mut restores = false;
+        let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
         let Some(lost) = reattach.chats.get_mut(&card) else {
             return Task::none();
@@ -828,7 +924,7 @@ impl Cagents {
                 // Back while the window was on it, whoever's start got
                 // there: its own, the daemon handing the pane its
                 // conversation's new host, or the reader not waiting.
-                Step::Waiting(_) | Step::Attaching(_) => {
+                Step::Waiting(_) | Step::Attaching(_) | Step::Settled => {
                     // Nobody was told that it went.
                     if lost.told {
                         reattach.reconnected.insert(card);
@@ -849,6 +945,8 @@ impl Cagents {
             }
         } else if automatic {
             lost.held_quiet = None;
+            lost.coming_up |= joins;
+            lost.attach_only |= joins;
             // A connection that closed as it was installed reports no
             // refusal, and is as worth another attempt as one that says so.
             let again = !blocked
@@ -871,9 +969,20 @@ impl Cagents {
             lost.gave_up_unresponsive = false;
             let away = lost.away;
             tracing::debug!(%card, ?refused, attempts = lost.attempts, away, "an automatic reconnect failed");
-            if refused == Some(chat::Recovery::UpdateRecovery) {
+            restores = std::mem::take(&mut lost.restores_next);
+            if restores {
+                // Joining found no agent. The reader's message asks for one,
+                // and this wasn't an attempt to start it.
+                lost.attempts = lost.attempts.saturating_sub(1);
+                lost.step = Step::Waiting(now);
+                tracing::debug!(%card, "a message waits for the chat, so it is restored");
+            } else if refused == Some(chat::Recovery::UpdateRecovery) {
                 // The window asks the daemon when its update restore ends,
                 // and reopens this pane then (see `update_recovery`).
+                reattach.chats.remove(&card);
+            } else if ended && !waited_for && (lost.coming_up || joined_before) {
+                // There is nothing to attach to, so it stays the saved chat
+                // that a message goes on with.
                 reattach.chats.remove(&card);
             } else if lost.stopped {
                 // Only starting the daemon brings the chat back, which is the
@@ -886,12 +995,49 @@ impl Cagents {
                 // Nothing of the conversation's failed: the window could not
                 // reach where it is hosted. It waits for that instead.
                 lost.step = Step::Waiting(now + WHILE_AWAY);
+            } else if again && lost.attach_only && !ended {
+                // The daemon may have the chat all the same, and nothing says
+                // when what it refused this for is over.
+                lost.put_off_hidden = hidden;
+                lost.step = while_refused(card, lost.attempts, hidden)
+                    .map_or(Step::Settled, |wait| Step::Waiting(now + wait));
             } else {
                 lost.gave_up_unresponsive = again && unreached;
                 lost.step = Step::GaveUp { again };
             }
         }
-        self.pump_reattach(now)
+        let next = self.pump_reattach(now);
+        if restores && !self.chat_reconnects_quietly(card) {
+            // Its pane says that it is lost already, so what waits goes with
+            // the attempt just made.
+            self.end_wait_for_return(card);
+        }
+        next
+    }
+
+    /// Asks at once for each conversation that has come on screen since its
+    /// next attempt was put off for not being there.
+    pub(in crate::app) fn reattach_shown_chats(&mut self, now: Instant) -> Task<Message> {
+        let mut shown = false;
+        for (card, lost) in &mut self.chat_ui.reattach.chats {
+            if lost.put_off_hidden
+                && self.workspace.visibility(*card) == Some(VisibilityClass::Visible)
+            {
+                lost.put_off_hidden = false;
+                if let Some(due) = lost.asked_now(now) {
+                    lost.step = Step::Waiting(due);
+                    shown = true;
+                }
+            }
+        }
+        if !shown {
+            return Task::none();
+        }
+        // This comes after the update's own projection.
+        let owed = self
+            .shared_projection
+            .owe(crate::app::projection_state::OwedProjection::full());
+        Task::batch([self.pump_reattach(now), owed])
     }
 
     /// Starts the attempts that are due, the conversations on screen first,
@@ -960,6 +1106,20 @@ impl Cagents {
         // to do, and the daemon that answers after it is asked again.
         let mut tasks = Vec::new();
         for (hidden, _, card) in due {
+            // While this window is actively handing over to the replacement
+            // version's program, don't compete with it by opening local
+            // reattach RPCs against the new daemon. If handover is called off,
+            // succession pumps reattach right away.
+            if self.succession.is_replacing()
+                && self
+                    .card_endpoint(card)
+                    .is_ok_and(|endpoint| !endpoint.is_remote())
+            {
+                if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
+                    lost.step = Step::Waiting(now + RECHECK);
+                }
+                continue;
+            }
             let incompatible = self.card_service_incompatible(card);
             let session = match self.reattach_readiness(card) {
                 Readiness::Now(session) if !incompatible => session,
@@ -986,19 +1146,7 @@ impl Cagents {
             if hidden && attaching >= CONCURRENT {
                 continue;
             }
-            let coming_up = self
-                .chat_ui
-                .reattach
-                .chats
-                .get(&card)
-                .is_some_and(|lost| lost.coming_up);
-            let intent = automatic_intent(
-                // A pane whose device isn't connected starts nothing.
-                self.card_endpoint(card)
-                    .map_or(true, |endpoint| endpoint.is_remote()),
-                coming_up || self.chat_runs_as_open_agent(card, &session),
-                crate::instance::window_restore_policy(),
-            );
+            let intent = self.reattach_intent(card, &session);
             let task = self.start_chat(card, *session, intent, None, false);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
@@ -1027,7 +1175,7 @@ impl Cagents {
             };
             match lost.step {
                 Step::Waiting(_) | Step::Attaching(_) => true,
-                Step::GaveUp { .. } => !runtime.connected(),
+                Step::Settled | Step::GaveUp { .. } => !runtime.connected(),
                 Step::Held(since) => now.saturating_duration_since(since) < SETTLED_AFTER,
             }
         });
@@ -1035,6 +1183,78 @@ impl Cagents {
         self.report_reattach();
         tasks.push(self.arm_reattach(now));
         Task::batch(tasks)
+    }
+
+    /// What the next attempt asks for `card`'s conversation, which `session`
+    /// describes. One that a message of the reader's waits for may start its
+    /// agent, as sending does to a chat whose agent isn't there.
+    fn reattach_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+        let coming_up = self
+            .chat_ui
+            .reattach
+            .chats
+            .get(&card)
+            .is_some_and(|lost| lost.coming_up);
+        automatic_intent(
+            // A pane whose device isn't connected starts nothing.
+            self.card_endpoint(card)
+                .map_or(true, |endpoint| endpoint.is_remote()),
+            self.chat_runs_as_open_agent(card, session)
+                || ((coming_up || self.agent_outlives_daemon(card, session))
+                    && !self.reader_waits_for_agent(card)),
+            crate::instance::window_restore_policy(),
+        )
+    }
+
+    /// Whether a message of the reader's, or something else they asked of its
+    /// agent, waits for `card`'s conversation to come back.
+    fn reader_waits_for_agent(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime))
+                if runtime.idle_resume.is_some() || runtime.holds_until_connected())
+    }
+
+    /// Whether the attempt `target` only asked to join a conversation whose
+    /// agent isn't there, as `failure` says, while a message sent meanwhile
+    /// waits for it. The next attempt may then start the agent.
+    pub(super) fn join_becomes_restore(
+        &self,
+        target: Target,
+        failure: &chat::StartFailure,
+    ) -> bool {
+        let card = target.card;
+        self.chat_ui
+            .reattach
+            .chats
+            .get(&card)
+            .is_some_and(|lost| lost.attach_only && lost.step == Step::Attaching(target))
+            && (failure.recovery == chat::Recovery::DaemonLost
+                || says_not_running(&failure.message))
+            && self.reader_waits_for_agent(card)
+            && matches!(self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime))
+                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore)
+    }
+
+    /// The attempt after `attempted` restores its conversation, for what waits
+    /// there. See [`Self::join_becomes_restore`].
+    pub(super) fn restore_for_message(&mut self, attempted: Target) {
+        if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&attempted.card) {
+            lost.restores_next = true;
+        }
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&attempted.card)
+            && let Some((waits_for, _)) = &mut runtime.idle_resume
+            && *waits_for == Some(attempted)
+        {
+            *waits_for = None;
+        }
+    }
+
+    /// Whether `card` was connected here to an agent that runs apart from the
+    /// daemon. A daemon that doesn't have it any more then says that it ended,
+    /// and starting it again is the reader's to ask for.
+    fn agent_outlives_daemon(&self, card: CardId, session: &chat::Session) -> bool {
+        session.native_continuity.is_retained_actor() && !self.card_never_attached(card)
     }
 
     /// Whether `card`'s conversation may be put back without being asked.
@@ -1139,6 +1359,7 @@ impl Cagents {
                         Rejoin::Lingering
                     }
                     Some(_) if pending => Rejoin::Quiet,
+                    Some(lost) if lost.step == Step::Settled => Rejoin::Settled,
                     Some(lost) if runtime.disconnected && lost.stopped => Rejoin::DaemonStopped,
                     _ => Rejoin::Left,
                 };
@@ -1207,7 +1428,11 @@ impl Cagents {
         if reattach
             .chats
             .values()
-            .any(|lost| matches!(lost.step, Step::Waiting(_) | Step::Attaching(_)))
+            // One the daemon goes on refusing has its pane, and may never end.
+            .any(|lost| {
+                matches!(lost.step, Step::Waiting(_) | Step::Attaching(_))
+                    && (lost.away || !lost.attach_only || !lost.spent())
+            })
         {
             return;
         }
@@ -1279,12 +1504,46 @@ fn automatic_intent(
         // over the bridge that never does. An agent the daemon manages runs
         // where its registry says: a provider the window started beside it
         // would not be the agent's, and its pane would stop following it.
-        // Nor may one be started beside a chat the daemon is bringing up.
+        // Nor may one be started unasked beside a chat the daemon is bringing
+        // up, or where the one that ran before has ended.
         chat::Intent::RestoreExisting
     } else {
         // A window that may only attach to what exists keeps to that.
         chat::client::restore_intent(chat::Intent::Restore, policy)
     }
+}
+
+/// Whether the daemon refused an attempt because it doesn't run the chat,
+/// rather than for something that may pass.
+pub(super) fn says_not_running(refusal: &str) -> bool {
+    [
+        "Exact native chat not found",
+        "isn't running this conversation any more",
+        "No authenticated history attachment was available",
+        "No authenticated native holder was available",
+    ]
+    .iter()
+    .any(|said| refusal.contains(said))
+}
+
+/// How long `card` waits after its attempt number `attempts` was refused,
+/// once its delays are spent, or `None` once these are spent too.
+/// Conversations refused together, as by a daemon that restarts, drift apart
+/// instead of asking again all at once.
+fn while_refused(card: CardId, attempts: usize, hidden: bool) -> Option<Duration> {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let made = attempts.saturating_sub(DELAYS.len());
+    if made >= REFUSED_ATTEMPTS {
+        return None;
+    }
+    let mut wait = WHILE_REFUSED * (1 << made);
+    if hidden {
+        wait = wait.max(WHILE_REFUSED_HIDDEN);
+    }
+    let mut hasher = DefaultHasher::new();
+    (card, attempts).hash(&mut hasher);
+    let spread = wait.as_millis() as u64 / 4;
+    Some(wait + Duration::from_millis(hasher.finish() % spread))
 }
 
 /// Where the reader finds what the attempts left for them.
@@ -1298,6 +1557,8 @@ pub(super) mod tests {
     };
     use super::*;
     use crate::daemon_health::State as Health;
+
+    mod daemon;
 
     pub(in crate::app::chat_ui) fn test_app() -> Cagents {
         crate::app::tests::context_inspector_test_app(false)
@@ -2334,15 +2595,34 @@ pub(super) mod tests {
 
     const THREAD: &str = "019c7714-3b77-74d1-9866-e1f484aae2ab";
 
+    /// [`test_app`], with a size, without which no pane is on screen.
+    fn sized_app() -> Cagents {
+        let mut app = test_app();
+        app.workspace.resize_viewport(1_600.0);
+        app
+    }
+
     /// A window's first attempt to attach to a chat, which `message` refuses.
     fn first_attach_refused(app: &mut Cagents, message: &str) -> CardId {
+        first_attach_refused_as(app, message, chat::Recovery::Retry)
+    }
+
+    fn first_attach_refused_as(
+        app: &mut Cagents,
+        message: &str,
+        recovery: chat::Recovery,
+    ) -> CardId {
         let card = live_chat_for_provider(app, Provider::Claude, Some(THREAD));
         let session = chat_runtime(app, card).session.clone();
         app.chat_forget(card);
         app.cards.insert(card, CardRuntime::Loading);
         drop(app.open_chat(card, session, chat::Intent::Restore));
         let target = attempt(app, card).expect("the first attempt");
-        answer_start(app, target, Err(chat::StartFailure::retry(message)));
+        let failure = chat::StartFailure {
+            message: message.into(),
+            recovery,
+        };
+        answer_start(app, target, Err(failure));
         card
     }
 
@@ -2369,28 +2649,442 @@ pub(super) mod tests {
         assert!(!runtime.disconnected && !runtime.rejoin.follows());
     }
 
-    /// Its attempts end as those of any chat do, and none of them may start
-    /// the chat's agent.
+    /// What a client says of a chat its daemon doesn't run.
+    const NOT_RUNNING: &str = "The daemon isn't running this conversation any more, so there was nothing to rejoin, and nothing was started. Its saved conversation is kept; Reconnect continues it.";
+
+    /// What a daemon says of a chat while it takes it over from the one before.
+    const TAKING_OVER: &str =
+        "Native holder adoption is unavailable while another transition is pending";
+
+    fn refuse_as(app: &mut Cagents, card: CardId, message: &str) {
+        let target = attempt(app, card).expect("an attempt is out");
+        answer_start(app, target, Err(chat::StartFailure::retry(message)));
+    }
+
+    /// Window and daemon start together after an update, so any chat's first
+    /// attach can come too early. Each is asked for again until it is let in,
+    /// whatever the refusal was, and nobody touches a pane.
     #[test]
-    fn a_chat_that_never_comes_up_keeps_its_button_and_is_not_started() {
+    fn a_window_opened_during_a_restart_connects_every_chat() {
         let mut app = test_app();
-        let card = first_attach_refused(&mut app, chat::OWNERSHIP_CHANGING);
+        let refusals = [
+            (TAKING_OVER, chat::Recovery::Retry),
+            (chat::OWNERSHIP_CHANGING, chat::Recovery::Retry),
+            (crate::terminal_ipc::DAEMON_BUSY, chat::Recovery::Busy),
+            ("fixture: no answer in time", chat::Recovery::Unresponsive),
+        ];
+        let cards = (0..24)
+            .map(|index| {
+                let (message, recovery) = refusals[index % refusals.len()];
+                first_attach_refused_as(&mut app, message, recovery)
+            })
+            .collect::<Vec<_>>();
+        // The daemon takes longer over some than the quick attempts last.
+        let mut left = cards.iter().map(|card| (*card, 0)).collect::<Vec<_>>();
+        for round in 0.. {
+            assert!(round < 200, "still not back: {left:?}");
+            let due = left
+                .iter()
+                .filter_map(|(card, _)| app.chat_ui.reattach.due(*card))
+                .min();
+            if let Some(due) = due {
+                drop(app.pump_reattach(due));
+            }
+            let mut out = 0;
+            left.retain_mut(|(card, refused)| {
+                let Some(started) = app.chat_ui.attempt(*card) else {
+                    return true;
+                };
+                out += 1;
+                // The first restore of one that no daemon answered is still
+                // to be made.
+                let unanswered = cards.iter().position(|each| each == card).unwrap() % 4 == 3;
+                let intent = if unanswered && *refused == 0 {
+                    chat::Intent::Restore
+                } else {
+                    chat::Intent::RestoreExisting
+                };
+                assert_eq!(started.intent, intent);
+                if *refused < 7 {
+                    *refused += 1;
+                    refuse_as(&mut app, *card, TAKING_OVER);
+                    return true;
+                }
+                reconnect(&mut app, *card);
+                false
+            });
+            assert!(out > 0, "nothing is asked for: {left:?}");
+            if left.is_empty() {
+                break;
+            }
+        }
+        for card in cards {
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.connected() && !runtime.disconnected);
+            assert!(!runtime.rejoin.follows());
+        }
+    }
+
+    /// Nothing says when a refusal is over. Past the quick attempts one on
+    /// screen is asked for after a minute, not at the same moment as the rest,
+    /// and one off it less often, but at once when it is shown.
+    #[test]
+    fn a_chat_that_goes_on_being_refused_is_asked_for_now_and_then() {
+        let mut app = sized_app();
+        let mut cards = Vec::new();
+        let mut waits = HashSet::new();
+        for _ in 0..6 {
+            let card = first_attach_refused(&mut app, TAKING_OVER);
+            cards.push(card);
+            let hidden = app.workspace.visibility(card) != Some(VisibilityClass::Visible);
+            for _ in DELAYS {
+                make_attempt(&mut app, card);
+                refuse_as(&mut app, card, TAKING_OVER);
+            }
+            let least = if hidden {
+                WHILE_REFUSED_HIDDEN
+            } else {
+                WHILE_REFUSED
+            };
+            let due = app.chat_ui.reattach.due(card).expect("another attempt");
+            let wait = due.saturating_duration_since(Instant::now());
+            assert!(least - Duration::from_secs(5) < wait && wait <= least + least / 4);
+            waits.insert(wait.as_millis() / 50);
+            assert_eq!(chat_runtime(&app, card).rejoin, Rejoin::Lingering);
+            assert!(attempt(&app, card).is_none());
+        }
+        assert!(waits.len() > 3, "they ask in step: {waits:?}");
+        assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+        let shown = cards
+            .into_iter()
+            .find(|card| app.workspace.visibility(*card) == Some(VisibilityClass::Visible))
+            .expect("a chat on screen");
+        // As one put off while it was hidden.
+        let lost = app.chat_ui.reattach.chats.get_mut(&shown).unwrap();
+        lost.put_off_hidden = true;
+        drop(app.reattach_shown_chats(Instant::now()));
+        assert!(attempt(&app, shown).is_some(), "asked for once it is shown");
+        refuse_as(&mut app, shown, TAKING_OVER);
+        drop(app.reattach_shown_chats(Instant::now()));
+        assert!(attempt(&app, shown).is_none(), "and not over and over");
+    }
+
+    /// A message sent to a chat that is being asked for goes with whichever
+    /// attempt gets there, once, and comes back if the quick ones don't. It
+    /// never starts an agent beside one that may be running.
+    #[test]
+    fn a_message_sent_while_a_chat_is_asked_for_arrives_once_or_comes_back() {
+        for arrives in [true, false] {
+            let mut app = sized_app();
+            let card = first_attach_refused(&mut app, TAKING_OVER);
+            let target = chat_runtime(&app, card).target;
+            chat_runtime_mut(&mut app, card)
+                .replace_draft(text_editor::Content::with_text("Go on."));
+            for _ in 0..2 {
+                drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+            }
+            assert!(chat_runtime(&app, card).composer.is_empty());
+            for number in 0.. {
+                if attempt(&app, card).is_none() {
+                    if number >= DELAYS.len() {
+                        break;
+                    }
+                    make_attempt(&mut app, card);
+                }
+                let out = app.chat_ui.attempt(card).expect("an attempt is out");
+                // The message waits for the agent, so each may start it.
+                assert_eq!(out.intent, chat::Intent::Restore, "attempt {number}");
+                if arrives && number == 1 {
+                    break;
+                }
+                refuse_as(&mut app, card, TAKING_OVER);
+            }
+            if arrives {
+                reconnect(&mut app, card);
+                let runtime = chat_runtime(&app, card);
+                assert!(runtime.connected());
+                let out = runtime.commands.in_flight().expect("the message is out");
+                assert_eq!(out.sent.as_deref(), Some("Go on."));
+                assert_eq!(runtime.commands.waiting(), 0, "and only once");
+                let mut kept = runtime.followups.iter();
+                assert!(kept.all(|kept| out.followups.contains(&kept.id)));
+                assert_eq!(runtime.composer.text().trim_end(), "");
+            } else {
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.rejoin, Rejoin::Lingering);
+                assert_eq!(runtime.composer.text().trim_end(), "Go on.");
+                assert!(!runtime.send_under_way());
+            }
+        }
+    }
+
+    /// A refusal that never passes isn't asked about for ever. Each wait is
+    /// longer, and then the pane keeps its line and Retry. Showing the chat,
+    /// Retry and the daemon answering again each ask once more.
+    #[test]
+    fn a_chat_refused_for_good_settles_on_its_line_and_retry() {
+        let mut app = sized_app();
+        let card = first_attach_refused(&mut app, TAKING_OVER);
+        assert_eq!(
+            app.workspace.visibility(card),
+            Some(VisibilityClass::Visible)
+        );
         for _ in DELAYS {
             make_attempt(&mut app, card);
-            assert_eq!(
-                app.chat_ui.attempt(card).map(|attempt| attempt.intent),
-                Some(chat::Intent::RestoreExisting)
-            );
-            let target = attempt(&app, card).expect("an attempt is out");
-            let refusal = format!("{} fixture: only attaches", chat::OWNERSHIP_CHANGING);
-            answer_start(&mut app, target, Err(chat::StartFailure::retry(refusal)));
-            assert!(attempt(&app, card).is_none(), "each attempt waits its turn");
+            refuse_as(&mut app, card, TAKING_OVER);
         }
-        assert!(app.chat_ui.reattach.gave_up(card));
-        assert_eq!(
-            chat_runtime(&app, card).stopped(false, false).primary,
-            Some(("Retry", stopped::Press::Retry, true))
-        );
+        let mut waited = Duration::ZERO;
+        for _ in 0..REFUSED_ATTEMPTS {
+            let due = app.chat_ui.reattach.due(card).expect("another attempt");
+            let wait = due.saturating_duration_since(Instant::now());
+            assert!(wait > waited, "{wait:?} after {waited:?}");
+            waited = wait;
+            make_attempt(&mut app, card);
+            refuse_as(&mut app, card, TAKING_OVER);
+        }
+        let settled = |app: &Cagents| {
+            assert_eq!(app.chat_ui.reattach.due(card), None);
+            assert!(attempt(app, card).is_none());
+            assert_eq!(chat_runtime(app, card).rejoin, Rejoin::Settled);
+            let said = visible_text(app, card).join("\n");
+            assert!(said.contains("This chat couldn't be reached."), "{said}");
+            assert!(said.contains("Retry"), "{said}");
+            assert!(!said.contains("once you send"), "{said}");
+            assert!(notices(app).is_empty(), "{:?}", notices(app));
+        };
+        settled(&app);
+        drop(app.pump_reattach(Instant::now() + Duration::from_secs(24 * 60 * 60)));
+        settled(&app);
+
+        // Whatever asks again, it only joins: nobody asked for its agent.
+        let joins = |app: &Cagents, asked: &str| {
+            let out = app.chat_ui.attempt(card).expect(asked);
+            assert_eq!(out.intent, chat::Intent::RestoreExisting, "{asked}");
+        };
+        drop(app.reattach_now(card, Instant::now()));
+        joins(&app, "Retry asks once more");
+        refuse_as(&mut app, card, TAKING_OVER);
+        settled(&app);
+
+        app.chat_ui
+            .reattach
+            .chats
+            .get_mut(&card)
+            .unwrap()
+            .put_off_hidden = true;
+        drop(app.reattach_shown_chats(Instant::now()));
+        joins(&app, "so does showing it");
+        refuse_as(&mut app, card, TAKING_OVER);
+        settled(&app);
+
+        drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+        joins(&app, "and the daemon answering");
+        reconnect(&mut app, card);
+        assert!(chat_runtime(&app, card).connected());
+    }
+
+    /// Only its agent can show what was said to some providers. A window that
+    /// was refused such a chat says that it connects, then offers Retry, and
+    /// never that a message is needed to read it.
+    #[test]
+    fn a_chat_without_a_saved_page_connects_without_a_message() {
+        for provider in [Provider::Antigravity, Provider::Muse, Provider::Omp] {
+            let mut app = sized_app();
+            let card = live_chat_for_provider(&mut app, provider, Some(THREAD));
+            let session = chat_runtime(&app, card).session.clone();
+            app.chat_forget(card);
+            app.cards.insert(card, CardRuntime::Loading);
+            drop(app.open_chat(card, session, chat::Intent::Restore));
+            refuse_as(&mut app, card, TAKING_OVER);
+            let said = visible_text(&app, card).join("\n");
+            assert!(said.contains("Connecting to this chat."), "{said}");
+            assert!(!said.contains("once you send"), "{said}");
+            assert!(!said.contains("Retry"), "{said}");
+
+            for _ in DELAYS {
+                make_attempt(&mut app, card);
+                refuse_as(&mut app, card, TAKING_OVER);
+            }
+            let said = visible_text(&app, card).join("\n");
+            assert!(said.contains("This chat couldn't be reached."), "{said}");
+            assert!(said.contains("Retry"), "{said}");
+            assert!(!said.contains("once you send"), "{said}");
+            assert_eq!(chat_runtime(&app, card).send_refusal(false), None);
+
+            make_attempt(&mut app, card);
+            reconnect(&mut app, card);
+            assert!(chat_runtime(&app, card).connected());
+        }
+    }
+
+    /// The daemon can refuse to let a window join a chat that goes on
+    /// running. The pane says why, offers to ask again before Close, and
+    /// never says that the chat takes no messages. Asking again only joins.
+    #[test]
+    fn a_chat_that_cannot_be_joined_says_why_and_can_be_asked_for_again() {
+        use blocked_recovery::{CLOSE_GUIDANCE, Reopen};
+        const REASON: &str = "fixture: the running chat is described differently.";
+        for (provider, sends) in [
+            (Provider::Antigravity, false),
+            (Provider::Antigravity, true),
+            (Provider::Claude, false),
+            (Provider::Claude, true),
+        ] {
+            let case = format!("{provider:?} sends={sends}");
+            let mut app = sized_app();
+            let card = live_chat_for_provider(&mut app, provider, Some(THREAD));
+            let session = chat_runtime(&app, card).session.clone();
+            app.chat_forget(card);
+            app.cards.insert(card, CardRuntime::Loading);
+            drop(app.open_chat(card, session, chat::Intent::Restore));
+            refuse_as(&mut app, card, TAKING_OVER);
+            make_attempt(&mut app, card);
+            let refuse = |app: &mut Cagents| {
+                let target = attempt(app, card).expect("an attempt is out");
+                let failure = chat::StartFailure {
+                    message: REASON.into(),
+                    recovery: chat::Recovery::Blocked,
+                };
+                answer_start(app, target, Err(failure));
+            };
+            refuse(&mut app);
+            for asked in 0..2 {
+                let runtime = chat_runtime(&app, card);
+                assert_eq!(runtime.start_blocked, Some(Reopen::NotAttached), "{case}");
+                assert_eq!(runtime.send_refusal(false), None, "{case}");
+                let said = visible_text(&app, card);
+                let place = |text: &str| said.iter().position(|said| said == text);
+                let mut refused = stopped::JOIN_REFUSED.to_owned();
+                if sends && asked > 0 {
+                    refused.push_str(" Your message is kept.");
+                }
+                assert!(place(&refused).is_some(), "{case}: {said:?}");
+                assert!(place("Retry").is_some(), "{case}: {said:?}");
+                assert!(place("Details").is_some(), "{case}: {said:?}");
+                let headline = format!("{} didn't connect", provider.label());
+                assert!(place(&headline).is_some(), "{case}: {said:?}");
+                let said = said.join("\n");
+                for absent in [CLOSE_GUIDANCE, "can't take new messages", "once you send"] {
+                    assert!(!said.contains(absent), "{case}: {said}");
+                }
+                let target = chat_runtime(&app, card).target;
+                if sends {
+                    chat_runtime_mut(&mut app, card)
+                        .replace_draft(text_editor::Content::with_text("Go on."));
+                    drop(app.handle_chat_ui(Action::Submit(target, PromptMode::Send)));
+                } else {
+                    drop(app.reopen_stopped(card));
+                }
+                let asked = app.chat_ui.attempt(card).expect("it is asked for again");
+                assert_eq!(asked.intent, chat::Intent::RestoreExisting, "{case}");
+                refuse(&mut app);
+            }
+            drop(app.reopen_stopped(card));
+            reconnect(&mut app, card);
+            let runtime = chat_runtime(&app, card);
+            assert!(
+                runtime.connected() && runtime.start_blocked.is_none(),
+                "{case}"
+            );
+        }
+    }
+
+    /// A chat that the daemon doesn't run has nothing to attach to. It stays
+    /// the saved chat it is, which a message goes on with.
+    #[test]
+    fn a_chat_that_does_not_run_is_not_asked_for_again() {
+        let ended = NOT_RUNNING;
+        assert!(says_not_running(ended));
+        let mut app = test_app();
+        let first = first_attach_refused(&mut app, ended);
+        let later = first_attach_refused(&mut app, TAKING_OVER);
+        make_attempt(&mut app, later);
+        refuse_as(&mut app, later, ended);
+        // Asked to join it by name, the daemon refuses for good.
+        let unknown = first_attach_refused(&mut app, TAKING_OVER);
+        make_attempt(&mut app, unknown);
+        let target = attempt(&app, unknown).expect("an attempt is out");
+        let failure = chat::StartFailure {
+            message: "Exact native chat not found; no replacement process was spawned".into(),
+            recovery: chat::Recovery::Blocked,
+        };
+        answer_start(&mut app, target, Err(failure));
+        assert_eq!(chat_runtime(&app, unknown).start_blocked, None);
+        for card in [first, later, unknown] {
+            assert!(!app.chat_ui.reattach.tracks(card));
+            let runtime = chat_runtime(&app, card);
+            assert!(runtime.disconnected && !runtime.rejoin.follows());
+            assert!(runtime.comes_back_on_send(false));
+        }
+        assert!(notices(&app).is_empty());
+
+        // The daemon answering again starts none of their agents.
+        drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+        for card in [first, later, unknown] {
+            if attempt(&app, card).is_none() {
+                make_attempt(&mut app, card);
+            }
+            let out = app.chat_ui.attempt(card).expect("it is asked about");
+            assert_eq!(out.intent, chat::Intent::RestoreExisting);
+            refuse_as(&mut app, card, ended);
+            assert!(!app.chat_ui.reattach.tracks(card));
+        }
+
+        let refused = first_attach_refused(&mut app, TAKING_OVER);
+        make_attempt(&mut app, refused);
+        refuse(&mut app, refused, chat::Recovery::Blocked);
+        assert!(app.chat_ui.reattach.due(refused).is_none());
+    }
+
+    /// The daemon can drop a chat while its pane has no connection. Joining it
+    /// again would be refused each time, so its pane doesn't offer that.
+    #[test]
+    fn a_chat_dropped_while_its_connection_was_lost_does_not_offer_to_join_it() {
+        let mut app = sized_app();
+        let card = live_chat(&mut app, Some("thread"));
+        lose(&mut app, card, Instant::now());
+        app.chat_ui.reattach.chats.get_mut(&card).unwrap().coming_up = true;
+        make_attempt(&mut app, card);
+        let out = app.chat_ui.attempt(card).expect("an attempt is out");
+        assert_eq!(out.intent, chat::Intent::RestoreExisting);
+        let target = out.target;
+        let failure = chat::StartFailure {
+            message: "Exact native chat not found; no replacement process was spawned".into(),
+            recovery: chat::Recovery::Blocked,
+        };
+        answer_start(&mut app, target, Err(failure));
+        let blocked = chat_runtime(&app, card).start_blocked;
+        assert_eq!(blocked, Some(blocked_recovery::Reopen::Unproven));
+        assert!(blocked.unwrap().offers_fresh());
+    }
+
+    /// A chat the window doesn't follow, as after its reader's own Retry was
+    /// refused, is asked for as at first when the daemon answers again. Once
+    /// the daemon has refused that too, the window only joins.
+    #[test]
+    fn a_chat_refused_once_the_daemon_is_back_is_only_joined_from_then_on() {
+        for ends in [false, true] {
+            let mut app = sized_app();
+            let card = first_attach_refused(&mut app, TAKING_OVER);
+            app.reattach_forget(card);
+            let target = chat_runtime(&app, card).target;
+            app.chat_runtime_mut(target).expect("the chat").error =
+                Some("The daemon could not be reached.".into());
+            drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+            let intent = |app: &Cagents| app.chat_ui.attempt(card).map(|out| out.intent);
+            assert_eq!(intent(&app), Some(chat::Intent::Restore));
+            refuse_as(&mut app, card, if ends { NOT_RUNNING } else { TAKING_OVER });
+            if ends {
+                assert!(!app.chat_ui.reattach.tracks(card));
+                continue;
+            }
+            make_attempt(&mut app, card);
+            assert_eq!(intent(&app), Some(chat::Intent::RestoreExisting));
+            refuse_as(&mut app, card, TAKING_OVER);
+            drop(app.reachable_again(Instant::now(), Instant::now(), |_, _| true));
+            assert_eq!(intent(&app), Some(chat::Intent::RestoreExisting));
+        }
     }
 
     /// A connection already closed as its answer arrives is a failed attempt,
@@ -2410,15 +3104,6 @@ pub(super) mod tests {
         assert_eq!(app.chat_ui.reattach.attempts(card), Some(1));
         let due = app.chat_ui.reattach.due(card).expect("another attempt");
         assert!(before + DELAYS[1] <= due && due <= Instant::now() + DELAYS[1]);
-    }
-
-    /// Any other refusal of a first attach stays the reader's to answer.
-    #[test]
-    fn a_first_attach_refused_for_another_reason_waits_for_the_reader() {
-        let mut app = test_app();
-        let card = first_attach_refused(&mut app, "fixture: nothing hosts this chat");
-        assert!(chat_runtime(&app, card).disconnected);
-        assert!(!app.chat_ui.reattach.tracks(card));
     }
 
     /// Each failure waits longer, and the attempts end: a message then brings
@@ -2662,7 +3347,7 @@ pub(super) mod tests {
         lose(&mut app, card, Instant::now());
         for _ in DELAYS {
             make_attempt(&mut app, card);
-            refuse(&mut app, card, chat::Recovery::Retry);
+            refuse_as(&mut app, card, NOT_RUNNING);
             assert!(!app.chat_ui.reattach.chats[&card].away);
         }
         assert!(app.chat_ui.reattach.gave_up(card));
@@ -3520,14 +4205,14 @@ pub(super) mod tests {
         // nothing hears as a refusal to try again: every attempt stays one,
         // and the pane keeps its conversation and its button.
         for _ in 1..DELAYS.len() {
-            refuse(&mut app, card, chat::Recovery::Retry);
+            refuse_as(&mut app, card, NOT_RUNNING);
             make_attempt(&mut app, card);
             assert_eq!(
                 app.chat_ui.attempt(card).map(|attempt| attempt.intent),
                 Some(chat::Intent::RestoreExisting)
             );
         }
-        refuse(&mut app, card, chat::Recovery::Retry);
+        refuse_as(&mut app, card, NOT_RUNNING);
         assert!(app.chat_ui.reattach.gave_up(card));
         let runtime = chat_runtime(&app, card);
         assert!(!runtime.is_draft());
@@ -5111,6 +5796,7 @@ pub(super) mod tests {
         for recovery in [
             chat::Recovery::Blocked,
             chat::Recovery::Fresh,
+            chat::Recovery::RecheckOwner,
             chat::Recovery::AfterRestart,
             chat::Recovery::Capacity,
             chat::Recovery::Account(None),
@@ -5194,6 +5880,37 @@ pub(super) mod tests {
                 true,
                 Some("This chat isn't ready to stop right now.".into()),
             ))
+        );
+    }
+
+    /// Automatic local reattach pauses while this window is actively handing
+    /// over to another version's program, and resumes immediately if handover
+    /// is called off.
+    #[test]
+    fn automatic_reattach_pauses_during_version_handover_and_resumes_if_kept() {
+        let mut app = test_app();
+        let lost = Instant::now() - DELAYS[0];
+        let due = lost + DELAYS[0];
+        let card = live_chat(&mut app, Some(THREAD));
+        lose(&mut app, card, lost);
+
+        app.succession.set_replacing_for_test(true);
+        drop(app.pump_reattach(due));
+        assert!(
+            attempt(&app, card).is_none(),
+            "local reattach must not race the replacement window during handover"
+        );
+        assert!(
+            app.chat_ui.reattach.waits(card),
+            "disconnected chat stays queued for retry if handover fails"
+        );
+
+        // Once handover is called off, the chat resumes reattaching cleanly.
+        app.succession.set_replacing_for_test(false);
+        drop(app.pump_reattach(due + RECHECK));
+        assert!(
+            attempt(&app, card).is_some(),
+            "reattach resumes once handover ends"
         );
     }
 }

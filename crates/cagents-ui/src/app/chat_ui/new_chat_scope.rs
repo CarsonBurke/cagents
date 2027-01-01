@@ -261,7 +261,9 @@ impl Cagents {
     /// What the row above `runtime`'s composer shows, while it is a new chat
     /// whose project and device can still change.
     pub(super) fn new_chat_scope(&self, runtime: &Runtime) -> Option<NewChatScope> {
-        if !runtime.is_draft()
+        // What a page's message is about says where it works.
+        if self.page_boxes.card(runtime.target.card).is_some()
+            || !runtime.is_draft()
             || runtime.queued.is_some()
             || runtime.closed_elsewhere
             || self.chat_start_pending(runtime.target.card)

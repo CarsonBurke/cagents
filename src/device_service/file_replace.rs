@@ -325,7 +325,10 @@ fn unreplaced(error: crate::control::ControlError) -> Failure {
 }
 
 #[cfg(feature = "ui")]
-const UNEXPECTED: &str = "Unexpected device file reply";
+const UNEXPECTED_LOOK_REPLY: &str = "Couldn't check the file on the other computer because it sent an unreadable reply. Try again, or update cagents there.";
+
+#[cfg(feature = "ui")]
+const UNEXPECTED_REPLACE_REPLY: &str = "Couldn't confirm whether the file was saved on the other computer because it sent an unreadable reply. Check the file there, or update cagents.";
 
 /// Which version of `path` in `root` the selected device holds. It reads the
 /// whole file to say, which `cancel` ends the wait for.
@@ -339,7 +342,10 @@ pub fn request_look(
         super::connect_unless(cancel, super::reader_message).map_err(Failure::Failed)?;
     match request(&mut able(client)?, Request::Look { root, path }, unseen)? {
         Reply::Looked(looked) => Ok(looked),
-        Reply::Replaced(_) => Err(Failure::Failed(UNEXPECTED.into())),
+        Reply::Replaced(_) => {
+            tracing::warn!("unexpected device file reply: received Replaced for Look");
+            Err(Failure::Failed(UNEXPECTED_LOOK_REPLY.into()))
+        }
     }
 }
 
@@ -373,7 +379,8 @@ pub fn request_replace(
         path: path.clone(),
     };
     let Reply::Looked(looked) = request(&mut client()?, look, unseen)? else {
-        return Err(Failure::Failed(UNEXPECTED.into()));
+        tracing::warn!("unexpected device file reply: received Replaced for Look before Replace");
+        return Err(Failure::Failed(UNEXPECTED_LOOK_REPLY.into()));
     };
     if already_saved(&looked, &expected, &sha256) {
         return Ok(Saved {
@@ -410,7 +417,10 @@ pub fn request_replace(
     )?;
     match replaced {
         Reply::Replaced(saved) => Ok(saved),
-        Reply::Looked(_) => Err(Failure::Unanswered(UNEXPECTED.into())),
+        Reply::Looked(_) => {
+            tracing::warn!("unexpected device file reply: received Looked for Replace");
+            Err(Failure::Unanswered(UNEXPECTED_REPLACE_REPLY.into()))
+        }
     }
 }
 

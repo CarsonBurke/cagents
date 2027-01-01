@@ -326,6 +326,68 @@ fn a_codex_failure_is_told_without_the_code_above_its_words() {
     assert_eq!(text, &report);
 }
 
+/// The item gives way to the error on the phone, which knows it by its words.
+#[test]
+fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
+    use cagents::agent::Provider;
+    let said = |provider, words: &str, error: &str| {
+        let mut item = text("failed", words);
+        assert!(chat::failure::mark_provider_error(provider, &mut item));
+        let mut failed = snapshot(vec![item]);
+        failed.error = Some(error.into());
+        let update = Mirror::new(provider, place(), true)
+            .update("s", &failed, true)
+            .unwrap();
+        let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+            panic!("a report")
+        };
+        (update.state.error.unwrap(), body.clone())
+    };
+    for (provider, words, shown) in [
+        (
+            Provider::Codex,
+            "stream disconnected before completion: Request blocked.",
+            "Codex's service refused to answer.",
+        ),
+        (
+            Provider::Codex,
+            "This request has been flagged for possible cybersecurity risk.",
+            "Codex's service refused to answer. This request has been flagged for possible cybersecurity risk.",
+        ),
+        (Provider::Codex, "", "Codex stopped with an error"),
+        (
+            Provider::Codex,
+            "Unhandled frame 0x1f in decoder",
+            "Codex stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Omp,
+            "Unhandled frame 0x1f in decoder",
+            "Oh My Pi stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Claude,
+            "The model declined this one.",
+            "The model declined this one.",
+        ),
+    ] {
+        let both = (shown.to_owned(), shown.to_owned());
+        assert_eq!(said(provider, words, words), both);
+        // What the daemon says of the permission mode stays below it.
+        let notice = chat::failure::MODE_UNTAKEN;
+        let (error, item) = said(provider, words, &format!("{words}\n{notice}"));
+        assert_eq!(error, format!("{shown}\n{notice}"));
+        assert_eq!(item, shown);
+    }
+    // One about something else keeps its own words.
+    let (error, _) = said(
+        Provider::Codex,
+        "Unhandled frame",
+        "Couldn't rename the chat",
+    );
+    assert_eq!(error, "Couldn't rename the chat");
+}
+
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
@@ -1408,6 +1470,52 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
         items: Vec::new(),
     }];
     assert_eq!(catalog(&given, provider).permission_modes, modes);
+    // A reported grant can precede the child list. A change of its holder
+    // alone also changes the explanation shown by the phone.
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    given.subagents.clear();
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Subagents,
+        turn_mode: None,
+        workspace_edits: false,
+    });
+    let changed = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        changed.permission_modes[1].description,
+        "A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = true;
+    given.permission_mode = Some("yolo".into());
+    given.granted_access.as_mut().unwrap().turn_mode = Some("yolo".into());
+    let both = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        both.permission_modes[0].description,
+        "This turn keeps YOLO. A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = false;
+    given.permission_mode = None;
+    given.granted_access = None;
+    let cleared = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(cleared.permission_modes, usual);
+    given.busy = true;
+    given
+        .capabilities
+        .permission_modes
+        .push("workspaceWrite".into());
+    given.next_permission_mode = Some("workspaceWrite".into());
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Turn,
+        turn_mode: Some("readOnly".into()),
+        workspace_edits: true,
+    });
+    assert!(
+        catalog(&given, provider)
+            .permission_modes
+            .iter()
+            .any(|mode| mode
+                .description
+                .contains("Files in this chat’s folder can change now."))
+    );
     mirror.update("s", &held, false).unwrap();
 
     // What a turn that asks is asked about goes by YOLO at once.

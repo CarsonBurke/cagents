@@ -63,6 +63,11 @@ use super::{
 /// What a pane reports when the host process ends under it.
 const HOST_GONE: &str = "The browser host stopped unexpectedly";
 
+/// Reported when the browser host beside this executable speaks another
+/// protocol version.
+pub(crate) const HOST_VERSION_MISMATCH: &str =
+    "The browser is from a different version of cagents. Reopen this window to use it.";
+
 /// What a pane says about a browser that never served it.
 fn could_not_start(why: &str) -> String {
     format!("The browser couldn't start: {}.", why.trim_end_matches('.'))
@@ -2209,10 +2214,7 @@ impl Client {
             } => {
                 if *protocol != wire::PROTOCOL_VERSION {
                     if self.host.as_ref().is_some_and(host::Host::is_ours) {
-                        self.host_gone(
-                            "The browser host is from a different version of cagents. Restart cagents to use it."
-                                .to_owned(),
-                        );
+                        self.host_gone(HOST_VERSION_MISMATCH.to_owned());
                     } else {
                         self.wait_for_other();
                     }

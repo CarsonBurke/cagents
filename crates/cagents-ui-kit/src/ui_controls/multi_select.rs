@@ -920,10 +920,7 @@ fn pill<'a, Message: 'a>(
             .class(cosmic::theme::Container::custom(|theme| {
                 widget::container::Style {
                     // Over the value's own fill as over none, a step above it.
-                    background: Some(iced::Background::Color(design::ink_tint(
-                        theme,
-                        design::SELECTED_TINT,
-                    ))),
+                    background: Some(iced::Background::Color(design::chosen_fill(theme))),
                     border: iced::Border {
                         radius: (PILL_HEIGHT / 2.0).into(),
                         ..Default::default()
@@ -995,9 +992,9 @@ where
             if let Some(kept) = kept {
                 row = row.accessible_description(kept);
             }
-            Element::from(
-                widget::mouse_area(listbox::option_of(row, tick != Tick::Off, index, count))
-                    .on_enter(MultiSelectAction(Act::Point(place, index))),
+            super::pointed(
+                listbox::option_of(row, tick != Tick::Off, index, count),
+                (highlighted != Some(index)).then_some(MultiSelectAction(Act::Point(place, index))),
             )
         }
     };

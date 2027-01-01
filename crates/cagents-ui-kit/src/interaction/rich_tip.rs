@@ -51,6 +51,19 @@ impl<'a> TipBody<'a> {
         }
     }
 
+    /// Whether the tooltip says nothing at all.
+    pub(super) fn is_empty(&self) -> bool {
+        match self {
+            Self::Text(text) => text.is_empty(),
+            Self::Rich(tip) => {
+                tip.title.is_empty()
+                    && tip.shortcut.is_none()
+                    && tip.rows.is_empty()
+                    && tip.notes.is_empty()
+            }
+        }
+    }
+
     /// The tooltip as plain text, one part to a line.
     pub fn plain(&self) -> String {
         match self {

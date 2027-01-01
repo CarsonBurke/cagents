@@ -1,5 +1,6 @@
 use super::*;
 use crate::interaction::{Ends, ListStep};
+use cagents_ui_settings::{KeyListener, Listening, PressedKey, Recording};
 use sidebar::{
     SelectionRow,
     navigation::{Activation, Current},
@@ -13,14 +14,15 @@ mod row;
 
 #[derive(Debug, Default)]
 pub(super) struct State {
-    recording: Option<SettingsField>,
+    /// What the Keyboard settings read the keys pressed next for. They read
+    /// them whatever has the keyboard, as the palette does while it is open.
+    listening: Option<Listening>,
+    /// Why the keys just pressed can't be the shortcut being recorded.
     recording_error: Option<String>,
-    reassign: Option<(SettingsField, String, usize)>,
-    /// The shortcut whose Record button gave up keyboard focus to a pending
-    /// Reassign, and gets it back once that offer goes away.
-    focus_return: Option<SettingsField>,
-    filtering_key: bool,
-    pressed_key_filter: Option<keyboard::Event>,
+    /// The keys just pressed, and which of [`SettingsField::SHORTCUTS`] has
+    /// them, where the shortcut being recorded can take them from it.
+    reassign: Option<(String, usize)>,
+    pressed_key_filter: Option<PressedKey>,
     query: Option<String>,
     selected: Option<EntryIdentity>,
     /// The result that was highlighted in the window's last process, by its
@@ -87,6 +89,7 @@ impl State {
 
     /// Opens the palette's field on `query`, as a new page.
     fn open_page(&mut self, query: String) {
+        self.stop_listening();
         self.refusal = None;
         self.returning = None;
         self.query = Some(query);
@@ -106,7 +109,7 @@ impl State {
         }
     }
 
-    pub(super) fn pressed_key_filter(&self) -> Option<&keyboard::Event> {
+    pub(super) fn pressed_key_filter(&self) -> Option<&PressedKey> {
         self.pressed_key_filter.as_ref()
     }
 
@@ -114,8 +117,35 @@ impl State {
         self.pressed_key_filter = None;
     }
 
+    /// What the Keyboard settings show of the keys being read.
+    pub(super) fn key_listener(&self) -> KeyListener<'_> {
+        KeyListener {
+            listening: self.listening.clone(),
+            refused: self.recording_error.as_deref(),
+            owner: self
+                .reassign
+                .as_ref()
+                .map(|(_, owner)| SettingsField::SHORTCUTS[*owner]),
+        }
+    }
+
+    /// The shortcut being recorded.
+    fn recording(&self) -> Option<&Recording> {
+        match &self.listening {
+            Some(Listening::Shortcut(recording)) => Some(recording),
+            _ => None,
+        }
+    }
+
+    /// Reads no more keys for the Keyboard settings.
+    pub(super) fn stop_listening(&mut self) {
+        self.listening = None;
+        self.recording_error = None;
+        self.reassign = None;
+    }
+
     pub(super) fn is_open(&self) -> bool {
-        self.query.is_some() || self.recording.is_some() || self.filtering_key
+        self.query.is_some()
     }
 
     /// What is typed into the open palette's field, while it has one.
@@ -204,9 +234,17 @@ impl From<&str> for Detail {
 }
 #[derive(Debug, Clone)]
 pub enum Action {
-    Record(SettingsField),
+    /// Makes the keys pressed next a shortcut.
+    Record(Recording),
+    /// Takes the keys just pressed from the shortcut that has them.
     Reassign,
+    /// Lists the shortcuts of the keys pressed next.
     FilterKey,
+    /// Reads no keys, and gives the keyboard back to the control that did.
+    CancelKeys,
+    /// Reads no keys if they still are for this, once a press elsewhere has
+    /// taken the keyboard.
+    LeaveKeys(Listening),
     Open,
     /// Opens on the saved commands, as Ctrl+P and the header's Commands do.
     OpenCommands,
@@ -234,6 +272,8 @@ pub enum Action {
         offset: f32,
         viewport: f32,
     },
+    /// The pointer moved over a result that isn't the highlighted one.
+    Pointed(usize),
     /// Enter pressed in the search field; see [`State::query_entered`].
     QueryEntered,
     Run(MessageBox),
@@ -453,9 +493,7 @@ impl EntryIdentity {
 const KEYBOARD_SETTLES: Duration = Duration::from_millis(150);
 
 const ROW_HEIGHT: f32 = 40.0;
-/// The widths of the palette and of the shortcut recorder it becomes.
 const PALETTE_WIDTH: f32 = 560.0;
-const RECORDER_WIDTH: f32 = 480.0;
 const ROW_SPACING: f32 = space::XXS;
 /// The tallest the results grow before they scroll.
 const RESULTS_HEIGHT: f32 = 360.0;
@@ -472,7 +510,6 @@ const ROWS: crate::interaction::UniformRows = crate::interaction::UniformRows {
 fn results_id() -> widget::Id {
     crate::ui_controls::listbox::option_id("palette.results")
 }
-const REASSIGN_BUTTON: &str = "palette.recording.reassign";
 
 /// Which kind of results `query` asks for, and what it looks for among them.
 /// A palette opened on one kind has its prefix already, so typing that again
@@ -941,20 +978,14 @@ fn command_icon(command: Command) -> crate::ui_controls::Icon {
 }
 
 /// The shared elevated card surface for floating overlays (command palette,
-/// shortcut recorder, command runner, rename dialog, and quick chat).
+/// command runner, rename dialog, and quick chat).
 pub(super) fn overlay_card() -> cosmic::theme::Container<'static> {
     design::elevated()
 }
 
-/// A result row: filled when it is the selection, more faintly under the
-/// pointer, and ringed if it ever holds keyboard focus, as an assistive
-/// technology can give it. Tab keeps to the search field (see
-/// `palette_owns_keyboard`), so the fill is the one current row.
-fn palette_row_style(selected: bool) -> cosmic::theme::Button {
-    // The row Enter takes is filled with the text's ink at a selected
-    // control's strength, and the pointer's row at half that, so in the
-    // light theme too the hovered row never reads as a second selection.
-    sidebar::highlighted_row_style(selected)
+/// Gives the keyboard to the control `id`.
+fn focus_control(id: widget::Id) -> Task<Message> {
+    iced::widget::operation::focus(id).map(cosmic::Action::App)
 }
 
 impl Cagents {
@@ -975,114 +1006,16 @@ impl Cagents {
             return Task::none();
         }
         match action {
-            Action::Record(field) => {
-                self.palette.recording = Some(field);
-                self.palette.reset_mode();
-                self.palette.focus_return = None;
-                self.palette.filtering_key = false;
-                self.palette.query = None;
-                self.palette.command_run = None;
-                self.palette.recording_error = None;
-                self.palette.reassign = None;
-                self.refresh_palette();
+            Action::Record(recording) => self.listen_for_keys(Listening::Shortcut(recording)),
+            Action::FilterKey => self.listen_for_keys(Listening::Filter),
+            Action::CancelKeys => self.cancel_listening(),
+            Action::LeaveKeys(listening) => {
+                if self.palette.listening.as_ref() == Some(&listening) {
+                    self.palette.stop_listening();
+                }
                 Task::none()
             }
-            Action::FilterKey => {
-                self.palette.filtering_key = true;
-                self.palette.reset_mode();
-                self.palette.focus_return = None;
-                self.palette.recording = None;
-                self.palette.query = None;
-                self.palette.command_run = None;
-                self.palette.reassign = None;
-                self.palette.recording_error = None;
-                self.refresh_palette();
-                Task::none()
-            }
-            Action::Reassign => {
-                let Some((field, chord, owner)) = self.palette.reassign.take() else {
-                    return Task::none();
-                };
-                if self.palette.recording != Some(field) {
-                    return Task::none();
-                }
-                let binding = settings::parse_shortcut(&chord).expect("recorded chord");
-                let mut next = self.settings.clone();
-                let drafts = self.settings_ui.draft.shortcut_values();
-                let owner_action = SettingsField::SHORTCUTS[owner]
-                    .shortcut_action()
-                    .expect("shortcut action");
-                let remaining = drafts
-                    .iter()
-                    .find(|(action, _)| *action == owner_action)
-                    .expect("owner draft")
-                    .1;
-                let mut remaining = settings::parse_chords(remaining);
-                remaining.retain(|chord| settings::parse_shortcut(chord).ok() != Some(binding));
-                next.keyboard_shortcuts.set_action(owner, remaining.clone());
-                let index = SettingsField::SHORTCUTS
-                    .iter()
-                    .position(|candidate| *candidate == field)
-                    .expect("shortcut");
-                let action = field.shortcut_action().expect("shortcut action");
-                let mine = drafts
-                    .iter()
-                    .find(|(candidate, _)| *candidate == action)
-                    .expect("edited draft")
-                    .1;
-                let mut mine = settings::parse_chords(mine);
-                if !mine
-                    .iter()
-                    .any(|chord| settings::parse_shortcut(chord).ok() == Some(binding))
-                {
-                    mine.push(chord);
-                }
-                next.keyboard_shortcuts.set_action(index, mine.clone());
-                let attempted = next.clone();
-                match next.validate() {
-                    Ok(next) => {
-                        let previous = std::mem::replace(&mut self.settings, next);
-                        self.settings_ui.draft.set(
-                            SettingsField::SHORTCUTS[owner],
-                            settings::format_chords(&remaining),
-                        );
-                        self.settings_ui
-                            .draft
-                            .set(field, settings::format_chords(&mine));
-                        self.settings_ui.pending.remove(&field);
-                        self.settings_ui
-                            .pending
-                            .remove(&SettingsField::SHORTCUTS[owner]);
-                        self.settings_ui.invalid.remove(&field);
-                        self.settings_ui
-                            .invalid
-                            .remove(&SettingsField::SHORTCUTS[owner]);
-                        self.retry_shortcut_drafts();
-                        self.palette.recording = None;
-                        self.palette.recording_error = None;
-                        let save = self.save_settings_task(false);
-                        self.refresh_settings_feedback();
-                        Task::batch([
-                            save,
-                            self.synchronize_settings(&previous),
-                            self.return_recorder_focus(),
-                        ])
-                    }
-                    Err(_) => {
-                        self.palette.recording_error = if remaining.is_empty()
-                            && settings::shortcut_required(owner)
-                        {
-                            Some(format!(
-                                "{} requires at least one shortcut. Record another shortcut there before reassigning this one.",
-                                SettingsField::SHORTCUTS[owner].label()
-                            ))
-                        } else {
-                            refusal(field, &attempted).or_else(|| refusal(SettingsField::SHORTCUTS[owner], &attempted)).or_else(|| Some("Reassignment could not be saved. Check the other settings.".into()))
-                        };
-                        self.return_recorder_focus()
-                    }
-                }
-            }
+            Action::Reassign => self.reassign_shortcut(),
             Action::Open => {
                 if self.workspace_inputs_blocked() {
                     return Task::none();
@@ -1150,12 +1083,7 @@ impl Cagents {
             }
             Action::Close => {
                 self.set_command_run_aside();
-                self.palette.recording = None;
-                self.palette.focus_return = None;
-                self.palette.filtering_key = false;
                 self.palette.query = None;
-                self.palette.reassign = None;
-                self.palette.recording_error = None;
                 self.palette.reset_mode();
                 self.palette.selected = None;
                 self.palette.command_run = None;
@@ -1164,9 +1092,7 @@ impl Cagents {
                 self.leave_window_overlay()
             }
             Action::Dismiss => {
-                if self.palette_records_keys() {
-                    self.cancel_palette_recording()
-                } else if self.palette.is_open() {
+                if self.palette.is_open() {
                     self.update_palette(Action::Close)
                 } else {
                     Task::none()
@@ -1175,12 +1101,7 @@ impl Cagents {
             Action::KeyboardLeft => {
                 // A saved command's argument being typed stays for the
                 // reader's return, as from copying what to type into it.
-                // Nor does a shortcut being recorded end, as when the chord
-                // was one the desktop answers by taking the keyboard.
-                if !self.palette.is_open()
-                    || self.palette.command_run.is_some()
-                    || self.palette_records_keys()
-                {
+                if !self.palette.is_open() || self.palette.command_run.is_some() {
                     return Task::none();
                 }
                 match self.application_keyboard() {
@@ -1213,6 +1134,11 @@ impl Cagents {
             }
             Action::Scrolled { offset, viewport } => {
                 self.palette.results.reported(offset, viewport);
+                Task::none()
+            }
+            Action::Pointed(index) => {
+                // What a click takes and what Enter takes are one row.
+                self.select_palette_row(index);
                 Task::none()
             }
             Action::Run(MessageBox(message)) => self.run_palette_command(*message),
@@ -1560,9 +1486,9 @@ impl Cagents {
     }
 
     /// Whether the next key press is a shortcut being recorded or a key to
-    /// filter the palette by, rather than anything the shell acts on.
+    /// filter the shortcuts by, rather than anything the shell acts on.
     pub(super) fn palette_records_keys(&self) -> bool {
-        self.palette.recording.is_some() || self.palette.filtering_key
+        self.palette.listening.is_some()
     }
 
     /// Whether the palette answers Tab itself rather than the shell's
@@ -1604,19 +1530,16 @@ impl Cagents {
                 return None;
             }
             if is_escape_press(event) {
-                return Some((self.cancel_palette_recording(), self.palette_projection()));
+                return Some((self.cancel_listening(), self.palette_projection()));
             }
             // A pending Reassign is reached with the keyboard: Tab and
             // Shift+Tab move focus to it rather than being recorded, which
             // would withdraw the offer the user is navigating to. It is the
-            // recorder's only control, so either direction lands on it.
-            if let Some((field, _, _)) = &self.palette.reassign
-                && is_tab_press(event).is_some()
-            {
-                self.palette.focus_return = Some(*field);
+            // only control to reach meanwhile, so either direction lands on
+            // it.
+            if self.palette.reassign.is_some() && is_tab_press(event).is_some() {
                 return Some((
-                    iced::widget::operation::focus(widget::Id::new(REASSIGN_BUTTON))
-                        .map(cosmic::Action::App),
+                    focus_control(cagents_ui_settings::reassign_button()),
                     Projection::Unchanged,
                 ));
             }
@@ -1638,7 +1561,10 @@ impl Cagents {
                     keyboard::Key::Character(value) if value.chars().count() == 1 => {
                         workspace_widget::recordable_shortcut_character(key, *physical_key)
                             .map(|character| character.to_ascii_uppercase().to_string())
-                            .or_else(|| self.palette.filtering_key.then(|| value.to_uppercase()))
+                            .or_else(|| {
+                                (self.palette.listening == Some(Listening::Filter))
+                                    .then(|| value.to_uppercase())
+                            })
                     }
                     keyboard::Key::Named(name) => match name {
                         keyboard::key::Named::ArrowLeft => Some("Left".into()),
@@ -1682,27 +1608,24 @@ impl Cagents {
                     } else {
                         &name
                     });
-                    if self.palette.filtering_key {
-                        self.palette.filtering_key = false;
-                        let task = self.dispatch(Message::SettingsSearchChanged(chord));
-                        // Match the event, rather than one spelling: a shifted
-                        // number key can trigger both digit and symbol chords.
-                        self.palette.pressed_key_filter = Some(event.clone());
-                        return Some((task, Projection::Full));
-                    }
                     return Some((
-                        self.record_shortcut(
-                            self.palette.recording.expect("recording field"),
-                            chord,
-                        ),
+                        match self.palette.recording().cloned() {
+                            Some(recording) => self.record_shortcut(&recording, chord),
+                            None => self.filter_by_key(event.clone(), chord),
+                        },
                         Projection::Full,
                     ));
                 }
                 if matches!(key, keyboard::Key::Character(_)) {
+                    self.palette.reassign = None;
                     self.palette.recording_error = Some(
                         "This key cannot trigger a shortcut. Use the number row for digit bindings."
                             .into(),
                     );
+                    return Some((
+                        focus_control(cagents_ui_settings::key_listener()),
+                        Projection::Full,
+                    ));
                 }
             }
             return Some((Task::none(), Projection::Unchanged));
@@ -1867,14 +1790,43 @@ impl Cagents {
         None
     }
 
-    /// Stops recording a shortcut, or waiting for a key to filter by, and
-    /// gives the keyboard back to the control that started it.
-    fn cancel_palette_recording(&mut self) -> Task<Message> {
-        self.palette.recording = None;
-        self.palette.filtering_key = false;
-        self.palette.reassign = None;
-        self.palette.recording_error = None;
-        self.return_recorder_focus()
+    /// Reads the keys pressed next for the Keyboard settings, whose field for
+    /// them takes the keyboard.
+    fn listen_for_keys(&mut self, listening: Listening) -> Task<Message> {
+        self.palette.stop_listening();
+        self.palette.listening = Some(listening);
+        focus_control(cagents_ui_settings::key_listener())
+    }
+
+    /// Reads no more keys, and gives the keyboard back to the control that
+    /// asked for them. What was recorded before stays.
+    fn cancel_listening(&mut self) -> Task<Message> {
+        let listening = self.palette.listening.take();
+        self.palette.stop_listening();
+        match listening {
+            None => Task::none(),
+            Some(Listening::Filter) => focus_control(cagents_ui_settings::key_filter_button()),
+            Some(Listening::Shortcut(Recording { field, replaces })) => {
+                let place = replaces.and_then(|replaced| {
+                    self.drafted_chords(field)
+                        .iter()
+                        .position(|chord| *chord == replaced)
+                });
+                focus_control(match place {
+                    Some(place) => cagents_ui_settings::shortcut_button(field, place),
+                    None => cagents_ui_settings::add_shortcut_button(field),
+                })
+            }
+        }
+    }
+
+    /// Lists the shortcuts that `event`, which `chord` spells, triggers.
+    fn filter_by_key(&mut self, event: keyboard::Event, chord: String) -> Task<Message> {
+        self.palette.stop_listening();
+        // It looks through every shortcut, so what was looked for before goes.
+        let top = self.dispatch(Message::SelectSettingsCategory(SettingsCategory::Keyboard));
+        self.palette.pressed_key_filter = Some(PressedKey { event, chord });
+        Task::batch([top, focus_control(cagents_ui_settings::key_filter_button())])
     }
 
     /// Palette-local transitions update only `self.palette` (and close any
@@ -1956,33 +1908,36 @@ impl Cagents {
         ) else {
             return Task::none();
         };
-        let selected = self
-            .palette
-            .results()
-            .nth(next)
-            .and_then(|entry| entry.identity.clone());
-        self.palette.returning = None;
-        self.palette.selected = selected;
+        self.select_palette_row(next);
         self.reveal_palette_selection()
     }
 
-    fn record_shortcut(&mut self, field: SettingsField, chord: String) -> Task<Message> {
-        self.palette.reassign = None;
+    /// Highlights the result at `index`, which Enter then takes.
+    fn select_palette_row(&mut self, index: usize) {
+        let selected = self
+            .palette
+            .results()
+            .nth(index)
+            .and_then(|entry| entry.identity.clone());
+        self.palette.returning = None;
+        self.palette.selected = selected;
+    }
+
+    /// The keys of `field` as the settings show them, saved or not.
+    fn drafted_chords(&self, field: SettingsField) -> Vec<String> {
         let action = field.shortcut_action().expect("shortcut field");
-        let value = self
-            .settings_ui
-            .draft
-            .shortcut_values()
-            .into_iter()
-            .find(|(candidate, _)| *candidate == action)
-            .expect("shortcut draft")
-            .1;
-        let mut chords = settings::parse_chords(value);
-        if !chords.iter().any(|existing| {
-            settings::parse_shortcut(existing).ok() == settings::parse_shortcut(&chord).ok()
-        }) {
-            chords.push(chord.clone());
-        }
+        settings::parse_chords(
+            self.settings_ui
+                .draft
+                .shortcut_value(action)
+                .expect("shortcut draft"),
+        )
+    }
+
+    fn record_shortcut(&mut self, recording: &Recording, chord: String) -> Task<Message> {
+        self.palette.reassign = None;
+        let field = recording.field;
+        let (chords, place) = recording.record(self.drafted_chords(field), &chord);
         let value = settings::format_chords(&chords);
         match settings_update(&self.settings, field, &value) {
             SettingsDecision::Invalid(reason) => {
@@ -2001,36 +1956,80 @@ impl Cagents {
                             })
                     && SettingsField::SHORTCUTS[owner] != field
                 {
-                    self.palette.reassign = Some((field, chord, owner));
+                    self.palette.reassign = Some((chord, owner));
                 }
-                if self.palette.reassign.is_some() {
-                    Task::none()
-                } else {
-                    self.return_recorder_focus()
-                }
+                // The offer to reassign the keys pressed before may have had it.
+                focus_control(cagents_ui_settings::key_listener())
             }
             _ => {
-                self.palette.recording = None;
-                self.palette.recording_error = None;
+                self.palette.stop_listening();
                 Task::batch([
                     self.apply_setting_input(field, value),
-                    self.return_recorder_focus(),
+                    focus_control(cagents_ui_settings::shortcut_button(field, place)),
                 ])
             }
         }
     }
 
-    /// Gives keyboard focus back to the Record button that handed it to a
-    /// Reassign offer which is no longer shown, so the user keeps their
-    /// place in the shortcut list.
-    fn return_recorder_focus(&mut self) -> Task<Message> {
-        self.palette
-            .focus_return
-            .take()
-            .map_or_else(Task::none, |field| {
-                iced::widget::operation::focus(settings_ui::record_shortcut_button(field))
-                    .map(cosmic::Action::App)
-            })
+    /// Takes the keys just pressed from the shortcut that has them, for the
+    /// one being recorded.
+    fn reassign_shortcut(&mut self) -> Task<Message> {
+        let (Some((chord, owner)), Some(recording)) = (
+            self.palette.reassign.take(),
+            self.palette.recording().cloned(),
+        ) else {
+            return Task::none();
+        };
+        let field = recording.field;
+        let owner_field = SettingsField::SHORTCUTS[owner];
+        let binding = settings::parse_shortcut(&chord).expect("recorded chord");
+        let mut next = self.settings.clone();
+        let mut remaining = self.drafted_chords(owner_field);
+        remaining.retain(|chord| settings::parse_shortcut(chord).ok() != Some(binding));
+        next.keyboard_shortcuts.set_action(owner, remaining.clone());
+        let index = SettingsField::SHORTCUTS
+            .iter()
+            .position(|candidate| *candidate == field)
+            .expect("shortcut");
+        let (mine, place) = recording.record(self.drafted_chords(field), &chord);
+        next.keyboard_shortcuts.set_action(index, mine.clone());
+        let attempted = next.clone();
+        match next.validate() {
+            Ok(next) => {
+                let previous = std::mem::replace(&mut self.settings, next);
+                for (field, chords) in [(owner_field, &remaining), (field, &mine)] {
+                    self.settings_ui
+                        .draft
+                        .set(field, settings::format_chords(chords));
+                    self.settings_ui.pending.remove(&field);
+                    self.settings_ui.invalid.remove(&field);
+                }
+                self.retry_shortcut_drafts();
+                self.palette.stop_listening();
+                let save = self.save_settings_task(false);
+                self.refresh_settings_feedback();
+                Task::batch([
+                    save,
+                    self.synchronize_settings(&previous),
+                    focus_control(cagents_ui_settings::shortcut_button(field, place)),
+                ])
+            }
+            Err(_) => {
+                self.palette.recording_error = Some(
+                    if remaining.is_empty() && settings::shortcut_required(owner) {
+                        format!(
+                            "{} always needs a shortcut. Give it another one first.",
+                            owner_field.label()
+                        )
+                    } else {
+                        refusal(field, &attempted)
+                            .or_else(|| refusal(owner_field, &attempted))
+                            .unwrap_or_else(|| "Couldn’t save it. Check the other settings.".into())
+                    },
+                );
+                focus_control(cagents_ui_settings::key_listener())
+            }
+        }
     }
 
     fn capture_first_palette_entry(&mut self) {
@@ -2311,9 +2310,7 @@ impl Cagents {
     /// How wide the palette or rename open over the window is drawn.
     #[cfg(target_os = "linux")]
     pub(super) fn window_overlay_width(&self) -> f32 {
-        if self.palette.recording.is_some() || self.palette.filtering_key {
-            RECORDER_WIDTH
-        } else if self.palette.query.is_some() {
+        if self.palette.query.is_some() {
             PALETTE_WIDTH
         } else {
             super::chrome_ui::RENAME_WIDTH
@@ -2331,10 +2328,6 @@ impl Cagents {
             return iced::widget::operation::focus(widget::Id::new("palette.query"))
                 .map(cosmic::Action::App)
                 .chain(self.reveal_palette_selection());
-        }
-        if self.palette.is_open() {
-            // A shortcut being recorded is read from every key, not a field.
-            return Task::none();
         }
         let rename = widget::Id::new(super::chrome_ui::RENAME_INPUT);
         let focus = iced::widget::operation::focus(rename.clone());
@@ -3162,42 +3155,6 @@ impl Cagents {
     }
 
     pub(super) fn palette_surface(&self) -> Option<Element<'_, Message>> {
-        if self.palette.recording.is_some() || self.palette.filtering_key {
-            let mut children: Vec<Element<'_, Message>> = vec![
-                widget::row::with_children(vec![
-                    design::body("Press a shortcut").width(Length::Fill).into(),
-                    crate::interaction::key_hints([(&["Escape"][..], "cancel")]),
-                ])
-                .spacing(space::M)
-                .align_y(Alignment::Center)
-                .into(),
-            ];
-            if let Some(reason) = &self.palette.recording_error {
-                children.push(
-                    design::body(reason)
-                        .class(cosmic::theme::Text::Custom(design::destructive_text))
-                        .into(),
-                );
-            }
-            if let Some((_, _, owner)) = &self.palette.reassign {
-                children.push(
-                    widget::button::text(format!(
-                        "Reassign from {}",
-                        SettingsField::SHORTCUTS[*owner].label()
-                    ))
-                    .id(widget::Id::new(REASSIGN_BUTTON))
-                    .on_press(Message::Palette(Action::Reassign))
-                    .into(),
-                );
-            }
-            return Some(
-                widget::container(widget::column::with_children(children).spacing(space::S))
-                    .class(overlay_card())
-                    .padding(20)
-                    .width(RECORDER_WIDTH)
-                    .into(),
-            );
-        }
         if self.palette.command_run.is_some() {
             return self.command_run_surface();
         }
@@ -3479,7 +3436,7 @@ impl Cagents {
             )
             .id(identity.widget_id())
             .name(label)
-            .class(palette_row_style(is_selected))
+            .class(sidebar::navigation_row_style(is_selected))
             // A row's highlight spans the search field's width, its glyph sits
             // in the column the field's own takes and its label starts on the
             // field's text column, while its shortcut ends the row's inset from
@@ -3501,9 +3458,13 @@ impl Cagents {
             ),
             _ => None,
         };
+        let pointed = crate::ui_controls::pointed(
+            button,
+            (!is_selected).then_some(Message::Palette(Action::Pointed(index))),
+        );
         row::owned(
             identity,
-            crate::ui_controls::listbox::option_of(button, is_selected, index, count),
+            crate::ui_controls::listbox::option_of(pointed, is_selected, index, count),
             edit,
         )
     }

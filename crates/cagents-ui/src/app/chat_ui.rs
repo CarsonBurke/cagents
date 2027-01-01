@@ -164,6 +164,8 @@ mod closed_draft;
 mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
+pub(in crate::app) mod page_box;
+pub(in crate::app) mod selection_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;
@@ -212,8 +214,8 @@ mod kept_draft;
 mod kept_place;
 pub(in crate::app) mod limit_wait;
 use field_value::FieldValue;
-use kept_draft::ConfirmedLoss;
 pub(super) use kept_draft::KeptWork;
+use kept_draft::{ConfirmedLoss, QueueConversation, ReturnedQueueMessages};
 use revised::Revised;
 mod held_choice;
 mod held_first_send;
@@ -292,15 +294,6 @@ pub(super) fn invalidate_copy_intent() {
 
 pub(super) fn prune_pasted_images() {
     clipboard_image::prune_cache();
-}
-
-/// [`Action::MathRendered`] each time the rasterizer has made formulas.
-fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
-    iced::futures::stream::unfold(math::rendered(), |mut receiver| async move {
-        receiver.changed().await.ok()?;
-        receiver.borrow_and_update();
-        Some((action(Action::MathRendered), receiver))
-    })
 }
 
 /// [`Action::EditPreviewsRead`] each time a large patch has been read for
@@ -1309,7 +1302,7 @@ pub(super) struct State {
     returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
     /// The messages of those receipts by ID, since this window opened. Another
     /// receipt of the conversation can hold some of them among others.
-    returned_queue_messages: HashMap<kept_draft::QueueConversation, HashSet<String>>,
+    returned_queue_messages: ReturnedQueueMessages,
     /// An authenticated exit can be delivered before its start installs the runtime.
     completed_queues: HashMap<CardId, PendingCompletedChatQueues>,
     /// The chats whose docked queue the reader folded, so that each action
@@ -1470,7 +1463,7 @@ impl Default for State {
             restored_queues: HashMap::new(),
             pending_queue_checkpoints: HashSet::new(),
             returned_queue_conversations: HashMap::new(),
-            returned_queue_messages: HashMap::new(),
+            returned_queue_messages: ReturnedQueueMessages::default(),
             completed_queues: HashMap::new(),
             folded_queues: HashSet::new(),
             confirmed_losses: HashMap::new(),
@@ -1738,11 +1731,15 @@ impl State {
         }
         self
     }
-    /// Settles what is saved of `card`'s queue against the one its chat ended
-    /// with; see [`SavedQueue::settle`].
-    fn settle_waiting(&mut self, card: CardId, named: impl Fn(&str) -> bool) {
+    /// Only the final queue of the current actor can settle messages it
+    /// doesn't name. An earlier archive says nothing about those.
+    fn settle_waiting(&mut self, card: CardId, current: bool, named: impl Fn(&str) -> bool) {
         if let Some(queue) = self.waiting.get_mut(&card) {
-            queue.settle(named);
+            if current {
+                queue.settle(named);
+            } else {
+                queue.messages.retain(|message| !named(&message.id));
+            }
             if queue.messages.is_empty() {
                 self.waiting.remove(&card);
             }
@@ -1782,30 +1779,11 @@ impl State {
             .chain(&self.retiring)
             .chain(&self.rebinding)
             .map(|target| target.card)
-            .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.can_be_left() {
-                    return None;
-                }
-                let holds = match phase {
-                    Phase::Starting(attempt) => {
-                        !matches!(
-                            attempt.intent,
-                            chat::Intent::Restore
-                                | chat::Intent::RestoreExisting
-                                | chat::Intent::OpenHistory
-                        ) || attempt.recovery.is_some()
-                            || attempt.shared_attachment.is_some()
-                            || attempt.upgrade_committed
-                            || attempt.upgrade_unsaved
-                            || attempt.resume_committed
-                    }
-                    Phase::SavingDraft { .. }
-                    | Phase::SavingHistoryResume(_)
-                    | Phase::Returning { .. }
-                    | Phase::Closing { .. } => true,
-                };
-                holds.then_some(*card)
-            }))
+            .chain(
+                self.phases
+                    .iter()
+                    .filter_map(|(card, phase)| (!phase.can_be_left()).then_some(*card)),
+            )
     }
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
@@ -2553,7 +2531,7 @@ struct Grouping<'c> {
     addresses: &'c std::collections::BTreeMap<String, String>,
     /// The folds the transcript had when the turn under way began.
     settled_folds: &'c HashSet<String>,
-    /// Whether the lead's plan card is pinned over this transcript.
+    /// Whether the inspector shows the conversation's plan.
     plan_pinned: bool,
     /// The steps whose requests wait for an answer.
     asked_steps: asked_steps::AskedSteps,
@@ -2602,7 +2580,7 @@ impl<'c> turn::Presented<'c> for Grouping<'c> {
         // Claude Code's to-do list is the conversation's plan, whether
         // written whole or a task at a time (a subagent's is in that agent's
         // own transcript, not here). Its calls leave the transcript only
-        // while the plan card shows the list, so the turns keep a record of
+        // while the inspector shows the list, so the turns keep a record of
         // a plan put away. A call that failed or was refused changed
         // nothing, so it keeps its row to say so.
         let writes = |name: &str| match self.provider {
@@ -4489,10 +4467,48 @@ struct RestoredWaiting {
     delivery: RecoveredDelivery,
 }
 
+/// A receipt keeps its own conversation even where the draft takes
+/// several together. An unnamed one can't vouch for another actor's IDs.
+struct QueueForDraft<'a> {
+    messages: &'a [chat::QueuedMessage],
+    conversation: Option<QueueConversation>,
+}
+
+impl<'a> QueueForDraft<'a> {
+    fn of(session: &chat::Session, messages: &'a [chat::QueuedMessage]) -> Self {
+        Self {
+            messages,
+            conversation: QueueConversation::of(session),
+        }
+    }
+
+    fn unnamed(messages: &'a [chat::QueuedMessage]) -> Self {
+        Self {
+            messages,
+            conversation: None,
+        }
+    }
+}
+
 impl RestoredWaiting {
-    fn collect<'a>(
-        messages: impl IntoIterator<Item = &'a chat::QueuedMessage>,
+    #[cfg(test)]
+    fn collect(
+        messages: &[chat::QueuedMessage],
         delivery: RecoveredDelivery,
+    ) -> Option<(String, Vec<Attachment>, Self)> {
+        Self::collect_queues(
+            &[QueueForDraft::unnamed(messages)],
+            delivery,
+            &mut Default::default(),
+            |_| true,
+        )
+    }
+
+    fn collect_queues(
+        queues: &[QueueForDraft<'_>],
+        delivery: RecoveredDelivery,
+        returned: &mut ReturnedQueueMessages,
+        mut wanted: impl FnMut(&chat::QueuedMessage) -> bool,
     ) -> Option<(String, Vec<Attachment>, Self)> {
         let mut text = String::new();
         let mut attachments = Vec::new();
@@ -4503,33 +4519,49 @@ impl RestoredWaiting {
             whole: true,
             delivery,
         };
-        for message in messages {
-            if message.cut_text().is_some() {
-                notice.cut.push(message.clone());
-                continue;
-            }
-            let Some(words) = message.persons_text() else {
-                notice.others.push(message.clone());
-                continue;
-            };
-            notice.count += 1;
-            notice.whole &= message.editable;
-            if !message.editable {
-                continue;
-            }
-            let body = words.trim_end();
-            if !body.is_empty() {
-                if !text.is_empty() {
-                    text.push('\n');
+        for queue in queues {
+            let mut ids = returned.for_conversation(queue.conversation.clone());
+            for message in queue.messages.iter().filter(|message| wanted(message)) {
+                if message.cut_text().is_some() {
+                    notice.cut.push(message.clone());
+                    continue;
                 }
-                text.push_str(body);
-            }
-            // A path the provider could not vouch for names no file here.
-            for attachment in &message.attachments {
-                if attachment.reference.is_none() && attachment.path.as_os_str().is_empty() {
-                    notice.whole = false;
-                } else if !attachments.contains(attachment) {
-                    attachments.push(attachment.clone());
+                let Some(words) = message.persons_text() else {
+                    notice.others.push(message.clone());
+                    continue;
+                };
+                let body = words.trim_end();
+                // A preview or a notice about somebody else's message never
+                // entered the draft. Its full text may still turn up later.
+                if message.editable
+                    && let Some(ids) = ids.as_deref_mut()
+                    && (!body.is_empty()
+                        || message.attachments.iter().any(|attachment| {
+                            attachment.reference.is_some()
+                                || !attachment.path.as_os_str().is_empty()
+                        }))
+                    && !ids.insert(message.id.clone())
+                {
+                    continue;
+                }
+                notice.count += 1;
+                notice.whole &= message.editable;
+                if !message.editable {
+                    continue;
+                }
+                if !body.is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(body);
+                }
+                // A path the provider could not vouch for names no file here.
+                for attachment in &message.attachments {
+                    if attachment.reference.is_none() && attachment.path.as_os_str().is_empty() {
+                        notice.whole = false;
+                    } else if !attachments.contains(attachment) {
+                        attachments.push(attachment.clone());
+                    }
                 }
             }
         }
@@ -4794,12 +4826,13 @@ pub(super) struct Runtime {
     /// When a cancel that would also stop background subagents was pressed,
     /// until it is pressed again or lapses.
     pub(super) interrupt_armed: Option<Instant>,
-    /// The turn in which the pinned plan last changed, as the snapshot's
+    /// The turn in which the shown plan last changed, as the snapshot's
     /// `turn_generation` counts turns: only that turn is at work on its step
     /// in hand, and a finished plan is put away once a later turn starts.
     pub(super) plan_turn: u64,
-    /// Whether the reader folded the pinned Plan card to its single-line summary.
-    pub(super) plan_collapsed: bool,
+    /// Whether the inspector lists the plan's finished steps, which fold
+    /// behind their count until asked for and again once another plan comes.
+    pub(super) plan_finished_shown: bool,
     drop_hover: bool,
     file_suggestions: file_suggestions::State,
     pub(super) target: Target,
@@ -5173,6 +5206,8 @@ pub(super) struct Runtime {
     /// new-chat box, rather than where the text names them. The text then
     /// names none.
     pictures_above: bool,
+    /// What the page whose box this draft is offers in it.
+    page_commands: &'static [page_box::Command],
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its

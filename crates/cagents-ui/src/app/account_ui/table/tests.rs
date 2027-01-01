@@ -2,13 +2,17 @@ use super::*;
 
 /// What pressing the button labelled `label` in `login`'s row sends.
 fn pressed_in_row(login: &Login, label: &str) -> Vec<Message> {
+    pressed_in(login_row(login, false), label)
+}
+
+fn pressed_in(row: Element<'_, Message>, label: &str) -> Vec<Message> {
     use iced::advanced::{clipboard, mouse};
     use iced::runtime::{UserInterface, user_interface::Cache};
 
     let mut renderer = crate::app::tests::headless_renderer();
     let mut ui = UserInterface::build(
-        login_row(login),
-        iced::Size::new(1_100.0, 100.0),
+        row,
+        iced::Size::new(1_100.0, 600.0),
         Cache::new(),
         &mut renderer,
     );
@@ -56,13 +60,36 @@ fn codex_login(phase: LoginPhase) -> Login {
     }
 }
 
+/// The room a pane `width` wide leaves its rows.
+fn room(width: f32) -> f32 {
+    (width - 2.0 * crate::ui_controls::page_gutter(width)).min(MAX_WIDTH)
+}
+
 #[test]
 fn a_blocked_login_row_sends_use_code_for_its_own_login() {
     let login = codex_login(LoginPhase::CallbackBlocked);
     assert!(matches!(
-        pressed_in_row(&login, "Use code").as_slice(),
+        pressed_in_row(&login, "Use a code instead").as_slice(),
         [Message::AccountUi(Action::UseCodeForBlockedLogin(key))] if *key == login.key
     ));
+}
+
+/// Only a sign-in that still waits on this computer's browser can go on with
+/// a code instead.
+#[test]
+fn a_waiting_browser_sign_in_offers_a_code() {
+    let login = codex_login(LoginPhase::Waiting);
+    assert!(matches!(
+        pressed_in(login_row(&login, true), "Use a code instead").as_slice(),
+        [Message::AccountUi(Action::UseCodeInstead(key))] if *key == login.key
+    ));
+    let offers = |login: &Login, by_browser| {
+        rendered_texts(login_row(login, by_browser), 1_100.0)
+            .iter()
+            .any(|text| text == "Use a code instead")
+    };
+    assert!(!offers(&login, false), "it has a code already");
+    assert!(!offers(&codex_login(LoginPhase::Verifying), true));
 }
 
 #[test]
@@ -114,7 +141,7 @@ fn a_sign_in_waiting_to_be_asked_again_no_longer_points_at_its_terminal() {
         discard_failures: 0,
         discard_cancelled_code: false,
     };
-    assert!(login_caption(&login).starts_with("Finish signing in in the terminal"));
+    assert!(login_caption(&login).starts_with("Finish in the terminal"));
     // Between asks the phase is `Waiting` again, with the terminal ended.
     login.attempts = 1;
     assert_eq!(login_caption(&login), "Checking which account signed in…");
@@ -148,7 +175,7 @@ fn a_narrowing_list_drops_the_least_useful_columns_then_stacks() {
                 + layout.meters_width()
                 + 3.0 * COLUMN_SPACING;
             assert!(
-                width - 2.0 * GUTTER - fixed >= ACCOUNT_MIN_WIDTH - 0.01,
+                room(width) - fixed >= ACCOUNT_MIN_WIDTH - 0.01,
                 "{width}: {layout:?}"
             );
         }
@@ -309,40 +336,71 @@ fn a_long_name_leaves_a_provider_without_figures_its_remedy() {
     );
 }
 
-/// The form an existing home is typed into holds one at a time, so the menu
-/// offers no other while that one is being added, and says why.
+/// Each agent is one line that signs in, or that installs what is missing,
+/// and the folder waits while another one is being added.
 #[test]
-fn a_home_being_added_leaves_the_menus_other_homes_waiting() {
+fn the_add_menu_is_one_line_for_each_way_to_add() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
-    let size = iced::Size::new(420.0, 900.0);
-    let unavailable = |app: &Cagents| {
-        accessible(add_menu(&app.account_ui, false), size)
-            .into_iter()
-            .filter(|(_, _, enabled)| !enabled)
-            .map(|(label, ..)| label)
-            .collect::<Vec<_>>()
-    };
-    let waiting = |app: &Cagents| {
-        rendered_texts(add_menu(&app.account_ui, false), size.width)
-            .iter()
-            .filter(|text| *text == "Another home is still being added")
-            .count()
-    };
-    let homes = [
-        "Existing Claude home",
-        "Existing Codex home",
-        "Existing Antigravity home",
-    ];
-    for home in homes {
-        assert!(!unavailable(&app).iter().any(|label| label == home));
-    }
-    assert_eq!(waiting(&app), 0);
-
+    let texts = |app: &Cagents| rendered_texts(add_menu(&app.account_ui), ADD_MENU_WIDTH);
+    assert_eq!(
+        texts(&app),
+        ["Claude", "Codex", "Antigravity", "From a folder…"]
+    );
+    app.account_ui.installed.insert(Provider::Codex, false);
+    app.account_ui.installed_provisional = false;
+    assert_eq!(
+        texts(&app),
+        [
+            "Claude",
+            "Codex",
+            "Install",
+            "Antigravity",
+            "From a folder…"
+        ]
+    );
+    assert!(matches!(
+        pressed_in(add_menu(&app.account_ui), "Codex").as_slice(),
+        [Message::AccountUi(Action::Install(Provider::Codex))]
+    ));
+    assert!(matches!(
+        pressed_in(add_menu(&app.account_ui), "Claude").as_slice(),
+        [Message::AccountUi(Action::Add {
+            provider: Provider::Claude,
+            device: false
+        })]
+    ));
     app.account_ui.table.linking = true;
-    for home in homes {
-        assert!(unavailable(&app).iter().any(|label| label == home));
-    }
-    assert_eq!(waiting(&app), homes.len());
+    assert!(texts(&app).contains(&"Another folder is still being added".to_owned()));
+    let waiting: Vec<_> = accessible(add_menu(&app.account_ui), iced::Size::new(420.0, 900.0))
+        .into_iter()
+        .filter(|(_, _, enabled)| !enabled)
+        .map(|(label, ..)| label)
+        .collect();
+    assert!(waiting.iter().any(|label| label == "From a folder…"));
+}
+
+/// The form lists the folders that were found, and asks for the agent only
+/// where one can't tell whose it is.
+#[test]
+fn the_folder_form_asks_for_the_agent_only_when_the_files_do_not_tell() {
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let mut link = Link {
+        found: vec![(Provider::Claude, "/fixture/.claude-work".into())],
+        ..Link::default()
+    };
+    let question = "Which agent is this folder for?".to_owned();
+    let texts = rendered_texts(link_form(&app.account_ui, &link), 700.0);
+    assert!(texts.contains(&"/fixture/.claude-work".to_owned()));
+    assert!(!texts.contains(&question));
+    assert!(matches!(
+        pressed_in(link_form(&app.account_ui, &link), "/fixture/.claude-work").as_slice(),
+        [Message::AccountUi(Action::LinkFound(Provider::Claude, path))]
+            if path == Path::new("/fixture/.claude-work")
+    ));
+    link.ask = true;
+    let texts = rendered_texts(link_form(&app.account_ui, &link), 700.0);
+    assert!(texts.contains(&question));
+    assert!(texts.contains(&"Antigravity".to_owned()));
 }
 
 #[test]
@@ -416,8 +474,8 @@ fn a_provider_warning_tones_only_the_window_it_leads_with() {
     assert_eq!(account.usage_tone(week, 1_000), ChipTone::Current);
 
     // Without a forecast, a non-lead shorter limit does not get a "Running
-    // low" badge or accessible label even at 5% left; it only colours its own
-    // countdown words. A leading window (such as the week when low, or a
+    // low" badge or accessible label even at 5% left; it only has its own
+    // countdown in ordinary ink. A leading window (such as the week when low, or a
     // session-only account) carries "Running low" and its reset beside a glyph.
     let window_meter = |acc: &AccountState, window: &UsageWindow, narrow: bool| {
         meter(
@@ -614,10 +672,7 @@ fn a_heading_titles_only_figures_and_adds_no_account() {
     let texts = |app: &Cagents| {
         let (_, layout) = table_layout(&app.account_ui, width);
         assert!(!layout.stacked);
-        rendered_texts(
-            group(app, Provider::Claude, &layout, None),
-            width - 2.0 * GUTTER,
-        )
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(width))
     };
     app.account_ui.set_session_usage_fixture(&id, Some(0.4));
     let figures = texts(&app);
@@ -1097,7 +1152,7 @@ fn a_sign_in_says_the_steps_it_goes_through() {
             )
         };
         assert_eq!(
-            listener.hears(login_row(&login), Duration::from_millis(millis)),
+            listener.hears(login_row(&login, false), Duration::from_millis(millis)),
             heard,
             "{step}"
         );
@@ -1132,7 +1187,7 @@ fn a_failed_check_keeps_usage_and_explains_it_in_wide_and_narrow_rows() {
             None,
         );
         let mut tree = Tree::new(element.as_widget());
-        let available = width.min(MAX_WIDTH) - 2.0 * GUTTER;
+        let available = room(width);
         let node = element.as_widget_mut().layout(
             &mut tree,
             &renderer,
@@ -1380,10 +1435,7 @@ fn row_texts(app: &Cagents, id: &AccountId, width: f32) -> Vec<String> {
     let state = &app.account_ui;
     let account = state.account(id).unwrap();
     let layout = layout_of(width, &shown_columns(state, &[account.account.provider]));
-    rendered_texts(
-        row(app, account, &layout, None, None, None),
-        width.min(MAX_WIDTH) - 2.0 * GUTTER,
-    )
+    rendered_texts(row(app, account, &layout, None, None, None), room(width))
 }
 
 #[test]
@@ -1397,7 +1449,7 @@ fn the_header_is_a_title_and_a_project_s_account_says_so_in_its_row() {
     );
     let state = &app.account_ui;
     let (_, layout) = table_layout(state, 900.0);
-    let texts = rendered_texts(toolbar(state, &layout, false), 900.0 - 2.0 * GUTTER);
+    let texts = rendered_texts(toolbar(state, &layout), room(900.0));
     assert_eq!(
         texts.first().map(String::as_str),
         Some("Accounts"),
@@ -1421,7 +1473,7 @@ fn the_header_is_a_title_and_a_project_s_account_says_so_in_its_row() {
                 None,
                 None,
             ),
-            900.0 - 2.0 * GUTTER,
+            room(900.0),
         )
     };
     assert!(!row_texts(&app).contains(&"Fixture".to_owned()));
@@ -1647,9 +1699,13 @@ pub(in crate::app) fn linked_home(app: &mut Cagents) -> (AccountId, tempfile::Te
     (Account::linked(Provider::Codex, key, home).id(), directory)
 }
 
-/// The menu of the account asked about forgetting, while one is.
+/// The menu of the account a question is asked about, while one is.
 pub(in crate::app) fn asking_menu(app: &Cagents) -> Option<Element<'_, Message>> {
-    let id = app.account_ui.table.confirm_remove.as_ref()?;
+    let table = &app.account_ui.table;
+    let id = table
+        .confirm_remove
+        .as_ref()
+        .or(table.confirm_shared.as_ref())?;
     Some(menu(app, app.account_ui.account(id)?, None, None))
 }
 
@@ -1752,9 +1808,12 @@ fn one_escape_in_an_account_menu_answers_only_the_innermost_thing() {
     let (account, _home) = linked_home(&mut app);
     drop(app.update(Message::AccountUi(Action::Menu(Some(account.clone())))));
     drop(app.update(Message::AccountUi(Action::Remove(account.clone()))));
-    assert!(app.account_forget_asked());
+    assert!(app.account_menu_asks().is_some());
     escape_through_the_menu(&mut app, &account, Some(forget_cancel_id(&account)));
-    assert!(!app.account_forget_asked(), "the question is withdrawn");
+    assert!(
+        app.account_menu_asks().is_none(),
+        "the question is withdrawn"
+    );
     assert_eq!(
         app.account_ui.table.menu.as_ref(),
         Some(&account),
@@ -2710,7 +2769,7 @@ fn a_chosen_account_running_out_suggests_the_one_with_more_to_spare() {
         .account_ui
         .display_name(app.account_ui.account(&other).unwrap());
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let shown = rendered_texts(group(&app, Provider::Claude, &layout, None), size.width);
     assert!(
         shown.contains(&format!("{name} has more to spare")),
@@ -2754,7 +2813,7 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         app.account_ui
             .display_name(app.account_ui.account(id).unwrap())
     };
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let labels = |app: &Cagents| {
         let (_, layout) = table_layout(&app.account_ui, 1_200.0);
         accessible(group(app, Provider::Claude, &layout, None), size)
@@ -3129,7 +3188,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
             .display_name(app.account_ui.account(id).unwrap())
             .to_owned()
     };
-    let size = iced::Size::new(1_200.0 - 2.0 * GUTTER, 900.0);
+    let size = iced::Size::new(room(1_200.0), 900.0);
     let (_, layout) = table_layout(&app.account_ui, 1_200.0);
     let pressed = press(
         group(&app, provider, &layout, None),
@@ -3256,25 +3315,46 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         now,
         forecast::ChartRange::ThreeDays,
     ));
-    let unavailable = "Usage history isn't available from this device.".to_owned();
+    let toggle = format!("{} usage history", Provider::Claude.label());
     let texts = |app: &Cagents, width: f32| {
         let (_, layout) = table_layout(&app.account_ui, width);
-        rendered_texts(
-            group(app, Provider::Claude, &layout, None),
-            width - 2.0 * GUTTER,
-        )
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(width))
     };
     let account_name = |app: &Cagents| {
         let state = &app.account_ui;
         state.short_name_with_dispute(state.account(&id).unwrap(), false)
     };
-    // With no history to show, it takes no room until asked for.
-    let shown = texts(&app, 1_400.0);
-    assert!(!shown.contains(&unavailable), "{shown:?}");
-    assert!(shown.contains(&account_name(&app)), "{shown:?}");
+    // With no history to show, it takes no room, and its control offers none.
+    for width in [1_400.0, 560.0] {
+        let shown = texts(&app, width);
+        assert!(shown.contains(&account_name(&app)), "{shown:?}");
+        assert!(
+            !shown.iter().any(|text| text.contains("istory")
+                || text.contains("Nothing")
+                || text.contains("No pace yet")
+                || text == "7 days"),
+            "width {width}: {shown:?}"
+        );
+    }
+    app.settings
+        .set_usage_history_shown(Provider::Claude, Some(true));
+    assert!(!app.shows_usage_history(Provider::Claude));
+    let (_, layout) = table_layout(&app.account_ui, 1_400.0);
+    let enabled = accessible(
+        group(&app, Provider::Claude, &layout, None),
+        iced::Size::new(room(1_400.0), 2_000.0),
+    )
+    .into_iter()
+    .find(|(name, _, _)| *name == toggle)
+    .map(|(_, _, enabled)| enabled);
+    assert_eq!(enabled, Some(false));
+    let forecasts = Arc::get_mut(&mut app.account_ui.forecasts).unwrap();
+    for forecast in forecasts.providers.values_mut() {
+        forecast.charts_further_back = true;
+    }
     // The heading's controls, its history toggle among them, all fit in
     // the heading, apart.
-    let size = iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0);
+    let size = iced::Size::new(room(1_400.0), 2_000.0);
     let (_, layout) = table_layout(&app.account_ui, 1_400.0);
     let controls = accessible(group(&app, Provider::Claude, &layout, None), size);
     let bounds = |label: String| {
@@ -3284,7 +3364,7 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
             .map(|(_, bounds, _)| *bounds)
             .unwrap_or_else(|| panic!("a control named {label:?}: {controls:?}"))
     };
-    let history = bounds(format!("{} usage history", Provider::Claude.label()));
+    let history = bounds(toggle);
     let menu = bounds(format!("{} actions", Provider::Claude.label()));
     let account = app.account_ui.account(&id).unwrap();
     let account_actions = bounds(format!(
@@ -3300,22 +3380,6 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         (menu.x + menu.width - (account_actions.x + account_actions.width)).abs() < 1.0,
         "{menu:?} {account_actions:?}"
     );
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    for width in [1_400.0, 560.0] {
-        let shown = texts(&app, width);
-        assert!(shown.contains(&unavailable), "width {width}: {shown:?}");
-        assert!(
-            !shown.iter().any(|text| text.contains("History starts now")
-                || text.contains("No pace yet")
-                || text.contains("too soon to tell")
-                || text.contains("Weekly forecast")),
-            "width {width}: {shown:?}"
-        );
-    }
-    assert_eq!(
-        app.settings.usage_history_shown(Provider::Claude),
-        Some(true)
-    );
     // Folded, the heading stays and its accounts go.
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     let folded = texts(&app, 1_400.0);
@@ -3324,19 +3388,14 @@ fn a_heading_folds_its_accounts_and_shows_their_history() {
         "{folded:?}"
     );
     assert!(!folded.contains(&account_name(&app)), "{folded:?}");
-    assert!(!folded.contains(&unavailable), "{folded:?}");
     drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
     assert!(texts(&app, 1_400.0).contains(&account_name(&app)));
-    // Putting an empty history away is no choice to hide what comes later.
-    drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
-    assert!(!texts(&app, 1_400.0).contains(&unavailable));
-    assert_eq!(app.settings.usage_history_shown(Provider::Claude), None);
 }
 
-/// A summary of several accounts leads with what they have left together. One
-/// account's row already says that, so its summary doesn't.
+/// Several accounts have a figure for what they have left together. One
+/// account's row already says it.
 #[test]
-fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
+fn accounts_have_a_figure_together_only_where_there_are_several() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let now = 1_790_000_000_000;
     app.account_ui.now_ms = now;
@@ -3374,14 +3433,78 @@ fn a_summary_of_one_account_leaves_its_figure_to_the_row() {
             now,
             forecast::ChartRange::ThreeDays,
         ));
-        let summary = pool_summary(&app, Provider::Claude).expect("a measured account");
-        let texts = rendered_texts(summary, 1_000.0);
+        let left = pool_left(&app, Provider::Claude);
         assert_eq!(
-            texts.iter().any(|text| text == "60% left"),
+            left.as_ref().map(|left| left.text.as_str()),
+            leads.then_some("60% left"),
+            "{count}"
+        );
+        // Where cagents picks the account, its row has the figure and says
+        // whose it is.
+        let row = automatic_row(Provider::Claude, true, &layout(1_400.0), left);
+        assert_eq!(
+            accessible(row, iced::Size::new(room(1_400.0), 100.0))
+                .iter()
+                .any(|(name, _, _)| name == "Week: 60% left across all accounts"),
             leads,
-            "{count}: {texts:?}"
+            "{count}"
         );
     }
+}
+
+/// What runs out first is in the accounts' own rows, so a heading says it
+/// only while they are folded away.
+#[test]
+fn only_a_folded_heading_says_what_runs_out_first() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let id = app.account_ui.add_managed_fixture(Provider::Claude, 7105);
+    let now = 1_790_000_000_000;
+    app.account_ui.now_ms = now;
+    let mut snapshot = UsageSnapshot::state(UsageStatus::Ok, "", now);
+    snapshot.windows = vec![UsageWindow {
+        key: "weekly".into(),
+        kind: account::WindowKind::Weekly,
+        label: "Weekly".into(),
+        used: 1.0,
+        resets_at: Some(unix_seconds(now) + 3 * 86_400),
+        span_secs: Some(7 * 86_400),
+        binding: false,
+    }];
+    let account = app.account_ui.account(&id).unwrap().account.clone();
+    let mut forecasts = forecast::compute_from_remote_result(
+        vec![forecast::Input {
+            id: id.clone(),
+            name: "claude".into(),
+            cache_key: None,
+            account,
+            snapshot: Some(snapshot),
+            listed: true,
+            enabled: true,
+            signed_in: true,
+        }],
+        Ok(None),
+        &forecast::Forecasts::default(),
+        now,
+        forecast::ChartRange::ThreeDays,
+    );
+    let forecast = forecasts.providers.get_mut(&Provider::Claude).unwrap();
+    forecast.pool.verdict = cagents_ui_accounts::forecast::PoolVerdict::NextSpent {
+        account: 0,
+        until: None,
+    };
+    app.account_ui.forecasts = Arc::new(forecasts);
+    let spent = format!(
+        "{} is spent",
+        app.account_ui
+            .name(app.account_ui.account(&id).unwrap(), false)
+    );
+    let says = |app: &Cagents| {
+        let (_, layout) = table_layout(&app.account_ui, 1_200.0);
+        rendered_texts(group(app, Provider::Claude, &layout, None), room(1_200.0)).contains(&spent)
+    };
+    assert!(!says(&app));
+    drop(app.update(Message::AccountUi(Action::Collapse(Provider::Claude))));
+    assert!(says(&app));
 }
 
 /// The range picked for the usage charts is the one the app starts with.
@@ -3460,12 +3583,12 @@ fn usage_history_shows_by_default_until_hidden() {
     );
     for forecast in forecasts.providers.values_mut() {
         forecast.chart = None;
-        forecast.latest_reading = Some(unix_seconds(now) as u64 - 5 * 86_400);
+        forecast.charts_further_back = true;
     }
     app.account_ui.forecasts = Arc::new(forecasts);
     let shows = |app: &Cagents, provider| {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
-        let texts = rendered_texts(group(app, provider, &layout, None), 1_400.0 - 2.0 * GUTTER);
+        let texts = rendered_texts(group(app, provider, &layout, None), room(1_400.0));
         // What the chart waits for is said in its place, and nowhere else.
         assert!(
             !texts.iter().any(|text| text.contains("No pace yet")),
@@ -3473,7 +3596,7 @@ fn usage_history_shows_by_default_until_hidden() {
         );
         texts
             .iter()
-            .any(|text| text.contains("Nothing to chart from the last"))
+            .any(|text| text == "Nothing from the last 3 days")
     };
     assert!(shows(&app, Provider::Claude));
     assert!(shows(&app, Provider::Codex));
@@ -3482,7 +3605,7 @@ fn usage_history_shows_by_default_until_hidden() {
         let (_, layout) = table_layout(&app.account_ui, 1_400.0);
         accessible(
             group(app, Provider::Claude, &layout, None),
-            iced::Size::new(1_400.0 - 2.0 * GUTTER, 2_000.0),
+            iced::Size::new(room(1_400.0), 2_000.0),
         )
         .iter()
         .any(|(name, _, _)| *name == format!("{} usage history", Provider::Claude.label()))
@@ -3520,4 +3643,157 @@ fn usage_history_shows_by_default_until_hidden() {
 
     drop(app.update(Message::AccountUi(Action::History(Provider::Claude))));
     assert!(shows(&app, Provider::Claude));
+}
+
+/// A managed Codex account whose own settings differ from the shared ones,
+/// its menu open and the person having asked for the shared ones.
+pub(in crate::app) fn own_settings_kept(app: &mut Cagents) -> (AccountId, Task<Message>) {
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let task = app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: true,
+            differs: true,
+        })),
+    }));
+    (account, task)
+}
+
+#[test]
+fn only_a_codex_account_that_cagents_made_has_its_own_settings_to_choose() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let codex = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let claude = app.account_ui.add_managed_fixture(Provider::Claude, 72);
+    let (linked, _home) = linked_home(&mut app);
+    let offered =
+        |id: &AccountId| own_settings_key(&app.account_ui.account(id).unwrap().account).is_some();
+    assert!(offered(&codex));
+    assert!(!offered(&claude));
+    assert!(!offered(&linked));
+    assert!(!offered(&Account::system(Provider::Codex).id()));
+}
+
+#[test]
+fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let kept = crate::account::home::OwnSettings {
+        own: true,
+        differs: true,
+    };
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(Some(kept)),
+    })));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account.clone(),
+        own: false,
+        result: Ok(Some(kept)),
+    })));
+    assert_eq!(app.account_ui.table.own_settings, None);
+    assert_eq!(app.account_ui.table.confirm_shared, None);
+
+    let (account, _) = own_settings_kept(&mut app);
+    assert_eq!(app.account_ui.table.confirm_shared, Some(account.clone()));
+    drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+        id: account,
+        own: false,
+        result: Ok(Some(crate::account::home::OwnSettings {
+            own: false,
+            differs: false,
+        })),
+    })));
+    assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
+}
+
+/// A row that says its account uses another provider is put right at once,
+/// also where its menu was closed before the answer came.
+#[test]
+fn an_account_back_on_the_shared_settings_is_checked_again() {
+    for menu_open in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+        app.account_ui.table.menu = menu_open.then(|| account.clone());
+        let mut checks_after = |own, now_own| {
+            drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+                id: account.clone(),
+                own,
+                result: Ok(Some(crate::account::home::OwnSettings {
+                    own: now_own,
+                    differs: now_own,
+                })),
+            })));
+            let state = app.account_ui.account(&account).unwrap();
+            state.schedule().in_flight(now_ms())
+        };
+        assert!(!checks_after(true, true));
+        assert!(!checks_after(false, true), "it kept its own");
+        assert!(checks_after(false, false));
+    }
+}
+
+/// A check that may have read the old settings doesn't stand in for the one
+/// owed, which follows it.
+#[test]
+fn the_check_owed_after_going_back_follows_one_that_is_too_recent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let back = |app: &mut Cagents| {
+        drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+            id: account.clone(),
+            own: false,
+            result: Ok(Some(crate::account::home::OwnSettings {
+                own: false,
+                differs: false,
+            })),
+        })));
+    };
+    let schedule = |app: &mut Cagents, checked: Option<u64>| {
+        let state = app.account_ui.account_mut(&account).unwrap();
+        *state.schedule_for_test() = Schedule::default();
+        if let Some(checked) = checked {
+            state.schedule_for_test().start(Trigger::Manual, checked);
+            state.schedule_for_test().succeed(checked);
+        }
+    };
+    let owed = |app: &Cagents| {
+        let state = app.account_ui.account(&account).unwrap();
+        (state.queued, state.schedule().in_flight(now_ms()))
+    };
+
+    schedule(&mut app, Some(now_ms()));
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false));
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false), "too soon");
+    schedule(&mut app, None);
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (None, true));
+
+    // One under way may have read the old settings.
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), true));
+}
+
+#[test]
+fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    app.account_ui.table.menu = Some(account.clone());
+    let offered = |app: &Cagents| {
+        accessible(open_menu(app).unwrap(), iced::Size::new(400.0, 600.0))
+            .iter()
+            .any(|(name, _, _)| name == "Own settings")
+    };
+    assert!(
+        offered(&app),
+        "it has its place while the answer is on its way"
+    );
+    drop(app.update(Message::AccountUi(Action::OwnSettingsRead {
+        id: account.clone(),
+        result: Ok(None),
+    })));
+    assert!(!offered(&app));
 }

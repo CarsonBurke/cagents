@@ -251,7 +251,9 @@ fn install(
         let (spec, initial, store) = projection(host, saved, &session)?;
         let environment = spec.environment.clone();
         let weak = Arc::downgrade(host);
+        let execution_instance = uuid::Uuid::new_v4();
         let handle = Handle::start_owned(
+            &host.services().chat_workers(),
             spec,
             Box::new(StoppedAdapter),
             initial,
@@ -259,7 +261,7 @@ fn install(
             session.clone(),
             environment,
             None,
-            move |update| changed(&weak, id, update),
+            move |update| changed_owned(&weak, id, execution_instance, update),
         )?;
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
         if state.shutting_down() || state.chats.contains_key(&id) || !admission.holds(&state, id) {
@@ -278,7 +280,6 @@ fn install(
             });
         }
         state.upgrade_chats.insert(id, sources);
-        let execution_instance = uuid::Uuid::new_v4();
         let stream = super::presentation::ChatStream::shared(
             handle.clone(),
             execution_instance,
@@ -1254,6 +1255,7 @@ mod flow_tests {
         let mut initial = Step::default();
         let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
         let live_handle = Handle::start_owned(
+            &host.services().chat_workers(),
             spec,
             Box::new(StoppedAdapter),
             initial,

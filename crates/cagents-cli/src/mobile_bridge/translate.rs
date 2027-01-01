@@ -348,6 +348,23 @@ pub fn resumable(snapshot: &chat::Snapshot) -> bool {
         && snapshot.read_only_reason.is_none()
 }
 
+/// A stop can withdraw a steer before the running turn has ended. The
+/// provider tells us whether the messages then wait for the reader.
+fn queue_timing(snapshot: &chat::Snapshot, delivery: chat::QueueDelivery) -> api::QueueTiming {
+    use api::QueueTiming;
+    use chat::QueueDelivery;
+    match delivery {
+        QueueDelivery::WithAgent => QueueTiming::NextStep,
+        _ if snapshot.capabilities.queue_holds && (snapshot.stopping() || !snapshot.busy) => {
+            QueueTiming::Held
+        }
+        _ if snapshot.stopping() => QueueTiming::NextTurn,
+        QueueDelivery::NextStep if snapshot.compacting => QueueTiming::AfterCompaction,
+        QueueDelivery::NextStep => QueueTiming::NextStep,
+        QueueDelivery::NextTurn => QueueTiming::NextTurn,
+    }
+}
+
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     let resumable = resumable(snapshot);
     // Nothing goes on in it, whatever its provider last reported.
@@ -388,6 +405,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                     .map(chat::Attachment::label)
                     .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
+                timing: Some(queue_timing(snapshot, message.delivery)),
             })
             .collect(),
         plan: plan(snapshot),
@@ -447,6 +465,9 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if let Some(blocked) = blocked_text(provider, message) {
+        return Cow::Owned(blocked);
+    }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
@@ -464,6 +485,35 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
     Cow::Owned(format!("{}. {action}", login.summary()))
+}
+
+/// What the phone says of a request the provider's service turned down, as the
+/// desktop does: its words alone read as a lost connection. A reason it gives
+/// follows.
+fn blocked_text(provider: Provider, message: &str) -> Option<String> {
+    chat::failure::Failure::parse(provider, message)
+        .filter(|failure| failure.kind == chat::failure::FailureKind::Blocked)
+        .map(|failure| match failure.reason {
+            Some(reason) => format!("{}. {reason}", failure.summary),
+            None => format!("{}.", failure.summary),
+        })
+}
+
+/// What the phone says of an error a provider reported whose own words don't
+/// say what happened, as the desktop does. The phone has no details to open,
+/// so words nobody here knows follow. Claude Code writes its errors for its
+/// reader.
+fn named_failure(provider: Provider, words: &str) -> Option<String> {
+    blocked_text(provider, words).or_else(|| {
+        (provider != Provider::Claude && chat::failure::Failure::parse(provider, words).is_none())
+            .then(|| {
+                let said = format!("{} stopped with an error", provider.label());
+                match chat::failure::reported_text(words).trim() {
+                    "" => said,
+                    words => format!("{said}: {words}"),
+                }
+            })
+    })
 }
 
 /// A Codex failure in its own words, without the code its adapter may put
@@ -603,12 +653,14 @@ fn mode_until_turn_ends(
 ) -> Option<(&str, Cow<'static, str>)> {
     let next = snapshot.next_permission_mode.as_deref()?;
     let now = snapshot.permission_mode.as_deref();
-    let runs = snapshot.busy || now.is_none() && snapshot.a_subagent_runs();
+    let runs = snapshot.busy || snapshot.waiting_on_subagent_access();
     if !runs || now == Some(next) {
         return None;
     }
-    let keeps = chat::permission_mode::turn_keeps(provider, now, next)?;
+    let keeps =
+        chat::permission_mode::turn_keeps(provider, now, next, snapshot.granted_access.as_ref())?;
     Some(match now {
+        Some(now) if snapshot.granted_access.is_some() => (now, keeps.into()),
         Some(now) => (now, chat::permission_mode::UNTIL_TURN_ENDS.into()),
         None => (next, keeps.into()),
     })
@@ -1405,7 +1457,22 @@ impl Mirror {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
         if let Some(message) = error {
-            state.error = Some(failure_text(self.provider, message).into_owned());
+            // The daemon's word on the permission mode stands below whatever
+            // failed, and is kept there.
+            let reported = chat::failure::without_mode_notice(message).unwrap_or(message);
+            let mode_notice = &message[reported.len()..];
+            // The provider's own error, where the conversation has it as one:
+            // cagents' reports of anything else name what they are about.
+            let words = chat::failure::reported_text(reported).trim();
+            let provider_said = snapshot.items.iter().rev().any(|item| {
+                chat::failure::provider_error_text(self.provider, item)
+                    .is_some_and(|said| chat::failure::reported_text(said).trim() == words)
+            });
+            let said = provider_said
+                .then(|| named_failure(self.provider, reported))
+                .flatten()
+                .map_or_else(|| failure_text(self.provider, reported), Cow::Owned);
+            state.error = Some(format!("{said}{mode_notice}"));
         }
         if !snapshot.exited {
             self.resume_failure = None;
@@ -1488,6 +1555,12 @@ impl Mirror {
                 if words.len() < body.len() {
                     *body = words.to_owned();
                 }
+            }
+            if let Some(named) = chat::failure::provider_error_text(self.provider, source)
+                .and_then(|words| named_failure(self.provider, words))
+                && let api::ItemBody::Delivery { body, .. } = &mut current.body
+            {
+                *body = named;
             }
             match held {
                 Some((_, held)) if !reset => {

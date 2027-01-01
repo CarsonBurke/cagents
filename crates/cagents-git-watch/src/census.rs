@@ -537,8 +537,9 @@ pub fn checkout_removed(root: &Path) -> bool {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Interest {
     /// Its untracked files are on screen, as in a Changes panel: a path the
-    /// index does not track that changes beside tracked ones is reported in
-    /// [`Change::untracked`]. Otherwise watched as [`Self::Active`].
+    /// index does not track that changes beside tracked ones is reported right
+    /// away in [`Change::untracked`] rather than paced at [`UNTRACKED_PACE`].
+    /// Otherwise watched as [`Self::Active`].
     Inspected,
     /// Someone works in it now.
     Active,
@@ -659,9 +660,47 @@ impl WorktreeMetadata {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Stamp of a directory entry list on a filesystem that reports rewrites.
+/// Includes `nlink` and `size` alongside modification/change timestamps so
+/// subdirectory creation/removal within the same clock tick still invalidates
+/// a cached directory scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct DirectoryStamp {
+    device: u64,
+    inode: u64,
+    nlink: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl DirectoryStamp {
+    fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
+        metadata.is_dir().then(|| Self {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            nlink: metadata.nlink(),
+            size: metadata.size(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+
+    fn of(path: &Path) -> io::Result<Option<Self>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) => Ok(Self::from_metadata(&metadata)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub(super) struct LinkedAdministration {
     pub(super) root: (u64, u64),
+    /// Metadata stamp of `<common_dir>/worktrees` at the time this scan ran,
+    /// used only to skip redundant `read_dir` sweeps when nothing changed.
+    pub(super) root_stamp: Option<DirectoryStamp>,
     /// A directory may appear before Git writes enough to list its checkout.
     /// Its direct children include the completion files, but not its reflogs.
     pub(super) pending: BTreeMap<PathBuf, (u64, u64)>,
@@ -670,12 +709,56 @@ pub(super) struct LinkedAdministration {
     pub(super) unresolved_links: BTreeMap<PathBuf, (u64, u64)>,
 }
 
+impl PartialEq for LinkedAdministration {
+    fn eq(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.pending == other.pending
+            && self.unresolved_links == other.unresolved_links
+    }
+}
+
+impl Eq for LinkedAdministration {}
+
 impl LinkedAdministration {
+    /// Reuses `previous` without scanning `<common_dir>/worktrees` when the
+    /// directory stamp and set of known worktree git dirs are unchanged and
+    /// no pending directories or unresolved symlinks need re-probing.
+    pub(super) fn read_or_reuse(
+        common_dir: &Path,
+        worktrees: &[Worktree],
+        previous_worktrees: Option<&[Worktree]>,
+        previous: Option<&Self>,
+        reports_rewrites: bool,
+    ) -> io::Result<Option<Self>> {
+        if reports_rewrites
+            && let Some(previous) = previous
+            && let Some(previous_worktrees) = previous_worktrees
+            && previous.pending.is_empty()
+            && previous.unresolved_links.is_empty()
+            && let Some(prior_stamp) = previous.root_stamp
+            && same_git_dirs(worktrees, previous_worktrees)
+            && DirectoryStamp::of(&common_dir.join("worktrees"))? == Some(prior_stamp)
+        {
+            return Ok(Some(previous.clone()));
+        }
+        Self::read_stamped(common_dir, worktrees, reports_rewrites)
+    }
+
+    #[cfg(test)]
     pub(super) fn read(common_dir: &Path, worktrees: &[Worktree]) -> io::Result<Option<Self>> {
+        Self::read_stamped(common_dir, worktrees, false)
+    }
+
+    fn read_stamped(
+        common_dir: &Path,
+        worktrees: &[Worktree],
+        reports_rewrites: bool,
+    ) -> io::Result<Option<Self>> {
         let path = common_dir.join("worktrees");
-        let Some(root) = directory_identity(&path)? else {
+        let Some(stamp) = DirectoryStamp::of(&path)? else {
             return Ok(None);
         };
+        let root = (stamp.device, stamp.inode);
         let entries = match std::fs::read_dir(&path) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -687,22 +770,25 @@ impl LinkedAdministration {
             .collect::<HashSet<_>>();
         let mut pending = BTreeMap::new();
         let mut unresolved_links = BTreeMap::new();
+        let mut saw_symlink = false;
         for (index, entry) in entries.enumerate() {
             if index == MAX_LINKED_ADMIN_ENTRIES {
                 return Err(io::Error::other(WATCH_LIMIT));
             }
             let entry = entry?.path();
-            if known.contains(entry.as_path()) {
-                continue;
-            }
             let metadata = match std::fs::symlink_metadata(&entry) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            if metadata.is_dir() {
-                pending.insert(entry, (metadata.dev(), metadata.ino()));
-            } else if metadata.is_symlink() {
+            if metadata.is_symlink() {
+                // A symlink's target can disappear or become unreadable without
+                // changing `<common_dir>/worktrees`'s own directory stamp, so
+                // never cache `root_stamp` when any entry is a symlink.
+                saw_symlink = true;
+                if known.contains(entry.as_path()) {
+                    continue;
+                }
                 // Match the canonical paths used by existing worktree watches.
                 // An unlisted target that is readable can be watched directly.
                 let target = entry.canonicalize().ok();
@@ -716,12 +802,43 @@ impl LinkedAdministration {
                     }
                 }
                 unresolved_links.insert(entry, (metadata.dev(), metadata.ino()));
+            } else if metadata.is_dir() && !known.contains(entry.as_path()) {
+                pending.insert(entry, (metadata.dev(), metadata.ino()));
             }
         }
+        // Re-check the directory stamp after reading so a change that landed
+        // during the scan is not cached as a clean baseline.
+        let root_stamp =
+            if reports_rewrites && !saw_symlink && DirectoryStamp::of(&path)? == Some(stamp) {
+                Some(stamp)
+            } else {
+                None
+            };
         Ok(Some(Self {
             root,
+            root_stamp,
             pending,
             unresolved_links,
         }))
     }
+}
+
+fn same_git_dirs(current: &[Worktree], previous: &[Worktree]) -> bool {
+    if current.len() != previous.len() {
+        return false;
+    }
+    if current
+        .iter()
+        .zip(previous)
+        .all(|(a, b)| a.git_dir == b.git_dir)
+    {
+        return true;
+    }
+    let prior = previous
+        .iter()
+        .map(|tree| tree.git_dir.as_path())
+        .collect::<HashSet<_>>();
+    current
+        .iter()
+        .all(|tree| prior.contains(tree.git_dir.as_path()))
 }

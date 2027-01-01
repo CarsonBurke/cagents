@@ -104,6 +104,12 @@ pub struct Profile {
     pub provider: crate::agent::Provider,
     /// The agent's name in what cagents tells the reader.
     pub label: &'static str,
+    /// Optional separate executable that serves ACP (for example, `vibe-acp`
+    /// beside `vibe`). `None` uses the provider's own executable or
+    /// `subcommand_program`.
+    pub acp_program: Option<&'static str>,
+    /// Default arguments that start this provider's ACP server.
+    pub acp_args: &'static [&'static str],
     /// Turns the conversation's launch, the terminal command it was started
     /// as or would resume with, into the command that serves ACP and the
     /// session settings that command line chose.
@@ -173,6 +179,23 @@ pub struct Profile {
     pub commands: &'static [&'static str],
     /// Which of the skills a message names the agent loads with it.
     pub skill_reach: SkillReach,
+    /// Whether this agent schedules in-process timers via `schedule` tool calls
+    /// that keep its process alive until they finish.
+    pub tracks_timers: bool,
+    /// Whether a resumed saved conversation keeps its loaded model rather than
+    /// re-applying stale model flags from the original launch recipe.
+    pub prefer_loaded_model: bool,
+    /// Where an agent that [`Self::picks_names`] keeps its conversation logs.
+    pub logs: Option<fn(&crate::model::LaunchRecipe) -> Option<PathBuf>>,
+}
+
+/// The ACP profile for `provider`, for one whose native chat speaks ACP.
+pub fn profile(provider: crate::agent::Provider) -> Option<&'static Profile> {
+    match provider {
+        crate::agent::Provider::Antigravity => Some(&antigravity::PROFILE),
+        crate::agent::Provider::Muse => Some(&muse::PROFILE),
+        _ => None,
+    }
 }
 
 /// The ACP server's command line, and the settings to apply once its
@@ -257,6 +280,16 @@ pub fn create(
     Ok((spec, Box::new(adapter)))
 }
 
+pub(crate) fn create_with_loaded_model_preference(
+    profile: &'static Profile,
+    launch: &Launch,
+    prefer_loaded_model: bool,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), String> {
+    let (spec, mut adapter) = prepare(profile, launch)?;
+    adapter.prefer_loaded_model = prefer_loaded_model;
+    Ok((spec, Box::new(adapter)))
+}
+
 fn prepare(profile: &'static Profile, launch: &Launch) -> Result<(ProcessSpec, Acp), String> {
     let startup = (profile.launch)(launch)?;
     let records = (launch.provider == crate::agent::Provider::Antigravity)
@@ -278,19 +311,24 @@ pub(crate) fn create_prepared(
         policy,
         prefer_loaded_model,
     } = prepared;
-    match launch.provider {
-        Provider::Antigravity => {
-            let policy = policy
-                // The account's settings bind one that bypasses permissions
-                // where it has no copy of them.
-                .filter(|policy| startup.bypass || policy.preserves_tool_rules())
-                .ok_or(permission::RULES_MISSING)?;
-            let records = antigravity_records::Records::for_launch(&launch.recipe);
-            create_antigravity(launch, startup, records, Some(&policy))
-        }
-        Provider::Muse => muse::create_prepared(launch, startup, prefer_loaded_model),
-        provider => Err(format!("{} has no ACP server to start", provider.label())),
+    if launch.provider == Provider::Antigravity {
+        let policy = policy
+            // The account's settings bind one that bypasses permissions
+            // where it has no copy of them.
+            .filter(|policy| startup.bypass || policy.preserves_tool_rules())
+            .ok_or(permission::RULES_MISSING)?;
+        let records = antigravity_records::Records::for_launch(&launch.recipe);
+        return create_antigravity(launch, startup, records, Some(&policy));
     }
+    let Some(profile) = profile(launch.provider) else {
+        return Err(format!(
+            "{} has no ACP server to start",
+            launch.provider.label()
+        ));
+    };
+    let (spec, mut adapter) = prepare_startup(profile, launch, startup, None)?;
+    adapter.prefer_loaded_model = prefer_loaded_model;
+    Ok((spec, Box::new(adapter)))
 }
 
 pub(super) fn create_antigravity_for_start(
@@ -397,6 +435,11 @@ fn prepare_startup(
     let mut spec = ProcessSpec::from(&launch.recipe);
     spec.program = startup.program;
     spec.arguments = startup.arguments;
+    if launch.provider == crate::agent::Provider::Muse {
+        spec.environment
+            .insert("MUSE_NO_AUTO_UPDATE".into(), "1".into());
+        spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
+    }
     let bypass = startup.bypass;
     let permission_arguments = if bypass {
         vec![crate::agent::antigravity::BYPASS_SWITCH.to_owned()]
@@ -446,6 +489,8 @@ fn prepare_startup(
             profile,
             cwd,
             resume: launch.session_id.clone(),
+            prefer_loaded_model: profile.prefer_loaded_model,
+            logs: profile.logs.and_then(|logs| logs(&launch.recipe)),
             antigravity_records,
             subagents: subagents::Subagents::new(subagent_records),
             separate_antigravity_home: launch.provider == crate::agent::Provider::Antigravity
@@ -2713,6 +2758,26 @@ fn catalog(own: &[&str], listed: &Value) -> (Vec<SlashCommand>, Vec<chat::Skill>
 }
 
 impl Profile {
+    /// Resolves the executable that starts this profile's ACP server from a
+    /// terminal launch recipe, honoring a separate [`Self::acp_program`] or
+    /// provider subcommand program when configured.
+    pub fn resolve_program(&self, recipe: &crate::model::LaunchRecipe) -> String {
+        let path = recipe
+            .environment
+            .get("PATH")
+            .map_or("/usr/bin:/bin", String::as_str);
+        let acp_program = self
+            .acp_program
+            .or_else(|| self.provider.acp().and_then(|acp| acp.acp_program));
+        crate::agent::resolve_acp_program(
+            self.provider,
+            acp_program,
+            &recipe.program,
+            &recipe.working_directory,
+            path,
+        )
+    }
+
     /// The cagents mode the agent's own mode `mode` means.
     pub fn mode_meaning<'a>(&self, mode: &'a str) -> &'a str {
         self.modes
@@ -2790,9 +2855,11 @@ fn restart_mode_label(meaning: &str) -> &str {
 /// passes the command line through, taking the session settings from
 /// `--model`, `--reasoning` and `--mode`.
 #[cfg(test)]
-pub(crate) static TEST_PROFILE: Profile = Profile {
+const TEST_PROFILE_INIT: Profile = Profile {
     provider: crate::agent::Provider::Antigravity,
     label: "Fake ACP agent",
+    acp_program: None,
+    acp_args: &[],
     launch: test_launch,
     max_image_bytes: 1024 * 1024,
     modes: &[
@@ -2813,7 +2880,13 @@ pub(crate) static TEST_PROFILE: Profile = Profile {
     thoughts_narrate: false,
     commands: &["compact"],
     skill_reach: SkillReach::Leading,
+    tracks_timers: true,
+    prefer_loaded_model: false,
+    logs: None,
 };
+
+#[cfg(test)]
+pub(crate) static TEST_PROFILE: Profile = TEST_PROFILE_INIT;
 
 #[cfg(test)]
 fn test_launch(launch: &Launch) -> Result<Startup, String> {
