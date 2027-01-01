@@ -3524,6 +3524,10 @@ without linking them, ask it for one Markdown link each, such as
 absolute one. A pattern such as `tree-*.png` stays text. A question an agent asks
 offers **Open artifact** for up to 16 such links.
 
+A link to a folder, with a slash at its end as in `docs/`, shows the folder's files
+beside the chat, as **Show files** does. Without the slash, the pane that opens has a
+**Show files** button.
+
 In a chat on another computer, paths are that computer's, and its images open in a
 gallery you can only read. If one can't be shown, the chat names the computer and the
 path.

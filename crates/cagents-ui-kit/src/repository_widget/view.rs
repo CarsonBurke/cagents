@@ -1984,17 +1984,17 @@ pub(super) fn editor_surface<'a>(
         DocumentState::ReadOnly {
             path,
             reason: ReadOnlyReason::NotRegularFile,
-        } if runtime.files_on_device() => crate::ui_controls::placeholder(format!(
+        } => crate::ui_controls::placeholder(format!(
             "{} isn't a file",
             path.file_name()
                 .unwrap_or(path.as_os_str())
                 .to_string_lossy()
         ))
         .icon(Icon::Info)
-        .detail("If it is a folder, Device files shows what is in it.")
+        .detail("If it is a folder, Show files lists what is in it.")
         .action(
-            crate::ui_controls::button::secondary("Open in Device files").on_press(
-                RepositoryAction::OpenInDeviceFiles {
+            crate::ui_controls::button::secondary("Show files").on_press(
+                RepositoryAction::ShowFolder {
                     card,
                     path: runtime.descriptor.worktree.join(path),
                 },
