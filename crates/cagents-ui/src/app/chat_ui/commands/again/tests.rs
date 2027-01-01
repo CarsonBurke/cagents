@@ -858,7 +858,7 @@ fn allow_edits_goes_again_only_where_it_still_fits() {
             chat.service_goes(fate, true);
             if away {
                 chat.say("Fix it");
-                assert!(chat.runtime().holds_until_connected(), "{case}");
+                assert!(chat.going().is_empty(), "{case}");
             }
             chat.is_back(|snapshot| snapshot.permission_mode = Some(mode.into()));
 
