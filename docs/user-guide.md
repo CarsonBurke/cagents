@@ -169,7 +169,7 @@ What the project forbids still holds where the agent has a way to be told, and c
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
-  use their agent's mark. Antigravity (`agy`) and Muse run as chats
+  use their agent's mark. Antigravity (`agy`), Muse and OpenCode run as chats
   too.
 
 ### Group chats in channels
@@ -3351,6 +3351,11 @@ A chat offers what its agent supports:
   stop, and images where it accepts them. Messages sent while it works wait for
   the next turn. Contributor mode is always off and contributor models are not
   offered.
+- **OpenCode**: its models, reasoning effort, approvals, `/compact`, `/init`,
+  `/review`, stop, and images where it accepts them. Its modes are **Build**,
+  which asks before what your OpenCode permissions restrict, and **Plan**. It has
+  no mode that never asks. Messages sent while it works wait for the next turn.
+  Sign in with `opencode auth login`.
 
 Usage and cost are what the agent reports.
 
