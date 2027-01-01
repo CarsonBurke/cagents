@@ -686,9 +686,22 @@ impl Cagents {
                 }
             }
             Some(CardRuntime::Repository(runtime)) => {
-                let body = repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
-                    .map(Message::Repository);
+                // A file stays put under an inspector drawn over it. With none
+                // open, what the pane says instead is centred beside it.
+                let covered = if runtime.selected_path().is_none() {
+                    self.pane_inspector_cover(id)
+                } else {
+                    Some(0.0)
+                };
+                let body: Element<'a, Message> = match covered {
+                    Some(_) => {
+                        repository_widget::view_with_tab_focus(id, runtime, self.tab_focus())
+                            .map(Message::Repository)
+                    }
+                    None => iced::widget::Space::new().into(),
+                };
                 widget::container(body)
+                    .padding(Padding::ZERO.right(covered.unwrap_or_default()))
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
