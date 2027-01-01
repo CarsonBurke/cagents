@@ -5485,7 +5485,7 @@ fn a_page_opens_in_the_browser_whichever_computer_has_it() {
         ("report.HTM", false, true),
         ("report.rs", true, false),
     ] {
-        let mut app = super::super::tests::context_inspector_test_app(false);
+        let mut app = super::super::tests::context_inspector_test_app(true);
         let card = app.workspace.focused().unwrap();
         let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, name);
         if remote {
@@ -5514,8 +5514,27 @@ fn a_page_opens_in_the_browser_whichever_computer_has_it() {
             assert_eq!(copied, [Path::new("/repo").join(name)]);
         } else {
             assert!(copied.is_empty(), "this computer's page is opened in place");
+            #[cfg(target_os = "linux")]
+            assert!(app.durable.cards.iter().any(|card| matches!(
+                &card.kind,
+                CardKind::Browser(page) if page.current_url.as_str() == "file:///repo/report.HTM"
+            )));
         }
     }
+
+    // What a copy would show isn't what the editor does until it is saved.
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::dirty_fixture(card);
+    runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.update(Message::OpenPageInBrowser(card)));
+    assert!(app.external_opens.device_file_opens.is_empty());
+    assert_eq!(
+        app.status.as_ref().map(|notice| notice.message.as_str()),
+        Some("Save the file before opening it in the browser")
+    );
 }
 
 /// The process waits for a copy's read of the device, which can take half an
