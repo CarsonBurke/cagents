@@ -93,7 +93,11 @@ impl PageCorners {
                 let down = (y as f32 + 0.5 - (side as f32 - self.radius)).max(0.0);
                 let distance = across.hypot(down);
                 let cover = (distance - self.radius + 0.5).clamp(0.0, 1.0);
-                let past = (distance - self.radius - self.outline + 0.5).clamp(0.0, 1.0);
+                let past = if self.outline > 0.0 {
+                    (distance - self.radius - self.outline + 0.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
                 let channel = |index: usize| {
                     let color = edge[index] + (ground[index] - edge[index]) * past;
                     (color * cover).round() as u8
@@ -144,6 +148,18 @@ mod tests {
                 assert_eq!(drawn, pixel(&right, 18, 17 - x, y));
                 assert!(drawn[..3].iter().all(|channel| *channel <= drawn[3]));
             }
+        }
+    }
+
+    #[test]
+    fn a_corner_without_an_outline_is_the_ground_alone() {
+        let style = CornerStyle {
+            outline: 0.0,
+            ..STYLE
+        };
+        let corners = PageCorners::new(style, (true, true), 2.0, 1.0).unwrap();
+        for pixel in corners.draw(false).chunks_exact(4) {
+            assert_eq!(pixel, [pixel[3], 0, 0, pixel[3]]);
         }
     }
 
