@@ -432,6 +432,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .fast_mode
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
         finished: finished(snapshot, TurnOutcome::of(snapshot)),
+        last_active: last_active(snapshot),
     }
 }
 
@@ -557,6 +558,34 @@ fn say_refused(item: &mut api::Item, login: ClaudeLogin) -> bool {
     let changed = *body != said;
     *body = said;
     changed
+}
+
+/// A reopened chat can have a time to show without a finish we saw.
+/// The bridge also presents a quietly parked agent or read-only saved
+/// history as at rest even when its process has exited.
+fn last_active(snapshot: &chat::Snapshot) -> Option<u64> {
+    if snapshot.finished_at.is_some()
+        || snapshot.compacting
+        || snapshot.history_loading
+        || snapshot.has_later
+        || !snapshot.queued_messages.is_empty()
+        || snapshot.send_now.is_some()
+        || turn_outcome::reports_error(snapshot)
+    {
+        return None;
+    }
+    let parked = snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none();
+    let at_rest = if parked || snapshot.read_only_reason.is_some() {
+        !snapshot.busy
+            && !snapshot.waiting
+            && snapshot.requests.is_empty()
+            && !snapshot.is_working()
+    } else {
+        snapshot.ready && snapshot.has_finished()
+    };
+    at_rest
+        .then(|| turn_outcome::last_active(&snapshot.items))
+        .flatten()
 }
 
 /// How a settled conversation's last turn ended, `outcome` as kept since
@@ -1450,6 +1479,7 @@ impl Mirror {
         }
         if let Some(message) = &self.resume_failure {
             state.error = Some(message.clone());
+            state.last_active = None;
         }
         let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {

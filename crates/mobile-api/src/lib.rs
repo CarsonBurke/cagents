@@ -2168,6 +2168,10 @@ pub struct ConversationState {
     /// [`Feature::StepTitles`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<TurnEnd>,
+    /// Last work in the newest exchange, in Unix milliseconds, when the chat
+    /// is at rest but nobody saw a turn end. Absent on older computers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<u64>,
 }
 
 /// How a settled conversation's last turn ended, as

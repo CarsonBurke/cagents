@@ -136,6 +136,7 @@ fn state() -> ConversationState {
         permission_mode: None,
         fast_mode: None,
         finished: None,
+        last_active: None,
         background: None,
         standing: None,
     }
@@ -3917,6 +3918,28 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             event(Event::Closing {
                 message: "The computer's cagents daemon is stopping.".into(),
             }),
+        ),
+        (
+            "event conversation last active",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Idle,
+                    busy: false,
+                    error: None,
+                    requests: Vec::new(),
+                    queued: Vec::new(),
+                    finished: None,
+                    last_active: Some(1_700_000_000_000),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
         ),
     ])
 }

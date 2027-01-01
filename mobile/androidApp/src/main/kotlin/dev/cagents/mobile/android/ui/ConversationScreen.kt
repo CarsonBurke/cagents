@@ -419,7 +419,9 @@ private fun Transcript(
     // Kept with the list's place, which counts the rows it holds open.
     val workShown = rememberSaveable(session, saver = listSaver({ it.opened }, { WorkShown(it) })) { WorkShown() }
     var chosen by rememberSaveable(session) { mutableStateOf(mapOf<String, Boolean>()) }
-    val reversed = remember(conversation.items, conversation.state, settled, pending, chosen) {
+    // In the same frame as the computer's own copy of each, which takes its place.
+    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
+    val reversed = remember(conversation.items, conversation.state, settled, pending, chosen, sending.isNotEmpty()) {
         // Rows a regrouping left as they were stay the same objects, so only the changed ones redraw.
         memo.keep(
             workShown.timeline(
@@ -427,11 +429,10 @@ private fun Transcript(
                 conversation.state,
                 chosen,
                 reading = !follow,
+                sending = sending.isNotEmpty(),
             ),
         ).asReversed()
     }
-    // In the same frame as the computer's own copy of each, which takes its place.
-    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
     // The end of what is shown isn't the newest message where the computer
     // left newer ones out, so it is asked for those too.
     val hasLater by rememberUpdatedState(conversation.state.hasLater)

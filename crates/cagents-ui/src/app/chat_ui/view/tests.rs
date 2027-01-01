@@ -3224,7 +3224,7 @@ fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
         item("answer", Assistant, Some(2)),
     ];
     let last = |rest: Vec<Arc<chat::Item>>| {
-        LastActive::of(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
+        chat::turn_outcome::last_active(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
     };
     assert_eq!(last(vec![]), Some(2));
     // A notice is no work of the conversation's.
