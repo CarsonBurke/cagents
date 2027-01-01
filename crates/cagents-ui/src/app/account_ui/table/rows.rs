@@ -812,7 +812,9 @@ pub(super) fn row<'a>(
     let snapshot = figures(account);
     let problem = problem(state, account, now);
     let failed_check = failed_check(state, account, problem.as_ref());
-    let dim = stale(account, now);
+    let dim = |window: Option<&UsageWindow>| {
+        window.is_some_and(|window| stale(account, snapshot, window, now))
+    };
     let forecast = state.forecasts.accounts.get(&account.id);
     let pools = model_pools_of(account);
     let leading: Element<'a, Message> = match choice {
@@ -849,12 +851,12 @@ pub(super) fn row<'a>(
                     // A model pool's figures are on lines of their own.
                     _ if !pools.is_empty() => iced::widget::Space::new().into(),
                     Column::Credits => credits_cell(account, title),
-                    column => meter(
-                        snapshot
-                            .and_then(|snapshot| {
-                                window_of(snapshot, column.kind().expect("a meter has a window"))
-                            })
-                            .ok_or_else(|| {
+                    column => {
+                        let window = snapshot.and_then(|snapshot| {
+                            window_of(snapshot, column.kind().expect("a meter has a window"))
+                        });
+                        meter(
+                            window.ok_or_else(|| {
                                 not_reported(
                                     account,
                                     match column {
@@ -865,18 +867,19 @@ pub(super) fn row<'a>(
                                     },
                                 )
                             }),
-                        forecast.and_then(|forecast| match column {
-                            Column::Session => forecast.session.as_ref(),
-                            Column::Weekly => forecast.weekly.as_ref(),
-                            _ => None,
-                        }),
-                        title,
-                        now,
-                        mode,
-                        Some(account),
-                        dim,
-                        layout.tight_meters(),
-                    ),
+                            forecast.and_then(|forecast| match column {
+                                Column::Session => forecast.session.as_ref(),
+                                Column::Weekly => forecast.weekly.as_ref(),
+                                _ => None,
+                            }),
+                            title,
+                            now,
+                            mode,
+                            Some(account),
+                            dim(window),
+                            layout.tight_meters(),
+                        )
+                    }
                 };
                 (column.width(layout.meter), cell)
             })
@@ -928,26 +931,26 @@ pub(super) fn row<'a>(
     // account, in the session and week columns.
     if !has_problem && let Some(snapshot) = snapshot {
         for pool in &pools {
+            let window = pool_window(snapshot, pool, true);
             let session = meter(
-                pool_window(snapshot, pool, true)
-                    .ok_or_else(|| not_reported(account, &format!("5-hour limit on {pool}"))),
+                window.ok_or_else(|| not_reported(account, &format!("5-hour limit on {pool}"))),
                 None,
                 layout.stacked.then_some("5-hour"),
                 now,
                 mode,
                 Some(account),
-                dim,
+                dim(window),
                 layout.tight_meters(),
             );
+            let window = pool_window(snapshot, pool, false);
             let week = meter(
-                pool_window(snapshot, pool, false)
-                    .ok_or_else(|| not_reported(account, &format!("weekly limit on {pool}"))),
+                window.ok_or_else(|| not_reported(account, &format!("weekly limit on {pool}"))),
                 None,
                 layout.stacked.then_some("Week"),
                 now,
                 mode,
                 Some(account),
-                dim,
+                dim(window),
                 layout.tight_meters(),
             );
             let name: Element<'a, Message> =
@@ -1648,11 +1651,18 @@ pub(super) fn chart_range<'a>(range: forecast::ChartRange) -> Element<'a, Messag
     )
 }
 
-/// Whether `account`'s figures may no longer hold as of `now`: its last
-/// check failed, or its reading is old or from before a reset.
-pub(super) fn stale(account: &AccountState, now: Millis) -> bool {
+/// Whether `window`'s figure in `account`'s `snapshot` may no longer hold as
+/// of `now`: the account's last check failed, or the figure is old or from
+/// before a reset. Reports renew an account's limits one by one, so an old
+/// week says nothing of a session read just now.
+fn stale(
+    account: &AccountState,
+    snapshot: Option<&UsageSnapshot>,
+    window: &UsageWindow,
+    now: Millis,
+) -> bool {
     account.usage().failure.is_some()
-        || figures(account).is_some_and(|snapshot| old_since(snapshot, now).is_some())
+        || snapshot.is_some_and(|snapshot| window_is_stale(snapshot, window, now))
 }
 
 pub(super) fn actions<'a>(
