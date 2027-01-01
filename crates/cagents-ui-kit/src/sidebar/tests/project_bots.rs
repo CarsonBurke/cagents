@@ -162,7 +162,7 @@ fn filters_and_searches_list_a_projects_bots_under_it() {
     state.apply(&SidebarAction::SearchChanged("cagents".into()));
     let rows = visible_selection_rows(&model, &state, false);
     assert!(matches!(rows[1], SelectionRow::Channel(_)), "{rows:?}");
-    assert_eq!(rows[3..5], [asks, quiet], "{rows:?}");
+    assert_eq!(rows[4..6], [asks, quiet], "{rows:?}");
 }
 
 #[test]
