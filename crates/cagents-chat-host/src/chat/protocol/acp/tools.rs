@@ -982,7 +982,7 @@ fn diff(block: &Value) -> Option<FileChange> {
     let before = block["oldText"].as_str();
     let kind = match before {
         None => ChangeKind::Added,
-        Some(_) if after.is_empty() => ChangeKind::Deleted,
+        Some(before) if after.is_empty() && deletes(Path::new(path), before) => ChangeKind::Deleted,
         Some(_) => ChangeKind::Updated,
     };
     Some(FileChange {
@@ -992,6 +992,24 @@ fn diff(block: &Value) -> Option<FileChange> {
         diff: super::super::claude_edits::unified(before.unwrap_or_default(), after, ""),
         patch_too_large: false,
     })
+}
+
+/// Whether a diff that leaves nothing of `before` deletes the file at `path`.
+/// ACP doesn't say: an agent may send only the lines it takes out of a file, or
+/// empty one that stays. The file tells. Before the call runs it holds exactly
+/// `before`, and afterwards it is gone.
+fn deletes(path: &Path, before: &str) -> bool {
+    if before.is_empty() || !path.is_absolute() {
+        return false;
+    }
+    match std::fs::metadata(path) {
+        Ok(file) => {
+            file.is_file()
+                && file.len() == before.len() as u64
+                && std::fs::read(path).is_ok_and(|held| held == before.as_bytes())
+        }
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// What a call names that a prompt asking for it may name too: its command,
@@ -1504,6 +1522,31 @@ mod tests {
     use super::*;
     use crate::chat::protocol::spill::RESIDENT_BYTES;
     use serde_json::json;
+
+    #[test]
+    fn only_a_file_that_goes_is_said_to_be_deleted() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.rs");
+        let path = file.to_str().unwrap();
+        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
+        let kind = |path: &str, before: &str| {
+            let block = json!({"type": "diff", "path": path, "oldText": before, "newText": ""});
+            diff(&block).unwrap().kind
+        };
+        // Lines taken out of a file that stays.
+        assert_eq!(kind(path, "two\n"), ChangeKind::Updated);
+        // All of it, which is asked before it is done.
+        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Deleted);
+        // Emptied, and written with nothing in it.
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Updated);
+        assert_eq!(kind(path, ""), ChangeKind::Updated);
+        // Gone.
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Deleted);
+        // Where a path given in part leads isn't known.
+        assert_eq!(kind("config.rs", "two\n"), ChangeKind::Updated);
+    }
 
     #[test]
     fn large_tool_calls_spill_within_resident_budget_and_preserve_sparse_updates() {
