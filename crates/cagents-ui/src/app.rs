@@ -2455,7 +2455,7 @@ impl Application for Cagents {
         // reader has: hiding the last one shows the empty workspace.
         let has_multiple_panes = self.workspace.shown().nth(1).is_some();
 
-        let mut tiled = false;
+        let mut strip_shown = false;
         let workspace: Element<'_, Message> = if self.slots_shown()
             && self.workspace.shown().next().is_none()
         {
@@ -2463,7 +2463,7 @@ impl Application for Cagents {
         } else if let Some(page) = self.start_page() {
             self.start_page_view(page)
         } else {
-            tiled = true;
+            strip_shown = true;
             let pane_env = self.global_pane_env(has_multiple_panes);
             workspace_widget::view(
                 &self.workspace,
@@ -2501,7 +2501,7 @@ impl Application for Cagents {
         // The strip keeps its scrollbars and trailing controls out of the
         // window's resize border, as the rightmost surface.
         let inset = self.trailing_edge_inset();
-        let tiling = tiled.then(|| self.pane_tiling()).flatten();
+        let tiling = strip_shown.then(|| self.pane_tiling()).flatten();
         let padding = tiling.map_or(Padding::ZERO.right(inset), |tiling| {
             let gap = tiling.gap();
             Padding {
@@ -2517,9 +2517,14 @@ impl Application for Cagents {
         let workspace: Element<'_, Message> = widget::container(workspace)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
-                    background: tiling
-                        .is_some()
-                        .then(|| iced::Background::Color(design::chrome(theme))),
+                    // A pane alone reaches the window's edge, past the inset.
+                    background: strip_shown.then(|| {
+                        iced::Background::Color(if tiling.is_some() {
+                            design::chrome(theme)
+                        } else {
+                            design::pane_surface(theme)
+                        })
+                    }),
                     border: iced::Border {
                         radius: iced::border::Radius::default().bottom_right(if window_corner {
                             design::window_corner_radius(theme)
