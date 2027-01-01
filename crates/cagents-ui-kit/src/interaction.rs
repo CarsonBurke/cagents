@@ -1289,7 +1289,7 @@ pub fn tooltip_beside_worded_on_open<'a, Message: 'a>(
                 build: Box::new(label),
                 built: None,
             },
-            placement: TipPlacement::Beside,
+            placement: TipPlacement::Beside { rest: 0.0 },
             explains_disabled: false,
             spoken: Some(description.into()),
             content: None,
@@ -1363,7 +1363,18 @@ pub fn tooltip_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
-    tooltip_positioned(content, label, TipPlacement::Beside)
+    tooltip_beside_row(content, label, 0.0)
+}
+
+/// [`tooltip_beside`] for a control that other controls follow in its row,
+/// taking up `rest` of it. The tip opens past them, where it would otherwise
+/// cover what the pointer may be on its way to.
+pub(crate) fn tooltip_beside_row<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    rest: f32,
+) -> Element<'a, Message> {
+    tooltip_positioned(content, label, TipPlacement::Beside { rest })
 }
 
 /// A tooltip that says why its disabled control can't be used, such as
@@ -1442,13 +1453,16 @@ pub fn tipless_tooltip<'a, Message: 'a>(
 }
 
 /// Where a tooltip opens around its control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum TipPlacement {
     /// Beneath it, or above it where there is no room beneath.
     Below,
     Above,
-    /// At its leading side, level with the pointer.
-    Beside,
+    /// At its leading side, level with the pointer, or where there is no room
+    /// there, past the `rest` of its row.
+    Beside {
+        rest: f32,
+    },
 }
 
 fn tooltip_positioned<'a, Message: 'a>(
@@ -4484,10 +4498,13 @@ impl<'a, Message: 'a> Effect<'a, Message> {
             // Above the window's native child surfaces, a tip kept above
             // them opens below its control as any other does.
             TipPlacement::Below | TipPlacement::Above => (bounds, TipSide::Below),
-            TipPlacement::Beside => {
+            TipPlacement::Beside { rest } => {
                 let level = pointer.map_or(bounds.center_y(), |pointer| bounds.y + pointer.y);
                 (
-                    Rectangle::new(Point::new(bounds.x, level), Size::new(bounds.width, 0.0)),
+                    Rectangle::new(
+                        Point::new(bounds.x, level),
+                        Size::new(bounds.width + rest, 0.0),
+                    ),
                     TipSide::Leading,
                 )
             }
@@ -5953,12 +5970,12 @@ impl<'b, Message: 'b> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<
         );
         let size = node.size();
         let (x, y) = match placement {
-            TipPlacement::Beside => {
+            TipPlacement::Beside { rest } => {
                 let leading = self.anchor.x - size.width - TIP_GAP;
                 let x = if leading >= 0.0 {
                     leading
                 } else {
-                    self.anchor.x + self.anchor.width + TIP_GAP
+                    self.anchor.x + self.anchor.width + rest + TIP_GAP
                 };
                 let level = self
                     .pointer

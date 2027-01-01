@@ -6262,6 +6262,81 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     assert_eq!(hovered.1.x + hovered.1.width, width);
 }
 
+/// Resting on a heading shows its commands, which the tooltip it also opens
+/// leaves in reach.
+#[test]
+fn a_headings_tooltip_opens_past_its_commands() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let renderer = headless_renderer();
+    let model = grid_fixture();
+    let state = SidebarState::default();
+    let mut projects = filtered_projects(&model, &state, false);
+    // Its grip is one of them.
+    projects[0].movable = true;
+    let width = design::NAVIGATION_DEFAULT_WIDTH;
+    let mut element = project_view(
+        &projects[0],
+        true,
+        false,
+        None,
+        false,
+        row_interaction::StickyViewport::default(),
+        None,
+    );
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(width, 512.0));
+    let screen = Rectangle::with_size(Size::new(900.0, 512.0));
+    let at = Point::new(40.0, PROJECT_HEADER_HEIGHT / 2.0);
+    for event in [
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )),
+    ] {
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &screen,
+        );
+    }
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    let mut open = element
+        .as_widget_mut()
+        .overlay(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &screen,
+            Vector::ZERO,
+        )
+        .expect("the heading's tooltip");
+    let groups = open.as_overlay_mut().layout(&renderer, screen.size());
+    let mut tip = &groups;
+    while tip.size() == screen.size() {
+        tip = &tip.children()[0];
+    }
+    assert!(
+        tip.bounds().x >= width,
+        "{:?} covers the heading's commands",
+        tip.bounds()
+    );
+}
+
 /// Rows with open panes keep a full-strength glyph and idle rows quiet
 /// theirs. Channel activity never colors the identity glyph; pull requests
 /// retain their meaningful state colors.
