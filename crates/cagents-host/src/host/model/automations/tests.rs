@@ -5696,6 +5696,8 @@ mod standing_tests;
 mod steward;
 #[path = "stopped_tests.rs"]
 mod stopped_tests;
+#[path = "told_tests.rs"]
+mod told;
 
 use history_tests::{history_claim_manual, history_occurrence, history_precheck_definition};
 

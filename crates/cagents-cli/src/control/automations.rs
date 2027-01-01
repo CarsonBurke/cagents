@@ -257,7 +257,12 @@ fn response_output(
             (json!({"automations": entries}), human)
         }
         Response::Automation(automation) => {
-            let human = automation_human(&automation, unchanged, hosted, now_ms);
+            let mut human = automation_human(&automation, unchanged, hosted, now_ms);
+            // Those of a saved command are there already.
+            if command == "automation.show" && automation.definition.command.is_none() {
+                human.push_str("\nInstructions:");
+                human.push_str(&indented(&automation.definition.prompt));
+            }
             (json!({"automation": automation}), human)
         }
         Response::Firing(firing) => {
@@ -511,10 +516,7 @@ fn automation_human(automation: &Automation, unchanged: bool, hosted: bool, now_
         }
         // What enabling or running it with that revision agrees to.
         runs.push_str(", which tells the agent:");
-        for line in shown(&automation.definition.prompt, hidden_text::reveal).lines() {
-            runs.push_str("\n    ");
-            runs.push_str(line);
-        }
+        runs.push_str(&indented(&automation.definition.prompt));
         lines.push(runs);
     }
     let active: Vec<String> = automation.held().map(|id| id.to_string()).collect();
@@ -561,6 +563,14 @@ fn enabling(automation: &Automation) -> (String, &'static str) {
 /// `text` with what it hides written out.
 fn shown(text: &str, reveal: fn(&str) -> Option<String>) -> Cow<'_, str> {
     reveal(text).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
+/// The lines of `text`, each on one of its own below what names them.
+fn indented(text: &str) -> String {
+    shown(text, hidden_text::reveal)
+        .lines()
+        .flat_map(|line| ["\n    ", line])
+        .collect()
 }
 
 /// What a run or its provider said, which can take several lines, with what
@@ -2618,6 +2628,18 @@ mod tests {
             plain.contains("revision 5\texecution revision 4"),
             "{plain}"
         );
+        let output = |command, prompt: &str| {
+            let mut automation = automation.clone();
+            automation.definition.prompt = prompt.into();
+            let reply = Response::Automation(Box::new(automation));
+            response_output(command, reply, false, false, false, "", 20, 120_000).human
+        };
+        assert_eq!(
+            output("automation.show", "Look into it\nthen\u{200b} report"),
+            format!("{plain}\nInstructions:\n    Look into it\n    then\\u{{200b}} report"),
+            "an agent that forgot them reads them here"
+        );
+        assert_eq!(output("automation.edit", "Look into it"), plain);
         for doubt in [
             StartProblem::FolderUnconfirmed,
             StartProblem::FolderDifferent,

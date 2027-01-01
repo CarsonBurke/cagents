@@ -2007,6 +2007,23 @@ keeps the automation on. If the chat's agent stops by itself after a run, the ne
 opens the same chat again. If it can't after five tries, that run fails without
 sending anything, and the one after it starts a new chat.
 
+The chat gets the instructions once. Each later run sends it a short message that
+starts a new run of them, with what came with the trigger, which is what you see of
+the message until you choose **Show more**. The instructions go to the chat whole
+again when:
+
+- you changed them; the message says that they replace the earlier ones
+- the agent summarized its conversation to make room, or went back to before it was
+  given them
+- the agent was stopped before it did anything with them
+- cagents can't find them in the conversation that the agent's own program saved
+- they are more than words to the agent: they start with a slash command, or name a
+  file with `@` or a Codex skill with `$`, which it reads again each time
+
+Every run sends them whole to an agent other than Claude Code, Codex and Muse, as
+cagents can't tell what its conversation still has, and to a bot that answers
+permission requests or looks after pull requests.
+
 You can talk to the agent in that chat between runs, for example to tell it what to
 leave out from now on. The chat stays the automation's, and the next run knows what
 you said. A run that comes due while the agent works on your message, waits for your

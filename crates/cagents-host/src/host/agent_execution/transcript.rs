@@ -23,8 +23,9 @@ use crate::{
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
         protocol::codex::rollout::{After, Batch, CursorHints, Ending, IdHint, IdHints, Rollout},
+        run_again::Given,
     },
-    host::model::UNNAMED_CODEX_TURN,
+    host::model::{Holds, Told, UNNAMED_CODEX_TURN},
     model::{MIN_ID_PREFIX, TerminalId},
     update::in_flight::ResumePoint,
 };
@@ -295,6 +296,31 @@ pub(super) fn has_prompt(
     source(host, chat.id, false, Some(&chat.launch))?.has_prompt(key)
 }
 
+/// Which instructions of the automation whose chat it is a conversation has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Instructions {
+    /// Word for word those of the next run, with none given after them.
+    Same,
+    /// Others were given last.
+    Others,
+    /// Maybe some, which can't be told any more: what came before was
+    /// summarized, or taken back.
+    Unclear,
+    /// None.
+    Missing,
+}
+
+/// What `chat`'s conversation, as its provider saved it, still has of what
+/// `told` says it was given. An error where that can't be read. It takes a
+/// while for a long conversation, so the caller holds no lock on the registry.
+pub(super) fn instructions(
+    host: &SharedHost,
+    chat: &chat::Session,
+    told: &Told,
+) -> Result<Instructions, String> {
+    source(host, chat.id, false, Some(&chat.launch))?.instructions(host.rollouts(), told)
+}
+
 pub(super) struct SavedTurn {
     pub(super) did: ResultSummary,
     /// How its run ends with it, where the provider saved that. Only Codex
@@ -447,6 +473,63 @@ fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<It
         (items, earlier) = history.earlier()?;
     }
     Ok(None)
+}
+
+/// See [`instructions`]. With the ID of the item that gave them, where they are
+/// the same.
+fn last_instructions(
+    history: &mut dyn History,
+    told: &Told,
+) -> Result<(Instructions, Option<String>), String> {
+    let (mut items, mut earlier) = history.newest()?;
+    let mut answered = false;
+    for _ in 0..MAX_PAGES {
+        if let Some((found, item)) = last_given(&items, told, &mut answered) {
+            let same = found == Instructions::Same;
+            return Ok((found, same.then(|| item.id.clone())));
+        }
+        if !earlier {
+            return Ok((Instructions::Missing, None));
+        }
+        (items, earlier) = history.earlier()?;
+    }
+    Ok((Instructions::Unclear, None))
+}
+
+/// What the last of `items` that says anything of instructions says of them.
+/// Only the last that were given count, as an automation that was changed and
+/// changed back says something else in between.
+///
+/// `answered` is whether the agent did something after `items`, and then
+/// whether it did in them: a provider can take back a message whose turn was
+/// stopped before that.
+fn last_given<'a>(
+    items: &'a [Item],
+    told: &Told,
+    answered: &mut bool,
+) -> Option<(Instructions, &'a Item)> {
+    items.iter().rev().find_map(|item| {
+        *answered |= item.role == Role::Assistant;
+        if chat::is_compacted_notice(&item.content) || item.is_unread() {
+            return Some((Instructions::Unclear, item));
+        }
+        let ItemContent::Text { text, .. } = &item.content else {
+            return None;
+        };
+        if item.role != Role::User {
+            return None;
+        }
+        let given = Given::of(text);
+        let found = match told.holds(given.prompt) {
+            Some(Holds::Same) if *answered => Instructions::Same,
+            Some(Holds::Same) => Instructions::Unclear,
+            Some(Holds::Others) => Instructions::Others,
+            // It says itself that it holds instructions.
+            None if given.replaces => Instructions::Others,
+            None => return None,
+        };
+        Some((found, item))
+    })
 }
 
 /// The conversation a resume hint names, with its provider.
@@ -1326,6 +1409,90 @@ impl Source {
         } else {
             Ok(None)
         }
+    }
+
+    /// See [`instructions`].
+    fn instructions(&self, rollouts: &Rollouts, told: &Told) -> Result<Instructions, String> {
+        // Of the others, nothing that cagents reads says that the agent
+        // summarized its conversation.
+        if !matches!(
+            self.launch.provider,
+            Provider::Claude | Provider::Codex | Provider::Muse
+        ) {
+            return Ok(Instructions::Unclear);
+        }
+        let (_, (found, message)) =
+            self.read(rollouts, false, |history| last_instructions(history, told))?;
+        // A provider can take turns back, which the items still show.
+        let kept = match (found, self.launch.provider) {
+            (Instructions::Same, Provider::Codex) => Rollout::open(&self.path()?)?
+                .since_turns_were_taken_back()
+                .map_err(|error| error.to_string())?
+                .is_none_or(|items| {
+                    last_given(&items, told, &mut false)
+                        .is_some_and(|(found, _)| found == Instructions::Same)
+                }),
+            (Instructions::Same, Provider::Claude) => {
+                let record = message.as_deref().and_then(|id| id.split(':').next());
+                match record {
+                    Some(record) => self.claude_goes_on_from(record)?,
+                    None => false,
+                }
+            }
+            _ => true,
+        };
+        Ok(if kept { found } else { Instructions::Unclear })
+    }
+
+    /// Whether Claude's newest message follows from the one whose record is
+    /// `uuid`. One that it went back from stays in the file, on a branch of its
+    /// own.
+    fn claude_goes_on_from(&self, uuid: &str) -> Result<bool, String> {
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Record {
+            uuid: Option<String>,
+            parent_uuid: Option<String>,
+            r#type: Option<String>,
+            #[serde(default)]
+            is_sidechain: bool,
+        }
+        let file = std::fs::File::open(self.path()?).map_err(|error| error.to_string())?;
+        let metadata = file.metadata().map_err(|error| error.to_string())?;
+        let mut lines = json_lines::Lines::new(file, &metadata)?;
+        // Anything after the last newline may still be under construction.
+        lines.line(false)?;
+        let mut next = None::<String>;
+        while lines.line(true)?.is_some() {
+            let line = lines.record();
+            // Few records are on the way, so only those are parsed.
+            if let Some(next) = &next
+                && memchr::memmem::find(line, next.as_bytes()).is_none()
+            {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Record>(line) else {
+                continue;
+            };
+            let on_the_way = match &next {
+                Some(next) => record.uuid.as_ref() == Some(next),
+                None => {
+                    !record.is_sidechain
+                        && matches!(record.r#type.as_deref(), Some("user" | "assistant"))
+                }
+            };
+            if !on_the_way {
+                continue;
+            }
+            if record.uuid.as_deref() == Some(uuid) {
+                return Ok(true);
+            }
+            let Some(parent) = record.parent_uuid else {
+                return Ok(false);
+            };
+            next = Some(parent);
+        }
+        Ok(false)
     }
 
     /// What the conversation has of `turn` after what began it.
@@ -2262,6 +2429,178 @@ mod tests {
         };
         assert_eq!(turn("second").as_deref(), Some("Half.\n\nMore."));
         assert_eq!(turn("secon"), None);
+    }
+
+    /// Writes what Claude saves of `messages`, in order, over what it had.
+    fn saved_claude(root: &std::path::Path, messages: &[serde_json::Value]) -> Source {
+        let source = long_claude(root, 0);
+        let mut parent = None::<String>;
+        let mut saved = String::new();
+        for (at, message) in messages.iter().enumerate() {
+            let uuid = uuid::Uuid::from_u128(at as u128 + 1).to_string();
+            let mut record = serde_json::json!({
+                "uuid":uuid,"parentUuid":parent,
+                "sessionId":source.launch.session_id,
+                "timestamp":jiff::Timestamp::from_second(at as i64).unwrap().to_string()
+            });
+            record
+                .as_object_mut()
+                .unwrap()
+                .extend(message.as_object().unwrap().clone());
+            saved.push_str(&format!("{record}\n"));
+            parent = Some(uuid);
+        }
+        std::fs::write(source.path().unwrap(), saved).unwrap();
+        source
+    }
+
+    /// A chat is told only what is new where its provider's own record has the
+    /// instructions, whole and last, and nothing was put in their place.
+    #[test]
+    fn a_chat_has_its_instructions_only_where_its_provider_saved_them() {
+        use crate::chat::run_again;
+        const RULES: &str = "Look at the release\n\nv1";
+        let user = |text: &str| serde_json::json!({"type":"user","message":{"role":"user","content":text}});
+        let said = serde_json::json!({"type":"assistant","message":{"role":"assistant","id":"m",
+            "content":[{"type":"text","text":RULES}]}});
+        let mut compacted = user("This session goes on from one that ran out of context.");
+        compacted["isCompactSummary"] = true.into();
+        let told = Told::fixture(RULES, &[("Only report", Holds::Others)]);
+        let short = run_again::of(uuid::Uuid::nil(), None);
+        let again = chat::ask_again(RULES, chat::CONTINUE_AFTER_CUT);
+        let others = run_again::replacing("Forgotten since");
+        let replaced = run_again::replacing(RULES);
+        for (messages, has) in [
+            (vec![], Instructions::Missing),
+            (vec![user("Hello")], Instructions::Missing),
+            (vec![user(RULES), said.clone()], Instructions::Same),
+            // One that it was stopped on before it did anything may be taken back.
+            (vec![user(RULES)], Instructions::Unclear),
+            (vec![user(&again), said.clone()], Instructions::Same),
+            (
+                vec![user(RULES), said.clone(), user(&short), user("And?")],
+                Instructions::Same,
+            ),
+            // What others quote of them, or the agent says, isn't them.
+            (vec![said.clone()], Instructions::Missing),
+            (vec![user(&format!("> {RULES}"))], Instructions::Missing),
+            (vec![user(&short)], Instructions::Missing),
+            (vec![user(RULES), compacted.clone()], Instructions::Unclear),
+            (
+                vec![user(RULES), compacted, user(RULES), said.clone()],
+                Instructions::Same,
+            ),
+            (vec![user(RULES), user("Only report")], Instructions::Others),
+            (
+                vec![user(RULES), user("Only report"), user(&short)],
+                Instructions::Others,
+            ),
+            (
+                vec![user("Only report"), user(&replaced), said.clone()],
+                Instructions::Same,
+            ),
+            (vec![user(RULES), user(&others)], Instructions::Others),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = saved_claude(root.path(), &messages);
+            assert_eq!(
+                source.instructions(&Rollouts::default(), &told).unwrap(),
+                has,
+                "{messages:?}"
+            );
+        }
+        // Claude's record keeps what it went back from, on another branch.
+        let after = |parent: Option<u128>, mut message: serde_json::Value| {
+            message["parentUuid"] = parent
+                .map(|parent| uuid::Uuid::from_u128(parent).to_string())
+                .into();
+            message
+        };
+        let hello = || user("Hello");
+        let mut aside = after(None, hello());
+        aside["isSidechain"] = true.into();
+        for (messages, has) in [
+            (
+                vec![user(RULES), said.clone(), after(None, hello())],
+                Instructions::Unclear,
+            ),
+            (
+                vec![hello(), user(RULES), said.clone(), after(Some(1), hello())],
+                Instructions::Unclear,
+            ),
+            (
+                vec![user(RULES), said.clone(), hello(), after(Some(2), hello())],
+                Instructions::Same,
+            ),
+            (vec![user(RULES), said.clone(), aside], Instructions::Same),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let source = saved_claude(root.path(), &messages);
+            assert_eq!(
+                source.instructions(&Rollouts::default(), &told).unwrap(),
+                has,
+                "{messages:?}"
+            );
+        }
+        let root = tempfile::tempdir().unwrap();
+        let source = saved_claude(root.path(), &[user(RULES)]);
+        std::fs::remove_file(source.path().unwrap()).unwrap();
+        assert!(source.instructions(&Rollouts::default(), &told).is_err());
+    }
+
+    /// Codex says in a record of its own that it took turns back, and its
+    /// conversation still shows them.
+    #[test]
+    fn a_codex_chat_that_took_turns_back_may_lack_its_instructions() {
+        let told = Told::fixture("Look at the release", &[]);
+        let event = |payload: serde_json::Value| {
+            format!(
+                "{}\n",
+                serde_json::json!({"type":"event_msg","payload":payload})
+            )
+        };
+        let asked = |text: &str| {
+            let message = serde_json::json!({"type":"response_item","payload":{
+                "type":"message","role":"user","content":[{"type":"input_text","text":text}]}});
+            format!("{TURN}{message}\n{}", saved_message("m", "Done"))
+        };
+        let compacted = format!(
+            "{}\n",
+            serde_json::json!({"type":"compacted","payload":{"message":"So far"}})
+        );
+        let back = r#""type":"thread_rolled_back""#;
+        for (saved, has) in [
+            (asked("Look at the release"), Instructions::Same),
+            (
+                asked("Look at the release") + &asked(back),
+                Instructions::Same,
+            ),
+            (
+                asked("Look at the release")
+                    + &event(serde_json::json!({"type":"thread_rolled_back","num_turns":1})),
+                Instructions::Unclear,
+            ),
+            (
+                asked("Look at the release")
+                    + &event(serde_json::json!({"type":"thread_rolled_back","num_turns":1}))
+                    + &asked("Look at the release"),
+                Instructions::Same,
+            ),
+            (
+                asked("Look at the release") + &compacted,
+                Instructions::Unclear,
+            ),
+            (asked("Look at it"), Instructions::Missing),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (source, path) = codex_source(root.path());
+            std::fs::write(path, &saved).unwrap();
+            assert_eq!(
+                source.instructions(&Rollouts::default(), &told).unwrap(),
+                has,
+                "{saved}"
+            );
+        }
     }
 
     #[test]

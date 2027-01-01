@@ -18,11 +18,13 @@ mod history;
 mod kept_chat;
 mod standing;
 mod taking_turns;
+mod told;
 mod unsent;
 
 pub(super) use going_back::{settle_subagents, settle_unsent, settle_unstarted};
 pub(in crate::host) use kept_chat::{PutBack, RanWith};
 pub(super) use taking_turns::{TRIGGERED, resume, set_aside};
+pub(in crate::host) use told::{Holds, Told};
 pub(crate) use unsent::Unsent as UnsentRun;
 
 pub(super) fn workspace_title(name: &str) -> String {

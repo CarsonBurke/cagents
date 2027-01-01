@@ -21959,7 +21959,7 @@ fn compaction_notice_renders_as_structural_divider_with_block_rhythm() {
         started_at: Some(1_000),
         at: Some(1_000),
     };
-    assert!(step::is_compaction_notice(&compacted.content));
+    assert!(chat::is_compacted_notice(&compacted.content));
     assert_eq!(
         Rhythm::of(&compacted, turn::Slot::Commentary, false),
         Rhythm::Block
