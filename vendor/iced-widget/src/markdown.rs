@@ -375,9 +375,15 @@ impl Text {
                 code: *code,
                 drawn: None,
             },
-            Span::Drawn { text, link, drawn } => Run {
+            Span::Drawn {
+                text,
+                strikethrough,
+                link,
+                drawn,
+            } => Run {
                 text: text.clone(),
                 link: link.clone(),
+                strikethrough: *strikethrough,
                 drawn: Some(drawn.clone()),
                 ..Run::default()
             },
@@ -417,6 +423,7 @@ enum Span {
     },
     Drawn {
         text: String,
+        strikethrough: bool,
         link: Option<Uri>,
         drawn: Drawn,
     },
@@ -433,6 +440,7 @@ impl From<Run> for Span {
         match run.drawn {
             Some(drawn) => Span::Drawn {
                 text: run.text,
+                strikethrough: run.strikethrough,
                 link: run.link,
                 drawn,
             },
@@ -487,9 +495,15 @@ impl Span {
                     span
                 }
             }
-            Span::Drawn { text, link, drawn } => {
+            Span::Drawn {
+                text,
+                strikethrough,
+                link,
+                drawn,
+            } => {
                 let span = span(text.clone())
                     .font(style.font)
+                    .strikethrough(*strikethrough)
                     .inline_box(drawn.advance)
                     .line_height(drawn.line_height);
 

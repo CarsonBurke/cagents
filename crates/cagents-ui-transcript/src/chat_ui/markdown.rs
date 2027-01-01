@@ -1671,6 +1671,7 @@ impl SpanRef<'_> {
             // formula is drawn over, and its own glyphs are drawn clear.
             let span = span(text[range].to_owned())
                 .font(style.font)
+                .strikethrough(*strikethrough)
                 .inline_box(formula.advance())
                 .line_height(formula.line())
                 .color(math::clear(link.as_ref().map(|_| style.link_color)));

@@ -1865,6 +1865,10 @@ pub(super) fn paint(
             .to_absolute(font_size)
             .0;
         let baseline = font_size.0 + (height - font_size.0) / 2.0;
+        let color = match span.inline_box {
+            Some(_) => super::math::ink(span.color, defaults.text_color),
+            None => span.color.unwrap_or(defaults.text_color),
+        };
         for (draw, shift) in [
             (span.underline, font_size.0 * 0.08),
             (span.strikethrough, font_size.0 / 2.0),
@@ -1880,7 +1884,7 @@ pub(super) fn paint(
                         ),
                         ..Default::default()
                     },
-                    span.color.unwrap_or(defaults.text_color),
+                    color,
                 );
             }
         }
@@ -2586,6 +2590,48 @@ fn projected_decorations_stay_above_selection_and_find() {
             );
         }
     }
+}
+
+/// A formula's own text is clear, and its strikethrough was drawn in that.
+#[test]
+fn a_struck_out_formula_keeps_its_line() {
+    use iced::advanced::renderer::{Headless, Renderer};
+    let red = iced::Color::from_rgb(1.0, 0.0, 0.0);
+    let mut span = Span::new("x");
+    span.color = Some(super::math::clear(Some(red)));
+    span.inline_box = Some(4.0);
+    span.strikethrough = true;
+    span.line_height = Some(iced::widget::text::LineHeight::Absolute(24.0.into()));
+    let prepared = Prepared::new(
+        &[span],
+        20.0.into(),
+        iced::Font::default(),
+        400.0,
+        iced::widget::text::Wrapping::WordOrGlyph,
+    );
+    let projection = prepared.projection_rect(0.0, 100.0, 0.0, 400.0).unwrap();
+    let mut renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(400.0, 100.0));
+    renderer.reset(viewport);
+    paint(
+        &mut renderer,
+        &projection,
+        &prepared.spans,
+        None,
+        f32::INFINITY,
+        &selectable_prose::Matches {
+            ranges: &[],
+            current: 0..0,
+        },
+        0..0,
+        20.0.into(),
+        iced::Point::ORIGIN,
+        &cosmic::theme::active(),
+        &Default::default(),
+        &viewport,
+    );
+    let pixels = renderer.screenshot(iced::Size::new(400, 100), 1.0, iced::Color::WHITE);
+    assert_eq!(&pixels[(12 * 400 + 40) * 4..][..4], &[255, 0, 0, 255]);
 }
 
 #[test]

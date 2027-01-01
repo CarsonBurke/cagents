@@ -104,6 +104,20 @@ fn formulas_are_drawn_in_headings_tables_quotes_and_links() {
 }
 
 #[test]
+fn a_struck_out_formula_keeps_its_line() {
+    for source in ["~~$x$~~", "# ~~$$x$$~~"] {
+        let items = parse(source);
+        let (Item::Paragraph(text) | Item::Heading(_, text)) = &items[0] else {
+            panic!("expected text");
+        };
+        let run = text.runs().next().unwrap();
+        assert!(run.drawn.is_some() && run.strikethrough, "{source:?}");
+        let style = crate::design::markdown_settings(&cosmic::Theme::dark(), 14.0).style;
+        assert!(text.spans(style)[0].strikethrough, "{source:?}");
+    }
+}
+
+#[test]
 fn prices_shell_variables_and_code_stay_as_written() {
     for text in [
         "It costs $5 to $10.",
