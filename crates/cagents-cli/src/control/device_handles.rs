@@ -159,7 +159,8 @@ impl Missing {
             // `compact` takes only IDs; `resume` also takes agent names.
             ("No session or agent matches ", Takes::Id),
         ];
-        const RESUME_SUFFIX: &str = "; `cagents resume` lists the stopped sessions you can resume";
+        // After the program, which a refusal names with the device by now.
+        const RESUME_SUFFIX: &str = " resume` lists the stopped sessions you can resume";
         let (mut takes, rest) = NOT_HERE
             .iter()
             .find_map(|(start, takes)| Some((*takes, message.strip_prefix(start)?)))?;
@@ -488,7 +489,11 @@ mod tests {
             )
         };
         let tests_lab = [device("lab", vec![row(0x7c0f_ba49, Some("tests"), false)])];
-        for refusal in [&transcript as &dyn Fn(&str) -> String, &resume] {
+        // Shown for `--device local`, the command it gives names that.
+        let on_local = |handle: &str| {
+            resume(handle).replace("`cagents resume`", "`cagents --device local resume`")
+        };
+        for refusal in [&transcript as &dyn Fn(&str) -> String, &resume, &on_local] {
             assert_eq!(
                 hinted(&refusal("tests"), "tests", &saved, &tests_lab),
                 ". It is on another computer: write `lab:tests` instead"

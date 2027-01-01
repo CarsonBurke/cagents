@@ -20,6 +20,8 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
     let authority = effective_authority();
     let mut request = |operation| client.agent(authority.clone(), operation);
     let program = format::program();
+    // What a scope finds is on this computer; what someone typed may not be.
+    let typed = !arguments.sessions.is_empty();
     let named: Vec<String> = match scope(&arguments)? {
         None if !arguments.list && !arguments.sessions.is_empty() => arguments.sessions,
         scope => {
@@ -97,6 +99,17 @@ pub(super) fn resume(arguments: ResumeArgs) -> Result<CommandOutput, AppError> {
                 }
             }
         });
+    }
+    if typed {
+        // Each refusal fails only its own session, so the command as a whole
+        // has no error that could say where else one of them runs. Asking
+        // takes a connection of its own, once this one is done.
+        drop(client);
+        for result in &mut results {
+            if let Outcome::Failed { session, reason } = result {
+                device_handles::elsewhere(reason, std::slice::from_ref(session));
+            }
+        }
     }
     Ok(output(&results, &program))
 }
