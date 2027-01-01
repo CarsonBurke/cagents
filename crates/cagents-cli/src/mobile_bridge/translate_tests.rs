@@ -1893,7 +1893,7 @@ fn a_reopened_chat_shows_only_the_time_of_its_last_exchange() {
     assert_eq!(conversation_state(&parked).last_active, None);
 
     let mut failed_mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
-    failed_mirror.resume_failure = Some("The agent couldn't start.".into());
+    failed_mirror.resume_failure = Some(("The agent couldn't start.".into(), true));
     let mut parked_failed = saved.clone();
     parked_failed.exited = true;
     parked_failed.ready = false;

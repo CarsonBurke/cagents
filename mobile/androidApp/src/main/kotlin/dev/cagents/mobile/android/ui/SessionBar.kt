@@ -119,6 +119,7 @@ internal data class SessionHeading(
                 limited -> limit
                 stopped && failed -> wentWrong(listed)
                 state.busy && listed == AgentStanding.Stopping -> standingText(listed, null)
+                state.standing == AgentStanding.Failed && !stopped -> null
                 else -> standingText(state.standing, state.background)
             }
             return SessionHeading(
@@ -136,7 +137,7 @@ internal data class SessionHeading(
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped && failed && !limited && !lost,
+                failed = stopped && (failed || state.standing == AgentStanding.Failed) && !limited && !lost,
                 limited = limited && !lost,
                 background = !state.exited && !lost && saved == null && inBackground(state.activity, state.standing, state.background),
             )
