@@ -281,7 +281,18 @@ pub fn diverged(source: &Session, replacement: &Session) -> bool {
 
 /// As [`diverged`], for what [`stage_removed`] refuses.
 pub fn diverged_removed(source: &Session, replacement: &Session) -> bool {
-    let compare = || match compressed_removed(source, replacement).map_err(io::Error::other)? {
+    matches!(compare_removed(source, replacement), Ok(Overlap::Divergent))
+}
+
+/// Whether the conversation of `source`, whose account was removed, went on
+/// under `replacement`'s account. [`stage_removed`] leaves that as it is.
+pub fn went_on_elsewhere(source: &Session, replacement: &Session) -> bool {
+    matches!(compare_removed(source, replacement), Ok(Overlap::Extended))
+}
+
+/// What `replacement`'s account holds of a removed account's conversation.
+fn compare_removed(source: &Session, replacement: &Session) -> io::Result<Overlap> {
+    match compressed_removed(source, replacement).map_err(io::Error::other)? {
         Some(compressed) => {
             let (path, destination) = compressed?;
             let decode = decode_for(&destination);
@@ -297,8 +308,7 @@ pub fn diverged_removed(source: &Session, replacement: &Session) -> bool {
             let (path, destination, _) = locate(source, replacement).map_err(io::Error::other)?;
             compare_copy(&path, &destination, None)
         }
-    };
-    matches!(compare(), Ok::<_, io::Error>(Overlap::Divergent))
+    }
 }
 
 fn compare_copy(path: &Path, destination: &Path, decode: Option<Decode>) -> io::Result<Overlap> {

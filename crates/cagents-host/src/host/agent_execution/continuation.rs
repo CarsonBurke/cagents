@@ -3017,7 +3017,11 @@ impl<'a> Attempt<'a> {
                 // One whose history still can't be read after so many attempts
                 // may never be. The others, or its own account, are left.
                 let removed = original.is_none();
+                // Nor may this go on by itself where someone else did.
+                let went_on =
+                    || removed && !self.begin.pressed && went_on_under(source, &choice.account);
                 if history_refused(source, &choice.account, removed)
+                    || went_on()
                     || picked.is_none()
                         && self.is_last_attempt()
                         && !can_stage(source, &choice.account, removed)
@@ -3330,6 +3334,7 @@ impl<'a> Attempt<'a> {
     ) -> Result<chat::Session, Box<Outcome>> {
         let chat = self.chat;
         self.still_stopped(&source.launch)?;
+        self.still_stopped_elsewhere(source, &replacement)?;
         // Someone can have chosen less for it outside cagents while it waited.
         if narrowed_meanwhile(self.host, source, kept) {
             return Err(Outcome::after(After::Look).into());
@@ -4393,7 +4398,7 @@ fn carry_picked(
                 Err("This chat is paused and couldn't be opened again. Resume it, then try again.".into())
             }
             // Someone went on with it, or it was put away.
-            After::Over => Ok(withdrawn),
+            After::Over | After::WentOn => Ok(withdrawn),
             // Only an automation's run waits for a slot, and this is none. Nor
             // does what the person chose give way to what they lined up.
             After::Look | After::Refused | After::Stays | After::Slot | After::Holds => {
@@ -4542,6 +4547,15 @@ fn history_refused(source: &chat::Session, account: &Account, removed: bool) -> 
                     || handoff::diverged(source, &replacement)
             }
         })
+}
+
+/// Whether the conversation of `source`, whose account was removed, went on
+/// under `account` from a copy it has.
+fn went_on_under(source: &chat::Session, account: &Account) -> bool {
+    let mut replacement = source.account_successor();
+    account
+        .bind_launch(&mut replacement.launch.recipe)
+        .is_ok_and(|()| handoff::went_on_elsewhere(source, &replacement))
 }
 
 /// Whether the history of `source` can be made ready for `account` now.

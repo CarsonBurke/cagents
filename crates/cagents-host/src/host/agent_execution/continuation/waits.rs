@@ -25,7 +25,7 @@ use super::{
     resume, runtime, sooner, speaks_of_usage, unfinished, with_registry,
 };
 use crate::{
-    account::AccountId,
+    account::{AccountId, handoff},
     agent::Provider,
     agent_execution::{
         HostedSession, directory::UsageLimit, permission::allows_no_more, same_chat_process,
@@ -249,6 +249,9 @@ pub(super) enum After {
     Stays,
     /// The person came first.
     Over,
+    /// Someone went on with the conversation, as its history shows. It is over,
+    /// unless the person said meanwhile that this is to go on all the same.
+    WentOn,
 }
 
 pub(super) enum Stepped {
@@ -1053,14 +1056,18 @@ impl Continuations {
             // What the person asked for outlasts what came in between, and so
             // does what they asked for while this looked, which it didn't know.
             let unheard = followed.pressed && !begin.pressed;
-            followed.pressed &= matches!(outcome.after, After::Look | After::Refused)
+            let after_ = match outcome.after {
+                After::WentOn if unheard => After::Look,
+                after_ => after_,
+            };
+            followed.pressed &= matches!(after_, After::Look | After::Refused)
                 || unheard
                     && matches!(
-                        outcome.after,
+                        after_,
                         After::Waits | After::Holds | After::Closed | After::Slot
                     );
             followed.overdue = false;
-            followed.failures = match outcome.after {
+            followed.failures = match after_ {
                 // The person's word is worth as many attempts as at first.
                 After::Refused if unheard => 0,
                 After::Refused => followed.failures.saturating_add(1),
@@ -1071,11 +1078,11 @@ impl Continuations {
                 After::Look | After::Closed => followed.failures,
                 _ => 0,
             };
-            match outcome.after {
+            match after_ {
                 After::Look | After::Closed | After::Refused if outcome.why.is_none() => {}
                 _ => followed.trouble.clone_from(&outcome.why),
             }
-            let look = match outcome.after {
+            let look = match after_ {
                 After::Waits if followed.pressed => None,
                 After::Waits => Some(RECHECK),
                 After::Look => Some(SETTLING),
@@ -1085,14 +1092,16 @@ impl Continuations {
                 _ => None,
             };
             followed.look = look.map(|look| after(now, look));
-            match outcome.after {
+            match after_ {
                 // None of the others had room, and what failed can have passed
                 // by the time one does.
                 After::Waits => followed.failed.clear(),
                 _ => followed.failed.extend(outcome.failed.clone()),
             }
-            followed.closed_to.extend(outcome.closed_to.clone());
-            followed.closed = match outcome.after {
+            if !unheard {
+                followed.closed_to.extend(outcome.closed_to.clone());
+            }
+            followed.closed = match after_ {
                 After::Closed => followed.closed + 1,
                 After::Look => followed.closed,
                 _ => 0,
@@ -1114,20 +1123,20 @@ impl Continuations {
             }
             if outcome.successor.is_some() {
                 followed.original = false;
-                if outcome.after != After::Holds {
+                if after_ != After::Holds {
                     // The next look finds where it is.
                     followed.turn = None;
                 }
             }
-            if outcome.after == After::Waits {
+            if after_ == After::Waits {
                 // The window waits for usage as well.
                 followed.gave_way = None;
             }
             let trouble = followed
                 .trouble
                 .clone()
-                .filter(|_| promised.is_none() && (given_up || outcome.after == After::Stays));
-            if matches!(outcome.after, After::Asked | After::Unsure) {
+                .filter(|_| promised.is_none() && (given_up || after_ == After::Stays));
+            if matches!(after_, After::Asked | After::Unsure) {
                 state.next_start = after(now, SPACING);
             }
             (
@@ -1136,7 +1145,7 @@ impl Continuations {
                 } else if given_up {
                     After::Stays
                 } else {
-                    outcome.after
+                    after_
                 },
                 turn.map(|turn| (chat, turn)),
                 trouble,
@@ -1150,7 +1159,7 @@ impl Continuations {
         }
         let settled = match after_ {
             After::Asked => self.over(courier, host, lineage, None),
-            After::Over => {
+            After::Over | After::WentOn => {
                 self.ended_or_over(courier, host, lineage, stopped, outcome.successor.as_ref())
             }
             After::Stays => {
@@ -1524,7 +1533,7 @@ impl Attempt<'_> {
             return Ok(());
         }
         match went_on(&self.wait, launch, None) {
-            Some(true) => Err(Outcome::after(After::Over).into()),
+            Some(true) => Err(Outcome::after(After::WentOn).into()),
             None if self.wait.unsaid.is_some()
                 || self.continuations.has_failed(self.wait.lineage) =>
             {
@@ -1533,6 +1542,29 @@ impl Attempt<'_> {
             None if self.wait.run.is_none() => Err(Outcome::after(After::Unsure).into()),
             _ => Ok(()),
         }
+    }
+
+    /// Whether nobody went on with the conversation, whose account was removed,
+    /// under the account of `replacement`. That can have a copy from before,
+    /// which opens as a conversation of its own, so this wait doesn't hear of
+    /// it. What comes of the attempt where someone did: only the person sends
+    /// more there.
+    pub(super) fn still_stopped_elsewhere(
+        &self,
+        source: &Session,
+        replacement: &Session,
+    ) -> Result<(), Box<Outcome>> {
+        if self.begin.pressed {
+            return Ok(());
+        }
+        if went_on(&self.wait, &replacement.launch, None) == Some(true) {
+            return Err(Outcome::after(After::WentOn).into());
+        }
+        // There is more, but not plainly a message after the limit.
+        if handoff::went_on_elsewhere(source, replacement) {
+            return Err(Outcome::refused().into());
+        }
+        Ok(())
     }
 
     /// Opens the conversation, last in `source`, as `replacement` under another
@@ -2646,6 +2678,8 @@ pub(super) fn wait_again(
             followed.look = None;
             followed.failures = 0;
             followed.failed.clear();
+            // One where someone else went on is open to the person's word.
+            followed.closed_to.clear();
             followed.pressed = starts;
             followed.gave_way = None;
         }
@@ -2811,6 +2845,7 @@ impl Continuations {
         }
         let followed = state.waits.entry(lineage).or_default();
         followed.pressed = true;
+        followed.closed_to.clear();
         followed.look = None;
         followed.gave_way = None;
         true

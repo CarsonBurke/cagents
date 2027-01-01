@@ -1058,19 +1058,33 @@ impl Limited {
             .iter()
             .map(|text| (uuid::Uuid::new_v4().to_string(), *text));
         let path = self.history(&self.accounts.default);
-        let conversation = path.file_stem().unwrap().to_str().unwrap().to_owned();
         let rows: String = std::iter::once(first)
             .chain(later)
-            .map(|(uuid, text)| {
-                let row = serde_json::json!({
-                    "type": "user", "sessionId": conversation, "uuid": uuid, "parentUuid": null,
-                    "timestamp": "2026-11-01T00:00:00.000Z",
-                    "message": {"role": "user", "content": text},
-                });
-                format!("{row}\n")
-            })
+            .map(|(uuid, text)| saved_message(&path, &uuid, text))
             .collect();
         std::fs::write(path, rows).unwrap();
+    }
+
+    fn other_has_room(&self) {
+        self.accounts
+            .keep(&self.accounts.other, UsageStatus::Ok, 0.0);
+    }
+
+    /// The other account has a copy of the history with `more` after it.
+    /// Returns all of that.
+    fn copy_history_with(&self, more: &str) -> String {
+        let own = std::fs::read_to_string(self.history(&self.accounts.default)).unwrap();
+        let there = self.history(&self.accounts.other);
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        let copied = own + more;
+        std::fs::write(there, &copied).unwrap();
+        copied
+    }
+
+    /// A message as Claude saves it in the conversation's history.
+    fn message(&self, text: &str) -> String {
+        let path = self.history(&self.accounts.default);
+        saved_message(&path, &uuid::Uuid::new_v4().to_string(), text)
     }
 
     /// Claude's history has an older message where the stopped one was.
@@ -1324,6 +1338,17 @@ impl Limited {
         assert_ne!(*successor, self.chat.id);
         assert_eq!(at, home.to_str().unwrap());
         *successor
+    }
+
+    /// It moves, and is asked to go on from what the other account `had`.
+    fn assert_goes_on_with_the_copy(&self, had: &str) {
+        eventually("the conversation being asked to go on", || {
+            self.scan();
+            self.prompts().len() == 2
+        });
+        self.assert_moved();
+        let there = std::fs::read_to_string(self.history(&self.accounts.other)).unwrap();
+        assert!(there.starts_with(had), "{there}");
     }
 
     /// Holds the move back while a test arranges the rest, and then lets it
@@ -3037,17 +3062,9 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     if isolated("host::agent_execution::continuation::tests::a_paused_wait_on_a_removed_account_moves_to_one_with_room").is_some() {
         return;
     }
-    let chat = Limited::held("1", |accounts, _| {
-        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
-    });
-    chat.run_out();
-    chat.settled();
-    let chat = chat.over_a_reboot(&[]);
-    chat.pause_reopened();
+    let chat = paused_wait_on_a_removed_account();
     let starts = chat.starts(&chat.accounts.default);
-    chat.remove_account();
-    chat.accounts
-        .keep(&chat.accounts.other, UsageStatus::Ok, 0.0);
+    chat.other_has_room();
     chat.look_now();
     eventually("the conversation being asked to go on", || {
         chat.scan();
@@ -3056,6 +3073,120 @@ fn a_paused_wait_on_a_removed_account_moves_to_one_with_room() {
     chat.assert_moved();
     assert!(chat.prompts()[1].contains("Continued on Work. Personal was archived."));
     assert_eq!(chat.starts(&chat.accounts.default), starts);
+}
+
+/// A row of the Claude history at `path` for the message `uuid`.
+fn saved_message(path: &Path, uuid: &str, text: &str) -> String {
+    let row = serde_json::json!({
+        "type": "user", "sessionId": path.file_stem().unwrap().to_str(), "uuid": uuid,
+        "parentUuid": null, "timestamp": "2026-11-01T00:00:00.000Z",
+        "message": {"role": "user", "content": text},
+    });
+    format!("{row}\n")
+}
+
+/// A wait whose conversation is paused and whose account was removed. It has
+/// nowhere to go until the other has room.
+fn paused_wait_on_a_removed_account() -> Limited {
+    let chat = Limited::held("1", |accounts, _| {
+        accounts.keep(&accounts.other, UsageStatus::Limited, 1.0);
+    });
+    chat.run_out();
+    chat.settled();
+    let chat = chat.over_a_reboot(&[]);
+    chat.pause_reopened();
+    chat.remove_account();
+    chat
+}
+
+/// The account's chats were copied when it was removed.
+#[test]
+fn a_wait_on_a_removed_account_goes_on_from_an_unchanged_copy() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_goes_on_from_an_unchanged_copy").is_some() {
+        return;
+    }
+    let chat = paused_wait_on_a_removed_account();
+    chat.copy_history_with("");
+    chat.other_has_room();
+    chat.look_now();
+    eventually("the conversation being asked to go on", || {
+        chat.scan();
+        chat.prompts().len() == 2
+    });
+    chat.assert_moved();
+}
+
+/// Someone opened the copy from the saved chats and went on there. That is a
+/// conversation of its own, so nothing ended this wait.
+#[test]
+fn a_wait_on_a_removed_account_asks_nothing_where_someone_went_on_with_the_copy() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_asks_nothing_where_someone_went_on_with_the_copy").is_some() {
+        return;
+    }
+    let chat = paused_wait_on_a_removed_account();
+    let later = chat.copy_history_with(&chat.message("Went on over here"));
+    chat.other_has_room();
+    chat.assert_rests();
+    eventually("the wait ending", || {
+        chat.scan();
+        chat.wait().is_none()
+    });
+    assert_eq!(chat.starts(&chat.accounts.other), 0);
+    let there = std::fs::read_to_string(chat.history(&chat.accounts.other)).unwrap();
+    assert_eq!(there, later);
+}
+
+/// The copy has more, which may not be a message: that is the person's to tell.
+#[test]
+fn a_wait_on_a_removed_account_goes_on_only_when_told_where_the_copy_has_anything_more() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_goes_on_only_when_told_where_the_copy_has_anything_more").is_some() {
+        return;
+    }
+    let chat = paused_wait_on_a_removed_account();
+    let later = chat.copy_history_with("{}\n");
+    chat.other_has_room();
+    chat.assert_rests();
+    assert_eq!(chat.starts(&chat.accounts.other), 0);
+    let there = std::fs::read_to_string(chat.history(&chat.accounts.other)).unwrap();
+    assert_eq!(there, later);
+    chat.plan(Some(LimitWaitChange::Start));
+    chat.assert_goes_on_with_the_copy(&later);
+}
+
+/// The person's own word to go on counts where someone went on, too.
+#[test]
+fn a_wait_on_a_removed_account_goes_on_with_a_longer_copy_when_told() {
+    if isolated("host::agent_execution::continuation::tests::a_wait_on_a_removed_account_goes_on_with_a_longer_copy_when_told").is_some() {
+        return;
+    }
+    let chat = paused_wait_on_a_removed_account();
+    let later = chat.copy_history_with(&chat.message("Went on over here"));
+    chat.assert_rests();
+    chat.started_while_accounts_are_read(|| chat.other_has_room());
+    chat.assert_goes_on_with_the_copy(&later);
+}
+
+/// It was finding out by itself, which by itself ends the wait.
+#[test]
+fn start_counts_while_the_daemon_finds_that_someone_went_on_with_the_copy() {
+    if isolated("host::agent_execution::continuation::tests::start_counts_while_the_daemon_finds_that_someone_went_on_with_the_copy").is_some() {
+        return;
+    }
+    let chat = paused_wait_on_a_removed_account();
+    let later = chat.copy_history_with(&chat.message("Went on over here"));
+    chat.assert_rests();
+    let reservations = Arc::clone(chat.host.account_reservations());
+    let routing = account_selection::Routing::lock(&reservations);
+    let unused = Arc::strong_count(&reservations);
+    chat.other_has_room();
+    chat.continuations().continuations().look_now();
+    chat.continuations().wake();
+    eventually("an account being looked for", || {
+        Arc::strong_count(&reservations) > unused
+    });
+    chat.plan(Some(LimitWaitChange::Start));
+    drop(routing);
+    chat.assert_goes_on_with_the_copy(&later);
 }
 
 /// A paused agent whose account was removed.
