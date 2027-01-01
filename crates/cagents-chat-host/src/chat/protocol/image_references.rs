@@ -192,8 +192,10 @@ pub(super) fn restore_list<'a>(
         labeled.push((label_number(label)?, source.as_str()));
         references.push(Some(labeled.len() - 1));
     }
+    // With no label there is no claim to check, and the lines aren't the
+    // person's words: each image is beside them without an identity.
     if labeled.is_empty() {
-        return None;
+        return Some((plain, vec![None; sources.len()]));
     }
     let restored = crate::chat::attachment_assets::restore_numbers(labeled)?;
     let mut ids = std::collections::HashSet::new();
@@ -397,6 +399,24 @@ mod tests {
             "\nImage inputs (in order):\n[Image 3]: /store/a.png\nUnlabeled image: /home/me/shot.png\n[Image 7]: /store/b.png"
         );
         assert!(!list.contains(&first.id.to_string()) && !list.contains(&first.sha256));
+    }
+
+    #[test]
+    fn a_list_without_labels_is_still_not_the_persons_words() {
+        let shot = Path::new("/home/me/shot.png");
+        let list = image_list(&[(None, shot), (None, Path::new("/home/me/two.png"))]).unwrap();
+        let sent = format!("Compare these{list}");
+        let source = "data:image/png;base64,iVBORw0KGgo=".to_owned();
+        let sources = [source.clone(), source];
+        assert_eq!(
+            restore_list(&sent, &sources),
+            Some(("Compare these", vec![None, None]))
+        );
+        // Only a line for each image beside it is a list of them.
+        assert_eq!(restore_list(&sent, &sources[..1]), None);
+        assert_eq!(restore_list(&sent, &[]), None);
+        let words = format!("Compare these{LIST_HEADING}\nthis and that");
+        assert_eq!(restore_list(&words, &sources[..1]), None);
     }
 
     #[test]

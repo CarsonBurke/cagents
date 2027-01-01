@@ -173,6 +173,11 @@ impl Replay {
         self.close_user_unless(false);
         self.trim();
         let mut items = Vec::from(self.items);
+        // A message of images alone has no words once their list is off it.
+        items.retain(|item| {
+            item.role != Role::User
+                || !matches!(&item.content, ItemContent::Text { text, .. } if text.is_empty())
+        });
         if self.dropped {
             items.insert(
                 0,
