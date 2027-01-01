@@ -112,7 +112,7 @@ pub(in crate::app::chat_ui) enum NoteTone {
     /// earlier messages).
     Progress,
     /// Calm informational state (already stopping, returning to composer,
-    /// new-chat defaults).
+    /// waiting to reopen, new-chat defaults).
     Info,
     /// Genuine refusal, missing tool, or condition the reader should watch.
     Warning,
@@ -147,7 +147,7 @@ impl Cause {
             Self::FindingOwnMessage | Self::StartingEdited | Self::StartingAnother => {
                 NoteTone::Progress
             }
-            Self::Stopping | Self::Returning => NoteTone::Info,
+            Self::Stopping | Self::Returning | Self::Reopening(_) => NoteTone::Info,
             Self::Recalling | Self::Sending(_) | Self::ProviderStopped => NoteTone::Warning,
         }
     }
