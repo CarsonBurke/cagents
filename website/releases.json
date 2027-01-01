@@ -1,5 +1,26 @@
 [
   {
+    "tag": "v0.2.27",
+    "date": "2026-12-31",
+    "headline": "Chats come back by themselves after an update, and you can chat with OpenCode.",
+    "new": [
+      "Chat with OpenCode, beside Claude, Codex, Antigravity, Muse and Oh My Pi.",
+      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments.",
+      "Formulas are drawn in Markdown files and pull request descriptions, as they are in chats.",
+      "Change a keyboard shortcut by pressing it in Settings → Keyboard, then the new keys.",
+      "Choose how long a merged worktree is kept before cagents deletes it, on linked computers too."
+    ],
+    "fixed": [
+      "After an update or a restart, chats connect again by themselves.",
+      "Scroll and search through every message of a paused Claude or Codex chat, without starting its agent.",
+      "Folders with hundreds of files scroll in one list instead of pages of 400.",
+      "Queued messages you already took back into a draft are no longer added to it twice."
+    ],
+    "install": [
+      "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
+    ]
+  },
+  {
     "tag": "v0.2.26",
     "date": "2026-12-31",
     "headline": "A message reaches Claude while a command runs, and a Claude or Antigravity chat whose agent had stopped goes on when you write.",
