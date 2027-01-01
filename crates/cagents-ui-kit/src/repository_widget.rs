@@ -1061,6 +1061,12 @@ pub enum RepositoryAction {
         card: CardId,
         editor_id: String,
     },
+    /// Copies the selected device file here and opens it in this computer's
+    /// default app, saving edits back to the device when supported. The
+    /// application handles this.
+    OpenInSystemApp {
+        card: CardId,
+    },
     /// Puts the whole of the image the pane shows on the clipboard. The
     /// application answers it, from the pixels already decoded for display.
     CopyImage {
@@ -1437,6 +1443,7 @@ impl RepositoryAction {
             | Self::Redo { card }
             | Self::BackToFiles { card }
             | Self::OpenExternal { card, .. }
+            | Self::OpenInSystemApp { card }
             | Self::CopyImage { card }
             | Self::StageSelected { card, .. }
             | Self::StageHunk { card, .. }

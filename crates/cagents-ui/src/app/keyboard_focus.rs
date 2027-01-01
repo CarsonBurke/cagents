@@ -53,7 +53,7 @@ pub(super) struct State {
     /// Where the keyboard goes back to once the dialogs have closed, if the
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
-    dialog_opener: Option<widget::Id>,
+    pub(super) dialog_opener: Option<widget::Id>,
     /// Set while what is shown follows from something other than a choice made
     /// here; see [`Cagents::unasked`].
     unasked: Option<Unasked>,

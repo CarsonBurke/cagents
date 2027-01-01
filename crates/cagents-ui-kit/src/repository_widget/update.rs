@@ -166,6 +166,7 @@ impl RepositoryRuntime {
                 | RepositoryAction::ApplyDiffBasis { .. }
                 | RepositoryAction::SelectCommittedBasis { .. }
                 | RepositoryAction::OpenExternal { .. }
+                | RepositoryAction::OpenInSystemApp { .. }
                 | RepositoryAction::CopyImage { .. }
         ) && std::mem::take(&mut self.toolbar_overflow_open)
         {
@@ -223,6 +224,7 @@ impl RepositoryRuntime {
             RepositoryAction::NewTerminal { .. }
             | RepositoryAction::AskAboutLines { .. }
             | RepositoryAction::OpenInDeviceFiles { .. }
+            | RepositoryAction::OpenInSystemApp { .. }
             | RepositoryAction::CopyImage { .. }
             | RepositoryAction::DirectorySearchLoaded { .. } => Task::none(),
             RepositoryAction::Clipboard { card, op } => {

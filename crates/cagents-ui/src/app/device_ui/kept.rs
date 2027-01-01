@@ -7,9 +7,6 @@ use super::*;
 pub(in crate::app) struct KeptFiles {
     device: Option<String>,
     directory: PathBuf,
-    /// The open file's name in `directory`. What was typed in it is kept
-    /// apart, and put back as the file is read.
-    file: Option<PathBuf>,
     #[serde(deserialize_with = "crate::sidebar::known_or_default")]
     panel: Panel,
 }
@@ -25,22 +22,14 @@ impl Cagents {
         }
         // Another folder typed in the shown one's place isn't open before it
         // is asked for.
-        let (directory, file) = match &state.pending {
-            Some(Operation::List { path }) => (path, &state.linked_file),
-            _ => (
-                &state.directory,
-                if state.file.is_some() {
-                    &state.file
-                } else {
-                    &state.linked_file
-                },
-            ),
+        let directory = match &state.pending {
+            Some(Operation::List { path }) => path,
+            _ => &state.directory,
         };
         directory.to_str()?;
         Some(KeptFiles {
             device: selected_device(),
             directory: directory.clone(),
-            file: file.clone().filter(|file| file.to_str().is_some()),
             panel: state.panel,
         })
     }
@@ -52,16 +41,9 @@ impl Cagents {
             false.hash(state);
             return;
         }
-        let (directory, file) = match &files.pending {
-            Some(Operation::List { path }) => (path, &files.linked_file),
-            _ => (
-                &files.directory,
-                if files.file.is_some() {
-                    &files.file
-                } else {
-                    &files.linked_file
-                },
-            ),
+        let directory = match &files.pending {
+            Some(Operation::List { path }) => path,
+            _ => &files.directory,
         };
         let Some(directory) = directory.to_str() else {
             false.hash(state);
@@ -72,7 +54,6 @@ impl Cagents {
             .map(|device| device.name.as_str())
             .hash(state);
         directory.hash(state);
-        file.as_ref().and_then(|file| file.to_str()).hash(state);
         files.panel.hash(state);
     }
 
@@ -81,17 +62,9 @@ impl Cagents {
             return Task::none();
         }
         let path = (!kept.directory.as_os_str().is_empty()).then_some(kept.directory);
-        let opened = self.update_device(match (path, kept.file) {
-            (Some(folder), Some(file)) if kept.panel == Panel::Files => Action::OpenFile {
-                path: folder.join(file),
-                fragment: None,
-            },
-            (path, _) => Action::OpenIn {
-                path,
-                panel: kept.panel,
-            },
-        });
-        self.device_ui.linked_again = self.device_ui.linked_file.is_some();
-        opened
+        self.update_device(Action::OpenIn {
+            path,
+            panel: kept.panel,
+        })
     }
 }
