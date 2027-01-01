@@ -1960,14 +1960,7 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                            text_editor::Binding::Backspace
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteWordBackward)
             ));
         }
 
@@ -1977,14 +1970,7 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::Home),
-                            text_editor::Binding::Backspace
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteLineBackward)
             ));
         }
 
@@ -1994,31 +1980,17 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::End),
-                            text_editor::Binding::Delete
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteLineForward)
             ));
         }
 
         assert!(matches!(
             composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), true, true),
-            Some(text_editor::Binding::Backspace)
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             draft_key_binding_for(focused(Named::Backspace, Modifiers::CTRL), false, false),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                        text_editor::Binding::Backspace
-                    ]
-                )
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             composer_key_binding_for(

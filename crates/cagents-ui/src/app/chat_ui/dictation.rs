@@ -1657,6 +1657,7 @@ impl Cagents {
 
     /// Starts downloading `model`, from a pane or from Settings.
     pub(in crate::app) fn dictation_install(&mut self, model: &'static str) -> Result<(), String> {
+        self.settings_ui.dictation_confirm_remove = None;
         let shared = &mut self.chat_ui.dictation;
         if shared.client.installing() == Some(model) {
             return Ok(());
@@ -1684,6 +1685,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn dictation_remove(&mut self, model: &'static str) {
+        self.settings_ui.dictation_confirm_remove = None;
         // A helper holding this model would keep its files open.
         if self.chat_ui.dictation.sessions.is_empty() {
             self.chat_ui.dictation.client.release();
@@ -1702,6 +1704,10 @@ impl Cagents {
             downloading: shared.progress,
             problem: shared.problem.as_deref(),
             failed: &shared.failed,
+            confirm_remove: self
+                .settings_ui
+                .dictation_confirm_remove
+                .filter(|id| shared.installed.contains(id)),
         }
     }
 
@@ -1808,11 +1814,19 @@ impl Cagents {
                     return Task::none();
                 }
                 self.chat_ui.dictation.client.release();
-                self.dictation_lost(
-                    problem
-                        .as_deref()
-                        .unwrap_or("Dictation stopped unexpectedly."),
-                );
+                let problem = problem
+                    .as_deref()
+                    .unwrap_or("Dictation stopped unexpectedly.");
+                if problem == crate::dictation::VERSION_MISMATCH {
+                    self.status = Some(
+                        TransientNotice::warning(
+                            Raised::Asked,
+                            "Dictation is from a different version of cagents.",
+                        )
+                        .with_key(NoticeKey::WindowVersionMismatch),
+                    );
+                }
+                self.dictation_lost(problem);
                 Task::none()
             }
             Update::Install { model, event } => {

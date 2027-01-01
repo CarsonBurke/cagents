@@ -3878,6 +3878,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
             title: None,
             device: None,
             id: None,
+            asks: false,
         };
         let outgoing = Outgoing {
             to: To::Sender(asked.id.to_string()),
@@ -4137,6 +4138,97 @@ fn changes_to_the_sessions_are_counted_apart_from_mail() {
     posted.wait_past_either(sessions, far);
     posted.wait_past(before.mail, far);
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A sender that asked to be told of what waking a chat costs is told before
+/// anything of its message is kept. Everyone else's message is left as ever,
+/// and so is one already kept under the same ID.
+#[test]
+fn a_message_that_would_wake_a_cold_chat_asks_its_sender_first() {
+    const HOUR: u64 = 3600 * 1000;
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    assert!(host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap()
+    ));
+    let store = registry(&host).unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let session = TerminalId::new();
+    let source = crate::chat::Session {
+        id: session,
+        proof: Some(proof),
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell("/fixture".into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let (handle, helper) = crate::chat::runtime::Handle::fixture_scripted(
+        &source,
+        Err("fixture has no account".into()),
+    );
+    let active = super::super::now() - 14 * HOUR;
+    {
+        let mut script = helper.script.lock().unwrap();
+        script.finished_at = Some(active);
+        script.prompt_cache.requested_at = Some(active);
+        script.prompt_cache.ttl_ms = Some(HOUR);
+        script.context_tokens = Some(160_000);
+    }
+    handle.refresh_retained_state().unwrap();
+    host.lock().unwrap().chats.insert(
+        session,
+        crate::host::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream: crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                uuid::Uuid::new_v4(),
+                &source,
+                Default::default(),
+                Default::default(),
+            ),
+        },
+    );
+
+    let leave = |id: MessageId, asks: bool| {
+        let sender = Sender {
+            origin: Origin::User,
+            session: None,
+            title: None,
+            device: None,
+            id: Some(id),
+            asks,
+        };
+        let outgoing = Outgoing {
+            to: To::Session(session.to_string()),
+            body: "Which branch?".into(),
+            wait_ms: None,
+        };
+        leave_as(&host, &Authority::default(), sender, outgoing)
+    };
+    let id = MessageId::new();
+    let Err(AcceptanceError::WakesCold {
+        session: cold,
+        cost,
+    }) = leave(id, true)
+    else {
+        panic!("a cold chat is asked about");
+    };
+    assert_eq!(cold, session);
+    assert_eq!(cost.context_tokens, 160_000);
+    assert_eq!(cost.inactive_ms / HOUR, 14);
+    assert!(store.lock().unwrap().message(id).unwrap().is_none());
+
+    leave(id, false).unwrap();
+    assert!(store.lock().unwrap().message(id).unwrap().is_some());
+    leave(id, true).unwrap();
 }
 
 /// A relayed reply whose peer has no readable label in `device-trust.json`

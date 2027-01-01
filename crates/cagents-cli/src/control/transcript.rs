@@ -8,10 +8,14 @@ use cagents::agent_execution::{
 };
 use cagents::chat::{DeliveryKind, ToolStatus};
 
+mod find;
 mod follow;
 mod markdown;
 
 pub(super) fn read(arguments: TranscriptArgs) -> Result<CommandOutput, AppError> {
+    if let Some(wanted) = arguments.wanted() {
+        return find::read(&arguments, wanted);
+    }
     let query = Query {
         limit: arguments.page(),
         session: arguments.session,
@@ -96,13 +100,19 @@ fn answered(reply: Reply) -> Result<Page, AppError> {
 /// their cursor, which `--before` takes. With `selected` fields, only the
 /// entries, with only those fields, and `earlier`.
 fn page_json(page: &Page, selected: &[String]) -> Value {
-    use super::fields::{self, Detail};
-    let detail = Detail::of(selected);
+    let detail = super::fields::Detail::of(selected);
     let entries = page
         .entries
         .iter()
         .map(|entry| entry_json(entry, detail))
         .collect();
+    rows_json(page, entries, selected)
+}
+
+/// [`page_json`] with `entries` as its rows.
+fn rows_json(page: &Page, entries: Vec<Value>, selected: &[String]) -> Value {
+    use super::fields::{self, Detail};
+    let detail = Detail::of(selected);
     let mut data = if detail == Detail::Complete {
         json!({ "entries": fields::select(entries, selected) })
     } else {
@@ -253,27 +263,16 @@ fn heading(member: &Member, handle: &str, now: u64) -> String {
 fn render(entry: &Entry, full: bool) -> String {
     match &entry.content {
         Content::User(text) => format!("[user]\n{}", body(text, full)),
-        Content::Assistant { text, commentary } => format!(
-            "[assistant{}]\n{}",
-            if *commentary { ", progress" } else { "" },
-            body(text, full)
-        ),
+        Content::Assistant { text, commentary } => {
+            format!("{}\n{}", assistant(*commentary), body(text, full))
+        }
         Content::Delivery {
             kind,
             from,
             summary,
             body: text,
         } => {
-            let from = format::plain(from);
-            let summary = format::plain(summary);
-            let heading = match kind {
-                DeliveryKind::Notice if from.is_empty() => format!("[{summary}]"),
-                DeliveryKind::Notice => format!("[{from}: {summary}]"),
-                // Several messages at once name their senders in the summary.
-                _ if from.is_empty() && !summary.is_empty() => format!("[{summary}]"),
-                kind if summary.is_empty() => format!("[{} {from}]", kind.verb().to_lowercase()),
-                kind => format!("[{} {from}] {summary}", kind.verb().to_lowercase()),
-            };
+            let heading = delivery(*kind, from, summary);
             if text.text.is_empty() && text.omitted == 0 {
                 heading
             } else {
@@ -306,6 +305,28 @@ fn render(entry: &Entry, full: bool) -> String {
             line
         }
         Content::Tools(run) => tools(run),
+    }
+}
+
+fn assistant(commentary: bool) -> &'static str {
+    if commentary {
+        "[assistant, progress]"
+    } else {
+        "[assistant]"
+    }
+}
+
+/// Who sent a delivery, and what about.
+fn delivery(kind: DeliveryKind, from: &str, summary: &str) -> String {
+    let from = format::plain(from);
+    let summary = format::plain(summary);
+    match kind {
+        DeliveryKind::Notice if from.is_empty() => format!("[{summary}]"),
+        DeliveryKind::Notice => format!("[{from}: {summary}]"),
+        // Several messages at once name their senders in the summary.
+        _ if from.is_empty() && !summary.is_empty() => format!("[{summary}]"),
+        kind if summary.is_empty() => format!("[{} {from}]", kind.verb().to_lowercase()),
+        kind => format!("[{} {from}] {summary}", kind.verb().to_lowercase()),
     }
 }
 

@@ -171,11 +171,20 @@ fn remove(chat: TerminalId, id: uuid::Uuid) -> Result<(), String> {
 fn removed(answer: Result<Option<Vec<Entry>>, ControlError>) -> Result<(), String> {
     match answer {
         Ok(Some(_)) => Ok(()),
-        Ok(None) => Err("The cagents daemon running now can't remove messages.".into()),
+        Ok(None) => {
+            tracing::warn!("background service does not support removing waiting work");
+            Err(
+                "This version of the background service can't remove waiting messages. Update cagents to use this."
+                    .into(),
+            )
+        }
         Err(ControlError::Remote { message, .. }) => Err(message),
-        Err(error) => Err(format!(
-            "cagents didn't say whether it removed the message: {error}"
-        )),
+        Err(error) => {
+            tracing::warn!(%error, "could not remove waiting work");
+            Err(format!(
+                "cagents didn't say whether it removed the message: {error}"
+            ))
+        }
     }
 }
 

@@ -3424,10 +3424,23 @@ fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
                 source_order: 1,
             },
         );
-        adapter
+        let step = adapter
             .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
                 "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
             .unwrap();
+        let expected_detail = if status == "interrupted" {
+            chat::TURN_INTERRUPTED
+        } else {
+            "Connected to Codex"
+        };
+        assert!(
+            step.events.iter().any(|event| matches!(
+                event,
+                Event::Status { busy: false, detail } if detail == expected_detail
+            )),
+            "expected status detail {expected_detail:?} for {status}, got {:?}",
+            step.events
+        );
         adapter
             .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
             .unwrap();
@@ -4370,6 +4383,7 @@ pub(super) fn adapter() -> Codex {
         ahead: None,
         given: Vec::new(),
         next_mode_told: None,
+        access_told: None,
         left_told: String::new(),
         unarchives: false,
         awaited_mode: None,

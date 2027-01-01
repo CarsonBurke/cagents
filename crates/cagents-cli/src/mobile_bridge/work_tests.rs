@@ -163,7 +163,7 @@ impl Computer {
             model,
             settings,
             accounts: json!({
-                "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+                "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false, "OpenCode": false},
                 "registry": cagents::account::registry::Registry::default(),
                 "homes": null,
             }),
@@ -2128,7 +2128,7 @@ fn claude_accounts(
     models: serde_json::Value,
 ) -> serde_json::Value {
     json!({
-        "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false},
+        "installed": {"Claude": true, "Codex": true, "Antigravity": false, "Muse": false, "Omp": false, "OpenCode": false},
         "registry": registry,
         "homes": null,
         "system_homes": {"Claude": home},
@@ -2466,9 +2466,8 @@ fn fresh_options_read_the_accounts_models_first() {
             panic!("options");
         };
         let claude = &options.providers[0];
-        let [_, other] = claude.accounts.as_slice() else {
-            panic!("{:?}", claude.accounts);
-        };
+        assert_eq!(claude.accounts.len(), 2, "{:?}", claude.accounts);
+        let other = offered_account(claude, &linked);
         let listed = other.offer.as_ref().map_or_else(Vec::new, |offer| {
             offer.models.iter().map(|model| model.id.clone()).collect()
         });
@@ -2494,7 +2493,11 @@ fn fresh_options_read_the_accounts_models_first() {
         }))
         .unwrap()
     };
-    computer.models = [(system.id(), lists("opus")), (linked, lists("haiku"))].into();
+    computer.models = [
+        (system.id(), lists("opus")),
+        (linked.clone(), lists("haiku")),
+    ]
+    .into();
     assert_eq!(
         choices(&computer, fresh.clone()),
         (Some("opus".into()), vec!["haiku".into()])
@@ -2762,6 +2765,18 @@ fn two_claude_accounts(
     (registry, id)
 }
 
+/// The account `id` among those `provider` offers.
+fn offered_account<'a>(
+    provider: &'a api::StartProvider,
+    id: &cagents::account::AccountId,
+) -> &'a api::StartAccount {
+    provider
+        .accounts
+        .iter()
+        .find(|account| account.id == id.to_string())
+        .unwrap_or_else(|| panic!("{id} in {:?}", provider.accounts))
+}
+
 /// A start that names no model runs the one the project's settings name, or
 /// else its account's.
 #[test]
@@ -2769,7 +2784,7 @@ fn the_default_model_is_the_one_claudes_settings_name() {
     let mut computer = Computer::new();
     let own = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
-    let (mut registry, _) = two_claude_accounts(own.path(), work.path());
+    let (mut registry, linked) = two_claude_accounts(own.path(), work.path());
     let system = cagents::account::Account::system(Provider::Claude);
     registry.set_project_default(&computer.checkout.repository, &system);
     computer.accounts = claude_accounts(
@@ -2787,7 +2802,7 @@ fn the_default_model_is_the_one_claudes_settings_name() {
             panic!("options");
         };
         let claude = options.providers.into_iter().next().unwrap();
-        let other = claude.accounts[1].offer.clone();
+        let other = offered_account(&claude, &linked).offer.clone();
         (
             claude.offer.default_model,
             other.map(|offer| offer.default_model),
@@ -2879,7 +2894,8 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     assert!(bypasses(&offered.offer));
     assert_eq!(offered.default_account, Some(system.id().to_string()));
     assert_eq!(offered.preferred_account, None);
-    let [personal, other] = offered.accounts.as_slice() else {
+    // By name: "Claude Code · …", then "Personal".
+    let [other, personal] = offered.accounts.as_slice() else {
         panic!("{:?}", offered.accounts);
     };
     // The account it would start on offers what the provider says already.
@@ -2903,7 +2919,12 @@ fn a_provider_with_two_accounts_offers_each_with_its_own_models_and_policy() {
     assert_eq!(offered.default_account, None);
     assert_eq!(offered.preferred_account, Some(system.id().to_string()));
     assert!(!bypasses(&offered.offer));
-    assert!(bypasses(offered.accounts[0].offer.as_ref().unwrap()));
+    assert!(bypasses(
+        offered_account(&offered, &system.id())
+            .offer
+            .as_ref()
+            .unwrap()
+    ));
 
     // With no default, the computer compares the accounts.
     switching.set_automatic(Provider::Claude);

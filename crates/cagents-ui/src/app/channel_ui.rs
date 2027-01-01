@@ -1385,7 +1385,6 @@ impl Consent {
 }
 
 const QUESTION: super::dialog_ui::Question = super::dialog_ui::Question::DeleteChannel;
-const CONFIRMATION: settings::Confirmation = settings::Confirmation::DeleteChannel;
 
 fn cancel_id() -> widget::Id {
     widget::Id::new("dialog.channel.close")
@@ -1888,7 +1887,6 @@ impl Cagents {
                 self.delete_consented_channel(deletion.channel, &deletion.consent)
             }
             Action::Dismiss => {
-                self.dismiss_confirmation(CONFIRMATION);
                 // Declining to delete a channel whose deletion failed is the
                 // answer to that failure, so its row stops asking.
                 if let Some(dismissed) = self.channel_ui.dialog.take()
@@ -3021,9 +3019,8 @@ impl Cagents {
     }
 
     /// Opens a channel's delete confirmation. An empty channel goes at once
-    /// unless `always_confirm`, and any does once the person chose not to be
-    /// asked, though unsaved editors still ask to be saved and a deletion
-    /// that failed still says why.
+    /// unless `always_confirm`; any channel with conversations or unsaved
+    /// editors always asks.
     fn begin_channel_deletion(&mut self, id: ChannelId, always_confirm: bool) -> Task<Message> {
         if self.channel_ui.is_deleting(id) || self.refuse_workspace_write() {
             return Task::none();
@@ -3039,9 +3036,6 @@ impl Cagents {
         let consent = self.channel_deletion_consent(channel);
         if consent.conversations == 0 && consent.unsaved.is_empty() && !always_confirm {
             return self.delete_channel(id);
-        }
-        if !self.asks(CONFIRMATION) && !self.channel_ui.failed.contains_key(&id) {
-            return self.delete_consented_channel(id, &consent);
         }
         self.open_channel_deletion_dialog(id, consent, false)
     }
@@ -3095,7 +3089,6 @@ impl Cagents {
             failure: self.channel_ui.failed.get(&id).cloned(),
             kept,
         });
-        self.dismiss_confirmation(CONFIRMATION);
         iced::widget::operation::focus(self.channel_dialog_focus()).map(cosmic::Action::App)
     }
 
@@ -3172,15 +3165,7 @@ impl Cagents {
             return self.open_channel_deletion_dialog(id, current, true);
         }
         if current.unsaved.is_empty() {
-            let deletion = self.delete_channel(id);
-            // A tick is a choice only once a deletion goes ahead.
-            let remember = if self.channel_deletion_started(id) {
-                self.commit_confirmation(CONFIRMATION)
-            } else {
-                self.dismiss_confirmation(CONFIRMATION);
-                Task::none()
-            };
-            return Task::batch([remember, deletion]);
+            return self.delete_channel(id);
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
@@ -4559,9 +4544,7 @@ impl Cagents {
         if let Some(reason) = self.workspace_write_hold_reason() {
             rows.push(design::caption(reason).into());
         }
-        let actions = super::dialog_ui::confirmation_actions_beside(
-            self.asks(CONFIRMATION)
-                .then(|| self.dont_ask_again_control(CONFIRMATION, true)),
+        let actions = super::dialog_ui::confirmation_actions(
             crate::ui_controls::button::secondary("Cancel")
                 .id(cancel_id())
                 .on_press(Message::ChannelUi(Action::Dismiss)),
@@ -4678,6 +4661,30 @@ impl Cagents {
 
     /// Refresh cached rows after state changes, never during rendering.
     pub(super) fn refresh_sidebar_channels(&mut self) {
+        self.refresh_sidebar_channels_inner(None, true);
+    }
+
+    /// Refreshes channel rows without running [`Self::refresh_chat_rows`], for
+    /// callers that refresh those rows immediately afterward once worktree
+    /// pane ownership has been reconciled.
+    pub(super) fn refresh_sidebar_channels_for_project(&mut self) {
+        self.refresh_sidebar_channels_inner(None, false);
+    }
+
+    /// Refreshes channel rows, retained attention, and chat rows at a shared
+    /// `now` timestamp while computing `window_facts()` only once.
+    pub(super) fn refresh_sidebar_status_at(&mut self, now: u64) {
+        let window_facts = self.refresh_sidebar_channels_inner(Some(now), false);
+        self.sidebar_state
+            .prune_retained_attention(&self.sidebar_model);
+        self.refresh_chat_rows_with(now, Some(&window_facts));
+    }
+
+    fn refresh_sidebar_channels_inner(
+        &mut self,
+        now: Option<u64>,
+        refresh_rows: bool,
+    ) -> BTreeMap<CardId, crate::chat::unfinished::Fact> {
         #[cfg(test)]
         super::terminal_output_tests::record_sidebar_refresh();
         let among_bots = self.shown_bot_place().is_some();
@@ -4752,7 +4759,7 @@ impl Cagents {
         let state = &self.sidebar_state;
         // A row's loop mark says when a run comes next, so the rows are
         // projected again when what one says would change by itself.
-        let now = crate::chat::now_ms().unwrap_or_default();
+        let now = now.unwrap_or_else(|| crate::chat::now_ms().unwrap_or_default());
         let mut schedule_changes_at = None::<u64>;
         // The rows are compared through a shared borrow and written only
         // where they differ: a mutable borrow takes a new revision, and the
@@ -4791,6 +4798,7 @@ impl Cagents {
                 let deletion = channel_ui.row_deletion(channel.id);
                 let mut conversations = BTreeMap::<_, sidebar::AttentionSummary>::new();
                 let mut chats = 0;
+                let mut without_a_tab = 0;
                 let mut has_panes = false;
                 let mut members = sidebar::ChannelMembers::default();
                 let mut schedules = Vec::new();
@@ -4834,14 +4842,16 @@ impl Cagents {
                         }
                     }
                     let counted = self.row_counts(channel, *id);
-                    if counted
-                        && (matches!(&card.kind, CardKind::Chat(_))
-                            || matches!(&card.kind, CardKind::Terminal(session)
-                                if crate::agent::Provider::recognize_launch(&session.launch)
-                                    .is_some())
-                            || state.card_activity(*id).is_some())
+                    if matches!(&card.kind, CardKind::Chat(_))
+                        || matches!(&card.kind, CardKind::Terminal(session)
+                            if crate::agent::Provider::recognize_launch(&session.launch).is_some())
+                        || state.card_activity(*id).is_some()
                     {
-                        chats += 1;
+                        if counted {
+                            chats += 1;
+                        } else if self.is_put_away(*id) {
+                            without_a_tab += 1;
+                        }
                     }
                     let window = window_facts.get(&card.id);
                     unfinished.extend(self.notification_ui.unfinished.fact_beside(card, window));
@@ -4924,6 +4934,7 @@ impl Cagents {
                         && row.unread == unread
                         && row.attention == attention
                         && row.chats == chats
+                        && row.without_a_tab == without_a_tab
                         && row.has_panes == has_panes
                         && row.members == members
                         && row.navigation_binding().is_some_and(|binding| {
@@ -4952,6 +4963,7 @@ impl Cagents {
                         channel.ordinal,
                     )
                     .with_members(members)
+                    .with_chats_without_a_tab(without_a_tab)
                     .with_attention(attention)
                     .with_navigation_binding(
                         sidebar::navigation::ChannelBinding {
@@ -4979,9 +4991,11 @@ impl Cagents {
         }
         self.work_ui.place_sessions(places);
         self.channel_ui.schedule_changes_at = schedule_changes_at;
-        self.refresh_chat_rows(now);
+        if refresh_rows {
+            self.refresh_chat_rows_with(now, Some(&window_facts));
+        }
         if changed_rows.is_empty() && row_counts.is_empty() {
-            return;
+            return window_facts;
         }
         let projects = &mut *self.sidebar_model.projects;
         // Ascending per project, so a row past the end is always the next one.
@@ -4996,6 +5010,7 @@ impl Cagents {
         for (position, count) in row_counts {
             projects[position].channels.truncate(count);
         }
+        window_facts
     }
 }
 
@@ -5008,6 +5023,14 @@ impl Cagents {
     /// attention owners the worktree pass derives after the channels', so
     /// both passes end here.
     pub(super) fn refresh_chat_rows(&mut self, now: u64) {
+        self.refresh_chat_rows_with(now, None);
+    }
+
+    fn refresh_chat_rows_with(
+        &mut self,
+        now: u64,
+        precomputed_window_facts: Option<&BTreeMap<CardId, crate::chat::unfinished::Fact>>,
+    ) {
         let mut changes_at = None::<u64>;
         let mut row_schedules = BTreeMap::new();
         let places = sidebar::ChatPlaces::new(&self.durable, &self.sidebar_model.projects);
@@ -5028,10 +5051,17 @@ impl Cagents {
             .into_iter()
             .chain(self.waiting_facts_change_at(now))
             .min();
-        let window_facts = self.window_facts();
+        let owned_window_facts;
+        let window_facts = match precomputed_window_facts {
+            Some(facts) => facts,
+            None => {
+                owned_window_facts = self.window_facts();
+                &owned_window_facts
+            }
+        };
         let unfinished = self
             .sidebar_state
-            .chat_rows(&places, self.row_facts(&window_facts))
+            .chat_rows(&places, self.row_facts(window_facts))
             .into_iter()
             .filter_map(|(row, facts)| Some((row, sidebar::Unfinished::of(facts)?)))
             .collect();
@@ -5045,19 +5075,22 @@ impl Cagents {
             })
             .collect();
         self.sidebar_state.set_row_backgrounds(backgrounds);
-        let last_active = self
-            .sidebar_state
-            .chat_rows(
-                &places,
-                self.durable
-                    .cards
-                    .iter()
-                    .filter(|card| card.existence.is_open())
-                    .filter_map(|card| Some((card.id, self.last_active(card)?))),
-            )
-            .into_iter()
-            .filter_map(|(row, times)| Some((row, latest_of(times)?)))
-            .collect();
+        let last_active = if !self.has_last_active() {
+            BTreeMap::new()
+        } else {
+            self.sidebar_state
+                .chat_rows(
+                    &places,
+                    self.durable
+                        .cards
+                        .iter()
+                        .filter(|card| card.existence.is_open())
+                        .filter_map(|card| Some((card.id, self.last_active(card)?))),
+                )
+                .into_iter()
+                .filter_map(|(row, times)| Some((row, latest_of(times)?)))
+                .collect()
+        };
         self.sidebar_state.set_row_last_active(last_active);
     }
 

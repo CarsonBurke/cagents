@@ -57,6 +57,7 @@ pub mod project_trust;
 #[cfg(feature = "ui")]
 pub mod shared_read;
 pub mod stored_image;
+pub mod worktree_cleanup;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
@@ -201,6 +202,47 @@ pub enum Operation {
     },
     /// A repository pane's save, sent on one connection. Appended wire tag.
     RepositorySave(editor_save::Request),
+}
+
+impl Operation {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::RemoveMergedWorktree { .. } => "RemoveMergedWorktree",
+            Self::ProjectNavigation { .. } => "ProjectNavigation",
+            Self::AccountsRead => "AccountsRead",
+            Self::AccountLifecycle { .. } => "AccountLifecycle",
+            Self::AccountsCache { .. } => "AccountsCache",
+            Self::Skills { .. } => "Skills",
+            Self::AccountsUpdate { .. } => "AccountsUpdate",
+            Self::AccountLogin { .. } => "AccountLogin",
+            Self::AccountProbe { .. } => "AccountProbe",
+            Self::Discover { .. } => "Discover",
+            Self::List { .. } => "List",
+            Self::Read { .. } => "Read",
+            Self::Write { .. } => "Write",
+            Self::Git { .. } => "Git",
+            Self::AccountDefault { .. } => "AccountDefault",
+            Self::ReadImage { .. } => "ReadImage",
+            Self::ReadImageAsset { .. } => "ReadImageAsset",
+            Self::AccountReset { .. } => "AccountReset",
+            Self::AccountProbeAfterLogin { .. } => "AccountProbeAfterLogin",
+            Self::Repository(_) => "Repository",
+            Self::CloseSessions(_) => "CloseSessions",
+            Self::AccountsRefresh => "AccountsRefresh",
+            Self::StageImagePart(_) => "StageImagePart",
+            Self::CloseTerminalProof(_) => "CloseTerminalProof",
+            Self::CloseTerminalRetained(_) => "CloseTerminalRetained",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::StageFilePart(_) => "StageFilePart",
+            Self::ReadFilePart(_) => "ReadFilePart",
+            Self::ListPage { .. } => "ListPage",
+            Self::ImageStamps { .. } => "ImageStamps",
+            Self::RepositorySave(_) => "RepositorySave",
+        }
+    }
 }
 
 /// The most entries one [`Operation::ListPage`] answers with. Names are at
@@ -500,6 +542,43 @@ pub enum Reply {
     ImageStamps(Vec<Option<FileStamp>>),
     /// The save's metadata or part was accepted. Finish returns Repository.
     RepositorySavePending,
+}
+
+impl Reply {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home { .. } => "Home",
+            Self::Accounts(_) => "Accounts",
+            Self::Skills(_) => "Skills",
+            Self::AccountProbe(_) => "AccountProbe",
+            Self::AccountRegistry(_) => "AccountRegistry",
+            Self::AccountLifecycle(_) => "AccountLifecycle",
+            Self::Login(_) => "Login",
+            Self::Project { .. } => "Project",
+            Self::Directory { .. } => "Directory",
+            Self::Text(_) => "Text",
+            Self::Saved => "Saved",
+            Self::MergedWorktreeRemoved(_) => "MergedWorktreeRemoved",
+            Self::ProjectNavigation(_) => "ProjectNavigation",
+            Self::SavedUnconfirmed { .. } => "SavedUnconfirmed",
+            Self::Image(_) => "Image",
+            Self::AccountReset(_) => "AccountReset",
+            Self::Repository(_) => "Repository",
+            Self::SessionsClosed(_) => "SessionsClosed",
+            Self::WorktreeCreated { .. } => "WorktreeCreated",
+            Self::ImageStaging { .. } => "ImageStaging",
+            Self::TerminalCloseProof(_) => "TerminalCloseProof",
+            Self::TerminalRetainedClosed => "TerminalRetainedClosed",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::FileStaging { .. } => "FileStaging",
+            Self::FilePart(_) => "FilePart",
+            Self::DirectoryPage { .. } => "DirectoryPage",
+            Self::ImageStamps(_) => "ImageStamps",
+            Self::RepositorySavePending => "RepositorySavePending",
+        }
+    }
 }
 
 /// The most paths one [`Operation::ImageStamps`] asks about.
@@ -2622,6 +2701,12 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
 }
 
 #[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_READ_REPLY: &str = "Couldn't read the file because the other computer sent an unreadable reply. Try again, or update cagents there.";
+
+#[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_SAVE_REPLY: &str = "Couldn't confirm whether the file was saved because the other computer sent an unreadable reply. Reload the file to check, or update cagents there.";
+
+#[cfg(feature = "ui")]
 fn editor_read_on(
     client: &mut crate::control::ControlClient,
     root: PathBuf,
@@ -2635,7 +2720,10 @@ fn editor_read_on(
         .map_err(reader_message)?;
     match reply {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
-        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
+        Some(editor::Reply::Saved(_)) => {
+            tracing::warn!("unexpected device editor reply: received Saved for Read");
+            Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+        }
         None => match client
             .device_operation(Operation::Read { root, path })
             .map_err(reader_message)?
@@ -2644,7 +2732,13 @@ fn editor_read_on(
                 text,
                 revision: None,
             }),
-            _ => Err("Unexpected device editor reply".into()),
+            other => {
+                tracing::warn!(
+                    reply = other.kind_name(),
+                    "unexpected device reply for editor read"
+                );
+                Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+            }
         },
     }
 }
@@ -2771,10 +2865,13 @@ pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, F
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),
-        Ok(Some(_)) => Err(FileSaveFailure {
-            message: "Unexpected device editor reply".into(),
-            outcome_unknown: true,
-        }),
+        Ok(Some(_)) => {
+            tracing::warn!("unexpected device editor reply: received Read for Write");
+            Err(FileSaveFailure {
+                message: UNEXPECTED_EDITOR_SAVE_REPLY.into(),
+                outcome_unknown: true,
+            })
+        }
         Err(error) => Err(editor_save_failure(error)),
     }
 }
@@ -3540,6 +3637,51 @@ pub fn request_named<R: crate::terminal_ipc::named::Operation>(
             ..
         }) => Err(Unanswered::Refused(message)),
         Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
+/// Asks a specific saved device's running daemon for a named operation without
+/// starting a stopped daemon. `cancel` closes the connection.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn request_named_endpoint<R: crate::terminal_ipc::named::Operation>(
+    endpoint: crate::device::DeviceEndpoint,
+    device_name: &str,
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let describe = |error| read_failure_from(Some(device_name), || None, error).to_string();
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    let (mut client, _hang_up) = crate::control::ControlClient::connect_unless(&socket, cancel)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    let authority = crate::agent_execution::Authority::from_environment();
+    client
+        .authenticate(authority)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            Some(device_name),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(describe(error))),
     }
 }
 

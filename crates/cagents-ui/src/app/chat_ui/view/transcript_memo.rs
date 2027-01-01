@@ -869,14 +869,10 @@ impl Runtime {
             let page = self.empty_page();
             // Where the line above the composer already explains how to
             // continue, omit a second contradictory empty-page caption
-            // ("once you send a new one" / "Send a message to begin").
+            // ("Send a message to begin").
             if self.disconnected
                 && !self.comes_back_on_send(self.offers_fresh_conversation())
-                && matches!(
-                    page,
-                    super::super::saved_view::EmptyPage::NeedsConnection
-                        | super::super::saved_view::EmptyPage::Unbegun
-                )
+                && page == super::super::saved_view::EmptyPage::Unbegun
             {
                 super::super::saved_view::EmptyPage::Quiet
             } else {
@@ -2072,7 +2068,7 @@ impl Runtime {
                 let observed = self.observed_scroll.clone();
                 // Read as it is drawn: scrolling builds no row anew.
                 // Nor is anything on its way where nothing kept it.
-                let comes = !matches!(notice, Some(HistoryNotice::NotKept));
+                let comes = !matches!(notice, Some(HistoryNotice::NotKept { .. }));
                 let outlined = move || {
                     let observed = observed.borrow();
                     comes && !observed.get(&None).is_some_and(|scroll| scroll.at_newest())
@@ -2091,6 +2087,15 @@ impl Runtime {
             )
             .center_x(Length::Fill)
             .padding(step::GAP_S)
+            .into(),
+            RowBuild::EmptyState {
+                page: super::saved_view::EmptyPage::Unread { retries: true },
+            } => widget::container(self.history_notice(HistoryNotice::Failed {
+                page: Page::Earlier,
+                cause: Cause::Refused,
+                retries: true,
+            }))
+            .padding(space::XXL)
             .into(),
             RowBuild::EmptyState { page } => widget::container(
                 design::transcript(page.says())
@@ -3705,6 +3710,7 @@ mod tests {
                 vec![],
                 None,
                 1.0,
+                None,
             )
         }
 

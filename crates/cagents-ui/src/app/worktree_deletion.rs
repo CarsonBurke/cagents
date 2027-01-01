@@ -47,7 +47,11 @@ impl Start {
 
     /// Why it is not to begin any more, if the person gave it up.
     pub(super) fn refusal(&self) -> Option<&'static str> {
-        project_ui::given_up_reason(self.0.load(Ordering::Relaxed))
+        let state = self.0.load(Ordering::Relaxed);
+        if state & Self::BEGUN != 0 {
+            return None;
+        }
+        project_ui::given_up_reason(state)
     }
 
     /// Notes that the daemon is asked for it now, unless it was given up.
@@ -64,13 +68,23 @@ impl Start {
         self.0.fetch_or(leaving.mark(), Ordering::Relaxed);
     }
 
-    /// The window stays after all. One that hadn't begun was given up for good:
-    /// the person was told that it won't happen.
-    pub(super) fn keep(&self, leaving: LeavingBy) {
-        // Nothing changes when it is refused.
-        let _ = (self.0).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-            (state & Self::BEGUN != 0).then_some(state & !leaving.mark())
-        });
+    /// The daemon keeps a deletion it already began. Return the reason for
+    /// retiring one given up before that point, without reopening its gate.
+    pub(super) fn keep(&self, leaving: LeavingBy) -> Option<&'static str> {
+        let unstarted = self
+            .0
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
+                (state & Self::BEGUN != 0).then_some(state & !leaving.mark())
+            })
+            .err()?;
+        if unstarted & leaving.mark() == 0 {
+            return None;
+        }
+        project_ui::given_up_reason(unstarted)
+    }
+
+    pub(super) fn same_attempt(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -139,6 +153,9 @@ pub(super) async fn deleted(
     after: impl FnOnce(&Subject, &Done) + Send + 'static,
 ) -> Result<Box<Done>, Failure> {
     in_turn(&DELETIONS, move || {
+        if let Some(reason) = start.refusal() {
+            return Err(Failure::reconfirm(reason));
+        }
         // Another candidate may have been filed since the review.
         ensure_unshared(
             &subject,

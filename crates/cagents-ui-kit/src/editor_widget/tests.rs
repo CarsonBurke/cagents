@@ -4063,8 +4063,11 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
     } else {
         Modifiers::CTRL
     };
-    assert_eq!(deletion_motion(word, &backspace), Some(Motion::WordLeft));
-    assert_eq!(deletion_motion(word, &delete), Some(Motion::WordRight));
+    assert_eq!(
+        deletion_motion(word, &backspace),
+        Some(Motion::PreviousWord)
+    );
+    assert_eq!(deletion_motion(word, &delete), Some(Motion::NextWord));
     assert_eq!(deletion_motion(word | Modifiers::SHIFT, &backspace), None);
     assert_eq!(deletion_motion(Modifiers::empty(), &backspace), None);
     assert_eq!(
@@ -4095,31 +4098,22 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
     };
 
     // macOS: Option deletes a word, Command deletes to the line boundary,
-    // Caps Lock does not interfere, and an existing selection deletes only itself.
+    // Caps Lock does not interfere, and the binding checks live selection when applied.
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), false, true),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::WordLeft),
-            Binding::Backspace,
-        ])),
+        Some(Binding::DeleteWordBackward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), true, true),
-        Some(Binding::Backspace),
+        Some(Binding::DeleteWordBackward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Delete, Modifiers::ALT), false, true),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::WordRight),
-            Binding::Delete,
-        ])),
+        Some(Binding::DeleteWordForward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::LOGO), false, true),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::Home),
-            Binding::Backspace,
-        ])),
+        Some(Binding::DeleteLineBackward),
     );
     assert_eq!(
         deletion_for::<()>(
@@ -4127,17 +4121,11 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
             false,
             true,
         ),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::Home),
-            Binding::Backspace,
-        ])),
+        Some(Binding::DeleteLineBackward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Delete, Modifiers::LOGO), false, true),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::End),
-            Binding::Delete,
-        ])),
+        Some(Binding::DeleteLineForward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::CTRL), false, true),
@@ -4155,17 +4143,11 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
     // Non-macOS: Control deletes a word; Logo/Alt do not.
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::CTRL), false, false),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::WordLeft),
-            Binding::Backspace,
-        ])),
+        Some(Binding::DeleteWordBackward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Delete, Modifiers::CTRL), false, false),
-        Some(Binding::Sequence(vec![
-            Binding::Select(Motion::WordRight),
-            Binding::Delete,
-        ])),
+        Some(Binding::DeleteWordForward),
     );
     assert_eq!(
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::LOGO), false, false),
@@ -4175,6 +4157,204 @@ fn modified_deletions_reach_as_far_as_the_platforms_text_fields() {
         deletion_for::<()>(&focused(Named::Backspace, Modifiers::ALT), false, false),
         None,
     );
+}
+
+#[test]
+fn ceditor_word_deletion_handles_punctuation_spaces_selection_edges_and_undo() {
+    use crate::editor_history::{self, EditKind, Replay};
+    use cosmic::iced::{
+        Event, Length, Size,
+        advanced::{clipboard, mouse, widget::operation},
+        keyboard::{self, Key, Location, Modifiers, key::Named},
+        runtime::{UserInterface, user_interface::Cache},
+    };
+    use std::time::{Duration, Instant};
+
+    let word_mod = if cfg!(target_os = "macos") {
+        Modifiers::ALT
+    } else {
+        Modifiers::CTRL
+    };
+    let named_key = |named: Named, modifiers: Modifiers| {
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Named(named),
+            modified_key: Key::Named(named),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: Location::Standard,
+            modifiers,
+            text: None,
+            repeat: false,
+        })
+    };
+
+    let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+    let editor_id = cosmic::iced::widget::Id::new("ceditor-word-delete-test");
+    let bounds = Size::new(480.0, 200.0);
+    let mut content = Content::<cosmic::Renderer>::with_text("foo(bar)   baz!");
+    content.perform(Action::Move(Motion::DocumentEnd));
+    let mut history = editor_history::History::new();
+    let start = Instant::now();
+    let mut tick = 0u64;
+    let mut cache = Cache::new();
+    let mut first = true;
+
+    let mut step = |content: &mut Content<cosmic::Renderer>,
+                    history: &mut editor_history::History,
+                    cache: &mut Cache,
+                    first: &mut bool,
+                    renderer: &mut cosmic::Renderer,
+                    event: Event| {
+        let taken = std::mem::take(cache);
+        let editor = TextEditor::new(content)
+            .id(editor_id.clone())
+            .height(Length::Fill)
+            .on_action(|action| action)
+            .key_binding(|press| default_bindings(press, false));
+        let mut ui = UserInterface::build(cosmic::Element::from(editor), bounds, taken, renderer);
+        if *first {
+            ui.operate(
+                renderer,
+                &mut operation::focusable::focus::<()>(editor_id.clone()),
+            );
+            *first = false;
+        }
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            std::slice::from_ref(&event),
+            mouse::Cursor::Unavailable,
+            renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        *cache = ui.into_cache();
+        for action in messages {
+            match action {
+                Action::Edit(edit) => {
+                    let selection = content.selection();
+                    let kind = match &edit {
+                        Edit::Backspace if selection.is_none() => EditKind::DeleteBackward,
+                        Edit::Delete if selection.is_none() => EditKind::DeleteForward,
+                        _ => EditKind::Other,
+                    };
+                    tick += 1;
+                    let now = start + Duration::from_secs(tick);
+                    if let Some(performed) = content.perform_edit(edit) {
+                        history.record(
+                            performed.change,
+                            kind,
+                            performed.before,
+                            content.cursor(),
+                            now,
+                        );
+                    }
+                }
+                other => content.perform(other),
+            }
+        }
+    };
+
+    // Ctrl+Backspace after punctuation and spaces: "!" -> "baz" -> ")   " -> "bar".
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Backspace, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(bar)   baz");
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Backspace, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(bar)   ");
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Backspace, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(bar");
+
+    // Undo restores ")   ", redo removes it again.
+    assert_eq!(history.undo(&mut content), Replay::Applied);
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(bar)   ");
+    assert_eq!(history.redo(&mut content), Replay::Applied);
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(bar");
+
+    // With an active selection, Ctrl+Backspace deletes only the selection (even though
+    // `default_bindings` received `selected = false` — live selection check wins!).
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::ArrowLeft, Modifiers::SHIFT),
+    );
+    assert_eq!(content.selection().as_deref(), Some("r"));
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Backspace, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(ba");
+
+    // Ctrl+Delete from start deletes "foo" then "(", and at both ends is a no-op.
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Home, Modifiers::empty()),
+    );
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Backspace, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "foo(ba");
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Delete, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "(ba");
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::End, Modifiers::empty()),
+    );
+    step(
+        &mut content,
+        &mut history,
+        &mut cache,
+        &mut first,
+        &mut renderer,
+        named_key(Named::Delete, word_mod),
+    );
+    assert_eq!(content.text().trim_end_matches('\n'), "(ba");
 }
 
 #[test]

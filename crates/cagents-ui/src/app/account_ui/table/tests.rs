@@ -2108,6 +2108,31 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
     }
 }
 
+/// What the status bar's accounts list says new chats start on, by its
+/// control, which is named for the agent after the label drawn beside it.
+fn new_chats_start_on(app: &Cagents) -> Option<String> {
+    use iced::advanced::mouse;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let mut renderer = crate::app::tests::headless_renderer();
+    let ui = UserInterface::build(
+        app.account_popover_content(),
+        iced::Size::new(420.0, 900.0),
+        Cache::new(),
+        &mut renderer,
+    );
+    let tree = ui.a11y_nodes(mouse::Cursor::Unavailable);
+    tree.root()
+        .iter()
+        .chain(tree.children())
+        .map(|node| node.node())
+        .find(|node| {
+            node.label()
+                .is_some_and(|label| label.starts_with("New chats start on, "))
+        })
+        .and_then(|node| node.value().map(str::to_owned))
+}
+
 /// What `element`, laid out in `size`, names for a screen reader: each
 /// node's label, bounds and whether it can be used.
 fn accessible(
@@ -2898,10 +2923,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         "{chosen:?}"
     );
 
-    // The status bar's list puts "Auto" on the provider heading and uses
+    // The status bar's list says "Auto" beneath the accounts and uses
     // the short account name ("Own login") without repeating the provider.
     let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"Auto".to_owned()), "{list:?}");
+    assert_eq!(new_chats_start_on(&app).as_deref(), Some("Auto"));
     assert!(!list.contains(&"Default".to_owned()), "{list:?}");
     assert!(!list.contains(&"Managed account".to_owned()), "{list:?}");
     assert!(!list.contains(&"Linked account".to_owned()), "{list:?}");
@@ -2978,9 +3003,10 @@ fn the_account_new_chats_start_on_is_a_choice_that_says_who_made_it() {
         ),
         (false, None)
     );
-    let list = rendered_texts(app.account_popover_content(), 360.0);
-    assert!(list.contains(&"New chats".to_owned()), "{list:?}");
-    assert!(!list.contains(&"Auto".to_owned()), "{list:?}");
+    let chosen = app
+        .account_ui
+        .short_name(app.account_ui.account(&first).unwrap());
+    assert_eq!(new_chats_start_on(&app), Some(chosen));
     let chosen = accessible(details(&app, &first), iced::Size::new(360.0, 900.0));
     assert!(
         !chosen.iter().any(|(label, _, _)| *label == use_it),
@@ -3138,23 +3164,28 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
         let starts = app.starts_new_work(provider).unwrap();
         [&default, &other].map(|id| choice_of(&starts, app.account_ui.account(id).unwrap()))
     };
-    let tags = |app: &Cagents| {
-        let texts = rendered_texts(app.account_popover_content(), 360.0);
-        ["Default", "Used for new chats", "New chats", "Auto"]
-            .into_iter()
-            .filter(|tag| texts.iter().any(|text| text == tag))
-            .collect::<Vec<_>>()
+    // The list names the reader's choice throughout, and says where new
+    // chats start while it can't take them.
+    let instead = |app: &Cagents| {
+        assert_eq!(
+            new_chats_start_on(app),
+            Some(
+                app.account_ui
+                    .short_name(app.account_ui.account(&default).unwrap())
+            )
+        );
+        rendered_texts(app.account_popover_content(), 420.0)
+            .iter()
+            .any(|text| text.contains(" is out, so they start on "))
     };
     // It is used until it is out, however little is left.
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 
     app.account_ui
         .set_session_usage_fixture(&default, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::InUse]);
-    // Only the single account new chats actually start on carries "New chats"
-    // in the list; the out default's explanation lives in its details.
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(instead(&app));
     let default_details = rendered_texts(
         widget::column::with_children(
             app.account_popover_details(app.account_ui.account(&default).unwrap()),
@@ -3202,7 +3233,7 @@ fn a_default_that_is_out_says_where_new_chats_start_meanwhile() {
     // With no other account to take it, new chats wait for the default.
     app.account_ui.set_session_usage_fixture(&other, Some(1.0));
     assert_eq!(choices(&app), [Choice::Chosen, Choice::Off]);
-    assert_eq!(tags(&app), ["New chats"]);
+    assert!(!instead(&app));
 }
 
 /// A new chat's composer says why it starts on another account than the
@@ -3708,6 +3739,75 @@ fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
     assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
 }
 
+/// A row that says its account uses another provider is put right at once,
+/// also where its menu was closed before the answer came.
+#[test]
+fn an_account_back_on_the_shared_settings_is_checked_again() {
+    for menu_open in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+        app.account_ui.table.menu = menu_open.then(|| account.clone());
+        let mut checks_after = |own, now_own| {
+            drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+                id: account.clone(),
+                own,
+                result: Ok(Some(crate::account::home::OwnSettings {
+                    own: now_own,
+                    differs: now_own,
+                })),
+            })));
+            let state = app.account_ui.account(&account).unwrap();
+            state.schedule().in_flight(now_ms())
+        };
+        assert!(!checks_after(true, true));
+        assert!(!checks_after(false, true), "it kept its own");
+        assert!(checks_after(false, false));
+    }
+}
+
+/// A check that may have read the old settings doesn't stand in for the one
+/// owed, which follows it.
+#[test]
+fn the_check_owed_after_going_back_follows_one_that_is_too_recent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let back = |app: &mut Cagents| {
+        drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+            id: account.clone(),
+            own: false,
+            result: Ok(Some(crate::account::home::OwnSettings {
+                own: false,
+                differs: false,
+            })),
+        })));
+    };
+    let schedule = |app: &mut Cagents, checked: Option<u64>| {
+        let state = app.account_ui.account_mut(&account).unwrap();
+        *state.schedule_for_test() = Schedule::default();
+        if let Some(checked) = checked {
+            state.schedule_for_test().start(Trigger::Manual, checked);
+            state.schedule_for_test().succeed(checked);
+        }
+    };
+    let owed = |app: &Cagents| {
+        let state = app.account_ui.account(&account).unwrap();
+        (state.queued, state.schedule().in_flight(now_ms()))
+    };
+
+    schedule(&mut app, Some(now_ms()));
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false));
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false), "too soon");
+    schedule(&mut app, None);
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (None, true));
+
+    // One under way may have read the old settings.
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), true));
+}
+
 #[test]
 fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
@@ -3727,4 +3827,29 @@ fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
         result: Ok(None),
     })));
     assert!(!offered(&app));
+}
+
+#[test]
+fn in_use_warning_names_panes_not_cards_for_linked_homes() {
+    let singular = accessible(in_use_warning(1, true), iced::Size::new(300.0, 120.0));
+    let plural = accessible(in_use_warning(3, true), iced::Size::new(300.0, 120.0));
+    assert!(
+        singular
+            .iter()
+            .any(|(name, _, _)| name.contains("1 open pane uses this home")),
+        "{singular:#?}"
+    );
+    assert!(
+        plural
+            .iter()
+            .any(|(name, _, _)| name.contains("3 open panes use this home")),
+        "{plural:#?}"
+    );
+    assert!(
+        !singular
+            .iter()
+            .chain(plural.iter())
+            .any(|(name, _, _)| name.to_lowercase().contains("card")),
+        "user-facing warning must not leak internal 'card' term"
+    );
 }

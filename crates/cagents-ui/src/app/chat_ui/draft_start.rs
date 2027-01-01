@@ -3278,11 +3278,22 @@ impl Cagents {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
-        let returning = self.bring_back_for_message(target);
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.clear_stop_on_return();
-            runtime.queue_written(true);
-        }
+        let queue = |app: &mut Self| {
+            if let Some(runtime) = app.chat_runtime_mut(target) {
+                runtime.clear_stop_on_return();
+                runtime.queue_written(true);
+            }
+        };
+        // The window's own reconnect may start the agent only where a message
+        // already waits for it. Reconnect reads what the composer still has.
+        let returning = if self.chat_reconnects_quietly(target.card) {
+            queue(self);
+            self.bring_back_for_message(target)
+        } else {
+            let returning = self.bring_back_for_message(target);
+            queue(self);
+            returning
+        };
         self.persist();
         self.message_goes_or_returns(target);
         Task::batch([
@@ -3970,14 +3981,22 @@ impl Cagents {
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
         let outdated = matches!(scope, LocalScope::Card(card) if self.chat_row_outdated(card));
+        let projection = before.projection(
+            &ProjectionInputs::capture(self, scope),
+            card.as_ref(),
+            scope.card(self),
+        );
         let projection = if outdated {
-            Projection::Full
+            let is_chat = scope
+                .card(self)
+                .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+            if is_chat {
+                projection.widen(Projection::SidebarStatus)
+            } else {
+                Projection::Full
+            }
         } else {
-            before.projection(
-                &ProjectionInputs::capture(self, scope),
-                card.as_ref(),
-                scope.card(self),
-            )
+            projection
         };
         (task, Some(projection))
     }
@@ -4112,7 +4131,7 @@ impl Cagents {
                 }
                 queues.push(QueueForDraft::of(&receipt.source, &receipt.messages));
             }
-            let conversation = kept_draft::QueueConversation::of(&receipt.source);
+            let conversation = QueueConversation::of(&receipt.source);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
             releases.push((receipt.source.clone(), key, ids));
         }
@@ -4232,7 +4251,7 @@ impl Cagents {
             });
         }
         if !returned && let Some(key) = key {
-            let conversation = kept_draft::QueueConversation::of(session);
+            let conversation = QueueConversation::of(session);
             self.checkpoint_returned_chat_queue(card, key, card, conversation);
         }
         // Save the recovered composer before Ready or a later close can
@@ -4283,6 +4302,10 @@ impl Cagents {
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }
+        self.note_box_used(&action);
+        if let Some(sent) = self.send_page_box(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -4300,6 +4323,10 @@ impl Cagents {
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
             self.note_draft_stand_ins(Some(target.card));
+        }
+        if self.page_boxes.awaits_starts() {
+            let settled = self.settle_page_boxes();
+            return Task::batch([task, settled]);
         }
         task
     }

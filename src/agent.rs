@@ -25,9 +25,9 @@ pub mod codex;
 pub use codex::rollout as codex_rollout;
 #[cfg(feature = "host")]
 pub use codex::{
-    HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
-    archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
-    rollout_files as codex_rollout_files,
+    HistoryBase as CodexHistoryBase, MISSING as CODEX_ROLLOUT_MISSING,
+    RolloutHead as CodexRolloutHead, archived_rollout as codex_archived_rollout,
+    base_rollout as codex_base_rollout, rollout_files as codex_rollout_files,
 };
 pub mod antigravity;
 #[cfg(feature = "host")]
@@ -35,6 +35,9 @@ pub use antigravity::MODES as ANTIGRAVITY_MODES;
 pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use muse::offers_model as muse_offers_model;
+pub mod opencode;
+#[cfg(feature = "host")]
+pub use opencode::MODES as OPENCODE_MODES;
 mod omp;
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory;
@@ -84,7 +87,7 @@ pub fn unflushed_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
             let root = launch.provider.session_root(&launch.recipe)?;
             antigravity::write_ahead_log(&root, id)
         }
-        Provider::Muse => None,
+        Provider::Muse | Provider::OpenCode => None,
     }
 }
 
@@ -105,6 +108,7 @@ pub enum Provider {
     Codex,
     Antigravity,
     Muse,
+    OpenCode,
 }
 
 /// Encoded as the derived implementation would, except to a client from
@@ -128,6 +132,7 @@ impl Serialize for Provider {
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::Muse => "Muse",
+            Self::OpenCode => "OpenCode",
         };
         serializer.serialize_unit_variant("Provider", *self as u32, name)
     }
@@ -540,12 +545,13 @@ pub fn resolve_acp_program(
     server_bin.to_owned()
 }
 
-const ADAPTERS: [ProviderAdapter; 5] = [
+const ADAPTERS: [ProviderAdapter; 6] = [
     omp::ADAPTER,
     claude::ADAPTER,
     codex::ADAPTER,
     antigravity::ADAPTER,
     muse::ADAPTER,
+    opencode::ADAPTER,
 ];
 
 /// The commands that do not own a foreground conversation for the providers
@@ -645,24 +651,24 @@ impl Provider {
         match self {
             Self::Omp | Self::Claude | Self::Codex => None,
             Self::Antigravity | Self::Muse => Some(crate::terminal_ipc::ANTIGRAVITY_AND_MUSE),
+            Self::OpenCode => Some(crate::terminal_ipc::OPENCODE),
         }
     }
 
     /// Whether the client being encoded for, if any, knows this provider.
     fn is_encodable(self) -> bool {
-        !self
-            .since()
-            .is_some_and(crate::terminal_ipc::encoding_before)
+        !self.since().is_some_and(crate::terminal_ipc::peer_before)
     }
 
     /// Every provider in declaration order, for menus and for recognizing the
     /// placeholder titles a card carries before its conversation names itself.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Omp,
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
         Self::Muse,
+        Self::OpenCode,
     ];
 
     /// Every provider in canonical display order (primary providers first,
@@ -672,6 +678,7 @@ impl Provider {
         Self::Codex,
         Self::Antigravity,
         Self::Muse,
+        Self::OpenCode,
         Self::Omp,
     ];
 
@@ -749,7 +756,7 @@ impl Provider {
     pub fn marks_its_commands_with(self) -> Option<&'static str> {
         match self {
             Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
-            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse | Self::OpenCode => None,
         }
     }
 
@@ -805,6 +812,14 @@ impl Provider {
     /// in `chat::protocol::create_history_for_start`.
     pub fn keeps_history_by_session_id(self) -> bool {
         self.adapter().keeps_history_by_session_id
+    }
+
+    /// Whether what this provider saves of a conversation can be read, by its
+    /// session ID, without starting its agent. More than those that
+    /// [keep an automation run](Self::keeps_history_by_session_id) for
+    /// cagents do.
+    pub fn saves_readable_history(self) -> bool {
+        self.keeps_history_by_session_id() || self == Self::Antigravity
     }
 
     /// The permission modes an agent of this provider may be started with.
@@ -1063,18 +1078,23 @@ impl Provider {
         (id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()).then(|| id.to_owned())
     }
 
-    /// Authored skills and commands belong to configuration, which OMP may
-    /// keep separately from its session data under XDG.
+    /// Authored skills and commands belong to configuration, which OMP and
+    /// OpenCode keep separately from their session data under XDG.
     pub fn authored_content_root(self, launch: &LaunchRecipe) -> Option<PathBuf> {
-        if self == Self::Omp {
-            omp::config_root(
+        match self {
+            Self::Omp => omp::config_root(
                 launch,
                 &launch
                     .working_directory
                     .join(launch.environment.get("HOME")?),
-            )
-        } else {
-            self.session_root(launch)
+            ),
+            Self::OpenCode => Some(opencode::config_root(
+                launch,
+                &launch
+                    .working_directory
+                    .join(launch.environment.get("HOME")?),
+            )),
+            _ => self.session_root(launch),
         }
     }
 
@@ -1695,6 +1715,14 @@ mod tests {
                 "{provider:?} reached a client from before it"
             );
         }
+        let before_opencode = crate::terminal_ipc::OPENCODE - 1;
+        assert!(
+            crate::terminal_ipc::encoding_for(before_opencode, || postcard::to_allocvec(
+                &Provider::OpenCode
+            ))
+            .is_err(),
+            "Provider::OpenCode reached a client from before it"
+        );
         for provider in [Provider::Omp, Provider::Claude, Provider::Codex] {
             assert_eq!(
                 crate::terminal_ipc::encoding_for(older, || postcard::to_allocvec(&provider))
@@ -1713,6 +1741,7 @@ mod tests {
                 Provider::Codex,
                 Provider::Antigravity,
                 Provider::Muse,
+                Provider::OpenCode,
                 Provider::Omp,
             ]
         );
@@ -1723,6 +1752,7 @@ mod tests {
                 Provider::Claude,
                 Provider::Antigravity,
                 Provider::Muse,
+                Provider::OpenCode,
                 Provider::Omp,
             ]
         );
@@ -1741,6 +1771,7 @@ mod tests {
         }
         assert!(Provider::Antigravity.is_acp());
         assert!(Provider::Muse.is_acp());
+        assert!(Provider::OpenCode.is_acp());
         assert!(!Provider::Claude.is_acp());
         assert!(!Provider::Codex.is_acp());
         assert!(!Provider::Omp.is_acp());

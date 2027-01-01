@@ -45,12 +45,14 @@ impl Cagents {
             agreed_bots: self.automation_ui.agreed_bots().clone(),
             chat,
             chat_picture,
+            page_chats: self.unsent_page_chats(),
         }
     }
 
     /// Puts back what a window saved of what was typed in it, as it starts.
     pub(super) fn restore_unsent_text(&mut self, mut unsent: crate::model::UnsentText) {
         self.restore_quick_chat(&mut unsent);
+        self.restore_page_chats(std::mem::take(&mut unsent.page_chats));
         self.candidates_ui = crate::candidates_ui::State::with_unsent_feedback(unsent.feedback);
         self.comment_chats =
             candidate_comments::Chats::restore(unsent.comment_chats, &unsent.comments);
@@ -494,7 +496,7 @@ impl Cagents {
         if self.chat_has_reopening_attachment(card) {
             return;
         }
-        if self.quick_chat.card(card).is_some() {
+        if self.is_boxed_draft(card) {
             // No channel holds it yet; it is saved with what is typed in it.
             self.install_chat_session(card, session);
             return;
@@ -572,9 +574,7 @@ impl Cagents {
         session: crate::chat::Session,
     ) {
         let expected = match self.card_state(card).map(|state| &state.kind) {
-            Some(CardKind::Chat(current))
-                if current != &session && self.quick_chat.card(card).is_none() =>
-            {
+            Some(CardKind::Chat(current)) if current != &session && !self.is_boxed_draft(card) => {
                 current.id
             }
             _ => return self.commit_chat_session(card, session),

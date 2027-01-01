@@ -208,7 +208,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::OpenBrowserInSystem(_)
         | Message::OpenLink(..)
         | Message::OpenDocumentLink(..)
-        | Message::PreviewLocalFile(_)
+        | Message::OpenPageInBrowser(_)
         | Message::OpenTerminalOutput(_)
         | Message::NewBrowser
         | Message::RetryCard(_)
@@ -236,12 +236,23 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+        | Message::DeviceWorktreeCleanup(
+            device_worktree_cleanup::Action::Retry
+                | device_worktree_cleanup::Action::CheckOtherComputers
+                | device_worktree_cleanup::Action::SetOtherComputerEnabled { .. }
+                | device_worktree_cleanup::Action::SetOtherComputerAfterHours { .. }
+                | device_worktree_cleanup::Action::ApplyToAllComputers,
+        )
         | Message::SettingsDraftChanged { .. }
+        | Message::SettingsDictationConfirmRemove(_)
         | Message::ResetSettings
+        | Message::ReopenWindow
         | Message::DismissStatus => true,
         Message::SettingsFontPicker(action) => {
             !matches!(action, cagents_ui_settings::FontPickerAction::Close)
         }
+        Message::SettingsComposerStatusBar(action) => !action.is_close(),
+        Message::SettingsTrustedProjects(action) => !action.is_close(),
         // A dialog that opens during a drag still lets it end.
         Message::ContextInspector(action) => {
             *action != crate::inspector::InspectorAction::ResizeFinished
@@ -260,7 +271,9 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         ),
         Message::ChannelUi(action) => !action.answers_own_dialog(),
         Message::SidebarSelection(_) => false,
-        Message::CandidatesSelection(_)
+        // They answer what the box asked.
+        Message::SelectionChat(_)
+        | Message::CandidatesSelection(_)
         | Message::MergePullRequest(_)
         | Message::Steward(_)
         | Message::BotChatFound(_) => false,
@@ -381,7 +394,9 @@ pub(super) fn background_poll(message: &Message) -> bool {
             )
             // A worktree's stashes and the discards it can undo, which only
             // its Changes panel lists.
-            | Message::Sidebar(SidebarAction::StashesRead { .. })
+            | Message::Sidebar(
+                SidebarAction::StashesRead { .. } | SidebarAction::StashFilesRead { .. }
+            )
             | Message::KeptDiscardsRead { .. }
             // Whether the person is at this window, and where a device's
             // notices appear, which decide only who is told of news.
@@ -447,6 +462,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SubmitWorktree
                 | Message::PullRequestBaseChanged(_)
                 | Message::PullRequestHeadChanged(_)
+                | Message::PickPullRequestBranch(..)
                 | Message::PullRequestTitleChanged(_)
                 | Message::PullRequestBodyChanged(_)
                 | Message::PullRequestBodyCursor(_)
@@ -467,8 +483,18 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
+                | Message::DeviceWorktreeCleanup(
+                    device_worktree_cleanup::Action::Retry
+                        | device_worktree_cleanup::Action::CheckOtherComputers
+                        | device_worktree_cleanup::Action::SetOtherComputerEnabled { .. }
+                        | device_worktree_cleanup::Action::SetOtherComputerAfterHours { .. }
+                        | device_worktree_cleanup::Action::ApplyToAllComputers,
+                )
                 | Message::SettingsDraftChanged { .. }
                 | Message::SettingsFontPicker(_)
+                | Message::SettingsComposerStatusBar(_)
+                | Message::SettingsTrustedProjects(_)
+                | Message::SettingsDictationConfirmRemove(_)
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
                 | Message::CancelResetSettings
@@ -526,16 +552,18 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
     matches!(
         message,
         Message::NewTerminal
+            | Message::TerminalFind(terminal_ui::Action::NewTerminal(_))
             | Message::NewEditor
             | Message::InspectorToolbar(
                 inspector_toolbar::Action::NewTerminal(_)
                     | inspector_toolbar::Action::ViewChanges(_)
+                    | inspector_toolbar::Action::ShowFiles(_)
             )
             | Message::NewBrowser
             | Message::OpenBrowserFromPage(_)
             | Message::OpenLink(..)
             | Message::OpenDocumentLink(..)
-            | Message::PreviewLocalFile(_)
+            | Message::OpenPageInBrowser(_)
             | Message::ChatUi(chat_ui::Action::OpenUrl(_) | chat_ui::Action::ReviewTurnEdits(_))
             | Message::PullRequestUi(
                 pull_request_ui::Action::Open { .. }
@@ -578,6 +606,8 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                         ..
                     }
                     | SidebarAction::NewChannel { .. }
+                    | SidebarAction::NewChannelChat(_)
+                    | SidebarAction::NewChannelTerminal(_)
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
                     | SidebarAction::OpenInNewSlot(_)

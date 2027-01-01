@@ -1,5 +1,4 @@
 use super::*;
-pub(super) use cagents_ui_settings::record_shortcut_button;
 use notify::Watcher as _;
 
 /// Settings pane editor, draft, validation, search, and reset-confirmation
@@ -17,6 +16,10 @@ pub(super) struct State {
     pub(super) generation: u64,
     pub(super) invalid: HashMap<SettingsField, String>,
     pub(super) font_picker: cagents_ui_settings::FontPicker,
+    pub(super) composer_status_bar:
+        crate::ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+    pub(super) trusted_projects: crate::ui_controls::MultiSelectState<String>,
+    pub(super) dictation_confirm_remove: Option<&'static str>,
     pub(super) save_error: Option<String>,
     /// Resetting settings discards every customization at once, so it
     /// confirms first like every other destructive action in the shell.
@@ -26,6 +29,12 @@ pub(super) struct State {
     /// it works with this computer, whose settings hold them.
     pub(super) device_trust: Option<device_project_trust::State>,
     pub(super) project_trust: chat_ui::TrustAnswers,
+    /// Automatic finished-worktree deletion policy of the device this window
+    /// works with. `None` when it works with this computer.
+    pub(super) device_worktree_cleanup: Option<device_worktree_cleanup::State>,
+    /// On-demand finished-worktree deletion status of other saved computers
+    /// when this window works with this computer.
+    pub(super) fleet_worktree_cleanup: device_worktree_cleanup::FleetState,
 }
 
 impl State {
@@ -41,12 +50,26 @@ impl State {
             generation: 0,
             invalid: HashMap::new(),
             font_picker: cagents_ui_settings::FontPicker::default(),
+            composer_status_bar: crate::ui_controls::MultiSelectState::default(),
+            trusted_projects: crate::ui_controls::MultiSelectState::default(),
+            dictation_confirm_remove: None,
             save_error: None,
             reset_confirm: false,
             reset_keyboard_nav: None,
             device_trust: None,
             project_trust: Default::default(),
+            device_worktree_cleanup: None,
+            fleet_worktree_cleanup: Default::default(),
         }
+    }
+
+    /// Closes ephemeral pickers and inline confirmations inside the Settings
+    /// pane when switching pages, searching, blurring, or resetting.
+    pub(super) fn close_popups(&mut self) {
+        self.font_picker.close();
+        self.composer_status_bar.close();
+        self.trusted_projects.close();
+        self.dictation_confirm_remove = None;
     }
 
     /// Reports how the last change stands. While there was none to report,
@@ -741,7 +764,10 @@ impl Cagents {
                 feedback: self.settings_ui.feedback.as_ref(),
                 invalid: &self.settings_ui.invalid,
                 font_picker: &self.settings_ui.font_picker,
+                composer_status_bar: &self.settings_ui.composer_status_bar,
+                trusted_projects: &self.settings_ui.trusted_projects,
                 pressed_key: self.palette.pressed_key_filter(),
+                keys: self.palette.key_listener(),
                 active_layout: self.keyboard_layout.as_deref(),
                 conflict_layout: self.settings_ui.shortcut_conflict_layout,
                 device: crate::device::selected().map(|device| device.name.as_str()),
@@ -753,6 +779,7 @@ impl Cagents {
                     .collect(),
                 project_trust: self.project_trust(),
                 trust_unreadable: self.trust_unreadable(),
+                worktree_cleanup: self.worktree_cleanup_settings(),
                 updates: self.update_summary(),
                 browser_frames,
                 testing_notification: self.notification_ui.testing,
@@ -774,10 +801,35 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::SettingsChanged { field, value } => Message::SettingsChanged { field, value },
         Action::TrustProject { project, trusted } => Message::TrustProject { project, trusted },
         Action::ReadDeviceTrust => Message::DeviceProjectTrust(device_project_trust::Action::Retry),
+        Action::ReadDeviceWorktreeCleanup => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::Retry)
+        }
+        Action::CheckOtherComputersWorktreeCleanup => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::CheckOtherComputers)
+        }
+        Action::SetOtherComputerWorktreeCleanupEnabled { device, enabled } => {
+            Message::DeviceWorktreeCleanup(
+                device_worktree_cleanup::Action::SetOtherComputerEnabled { device, enabled },
+            )
+        }
+        Action::SetOtherComputerWorktreeCleanupAfterHours {
+            device,
+            after_hours,
+        } => Message::DeviceWorktreeCleanup(
+            device_worktree_cleanup::Action::SetOtherComputerAfterHours {
+                device,
+                after_hours,
+            },
+        ),
+        Action::ApplyWorktreeCleanupToAllComputers => {
+            Message::DeviceWorktreeCleanup(device_worktree_cleanup::Action::ApplyToAllComputers)
+        }
         Action::SettingsDraftChanged { field, value } => {
             Message::SettingsDraftChanged { field, value }
         }
         Action::FontPicker(action) => Message::SettingsFontPicker(action),
+        Action::ComposerStatusBar(action) => Message::SettingsComposerStatusBar(action),
+        Action::TrustedProjects(action) => Message::SettingsTrustedProjects(action),
         Action::ResetSettings => Message::ResetSettings,
         Action::SetDefaultAccount(id) => Message::AccountUi(account_ui::Action::SetDefault(id)),
         Action::SetAutomaticAccount(provider) => {
@@ -799,10 +851,17 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::CancelDictationDownload => {
             Message::ChatUi(chat_ui::Action::DictationCancelDownload)
         }
+        Action::AskRemoveDictationModel(id) => Message::SettingsDictationConfirmRemove(Some(id)),
+        Action::CancelRemoveDictationModel => Message::SettingsDictationConfirmRemove(None),
         Action::RemoveDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationRemove(id)),
         Action::InstallDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationInstall(id)),
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
-        Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
+        Action::RecordShortcut(recording) => {
+            Message::Palette(palette_ui::Action::Record(recording))
+        }
+        Action::ReassignShortcut => Message::Palette(palette_ui::Action::Reassign),
+        Action::CancelKeys => Message::Palette(palette_ui::Action::CancelKeys),
+        Action::LeaveKeys(listening) => Message::Palette(palette_ui::Action::LeaveKeys(listening)),
     }
 }
 
@@ -858,7 +917,7 @@ fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn settings_pressed_key_filter_retains_events_until_search_or_category_changes() {
+fn settings_pressed_key_filter_keeps_its_keys_until_search_or_category_changes() {
     let mut app = super::tests::context_inspector_test_app(false);
     let press = |value: &str, modified: &str, code, modifiers| keyboard::Event::KeyPressed {
         key: keyboard::Key::Character(value.into()),
@@ -875,10 +934,22 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         keyboard::key::Code::Digit1,
         keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
     );
+    let filter = |event: &keyboard::Event, chord: &str| cagents_ui_settings::PressedKey {
+        event: event.clone(),
+        chord: chord.into(),
+    };
+    app.settings_ui.search = "conflicts".into();
     drop(app.update_palette(palette_ui::Action::FilterKey));
     drop(app.palette_key_event(&shifted));
-    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
-    assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
+    assert!(
+        app.settings_ui.search.is_empty(),
+        "it looks through them all"
+    );
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+    assert_eq!(
+        app.palette.pressed_key_filter(),
+        Some(&filter(&shifted, "Ctrl+Shift+1"))
+    );
 
     drop(app.update_palette(palette_ui::Action::FilterKey));
     drop(app.palette_key_event(&keyboard::Event::KeyPressed {
@@ -890,9 +961,11 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         text: None,
         repeat: false,
     }));
-    assert!(!app.palette.is_open());
-    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
-    assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
+    assert!(!app.palette_records_keys());
+    assert_eq!(
+        app.palette.pressed_key_filter(),
+        Some(&filter(&shifted, "Ctrl+Shift+1"))
+    );
 
     let numpad = press(
         "1",
@@ -912,15 +985,17 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         keyboard::key::Code::Digit0,
         keyboard::Modifiers::CTRL,
     );
-    for (event, search) in [
+    for (event, chord) in [
         (&numpad, "Ctrl+Shift+1"),
         (&keypad_reset, "Ctrl+0"),
         (&non_latin, "Ctrl+0"),
     ] {
         drop(app.update_palette(palette_ui::Action::FilterKey));
         drop(app.palette_key_event(event));
-        assert_eq!(app.settings_ui.search, search);
-        assert_eq!(app.palette.pressed_key_filter(), Some(event));
+        assert_eq!(
+            app.palette.pressed_key_filter(),
+            Some(&filter(event, chord))
+        );
     }
 
     drop(app.update(Message::SettingsSearchChanged("typed query".into())));
@@ -929,4 +1004,32 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
     drop(app.palette_key_event(&shifted));
     drop(app.update(Message::SelectSettingsCategory(SettingsCategory::Keyboard)));
     assert!(app.palette.pressed_key_filter().is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn settings_dictation_confirm_remove_clears_on_category_change_and_reset() {
+    let mut app = super::tests::context_inspector_test_app(false);
+    let model = "parakeet-tdt-0.6b-v2";
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, Some(model));
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::CancelRemoveDictationModel,
+    )));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    drop(app.update(Message::SelectSettingsCategory(SettingsCategory::General)));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
+
+    drop(app.update(message(
+        cagents_ui_settings::Action::AskRemoveDictationModel(model),
+    )));
+    drop(app.update(Message::ResetSettings));
+    assert_eq!(app.settings_ui.dictation_confirm_remove, None);
 }

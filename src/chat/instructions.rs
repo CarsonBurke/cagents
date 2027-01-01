@@ -33,7 +33,7 @@ pub fn launch_arguments(provider: Provider, text: &str) -> Option<Vec<String>> {
             "--config".into(),
             format!("{CODEX_KEY}={}", serde_json::Value::from(text)),
         ]),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
     }
 }
 
@@ -48,7 +48,7 @@ pub fn of(launch: &Launch) -> Option<Cow<'_, str>> {
             .filter(|pair| matches!(pair[0].as_str(), "--config" | "-c"))
             .find_map(|pair| codex_config(&pair[1]))
             .map(Cow::Owned),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
     }
 }
 

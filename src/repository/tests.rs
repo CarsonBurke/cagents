@@ -5346,3 +5346,264 @@ fn an_opened_file_belongs_to_its_checkout_but_not_to_a_bare_repository() {
     // Opened itself, it is still a project.
     assert!(service.discover(&stored, &cancellation).unwrap().is_bare);
 }
+
+#[test]
+fn streaming_status_parser_caps_forty_thousand_untracked_and_preserves_tracked_across_chunks() {
+    let mut raw = Vec::new();
+    raw.extend_from_slice(
+        b"# branch.oid 0123456789abcdef0123456789abcdef01234567\0\
+          # branch.head main\0\
+          1 .M N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 src/tracked.rs\0\
+          2 R. N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 R100 src/new_name.rs\0src/old_name.rs\0",
+    );
+    let total_untracked = 40_000usize;
+    for index in 0..total_untracked {
+        raw.extend_from_slice(format!("? gen/dir/file_{index:05}.txt\0").as_bytes());
+    }
+
+    // Feed through tiny odd-sized chunks to exercise boundary handling across
+    // headers, `1` records, `2` rename+source pairs, and `?` overflow entries.
+    let mut parser = StatusStreamParser::new();
+    let mut stopped_early = false;
+    for chunk in raw.chunks(17) {
+        if parser.push_chunk(chunk) == StreamControl::Stop {
+            stopped_early = true;
+            break;
+        }
+    }
+    assert!(
+        !stopped_early,
+        "40k paths (~1.1 MiB) fit under overflow byte cap"
+    );
+    let (status, _) = parser.finish(stopped_early).unwrap();
+    assert!(status.untracked_overflow);
+    assert!(!status.untracked_omitted);
+    assert!(!status.untracked_overflow_at_least);
+    assert_eq!(
+        status.untracked_overflow_count,
+        (total_untracked - MAX_UNTRACKED_ENTRIES) as u64
+    );
+    assert_eq!(status.dirty.staged, 1);
+    assert_eq!(status.dirty.unstaged, 1);
+    assert_eq!(status.dirty.untracked, total_untracked as u32);
+    assert_eq!(
+        status.area(ChangeArea::Untracked).count(),
+        MAX_UNTRACKED_ENTRIES
+    );
+    assert_eq!(
+        status
+            .area(ChangeArea::Unstaged)
+            .next()
+            .unwrap()
+            .path
+            .as_os_str(),
+        "src/tracked.rs"
+    );
+    let renamed = status.area(ChangeArea::Staged).next().unwrap();
+    assert_eq!(renamed.path.as_os_str(), "src/new_name.rs");
+    assert_eq!(
+        renamed.old_path.as_ref().map(RepoPath::as_os_str),
+        Some(std::ffi::OsStr::new("src/old_name.rs"))
+    );
+    assert_eq!(
+        status
+            .area(ChangeArea::Untracked)
+            .next()
+            .unwrap()
+            .path
+            .as_os_str(),
+        "gen/dir/file_00000.txt"
+    );
+    assert_eq!(
+        status
+            .area(ChangeArea::Untracked)
+            .last()
+            .unwrap()
+            .path
+            .as_os_str(),
+        std::ffi::OsStr::new(&format!(
+            "gen/dir/file_{:05}.txt",
+            MAX_UNTRACKED_ENTRIES - 1
+        ))
+    );
+}
+
+#[test]
+fn oversized_untracked_status_streams_capped_snapshot_instead_of_error() {
+    use super::test_fixture::git::git;
+
+    /// Streams >20 MiB of valid porcelain-v2 status output (exceeding the 16 MiB
+    /// `DEFAULT_STDOUT_LIMIT`) through a real OS pipe via `SystemProcessExecutor`.
+    struct OversizedUntrackedStream;
+
+    impl ProcessExecutor for OversizedUntrackedStream {
+        fn execute(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+        ) -> Result<ProcessOutput, ProcessFailure> {
+            super::test_fixture::git::IsolatedExecutor.execute(command, cancellation)
+        }
+
+        fn execute_streaming_stdout(
+            &self,
+            command: &CommandSpec,
+            cancellation: &CancellationToken,
+            on_stdout: &mut dyn FnMut(&[u8]) -> StreamControl,
+        ) -> Result<StreamedProcessOutput, ProcessFailure> {
+            if command
+                .arguments
+                .iter()
+                .any(|arg| arg == "--untracked-files=all")
+            {
+                let producer = CommandSpec::new("/usr/bin/python3")
+                    .args([
+                        "-c",
+                        "import sys; w = sys.stdout.buffer.write; \
+                         w(b'# branch.oid 0123456789abcdef0123456789abcdef01234567\\x00# branch.head main\\x00'); \
+                         w(b'1 .M N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 tracked.txt\\x00'); \
+                         chunk = b''.join(f'? deeply/nested/generated/output/dir/file_{i:06d}.txt\\x00'.encode() for i in range(1000)); \
+                         [w(chunk) for _ in range(450)]",
+                    ])
+                    .output_limits(command.stdout_limit, command.stderr_limit)
+                    .timeout(Duration::from_secs(15));
+                return SystemProcessExecutor.execute_streaming_stdout(
+                    &producer,
+                    cancellation,
+                    on_stdout,
+                );
+            }
+            super::test_fixture::git::IsolatedExecutor.execute_streaming_stdout(
+                command,
+                cancellation,
+                on_stdout,
+            )
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git(root, &["init", "-b", "main"]);
+    fs::write(root.join("tracked.txt"), "one\n").unwrap();
+    git(root, &["add", "tracked.txt"]);
+    git(root, &["commit", "-m", "first"]);
+    fs::write(root.join("tracked.txt"), "two\n").unwrap();
+
+    let service = RepositoryService::new("git", Arc::new(OversizedUntrackedStream));
+    let snapshot = service
+        .snapshot(root, &CancellationToken::new())
+        .expect("oversized >20 MiB untracked status must yield a capped snapshot, not an error");
+    assert!(snapshot.status.untracked_overflow);
+    assert!(!snapshot.status.untracked_omitted);
+    assert!(
+        snapshot.status.untracked_overflow_at_least,
+        "stream should stop at the 16 MiB overflow byte limit with at_least=true"
+    );
+    assert!(snapshot.status.untracked_overflow_count > 100_000);
+    assert_eq!(snapshot.status.dirty.unstaged, 1);
+    assert_eq!(
+        snapshot.status.area(ChangeArea::Untracked).count(),
+        MAX_UNTRACKED_ENTRIES
+    );
+    assert_eq!(
+        snapshot
+            .status
+            .area(ChangeArea::Unstaged)
+            .next()
+            .unwrap()
+            .path
+            .as_os_str(),
+        "tracked.txt"
+    );
+}
+
+#[test]
+fn real_git_repo_caps_twelve_thousand_untracked_files_while_keeping_tracked_changes() {
+    use super::test_fixture::git::{git, service};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path();
+    git(root, &["init", "-b", "main"]);
+    fs::write(root.join("tracked.txt"), "one\n").unwrap();
+    git(root, &["add", "tracked.txt"]);
+    git(root, &["commit", "-m", "first"]);
+    fs::write(root.join("tracked.txt"), "two\n").unwrap();
+
+    let generated = root.join("gen");
+    fs::create_dir(&generated).unwrap();
+    let total_untracked = MAX_UNTRACKED_ENTRIES + 2_000;
+    for index in 0..total_untracked {
+        fs::File::create(generated.join(format!("f_{index:05}.txt"))).unwrap();
+    }
+
+    let snapshot = service()
+        .snapshot(root, &CancellationToken::new())
+        .expect("real 12k-file worktree must cap untracked cleanly");
+    assert!(snapshot.status.untracked_overflow);
+    assert!(!snapshot.status.untracked_omitted);
+    assert!(!snapshot.status.untracked_overflow_at_least);
+    assert_eq!(snapshot.status.untracked_overflow_count, 2_000);
+    assert_eq!(snapshot.status.dirty.unstaged, 1);
+    assert_eq!(snapshot.status.dirty.untracked, total_untracked as u32);
+    assert_eq!(
+        snapshot.status.area(ChangeArea::Untracked).count(),
+        MAX_UNTRACKED_ENTRIES
+    );
+    assert_eq!(
+        snapshot
+            .status
+            .area(ChangeArea::Unstaged)
+            .next()
+            .unwrap()
+            .path
+            .as_os_str(),
+        "tracked.txt"
+    );
+}
+
+#[test]
+fn streaming_status_parser_is_chunk_boundary_invariant_at_overflow_limit() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"# branch.oid 0123456789abcdef0123456789abcdef01234567\0");
+    payload.extend_from_slice(b"# branch.head main\0");
+    payload.extend_from_slice(
+        b"1 .M N... 100644 100644 100644 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 src/tracked.rs\0",
+    );
+    // Emit enough untracked entries to exceed the 16 MiB overflow byte limit
+    // well past MAX_UNTRACKED_ENTRIES.
+    let line = b"? deeply/nested/generated/output/dir/chunk_invariant_file_000000.txt\0";
+    let needed = MAX_UNTRACKED_ENTRIES + (17 * 1024 * 1024) / line.len();
+    for index in 0..needed {
+        payload.extend_from_slice(
+            format!("? deeply/nested/generated/output/dir/chunk_invariant_file_{index:06}.txt\0")
+                .as_bytes(),
+        );
+    }
+
+    let parse_with = |chunk_size: usize| {
+        let mut parser = StatusStreamParser::new();
+        let mut stopped = false;
+        for chunk in payload.chunks(chunk_size) {
+            if parser.push_chunk(chunk) == StreamControl::Stop {
+                stopped = true;
+                break;
+            }
+        }
+        assert!(stopped, "chunk_size={chunk_size} must stop at 16 MiB limit");
+        parser.finish(stopped).expect("overflow parse succeeds")
+    };
+
+    let (small_status, small_hash) = parse_with(17);
+    let (large_status, large_hash) = parse_with(1024);
+    assert!(small_status.untracked_overflow);
+    assert!(small_status.untracked_overflow_at_least);
+    assert_eq!(
+        small_hash, large_hash,
+        "status_hash must not depend on OS read chunk size"
+    );
+    assert_eq!(
+        small_status.untracked_overflow_count, large_status.untracked_overflow_count,
+        "untracked_overflow_count must not depend on OS read chunk size"
+    );
+    assert_eq!(small_status.entries, large_status.entries);
+}

@@ -142,11 +142,11 @@ impl Copied {
             let whole = bytes.start == 0;
             // A selection that starts at the very end of a block copies none
             // of it, rather than a leading blank line.
-            if let Some(part) = text.plain.get(bytes)
+            if let Some(part) = text.copied(bytes)
                 && !(part.is_empty() && (text.markdown || block == start.block))
             {
                 self.taken += 1;
-                self.take(part, text.markdown, whole);
+                self.take(&part, text.markdown, whole);
             }
         }
         for item in &mut self.items {

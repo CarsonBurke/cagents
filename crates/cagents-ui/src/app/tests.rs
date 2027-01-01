@@ -903,7 +903,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
         !state.window_state_refused(),
         "a refused catalog row leaves terminal handoffs free to commit"
     );
-    assert_eq!(save_health_views(&state, |_| None, None).len(), 1);
+    assert_eq!(save_health_views(&state, |_| None, None, false).len(), 1);
 
     let mut event = health_event(
         2,
@@ -918,7 +918,7 @@ fn refused_writes_keep_save_health_visible_beside_a_healthy_lane() {
     assert!(state.apply(event));
     assert!(state.window_state_refused());
     assert_eq!(
-        save_health_views(&state, |_| None, None).len(),
+        save_health_views(&state, |_| None, None, false).len(),
         2,
         "the lane's failure and the refusal are separate notices"
     );
@@ -5873,6 +5873,7 @@ fn active_save_fences_direct_adjacent_pan_and_wheel_navigation() {
         Message::FocusCard(CardId::new()),
         Message::FocusAdjacent(crate::workspace::FocusDirection::Right),
         Message::ToggleContextInspector,
+        Message::InspectorToolbar(inspector_toolbar::Action::ShowFiles(focused)),
         Message::Repository(RepositoryAction::NewTerminal { card: focused }),
         // Opening in a new slot, from a sidebar row or the palette.
         Message::Sidebar(SidebarAction::OpenInNewSlot(sidebar::SelectionRow::Card(
@@ -10473,6 +10474,18 @@ impl Cagents {
         ));
     }
 
+    /// [`Self::cycle_right`], with Alt held until the panel shows.
+    pub(super) fn show_switcher_right(&mut self) {
+        self.cycle_right();
+        self.wait_for_switcher();
+    }
+
+    /// The held switcher's wait ending, as its timer reports it.
+    pub(super) fn wait_for_switcher(&mut self) {
+        let since = self.chrome_ui.workspace_preview_since.expect("a hold");
+        drop(self.workspace_switcher_due(since));
+    }
+
     /// The main window reporting its logical size, as its native event does.
     pub(super) fn resize_main_window(&mut self, width: f32, height: f32) -> Task<Message> {
         let window = self.core.main_window_id().unwrap_or(window::Id::RESERVED);
@@ -10526,7 +10539,7 @@ fn with_switcher_folders(mut app: Cagents, count: usize) -> Cagents {
 #[test]
 fn the_window_switchers_first_row_entered_is_chosen() {
     let mut app = workspace_switcher_test_app(5);
-    app.cycle_right();
+    app.show_switcher_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
     drop(app.update(Message::WorkspaceSwitcherSelected { since, index: 3 }));
     assert_eq!(app.workspace_history.cycle_index(), Some(3));
@@ -10609,7 +10622,7 @@ fn workspace_switcher_steps_from_where_the_wheel_left_the_list() {
         }
     }
     let mut app = workspace_switcher_test_app(20);
-    app.cycle_right();
+    app.show_switcher_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
     let window = iced::Size::new(app.window_geometry.width, app.window_geometry.height);
     let mut renderer = headless_renderer();
@@ -10701,15 +10714,14 @@ fn workspace_switcher_does_not_commit_an_old_path_for_a_retargeted_identity() {
     assert!(app.durable.cards.is_empty());
 }
 
-/// The switcher is drawn from the first press. Stepping moves only its
-/// selection; the preview follows it once it rests, and a quick run of steps
-/// arms a single timer.
+/// Stepping moves only the switcher's selection; the preview follows it once
+/// it rests, counted from the press, and a quick run of steps arms a single
+/// timer.
 #[test]
 fn workspace_switcher_steps_leave_the_workspace_and_rest_before_previewing() {
     let mut app = workspace_switcher_test_app(4);
     app.cycle_right();
     let since = app.chrome_ui.workspace_preview_since.unwrap();
-    assert!(app.workspace_switcher().is_some());
     // Its pane waits for the selection to rest, so a tap that goes straight
     // back to the last workspace brings nothing up.
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
@@ -10735,6 +10747,124 @@ fn workspace_switcher_steps_leave_the_workspace_and_rest_before_previewing() {
     assert_eq!(app.chrome_ui.workspace_switcher_rested, None);
     assert_eq!(app.chrome_ui.workspace_switcher_preview, None);
     assert_on_first_folder(&app);
+}
+
+/// A tap goes back to the last workspace without the panel ever showing, and
+/// Escape before the wait leaves everything as it was.
+#[test]
+fn a_tap_on_the_switcher_shows_nothing() {
+    use keyboard::key::{Code, Named};
+    let (mut app, _) = alt_tab_test_app();
+    for destination in sidebar::workspace_cycle(&app.sidebar_model, &app.sidebar_state) {
+        drop(app.update(Message::Sidebar(destination)));
+    }
+    let previous = app.active_workspace_destination();
+    let alt = keyboard::Modifiers::ALT;
+    let press = |named, code| {
+        KeyPress::named(named)
+            .code(code)
+            .modifiers(keyboard::Modifiers::ALT)
+            .message(true)
+    };
+    // Whether the window keeps an arrow from what is beneath the switcher.
+    let keeps_keys = |app: &Cagents| {
+        use cosmic::iced::advanced::clipboard;
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use cosmic::iced::{Event, event, mouse};
+        let window = iced::Size::new(app.window_geometry.width, app.window_geometry.height);
+        let mut renderer = headless_renderer();
+        let mut ui = UserInterface::build(frame(app), window, Cache::new(), &mut renderer);
+        let (_, statuses) = ui.update(
+            &[Event::Keyboard(KeyPress::named(Named::ArrowDown).event())],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut Vec::new(),
+        );
+        statuses == [event::Status::Captured]
+    };
+    let hold = |app: &mut Cagents| {
+        assert!(!keeps_keys(app));
+        drop(app.update(press(Named::Tab, Code::Tab)));
+        assert!(app.workspace_switcher_held());
+        assert!(!app.workspace_switcher_shown());
+        assert!(app.workspace_switcher().is_none(), "nothing is drawn");
+        assert!(
+            keeps_keys(app),
+            "keys are the switcher's from the first press"
+        );
+        app.chrome_ui.workspace_preview_since.unwrap()
+    };
+
+    let since = hold(&mut app);
+    drop(app.update(press(Named::Escape, Code::Escape)));
+    assert!(!app.workspace_switcher_held());
+    drop(app.update(Message::WorkspaceSwitcherDue(since)));
+    assert!(!app.workspace_switcher_shown());
+    assert_eq!(app.active_workspace_destination(), previous);
+
+    let since = hold(&mut app);
+    let chosen = app.workspace_switcher_selection();
+    drop(app.update(Message::KeyEvent {
+        event: keyboard::Event::ModifiersChanged(keyboard::Modifiers::empty()),
+        captured: false,
+    }));
+    // The wait ends between the release and the message that decides it.
+    drop(app.update(Message::WorkspaceSwitcherDue(since)));
+    assert!(!app.workspace_switcher_shown());
+    drop(app.update(Message::WorkspaceSwitcherReleased(since)));
+    assert_ne!(chosen, previous);
+    assert_eq!(app.active_workspace_destination(), chosen);
+    assert!(!keeps_keys(&app));
+
+    // An earlier hold's timer never shows a later one early.
+    drop(app.cycle_workspace(crate::workspace::FocusDirection::Right, alt));
+    let later = app.chrome_ui.workspace_preview_since.unwrap();
+    assert_ne!(later, since);
+    drop(app.update(Message::WorkspaceSwitcherDue(since)));
+    assert!(!app.workspace_switcher_shown());
+    drop(app.update(Message::WorkspaceSwitcherDue(later)));
+    assert!(app.workspace_switcher_shown());
+    assert!(app.workspace_switcher().is_some());
+}
+
+/// Held past the first press, the panel comes up at once on any press that
+/// chooses, with the list at its selection.
+#[test]
+fn a_second_press_shows_the_switcher_at_once() {
+    use keyboard::key::{Code, Named};
+    for (key, code) in [
+        (Named::Tab, Code::Tab),
+        (Named::Shift, Code::ShiftLeft),
+        (Named::ArrowDown, Code::ArrowDown),
+        (Named::ArrowUp, Code::ArrowUp),
+        (Named::End, Code::End),
+    ] {
+        let mut app = workspace_switcher_test_app(20);
+        app.cycle_right();
+        drop(
+            app.update(
+                KeyPress::named(key)
+                    .code(code)
+                    .modifiers(keyboard::Modifiers::ALT)
+                    .message(true),
+            ),
+        );
+        assert!(app.workspace_switcher_shown(), "{key:?}");
+    }
+    // A number with no row behind it has nothing to open.
+    let mut app = workspace_switcher_test_app(3);
+    app.cycle_right();
+    drop(
+        app.update(
+            KeyPress::character("9")
+                .code(Code::Digit9)
+                .modifiers(keyboard::Modifiers::ALT)
+                .message(true),
+        ),
+    );
+    assert!(app.workspace_switcher_shown());
+    assert_eq!(app.workspace_history.cycle_index(), Some(1));
 }
 
 #[test]
@@ -10764,7 +10894,7 @@ fn persisted_workspace_history_keeps_the_current_scope_and_bounds_old_visits() {
 fn workspace_switcher_names_the_selected_workspace_to_assistive_technologies() {
     use iced_accessibility::accesskit::{Action, NodeId, Role};
     let mut app = workspace_switcher_test_app(3);
-    app.cycle_right();
+    app.show_switcher_right();
     let read = |app: &mut Cagents| {
         accessible_nodes(
             &mut app.workspace_switcher().unwrap(),
@@ -17768,6 +17898,8 @@ fn a_stash_is_deleted_by_a_repeated_key_only_where_the_reader_went() {
         key,
         stash: crate::repository::Stash {
             oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+            parent: None,
+            untracked: None,
             branch: None,
             message: "notes.md".into(),
             unix_seconds: 0,
@@ -19139,6 +19271,10 @@ fn restored_editor_startup_focus_follows_the_loaded_surface() {
     let _ = app.update(Message::Repository(RepositoryAction::CloseFind {
         card: pane,
     }));
+    // Only a file with a preview has one to show.
+    let (markdown, _) = RepositoryRuntime::open_fixture(pane, "notes.md", "# Notes\n");
+    app.cards
+        .insert(pane, CardRuntime::Repository(Box::new(markdown)));
     let _ = app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
         card: pane,
         preview: true,
@@ -20000,6 +20136,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         card_indices: card_index::CardIndex::default(),
         palette: palette_ui::State::default(),
         quick_chat: Default::default(),
+        page_boxes: Default::default(),
+        selection_chat: Default::default(),
         commands: command_ui::Commands::default(),
         recently_closed: Vec::new(),
         presence: HashMap::new(),
@@ -23871,7 +24009,6 @@ fn candidates_beneath_a_dialog_only_keep_time_and_close_what_is_open() {
         Action::Tick,
         Action::Pointed(false),
         Action::ProjectMenu(false),
-        Action::MarkedRead(Vec::new(), Ok(Vec::new())),
         details(crate::work_ui::Action::Problems(false)),
         details(crate::work_ui::Action::Dismiss(widget::Id::new("opener"))),
     ] {

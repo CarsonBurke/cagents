@@ -80,6 +80,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import dev.cagents.mobile.client.ConnectionState
 import dev.cagents.mobile.client.Conversation
 import dev.cagents.mobile.client.Decision
+import dev.cagents.mobile.client.QueueSummary
 import dev.cagents.mobile.client.RemoteState
 import dev.cagents.mobile.client.SettledRequest
 import dev.cagents.mobile.client.TimelineMemo
@@ -89,9 +90,7 @@ import dev.cagents.mobile.client.allowPicturesHint
 import dev.cagents.mobile.client.firstMessage
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
-import dev.cagents.mobile.client.queueTitle
 import dev.cagents.mobile.client.sendNowCaption
-import dev.cagents.mobile.client.sendQueueNowLabel
 import dev.cagents.mobile.client.transcriptRows
 import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.Feature
@@ -423,7 +422,9 @@ private fun Transcript(
     // Kept with the list's place, which counts the rows it holds open.
     val workShown = rememberSaveable(session, saver = listSaver({ it.opened }, { WorkShown(it) })) { WorkShown() }
     var chosen by rememberSaveable(session) { mutableStateOf(mapOf<String, Boolean>()) }
-    val reversed = remember(conversation.items, conversation.state, settled, pending, chosen) {
+    // In the same frame as the computer's own copy of each, which takes its place.
+    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
+    val reversed = remember(conversation.items, conversation.state, settled, pending, chosen, sending.isNotEmpty()) {
         // Rows a regrouping left as they were stay the same objects, so only the changed ones redraw.
         memo.keep(
             workShown.timeline(
@@ -431,11 +432,10 @@ private fun Transcript(
                 conversation.state,
                 chosen,
                 reading = !follow,
+                sending = sending.isNotEmpty(),
             ),
         ).asReversed()
     }
-    // In the same frame as the computer's own copy of each, which takes its place.
-    val sending = vm.outgoing.unshown(session, conversation).filterNot { it.draft.isEmpty }
     // The end of what is shown isn't the newest message where the computer
     // left newer ones out, so it is asked for those too.
     val hasLater by rememberUpdatedState(conversation.state.hasLater)
@@ -739,29 +739,28 @@ internal fun answering(vm: MainViewModel, conversation: Conversation, directory:
     }
 
 /**
- * Messages the agent hasn't read: those it already has, and those waiting
- * for the turn to end, or for the person if none runs. Where the provider
- * can, a waiting one can be taken back, and all the waiting ones sent now.
+ * Messages the agent hasn't read. A steer and a message already handed
+ * over both go at the next step. Only messages still on the computer
+ * can be taken back or sent early.
  */
 @Composable
 private fun QueuedMessages(vm: MainViewModel, session: String, state: ConversationState, caps: Capabilities, connected: Boolean) {
     val controls = state.controls?.takeIf { caps.can(Feature.QueueControl) }
     val muted = MaterialTheme.colorScheme.onSurfaceVariant
-    // Already with the agent, so they can't be taken back: it reads them at its next step.
-    val withAgent = state.queued.count { it.withAgent }
-    val waiting = state.queued.size - withAgent
+    val queue = QueueSummary(state)
     Column(Modifier.padding(start = 16.dp, end = 4.dp, top = 4.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.heightIn(min = 40.dp)) {
             Text(
-                queueTitle(waiting, withAgent, state.busy),
+                queue.title,
                 style = MaterialTheme.typography.labelMedium,
                 color = muted,
                 modifier = Modifier.weight(1f),
             )
             // The computer says when Send now can be asked for: into the turn, or a queue held after a stop.
-            if (controls?.sendQueuedNow == true) {
+            val sendNow = queue.sendNowLabel
+            if (controls?.sendQueuedNow == true && sendNow != null) {
                 TextButton(onClick = { vm.sendQueuedNow(session) }, enabled = connected) {
-                    Text(sendQueueNowLabel(waiting, withAgent))
+                    Text(sendNow)
                 }
             }
         }
@@ -779,7 +778,7 @@ private fun QueuedMessages(vm: MainViewModel, session: String, state: Conversati
                 }
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    said,
+                    listOfNotNull(queue.timing(queued), said.ifEmpty { null }).joinToString(" · "),
                     style = MaterialTheme.typography.bodySmall,
                     color = muted,
                     maxLines = 2,

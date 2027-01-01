@@ -2636,6 +2636,7 @@ impl Runtime {
             Vec::new(),
             None,
             1.0,
+            None,
         )
     }
 
@@ -2671,6 +2672,9 @@ impl Runtime {
         // What the conversation waits for since a usage limit stopped it.
         limit_wait: Option<Element<'a, Message>>,
         surface_scale: f32,
+        // What the message is about, first in the composer. The composer then
+        // stands under what that was chosen from, rather than in a pane.
+        about: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = transition.holds_pane();
@@ -3017,7 +3021,11 @@ impl Runtime {
         // block so the dropdown shares the bar's margins and keeps its field
         // at the same tree slot as the list opens and closes.
         let find_list = self.find_list_view(pane_height, content_width);
-        let covered = if let Some(bar) = self.find_bar(content_width) {
+        let covered = if let Some(bar) = self.find_bar(
+            content_width,
+            transitioning,
+            waiting_for_account_home || waiting_for_workspace,
+        ) {
             let mut find = Vec::with_capacity(2);
             find.push(bar);
             let covered = find_list.map_or(0.0, |(list, height)| {
@@ -3402,6 +3410,7 @@ impl Runtime {
         if let Some(refusal) = self.close_refusal_view() {
             content.push(refusal);
         }
+        let mut shows_reopen_wait = false;
         if self.closed_elsewhere {
             content.push(self.closed_draft_controls(transitioning));
         } else if waiting_for_workspace
@@ -3462,6 +3471,7 @@ impl Runtime {
                 || ((self.disconnected || self.provider_stopped())
                     && self.auth_error().is_none()))
         {
+            shows_reopen_wait = !waiting_for_workspace;
             content.push(self.stopped_controls(
                 transitioning,
                 matches!(transition, ViewTransition::Resuming),
@@ -3508,6 +3518,7 @@ impl Runtime {
         if !snapshot.requests.is_empty() {
             content.push(self.with_keys_resting(self.requests_view(
                 available,
+                stop_available,
                 content_width,
                 pane_height,
                 prompt_answering.as_ref(),
@@ -3668,7 +3679,7 @@ impl Runtime {
         // needs the transcript's room, so the composer stands below it.
         let mut place = place;
         let scope = place.scope.take().filter(|_| selected.is_none());
-        let composer_alone = scope.is_some()
+        let composer_alone = (scope.is_some() || about.is_some())
             && show_transcript
             && self.nothing_said()
             && self.image_viewer.is_none();
@@ -4350,9 +4361,14 @@ impl Runtime {
         // from the rest by the queue's rule. Its slot is always there, empty
         // while the conversation's own transcript is shown, so going to a
         // subagent and back never moves the draft's tree.
-        let subagent_bar: Element<'_, Message> = match self.subagent_bar(available) {
+        // What the message is about has the same place.
+        let head = self
+            .subagent_bar(available)
+            .map(|bar| self.with_keys_resting(bar))
+            .or(about);
+        let subagent_bar: Element<'_, Message> = match head {
             Some(bar) => widget::column![
-                widget::container(self.with_keys_resting(bar))
+                widget::container(bar)
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill),
                 queue_hairline(),
@@ -4376,6 +4392,21 @@ impl Runtime {
                             .chain(
                                 submission_waits
                                     .then(|| design::caption(WAITING_FOR_WORKSPACE).into()),
+                            )
+                            .chain(
+                                shows_reopen_wait
+                                    .then(|| self.reopen_wait_note(fresh_available))
+                                    .flatten()
+                                    .map(|why| {
+                                        widget::container(
+                                            design::caption(why)
+                                                .live(Live::Polite)
+                                                .wrapping(iced::widget::text::Wrapping::Word)
+                                                .width(Length::Fill),
+                                        )
+                                        .padding([step::GAP_XS, step::GAP_S])
+                                        .into()
+                                    }),
                             )
                             .chain(self.composer_note_view(
                                 provider_note.map(|text| ProviderNote {
@@ -4446,7 +4477,11 @@ impl Runtime {
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
                 ),
-                format!("{works_in}\nOnly shown here; its files and branch stay where it works"),
+                if place.fitted {
+                    works_in.clone()
+                } else {
+                    format!("{works_in}\nOnly shown here; its files and branch stay where it works")
+                },
             ));
         } else if status_bar.branch
             && fit != FooterFit::Tight
@@ -4605,7 +4640,7 @@ impl Runtime {
             // The ring is a glyph; a screen reader hears what its tooltip
             // says, which in the tightest pane is also the only figure.
             let ring = crate::ui_controls::labelled(
-                crate::ui_controls::budget_radial(meter.fraction),
+                crate::ui_controls::budget_radial_toned(meter.fraction, meter.tone.ring_tone()),
                 detail.clone(),
             );
             spend.push(crate::interaction::tooltip_above(

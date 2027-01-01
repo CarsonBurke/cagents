@@ -730,3 +730,43 @@ fn a_channel_with_one_tab_is_at_rest_on_every_visit() {
         }
     }
 }
+
+/// With every tab closed, the row shows the one chat that pressing it brings
+/// back, and its tooltip counts the others.
+#[test]
+fn a_row_without_tabs_counts_only_the_chat_pressing_it_brings_back() {
+    use crate::agent::{Activity, Provider};
+    use crate::sidebar::ChannelMember;
+    let mut app = context_inspector_test_app(false);
+    let first = live_chat(&mut app, Some("first"));
+    let asking = working_chat(&mut app, "asking");
+    let beside = live_chat(&mut app, Some("beside"));
+    let [tokens, orders] = in_channels(&mut app, &[first, asking], &[beside]);
+    app.sidebar_state.set_card_activity(
+        first,
+        Activity::new(Provider::Codex, ActivityState::Working),
+    );
+    drop(app.update(Message::CloseCard(asking)));
+    drop(app.update(Message::CloseCard(first)));
+    assert_eq!(app.durable.active_channel, Some(orders));
+    ask(&mut app, asking);
+    app.refresh_sidebar_channels();
+
+    let row = &app.sidebar_model.projects[0].channels[0];
+    assert_eq!(row.id, tokens);
+    assert!(matches!(
+        row.members.lead(),
+        Some(ChannelMember::Agent(Provider::Claude, _))
+    ));
+    assert_eq!((row.members.len(), row.chats, row.without_a_tab), (1, 1, 1));
+    assert!(
+        row.tooltip_for_test().contains("; 1 chat without a tab"),
+        "{}",
+        row.tooltip_for_test()
+    );
+
+    press_row(&mut app, tokens);
+    assert!(has_tab(&app, asking) && !has_tab(&app, first));
+    let row = &app.sidebar_model.projects[0].channels[0];
+    assert_eq!((row.members.len(), row.chats, row.without_a_tab), (1, 1, 1));
+}

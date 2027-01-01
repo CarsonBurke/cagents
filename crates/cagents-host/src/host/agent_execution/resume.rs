@@ -1514,7 +1514,7 @@ fn reopen_at(
     if basis != Basis::Boot
         && bound.is_some()
         && let Some(session) =
-            super::super::chat::codex_reconnect::reopen_parked(host, saved, None, true)
+            super::super::chat::codex_reconnect::reopen_stopped(host, saved, None, true)
                 .map_err(|error| error.message)?
     {
         save_pane(host, &registry, expected_pane, &session);

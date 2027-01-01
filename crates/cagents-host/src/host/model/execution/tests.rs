@@ -14153,3 +14153,78 @@ fn confirmed_update_lost_requeue_preserves_retained_send_attempt() {
         })
     );
 }
+
+#[test]
+fn waiting_and_resumed_run_updates_use_normal_sync_while_started_and_finished_stay_full() {
+    let HostedSession::Chat(chat) = source_since_boot() else {
+        unreachable!()
+    };
+    let (mut registry, _directory, mut request) = fixture();
+    request.idempotency_key = "waiting-normal-sync".into();
+    let submitted = registry.submit_agent(&Origin::User, &request, 10).unwrap();
+    assert!(registry.claim_agent_dispatch(&submitted, 11).unwrap());
+    registry
+        .bind_agent(submitted.agent.id, None, HostedSession::Chat(chat.clone()))
+        .unwrap();
+
+    let sync_level = |registry: &Registry| -> i64 {
+        registry
+            .db
+            .pragma_query_value(None, "synchronous", |row| row.get(0))
+            .unwrap()
+    };
+
+    // Started must stay WAL synchronous=FULL.
+    let before = crate::host::model::normal_sync_overrides();
+    assert!(
+        registry
+            .record_native_agent_run(
+                &chat,
+                submitted.run.id,
+                &Update::Started {
+                    provider_key: "turn-1".into(),
+                },
+                12,
+            )
+            .unwrap()
+    );
+    assert_eq!(crate::host::model::normal_sync_overrides(), before);
+    assert_eq!(sync_level(&registry), 2);
+
+    // Waiting and Resumed toggle same-boot live status under NORMAL and restore FULL.
+    let before = crate::host::model::normal_sync_overrides();
+    assert!(
+        registry
+            .record_native_agent_run(&chat, submitted.run.id, &Update::Waiting, 13)
+            .unwrap()
+    );
+    assert_eq!(crate::host::model::normal_sync_overrides(), before + 1);
+    assert_eq!(sync_level(&registry), 2);
+
+    let before = crate::host::model::normal_sync_overrides();
+    assert!(
+        registry
+            .record_native_agent_run(&chat, submitted.run.id, &Update::Resumed, 14)
+            .unwrap()
+    );
+    assert_eq!(crate::host::model::normal_sync_overrides(), before + 1);
+    assert_eq!(sync_level(&registry), 2);
+
+    // Finished must stay WAL synchronous=FULL.
+    let before = crate::host::model::normal_sync_overrides();
+    assert!(
+        registry
+            .record_native_agent_run(
+                &chat,
+                submitted.run.id,
+                &Update::Finished {
+                    state: State::Succeeded,
+                    result: crate::agent_execution::ResultSummary::default(),
+                },
+                15,
+            )
+            .unwrap()
+    );
+    assert_eq!(crate::host::model::normal_sync_overrides(), before);
+    assert_eq!(sync_level(&registry), 2);
+}

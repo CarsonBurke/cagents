@@ -15,6 +15,7 @@ use crate::app::chat_ui::request_card::{
 use crate::app::chat_ui::request_keys::CardFocus;
 use crate::chat::subject::{Answered, says_more, spelled_out};
 use crate::text_selection::document::CLEARS_SELECTION;
+use crate::ui_controls::keyboard_scroll::scroll_with_controls;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
@@ -57,6 +58,16 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the composer holds what should change about this plan.
     pub(in crate::app::chat_ui) revising: bool,
     pub(in crate::app::chat_ui) available: bool,
+    /// Whether stopping the turn is currently available (matching the
+    /// composer's Stop control).
+    pub(in crate::app::chat_ui) stop_available: bool,
+    /// Why Stop cannot be pressed right now when `!stop_available && !stopping`.
+    pub(in crate::app::chat_ui) stop_disabled_reason: Option<Cow<'static, str>>,
+    /// Whether the conversation's turn is currently running and can be stopped
+    /// from an unanswerable request card.
+    pub(in crate::app::chat_ui) stoppable: bool,
+    /// Whether a stop for this turn is already under way.
+    pub(in crate::app::chat_ui) stopping: bool,
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
@@ -120,6 +131,10 @@ impl<'a> RequestCard<'a> {
             noting: false,
             revising: false,
             available: true,
+            stop_available: true,
+            stop_disabled_reason: None,
+            stoppable: false,
+            stopping: false,
             settling: false,
             surface: RequestSurface::Transcript,
             keys: CardKeys::None,
@@ -147,22 +162,44 @@ impl<'a> RequestCard<'a> {
                         .into(),
                     );
                 }
-                top.push(match (&card.plan, &card.subject) {
+                let body = match (&card.plan, &card.subject) {
                     (Some(plan), _) => self.plan(plan),
                     (None, Some(_)) => self.asked(card),
                     (None, None) => self.question_fields(),
-                });
-                crate::interaction::footed(
-                    widget::column::with_children(top)
+                };
+                let stack = |rows| {
+                    widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .width(Length::Fill),
-                    widget::container(
-                        widget::column::with_children(self.foot())
-                            .spacing(step::GAP_M)
-                            .width(Length::Fill),
-                    )
-                    .padding(iced::Padding::ZERO.top(step::GAP_M)),
-                )
+                        .width(Length::Fill)
+                };
+                if self.request.kind == chat::RequestKind::Approval {
+                    // Measure the heading first: it can wrap too. Keep
+                    // non-scrollable notices/notes visible under `body`, and
+                    // reserve room for that upper region against the scrollable
+                    // answers so neither can crush the other to zero height.
+                    let pre = self.pre_answers();
+                    let upper = if pre.is_empty() {
+                        body
+                    } else {
+                        let pre_foot = widget::container(stack(pre))
+                            .padding(iced::Padding::ZERO.top(step::GAP_M));
+                        crate::interaction::footed(body, pre_foot)
+                    };
+                    let answers_foot = widget::container(stack(self.answers()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    let room = 6.0 * design::line_body() + 2.0 * FOCUS_RING_ROOM;
+                    top.push(crate::interaction::footed_reserving(
+                        upper,
+                        answers_foot,
+                        room,
+                    ));
+                    stack(top).into()
+                } else {
+                    let foot = widget::container(stack(self.foot()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    top.push(body);
+                    crate::interaction::footed(stack(top), foot)
+                }
             }
             _ => {
                 let mut rows = self.heading();
@@ -654,6 +691,12 @@ impl<'a> RequestCard<'a> {
 
     /// Everything that stays in view under what the request is about.
     fn foot(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = self.pre_answers();
+        rows.extend(self.answers());
+        rows
+    }
+
+    fn pre_answers(&self) -> Vec<Element<'a, Message>> {
         let mut rows = Vec::new();
         rows.extend(self.card.and_then(|card| self.unshown(card)));
         let fields_scrolled_above = self.card.is_some_and(|card| {
@@ -695,7 +738,11 @@ impl<'a> RequestCard<'a> {
                 uri,
             ));
         }
-        rows.push(self.answered_by());
+        rows
+    }
+
+    fn answers(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = vec![self.answered_by()];
         if let Some(note) = self.prompt_answering.clone() {
             rows.extend(prompt_answering_view(self.target, self.request, note));
         }
@@ -856,12 +903,28 @@ impl<'a> RequestCard<'a> {
             // A provider can ask something this surface has no answer for -
             // a consent dialog it wants to draw itself. Saying so is the
             // difference between a panel with no controls and a panel whose
-            // controls failed to appear.
-            return design::caption(
-                "This request cannot be answered here. Interrupt the turn to cancel it.",
-            )
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into();
+            // controls failed to appear; when a turn is running, offer Stop
+            // directly instead of telling the reader to hunt for it.
+            let note = design::caption("This request can't be answered here.")
+                .class(cosmic::theme::Text::Custom(design::muted_text));
+            if !self.stoppable && !self.stopping {
+                return note.into();
+            }
+            let can_stop = self.stop_available && !self.stopping && !self.settling;
+            let mut stop = crate::ui_controls::button::secondary("Stop turn")
+                .instead("Stopping…", self.stopping)
+                .on_press_maybe(can_stop.then(|| action(Action::Interrupt(self.target))));
+            if !self.stopping && !self.stop_available {
+                stop = stop.disabled_reason(
+                    self.stop_disabled_reason
+                        .clone()
+                        .unwrap_or(Cow::Borrowed("This chat isn't ready to stop right now.")),
+                );
+            }
+            return widget::row::with_children(vec![note.width(Length::Fill).into(), stop.into()])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .into();
         }
         let main = self.main_answer().map(|choice| &choice.id);
         let faces: Vec<_> = set_out(request, self.card)
@@ -908,7 +971,7 @@ impl<'a> RequestCard<'a> {
             } else {
                 crate::ui_controls::button::secondary(choice.label.as_str())
             }
-            .lines(ANSWER_LINES)
+            .wrap()
             .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
             if is_submit && requires_answers && self.answerable() {
                 control = control.disabled_reason(incomplete_answer_reason(request));
@@ -1000,12 +1063,22 @@ impl<'a> RequestCard<'a> {
             // answer a reader cannot see is an answer they do not have.
             .wrap()
             .into();
+        // A request with no narrow yes can put even the longest rule on a
+        // button of its own. Keep the same scroll around pinned approvals
+        // at every width so resizing never drops the keyboard from a button.
+        let pinned = request.kind == chat::RequestKind::Approval
+            && self.card.is_some_and(Card::keeps_answers_in_view);
+        let padding = if pinned {
+            design::with_vertical_rail(iced::Padding::new(FOCUS_RING_ROOM))
+        } else {
+            iced::Padding::ZERO
+        };
         // The keys stand beside the answers, once one of those has the
         // keyboard and where there is room, so that nothing moves for them.
         let answers = if with_keys.is_some() {
             widget::row::with_children(vec![
                 widget::container(answers).width(Length::Fill).into(),
-                self.key_hints(self.inner_width() - width)
+                self.key_hints(self.inner_width() - padding.x() - width)
                     .unwrap_or_else(|| widget::Space::new().into()),
             ])
             .align_y(Alignment::Center)
@@ -1013,22 +1086,7 @@ impl<'a> RequestCard<'a> {
         } else {
             answers
         };
-        // What a chevron shows stands above its button, which stays where it
-        // was pressed. It keeps its place here while there is nothing to show,
-        // for the buttons to keep the keyboard.
-        let answers: Element<'a, Message> = widget::column::with_children(vec![
-            open.unwrap_or_else(|| widget::Space::new().into()),
-            answers,
-        ])
-        .into();
-        let mut rows = vec![match with_keys {
-            // Only a plain Enter presses one: a key held down may have been
-            // held since before the reader saw what it would answer. Nor does
-            // one that isn't all in view: see
-            // [`Runtime::shown_before_answered`].
-            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
-            None => answers,
-        }];
+        let mut rows = vec![answers];
         if !terms.is_empty() {
             rows.push(
                 widget::column::with_children(terms)
@@ -1050,9 +1108,44 @@ impl<'a> RequestCard<'a> {
                 .into(),
             );
         }
-        widget::column::with_children(rows)
-            .spacing(step::GAP_S)
+        let rows = widget::column::with_children(rows).spacing(step::GAP_S);
+        if with_keys.is_none() {
+            return rows.into();
+        }
+        // Keep the same two children when a chevron opens and closes, so
+        // that its button keeps the keyboard and stays where it was pressed.
+        let menu_room = if open.is_some() {
+            // Two lines of a long alternative, with its padding and focus ring.
+            2.0 * (design::line_body() + space::S + FOCUS_RING_ROOM) + step::GAP_S
+        } else {
+            0.0
+        };
+        let open = open.unwrap_or_else(|| widget::Space::new().into());
+        let answers: Element<'a, Message> = if pinned {
+            let controls = rows.padding(padding).width(Length::Fill);
+            let scroll = scroll_with_controls(crate::interaction::overflow_fade_y(
+                widget::scrollable(controls)
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                design::raised,
+            ));
+            let controls = widget::container(crate::interaction::more_below(scroll, |_| {
+                "Scroll for more answers and terms.".into()
+            }))
+            .max_height(self.ceiling / 2.0);
+            widget::container(crate::interaction::footed_reserving(
+                open, controls, menu_room,
+            ))
+            .max_height(self.ceiling * 2.0 / 3.0)
             .into()
+        } else {
+            widget::column::with_children(vec![open, rows.into()]).into()
+        };
+        // Only a plain Enter presses one, and only where the reader can
+        // see it. See Runtime::shown_before_answered.
+        crate::interaction::focused_key(answers, ignored_enter)
     }
 
     /// `choice` as the card writes it, with hidden characters written out.
@@ -1162,14 +1255,14 @@ impl<'a> RequestCard<'a> {
                 FOCUS_RING_ROOM,
             )))
             .width(Length::Fill);
-        let list = crate::interaction::overflow_fade_y(
+        let list = scroll_with_controls(crate::interaction::overflow_fade_y(
             widget::scrollable(list)
                 .direction(iced::widget::scrollable::Direction::Vertical(
                     design::scrollbar(),
                 ))
                 .height(Length::Shrink),
             design::base,
-        );
+        ));
         widget::container(
             widget::container(list)
                 .class(design::surface(
@@ -1325,10 +1418,6 @@ fn answer_width(label: &str) -> f32 {
 /// The room of the chevron beside an answer.
 const OTHERS_WIDTH: f32 = design::COMPACT_ICON_SIZE as f32 + 2.0 * space::XS + design::BORDER_WIDTH;
 
-/// The most lines an answer's label takes on its button. The longest rule a
-/// daemon names on one fits in a narrow pane, so it is read whole there too.
-const ANSWER_LINES: usize = 8;
-
 /// Shortens long dynamic approval labels with quoted targets (such as
 /// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
 /// leading verb inside the key-hint footer so the hint stays on one line
@@ -1415,6 +1504,7 @@ impl Runtime {
     pub(super) fn requests_view<'a>(
         &'a self,
         available: bool,
+        stop_available: bool,
         content_width: f32,
         pane_height: f32,
         prompt_answering: Option<&crate::prompt_answering_ui::SessionReview>,
@@ -1453,6 +1543,11 @@ impl Runtime {
                     noting: self.denial_notes.contains(&request.id),
                     revising: card.is_some_and(|card| self.revises(card)),
                     available,
+                    stop_available,
+                    stop_disabled_reason: (!stop_available && !self.stopping())
+                        .then(|| self.stop_disabled_reason()),
+                    stoppable: self.turn_under_way() && !self.provider_stopped(),
+                    stopping: self.stopping(),
                     settling: self.request_cards.settling(),
                     surface,
                     keys,
@@ -2204,6 +2299,147 @@ mod tests {
             let lines = (rule.y1 - rule.y0) / f64::from(design::line_body());
             assert!(lines > 7.0, "{width}: {lines} lines");
         }
+    }
+
+    /// A provider may offer a lasting rule without offering a one-time yes.
+    /// It stays on its own button. Even when that button is taller than the
+    /// space for the answers, its terms and the command both remain readable.
+    #[test]
+    fn a_long_standalone_rule_pages_without_covering_the_command() {
+        use crate::app::chat_ui::test_support::coded_key;
+        use iced::advanced::widget::{Operation, operation};
+
+        #[derive(Default)]
+        struct Scrolls(Vec<(iced::Rectangle, iced::Rectangle, f32)>);
+
+        impl Operation for Scrolls {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                content: iced::Rectangle,
+                translation: iced::Vector,
+                _: &mut dyn operation::Scrollable,
+            ) {
+                self.0.push((bounds, content, translation.y));
+            }
+        }
+
+        let host = format!(
+            "registry.{}external.example.test",
+            "packages-replica-01.".repeat(11)
+        );
+        assert_eq!(host.len(), 250);
+        let label = format!("Always allow {host}");
+        let terms = format!("Allows network access to {host} in this chat and every new one.");
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.heading = "Codex wants to use the network".into();
+        subject.literal = "npm ci".into();
+        subject.allows = None;
+        request.actions[0] = choice("decision-0", &label, &terms);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(236.0, DECISION_FLOOR);
+        let card = RequestCard {
+            width: size.width,
+            ceiling: size.height,
+            ..on(&cards, &answers)
+        };
+        let id = card_answer_id(card.target, cards.get("ask").unwrap().serial, "decision-0");
+        let mut element = card.view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, size);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let rule = button_bounds(&nodes, &label).expect("the entire rule");
+        assert!(
+            rule.y1 - rule.y0 > f64::from(9.0 * design::line_body()),
+            "{rule:?}"
+        );
+        assert!(node.size().height <= size.height);
+        let before = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        let (body, _, _) = before[0];
+        let (foot, content, offset) = *before.last().unwrap();
+        assert!(body.height >= design::line_body() && body.y + body.height <= foot.y);
+        assert!(foot.height > 0.0 && content.height > foot.height);
+        assert_eq!(offset, 0.0);
+
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            operation::focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(coded_key(
+                keyboard::key::Named::End,
+                keyboard::key::Code::End,
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        let after = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        assert_eq!(
+            before[0], after[0],
+            "paging the rule leaves the command alone"
+        );
+        assert!((after.last().unwrap().2 - (content.height - foot.height)).abs() < 1.0);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::ChatUi(Action::Answer(_))))
+        );
+    }
+
+    #[test]
+    fn a_wrapped_agent_label_leaves_its_chevron_in_reach() {
+        let mut request = widened();
+        request.actions[0].label = "Approve the following command in this folder ".repeat(6);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let width = 260.0;
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = RequestCard {
+            width,
+            ..on(&cards, &answers)
+        }
+        .view();
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 480.0));
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let chevron = button_bounds(&nodes, "Other ways to allow").expect("the alternatives");
+        assert!(chevron.x1 <= f64::from(width));
+        assert!(chevron.x1 - chevron.x0 >= f64::from(OTHERS_WIDTH - design::BORDER_WIDTH));
     }
 
     #[test]
@@ -2998,5 +3234,172 @@ mod tests {
             "Approve and accept edits automatically"
         );
         assert_eq!(short_hint_label("Allow once"), "Allow once");
+    }
+
+    #[test]
+    fn unanswerable_request_offers_stop_turn_button_while_running() {
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "consent-1".into(),
+            title: "External approval".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![],
+            subject: None,
+        };
+        let answers = Answers::new();
+
+        // While a turn is running, offers a direct Stop turn button.
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(PANE);
+        let mut running = RequestCard {
+            stoppable: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut running, &renderer, PANE);
+        let shown = operated(
+            &mut running,
+            &mut tree,
+            &node,
+            &renderer,
+            TextsAndProse::default(),
+        )
+        .0;
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "This request can't be answered here."),
+            "plain unanswerable copy shown: {shown:?}"
+        );
+        let a11y =
+            running
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut running,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(found))] if *found == target),
+            "clicking Stop turn interrupts the turn: {messages:?}"
+        );
+
+        // When stop is unavailable (e.g. disconnected/transitioning), Stop turn
+        // stays visible but disabled with an explanation and dispatches nothing.
+        let mut unavailable = RequestCard {
+            stoppable: true,
+            stop_available: false,
+            stop_disabled_reason: Some("Stop is available once this chat is reached again.".into()),
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut unavailable, &renderer, PANE);
+        let a11y = unavailable.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let stop = button_bounds(&a11y, "Stop turn").expect("disabled Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut unavailable,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "disabled Stop turn must not interrupt: {messages:?}"
+        );
+        drop(unavailable);
+
+        // While the request card is settling, Stop turn does not fire on click.
+        let mut settling = RequestCard {
+            stoppable: true,
+            stop_available: true,
+            settling: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut settling, &renderer, PANE);
+        let a11y =
+            settling
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("settling Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut settling,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "settling Stop turn must not interrupt: {messages:?}"
+        );
+        drop(settling);
+
+        // While stopping, shows Stopping… and dispatches nothing on click.
+        let (stopping_texts, stopping_buttons) = read(RequestCard {
+            stoppable: true,
+            stopping: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        });
+        assert!(
+            stopping_texts.iter().any(|t| t == "Stopping…")
+                || stopping_buttons.iter().any(|b| b == "Stopping…"),
+            "stopping state labels button Stopping…: texts={stopping_texts:?}, buttons={stopping_buttons:?}"
+        );
+
+        // When no turn is running, omits the Stop turn button.
+        let (_, idle_buttons) = read(RequestCard::new(
+            target,
+            AnswerContext::fixture(TerminalId::new()),
+            &request,
+            &answers,
+        ));
+        assert!(
+            !idle_buttons.iter().any(|b| b == "Stop turn"),
+            "idle card omits Stop turn button: {idle_buttons:?}"
+        );
     }
 }

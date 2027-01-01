@@ -41,6 +41,7 @@ import dev.cagents.mobile.client.limitUnsure
 import dev.cagents.mobile.client.outOfUsage
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.startWarning
+import dev.cagents.mobile.client.waitingForUsage
 import dev.cagents.mobile.protocol.Feature
 import dev.cagents.mobile.protocol.LimitWaitChange
 import kotlinx.coroutines.delay
@@ -84,7 +85,8 @@ internal fun LimitNoticeBar(
         state.starting && wait != null -> LimitNotice("This chat is about to go on.", emptyList())
         wait != null -> limitNotice(wait, provider, allowed, clock)
         // It isn't said how it goes on, as by an older cagents: only when its usage is back.
-        limit != null && limit.resetsAt?.let(clock::passed) != true -> LimitNotice("${outOfUsage(limit.resetsAt, clock)}.", emptyList())
+        limit != null && limit.resetsAt?.let(clock::passed) != true ->
+            LimitNotice("${if (limit.goesOn) waitingForUsage(limit.resetsAt, clock) else outOfUsage(limit.resetsAt, clock)}.", emptyList())
         else -> return
     }
     val said = listOfNotNull(

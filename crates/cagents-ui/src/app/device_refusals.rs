@@ -49,7 +49,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SelectChanges { key, .. }
         | A::ClearPickedChanges { key }
         | A::ChangePicked { key, .. }
-        | A::ChangePage { key, .. }
         | A::OpenCommit { key, .. }
         | A::CommitCommand { key, .. }
         | A::CloseCommit { key }
@@ -81,6 +80,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmAbortOperation { key, .. }
         | A::StashesRead { key, .. }
         | A::Stash { key }
+        | A::ToggleStash { key, .. }
+        | A::StashFilesRead { key, .. }
+        | A::OpenStashFile { key, .. }
         | A::RestoreStash { key, .. }
         | A::RequestDropStash { key, .. }
         | A::ConfirmDropStash { key, .. }
@@ -121,7 +123,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         }
         // Keys move through the list or fold it; Enter activates the row,
         // which answers for itself.
-        A::NavigateRow { .. } => Reach::Window,
+        A::NavigateRow { .. } | A::FocusProjectGrip(_) => Reach::Window,
         // Closing a pane is the pane's own, as its toolbar's close is.
         A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),
@@ -159,6 +161,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RefreshProject { project_id, .. }
         | A::CreatePullRequest { project_id, .. } => Reach::Project(*project_id),
         A::RenameChannel(channel)
+        | A::NewChannelChat(channel)
+        | A::NewChannelTerminal(channel)
         | A::RetryChannelDeletion {
             channel_id: channel,
         }

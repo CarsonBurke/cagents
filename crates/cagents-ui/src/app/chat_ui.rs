@@ -10,7 +10,8 @@ use crate::chat::draft_permission::{PermissionPreview, recipe_permission_mode};
 use crate::chat::{self, Attachment, Command, ItemContent, PromptMode, Snapshot};
 use crate::file_drop;
 use crate::model::{
-    ChatDraftDelivery, ChatDraftModel, ExitedQueueKey, RestoredQueue, SavedQueue, SentAfter,
+    ChatDraftDelivery, ChatDraftModel, DraftedQueue, ExitedQueueKey, QueueConversation,
+    RestoredQueue, SavedQueue, SentAfter,
 };
 use crate::terminal_ipc::RemovedAccount;
 use crate::update::in_flight::ResumePoint;
@@ -165,6 +166,8 @@ mod closed_draft;
 mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
+pub(in crate::app) mod page_box;
+pub(in crate::app) mod selection_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;
@@ -214,7 +217,7 @@ mod kept_place;
 pub(in crate::app) mod limit_wait;
 use field_value::FieldValue;
 pub(super) use kept_draft::KeptWork;
-use kept_draft::{ConfirmedLoss, QueueConversation, ReturnedQueueMessages};
+use kept_draft::{ConfirmedLoss, ReturnedQueueMessages};
 use revised::Revised;
 mod held_choice;
 mod held_first_send;
@@ -293,15 +296,6 @@ pub(super) fn invalidate_copy_intent() {
 
 pub(super) fn prune_pasted_images() {
     clipboard_image::prune_cache();
-}
-
-/// [`Action::MathRendered`] each time the rasterizer has made formulas.
-fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
-    iced::futures::stream::unfold(math::rendered(), |mut receiver| async move {
-        receiver.changed().await.ok()?;
-        receiver.borrow_and_update();
-        Some((action(Action::MathRendered), receiver))
-    })
 }
 
 /// [`Action::EditPreviewsRead`] each time a large patch has been read for
@@ -705,24 +699,51 @@ impl ProjectionInputs {
     }
 
     /// What the action changed, given the saved pane `before` and `now`. A
-    /// changed title reaches only the chrome, as a terminal's does; any other
-    /// change reaches the whole projection.
+    /// changed title reaches only the chrome, as a terminal's does; a change
+    /// confined to a chat's activity, attention, schedule, background work or
+    /// decision count reaches only the sidebar status rows; any other change
+    /// reaches the whole projection.
     fn projection(
         &self,
         after: &Self,
         before: Option<&CardState>,
         now: Option<&CardState>,
     ) -> Projection {
-        if self != after {
+        let structural_changed = self.presence != after.presence
+            || self.channel_title != after.channel_title
+            || self.scope != after.scope
+            || self.update != after.update
+            || self.preview != after.preview
+            || self.cards != after.cards
+            || self.channels != after.channels
+            || self.active_channel != after.active_channel
+            || self.focused != after.focused;
+        if structural_changed {
             return Projection::Full;
         }
+        let status_changed = self.activity != after.activity
+            || self.standing != after.standing
+            || self.attention != after.attention
+            || self.decisions != after.decisions
+            || self.resting != after.resting
+            || self.attention_stale != after.attention_stale;
+        let is_chat = now.is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
         match (before, now) {
-            (before, now) if before == now => Projection::Unchanged,
+            (before, now) if before == now => {
+                if !status_changed {
+                    Projection::Unchanged
+                } else if is_chat {
+                    Projection::SidebarStatus
+                } else {
+                    Projection::Full
+                }
+            }
             (Some(before), Some(now))
-                if CardState {
-                    title: now.title.clone(),
-                    ..before.clone()
-                } == *now =>
+                if !status_changed
+                    && CardState {
+                        title: now.title.clone(),
+                        ..before.clone()
+                    } == *now =>
             {
                 Projection::Chrome
             }
@@ -1307,7 +1328,7 @@ pub(super) struct State {
     /// The conversation each of the workspace's `returned_chat_queues` was left
     /// in, where this window knows it. The saved checkpoint doesn't name it, so
     /// after a restart it is known only while the pane still has that chat.
-    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), kept_draft::QueueConversation>,
+    returned_queue_conversations: HashMap<(CardId, ExitedQueueKey), QueueConversation>,
     /// The messages of those receipts by ID, since this window opened. Another
     /// receipt of the conversation can hold some of them among others.
     returned_queue_messages: ReturnedQueueMessages,
@@ -1526,9 +1547,14 @@ impl State {
             .clone_from(&workspace.chat_update_held);
         state.unconfirmed.clone_from(&workspace.chat_unconfirmed);
         for card in workspace.cards.iter() {
+            if let Some(receipt) = workspace.drafted_chat_queues.get(&card.id)
+                && let Some(receipt) = receipt.opened(workspace, card)
+            {
+                state.returned_queue_messages.restore(card.id, receipt);
+            }
             if let CardKind::Chat(session) = &card.kind
                 && let Some(queues) = workspace.returned_chat_queues.get(&card.id)
-                && let Some(conversation) = kept_draft::QueueConversation::of(session)
+                && let Some(conversation) = QueueConversation::of(session)
             {
                 state.returned_queue_conversations.extend(
                     queues
@@ -1787,30 +1813,11 @@ impl State {
             .chain(&self.retiring)
             .chain(&self.rebinding)
             .map(|target| target.card)
-            .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.can_be_left() {
-                    return None;
-                }
-                let holds = match phase {
-                    Phase::Starting(attempt) => {
-                        !matches!(
-                            attempt.intent,
-                            chat::Intent::Restore
-                                | chat::Intent::RestoreExisting
-                                | chat::Intent::OpenHistory
-                        ) || attempt.recovery.is_some()
-                            || attempt.shared_attachment.is_some()
-                            || attempt.upgrade_committed
-                            || attempt.upgrade_unsaved
-                            || attempt.resume_committed
-                    }
-                    Phase::SavingDraft { .. }
-                    | Phase::SavingHistoryResume(_)
-                    | Phase::Returning { .. }
-                    | Phase::Closing { .. } => true,
-                };
-                holds.then_some(*card)
-            }))
+            .chain(
+                self.phases
+                    .iter()
+                    .filter_map(|(card, phase)| (!phase.can_be_left()).then_some(*card)),
+            )
     }
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
@@ -3712,29 +3719,6 @@ struct LastActive {
     full: String,
 }
 
-impl LastActive {
-    /// The newest time in the last exchange of `items`. A provider may not
-    /// say when each message came, but an earlier exchange's time would pass
-    /// for this one's.
-    fn of(items: &[Arc<chat::Item>]) -> Option<u64> {
-        for item in items.iter().rev() {
-            // What cagents says of the conversation is no part of its work, and
-            // a step seen running here stopped as its provider went, which may
-            // be long after its last work. One read from history has no start.
-            if item.role == chat::Role::System
-                || (item.started_at.is_some()
-                    && item.content.status() == Some(chat::ToolStatus::Stopped))
-            {
-                continue;
-            }
-            if item.at.is_some() || item.role == chat::Role::User {
-                return item.at;
-            }
-        }
-        None
-    }
-}
-
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -4546,18 +4530,15 @@ impl RestoredWaiting {
         messages: &[chat::QueuedMessage],
         delivery: RecoveredDelivery,
     ) -> Option<(String, Vec<Attachment>, Self)> {
-        Self::collect_queues(
-            &[QueueForDraft::unnamed(messages)],
-            delivery,
-            &mut Default::default(),
-            |_| true,
-        )
+        Self::collect_queues(&[QueueForDraft::unnamed(messages)], delivery, None, |_| {
+            true
+        })
     }
 
     fn collect_queues(
         queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
-        returned: &mut ReturnedQueueMessages,
+        mut recipient: Option<(CardId, &mut ReturnedQueueMessages)>,
         mut wanted: impl FnMut(&chat::QueuedMessage) -> bool,
     ) -> Option<(String, Vec<Attachment>, Self)> {
         let mut text = String::new();
@@ -4570,7 +4551,6 @@ impl RestoredWaiting {
             delivery,
         };
         for queue in queues {
-            let mut ids = returned.for_conversation(queue.conversation.clone());
             for message in queue.messages.iter().filter(|message| wanted(message)) {
                 if message.cut_text().is_some() {
                     notice.cut.push(message.clone());
@@ -4584,13 +4564,14 @@ impl RestoredWaiting {
                 // A preview or a notice about somebody else's message never
                 // entered the draft. Its full text may still turn up later.
                 if message.editable
-                    && let Some(ids) = ids.as_deref_mut()
+                    && let Some((card, returned)) = recipient.as_mut()
+                    && let Some(conversation) = &queue.conversation
                     && (!body.is_empty()
                         || message.attachments.iter().any(|attachment| {
                             attachment.reference.is_some()
                                 || !attachment.path.as_os_str().is_empty()
                         }))
-                    && !ids.insert(message.id.clone())
+                    && !returned.take(*card, conversation, &message.id)
                 {
                     continue;
                 }
@@ -5260,6 +5241,8 @@ pub(super) struct Runtime {
     /// new-chat box, rather than where the text names them. The text then
     /// names none.
     pictures_above: bool,
+    /// What the page whose box this draft is offers in it.
+    page_commands: &'static [page_box::Command],
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its

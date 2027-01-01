@@ -368,3 +368,21 @@ and the weight of the first.
 attribute list and the shortcut for directions; `tests/bidi_paragraphs.rs` checks
 the characters that end a paragraph (`mise run test:contracts`). Remove this patch
 when upstream keeps shaped runs by itself.
+
+Word-step boundaries (`previous_word_boundary`, `next_word_boundary`)
+
+`Motion::PreviousWord` and `Motion::NextWord` previously searched
+`unicode_word_indices()`, which skips punctuation entirely (so Ctrl+Backspace
+after `"foo -> "` deleted `"foo -> "` at once, and `"hello, world!"` deleted
+`"world!"`). `edit::previous_word_boundary` and `edit::next_word_boundary` skip
+horizontal whitespace on the current line and then cross either one UAX #29 word
+or one contiguous run of punctuation/symbols, stopping at line breaks. Both
+`Buffer::cursor_motion` and libcosmic's `TextInput` `Value` call these helpers so
+single-line inputs and multi-line editors agree on every word boundary.
+
+A selection that holds nothing (`Editor::delete_selection`)
+
+A double or triple click on an empty line leaves a word or line selection with
+no text in it. `delete_selection` reported that as deleted, so Backspace and
+Delete did nothing. It now clears such a selection and returns `false`, and the
+key takes the character beside the cursor.

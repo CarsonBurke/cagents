@@ -1765,7 +1765,7 @@ impl LocalHandle {
             .map_err(|_| unacknowledged_command())?
     }
 
-    pub(super) fn wake(&self) {
+    pub(in crate::chat::runtime) fn wake(&self) {
         let _ = self
             .0
             .wake

@@ -29,6 +29,9 @@ use iced_accessibility::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::code_fence::math::Written;
+use crate::math;
+
 pub mod document;
 pub mod links;
 mod structure;
@@ -74,6 +77,10 @@ pub struct Rich<'a, Link, Message> {
         usize,
     )>,
     markdown: bool,
+    /// The math among the spans, each by the index of its own.
+    formulas: Vec<(usize, std::sync::Arc<Written>)>,
+    /// The room its display math is fitted to, when it is a [`math::block`].
+    room: Option<math::Room>,
 }
 
 /// Find matches a [`rich`] text paints over its spans, as sorted,
@@ -120,6 +127,8 @@ where
         line_height: LineHeight::default(),
         row: None,
         markdown: false,
+        formulas: Vec::new(),
+        room: None,
     }
 }
 
@@ -163,6 +172,25 @@ impl<'a, Link, Message> Rich<'a, Link, Message> {
         self
     }
 
+    /// Draws `formulas` over their spans, each given by its index, in order.
+    pub fn formulas(mut self, formulas: Vec<(usize, std::sync::Arc<Written>)>) -> Self {
+        self.formulas = formulas;
+        self
+    }
+
+    /// Lays its display math out for `room`, which a [`math::block`] around
+    /// it measures.
+    pub fn room(mut self, room: math::Room) -> Self {
+        self.room = Some(room);
+        self
+    }
+
+    /// The width its formulas are drawn to fit, given the width it is laid
+    /// out in.
+    fn formula_room(&self, width: f32) -> f32 {
+        self.room.as_ref().map_or(width, |room| room.get())
+    }
+
     /// Paints `marks` as find matches. Ranges outside the text are ignored.
     pub fn marks(mut self, marks: Option<Marks<'a>>) -> Self {
         self.marks = marks;
@@ -193,6 +221,8 @@ pub struct Selectable {
     /// Whether this is a block of a Markdown document, which a blank line
     /// parts from the next.
     markdown: bool,
+    /// The bytes of `plain` each formula's TeX is, in order.
+    formulas: Vec<(Range<usize>, std::sync::Arc<Written>)>,
 }
 
 impl Selectable {
@@ -204,6 +234,47 @@ impl Selectable {
     /// The byte of `plain` nearest `position`, in the text's own frame.
     fn hit(&self, position: Point) -> usize {
         hit(&self.paragraph, &self.plain, position)
+    }
+
+    /// The `unit` around `byte`. A formula is one box, so it is selected
+    /// whole: a caret goes before or after it, and it is a word of its own.
+    fn unit(&self, unit: Unit, byte: usize) -> Range<usize> {
+        let inside = self
+            .formulas
+            .partition_point(|(formula, _)| formula.end <= byte);
+        let inside = self
+            .formulas
+            .get(inside)
+            .map(|(formula, _)| formula)
+            .filter(|formula| formula.start <= byte);
+        match (unit, inside) {
+            (Unit::Character, Some(formula)) if byte > formula.start => formula.end..formula.end,
+            (Unit::Word, Some(formula)) => formula.clone(),
+            _ => unit.range(&self.plain, byte),
+        }
+    }
+
+    /// The text in `bytes` as it copies: each formula they touch as it was
+    /// written. `None` when they are not in the text.
+    fn copied(&self, bytes: Range<usize>) -> Option<std::borrow::Cow<'_, str>> {
+        let text = self.plain.get(bytes.clone())?;
+        let touched = |(formula, _): &&(Range<usize>, _)| formula.start < bytes.end;
+        let first = self
+            .formulas
+            .partition_point(|(formula, _)| formula.end <= bytes.start);
+        let mut formulas = self.formulas[first..].iter().take_while(touched).peekable();
+        if bytes.is_empty() || formulas.peek().is_none() {
+            return Some(text.into());
+        }
+        let mut copied = String::with_capacity(text.len());
+        let mut at = bytes.start;
+        for (formula, written) in formulas {
+            copied.push_str(self.plain.get(at..formula.start).unwrap_or_default());
+            copied.push_str(&written.source());
+            at = formula.end;
+        }
+        copied.push_str(self.plain.get(at..bytes.end).unwrap_or_default());
+        Some(copied.into())
     }
 
     /// Selects `range`, clamped to the text. Returns whether that changed
@@ -340,6 +411,16 @@ where
         let state = tree.state.downcast_mut::<State<Link>>();
         let spans = self.spans.as_ref().as_ref();
         let size = self.size.unwrap_or_else(|| renderer.default_size());
+        // Display math shrinks a little to fit its column before it scrolls.
+        let fitted = self.room.as_ref().and_then(|room| {
+            let (index, written) = self.formulas.first()?;
+            let span = spans.get(*index)?.clone().to_static();
+            let fitted = written.formula.fitted(&span, room.get(), size)?;
+            let mut spans: Vec<_> = spans.iter().cloned().map(Span::to_static).collect();
+            spans[*index] = fitted;
+            Some(spans)
+        });
+        let spans = fitted.as_deref().unwrap_or(spans);
         let font = self.font.unwrap_or_else(|| renderer.default_font());
         let wrapping = self.wrapping;
         let line_height = self.line_height;
@@ -384,6 +465,18 @@ where
             }
             state.text.paragraph.min_bounds()
         });
+        state.text.formulas.clear();
+        if !self.formulas.is_empty() {
+            let mut formulas = self.formulas.iter().peekable();
+            let mut byte = 0;
+            for (index, span) in spans.iter().enumerate() {
+                let end = byte + span.text.len();
+                if let Some((_, written)) = formulas.next_if(|(formula, _)| *formula == index) {
+                    state.text.formulas.push((byte..end, written.clone()));
+                }
+                byte = end;
+            }
+        }
         state.sync_links(if self.on_link_click.is_some() {
             spans
         } else {
@@ -519,7 +612,10 @@ where
                 .unwrap_or_else(|| renderer.default_size());
             let line_height = span.line_height.unwrap_or_default().to_absolute(size);
             let baseline = translation + Vector::new(0.0, size.0 + (line_height.0 - size.0) / 2.0);
-            let color = span.color.unwrap_or(ink);
+            let color = match span.inline_box {
+                Some(_) => math::ink(span.color, ink),
+                None => span.color.unwrap_or(ink),
+            };
             for region in paragraph.span_bounds(index) {
                 for (draw, rise) in [
                     (span.underline || hovered, size.0 * 0.08),
@@ -545,6 +641,25 @@ where
             .and_then(|index| state.link_lines().get(index))
         {
             links::draw_focus(renderer, theme, lines, translation);
+        }
+        if !self.formulas.is_empty() {
+            let formulas: Vec<_> = self
+                .formulas
+                .iter()
+                .map(|(span, written)| (*span, written.formula.clone()))
+                .collect();
+            math::draw_all(
+                renderer,
+                paragraph.buffer(),
+                spans,
+                &formulas,
+                translation,
+                self.formula_room(bounds.width),
+                self.size.unwrap_or_else(|| renderer.default_size()),
+                ink,
+                *viewport,
+                defaults.scale_factor,
+            );
         }
         renderer.fill_paragraph(paragraph, bounds.position(), ink, *viewport);
     }
@@ -599,6 +714,12 @@ where
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && !self.formulas.is_empty()
+            && layout.bounds().intersects(viewport)
+        {
+            math::frame(*now);
+        }
         let Some(on_link_click) = &self.on_link_click else {
             return;
         };
@@ -1503,7 +1624,7 @@ impl Operation for Locate {
         let unit = self.unit;
         let hit = |byte: usize| Hit {
             block,
-            unit: unit.range(&text.plain, byte),
+            unit: text.unit(unit, byte),
         };
         if self.point.y >= bounds.y && self.point.y < bounds.y + bounds.height {
             let across = (bounds.x - self.point.x)
@@ -1944,20 +2065,27 @@ pub mod keyboard_owner {
 /// use in place of iced's defaults.
 pub mod markdown_blocks {
     use super::*;
+    use crate::code_fence::math::{formulas, is_display};
 
-    /// A paragraph, as `markdown::paragraph` draws it.
+    /// A paragraph, as `markdown::paragraph` draws it, or display math as a
+    /// block of its own.
     pub fn paragraph<'a, Message: 'a>(
         settings: markdown::Settings,
         text: &markdown::Text,
         marks: Option<Marks<'a>>,
         on_link_click: impl Fn(markdown::Uri) -> Message + 'a,
     ) -> Element<'a, Message> {
-        rich(text.spans(settings.style))
+        let shown = rich(text.spans(settings.style))
             .size(settings.text_size)
             .marks(marks)
             .markdown()
-            .on_link_click(on_link_click)
-            .into()
+            .formulas(formulas(text))
+            .on_link_click(on_link_click);
+        if is_display(text) {
+            let room = math::Room::default();
+            return math::block(shown.room(room.clone()), room);
+        }
+        shown.into()
     }
 
     /// A heading, as `markdown::heading` draws it.
@@ -1983,6 +2111,7 @@ pub mod markdown_blocks {
                 .size(size)
                 .marks(marks)
                 .markdown()
+                .formulas(formulas(text))
                 .on_link_click(on_link_click),
         )
         .padding(iced::Padding::ZERO.top(if index > 0 {
@@ -2049,11 +2178,11 @@ pub mod markdown_blocks {
 }
 
 /// How far a modified Backspace or Delete reaches: the platform's chord
-/// for the adjacent word, or on macOS also Command for the rest of the line.
+/// for the adjacent word (in logical text order), or on macOS also Command
+/// for the rest of the line.
 ///
 /// Ctrl deletes a word on Linux and Option does on macOS, as each system's
-/// own text fields do; iced's editor treats any modified Backspace as a
-/// single character.
+/// own text fields do.
 pub(crate) fn deletion_motion_for(
     modifiers: keyboard::Modifiers,
     key: &keyboard::Key,
@@ -2069,14 +2198,14 @@ pub(crate) fn deletion_motion_for(
     let held = modifiers.difference(Modifiers::CAPS_LOCK);
     let (backward, ahead) = if macos {
         if held == Modifiers::ALT {
-            (Motion::WordLeft, Motion::WordRight)
+            (Motion::PreviousWord, Motion::NextWord)
         } else if held == Modifiers::LOGO {
             (Motion::Home, Motion::End)
         } else {
             return None;
         }
     } else if held == Modifiers::CTRL {
-        (Motion::WordLeft, Motion::WordRight)
+        (Motion::PreviousWord, Motion::NextWord)
     } else {
         return None;
     };
@@ -2084,26 +2213,27 @@ pub(crate) fn deletion_motion_for(
 }
 
 /// What Backspace or Delete does with the platform's word or line modifier in
-/// a focused text editor, whose text is `selected` or not; `None` for any
-/// other press.
+/// a focused text editor; `None` for any other press.
+///
+/// The returned `Delete*` binding checks the editor's live selection when
+/// applied, so an existing selection deletes only itself even when selection
+/// changed since the last `view()`.
 pub fn deletion_for<Message>(
     press: &cosmic::iced::widget::text_editor::KeyPress,
-    selected: bool,
+    _selected: bool,
     macos: bool,
 ) -> Option<cosmic::iced::widget::text_editor::Binding<Message>> {
-    use cosmic::iced::widget::text_editor::{Binding, Status};
+    use cosmic::iced::widget::text_editor::{Binding, Motion, Status};
     if !matches!(press.status, Status::Focused { .. }) {
         return None;
     }
     let motion = deletion_motion_for(press.modifiers, &press.key, macos)?;
-    let delete = match press.key {
-        keyboard::Key::Named(keyboard::key::Named::Delete) => Binding::Delete,
-        _ => Binding::Backspace,
-    };
-    Some(if selected {
-        delete
-    } else {
-        Binding::Sequence(vec![Binding::Select(motion), delete])
+    Some(match motion {
+        Motion::PreviousWord => Binding::DeleteWordBackward,
+        Motion::NextWord => Binding::DeleteWordForward,
+        Motion::Home => Binding::DeleteLineBackward,
+        Motion::End => Binding::DeleteLineForward,
+        _ => return None,
     })
 }
 

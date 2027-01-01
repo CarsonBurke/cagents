@@ -2,7 +2,9 @@
 // Copyright 2023 System76 <info@system76.com>
 // SPDX-License-Identifier: MIT
 
-use iced::advanced::graphics::text::cosmic_text::{word_selection_end, word_selection_start};
+use iced::advanced::graphics::text::cosmic_text::{
+    next_word_boundary, previous_word_boundary, word_selection_end, word_selection_start,
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// The value of a [`TextInput`].
@@ -44,35 +46,18 @@ impl Value {
     /// grapheme `index`.
     #[must_use]
     pub fn previous_start_of_word(&self, index: usize) -> usize {
-        let previous_string = &self.graphemes[..index.min(self.graphemes.len())].concat();
-
-        UnicodeSegmentation::split_word_bound_indices(previous_string as &str)
-            .filter(|(_, word)| !word.trim_start().is_empty())
-            .next_back()
-            .map_or(0, |(i, previous_word)| {
-                index
-                    - UnicodeSegmentation::graphemes(previous_word, true).count()
-                    - UnicodeSegmentation::graphemes(
-                        &previous_string[i + previous_word.len()..] as &str,
-                        true,
-                    )
-                    .count()
-            })
+        let text = self.to_string();
+        let byte = self.byte_index_at_grapheme(index);
+        self.grapheme_index_at_byte(previous_word_boundary(&text, byte))
     }
 
     /// Returns the position of the next end of a word from the given grapheme
     /// `index`.
     #[must_use]
     pub fn next_end_of_word(&self, index: usize) -> usize {
-        let next_string = &self.graphemes[index..].concat();
-
-        UnicodeSegmentation::split_word_bound_indices(next_string as &str)
-            .find(|(_, word)| !word.trim_start().is_empty())
-            .map_or(self.len(), |(i, next_word)| {
-                index
-                    + UnicodeSegmentation::graphemes(next_word, true).count()
-                    + UnicodeSegmentation::graphemes(&next_string[..i] as &str, true).count()
-            })
+        let text = self.to_string();
+        let byte = self.byte_index_at_grapheme(index);
+        self.grapheme_index_at_byte(next_word_boundary(&text, byte))
     }
 
     /// Returns the start and end of the word that a double click at the given

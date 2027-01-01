@@ -70,6 +70,67 @@ pub fn opening_name(launch: &chat::Launch) -> Option<String> {
     title
 }
 
+/// How much of a transcript's head [`fallback_titles`] reads when a catalog
+/// has no cached entry for it.
+#[cfg(feature = "host")]
+const FALLBACK_TITLE_HEAD_BYTES: u64 = 256 << 10;
+
+/// Resolves fallback titles for specific transcripts by first checking any
+/// existing SQLite resume catalogs (O(1) by path) and then reading only the
+/// opening [`FALLBACK_TITLE_HEAD_BYTES`] of any remaining transcript.
+#[cfg(feature = "host")]
+pub fn fallback_titles<'a>(
+    catalog_stores: &[PathBuf],
+    targets: impl IntoIterator<Item = (crate::agent::Provider, &'a Path)>,
+) -> HashMap<PathBuf, String> {
+    let targets: Vec<(crate::agent::Provider, &'a Path)> = targets.into_iter().collect();
+    let mut found = HashMap::new();
+    if targets.is_empty() {
+        return found;
+    }
+    for store in catalog_stores {
+        let missing: Vec<&Path> = targets
+            .iter()
+            .map(|(_, path)| *path)
+            .filter(|path| !found.contains_key(*path))
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        found.extend(catalog::lookup_titles(store, &missing));
+    }
+    let cancel = AtomicBool::new(false);
+    for (provider, path) in targets {
+        if found.contains_key(path) {
+            continue;
+        }
+        if let Some(title) =
+            transcript_opening_title(provider, path, FALLBACK_TITLE_HEAD_BYTES, &cancel)
+        {
+            found.insert(path.to_path_buf(), title);
+        }
+    }
+    found
+}
+
+#[cfg(feature = "host")]
+fn transcript_opening_title(
+    provider: crate::agent::Provider,
+    path: &Path,
+    limit: u64,
+    cancel: &AtomicBool,
+) -> Option<String> {
+    let mut title = None;
+    scan::first_prompt_with_images(provider, path, limit, cancel, |prompt, has_image| {
+        crate::workspace_model::title_from_next_request(&mut title, prompt, has_image);
+        title
+            .as_deref()
+            .is_some_and(crate::workspace_model::names_task)
+            .then_some(())
+    });
+    title
+}
+
 /// Which of `directories` no longer exist, each looked at once.
 pub fn missing_directories<'a>(
     directories: impl IntoIterator<Item = &'a Path>,

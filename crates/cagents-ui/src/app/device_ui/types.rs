@@ -42,6 +42,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CloseControls
         | SidebarAction::OpenFirstSearchResult
         | SidebarAction::FocusFirstSearchResult
+        | SidebarAction::FocusProjectGrip(_)
         | SidebarAction::Resize { .. }
         | SidebarAction::ResizeFinished
         | SidebarAction::ScrollProjects(_)
@@ -88,6 +89,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::NextFailed
         | SidebarAction::OpenRepositoryPicker
         | SidebarAction::NewChannel { .. }
+        | SidebarAction::NewChannelChat(_)
+        | SidebarAction::NewChannelTerminal(_)
         | SidebarAction::RenameChannel(_)
         | SidebarAction::MarkChannelRead(_)
         | SidebarAction::ReopenTabs(_)
@@ -120,7 +123,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::SelectChanges { .. }
         | SidebarAction::ClearPickedChanges { .. }
         | SidebarAction::ChangePicked { .. }
-        | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
         | SidebarAction::CommitCommand { .. }
         | SidebarAction::CloseCommit { .. }
@@ -165,6 +167,9 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::ConfirmAbortOperation { .. }
         | SidebarAction::StashesRead { .. }
         | SidebarAction::Stash { .. }
+        | SidebarAction::ToggleStash { .. }
+        | SidebarAction::StashFilesRead { .. }
+        | SidebarAction::OpenStashFile { .. }
         | SidebarAction::RestoreStash { .. }
         | SidebarAction::RequestDropStash { .. }
         | SidebarAction::ConfirmDropStash { .. }
