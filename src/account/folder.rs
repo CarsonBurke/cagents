@@ -30,7 +30,7 @@ fn belongs_to(folder: &Path, provider: Provider) -> bool {
                     || has("history.jsonl") && !has("projects") && !has(".claude.json"))
         }
         Provider::Antigravity => has("antigravity-cli"),
-        Provider::Omp | Provider::Muse | Provider::OpenCode => false,
+        Provider::Omp | Provider::Muse | Provider::OpenCode | Provider::Vibe => false,
     }
 }
 

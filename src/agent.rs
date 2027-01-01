@@ -38,6 +38,9 @@ pub use muse::offers_model as muse_offers_model;
 pub mod opencode;
 #[cfg(feature = "host")]
 pub use opencode::MODES as OPENCODE_MODES;
+pub mod vibe;
+#[cfg(feature = "host")]
+pub use vibe::MODES as VIBE_MODES;
 mod omp;
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory;
@@ -87,7 +90,7 @@ pub fn unflushed_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
             let root = launch.provider.session_root(&launch.recipe)?;
             antigravity::write_ahead_log(&root, id)
         }
-        Provider::Muse | Provider::OpenCode => None,
+        Provider::Muse | Provider::OpenCode | Provider::Vibe => None,
     }
 }
 
@@ -109,6 +112,7 @@ pub enum Provider {
     Antigravity,
     Muse,
     OpenCode,
+    Vibe,
 }
 
 /// Encoded as the derived implementation would, except to a client from
@@ -133,6 +137,7 @@ impl Serialize for Provider {
             Self::Antigravity => "Antigravity",
             Self::Muse => "Muse",
             Self::OpenCode => "OpenCode",
+            Self::Vibe => "Vibe",
         };
         serializer.serialize_unit_variant("Provider", *self as u32, name)
     }
@@ -388,6 +393,10 @@ struct ProviderAdapter {
     session_environment: fn(&str) -> bool,
     cwd_options: &'static [&'static str],
     value_options: &'static [&'static str],
+    /// Those of `value_options` that only a new conversation takes: the
+    /// provider refuses to start when one comes with a resume selector, and
+    /// the conversation keeps what they chose.
+    new_conversation_options: &'static [&'static str],
     switches: &'static [&'static str],
     resume_flag: &'static str,
     resume_precedes_options: bool,
@@ -462,9 +471,23 @@ pub struct Acp {
     /// that means the same, which the interface and the CLI name it by. A
     /// mode not listed keeps its own identifier.
     pub modes: &'static [(&'static str, &'static str)],
-    /// The agent's mode its terminal starts in without the mode option, which
-    /// its command line may not accept by name.
-    pub default_mode: &'static str,
+    /// The cagents modes of [`Self::modes`] that only some of the agent's
+    /// sessions offer, such as one its maker is still rolling out. One is
+    /// chosen by name, or in a conversation that lists it.
+    pub unassured_modes: &'static [&'static str],
+    /// Switches that choose a mode whatever [`Self::mode_option`] says, each
+    /// beside the agent's own name for that mode. The first listed wins.
+    pub mode_switches: &'static [(&'static str, &'static str)],
+    /// An option for something else that still takes a mode's name, which
+    /// counts when nothing above names one, such as Mistral Vibe's `--agent`.
+    pub mode_fallback_option: Option<&'static str>,
+    /// The agent's mode its terminal starts in when its command line names
+    /// none. `None` where the person's own settings, or the conversation it
+    /// resumes, choose it.
+    pub default_mode: Option<&'static str>,
+    /// Whether [`Self::mode_option`] takes the default mode by name, which
+    /// then holds whatever the person's settings say.
+    pub names_default_mode: bool,
 }
 
 impl Acp {
@@ -501,9 +524,46 @@ impl Acp {
             .map_or(meaning, |(own, _)| *own)
     }
 
-    /// The cagents names of the agent's known modes, in its order.
+    /// The cagents mode `mode` names, in the agent's own words or in cagents',
+    /// for one of the agent's known modes. `manual` is another name for
+    /// `default` where the agent has only that.
+    pub fn known_meaning(self, mode: &str) -> Option<&'static str> {
+        let named = |mode: &str| {
+            self.modes
+                .iter()
+                .find_map(|&(own, meaning)| (own == mode || meaning == mode).then_some(meaning))
+        };
+        named(mode).or_else(|| (mode == "manual").then(|| named("default")).flatten())
+    }
+
+    /// The agent's own mode that command line `options`, each a flag and its
+    /// value, start it in, as far as they name one.
+    pub fn named_mode<'a>(self, options: &[(&'a str, Option<&'a str>)]) -> Option<&'a str> {
+        let last = |flag: &str| {
+            options
+                .iter()
+                .rev()
+                .find(|(named, _)| *named == flag)
+                .and_then(|(_, value)| *value)
+        };
+        self.mode_switches
+            .iter()
+            .find(|(switch, _)| options.iter().any(|(flag, _)| flag == switch))
+            .map(|&(_, mode)| mode)
+            .or_else(|| last(self.mode_option))
+            .or_else(|| {
+                last(self.mode_fallback_option?)
+                    .filter(|name| self.modes.iter().any(|(own, _)| own == name))
+            })
+    }
+
+    /// The cagents names of the modes every session of the agent offers, in
+    /// its order.
     pub fn mode_meanings(self) -> impl Iterator<Item = &'static str> {
-        self.modes.iter().map(|(_, meaning)| *meaning)
+        self.modes
+            .iter()
+            .map(|(_, meaning)| *meaning)
+            .filter(move |meaning| !self.unassured_modes.contains(meaning))
     }
 }
 
@@ -545,13 +605,14 @@ pub fn resolve_acp_program(
     server_bin.to_owned()
 }
 
-const ADAPTERS: [ProviderAdapter; 6] = [
+const ADAPTERS: [ProviderAdapter; 7] = [
     omp::ADAPTER,
     claude::ADAPTER,
     codex::ADAPTER,
     antigravity::ADAPTER,
     muse::ADAPTER,
     opencode::ADAPTER,
+    vibe::ADAPTER,
 ];
 
 /// The commands that do not own a foreground conversation for the providers
@@ -652,6 +713,7 @@ impl Provider {
             Self::Omp | Self::Claude | Self::Codex => None,
             Self::Antigravity | Self::Muse => Some(crate::terminal_ipc::ANTIGRAVITY_AND_MUSE),
             Self::OpenCode => Some(crate::terminal_ipc::OPENCODE),
+            Self::Vibe => Some(crate::terminal_ipc::MISTRAL_VIBE),
         }
     }
 
@@ -662,13 +724,14 @@ impl Provider {
 
     /// Every provider in declaration order, for menus and for recognizing the
     /// placeholder titles a card carries before its conversation names itself.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Omp,
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
         Self::Muse,
         Self::OpenCode,
+        Self::Vibe,
     ];
 
     /// Every provider in canonical display order (primary providers first,
@@ -679,6 +742,7 @@ impl Provider {
         Self::Antigravity,
         Self::Muse,
         Self::OpenCode,
+        Self::Vibe,
         Self::Omp,
     ];
 
@@ -756,7 +820,9 @@ impl Provider {
     pub fn marks_its_commands_with(self) -> Option<&'static str> {
         match self {
             Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
-            Self::Omp | Self::Claude | Self::Codex | Self::Muse | Self::OpenCode => None,
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse | Self::OpenCode | Self::Vibe => {
+                None
+            }
         }
     }
 
@@ -782,6 +848,15 @@ impl Provider {
                 adapter.provider.programs().any(|program| program == name)
                     || (adapter.packaged_program)(path)
             })
+            .map(|adapter| adapter.provider)
+    }
+
+    /// The provider whose ACP server is the separate executable `name`, such
+    /// as Mistral Vibe's `vibe-acp`.
+    pub(crate) fn from_acp_program(name: &str) -> Option<Self> {
+        ADAPTERS
+            .iter()
+            .find(|adapter| adapter.acp.and_then(|acp| acp.acp_program) == Some(name))
             .map(|adapter| adapter.provider)
     }
 
@@ -1015,6 +1090,12 @@ impl Provider {
 
     pub fn is_value_option(self, flag: &str) -> bool {
         self.adapter().value_options.contains(&flag)
+    }
+
+    /// Whether the provider takes the value option `flag` only for a new
+    /// conversation, and refuses it when one is resumed.
+    pub(crate) fn is_new_conversation_option(self, flag: &str) -> bool {
+        self.adapter().new_conversation_options.contains(&flag)
     }
 
     /// Read only the canonical selector position in an already normalized recipe.
@@ -1723,6 +1804,14 @@ mod tests {
             .is_err(),
             "Provider::OpenCode reached a client from before it"
         );
+        let before_vibe = crate::terminal_ipc::MISTRAL_VIBE - 1;
+        assert!(
+            crate::terminal_ipc::encoding_for(before_vibe, || postcard::to_allocvec(
+                &Provider::Vibe
+            ))
+            .is_err(),
+            "Provider::Vibe reached a client from before it"
+        );
         for provider in [Provider::Omp, Provider::Claude, Provider::Codex] {
             assert_eq!(
                 crate::terminal_ipc::encoding_for(older, || postcard::to_allocvec(&provider))
@@ -1742,6 +1831,7 @@ mod tests {
                 Provider::Antigravity,
                 Provider::Muse,
                 Provider::OpenCode,
+                Provider::Vibe,
                 Provider::Omp,
             ]
         );
@@ -1753,6 +1843,7 @@ mod tests {
                 Provider::Antigravity,
                 Provider::Muse,
                 Provider::OpenCode,
+                Provider::Vibe,
                 Provider::Omp,
             ]
         );
@@ -1772,6 +1863,7 @@ mod tests {
         assert!(Provider::Antigravity.is_acp());
         assert!(Provider::Muse.is_acp());
         assert!(Provider::OpenCode.is_acp());
+        assert!(Provider::Vibe.is_acp());
         assert!(!Provider::Claude.is_acp());
         assert!(!Provider::Codex.is_acp());
         assert!(!Provider::Omp.is_acp());

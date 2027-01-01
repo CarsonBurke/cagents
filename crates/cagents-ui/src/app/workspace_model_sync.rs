@@ -530,14 +530,21 @@ fn holds_project(model: &WorkspaceModel, repository: &Path, name: &str, kind: Pr
         })
 }
 
-/// Only replace a Git metadata label with a name already learned by a peer.
-fn learned_project_name<'a>(project: &SidebarProject, shared: &'a ModelProject) -> Option<&'a str> {
-    (project.kind == ProjectKind::Git
-        && shared.kind == ProjectKind::Git
-        && project.repository == shared.repository
+/// The name every window shows for this project, where this one shows another.
+/// A release or a read that couldn't find the checkout of a separate Git
+/// directory names that directory instead, which doesn't replace the checkout's
+/// name here.
+fn shared_project_name<'a>(project: &SidebarProject, shared: &'a ModelProject) -> Option<&'a str> {
+    use crate::workspace_model::repository_display_name;
+    let names_git_directory = || {
+        project.primary.as_deref().is_some_and(|checkout| {
+            project.name == repository_display_name(&project.repository, Some(checkout))
+                && shared.name == repository_display_name(&shared.repository, None)
+        })
+    };
+    (project.repository == shared.repository
         && project.name != shared.name
-        && project.name
-            == crate::workspace_model::repository_display_name(&shared.repository, None))
+        && !names_git_directory())
     .then_some(shared.name.as_str())
 }
 

@@ -264,6 +264,7 @@ fn locate(
         Provider::Omp => return Err("Omp manages its own account rotation".into()),
         Provider::Muse => return Err("Muse uses its system sign-in".into()),
         Provider::OpenCode => return Err("OpenCode uses its system sign-in".into()),
+        Provider::Vibe => return Err("Mistral Vibe uses its system sign-in".into()),
         Provider::Antigravity => {
             return Err(crate::agent::antigravity::ACCOUNT_HISTORY_STAYS_HOME.into());
         }

@@ -220,12 +220,6 @@ impl SidebarState {
         self.nav.lists_panes(project)
     }
 
-    /// What the list draws under `project`'s heading, and so whether pressing
-    /// the heading has anything to fold.
-    pub fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        self.nav.listed_under(project)
-    }
-
     /// Whether any project's pane rows may be drawn, and so which of them
     /// is current matters to the list.
     pub(super) fn draws_pane_rows(&self) -> bool {
@@ -3396,6 +3390,7 @@ impl SidebarState {
             | SidebarAction::ResizeFinished
             | SidebarAction::SelectRows { .. }
             | SidebarAction::NavigateRow { .. }
+            | SidebarAction::OpenProjectPage(_)
             | SidebarAction::FocusProjectGrip(_)
             | SidebarAction::OpenFirstSearchResult
             | SidebarAction::FocusFirstSearchResult

@@ -205,6 +205,7 @@ mod pane_inspector;
 mod pane_retention;
 mod pane_startup;
 mod pr_checkout_ui;
+mod project_page;
 mod project_ui;
 #[cfg(any(test, feature = "development"))]
 mod projection_oracle;
@@ -648,6 +649,7 @@ pub struct Cagents {
     /// The bot whose latest chat is being looked for, to open it.
     bot_chat_sought: Option<uuid::Uuid>,
     bot_places: bot_place::State,
+    project_page: project_page::State,
     /// The [`account_ui::Accounts`] revision the Automations pane last took
     /// its account names from.
     automation_accounts: u64,
@@ -1881,6 +1883,7 @@ impl Application for Cagents {
             bot_inspector: bot_inspector::State::default(),
             bot_chat_sought: None,
             bot_places: bot_place::State::default(),
+            project_page: project_page::State::default(),
             automation_accounts: 0,
             form_models: 0,
             automation_reads_ahead: automation_ui::ReadsAhead::default(),
@@ -2196,6 +2199,7 @@ impl Application for Cagents {
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
             part!("project folders", self.folder_subscription()),
+            part!("project page", self.project_page.subscription()),
             part!("account", self.account_subscription()),
             part!("automation", self.automation_subscription()),
             part!("prompt answering", self.prompt_answering_subscription()),

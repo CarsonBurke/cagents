@@ -515,6 +515,9 @@ impl Cagents {
     /// Lists `card` among the panes Reopen closed pane brings back.
     fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
         self.put_away.note_closed(card.id);
+        if card.kind == CardKind::Settings {
+            self.note_closed_page(card.id);
+        }
         self.recently_closed.push((card, destination));
         if self.recently_closed.len() > 32 {
             self.recently_closed.remove(0);
@@ -1895,7 +1898,12 @@ impl Cagents {
                 match kind {
                     // The close dropped the list read for the pane asked for.
                     CardKind::Work => self.open_candidates(None),
-                    kind => self.open_utility_card(kind),
+                    kind => match self.project_page.project() {
+                        Some(project) if kind == CardKind::Settings => {
+                            self.open_project_page(project)
+                        }
+                        _ => self.open_utility_card(kind),
+                    },
                 }
             }
             _ => Task::none(),
