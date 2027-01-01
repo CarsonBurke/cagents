@@ -2216,6 +2216,7 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Message::WorkspaceSwitcherDue(since) => self.workspace_switcher_due(since),
             Message::WorkspaceSwitcherRested(since) => self.workspace_switcher_rested(since),
             Message::WorkspaceSwitcherScrolled {
                 since,

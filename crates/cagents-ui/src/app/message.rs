@@ -517,6 +517,8 @@ pub enum Message {
     /// The modifier holding the workspace switcher open since this instant
     /// was released.
     WorkspaceSwitcherReleased(Instant),
+    /// The hold that began then has gone on long enough for its panel.
+    WorkspaceSwitcherDue(Instant),
     /// The scrim around the workspace switcher held open since this instant
     /// was clicked.
     WorkspaceSwitcherDismissed(Instant),

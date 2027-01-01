@@ -1,8 +1,9 @@
 //! The workspace switcher: recently used workspaces, held open with the
 //! modifier of Alt+Tab, and a live look at the highlighted one.
 //!
-//! It is drawn on the frame after the shortcut. Stepping through it changes
-//! nothing but the switcher. The window behind it switches workspace once,
+//! The shortcut holds it at once, and its panel comes up [`SHOW_DELAY`]
+//! later, or on a second press: a tap back to the last workspace shows
+//! nothing. Stepping through it changes nothing but the switcher. The window behind it switches workspace once,
 //! when the modifier is released or Enter is pressed, so a step costs a
 //! redraw of the list rather than a rebuilt workspace. Only the rows in and
 //! near view are built, so a long history costs no more to draw than a short
@@ -20,6 +21,9 @@ use crate::{
 };
 use cosmic::Theme;
 
+/// How long the hold goes on before the panel shows, as in GNOME's switcher.
+/// The keys steer it meanwhile, and nothing about the window changes.
+pub(super) const SHOW_DELAY: Duration = Duration::from_millis(150);
 /// How long the selection rests on a workspace before its pane is brought up
 /// for the preview, so stepping quickly past rows, or tapping the shortcut
 /// to go back to the last workspace, brings none of them up.
@@ -292,14 +296,54 @@ impl Cagents {
         if first {
             let since = Instant::now();
             self.chrome_ui.workspace_preview_since = Some(since);
-            // The window draws it in full on its next frame, whether or not
-            // a surface follows: see `Cagents::switcher_in_window`.
-            crate::ui_trace::latency_to_next_frame("workspace switcher shown", since);
+            return Task::batch([
+                self.workspace_selection_moved(),
+                cosmic::task::future(async move {
+                    tokio::time::sleep(SHOW_DELAY).await;
+                    Message::WorkspaceSwitcherDue(since)
+                }),
+            ]);
         }
+        // A second press is a choice being made, which needs the list.
+        self.show_workspace_switcher();
         Task::batch([
             self.workspace_selection_moved(),
             self.reveal_workspace_selection(),
         ])
+    }
+
+    /// The wait of the hold that began at `since` is over.
+    pub(super) fn workspace_switcher_due(&mut self, since: Instant) -> Task<Message> {
+        // A release already seen, which is decided one message later, has
+        // ended the hold as far as the reader knows.
+        if self.chrome_ui.workspace_preview_since != Some(since)
+            || self.workspace_cycle_modifiers.is_empty()
+        {
+            return Task::none();
+        }
+        self.show_workspace_switcher_at_selection()
+    }
+
+    /// Brings the panel up, its list scrolled to the selection, when nothing
+    /// else is about to scroll it there.
+    fn show_workspace_switcher_at_selection(&mut self) -> Task<Message> {
+        if !self.show_workspace_switcher() {
+            return Task::none();
+        }
+        self.reveal_workspace_selection()
+    }
+
+    /// Brings up the held switcher's panel, and says whether it just did.
+    /// The window draws it in full on its next frame, whether or not a
+    /// surface follows: see `Cagents::switcher_in_window`.
+    fn show_workspace_switcher(&mut self) -> bool {
+        if !self.workspace_switcher_held() || self.workspace_switcher_shown() {
+            return false;
+        }
+        let now = Instant::now();
+        self.chrome_ui.workspace_switcher_shown = Some(now);
+        crate::ui_trace::latency_to_next_frame("workspace switcher shown", now);
+        true
     }
 
     pub(super) fn commit_workspace_preview(&mut self) -> Task<Message> {
@@ -339,6 +383,7 @@ impl Cagents {
         self.workspace_cycle_modifiers = keyboard::Modifiers::empty();
         let state = &mut self.chrome_ui;
         state.workspace_preview_since = None;
+        state.workspace_switcher_shown = None;
         state.workspace_switcher_scroll.reset();
         state.workspace_switcher_rows.clear();
         state.workspace_switcher_panes = Panes::default();
@@ -349,7 +394,7 @@ impl Cagents {
         state.workspace_preview.take()
     }
 
-    /// Keys while the switcher is open. It owns the keyboard: a key that
+    /// Keys while the switcher is held, shown or not. It owns the keyboard: a key that
     /// steers or dismisses it must not also reach the pane beneath, where
     /// Escape interrupts an agent and the arrows move through a review.
     pub(super) fn workspace_switcher_key(&mut self, event: &keyboard::Event) -> Task<Message> {
@@ -368,6 +413,8 @@ impl Cagents {
             return self.open_workspace_row(index);
         }
         match key {
+            // Held to step backwards, so the reader is choosing.
+            keyboard::Key::Named(Named::Shift) => self.show_workspace_switcher_at_selection(),
             keyboard::Key::Named(Named::Escape) => {
                 self.cancel_workspace_preview();
                 Task::none()
@@ -626,11 +673,31 @@ impl Cagents {
             && scroll + view - (top + ROW_HEIGHT) >= fade(content - scroll - view)
     }
 
-    /// Whether the switcher is held open, and so drawn.
-    #[cfg(target_os = "linux")]
-    pub(super) fn workspace_switcher_open(&self) -> bool {
+    /// Whether the switcher is held: the keys are its own, and releasing the
+    /// shortcut's modifier opens its selection.
+    pub(super) fn workspace_switcher_held(&self) -> bool {
         self.chrome_ui.workspace_preview_since.is_some()
             && self.workspace_switcher_selection().is_some()
+    }
+
+    /// Whether the held switcher's panel is up, over the window or on a
+    /// surface of its own, and so covers what is beneath and takes the
+    /// pointer.
+    pub(super) fn workspace_switcher_shown(&self) -> bool {
+        self.chrome_ui.workspace_switcher_shown.is_some() && self.workspace_switcher_held()
+    }
+
+    /// What the window holds in the switcher's place until its panel shows:
+    /// it draws nothing and takes no press or focus, and keeps the keys from
+    /// the pane that has it.
+    pub(super) fn unshown_workspace_switcher(&self) -> Option<Element<'_, Message>> {
+        (self.workspace_switcher_held() && !self.workspace_switcher_shown()).then(|| {
+            crate::interaction::keyboard_modal(
+                iced::widget::Space::new()
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+        })
     }
 
     /// Scrolls the list back to the selection, as a surface of its own
@@ -639,7 +706,7 @@ impl Cagents {
     /// row in view rather than trusting the offset alone.
     #[cfg(target_os = "linux")]
     pub(super) fn restore_workspace_switcher_scroll(&mut self) -> Task<Message> {
-        if !self.workspace_switcher_open() {
+        if !self.workspace_switcher_shown() {
             return Task::none();
         }
         self.reveal_workspace_selection()
@@ -676,6 +743,8 @@ impl Cagents {
     }
 
     pub(super) fn select_workspace_preview(&mut self, index: usize) -> Task<Message> {
+        // Home, End or a page step: a choice being made.
+        self.show_workspace_switcher();
         if !self.select_workspace_row(index) {
             return Task::none();
         }
@@ -734,10 +803,10 @@ impl Cagents {
     }
 
     /// Opens row `index` of the hold, as a click or its number does. Nothing
-    /// is opened if the row cannot be selected.
+    /// is opened if the row cannot be selected, and the list shows instead.
     pub(super) fn open_workspace_row(&mut self, index: usize) -> Task<Message> {
         if !self.select_workspace_row(index) {
-            return Task::none();
+            return self.show_workspace_switcher_at_selection();
         }
         self.commit_workspace_preview()
     }
@@ -789,7 +858,7 @@ impl Cagents {
             .map(|row| row.action.clone())
     }
 
-    /// The selection moved while the switcher shows: read the panes of the
+    /// The selection moved while the switcher is held: read the panes of the
     /// workspace now highlighted, and bring its focused pane up for the
     /// preview once the selection has rested there for [`PREVIEW_DWELL`].
     ///
@@ -1058,7 +1127,9 @@ impl Cagents {
                 let _ = runtime.set_visible(true);
             }
         }
-        if let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since) {
+        if self.workspace_switcher_shown()
+            && let (Some(_), Some(since)) = (wanted, self.chrome_ui.workspace_preview_since)
+        {
             crate::ui_trace::latency_to_next_frame("workspace switcher preview", since);
         }
         self.chrome_ui.workspace_switcher_preview = wanted;
@@ -1077,7 +1148,11 @@ impl Cagents {
         Task::batch([sweep, self.project_workspace(false)])
     }
 
+    /// The panel over its scrim, once it shows.
     pub(super) fn workspace_switcher(&self) -> Option<Element<'_, Message>> {
+        if !self.workspace_switcher_shown() {
+            return None;
+        }
         let selected = self.workspace_switcher_selection()?;
         let since = self.chrome_ui.workspace_preview_since?;
         let geometry = self.workspace_switcher_geometry();
