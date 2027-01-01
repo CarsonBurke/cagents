@@ -913,10 +913,12 @@ impl<'a> View<'a> {
                 widget::Space::new().width(space::S).height(tall).into(),
                 // Its button is pressed by a Space on it, which selects the row
                 // anywhere else in it.
-                widget::container(crate::interaction::space_presses(self.agent(&entry, halt)))
-                    .center_x(AGENT_WIDTH)
-                    .center_y(tall)
-                    .into(),
+                widget::container(crate::interaction::space_presses(
+                    self.agent(&entry, halt, calendar),
+                ))
+                .center_x(AGENT_WIDTH)
+                .center_y(tall)
+                .into(),
             ])
             .height(Length::Shrink),
         )
@@ -1377,19 +1379,16 @@ impl<'a> View<'a> {
         &self,
         entry: &Entry<'a>,
         halt: Option<(TerminalId, &'a Halt)>,
+        calendar: &Calendar,
     ) -> Element<'a, Action> {
         if let Some((chat, halt)) = halt {
-            let (state, more) = match halt {
-                Halt::OutOfUsage { goes_on: true, .. } => (AttentionState::UsageWait, None),
-                Halt::OutOfUsage { .. } => (AttentionState::Limited, None),
-                Halt::Stopped(fact) => (AttentionState::of_left(fact), fact.detail.as_deref()),
+            let state = match halt {
+                Halt::OutOfUsage { goes_on: true, .. } => AttentionState::UsageWait,
+                Halt::OutOfUsage { .. } => AttentionState::Limited,
+                Halt::Stopped(fact) => AttentionState::of_left(fact),
             };
             if let Some(icon) = state.glyph() {
-                let mut tip = RichTip::new("Open its chat").shortcut(CHAT_KEY);
-                if let Some(more) = more {
-                    tip = tip.note(more);
-                }
-                return icon_button(icon, tip)
+                return icon_button(icon, halt_tip(halt, calendar))
                     .compact()
                     .tone(state.look().tone.color())
                     .on_press_maybe(self.gated(Action::OpenChat(chat)))
@@ -1981,6 +1980,21 @@ fn halt_words(halt: &Halt, advice: bool, calendar: &Calendar) -> String {
     }
 }
 
+/// What the mark of an agent that can't go on says on hover. The words beside
+/// it fade in a narrow pane, so it says those too.
+fn halt_tip<'a>(halt: &'a Halt, calendar: &Calendar) -> RichTip<'a> {
+    let tip = RichTip::new("Open its chat")
+        .shortcut(CHAT_KEY)
+        .note(halt_words(halt, false, calendar));
+    match halt {
+        Halt::Stopped(crate::chat::unfinished::Fact {
+            detail: Some(detail),
+            ..
+        }) => tip.note(detail.as_str()),
+        _ => tip,
+    }
+}
+
 /// How much there is to read, in words: what the columns' figures show.
 fn size_words(size: &Size) -> Vec<String> {
     let lines = |count: u64, how: &str| {
@@ -2234,6 +2248,37 @@ mod tests {
         assert_eq!(
             halt_words(&limited, true, &calendar),
             "Out of usage until 17:00"
+        );
+    }
+
+    /// A narrow pane fades what the row says of the stop, so the mark says it.
+    #[test]
+    fn a_stopped_agents_mark_says_what_the_row_may_not_have_room_for() {
+        const NOW: u64 = 1_800_000_000_000;
+        let calendar = Calendar::at_unix_ms(NOW);
+        let cut_off = Halt::Stopped(crate::chat::unfinished::Fact {
+            kind: "cut off".into(),
+            words: "cut off".into(),
+            unfinished: true,
+            at_ms: Some(NOW - 5 * 60_000),
+            detail: Some("The computer restarted".into()),
+            restarted_at_ms: None,
+            pull_request: None,
+        });
+        let tip = halt_tip(&cut_off, &calendar);
+        assert_eq!(tip.title(), "Open its chat");
+        assert_eq!(
+            tip.notes().collect::<Vec<_>>(),
+            ["Cut off 5 min ago", "The computer restarted"]
+        );
+        let limited = Halt::OutOfUsage {
+            words: "Out of usage until 17:00".into(),
+            goes_on: true,
+        };
+        let tip = halt_tip(&limited, &calendar);
+        assert_eq!(
+            tip.notes().collect::<Vec<_>>(),
+            ["Out of usage until 17:00"]
         );
     }
 }
