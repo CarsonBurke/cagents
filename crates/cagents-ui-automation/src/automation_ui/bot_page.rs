@@ -594,7 +594,15 @@ impl State {
                         .into()
                 }),
         };
-        triggers_card("Triggers", triggers, controls, last)
+        let fold = |index: usize| {
+            let trigger = its.get(index).map(|(id, _)| *id).unwrap_or_default();
+            Fold {
+                open: self.commands_open.contains(&(selected.id, trigger)),
+                toggle: Action::ToggleTriggerCommand(trigger),
+                id: None,
+            }
+        };
+        triggers_card("Triggers", triggers, controls, fold, last)
     }
 
     /// What isn't among its settings: what it is for, what turning it on would

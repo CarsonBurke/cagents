@@ -25,7 +25,7 @@ use cosmic::{
 };
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::Arc,
 };
 use uuid::Uuid;
@@ -72,7 +72,7 @@ pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
 pub use trigger_form::TriggerEdit;
 use trigger_form::TriggerForm;
-pub use triggers::Glance;
+pub use triggers::{Fold, Glance, long_commands};
 use triggers::{KINDS, TriggerRow, trigger_rows, triggers_card};
 
 const PAGE: usize = 50;
@@ -305,6 +305,9 @@ pub enum Action {
     Precheck(bool),
     /// Shows all of the selected automation's instructions, or only their start.
     ToggleInstructions,
+    /// Shows all of the command of the selected automation's trigger, or only
+    /// its start.
+    ToggleTriggerCommand(TriggerId),
     /// Shows or hides the prompt the open run's agent was sent.
     ToggleRunPrompt,
     /// Has its runs follow this saved command, or the instructions written
@@ -2332,6 +2335,8 @@ pub struct State {
     /// The automation whose instructions are all shown. Any other opens with
     /// long ones cut short.
     instructions_open: Option<Uuid>,
+    /// The triggers whose long commands show whole, by their automation.
+    commands_open: HashSet<(Uuid, TriggerId)>,
     /// The trigger being written on an automation's page.
     trigger_form: Option<TriggerForm>,
     /// The computers whose prompts each paused bot answers, if not only its
@@ -6114,6 +6119,12 @@ impl State {
                 } else {
                     selected
                 };
+            }
+            Action::ToggleTriggerCommand(trigger) => {
+                let command = (self.selected.as_ref()?.id, trigger);
+                if !self.commands_open.remove(&command) {
+                    self.commands_open.insert(command);
+                }
             }
             Action::ToggleRunPrompt => {
                 let run = self.run.as_ref().map(|run| run.firing.id);

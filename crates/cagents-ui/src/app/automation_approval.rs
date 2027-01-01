@@ -23,6 +23,9 @@ pub(super) struct State {
     /// by request.
     replaced: HashMap<uuid::Uuid, crate::commands::Definition>,
     prompt: PromptReview,
+    /// The long trigger commands that show whole, by their place among those
+    /// of the request.
+    commands_open: HashSet<usize>,
     /// What agents call their models, as known when the review opened.
     models: crate::automation_ui::Models,
     /// The sessions open panes held when requests were last matched to
@@ -142,6 +145,12 @@ pub enum Action {
         revision: u64,
         generation: u64,
         approved: bool,
+    },
+    /// Shows all of a long trigger command, or only its start, by its place
+    /// among those of the request.
+    ToggleCommand {
+        generation: u64,
+        command: usize,
     },
     Finished {
         generation: u64,
@@ -1531,6 +1540,7 @@ impl Cagents {
                         if matches!(command.change, crate::commands::Change::Edit { .. })
                 );
                 self.automation_approval.proposal = Some(proposal);
+                self.automation_approval.commands_open.clear();
                 self.automation_approval.focus = 0;
                 self.automation_approval.error = None;
                 self.automation_approval.restore_keyboard_nav = Some(self.core.keyboard_nav());
@@ -1616,6 +1626,21 @@ impl Cagents {
                         result: Arc::new(result),
                     })
                 })
+            }
+            Action::ToggleCommand {
+                generation,
+                command,
+            } => {
+                let state = &mut self.automation_approval;
+                if generation != state.generation || state.proposal.is_none() {
+                    return Task::none();
+                }
+                if !state.commands_open.remove(&command) {
+                    state.commands_open.insert(command);
+                }
+                // The keyboard goes on from what was pressed.
+                state.focus = ANSWERS + command;
+                Task::none()
             }
             Action::Finished { generation, result } => {
                 let state = &mut self.automation_approval;
@@ -1726,8 +1751,9 @@ impl Cagents {
         use keyboard::key::Named;
         if matches!(key, Named::Tab | Named::ArrowLeft | Named::ArrowRight) {
             let backwards = *key == Named::ArrowLeft || (*key == Named::Tab && modifiers.shift());
+            let stops = ANSWERS + long_commands(proposal);
             self.automation_approval.focus =
-                (self.automation_approval.focus + if backwards { 2 } else { 1 }) % 3;
+                (self.automation_approval.focus + if backwards { stops - 1 } else { 1 }) % stops;
             return Some(approval_focus(
                 self.automation_approval.generation,
                 self.automation_approval.focus,
@@ -1745,18 +1771,25 @@ impl Cagents {
                 held_key::Surface::AutomationApproval(self.automation_approval.generation),
             )
         {
-            let action = if self.automation_approval.focus == 0 {
+            let focus = self.automation_approval.focus;
+            let generation = self.automation_approval.generation;
+            let action = if let Some(command) = focus.checked_sub(ANSWERS) {
+                Action::ToggleCommand {
+                    generation,
+                    command,
+                }
+            } else if focus == 0 {
                 Action::Dismiss {
                     id: proposal.id(),
                     revision: proposal.revision(),
-                    generation: self.automation_approval.generation,
+                    generation,
                 }
             } else {
                 Action::Decide {
                     id: proposal.id(),
                     revision: proposal.revision(),
-                    generation: self.automation_approval.generation,
-                    approved: self.automation_approval.focus == 2,
+                    generation,
+                    approved: focus == 2,
                 }
             };
             return Some(self.update_automation_approval(action));
@@ -1789,7 +1822,14 @@ impl Cagents {
                     asker,
                     review.allows.clone(),
                     Vec::new(),
-                    vec![review.view()],
+                    vec![review.view(|command| crate::automation_ui::Fold {
+                        open: state.commands_open.contains(&command),
+                        toggle: Message::AutomationApproval(Action::ToggleCommand {
+                            generation: state.generation,
+                            command,
+                        }),
+                        id: Some(approval_control_at(state.generation, ANSWERS + command)),
+                    })],
                     (
                         "Instructions",
                         notice_body(state.prompt.shown(&definition.prompt)),
@@ -1962,6 +2002,20 @@ impl Cagents {
 /// above what scrolls: a few lines in the smallest window.
 const PINNED_QUESTION: usize = 240;
 
+/// How many controls answer a request. The keyboard goes through them, and then
+/// through what shows all of each long trigger command.
+const ANSWERS: usize = 3;
+
+/// How many trigger commands of `proposal` are too long to show whole at first.
+fn long_commands(proposal: &Proposal) -> usize {
+    match proposal {
+        Proposal::Automation(automation) => {
+            crate::automation_ui::long_commands(&automation.definition)
+        }
+        Proposal::Command(_) => 0,
+    }
+}
+
 fn approval_control_id(generation: u64, role: &str) -> widget::Id {
     widget::Id::new(format!("automation-approval.{generation}.{role}"))
 }
@@ -1970,15 +2024,14 @@ fn approval_focus(generation: u64, index: usize) -> Task<Message> {
     iced::widget::operation::focus(approval_control_at(generation, index)).map(cosmic::Action::App)
 }
 
+/// The control the keyboard is at `index` in, as [`ANSWERS`] has them.
 fn approval_control_at(generation: u64, index: usize) -> widget::Id {
-    approval_control_id(
-        generation,
-        match index {
-            0 => "dismiss",
-            1 => "decline",
-            _ => "approve",
-        },
-    )
+    match index {
+        0 => approval_control_id(generation, "dismiss"),
+        1 => approval_control_id(generation, "decline"),
+        2 => approval_control_id(generation, "approve"),
+        command => approval_control_id(generation, &format!("command.{}", command - ANSWERS)),
+    }
 }
 
 #[cfg(test)]
@@ -2838,6 +2891,71 @@ pub(super) mod tests {
             mouse::Event::ButtonReleased(mouse::Button::Left),
         ));
         messages
+    }
+
+    /// A script an agent would have run is cut short, and all of it can be read
+    /// before the answer, by pointer and by keyboard.
+    #[test]
+    fn approval_shows_all_of_a_long_trigger_command_on_request() {
+        let (mut app, _) = reviewing();
+        let Proposal::Automation(automation) = app.automation_approval.proposal.as_mut().unwrap()
+        else {
+            panic!("reviewing() opens an automation proposal");
+        };
+        let command = |command: &str| When::ShellCommand {
+            command: command.into(),
+            interval_seconds: 60,
+            timeout_seconds: 5,
+        };
+        automation.definition.when = command("true");
+        automation.definition.bot.extra_triggers = vec![
+            command("one\ntwo\nthree\nfour"),
+            command("one\ntwo\nthree\nfour\nfive"),
+        ];
+        let generation = app.automation_approval.generation;
+        for place in [0, 1] {
+            for message in dialog_click(&app, Some(&format!("command.{place}"))) {
+                drop(app.update(message));
+            }
+            assert!(app.automation_approval.commands_open.contains(&place));
+            assert_eq!(app.automation_approval.focus, ANSWERS + place);
+        }
+        assert!(app.automation_approval_open() && !app.automation_approval.deciding);
+
+        let press = |app: &mut Cagents, named| {
+            drop(app.update(Message::KeyEvent {
+                event: key(named),
+                captured: false,
+            }));
+        };
+        app.automation_approval.focus = 2;
+        press(&mut app, keyboard::key::Named::Tab);
+        assert_eq!(
+            app.automation_approval_focus(),
+            Some(approval_control_id(generation, "command.0"))
+        );
+        press(&mut app, keyboard::key::Named::Enter);
+        assert_eq!(
+            app.automation_approval.commands_open,
+            HashSet::from([1]),
+            "Enter there answers nothing"
+        );
+        assert!(app.automation_approval_open() && !app.automation_approval.deciding);
+        press(&mut app, keyboard::key::Named::Tab);
+        press(&mut app, keyboard::key::Named::Tab);
+        assert_eq!(app.automation_approval.focus, 0, "and round again");
+        press(&mut app, keyboard::key::Named::ArrowLeft);
+        assert_eq!(app.automation_approval.focus, ANSWERS + 1);
+
+        // Another review starts with them cut short.
+        press(&mut app, keyboard::key::Named::Escape);
+        let proposal = app.automation_approval.available[0].clone();
+        drop(app.update(Message::AutomationApproval(Action::Open {
+            id: proposal.id(),
+            revision: proposal.revision(),
+        })));
+        assert!(app.automation_approval_open());
+        assert!(app.automation_approval.commands_open.is_empty());
     }
 
     /// At the minimum 900x600 window with 150% interface scale, a long

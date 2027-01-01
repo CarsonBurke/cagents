@@ -10,7 +10,7 @@ use super::{
     bot_page::{Fact, first_runs_fact, hides_text, kept_fact_row, permissions_fact},
     formatting::provider_index,
     page,
-    triggers::{TriggerRow, trigger_rows},
+    triggers::{Fold, TriggerRow, trigger_rows},
 };
 use crate::{
     agent_execution::{Surface, Target},
@@ -70,6 +70,9 @@ pub enum Message {
     /// The place of a bot, both by their order.
     Place(usize, usize),
     Instructions(usize),
+    /// Shows all of the command of a trigger, or only its start: the place of
+    /// the bot, and of the trigger in it.
+    Command(usize, usize),
     Import,
     /// How the request last asked for went.
     Saved(Uuid, Result<(), Unsaved>),
@@ -116,6 +119,8 @@ struct Bot {
     place: Option<usize>,
     said: Said,
     instructions_open: bool,
+    /// The triggers whose commands show whole, by their place.
+    commands_open: HashSet<usize>,
     failure: Option<String>,
     saved: bool,
     /// It was saved, though its answer was lost, and is no longer what this
@@ -171,6 +176,7 @@ impl ImportReview {
                 shared,
                 command,
                 instructions_open: false,
+                commands_open: HashSet::new(),
                 failure: None,
                 saved: false,
                 changed_since: false,
@@ -230,6 +236,13 @@ impl ImportReview {
             Message::Instructions(index) => {
                 if let Some(bot) = self.bots.get_mut(index) {
                     bot.instructions_open ^= true;
+                }
+            }
+            Message::Command(index, trigger) => {
+                if let Some(bot) = self.bots.get_mut(index)
+                    && !bot.commands_open.remove(&trigger)
+                {
+                    bot.commands_open.insert(trigger);
                 }
             }
             Message::Import => {
@@ -486,7 +499,14 @@ impl ImportReview {
         ];
         // What was added is a bot like any other now, with a page of its own.
         if !bot.saved {
-            rows.extend(bot.said.triggers.iter().map(TriggerRow::kept));
+            let triggers = bot.said.triggers.iter().enumerate();
+            rows.extend(triggers.map(|(at, trigger)| {
+                trigger.kept(Fold {
+                    open: bot.commands_open.contains(&at),
+                    toggle: Message::Command(index, at),
+                    id: None,
+                })
+            }));
             rows.extend(bot.said.facts.iter().map(kept_fact_row));
             if bot.shared.project.is_some() && !homeless {
                 let options: Vec<_> = self.places.iter().map(|it| it.label.clone()).collect();
