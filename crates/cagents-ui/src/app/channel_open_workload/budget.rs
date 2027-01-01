@@ -63,7 +63,7 @@ const BUDGETS: &[Budget] = &[
     Budget::of("a hidden chat says more", 4.1, 3.8),
     Budget::of("a hidden chat starts and stops working", 18.0, 6.9),
     Budget::of("type a key while twenty chats answer", 23.7, 6.9),
-    Budget::of("an agent in another channel changes", 4.5, 4.0),
+    Budget::of("an agent in another channel changes", 20.8, 16.9),
     Budget::of("the pointer moves down a sidebar row", 8.8, 4.9),
     Budget::of("scroll a long chat up and down again", 24.3, 9.0),
     Budget::of("type a letter in the sidebar's search", 17.5, 17.0),

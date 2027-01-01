@@ -4800,7 +4800,7 @@ fn retained_channel_view(
         query,
         offers,
     };
-    crate::retained_subtree::view_pure(props, build_retained_channel_row)
+    crate::retained_subtree::view_pure_nested(props, build_retained_channel_row)
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
