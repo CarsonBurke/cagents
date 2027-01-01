@@ -198,6 +198,7 @@ In the Muse shape, `usage [--json]`, `login` and `logout` answer like Muse's
 account commands. In the Antigravity shape, `--print /usage --output-format json`
 reports two model pools with five-hour and weekly quota windows.
 """
+import difflib
 import fcntl
 import json
 import os
@@ -567,9 +568,105 @@ def no_allowance(id):
                             "this login has no subscription allowance"}}})
 
 
+def varint(value):
+    if value < 128:
+        return bytes([value])
+    return bytes([(value & 127) | 128]) + varint(value >> 7)
+
+
+def field(number, value):
+    """A field of agy's protobuf messages: a count, text or a message."""
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    value = value.encode() if isinstance(value, str) else value
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
+def open_steps(conversation):
+    """The database agy keeps of a conversation, with a row for each step."""
+    root = require_fixture_home("Antigravity data", AGY_DATA)
+    path = root / "conversations" / f"{conversation}.db"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        require_fixture_write_target("Antigravity database", f"{path}{suffix}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
+               "step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, "
+               "metadata BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0)")
+    return db
+
+
+class Steps:
+    """Saves what a session's updates say as agy 1.6.6 saves its steps."""
+
+    def __init__(self, conversation):
+        self.db = open_steps(conversation)
+        self.said = None  # the kind of the text being streamed, and it
+        self.calls = {}
+
+    def add(self, update):
+        kind = update["sessionUpdate"]
+        if kind.endswith("_chunk"):
+            text = update["content"].get("text")
+            if text is not None:
+                if self.said and self.said[0] != kind:
+                    self.flush()
+                self.said = (kind, (self.said[1] if self.said else "") + text)
+        elif kind.startswith("tool_call"):
+            self.flush()
+            call = self.calls.setdefault(update["toolCallId"], {})
+            call.update(update)
+            if call.get("status") in ("completed", "failed"):
+                self.insert(132, 3 if call["status"] == "completed" else 7,
+                            self.call(self.calls.pop(update["toolCallId"])))
+
+    def flush(self):
+        if self.said is None:
+            return
+        (kind, text), self.said = self.said, None
+        if kind == "user_message_chunk":
+            self.insert(14, 3, field(19, field(3, field(1, text))))
+        else:
+            self.insert(15, 3, field(20, field(3 if kind == "agent_thought_chunk" else 1, text)))
+
+    def insert(self, kind, status, payload):
+        with self.db:
+            self.db.execute("INSERT INTO steps (step_type, status, step_payload) VALUES (?, ?, ?)",
+                            (kind, status, field(4, status) + payload))
+
+    @staticmethod
+    def call(call):
+        given, output = call.get("rawInput") or {}, call.get("rawOutput") or {}
+        diff = next((part for part in call.get("content") or [] if part.get("type") == "diff"), None)
+        if diff:
+            name, given = "edit_file", {"Path": diff["path"]}
+            lines = [line for line in difflib.ndiff((diff.get("oldText") or "").splitlines(),
+                                                    diff["newText"].splitlines()) if line[0] != "?"]
+            change = field(2, diff["path"]) + field(3, b"".join(
+                field(3, field(1, line[2:]) + field(2, {"+": 1, "-": 2}.get(line[0], 0)))
+                for line in lines))
+            if diff.get("oldText") is None:
+                change = field(1, 1) + change
+            result = field(6, field(2, change))
+        elif "CommandLine" in given:
+            name = "run_command"
+            result = (field(1, output.get("output") or "") +
+                      field(6, field(2, field(1, output.get("exit_code") or 0))))
+        else:
+            name, result = call.get("name") or call.get("title") or "tool", b""
+        asked = field(1, call["toolCallId"]) + field(2, name) + field(3, json.dumps(given))
+        return field(5, field(4, asked)) + field(140, field(2, result))
+
+    def close(self):
+        self.flush()
+        self.db.close()
+
+
 class Session:
     def __init__(self, id, cwd):
         self.id = id
+        self.steps = None
         self.cwd = cwd
         self.mode = PROFILE["default_mode"]
         self.model = PROFILE["default_model"]
@@ -619,6 +716,17 @@ class Session:
         if self.lock is not None:
             self.lock.close()
             self.lock = None
+        if self.steps is not None:
+            self.steps.close()
+            self.steps = None
+
+    def save_step(self, update):
+        """Saves it where agy does, which reads a conversation back from there."""
+        if not os.environ.get("FAKE_ACP_PRESENCE") or SHAPE != "agy":
+            return
+        if self.steps is None:
+            self.steps = Steps(self.id)
+        self.steps.add(update)
 
     def path(self):
         return Path(STATE) / "sessions" / (self.id + ".jsonl")
@@ -641,6 +749,7 @@ class Session:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
                 keep(saved)
+            self.save_step(update)
 
     def modes(self):
         modes = PROFILE["modes"]
@@ -1175,6 +1284,8 @@ class Agent:
                 session.update({"sessionUpdate": "current_mode_update",
                                 "currentModeId": session.mode}, record=False)
             time.sleep(float(os.environ.get("FAKE_ACP_CANCEL_SECONDS") or 0))
+        if session.steps is not None:
+            session.steps.flush()
         result = {"stopReason": stop}
         if PROFILE["prompt_usage"] is not None:
             result["usage"] = PROFILE["prompt_usage"]
@@ -1828,29 +1939,14 @@ class Agent:
 
     def record_subagent(self, session, child, call):
         """Write agy 1.5.22's child snapshot and generic invocation result."""
-        def varint(value):
-            if value < 128:
-                return bytes([value])
-            return bytes([(value & 127) | 128]) + varint(value >> 7)
-
-        def field(number, value):
-            return varint((number << 3) | 2) + varint(len(value)) + value
-
         root = require_fixture_home("Antigravity data", AGY_DATA)
         # Use a separate step each time the fixture runs in this session.
-        conversations = root / "conversations"
-        conversations.mkdir(parents=True, exist_ok=True)
         metadata = field(4, field(1, call.encode()) + field(2, b"invoke_subagent"))
         title = field(9, field(1, b"Started ")) + field(9, field(5, field(1, child.encode())))
         payload = field(5, metadata) + field(140, field(2, field(3, title)))
-        path = conversations / f"{session.id}.db"
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
-        db = sqlite3.connect(path)
+        db = open_steps(session.id)
         try:
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
-                           "step_type INTEGER, step_format INTEGER, step_payload BLOB)")
                 idx = db.execute(
                     "INSERT INTO steps (step_type, step_format, step_payload) VALUES (132, 0, ?)",
                     (payload,),
@@ -1868,17 +1964,9 @@ class Agent:
     def child_steps(self, child, steps):
         """Writes a child conversation's steps, each its type and status, as
         agy's database keeps them. agy reports none of this over ACP."""
-        root = require_fixture_home("Antigravity data", AGY_DATA)
-        path = root / "conversations" / f"{child}.db"
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
-        db = sqlite3.connect(path)
+        db = open_steps(child)
         try:
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
-                           "step_type INTEGER NOT NULL DEFAULT 0, "
-                           "status INTEGER NOT NULL DEFAULT 0, step_payload BLOB, "
-                           "step_format INTEGER NOT NULL DEFAULT 0)")
                 db.execute("DELETE FROM steps")
                 db.executemany("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)",
                                [(idx, kind, status) for idx, (kind, status) in enumerate(steps)])

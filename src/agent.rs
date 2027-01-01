@@ -807,6 +807,14 @@ impl Provider {
         self.adapter().keeps_history_by_session_id
     }
 
+    /// Whether what this provider saves of a conversation can be read, by its
+    /// session ID, without starting its agent. More than those that
+    /// [keep an automation run](Self::keeps_history_by_session_id) for
+    /// cagents do.
+    pub fn saves_readable_history(self) -> bool {
+        self.keeps_history_by_session_id() || self == Self::Antigravity
+    }
+
     /// The permission modes an agent of this provider may be started with.
     pub fn permission_modes(self) -> &'static [&'static str] {
         self.adapter().permission_modes
