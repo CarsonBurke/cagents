@@ -1269,9 +1269,10 @@ impl Dialog {
     fn question(&self) -> dialog_ui::Question {
         match self.kind() {
             SelectionRow::Worktree(..) => dialog_ui::Question::DeleteSelectedWorktrees,
-            SelectionRow::Project(_) | SelectionRow::Channel(_) | SelectionRow::Card(_) => {
-                dialog_ui::Question::DeleteSidebarSelection
-            }
+            SelectionRow::Project(_)
+            | SelectionRow::Channel(_)
+            | SelectionRow::Card(_)
+            | SelectionRow::Bot(_) => dialog_ui::Question::DeleteSidebarSelection,
         }
     }
 
@@ -1357,7 +1358,7 @@ impl Cagents {
             !leaving.contains(*row)
                 && match **row {
                     SelectionRow::Channel(id) => !self.channel_ui.is_deleting(id),
-                    SelectionRow::Card(_) => false,
+                    SelectionRow::Card(_) | SelectionRow::Bot(_) => false,
                     SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
                 }
         };
@@ -1446,7 +1447,8 @@ impl Cagents {
                 self.handle_channel_ui(channel_ui::Action::RequestDelete(id))
             }
             // A pane row only points at a pane; the sidebar never closes it.
-            SelectionRow::Card(_) => Task::none(),
+            // A bot is removed from its page, which its menu opens.
+            SelectionRow::Card(_) | SelectionRow::Bot(_) => Task::none(),
         }
     }
 
@@ -1522,6 +1524,7 @@ impl Cagents {
                 })
             }
             SelectionRow::Card(_) => Err("Panes cannot be closed from the sidebar.".into()),
+            SelectionRow::Bot(_) => Err("Bots are removed on their pages.".into()),
         }
     }
 
@@ -1766,7 +1769,7 @@ impl Cagents {
                             worktree_deletion::Cause::Chosen,
                         )
                     }),
-                SelectionRow::Card(_) => Task::none(),
+                SelectionRow::Card(_) | SelectionRow::Bot(_) => Task::none(),
                 SelectionRow::Project(project_id) => {
                     // The group's answer covers each member.
                     self.remove_project(project_id, false)
@@ -1777,7 +1780,7 @@ impl Cagents {
                 SelectionRow::Project(_) => {
                     self.project_ui.removing.contains_key(&target.directory)
                 }
-                SelectionRow::Worktree(..) | SelectionRow::Card(_) => false,
+                SelectionRow::Worktree(..) | SelectionRow::Card(_) | SelectionRow::Bot(_) => false,
             };
         }
         // A tick is a choice only once something it covers goes ahead.
@@ -1859,8 +1862,11 @@ impl Cagents {
                     None,
                 )
             }
-            // Worktrees say theirs from their reviews; panes are never selected.
-            SelectionRow::Worktree(..) | SelectionRow::Card(_) => (None, None),
+            // Worktrees say theirs from their reviews; panes and bots are never
+            // selected.
+            SelectionRow::Worktree(..) | SelectionRow::Card(_) | SelectionRow::Bot(_) => {
+                (None, None)
+            }
         }
     }
 

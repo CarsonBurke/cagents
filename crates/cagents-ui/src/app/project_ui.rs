@@ -2175,6 +2175,12 @@ impl Cagents {
                             SidebarAction::NewChannel { project_id },
                         ));
                     }
+                    ProjectCommand::NewBot => {
+                        self.project_ui.dialog = None;
+                        return cosmic::task::message(Message::Sidebar(SidebarAction::NewBot {
+                            project: Some(project_id),
+                        }));
+                    }
                     ProjectCommand::NewWorktree => {
                         self.project_ui.dialog = None;
                         return cosmic::task::message(Message::Sidebar(

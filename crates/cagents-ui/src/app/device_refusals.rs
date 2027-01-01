@@ -113,7 +113,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         // which answers for itself.
         A::ActivateRow(activation) | A::ActivatePaletteWorkspace(activation) => {
             match activation.row() {
-                SelectionRow::Channel(_) | SelectionRow::Card(_) => Reach::Window,
+                SelectionRow::Channel(_) | SelectionRow::Card(_) | SelectionRow::Bot(_) => {
+                    Reach::Window
+                }
                 _ if !activation.opens_workspace() => Reach::Window,
                 row => Reach::Row(row),
             }
@@ -122,7 +124,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         // which answers for itself.
         A::NavigateRow { .. } => Reach::Window,
         // Closing a pane is the pane's own, as its toolbar's close is.
-        A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
+        A::DeleteRow(SelectionRow::Card(_) | SelectionRow::Bot(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),
         A::DeleteSelectedRows => Reach::Selection,
         // The order is the primary's, so neither the moved row nor the one
@@ -264,6 +266,7 @@ impl Cagents {
             }
             SelectionRow::Channel(channel) => elsewhere(self.channel_device(channel)),
             SelectionRow::Card(card) => elsewhere(self.card_device(card)),
+            SelectionRow::Bot(_) => None,
         };
         match reach {
             Reach::Window => None,

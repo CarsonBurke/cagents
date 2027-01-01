@@ -81,7 +81,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::BotSearchChanged(_)
         | SidebarAction::OpenBot(_)
         | SidebarAction::TogglePinBot { .. }
-        | SidebarAction::NewBot
+        | SidebarAction::NewBot { .. }
         | SidebarAction::AddBuiltinBot(_)
         | SidebarAction::Bots(_)
         | SidebarAction::NextDecision
@@ -181,6 +181,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         } => match command {
             ProjectCommand::NewTerminal
             | ProjectCommand::NewChannel
+            | ProjectCommand::NewBot
             | ProjectCommand::CopyPath
             | ProjectCommand::CopyBranch
             | ProjectCommand::MoveUp

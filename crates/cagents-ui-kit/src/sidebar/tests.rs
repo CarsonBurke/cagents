@@ -288,6 +288,7 @@ fn compact_attention_keeps_failed_news_and_unread_count_beside_independent_live_
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            &[],
         ),
     );
     assert!(
@@ -1340,6 +1341,7 @@ fn compact_project_identity_and_waiting_badge_are_deterministic() {
             &state.nav,
             Some(state.project_attention(project.id)),
             None,
+            &[],
         ),
     );
     assert!(
@@ -1378,6 +1380,7 @@ fn compact_project_initials_paint_bright_inside_the_colored_chip() {
                 &NavigationListState::default(),
                 Some(AttentionSummary::default()),
                 None,
+                &[],
             );
             let mut tree = Tree::new(&element);
             let viewport = Rectangle::with_size(Size::new(COMPACT_WIDTH, WORKTREE_ROW_HEIGHT));
@@ -1551,6 +1554,7 @@ use cosmic::iced::{
 use uuid::Uuid;
 
 mod found_rows;
+mod project_bots;
 
 #[test]
 fn navigation_cache_invalidates_attention_query_and_disclosure_but_reuses_identical_views() {
@@ -2692,6 +2696,7 @@ fn drawn_rows(model: &SidebarModel, state: &SidebarState, compact: bool) -> Vec<
                 .iter()
                 .map(|card| SelectionRow::Card(card.id)),
         )
+        .chain(model.bots.iter().map(|bot| SelectionRow::Bot(bot.id)))
         .map(|row| (selection_row_focus_id(row), row))
         .collect();
     published(&mut project_list(model, state, compact, false))
@@ -10165,7 +10170,7 @@ fn an_unreadable_projects_checkout_states_no_old_changes_or_pull_request() {
         let nav = SidebarState::default().nav;
         accessible_names(
             &renderer,
-            compact_project_identity(entry, false, false, &nav, None, None),
+            compact_project_identity(entry, false, false, &nav, None, None, &[]),
         )
         .join("\n")
     };
@@ -24803,10 +24808,12 @@ fn a_history_row_reads_its_time_again_when_it_comes_due() {
 
 #[test]
 fn a_folded_project_names_what_it_holds() {
-    let of = |channels, others| folded_contents(channels, others, "worktree");
-    assert_eq!(of(0, 1), "1 worktree");
-    assert_eq!(of(3, 0), "3 channels");
-    assert_eq!(of(1, 2), "1 channel, 2 worktrees");
+    let of = |channels, others, bots| folded_contents(channels, others, "worktree", bots);
+    assert_eq!(of(0, 0, 0), "0 channels");
+    assert_eq!(of(0, 1, 0), "1 worktree");
+    assert_eq!(of(3, 0, 0), "3 channels");
+    assert_eq!(of(0, 0, 1), "1 bot");
+    assert_eq!(of(1, 2, 2), "1 channel, 2 worktrees, 2 bots");
 }
 
 #[test]
@@ -27348,6 +27355,9 @@ fn a_bots_menu_groups_what_its_row_offers() {
     );
     bot.pinned = true;
     assert_eq!(words(&bot)[4], "Unpin");
+    // Its row is under its project whether or not it is pinned.
+    bot.project = Some(project_id(1));
+    assert_eq!(words(&bot)[3..5], ["-", "Duplicate"]);
 }
 
 /// Presses and lets go of the mouse at bots' controls in Bot Mode, by name, with

@@ -351,6 +351,7 @@ impl Cagents {
                 .retain(|id, _| live_ids.contains(id));
         }
         let calendar = crate::ui_controls::Calendar::now();
+        let projects = self.bot_projects();
         let mut bots: Vec<_> = self
             .automation_ui
             .summaries()
@@ -369,6 +370,7 @@ impl Cagents {
                         && row.last_state != Some(crate::automations::FiringState::Waiting);
                 crate::sidebar::SidebarBot {
                     id: row.id,
+                    project: projects.get(&row.id).copied(),
                     revision: row.revision,
                     name: crate::hidden_text::shown_line(&row.name).into_owned(),
                     pinned: row.pinned,
@@ -389,7 +391,54 @@ impl Cagents {
             .collect();
         bots.sort_by_cached_key(|bot| (bot.name.to_lowercase(), bot.id));
         self.sidebar_model.bot_list = self.bot_list();
+        self.sidebar_state.set_project_bots(&bots);
         self.sidebar_model.set_bots(bots);
+        self.automation_ui
+            .set_listed_in_projects(projects.into_keys().collect());
+    }
+
+    /// Lists the bots under their projects again if that changes, as projects
+    /// come, go and are found elsewhere.
+    pub(super) fn follow_bot_projects(&mut self) {
+        if self.sidebar_model.bots.is_empty() {
+            return;
+        }
+        let projects = self.bot_projects();
+        if self
+            .sidebar_model
+            .bots
+            .iter()
+            .any(|bot| bot.project.as_ref() != projects.get(&bot.id))
+        {
+            self.sync_sidebar_bots();
+        }
+    }
+
+    /// The listed project each bot works in, for those that work in one. Bots
+    /// run on the primary, so another device's project has none.
+    fn bot_projects(&self) -> std::collections::HashMap<Uuid, ProjectId> {
+        let mut listed = None;
+        self.automation_ui
+            .summaries()
+            .iter()
+            .filter(|row| !row.project_agnostic && !row.answers_everywhere())
+            .filter_map(|row| {
+                let listed = listed.get_or_insert_with(|| {
+                    self.automation_projects()
+                        .map(|project| (project.repository.as_path(), project.id))
+                        .collect::<std::collections::HashMap<_, _>>()
+                });
+                // A daemon before this one names only the directory, which may
+                // be one of the project's other checkouts.
+                let place = row.repository.as_deref().unwrap_or(&row.directory);
+                let project = listed.get(place).copied().or_else(|| {
+                    self.project_holding(place)
+                        .map(|project| project.id)
+                        .filter(|project| !self.project_elsewhere(*project))
+                })?;
+                Some((row.id, project))
+            })
+            .collect()
     }
 
     /// Does what is chosen of the sidebar's list of bots.
@@ -708,9 +757,9 @@ impl Cagents {
     }
 
     /// Opens the Bots pane with a new draft preconfigured as a persistent,
-    /// pinned, project-agnostic bot. Preserves an existing unsaved draft if one
-    /// is already open.
-    pub(super) fn open_new_bot(&mut self) -> Task<Message> {
+    /// pinned bot that works in `project`, or in none. Preserves an existing
+    /// unsaved draft if one is already open.
+    pub(super) fn open_new_bot(&mut self, project: Option<ProjectId>) -> Task<Message> {
         self.automation_ui.leave_commands();
         if self.import_is_in_the_way() {
             return self.open_bots_page(BotPlace::Shared);
@@ -719,7 +768,10 @@ impl Cagents {
         self.refresh_automation_labels();
         self.refresh_automation_choices();
         if self.automation_ui.draft_close_blocker().is_none() {
-            self.automation_ui.start_new_bot_draft();
+            let repository = project
+                .and_then(|project| self.sidebar_model.project(project))
+                .map(|project| project.repository.as_path());
+            self.automation_ui.start_new_bot_draft(repository);
         }
         let focus = if !self.modal_is_open() {
             iced::widget::operation::focus(crate::automation_ui::draft_editor_focus_id())

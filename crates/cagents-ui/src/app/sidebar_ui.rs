@@ -90,6 +90,9 @@ impl Cagents {
     }
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
+        if let SelectionRow::Bot(id) = row {
+            return self.dispatch(Message::Sidebar(SidebarAction::OpenBot(id)));
+        }
         let activation = match Current::find(&self.sidebar_model, row) {
             Some(Current::Project(project)) => {
                 Activation::project_heading(project, self.sidebar_state.listed_under(project))
@@ -200,7 +203,7 @@ impl Cagents {
                 Some(current) => OpenRow::current(current),
                 None => return (false, Task::none()),
             },
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => {
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) | SelectionRow::Bot(_) => {
                 return (false, Task::none());
             }
         };
@@ -847,7 +850,7 @@ impl Cagents {
             SidebarAction::TogglePinBot { id, pinned } => {
                 self.handle_bot_inspector(bot_inspector::Action::TogglePin { id, pinned })
             }
-            SidebarAction::NewBot => self.open_new_bot(),
+            SidebarAction::NewBot { project } => self.open_new_bot(project),
             SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
             SidebarAction::Bots(action) => self.act_on_bots(action),
             SidebarAction::NextDecision => self.open_next_decision(),

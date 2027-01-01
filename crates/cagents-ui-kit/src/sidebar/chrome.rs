@@ -442,11 +442,14 @@ pub(super) struct FilteredProject<'a> {
     /// Pane rows: the Attention list's, or every open pane's while the
     /// project's checkouts are hidden.
     pub(super) cards: Vec<&'a SidebarCard>,
-    /// Precomputed search ranks parallel to `channels`, `worktrees`, and
-    /// `cards` when a search query is active; empty otherwise.
+    /// The project's bots whose rows are drawn.
+    pub(super) bots: Vec<&'a SidebarBot>,
+    /// Precomputed search ranks parallel to `channels`, `worktrees`, `cards`
+    /// and `bots` when a search query is active; empty otherwise.
     pub(super) channel_ranks: Vec<usize>,
     pub(super) worktree_ranks: Vec<usize>,
     pub(super) card_ranks: Vec<usize>,
+    pub(super) bot_ranks: Vec<usize>,
     pub(super) menus: ProjectMenus<'a>,
     pub(super) nav: &'a NavigationListState,
     pub(super) drawn_followed_card: Option<CardId>,
@@ -501,12 +504,14 @@ fn stable_partition_slice<T>(slice: &mut [T], mut keep: impl FnMut(&T) -> bool) 
     }
 }
 
-/// Merges pre-sorted `(item, rank)` runs for channels, worktrees, and cards in
-/// O(N), breaking ties in exact `channels -> worktrees -> cards` order.
+/// Merges pre-sorted `(item, rank)` runs for channels, worktrees, cards and
+/// bots in O(N), breaking ties in exact `channels -> worktrees -> cards -> bots`
+/// order, so a search for a project goes on to its work first.
 pub(super) fn merge_ranked_members<T>(
     channels: impl IntoIterator<Item = (T, usize)>,
     worktrees: impl IntoIterator<Item = (T, usize)>,
     cards: impl IntoIterator<Item = (T, usize)>,
+    bots: impl IntoIterator<Item = (T, usize)>,
     project: &SidebarProject,
     nav: &NavigationListState,
     row: impl Fn(&T) -> SelectionRow,
@@ -514,24 +519,30 @@ pub(super) fn merge_ranked_members<T>(
     let mut channels = channels.into_iter().peekable();
     let mut worktrees = worktrees.into_iter().peekable();
     let mut cards = cards.into_iter().peekable();
-    let mut merged =
-        Vec::with_capacity(channels.size_hint().0 + worktrees.size_hint().0 + cards.size_hint().0);
+    let mut bots = bots.into_iter().peekable();
+    let mut merged = Vec::with_capacity(
+        channels.size_hint().0 + worktrees.size_hint().0 + cards.size_hint().0 + bots.size_hint().0,
+    );
     loop {
-        let c = channels.peek().map(|(_, rank)| *rank);
-        let w = worktrees.peek().map(|(_, rank)| *rank);
-        let k = cards.peek().map(|(_, rank)| *rank);
-        match (c, w, k) {
-            (None, None, None) => break,
-            (Some(cr), wr, kr) if wr.is_none_or(|wr| cr <= wr) && kr.is_none_or(|kr| cr <= kr) => {
-                merged.push(channels.next().unwrap().0);
-            }
-            (_, Some(wr), kr) if kr.is_none_or(|kr| wr <= kr) => {
-                merged.push(worktrees.next().unwrap().0);
-            }
-            _ => {
-                merged.push(cards.next().unwrap().0);
-            }
-        }
+        // The first of the equally good runs is taken.
+        let next = [
+            channels.peek().map(|(_, rank)| *rank),
+            worktrees.peek().map(|(_, rank)| *rank),
+            cards.peek().map(|(_, rank)| *rank),
+            bots.peek().map(|(_, rank)| *rank),
+        ]
+        .into_iter()
+        .enumerate()
+        .filter_map(|(run, rank)| Some((rank?, run)))
+        .min();
+        let item = match next {
+            None => break,
+            Some((_, 0)) => channels.next(),
+            Some((_, 1)) => worktrees.next(),
+            Some((_, 2)) => cards.next(),
+            Some(_) => bots.next(),
+        };
+        merged.extend(item.map(|(item, _)| item));
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         stable_partition_grouped(&mut merged, project, row);
@@ -601,7 +612,7 @@ pub(super) fn navigation_item(
                 .or_else(|| project.folder_key().map(|key| key.canonical_path))
                 .map(NavigationItem::Worktree)
         }
-        SelectionRow::Project(_) => None,
+        SelectionRow::Project(_) | SelectionRow::Bot(_) => None,
     }
 }
 
@@ -662,6 +673,19 @@ pub(super) fn compact_rail_shows_channel(
                 || channel
                     .activity
                     .is_some_and(crate::agent::ActivityState::waits_on_user),
+        )
+}
+
+/// [`compact_rail_shows_channel`], for a bot under its project.
+pub(super) fn compact_rail_shows_bot(nav: &NavigationListState, bot: &SidebarBot) -> bool {
+    nav.filter == SidebarFilter::Attention
+        || compact_rail_searching(nav)
+        || bot.selected
+        || rail_holds(
+            nav,
+            SelectionRow::Bot(bot.id),
+            bots::bot_rail_badges(bot) != rail::Badges::default(),
+            bot.end == Some(crate::bot::End::WaitsForInput),
         )
 }
 
@@ -731,7 +755,17 @@ pub fn visible_selection_rows(
         compact,
     ) {
         rows.push(SelectionRow::Project(project.project.id));
-        if searching || !nav.collapsed_projects.contains(&project.project.id) {
+        // One that stands in for its contents has its bots' rows all the same,
+        // and nothing to fold.
+        if searching
+            || project.project.stand_in().is_some()
+            || !nav.collapsed_projects.contains(&project.project.id)
+        {
+            let bots = project
+                .bots
+                .iter()
+                .filter(|bot| !compact || compact_rail_shows_bot(nav, bot))
+                .map(|bot| SelectionRow::Bot(bot.id));
             if searching {
                 let merged = merge_ranked_members(
                     project
@@ -761,12 +795,14 @@ pub fn visible_selection_rows(
                         .iter()
                         .zip(&project.card_ranks)
                         .map(|(card, &rank)| (SelectionRow::Card(card.id), rank)),
+                    bots.zip(project.bot_ranks.iter().copied()),
                     project.project,
                     nav,
                     |row| *row,
                 );
                 rows.extend(merged);
             } else {
+                rows.extend(bots);
                 let first = rows.len();
                 rows.extend(
                     project
@@ -878,6 +914,8 @@ pub(super) fn filtered_projects<'a>(
                     break;
                 }
             }
+            let (bots, bot_ranks) =
+                filtered_bots(nav, project.id, prepared.as_ref(), project_matches);
             // A project that stands in for its contents (see
             // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
@@ -885,26 +923,35 @@ pub(super) fn filtered_projects<'a>(
             // rows from a read that has since failed cannot answer that. The
             // project itself survives every filter, because a project that
             // cannot be read is exactly something needing attention, and
-            // hiding it is the complaint this row exists to answer.
+            // hiding it is the complaint this row exists to answer. Its bots
+            // are the daemon's and known without it, as its requests are.
             if project.stand_in().is_some() {
-                let best_rank = project_rank.unwrap_or(usize::MAX).min(best_request_rank);
-                return (project_matches || offers_request || !project.operations.is_empty())
-                    .then_some((
-                        best_rank,
-                        FilteredProject {
-                            project,
-                            worktrees: Vec::new(),
-                            channels: Vec::new(),
-                            cards: Vec::new(),
-                            channel_ranks: Vec::new(),
-                            worktree_ranks: Vec::new(),
-                            card_ranks: Vec::new(),
-                            menus,
-                            nav,
-                            drawn_followed_card,
-                            name_edge: Default::default(),
-                        },
-                    ));
+                let best_rank = project_rank
+                    .unwrap_or(usize::MAX)
+                    .min(best_request_rank)
+                    .min(bot_ranks.first().copied().unwrap_or(usize::MAX));
+                return (project_matches
+                    || offers_request
+                    || !bots.is_empty()
+                    || !project.operations.is_empty())
+                .then_some((
+                    best_rank,
+                    FilteredProject {
+                        project,
+                        worktrees: Vec::new(),
+                        channels: Vec::new(),
+                        cards: Vec::new(),
+                        bots,
+                        channel_ranks: Vec::new(),
+                        worktree_ranks: Vec::new(),
+                        card_ranks: Vec::new(),
+                        bot_ranks,
+                        menus,
+                        nav,
+                        drawn_followed_card,
+                        name_edge: Default::default(),
+                    },
+                ));
             }
             let (channels, channel_ranks) = if let Some(prepared) = &prepared {
                 let mut pairs: Vec<(&'a SidebarChannel, usize)> =
@@ -993,12 +1040,14 @@ pub(super) fn filtered_projects<'a>(
                         || !worktrees.is_empty()
                         || !channels.is_empty()
                         || !cards.is_empty()
+                        || !bots.is_empty()
                 }
                 // One that cannot be read needs attention itself, whatever
                 // its rows do.
                 SidebarFilter::Attention => {
                     !channels.is_empty()
                         || !cards.is_empty()
+                        || !bots.is_empty()
                         || offers_request
                         || (project_matches && project.read_failure().is_some())
                 }
@@ -1008,7 +1057,8 @@ pub(super) fn filtered_projects<'a>(
                 .min(best_request_rank)
                 .min(channel_ranks.first().copied().unwrap_or(usize::MAX))
                 .min(worktree_ranks.first().copied().unwrap_or(usize::MAX))
-                .min(card_ranks.first().copied().unwrap_or(usize::MAX));
+                .min(card_ranks.first().copied().unwrap_or(usize::MAX))
+                .min(bot_ranks.first().copied().unwrap_or(usize::MAX));
             (visible || !project.operations.is_empty()).then_some((
                 best_rank,
                 FilteredProject {
@@ -1016,9 +1066,11 @@ pub(super) fn filtered_projects<'a>(
                     worktrees,
                     channels,
                     cards,
+                    bots,
                     channel_ranks,
                     worktree_ranks,
                     card_ranks,
+                    bot_ranks,
                     menus,
                     nav,
                     drawn_followed_card,
@@ -1031,6 +1083,34 @@ pub(super) fn filtered_projects<'a>(
         filtered.sort_by_key(|(rank, _)| *rank);
     }
     filtered.into_iter().map(|(_, project)| project).collect()
+}
+
+/// The bots of `project` whose rows are drawn, and while a search is active how
+/// well it finds each, best first. One found by what else its row tells ranks
+/// with those listed for their project.
+fn filtered_bots<'a>(
+    nav: &'a NavigationListState,
+    project: ProjectId,
+    prepared: Option<&crate::search_match::PreparedQuery>,
+    project_matches: bool,
+) -> (Vec<&'a SidebarBot>, Vec<usize>) {
+    let listed = nav
+        .project_bots(project)
+        .iter()
+        .filter(|bot| nav.filter == SidebarFilter::All || nav.lists_bot(bot));
+    let Some(prepared) = prepared else {
+        return (listed.collect(), Vec::new());
+    };
+    let query = crate::bot::Query::new(&nav.query);
+    let mut found: Vec<_> = listed
+        .filter_map(|bot| {
+            let rank = prepared.score(&fold(&bot.name));
+            (project_matches || rank.is_some() || bots::bot_matches(bot, &query))
+                .then_some((bot, rank.unwrap_or(usize::MAX)))
+        })
+        .collect();
+    found.sort_by_key(|(_, rank)| *rank);
+    found.into_iter().unzip()
 }
 
 /// Orders worktrees with precomputed search ranks in a single pass: search rank
@@ -1210,7 +1290,7 @@ pub(super) fn cards_in_display_order<'a>(
     cards
 }
 
-/// The channels of `project` and its open panes outside every channel, in the
+/// The bots and channels of `project` and its open panes outside every channel, in the
 /// order the list would show them with nothing folded, filtered or searched.
 /// A pane without a row of its own stands where its checkout's row does.
 pub fn rows_in_sidebar_order(project: &SidebarProject, state: &SidebarState) -> Vec<SelectionRow> {
@@ -1240,7 +1320,11 @@ pub fn rows_in_sidebar_order(project: &SidebarProject, state: &SidebarState) -> 
             .collect();
         rows.sort_by_key(|row| grouped.contains(row));
     }
-    rows
+    let bots = nav.project_bots(project.id);
+    bots.iter()
+        .map(|bot| SelectionRow::Bot(bot.id))
+        .chain(rows)
+        .collect()
 }
 
 /// Which rows the list showed, and where, when the pointer came over it.
@@ -1262,7 +1346,7 @@ pub(super) struct ListHold {
     pub(super) listed: BTreeSet<SelectionRow>,
     /// The Working section's rows, in order.
     pub(super) in_progress: crate::interaction::hover_hold::Held<SelectionRow>,
-    /// The channel and worktree rows the compact rail drew.
+    /// The rows under the projects that the compact rail drew.
     pub(super) rail: BTreeSet<SelectionRow>,
     /// Whether the list closed with its "Hide handled" control.
     pub(super) hide_read: bool,
@@ -1313,11 +1397,18 @@ impl ListHold {
                     .filter(|card| nav.lists_card(card))
                     .map(|card| SelectionRow::Card(card.id)),
             );
+            hold.listed.extend(
+                project
+                    .bots
+                    .iter()
+                    .filter(|bot| nav.lists_bot(bot))
+                    .map(|bot| SelectionRow::Bot(bot.id)),
+            );
         }
         hold
     }
 
-    /// The channel and worktree rows the compact rail draws now.
+    /// The channel, worktree and bot rows the compact rail draws now.
     pub(super) fn rail_rows<'a>(
         projects: &'a [SidebarProject],
         nav: &'a NavigationListState,
@@ -1338,6 +1429,13 @@ impl ListHold {
                     .map(move |worktree| SelectionRow::Worktree(project.id, worktree.id));
                 channels.chain(worktrees)
             })
+            .chain(
+                nav.project_bots
+                    .values()
+                    .flatten()
+                    .filter(move |bot| compact_rail_shows_bot(nav, bot))
+                    .map(|bot| SelectionRow::Bot(bot.id)),
+            )
     }
 }
 
@@ -1418,6 +1516,7 @@ pub fn pane_row_place(
     .find(|project| match row {
         SelectionRow::Card(card) => project.cards.iter().any(|row| row.id == card),
         SelectionRow::Channel(channel) => project.channels.iter().any(|row| row.id == channel),
+        SelectionRow::Bot(bot) => project.bots.iter().any(|row| row.id == bot),
         SelectionRow::Project(_) | SelectionRow::Worktree(..) => false,
     })
     .map(|project| PaneRowPlace::Project(project.project.id))

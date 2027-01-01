@@ -1146,6 +1146,19 @@ impl Cagents {
                 return Some(row);
             }
         }
+        // A bot's panes are behind its row, which is the project's if it works
+        // in one.
+        if let Some(id) = self.card_bot_place(card)
+            && let Some(project) = self
+                .sidebar_model
+                .bots
+                .iter()
+                .find(|bot| bot.id == id)
+                .and_then(|bot| bot.project)
+        {
+            self.sidebar_state.reveal_project(project);
+            return Some(sidebar::SelectionRow::Bot(id));
+        }
         let destination = self.active_workspace_destination()?;
         let (project, row) = self.sidebar_model.projects.iter().find_map(|project| {
             let row = match destination {

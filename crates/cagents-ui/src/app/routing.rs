@@ -604,7 +604,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenSettings
                     | SidebarAction::OpenBot(_)
                     | SidebarAction::TogglePinBot { .. }
-                    | SidebarAction::NewBot
+                    | SidebarAction::NewBot { .. }
                     | SidebarAction::AddBuiltinBot(_)
                     | SidebarAction::Bots(
                         sidebar::BotsAction::Do { .. }
