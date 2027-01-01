@@ -22,6 +22,16 @@ pub(super) struct State {
     pub(super) errors: HashMap<Uuid, String>,
 }
 
+impl State {
+    /// Takes `bot` as its page has it, unless it was changed here since. The
+    /// page doesn't read it again while a form is open there.
+    pub(super) fn shown_on_page(&mut self, bot: &Automation) {
+        if (self.cache.get(&bot.id)).is_none_or(|known| known.revision <= bot.revision) {
+            self.cache.insert(bot.id, bot.clone());
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Action {
     Load(Uuid),
@@ -354,7 +364,7 @@ impl Cagents {
         if let Some(selected) = self.automation_ui.selected_automation()
             && selected.id == id
         {
-            self.bot_inspector.cache.insert(id, selected.clone());
+            self.bot_inspector.shown_on_page(selected);
             return Task::none();
         }
         self.load_bot_inspector_task(id)
@@ -1821,6 +1831,32 @@ pub(super) mod tests {
         }));
         assert_eq!(app.automation_ui.in_flight_for_test(), None);
         assert!(app.automation_ui.draft_dirty());
+    }
+
+    /// The page doesn't read a bot again while its form is open, and what it
+    /// has of the bot says how that was before.
+    #[test]
+    fn a_switch_stays_as_it_was_turned_while_the_form_is_open() {
+        use crate::automation_ui::{Action as Pane, Field, test_support};
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut bot = test_support::automation();
+        bot.enabled = true;
+        let id = bot.id;
+        drop(app.open_automation(id));
+        let shown = test_support::shown_as(&app.automation_ui, bot.clone());
+        drop(app.update_automation_ui(shown));
+        drop(app.update_automation_ui(Pane::Edit));
+        assert!(app.automation_ui.has_draft());
+
+        bot.enabled = false;
+        bot.revision += 1;
+        drop(app.handle_bot_inspector(Action::MutationFinished {
+            id,
+            result: Arc::new(Ok(Some(bot))),
+        }));
+        drop(app.update_automation_ui(Pane::Field(Field::Name, "Triage".into())));
+        drop(app.ensure_bot_loaded(id));
+        assert!(!app.drawn_bot(id).unwrap().enabled);
     }
 
     /// Only the bot's own inspector says it otherwise.
