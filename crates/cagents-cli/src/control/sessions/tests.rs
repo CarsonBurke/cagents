@@ -1439,12 +1439,13 @@ fn a_listing_counts_what_runs_on_linked_devices() {
         device("nas", unreachable("timed out"), Vec::new(), 0),
         device("rack", RelayState::Connected, vec![shared], 2),
         device("studio", RelayState::Connecting, Vec::new(), 0),
+        device("tower", RelayState::NeedsUpdate, Vec::new(), 0),
     ];
-    let read = |attention: bool, counted: bool| {
-        let filter = SessionFilter {
-            provider: None,
-            attention,
-        };
+    let every = SessionFilter {
+        provider: None,
+        attention: false,
+    };
+    let read = |filter: SessionFilter, counted: bool| {
         let mut directory = Sessions {
             caller: None,
             scope: Scope::Project("/fixture/.git".into()),
@@ -1473,12 +1474,12 @@ fn a_listing_counts_what_runs_on_linked_devices() {
         (human, data)
     };
 
-    let (plain, data) = read(false, true);
+    let (plain, data) = read(every, true);
     assert!(!plain.contains("Port the parser"), "{plain}");
     assert!(
         plain.contains(
             "\n(+5 more chats and terminals on linked computers: lab 3, rack 2)\n\
-             (not counted, linked computers out of reach: attic, nas; still connecting: studio)\n"
+             (not counted, linked computers out of reach: attic, nas; still connecting: studio; on an older cagents: tower)\n"
         ),
         "{plain}"
     );
@@ -1494,10 +1495,15 @@ fn a_listing_counts_what_runs_on_linked_devices() {
             { "device": "nas", "state": "unreachable", "reason": "timed out" },
             { "device": "rack", "state": "listed", "left_out": 2 },
             { "device": "studio", "state": "connecting" },
+            { "device": "tower", "state": "needs_update" },
         ])
     );
 
-    let (waiting, _) = read(true, false);
+    let attention = SessionFilter {
+        attention: true,
+        ..every
+    };
+    let (waiting, _) = read(attention, false);
     assert!(waiting.contains("\nlab:1c0fba49"), "{waiting}");
     assert_eq!(waiting.matches("Port the parser").count(), 1, "{waiting}");
     assert!(
@@ -1505,10 +1511,15 @@ fn a_listing_counts_what_runs_on_linked_devices() {
         "{waiting}"
     );
 
-    let (counted, _) = read(true, true);
+    // Whose the rows a device had no room for are is unknown.
+    let codex = SessionFilter {
+        provider: Some(Provider::Codex),
+        ..every
+    };
+    let (counted, _) = read(codex, true);
     assert!(
         counted.contains(
-            "(+1 more needs attention on linked computers: lab 1)\n(2 more on rack not looked at)\n"
+            "(+3 more chats and terminals on linked computers: lab 3)\n(2 more on rack not looked at)\n"
         ),
         "{counted}"
     );

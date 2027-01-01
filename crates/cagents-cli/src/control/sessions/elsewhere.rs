@@ -24,10 +24,10 @@ pub(super) struct Elsewhere {
     counted: Option<Counted>,
 }
 
-/// What a listing that leaves out linked devices says runs there.
+/// How many chats and terminals run on each linked device, as a listing that
+/// leaves them out says.
 #[derive(Debug)]
 struct Counted {
-    filter: SessionFilter,
     on: BTreeMap<String, usize>,
 }
 
@@ -139,7 +139,7 @@ impl Elsewhere {
                 }
             }
         }
-        self.counted = Some(Counted { filter, on });
+        self.counted = Some(Counted { on });
     }
 
     /// Whether sessions on devices are counted rather than listed.
@@ -230,17 +230,11 @@ impl Elsewhere {
 impl Counted {
     fn lines(&self, devices: &[DeviceSessions]) -> Vec<String> {
         let total: usize = self.on.values().sum();
-        let what = match (self.filter.attention, total) {
-            (true, 1) => "needs attention",
-            (true, _) => "need attention",
-            (false, 1) => budget::CHATS_AND_TERMINALS[0],
-            (false, _) => budget::CHATS_AND_TERMINALS[1],
-        };
-        let count = (total > 0).then(|| {
+        let count = budget::more(total, budget::CHATS_AND_TERMINALS, "").map(|more| {
             let on = self.on.iter().map(|(name, count)| (name.clone(), *count));
             format!(
-                "+{total} more {what} on linked computers: {}",
-                budget::tally(on.collect(), "devices")
+                "{more} on linked computers: {}",
+                budget::tally(on.collect(), "computers")
             )
         });
         // Named by what they have in common, so that one line holds them.
@@ -259,7 +253,7 @@ impl Counted {
             named("still connecting", |state| {
                 matches!(state, RelayState::Connecting)
             }),
-            named("needs a newer cagents", |state| {
+            named("on an older cagents", |state| {
                 matches!(state, RelayState::NeedsUpdate)
             }),
         ]
