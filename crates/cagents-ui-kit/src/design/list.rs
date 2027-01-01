@@ -17,6 +17,10 @@
 //! A vertical scrollbar's rail lives inside the trailing gutter rather than
 //! being added to it, so the rows inside a scrollable span the same width as
 //! a field mounted outside it.
+//!
+//! The pane that holds a list keeps the gutter, once. A list, or a section of
+//! one, that kept its own would stand out of line as soon as it forgot to, or
+//! as its neighbour did.
 
 use super::{ROW_ICON_SIZE, SCROLLBAR_GUTTER, space};
 
@@ -36,6 +40,17 @@ pub const GAP: f32 = space::S;
 /// glyph puts its text here, and a caption or detail beneath it starts here
 /// too, whether or not the line itself has a glyph.
 pub const TEXT_INDENT: f32 = ICON + GAP;
+
+/// How far inside an icon button its glyph is drawn: the button is a target
+/// `control` square, and what the eye lines up is the `glyph`.
+pub const fn glyph_inset(control: f32, glyph: u16) -> f32 {
+    (control - glyph as f32) / 2.0
+}
+
+/// From a highlight edge to the first icon button of a bar above or below the
+/// list, and from its last one to the opposite edge, so that the glyphs rather
+/// than their targets stand on the lines the rows' icons and marks do.
+pub const BUTTON_INSET: f32 = INSET - glyph_inset(super::PRIMARY_CONTROL_SIZE, ROW_ICON_SIZE);
 
 /// The line box of a two-line row's second line, in the caption role.
 pub fn caption_line() -> f32 {
