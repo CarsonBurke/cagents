@@ -2,6 +2,7 @@
 //! every client says it: the desktop's pickers and the phone's.
 
 use crate::agent::Provider;
+use crate::agent::muse::SANDBOXED_ALLOW_ALL;
 use crate::agent_execution::permission::codex_launch;
 
 /// Which work still has a grant beyond the permissions selected for new work.
@@ -272,6 +273,7 @@ pub fn label(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
         (Provider::Muse, "bypassPermissions") => "Allow all",
+        (Provider::Muse, SANDBOXED_ALLOW_ALL) => "Allow all in sandbox",
         (Provider::OpenCode, "default") => "Build",
         (Provider::OpenCode, "plan") => "Plan",
         // Antigravity's own name for its bypass, `always-proceed`.
@@ -331,7 +333,7 @@ fn generic_label(mode: &str) -> &str {
 pub fn skips_approvals(mode: &str) -> bool {
     matches!(
         mode,
-        "bypassPermissions" | "yolo" | "never/danger-full-access"
+        "bypassPermissions" | SANDBOXED_ALLOW_ALL | "yolo" | "never/danger-full-access"
     )
 }
 
@@ -368,10 +370,19 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, crate::agent::muse::READ_ONLY) => {
             "Read files; refuse writes and shell commands without asking"
         }
-        (Provider::Muse, "manual") => "Ask for approval when no permission rule covers the action",
-        (Provider::Muse, "auto") => "Ask for approval only when the action requires it",
-        (Provider::Muse, "bypassPermissions") => "Run every action without asking for approval",
-        (Provider::Muse, "dontAsk") => "Refuse any action no permission rule covers",
+        (Provider::Muse, "manual") => {
+            "Stay in Muse's sandbox; ask when no permission rule covers an action"
+        }
+        (Provider::Muse, "auto") => "Stay in Muse's sandbox; ask only when an action needs more",
+        (Provider::Muse, "dontAsk") => {
+            "Stay in Muse's sandbox; refuse what no permission rule covers"
+        }
+        (Provider::Muse, SANDBOXED_ALLOW_ALL) => {
+            "Run every action without asking, inside Muse's sandbox"
+        }
+        (Provider::Muse, "bypassPermissions") => {
+            "Run every action without asking, with Muse's sandbox off"
+        }
         // OpenCode's modes.
         (Provider::OpenCode, "default") => {
             "Edit files and run commands; ask where your OpenCode permissions say to"
@@ -505,6 +516,28 @@ mod tests {
             assert_eq!(label(Provider::Muse, mode), muse);
             assert_eq!(label(Provider::Claude, mode), claude);
         }
+        // Each says whether Muse's sandbox is on.
+        for mode in Provider::Muse.permission_modes() {
+            let line = description(Provider::Muse, mode);
+            assert!(line.contains("Muse's sandbox"), "{line}");
+            assert_eq!(
+                line.contains("sandbox off"),
+                *mode == "bypassPermissions",
+                "{line}"
+            );
+        }
+        // The chat that Muse runs unasked inside its sandbox is told apart.
+        assert_eq!(
+            label(Provider::Muse, SANDBOXED_ALLOW_ALL),
+            "Allow all in sandbox"
+        );
+        assert!(never_asks(Provider::Muse, SANDBOXED_ALLOW_ALL));
+        assert!(!same_mode(
+            Provider::Muse,
+            SANDBOXED_ALLOW_ALL,
+            "bypassPermissions"
+        ));
+        assert!(!draft_modes(Provider::Muse).contains(&SANDBOXED_ALLOW_ALL.to_owned()));
         assert_eq!(
             label(Provider::Antigravity, "acceptEdits"),
             "Auto-accept edits"

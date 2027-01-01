@@ -438,6 +438,60 @@ pub const READ_ONLY_OPTIONS: [&str; 4] = [
     "--disable-shell",
 ];
 
+/// The permission mode of a chat that runs every action unasked while Muse's
+/// sandbox still confines it: Muse's own `never` without
+/// [`DISABLE_SANDBOX`], as its terminal starts. cagents shows a chat in it and
+/// keeps it there, but offers only `bypassPermissions`, which has no sandbox.
+pub const SANDBOXED_ALLOW_ALL: &str = "bypassPermissions/sandboxed";
+
+/// Starts Muse without its sandbox, for as long as the process runs.
+pub const DISABLE_SANDBOX: &str = "--disable-sandbox";
+
+/// Whether Muse's command line `arguments`, its terminal's or its ACP
+/// server's, turn its sandbox off. An option's value is never read as one.
+pub fn disables_sandbox(arguments: &[String]) -> bool {
+    let mut arguments = arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        match argument {
+            DISABLE_SANDBOX | "--yolo" => return true,
+            "--" => return false,
+            option if Provider::Muse.is_value_option(option) => {
+                arguments.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Takes what turns the sandbox off, or approves everything, out of a command
+/// line that is to start in another mode. `--yolo` also trusts the folder,
+/// which stays.
+pub fn restore_sandbox(arguments: &mut Vec<String>) {
+    let mut given = std::mem::take(arguments).into_iter();
+    let trusts = |kept: &[String]| kept.iter().any(|argument| argument == "--trust-workspace");
+    while let Some(argument) = given.next() {
+        match argument.as_str() {
+            DISABLE_SANDBOX | "--disable-approval" => {}
+            "--yolo" if trusts(arguments) || trusts(given.as_slice()) => {}
+            "--yolo" => arguments.push("--trust-workspace".into()),
+            "--" => {
+                arguments.push(argument);
+                arguments.extend(given);
+                return;
+            }
+            option => {
+                let value = Provider::Muse
+                    .is_value_option(option)
+                    .then(|| given.next())
+                    .flatten();
+                arguments.push(argument);
+                arguments.extend(value);
+            }
+        }
+    }
+}
+
 /// Muse's ACP mode identifiers paired with their cagents names.
 pub const SESSION_MODES: &[(&str, &str)] = &[
     ("promptUnmatched", "manual"),
@@ -895,5 +949,40 @@ mod tests {
             Some(PathBuf::from("/srv/xdg-data/muse"))
         );
         assert_eq!(data_root_in(&env(&[])), None);
+    }
+
+    #[test]
+    fn the_switches_that_turn_the_sandbox_off_are_read_and_taken_out_again() {
+        let strings = |arguments: &[&str]| -> Vec<String> {
+            arguments.iter().map(|&argument| argument.into()).collect()
+        };
+        for (arguments, off, restored) in [
+            (&[][..], false, &[][..]),
+            (&["--disable-sandbox"], true, &[]),
+            (
+                &["--model", "m", "--yolo", "-c", "k=v"],
+                true,
+                &["--model", "m", "--trust-workspace", "-c", "k=v"],
+            ),
+            (
+                &["--yolo", "--trust-workspace"],
+                true,
+                &["--trust-workspace"],
+            ),
+            (&["--disable-approval"], false, &[]),
+            // Another option's value, and a prompt, turn nothing off.
+            (
+                &["-c", "--disable-sandbox"],
+                false,
+                &["-c", "--disable-sandbox"],
+            ),
+            (&["--", "--yolo"], false, &["--", "--yolo"]),
+        ] {
+            let mut arguments = strings(arguments);
+            assert_eq!(disables_sandbox(&arguments), off, "{arguments:?}");
+            restore_sandbox(&mut arguments);
+            assert_eq!(arguments, restored);
+            assert!(!disables_sandbox(&arguments), "{arguments:?}");
+        }
     }
 }

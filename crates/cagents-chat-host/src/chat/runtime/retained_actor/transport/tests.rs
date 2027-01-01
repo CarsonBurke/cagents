@@ -686,6 +686,18 @@ fn what_an_earlier_helper_does_not_say_is_read_from_the_settings() {
     assert_eq!(untold_restrictions(&source, &resident), sandbox);
     choose(&account.join("settings.json"), false);
     assert_eq!(untold_restrictions(&source, &resident), []);
+    // One from before a helper said its process has no sandbox says nothing of
+    // that, which leaves the sandbox on, and a later one is understood.
+    resident.sandbox_lifted = None;
+    assert!(
+        !serde_json::to_string(&resident)
+            .unwrap()
+            .contains("sandbox_lifted")
+    );
+    resident.sandbox_lifted = Some(true);
+    let told = serde_json::to_string(&resident).unwrap();
+    assert!(told.contains(r#""sandbox_lifted":true"#));
+    resident.sandbox_lifted = None;
     // Nothing tells it of a provider that isn't Claude.
     source.launch.provider = Provider::Antigravity;
     let unread = [Restriction::UnreadableSettings];
@@ -5622,6 +5634,100 @@ fn a_helpers_reading_of_its_requests_reaches_the_daemon() {
     let empty_resident = RemoteActor::fixture().state().as_ref().clone();
     let empty_json = serde_json::to_value(&empty_resident).unwrap();
     assert!(empty_json.get("request_asked_at").is_none());
+}
+
+/// A Muse helper from before allowing everything turned the sandbox off calls
+/// that mode by the name that now means no sandbox. Every window and phone is
+/// told what it is instead, and choosing it reaches the helper under its name.
+#[test]
+fn a_transcript_of_an_older_muse_helper_says_that_its_sandbox_is_on() {
+    use crate::agent::muse::SANDBOXED_ALLOW_ALL;
+    use crate::terminal_ipc::ServerResponse;
+    let mut source = fixture_source();
+    source.launch.provider = crate::agent::Provider::Muse;
+    let (actor, helper) = scripted_helper::ScriptedHelper::start(
+        &source,
+        Err("the fixture has no account".into()),
+        Arc::new(|_| {}),
+    );
+    let bypass = chat::ANTIGRAVITY_BYPASS;
+    let shown = |own: bool| {
+        let pending = helper.hold_next_presentation();
+        let response = thread::scope(|scope| {
+            let reading = scope.spawn(|| {
+                if own {
+                    actor
+                        .own_window(&own_window(source.id, 256))
+                        .map(|(_, response)| response)
+                } else {
+                    actor.presentation_wire(source.id, None)
+                }
+            });
+            let mut snapshot = Snapshot {
+                generation: 7,
+                permission_mode: Some(bypass.into()),
+                next_permission_mode: Some("auto".into()),
+                ..Default::default()
+            };
+            snapshot.capabilities.permission_modes = vec!["auto".into(), bypass.into()];
+            pending
+                .recv_timeout(crate::test_timing::EVENTUALLY)
+                .unwrap()
+                .send(ServerResponse::ChatSnapshot {
+                    chat_id: source.id,
+                    snapshot: Some(snapshot),
+                })
+                .unwrap();
+            let Ok(response) = reading.join().unwrap() else {
+                panic!("the transcript was not read")
+            };
+            response.decode().unwrap()
+        });
+        let ServerResponse::ChatSnapshot {
+            snapshot: Some(shown),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        assert_eq!(shown.next_permission_mode.as_deref(), Some("auto"));
+        (
+            shown.permission_mode.unwrap(),
+            shown.capabilities.permission_modes,
+        )
+    };
+    let sandboxed = (
+        SANDBOXED_ALLOW_ALL.to_owned(),
+        vec!["auto".to_owned(), SANDBOXED_ALLOW_ALL.to_owned()],
+    );
+    assert_eq!(shown(false), sandboxed);
+    assert_eq!(shown(true), sandboxed);
+    let Ok(InputPayload::Command { command, .. }) = actor.input(
+        None,
+        Command::SetPermissionMode {
+            mode: SANDBOXED_ALLOW_ALL.into(),
+        },
+        false,
+        false,
+    ) else {
+        panic!("the choice goes as a command")
+    };
+    assert_eq!(
+        command,
+        Command::SetPermissionMode {
+            mode: bypass.into()
+        }
+    );
+
+    // One that says how its sandbox is means what it says.
+    helper.script.lock().unwrap().sandbox_lifted = Some(true);
+    actor.refresh_state().unwrap();
+    let lifted = (
+        bypass.to_owned(),
+        vec!["auto".to_owned(), bypass.to_owned()],
+    );
+    assert_eq!(shown(false), lifted);
+    assert_eq!(shown(true), lifted);
 }
 
 /// A helper that shows its provider's own ids has them replaced before anyone

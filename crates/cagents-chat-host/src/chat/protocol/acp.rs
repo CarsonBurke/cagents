@@ -32,6 +32,7 @@
 //! of theirs that reach its session; see [`subagents`].
 use super::{Adapter, HeldPrompt, MetadataWake, ProcessSpec, QueuedInput, Step};
 use crate::agent::background::Tasks;
+use crate::agent::muse::SANDBOXED_ALLOW_ALL;
 use crate::chat::activity::{ParentActivity, TurnBoundary};
 use crate::chat::failure::{permission, setting};
 use crate::chat::json_size::encoded_len;
@@ -450,12 +451,18 @@ fn prepare_startup(
         spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
     }
     let bypass = startup.bypass;
+    let muse_server = (launch.provider == crate::agent::Provider::Muse)
+        .then(|| muse::Server::of(launch, &prepared));
     let permission_arguments = if bypass {
-        vec![crate::agent::antigravity::BYPASS_SWITCH.to_owned()]
+        let switch = crate::agent::antigravity::BYPASS_SWITCH.to_owned();
+        spec.arguments.push(switch.clone());
+        vec![switch]
+    } else if let Some(server) = &muse_server {
+        // Its command line has them already.
+        server.permission_arguments()
     } else {
         Vec::new()
     };
-    spec.arguments.extend(permission_arguments.iter().cloned());
     // An agent's launcher or shell startup may print to stdout; such a line
     // is skipped unless it hides a protocol frame.
     spec.stdout_noise = Some(rpc::embedded_frame);
@@ -508,6 +515,7 @@ fn prepare_startup(
             chosen_mode,
             antigravity_launch: (launch.provider == crate::agent::Provider::Antigravity)
                 .then(|| launch.clone()),
+            muse_server,
             permission_arguments,
             startup: Some(prepared),
             settings: [selection, mode.map(Setting::Mode)]
@@ -854,6 +862,9 @@ struct Acp {
     /// The conversation's launch, kept to start Antigravity again with or
     /// without its bypass switch, which lasts as long as the process.
     antigravity_launch: Option<Launch>,
+    /// How a Muse conversation's server was started, with or without its
+    /// sandbox, which lasts as long as the process.
+    muse_server: Option<muse::Server>,
     /// What this process was prepared to start with, for [`Prepared`].
     startup: Option<Startup>,
     /// What this process's command line carries for its permission policy:
@@ -863,8 +874,8 @@ struct Acp {
     /// The mode, by its meaning, the reader chose last, so a saved receipt
     /// of it says it was their choice rather than the agent's own change.
     chosen_mode: Option<String>,
-    /// A chosen mode across the bypass boundary, which takes a new process:
-    /// it is started once the running one is idle.
+    /// A chosen mode that takes a new process, as into or out of the one that
+    /// approves everything: it is started once the running one is idle.
     restart_to: Option<String>,
     /// Whether this process was ever ready, and so took up the mode it was
     /// started for.
@@ -953,6 +964,7 @@ impl Acp {
             bypass: false,
             may_approve_files: false,
             antigravity_launch: None,
+            muse_server: None,
             startup: None,
             permission_arguments: Vec::new(),
             chosen_mode: None,
@@ -1196,6 +1208,17 @@ impl Acp {
                 meanings.push(meaning.to_owned());
             }
         }
+        // Listed only while the conversation is in it, so that what it is in
+        // has a name.
+        if let Some(own) = self.config.current_mode()
+            && self.shown_mode(own) == SANDBOXED_ALLOW_ALL
+        {
+            let at = meanings
+                .iter()
+                .position(|meaning| meaning == BYPASS)
+                .unwrap_or(meanings.len());
+            meanings.insert(at, SANDBOXED_ALLOW_ALL.to_owned());
+        }
         meanings
     }
 
@@ -1271,10 +1294,14 @@ impl Acp {
     /// What the reader is told while a mode change waits on the turn.
     fn restart_notice(&self) -> Option<String> {
         let mode = self.restart_to.as_deref()?;
+        // It asks from now on, and only the sandbox has to wait.
+        if self.muse_server.is_some() && mode != BYPASS {
+            return Some("Muse's sandbox turns back on when this turn ends".to_owned());
+        }
         Some(format!(
             "{} switches to {} when this turn ends",
             self.profile.label,
-            restart_mode_label(mode)
+            chat::permission_mode::label(self.profile.provider, mode)
         ))
     }
 
@@ -1282,6 +1309,64 @@ impl Acp {
     /// it what this one holds that outlives its process: the queue, the
     /// conversation's name, usage and item numbering.
     fn restarted(&mut self, target: &str) -> Result<super::ProviderRestart, String> {
+        let label = self.profile.label;
+        let mut fresh = if let Some(server) = &self.muse_server {
+            let session = self
+                .session
+                .clone()
+                .ok_or_else(|| format!("{label} has not named this conversation yet."))?;
+            let (launch, mut startup) = server.restart(session, target)?;
+            startup.settings.model = self.config.current_model().map(str::to_owned);
+            startup.settings.reasoning = self.config.current_reasoning().map(str::to_owned);
+            prepare_startup(self.profile, &launch, startup, None)?.1
+        } else {
+            self.restarted_antigravity(target)?
+        };
+        fresh.resumed_in_place = true;
+        fresh.chosen_mode = Some(target.to_owned());
+        fresh.title = self.title.clone();
+        fresh.picked_name = self.picked_name.clone();
+        fresh.usage = self.usage.clone();
+        fresh.next_item = self.next_item;
+        fresh.first_prompt_started = self.first_prompt_started;
+        fresh.commands = self.commands.clone();
+        self.queue.copy_identity_and_hold_to(&mut fresh.queue);
+        let mut initial = fresh.initialize()?;
+        // Nothing fallible follows: what moves cannot be lost to a failure.
+        fresh.segment_ids = std::mem::take(&mut self.segment_ids);
+        self.queue.move_queued_to(&mut fresh.queue);
+        // The process starts over; the queue it takes on does not.
+        initial
+            .events
+            .retain(|event| !matches!(event, Event::QueueChanged(_) | Event::Status { .. }));
+        initial.events.splice(
+            0..0,
+            [
+                Event::Ready(false),
+                fresh.activity.status(format!(
+                    "Restarting {label} in {}",
+                    chat::permission_mode::label(self.profile.provider, target)
+                )),
+            ],
+        );
+        // The subagents the process left at work end with it.
+        initial.events.extend(self.subagents.settle(
+            Kind::Cancelled,
+            self.session.as_deref(),
+            true,
+        ));
+        fresh.queue_changed(&mut initial);
+        Ok(super::ProviderRestart {
+            remove: self.permission_arguments.clone(),
+            add: fresh.permission_arguments.clone(),
+            adapter: Box::new(fresh),
+            initial,
+        })
+    }
+
+    /// The adapter for a new Antigravity process in the mode `target`, with its
+    /// settings in place.
+    fn restarted_antigravity(&self, target: &str) -> Result<Acp, String> {
         let label = self.profile.label;
         let mut launch = self
             .antigravity_launch
@@ -1322,48 +1407,10 @@ impl Acp {
         // fail.
         fresh.place_permission_settings()?;
         fresh.antigravity_startup_policy = Some(fresh.permission_policy(target.to_owned()));
-        fresh.resumed_in_place = true;
         fresh.may_approve_files = self.may_approve_files;
-        fresh.chosen_mode = Some(target.to_owned());
-        fresh.title = self.title.clone();
-        fresh.usage = self.usage.clone();
-        fresh.next_item = self.next_item;
-        fresh.first_prompt_started = self.first_prompt_started;
         fresh.last_saved_antigravity_mode = self.last_saved_antigravity_mode.clone();
         fresh.last_saved_chosen = self.last_saved_chosen;
-        fresh.commands = self.commands.clone();
-        self.queue.copy_identity_and_hold_to(&mut fresh.queue);
-        let mut initial = fresh.initialize()?;
-        // Nothing fallible follows: what moves cannot be lost to a failure.
-        fresh.segment_ids = std::mem::take(&mut self.segment_ids);
-        self.queue.move_queued_to(&mut fresh.queue);
-        // The process starts over; the queue it takes on does not.
-        initial
-            .events
-            .retain(|event| !matches!(event, Event::QueueChanged(_) | Event::Status { .. }));
-        initial.events.splice(
-            0..0,
-            [
-                Event::Ready(false),
-                fresh.activity.status(format!(
-                    "Restarting {label} in {}",
-                    restart_mode_label(target)
-                )),
-            ],
-        );
-        // The subagents the process left at work end with it.
-        initial.events.extend(self.subagents.settle(
-            Kind::Cancelled,
-            self.session.as_deref(),
-            true,
-        ));
-        fresh.queue_changed(&mut initial);
-        Ok(super::ProviderRestart {
-            remove: self.permission_arguments.clone(),
-            add: fresh.permission_arguments.clone(),
-            adapter: Box::new(fresh),
-            initial,
-        })
+        Ok(fresh)
     }
 
     /// Gives a conversation started with the bypass switch a copy of its
@@ -1436,13 +1483,23 @@ impl Acp {
     }
 
     /// What the reader is told the agent's mode `own` means: that nothing
-    /// asks, where the agent was started to approve everything.
+    /// asks, where the agent was started to approve everything, and that
+    /// Muse's sandbox still confines one that asks nothing.
     fn shown_mode(&self, own: &str) -> String {
         if self.bypass {
-            BYPASS.to_owned()
-        } else {
-            self.profile.mode_meaning(own).to_owned()
+            return BYPASS.to_owned();
         }
+        let meaning = self.profile.mode_meaning(own);
+        let sandboxed = self
+            .muse_server
+            .as_ref()
+            .is_some_and(|server| !server.sandbox_off);
+        if sandboxed && meaning == BYPASS {
+            SANDBOXED_ALLOW_ALL
+        } else {
+            meaning
+        }
+        .to_owned()
     }
 
     /// Whether a saved receipt of `mode` counts as the reader's choice, which
@@ -2845,18 +2902,6 @@ fn tool_item(id: String, content: ItemContent) -> Item {
         role: Role::Assistant,
         content,
         at: None,
-    }
-}
-
-/// What the reader calls Antigravity's mode `meaning`, as its picker says.
-fn restart_mode_label(meaning: &str) -> &str {
-    match meaning {
-        BYPASS => "Always proceed",
-        "default" => "Ask before edits",
-        "acceptEdits" => "Auto-accept edits",
-        "auto" => "Auto",
-        "plan" => "Plan",
-        other => other,
     }
 }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::muse::{READ_ONLY, SANDBOXED_ALLOW_ALL};
 
 fn recipe(arguments: &[&str]) -> LaunchRecipe {
     LaunchRecipe {
@@ -490,6 +491,108 @@ fn choosing_muses_default_pins_it_in_the_launch_recipe() {
     );
 }
 
+/// Muse's sandbox goes with the mode that allows everything, and stays off in
+/// another only where the launch itself turned it off there.
+#[test]
+fn muses_sandbox_follows_the_mode_its_launch_is_given() {
+    let muse = |arguments: &[&str]| {
+        let mut launch = recipe(arguments);
+        launch.program = "muse".into();
+        launch
+    };
+    let full = "bypassPermissions";
+    for (arguments, mode) in [
+        (&[][..], "auto"),
+        (&["--approval-mode", "never"], SANDBOXED_ALLOW_ALL),
+        (&["--disable-approval"], SANDBOXED_ALLOW_ALL),
+        (&["--approval-mode", "never", "--disable-sandbox"], full),
+        (&["--yolo"], full),
+        (&["--approval-mode", full], full),
+        (&["--approval-mode", "allowAll"], full),
+        (&["--yolo", "--approval-mode", "on-request"], "auto"),
+        (&["--disable-sandbox"], "auto"),
+        (&["--approval-mode", READ_ONLY], READ_ONLY),
+    ] {
+        let launch = muse(arguments);
+        assert_eq!(
+            acp_permission_mode(&launch, Provider::Muse).as_deref(),
+            Some(mode),
+            "{arguments:?}"
+        );
+    }
+
+    for (arguments, mode, native, terminal) in [
+        (
+            &["--approval-mode", "on-request"][..],
+            full,
+            &["--approval-mode", full][..],
+            &["--approval-mode", "never", "--disable-sandbox"][..],
+        ),
+        // Muse refuses the switch given twice.
+        (
+            &["--disable-sandbox", "--approval-mode", "never"],
+            full,
+            &["--disable-sandbox", "--approval-mode", full],
+            &["--disable-sandbox", "--approval-mode", "never"],
+        ),
+        (
+            &["--approval-mode", "never", "--disable-sandbox"],
+            "auto",
+            &["--approval-mode", "on-request"],
+            &["--approval-mode", "on-request"],
+        ),
+        (
+            &["--yolo"],
+            "manual",
+            &["--trust-workspace", "--approval-mode", "untrusted"],
+            &["--trust-workspace", "--approval-mode", "untrusted"],
+        ),
+        (
+            &["--approval-mode", "never", "--disable-sandbox"],
+            SANDBOXED_ALLOW_ALL,
+            &["--approval-mode", "never"],
+            &["--approval-mode", "never"],
+        ),
+        (
+            &["--disable-sandbox", "--approval-mode", "on-request"],
+            "manual",
+            &["--disable-sandbox", "--approval-mode", "untrusted"],
+            &["--disable-sandbox", "--approval-mode", "untrusted"],
+        ),
+    ] {
+        let mut launch = muse(arguments);
+        assert!(apply_native_permission_mode(
+            &mut launch,
+            Provider::Muse,
+            mode
+        ));
+        assert_eq!(launch.arguments, native, "{arguments:?} to {mode}");
+        assert_eq!(
+            acp_permission_mode(&launch, Provider::Muse).as_deref(),
+            Some(mode)
+        );
+        let mut launch = muse(arguments);
+        apply_terminal_permission_mode(&mut launch, Provider::Muse, Some(mode)).unwrap();
+        assert_eq!(launch.arguments, terminal, "{arguments:?} to {mode}");
+    }
+    // One whose mode nobody confirmed keeps what its launch says.
+    for (arguments, kept) in [
+        (
+            &["--approval-mode", "never"][..],
+            &["--approval-mode", "never"][..],
+        ),
+        (
+            &["--approval-mode", full],
+            &["--approval-mode", "never", "--disable-sandbox"],
+        ),
+        (&["--yolo"], &["--yolo"]),
+    ] {
+        let mut launch = muse(arguments);
+        apply_terminal_permission_mode(&mut launch, Provider::Muse, None).unwrap();
+        assert_eq!(launch.arguments, kept);
+    }
+}
+
 #[test]
 fn muse_terminal_handoff_requires_a_representable_approval_mode() {
     let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
@@ -528,9 +631,10 @@ fn muse_terminal_handoff_requires_a_representable_approval_mode() {
     assert!(!launch.resumes_in_terminal(&launch.terminal_recipe().unwrap()));
 
     for (mode, approval) in [
-        ("manual", "untrusted"),
-        ("auto", "on-request"),
-        ("bypassPermissions", "never"),
+        ("manual", &["untrusted"][..]),
+        ("auto", &["on-request"]),
+        (SANDBOXED_ALLOW_ALL, &["never"]),
+        ("bypassPermissions", &["never", "--disable-sandbox"]),
     ] {
         let terminal = launch
             .terminal_recipe_with_permission_mode(Some(mode))
@@ -539,17 +643,45 @@ fn muse_terminal_handoff_requires_a_representable_approval_mode() {
         assert_eq!(
             terminal.arguments,
             [
-                "resume",
-                id,
-                "--disable-write",
-                "--model",
-                "m",
-                "--approval-mode",
+                &[
+                    "resume",
+                    id,
+                    "--disable-write",
+                    "--model",
+                    "m",
+                    "--approval-mode",
+                ][..],
                 approval
             ]
+            .concat()
         );
         assert!(launch.resumes_in_terminal(&terminal));
     }
+    // Older daemons left the sandbox as the launch had it in every mode.
+    let mut open = launch.clone();
+    open.recipe.arguments = ["--approval-mode=never", "--disable-sandbox"]
+        .map(str::to_owned)
+        .into();
+    let mut issued_by_older_daemon = open.terminal_recipe().unwrap();
+    issued_by_older_daemon.arguments = [
+        "resume",
+        id,
+        "--disable-sandbox",
+        "--approval-mode",
+        "untrusted",
+    ]
+    .map(str::to_owned)
+    .into();
+    assert!(open.resumes_in_terminal(&issued_by_older_daemon));
+    // One the launch kept in the sandbox never hands off to one without, but
+    // as the mode that has none.
+    assert!(!launch.resumes_in_terminal(&{
+        let mut escaped = launch
+            .terminal_recipe_with_permission_mode(Some("manual"))
+            .unwrap();
+        escaped.arguments.push("--disable-sandbox".into());
+        escaped
+    }));
     let mut issued_by_older_daemon = launch.terminal_recipe().unwrap();
     issued_by_older_daemon.arguments = ["resume", id, "--disable-write", "--model", "m"]
         .map(str::to_owned)

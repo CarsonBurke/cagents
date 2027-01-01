@@ -8,7 +8,7 @@
 //! for an agent caller; a session whose own mode it cannot confirm or rank
 //! counts as [`Tier::Ask`]. A person's own connection has no ceiling.
 
-use crate::agent::{Provider, claude::READ_ONLY};
+use crate::agent::{Provider, claude::READ_ONLY, muse::SANDBOXED_ALLOW_ALL};
 
 #[cfg(feature = "host")]
 mod claude_live;
@@ -155,6 +155,9 @@ enum Claude {
     Default,
     AcceptEdits,
     Auto,
+    /// Muse's [`SANDBOXED_ALLOW_ALL`](crate::agent::muse::SANDBOXED_ALLOW_ALL):
+    /// as `bypassPermissions`, but never outside Muse's sandbox.
+    SandboxedBypass,
     BypassPermissions,
 }
 
@@ -261,6 +264,7 @@ impl Claude {
             "default" | "manual" => Self::Default,
             "acceptEdits" => Self::AcceptEdits,
             "auto" => Self::Auto,
+            SANDBOXED_ALLOW_ALL => Self::SandboxedBypass,
             "bypassPermissions" => Self::BypassPermissions,
             _ => return None,
         })
@@ -274,6 +278,7 @@ impl Claude {
             Self::Default => "default",
             Self::AcceptEdits => "acceptEdits",
             Self::Auto => "auto",
+            Self::SandboxedBypass => SANDBOXED_ALLOW_ALL,
             Self::BypassPermissions => "bypassPermissions",
         }
     }
@@ -326,6 +331,9 @@ impl Mode {
             // server switches (`--disable-write --disable-shell`).
             Provider::Muse if value == crate::agent::muse::READ_ONLY => {
                 Some(Self::Acp(Claude::ReadOnly, crate::agent::muse::READ_ONLY))
+            }
+            Provider::Muse if value == SANDBOXED_ALLOW_ALL => {
+                Some(Self::Acp(Claude::SandboxedBypass, SANDBOXED_ALLOW_ALL))
             }
             // A terminal alias, such as Muse's `untrusted`, names its meaning.
             provider if provider.is_acp() => {
@@ -391,7 +399,7 @@ impl Mode {
             // These deny what they would otherwise ask about.
             Self::Codex(Approval::Never, _)
             | Self::Claude(Claude::ReadOnly | Claude::DontAsk)
-            | Self::Acp(Claude::ReadOnly | Claude::DontAsk, _) => false,
+            | Self::Acp(Claude::ReadOnly | Claude::DontAsk | Claude::SandboxedBypass, _) => false,
             mode => mode.tier() < Tier::Full,
         }
     }
@@ -417,6 +425,8 @@ impl Mode {
             Self::Claude(Claude::AcceptEdits) => Tier::AutoEdit,
             // Irreversible actions still stop in `auto`.
             Self::Claude(Claude::Auto) => Tier::AutoRun,
+            // As Codex's `never` in its workspace sandbox.
+            Self::Claude(Claude::SandboxedBypass) => Tier::AutoEdit,
             Self::Claude(Claude::BypassPermissions) => Tier::Full,
             // A read-only sandbox writes nothing, whoever would be asked.
             Self::Codex(_, Sandbox::ReadOnly) => Tier::ReadOnly,
@@ -659,6 +669,16 @@ pub enum Restriction {
     PermissionRules,
     /// Settings cagents couldn't read, which may do any of these.
     UnreadableSettings,
+}
+
+/// What a conversation's running process was started to keep to beyond the
+/// mode its provider reports.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Confinement {
+    pub restrictions: Vec<Restriction>,
+    /// Whether the process says it started without the sandbox its provider
+    /// otherwise keeps in every mode, as Muse does.
+    pub sandbox_lifted: bool,
 }
 
 impl Restriction {
@@ -939,6 +959,20 @@ impl Ceiling {
             self.sandbox = restriction.sandbox(self.provider);
         }
         self
+    }
+
+    /// This ceiling for a conversation whose running process is held to
+    /// `confinement`. Muse's launch doesn't say whether its sandbox is on, as
+    /// a change of mode can start it again the other way.
+    pub fn confined(mut self, confinement: Confinement) -> Self {
+        if confinement.sandbox_lifted && self.provider == Some(Provider::Muse) {
+            self.sandbox = None;
+            self.provider_sandbox = false;
+        }
+        confinement
+            .restrictions
+            .into_iter()
+            .fold(self, Self::restricted)
     }
 
     pub fn tier(&self) -> Tier {
@@ -1313,6 +1347,16 @@ impl Ceiling {
         };
         let unranked = names_unranked_permissions(provider, &options, mode);
         let mode = mode.filter(|_| !unranked);
+        // Its terminal's `never` leaves its sandbox on, unlike an agent's
+        // launch in the mode it means.
+        let mode = match mode {
+            Some(Mode::Acp(Claude::BypassPermissions, _))
+                if muse_sandbox(provider, Some(&options)).is_some() =>
+            {
+                Mode::parse(provider, SANDBOXED_ALLOW_ALL)
+            }
+            mode => mode,
+        };
         let within = match mode {
             Some(mode) if self.provider_sandbox && self.provider == Some(provider) => {
                 let child_sandboxed = match provider {
@@ -1429,14 +1473,18 @@ impl Ceiling {
             })
     }
 
-    /// Whether a same-provider child is guaranteed to remain inside this
-    /// session's sandbox (Muse enables its sandbox by default; Antigravity
-    /// inherits `--sandbox` via [`Self::keeps_sandbox`]). Claude Code's
+    /// Whether a same-provider child in `mode` is guaranteed to remain inside
+    /// this session's sandbox (Muse enables its sandbox in every mode but the
+    /// one that allows everything; Antigravity inherits `--sandbox` via
+    /// [`Self::keeps_sandbox`]). Claude Code's
     /// sandbox is controlled by per-directory settings rather than inherited,
     /// so same-provider delegation is capped at [`Self::tier`] too (#8594).
-    fn same_provider_keeps_sandbox(&self) -> bool {
+    fn same_provider_keeps_sandbox(&self, mode: Mode) -> bool {
         !self.provider_sandbox
-            || matches!(self.provider, Some(Provider::Muse | Provider::Antigravity))
+            || match self.provider {
+                Some(Provider::Muse) => mode.tier() < Tier::Full,
+                provider => provider == Some(Provider::Antigravity),
+            }
     }
 
     /// The mode a child of `provider` gets when its mode is omitted: this
@@ -1461,7 +1509,8 @@ impl Ceiling {
         match self.mode.filter(|_| self.provider == Some(provider)) {
             Some(own) => {
                 mode.within(own)
-                    && (self.same_provider_keeps_sandbox() || mode.reach(provider) <= self.tier())
+                    && (self.same_provider_keeps_sandbox(mode)
+                        || mode.reach(provider) <= self.tier())
             }
             None => mode.reach(provider) <= self.tier(),
         }
@@ -2158,8 +2207,11 @@ impl Ceiling {
         // session whose mode exceeds `Tier::AutoEdit` cannot be stated at that
         // mode without risking an unsandboxed child on the peer.
         let mode = if self.provider_sandbox
-            && self.mode.is_some_and(|mode| mode.tier() > Tier::AutoEdit)
-        {
+            && self.mode.is_some_and(|mode| {
+                mode.tier() > Tier::AutoEdit
+                    // Older daemons have no such mode.
+                    || matches!(mode, Mode::Acp(Claude::SandboxedBypass, _))
+            }) {
             None
         } else {
             self.mode.map(Mode::name)

@@ -259,16 +259,14 @@ impl Acp {
                 if self.stage != Stage::Ready {
                     return Err(format!("{label} is still starting its conversation."));
                 }
+                if self.muse_server.is_some() {
+                    return self.choose_muse_mode(mode);
+                }
                 let mut step = Step::default();
                 // Antigravity takes bypass only as a switch of its process:
                 // crossing it starts the conversation again in a new one,
-                // once the running one is idle. Muse has it as a mode.
-                let own_bypass = self
-                    .profile
-                    .modes
-                    .iter()
-                    .any(|(_, meaning)| *meaning == BYPASS);
-                if !own_bypass && (mode == BYPASS) != self.bypass {
+                // once the running one is idle.
+                if (mode == BYPASS) != self.bypass {
                     if !self.restarts() {
                         return Err(if self.bypass {
                             format!(
@@ -558,9 +556,16 @@ impl Adapter for Acp {
 
     fn delegation_restrictions(
         &self,
-        _process: &ProcessSpec,
+        process: &ProcessSpec,
     ) -> Vec<crate::agent_execution::permission::Restriction> {
+        if self.muse_server.is_some() && !self.lifts_sandbox(process) {
+            return vec![crate::agent_execution::permission::Restriction::Sandbox];
+        }
         self.restrictions().to_vec()
+    }
+
+    fn lifts_sandbox(&self, process: &ProcessSpec) -> bool {
+        self.muse_server.is_some() && crate::agent::muse::disables_sandbox(&process.arguments)
     }
 
     fn place_private_files(&mut self, arguments: &mut Vec<String>) -> Result<(), String> {
@@ -1021,7 +1026,11 @@ impl Adapter for Acp {
         }
         let target = self.restart_to.take()?;
         // The process goes on in its mode, whichever step of this failed.
-        let restarted = self.restarted(&target).map_err(|why| {
+        let restarted = self.restarted(&target).map_err(|mut why| {
+            if self.muse_server.is_some() && target != BYPASS {
+                // It asks already, so only this is left to say.
+                why.push_str(" Muse's sandbox is still off.");
+            }
             if permission::is_reported(&why) {
                 why
             } else {

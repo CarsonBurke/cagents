@@ -133,7 +133,8 @@ fn muse_portable_permissions_cover_acp_and_terminal_launch_paths() {
         ]
     );
 
-    // ACP launch path: Ask -> untrusted, Full -> never.
+    // ACP launch path: Ask -> untrusted, Full -> the name that has no sandbox,
+    // which Muse's own `never` would keep.
     let mut acp_ask = blank();
     assert!(apply_acp_permission_mode(
         &mut acp_ask,
@@ -148,7 +149,7 @@ fn muse_portable_permissions_cover_acp_and_terminal_launch_paths() {
         Provider::Muse,
         "bypassPermissions"
     ));
-    assert_eq!(acp_full.arguments, ["--approval-mode", "never"]);
+    assert_eq!(acp_full.arguments, ["--approval-mode", "bypassPermissions"]);
 
     // Terminal handoff path: Ask and Full translate cleanly; ReadOnly is explicitly refused
     // because Muse's TUI has no `denyUnmatched`/`dontAsk` mode.
@@ -161,7 +162,10 @@ fn muse_portable_permissions_cover_acp_and_terminal_launch_paths() {
         apply_terminal_permission_mode(&mut term_full, Provider::Muse, Some("bypassPermissions"))
             .is_ok()
     );
-    assert_eq!(term_full.arguments, ["--approval-mode", "never"]);
+    assert_eq!(
+        term_full.arguments,
+        ["--approval-mode", "never", "--disable-sandbox"]
+    );
 
     let mut term_ro = blank();
     assert!(
@@ -361,10 +365,13 @@ fn every_named_mode_is_one_its_provider_takes() {
     let muse = Ceiling::confirmed(Provider::Muse, Some("bypassPermissions"));
     assert_eq!(muse.tier(), Tier::AutoEdit);
     assert!(!muse.may_approve());
-    assert_eq!(
-        muse.child(Provider::Muse, None).as_deref(),
-        Ok("bypassPermissions")
+    // A Muse child that allows everything has no sandbox, so one that is still
+    // in its own can't start it.
+    assert!(
+        muse.child(Provider::Muse, Some("bypassPermissions"))
+            .is_err()
     );
+    assert_eq!(muse.child(Provider::Muse, None).as_deref(), Ok("auto"));
     assert!(
         muse.child(Provider::Claude, Some("bypassPermissions"))
             .is_err()
@@ -710,13 +717,13 @@ fn an_omitted_mode_carries_the_lead_s_tier_to_each_provider() {
         ),
         (
             // Muse's default sandbox caps cross-provider children at AutoEdit
-            // while keeping its own mode for same-sandbox Muse children (#7872).
+            // while Muse children keep to a sandbox too (#7872).
             (Provider::Muse, "bypassPermissions"),
             [
                 "acceptEdits",
                 "on-request/workspace-write",
                 "acceptEdits",
-                "bypassPermissions",
+                "auto",
                 "always-ask",
             ],
         ),
@@ -2671,9 +2678,9 @@ fn a_restricted_antigravity_terminal_cannot_delegate_auto() {
 }
 
 /// Sandboxed Muse sessions rank as AutoEdit (matching Codex's workspace-write)
-/// across providers, admit same-sandbox Muse children at their own mode, and
+/// across providers, admit only Muse children that keep a sandbox too, and
 /// become Full only when `--disable-sandbox` or `--yolo` turns the sandbox off
-/// (#7872).
+/// (#7872), or their running process says it has none (#12392).
 #[cfg(feature = "host")]
 #[test]
 fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
@@ -2687,11 +2694,12 @@ fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
     let sandboxed = Ceiling::conversation(Provider::Muse, Some(BYPASS), &recipe(&[]));
     assert_eq!(sandboxed.tier(), Tier::AutoEdit);
     assert!(!sandboxed.may_approve());
-    assert_eq!(
-        sandboxed.child(Provider::Muse, Some("never")).as_deref(),
-        Ok("never")
-    );
-    assert_eq!(sandboxed.child(Provider::Muse, None).as_deref(), Ok(BYPASS));
+    // Either name of full access starts an agent without the sandbox.
+    for full in ["never", BYPASS] {
+        assert!(sandboxed.child(Provider::Muse, Some(full)).is_err());
+    }
+    assert!(!sandboxed.may_approve_plan(Provider::Muse, BYPASS));
+    assert_eq!(sandboxed.child(Provider::Muse, None).as_deref(), Ok("auto"));
     assert_eq!(
         sandboxed
             .child(Provider::Claude, Some("acceptEdits"))
@@ -2732,6 +2740,41 @@ fn sandboxed_muse_delegation_ranking_and_same_sandbox_children() {
             .terminal_child(&recipe(&["--image", "a.png", "--disable-sandbox"]))
             .is_err()
     );
+
+    // A helper that says its process has no sandbox is believed over the
+    // launch, and one that says it has one again is too.
+    let lifted = || Confinement {
+        restrictions: Vec::new(),
+        sandbox_lifted: true,
+    };
+    let back = || Confinement {
+        restrictions: vec![Restriction::Sandbox],
+        sandbox_lifted: false,
+    };
+    let open = sandboxed.clone().confined(lifted());
+    assert_eq!(open.tier(), Tier::Full);
+    assert_eq!(open.sandbox(), None);
+    assert_eq!(open.child(Provider::Muse, None).as_deref(), Ok(BYPASS));
+    assert_eq!(
+        sandboxed.clone().confined(Confinement::default()),
+        sandboxed
+    );
+    let launched_open = Ceiling::conversation(
+        Provider::Muse,
+        Some("auto"),
+        &recipe(&["--disable-sandbox"]),
+    );
+    assert_eq!(launched_open.sandbox(), None);
+    let closed = launched_open.confined(back());
+    assert_eq!(closed.sandbox().as_deref(), Some("inside Muse's sandbox"));
+    assert_eq!(closed.tier(), Tier::AutoEdit);
+    // It lifts nothing else, and no other provider's sandbox.
+    let withheld =
+        Ceiling::conversation(Provider::Muse, Some(BYPASS), &recipe(&["--disable-shell"]));
+    assert_eq!(withheld.confined(lifted()).tier(), Tier::Ask);
+    let antigravity =
+        Ceiling::confirmed(Provider::Antigravity, Some(BYPASS)).restricted(Restriction::Sandbox);
+    assert_eq!(antigravity.clone().confined(lifted()), antigravity);
 
     // Turning off Muse's sandbox restores Full reach.
     for open_flag in ["--disable-sandbox", "--yolo"] {
@@ -3275,4 +3318,34 @@ fn a_partly_known_ceiling_is_told_apart_from_an_unknown_one() {
     let silent = Ceiling::confirmed(Provider::Claude, None);
     assert!(!silent.names_mode());
     assert_ne!(silent, unknown());
+}
+
+/// Allowing everything inside Muse's sandbox ranks as Codex's `never` in its
+/// workspace sandbox does, above every mode that asks and below full access.
+#[test]
+fn muses_sandboxed_allow_all_ranks_below_full_access() {
+    use crate::agent::muse::SANDBOXED_ALLOW_ALL;
+    let muse = Provider::Muse;
+    assert!(allows_no_more(muse, BYPASS, SANDBOXED_ALLOW_ALL));
+    assert!(!allows_no_more(muse, SANDBOXED_ALLOW_ALL, BYPASS));
+    assert!(allows_no_more(muse, SANDBOXED_ALLOW_ALL, "auto"));
+    assert!(!allows_no_more(muse, "auto", SANDBOXED_ALLOW_ALL));
+    assert_eq!(asks(muse, SANDBOXED_ALLOW_ALL), Some(false));
+    assert_eq!(acts_unasked(muse, SANDBOXED_ALLOW_ALL), Some(true));
+    // It is how a chat is shown, not something to start one in.
+    assert!(muse.check_permission_mode(SANDBOXED_ALLOW_ALL).is_err());
+    assert_eq!(Mode::parse(Provider::Claude, "never"), None);
+
+    let ceiling = Ceiling::confirmed(muse, Some(SANDBOXED_ALLOW_ALL));
+    assert_eq!(ceiling.tier(), Tier::AutoEdit);
+    assert!(!ceiling.may_approve());
+    assert!(ceiling.child(muse, Some(BYPASS)).is_err());
+    assert_eq!(ceiling.child(muse, None).as_deref(), Ok("auto"));
+    assert!(
+        ceiling
+            .child(Provider::Claude, Some("bypassPermissions"))
+            .is_err()
+    );
+    // No released daemon reads the name, so a linked device isn't sent it.
+    assert_eq!(ceiling.stated().mode, None);
 }

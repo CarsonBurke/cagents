@@ -7,6 +7,7 @@ mod claude_queue_lifecycle;
 mod courier_receipts;
 mod joins;
 mod login_recovery;
+mod muse_sandbox_restart;
 mod native_exit;
 mod streamed_prose;
 
@@ -10789,15 +10790,15 @@ fn what_restricts_a_process_is_read_as_it_starts() {
     };
     until(&handle, |snapshot| snapshot.ready);
     std::fs::remove_file(&sandboxed).unwrap();
-    assert_eq!(handle.delegation_restrictions(), [Restriction::Sandbox]);
+    assert_eq!(handle.confinement().restrictions, [Restriction::Sandbox]);
 
     restart();
-    until(&handle, |_| handle.delegation_restrictions().is_empty());
+    until(&handle, |_| handle.confinement().restrictions.is_empty());
     std::fs::write(&sandboxed, "").unwrap();
-    assert_eq!(handle.delegation_restrictions(), []);
+    assert_eq!(handle.confinement().restrictions, []);
 
     restart();
-    until(&handle, |_| !handle.delegation_restrictions().is_empty());
+    until(&handle, |_| !handle.confinement().restrictions.is_empty());
 }
 
 /// A shared server outlasts the attachment that showed its prompt, and asks

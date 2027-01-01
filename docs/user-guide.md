@@ -3373,7 +3373,15 @@ A chat offers what its agent supports:
   another mode.
 - **Muse**: its models, reasoning effort, permissions, approvals, `/compact`,
   stop, and images where it accepts them. Messages sent while it works wait for
-  the next turn. Contributor mode is always off and contributor models are not
+  the next turn. Muse runs commands in its own sandbox, except in **Allow all**,
+  which turns the sandbox off and never asks. Choosing **Allow all** restarts Muse
+  on the same chat once any running turn ends. Leaving it has Muse ask at once,
+  and restarts it with the sandbox back on when the turn ends. A chat that an
+  earlier version of cagents started in **Allow all**, or that came from a Muse
+  terminal started with `--approval-mode never`, still has the sandbox and shows
+  **Allow all in sandbox**. To turn the sandbox off there, choose **Allow all**,
+  also after you reopen the chat. If it isn't offered, close and resume the chat
+  first. Contributor mode is always off and contributor models are not
   offered.
 - **OpenCode**: its models, reasoning effort where the model has it, approvals,
   `/compact`, `/init`, `/review`, stop, and images where it accepts them.

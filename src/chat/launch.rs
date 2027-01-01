@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::muse::{DISABLE_SANDBOX, SANDBOXED_ALLOW_ALL, disables_sandbox, restore_sandbox};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -202,6 +203,24 @@ impl Launch {
         if self.provider != Provider::Muse {
             return false;
         }
+        // Older daemons left the sandbox as the conversation's launch had it,
+        // whatever the mode.
+        if let Some(mode) = mode.as_deref()
+            && let Some(meaning) =
+                crate::agent::muse::approval_meaning(if mode == SANDBOXED_ALLOW_ALL {
+                    ALLOW_ALL
+                } else {
+                    mode
+                })
+            && self.terminal_recipe().is_some_and(|mut legacy| {
+                let acp = self.provider.acp().expect("Muse has an ACP adapter");
+                let own = acp.own_mode(meaning);
+                write_acp_permission_mode(&mut legacy, self.provider, acp, Some(own));
+                legacy == *recipe
+            })
+        {
+            return true;
+        }
         // Older daemons left on-request unnamed and placed a non-default
         // mode before a bare resume subcommand. Recognize exact receipts
         // already issued that way while emitting the corrected argv.
@@ -335,9 +354,18 @@ pub fn apply_terminal_permission_mode(
     if provider == Provider::Muse {
         let acp = provider.acp().expect("Muse has an ACP adapter");
         let confirmed = mode.is_some();
-        let Some(mode) = mode.or_else(|| named_acp_permission_modes(recipe, acp).last()) else {
+        if !confirmed && named_acp_permission_modes(recipe, acp).next().is_none() {
+            return Ok(());
+        }
+        let recorded = acp_permission_mode(recipe, provider);
+        let Some(mode) = mode.or(recorded.as_deref()) else {
             return Ok(());
         };
+        if mode == SANDBOXED_ALLOW_ALL {
+            restore_sandbox(&mut recipe.arguments);
+            write_acp_permission_mode(recipe, provider, acp, Some("never"));
+            return Ok(());
+        }
         if mode == crate::agent::muse::READ_ONLY {
             return Err(
                 "Muse's terminal has no equivalent for Read only, never ask. Change the permission mode in chat before switching to terminal.",
@@ -357,7 +385,13 @@ pub fn apply_terminal_permission_mode(
         // A confirmed mode must be explicit even when it is the default.
         // Muse can otherwise take its policy from configuration or switches.
         if confirmed || !named_acp_permission_modes(recipe, acp).eq([terminal]) {
+            leave_muse_allow_all(recipe, meaning);
             write_acp_permission_mode(recipe, provider, acp, Some(terminal));
+        }
+        // Its terminal's `never` keeps the sandbox. Given twice, the switch is
+        // refused.
+        if meaning == ALLOW_ALL && !disables_sandbox(&recipe.arguments) {
+            recipe.arguments.push(DISABLE_SANDBOX.into());
         }
     } else if provider == Provider::OpenCode {
         let acp = provider.acp().expect("OpenCode has an ACP adapter");
@@ -479,11 +513,22 @@ pub fn apply_acp_permission_mode(
         }
         return true;
     }
+    if provider == Provider::Muse && meaning == SANDBOXED_ALLOW_ALL {
+        restore_sandbox(&mut recipe.arguments);
+        write_acp_permission_mode(recipe, provider, acp, Some("never"));
+        return true;
+    }
     let own = if provider == Provider::Muse {
         let Some(meaning) = crate::agent::muse::approval_meaning(meaning) else {
             return false;
         };
-        acp.own_mode(meaning)
+        leave_muse_allow_all(recipe, meaning);
+        // `never` alone would keep the sandbox.
+        if meaning == ALLOW_ALL {
+            ALLOW_ALL
+        } else {
+            acp.own_mode(meaning)
+        }
     } else if provider == Provider::OpenCode {
         let Some(meaning) = crate::agent::opencode::approval_meaning(meaning) else {
             return false;
@@ -503,6 +548,50 @@ pub fn apply_acp_permission_mode(
         .then_some(own);
     write_acp_permission_mode(recipe, provider, acp, mode);
     true
+}
+
+/// Muse's mode that runs every action unasked, which cagents starts with
+/// Muse's sandbox off.
+const ALLOW_ALL: &str = "bypassPermissions";
+
+/// Muse's launch that allows everything has its sandbox off as part of that
+/// mode, so one that is to start in `meaning` instead has it back. A launch
+/// that turned it off in another mode keeps that.
+fn leave_muse_allow_all(recipe: &mut LaunchRecipe, meaning: &str) {
+    if meaning != ALLOW_ALL
+        && acp_permission_mode(recipe, Provider::Muse).is_some_and(|mode| mode == ALLOW_ALL)
+    {
+        restore_sandbox(&mut recipe.arguments);
+    }
+}
+
+/// The mode Muse's command line starts it in. Muse's own `never`, and a switch
+/// that implies it, keep the sandbox unless the launch turns that off;
+/// cagents' name for the mode turns it off by itself.
+fn muse_permission_mode(recipe: &LaunchRecipe, acp: crate::agent::Acp) -> String {
+    let named = named_acp_permission_modes(recipe, acp).last();
+    let approves = || {
+        recipe
+            .arguments
+            .iter()
+            .any(|argument| matches!(argument.as_str(), "--disable-approval" | "--yolo"))
+    };
+    match named {
+        Some("never") => {}
+        None if approves() => {}
+        named => {
+            let mode = named.unwrap_or(acp.default_mode);
+            return crate::agent::muse::approval_meaning(mode)
+                .unwrap_or(mode)
+                .to_owned();
+        }
+    }
+    if disables_sandbox(&recipe.arguments) {
+        ALLOW_ALL
+    } else {
+        SANDBOXED_ALLOW_ALL
+    }
+    .to_owned()
 }
 
 /// The cagents mode of Antigravity's `--dangerously-skip-permissions`.
@@ -594,6 +683,8 @@ pub fn acp_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<
             return Some(ANTIGRAVITY_BYPASS.to_owned());
         }
         antigravity_mode(recipe)
+    } else if provider == Provider::Muse {
+        return Some(muse_permission_mode(recipe, acp));
     } else {
         named_acp_permission_modes(recipe, acp).last()
     }

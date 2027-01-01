@@ -6395,67 +6395,228 @@ fn muse_modes_are_offered_in_the_order_of_claude_s_equivalents() {
     );
 }
 
-/// Muse has running everything unasked as a mode of the session, so it is set
-/// like the others, in the process that runs.
-#[test]
-fn every_mode_muse_offers_can_be_chosen_in_an_open_conversation() {
-    let mut acp = Acp {
-        cwd: "/work/project".into(),
-        ..Acp::new(&muse::PROFILE)
-    };
-    let initialize = acp.initialize().unwrap();
-    let opened = acp
-        .receive(reply(only_write(&initialize), muse_initialize()))
-        .unwrap();
-    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
-    assert_eq!(mode_choices(&acp), ["auto", "bypassPermissions"]);
-
-    for (mode, own) in [("bypassPermissions", "allowAll"), ("auto", "onRequest")] {
-        let step = acp
-            .command(Command::SetPermissionMode { mode: mode.into() })
-            .unwrap();
-        let request = only_write(&step).clone();
-        assert_eq!(request["method"], "session/set_config_option");
-        assert_eq!(
-            (&request["params"]["configId"], &request["params"]["value"]),
-            (&json!("mode"), &json!(own))
-        );
-        let mut options = muse_new()["configOptions"].clone();
-        options[0]["currentValue"] = json!(own);
-        let step = acp
-            .receive(reply(&request, json!({"configOptions": options})))
-            .unwrap();
-        assert!(
-            step.events
-                .contains(&Event::PermissionMode(Some(mode.into()))),
-            "{:?}",
-            step.events
-        );
-        assert!(acp.stage == Stage::Ready);
+/// A Muse conversation launched with `arguments`, opened, and its server's
+/// command line.
+fn open_muse(arguments: &[&str]) -> (Vec<String>, Acp) {
+    let mut launch = launch(arguments, None);
+    launch.provider = crate::agent::Provider::Muse;
+    let startup = (muse::PROFILE.launch)(&launch).unwrap();
+    let (spec, mut acp) = prepare_startup(&muse::PROFILE, &launch, startup, None).unwrap();
+    let step = open_muse_with_settings(&mut acp, muse_new());
+    if let [request] = step.writes.as_slice() {
+        take_muse_mode(&mut acp, &request.clone());
     }
+    assert!(acp.stage == Stage::Ready);
+    (spec.arguments, acp)
+}
 
-    // One this session doesn't list is still refused.
+/// Muse takes the mode that `request` sets.
+fn take_muse_mode(acp: &mut Acp, request: &Value) -> Step {
+    assert_eq!(request["method"], "session/set_config_option");
+    assert_eq!(request["params"]["configId"], "mode");
+    let mut options = muse_new()["configOptions"].clone();
+    options[0]["currentValue"] = request["params"]["value"].clone();
+    acp.receive(reply(request, json!({"configOptions": options})))
+        .unwrap()
+}
+
+fn choose_mode(acp: &mut Acp, mode: &str) -> Step {
+    acp.command(Command::SetPermissionMode { mode: mode.into() })
+        .unwrap()
+}
+
+fn shows_mode(step: &Step, mode: &str) -> bool {
+    step.events
+        .contains(&Event::PermissionMode(Some(mode.into())))
+}
+
+/// Muse fixes its sandbox for as long as its server runs, so the mode without
+/// one takes another server on the same conversation, and so does leaving it.
+#[test]
+fn muse_starts_again_without_its_sandbox_to_allow_everything_and_with_it_to_ask() {
+    use crate::agent_execution::permission::Restriction;
+    use crate::chat::protocol::Adapter as _;
+    let confined = |acp: &dyn Adapter, arguments: &[String]| {
+        let mut spec = ProcessSpec::from(&launch(&[], None).recipe);
+        spec.arguments = arguments.to_vec();
+        (acp.delegation_restrictions(&spec), acp.lifts_sandbox(&spec))
+    };
+    let off = |arguments: &[String]| {
+        arguments
+            .iter()
+            .filter(|argument| *argument == "--disable-sandbox")
+            .count()
+    };
+    let (mut arguments, mut acp) = open_muse(&["--approval-mode", "on-request"]);
+    assert_eq!(mode_choices(&acp), ["auto", BYPASS]);
+    assert_eq!(off(&arguments), 0);
+    assert_eq!(
+        confined(&acp, &arguments),
+        (vec![Restriction::Sandbox], false)
+    );
+
+    // Idle, it starts again at once, and the running one is told nothing.
+    let step = choose_mode(&mut acp, BYPASS);
+    assert!(step.writes.is_empty() && step.events.is_empty());
+    let restart = acp.take_restart().unwrap().unwrap();
+    restart.apply(&mut arguments).unwrap();
+    assert_eq!(off(&arguments), 1);
+    let mut open = restart.adapter;
+    assert_eq!(confined(open.as_ref(), &arguments), (Vec::new(), true));
+    let opening = open
+        .receive(reply(only_write(&restart.initial), muse_initialize()))
+        .unwrap();
+    assert_eq!(only_write(&opening)["method"], "session/load");
+    assert_eq!(
+        only_write(&opening)["params"]["sessionId"],
+        muse_new()["sessionId"]
+    );
+    let step = open
+        .receive(reply(only_write(&opening), muse_new()))
+        .unwrap();
+    // It also asks what the conversation is called.
+    let request = &step.writes[0];
+    assert_eq!(request["params"]["value"], "allowAll");
+    let mut options = muse_new()["configOptions"].clone();
+    options[0]["currentValue"] = json!("allowAll");
+    let step = open
+        .receive(reply(request, json!({"configOptions": options})))
+        .unwrap();
+    assert!(shows_mode(&step, BYPASS), "{:?}", step.events);
+
+    // Leaving it asks at once, and the sandbox comes back with a new server.
+    let step = open
+        .command(Command::SetPermissionMode {
+            mode: "auto".into(),
+        })
+        .unwrap();
+    let request = only_write(&step).clone();
+    assert_eq!(request["params"]["value"], "onRequest");
+    assert!(
+        open.take_restart().is_none(),
+        "the choice is on its way to Muse"
+    );
+    let step = open
+        .receive(reply(
+            &request,
+            json!({"configOptions": muse_new()["configOptions"]}),
+        ))
+        .unwrap();
+    assert!(shows_mode(&step, "auto"), "{:?}", step.events);
+    assert!(!open.permission_mode_settled());
+    let restart = open.take_restart().unwrap().unwrap();
+    restart.apply(&mut arguments).unwrap();
+    assert_eq!(off(&arguments), 0);
+    assert_eq!(
+        confined(restart.adapter.as_ref(), &arguments),
+        (vec![Restriction::Sandbox], false)
+    );
+}
+
+#[test]
+fn a_muse_turn_keeps_its_server_until_it_ends() {
+    let (_, mut acp) = open_muse(&["--approval-mode", "on-request"]);
+    prompt(&mut acp, "Start the build and wait for it.");
+    let step = choose_mode(&mut acp, BYPASS);
+    assert!(step.writes.is_empty(), "nothing is allowed yet");
+    assert_eq!(
+        statuses(&step),
+        [(true, "Muse switches to Allow all when this turn ends")]
+    );
+    assert!(acp.take_restart().is_none());
+    // Choosing what it is in withdraws that.
+    let step = choose_mode(&mut acp, "auto");
+    assert_eq!(statuses(&step), [(true, "Working")]);
+    take_muse_mode(&mut acp, &only_write(&step).clone());
+    assert!(acp.restart_to.is_none());
+
+    let (_, mut acp) = open_muse(&["--approval-mode", BYPASS]);
+    prompt(&mut acp, "Start the build and wait for it.");
+    let step = choose_mode(&mut acp, "auto");
+    assert_eq!(only_write(&step)["params"]["value"], "onRequest");
+    assert_eq!(
+        statuses(&step),
+        [(true, "Muse's sandbox turns back on when this turn ends")]
+    );
+    take_muse_mode(&mut acp, &only_write(&step).clone());
+    assert!(acp.take_restart().is_none());
+    // Going back allows everything again without another server.
+    let step = choose_mode(&mut acp, BYPASS);
+    assert_eq!(only_write(&step)["params"]["value"], "allowAll");
+    take_muse_mode(&mut acp, &only_write(&step).clone());
+    assert!(acp.restart_to.is_none());
+}
+
+/// Muse's own `never` runs everything unasked inside the sandbox, as it does in
+/// its terminal: the chat says so, and its sandbox goes only when asked.
+#[test]
+fn a_muse_that_allows_everything_in_its_sandbox_is_shown_so() {
+    let (arguments, mut acp) = open_muse(&["--approval-mode", "never"]);
+    assert!(!arguments.contains(&"--disable-sandbox".to_owned()));
+    assert_eq!(acp.shown_mode("allowAll"), SANDBOXED_ALLOW_ALL);
+    assert_eq!(mode_choices(&acp), ["auto", SANDBOXED_ALLOW_ALL, BYPASS]);
+    // Full access isn't what it already has.
+    choose_mode(&mut acp, BYPASS);
+    assert_eq!(acp.restart_to.as_deref(), Some(BYPASS));
+    let step = choose_mode(&mut acp, SANDBOXED_ALLOW_ALL);
+    assert!(acp.restart_to.is_none(), "withdrawn");
+    take_muse_mode(&mut acp, &only_write(&step).clone());
+
+    // Left, it is no longer offered, and leaving it takes no new server.
+    let step = choose_mode(&mut acp, "auto");
+    take_muse_mode(&mut acp, &only_write(&step).clone());
+    assert!(acp.restart_to.is_none());
+    assert_eq!(mode_choices(&acp), ["auto", BYPASS]);
+    // A conversation that had it still brings it from its last process, without
+    // another server.
+    let (arguments, mut moved) = open_muse(&["--approval-mode", "on-request"]);
+    assert!(!arguments.contains(&"--disable-sandbox".to_owned()));
+    let step = choose_mode(&mut moved, SANDBOXED_ALLOW_ALL);
+    assert_eq!(only_write(&step)["params"]["value"], "allowAll");
+    let step = take_muse_mode(&mut moved, &only_write(&step).clone());
+    assert!(shows_mode(&step, SANDBOXED_ALLOW_ALL), "{:?}", step.events);
+    assert!(moved.restart_to.is_none());
+    // A server without a sandbox has none to keep it in.
+    let (_, mut lifted) = open_muse(&["--approval-mode", BYPASS]);
+    let error = lifted
+        .command(Command::SetPermissionMode {
+            mode: SANDBOXED_ALLOW_ALL.into(),
+        })
+        .unwrap_err();
+    assert!(error.contains("does not offer the mode"), "{error}");
+
+    // One this session doesn't list is refused too, with nothing changed.
     let error = acp
         .command(Command::SetPermissionMode {
             mode: "dontAsk".into(),
         })
         .unwrap_err();
     assert!(error.contains("does not offer the mode"), "{error}");
+    assert!(acp.restart_to.is_none());
+}
+
+/// A launch that turned the sandbox off in a mode that asks has it off in every
+/// mode, so none takes another server.
+#[test]
+fn a_muse_launched_without_its_sandbox_changes_mode_in_place() {
+    let (arguments, mut acp) = open_muse(&["--disable-sandbox", "--approval-mode", "on-request"]);
+    assert!(arguments.contains(&"--disable-sandbox".to_owned()));
+    for (mode, own) in [(BYPASS, "allowAll"), ("auto", "onRequest")] {
+        let step = choose_mode(&mut acp, mode);
+        let request = only_write(&step).clone();
+        assert_eq!(request["params"]["value"], own);
+        let step = take_muse_mode(&mut acp, &request);
+        assert!(shows_mode(&step, mode), "{:?}", step.events);
+        assert!(acp.restart_to.is_none());
+    }
 }
 
 /// A choice Muse refuses, or answers without making, is told as an error, and
 /// the conversation goes on in the mode it had.
 #[test]
 fn a_mode_muse_does_not_take_is_told_and_leaves_the_one_in_force() {
-    let mut acp = Acp {
-        cwd: "/work/project".into(),
-        ..Acp::new(&muse::PROFILE)
-    };
-    let initialize = acp.initialize().unwrap();
-    let opened = acp
-        .receive(reply(only_write(&initialize), muse_initialize()))
-        .unwrap();
-    acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    // Without its sandbox from the start, so that no mode takes a new server.
+    let (_, mut acp) = open_muse(&["--disable-sandbox"]);
 
     let unchanged = json!({"configOptions": muse_new()["configOptions"]});
     for (refuses, told) in [

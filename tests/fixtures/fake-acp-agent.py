@@ -168,8 +168,8 @@ Files under FAKE_ACP_STATE switch states that last across processes:
               defaults, including their agent-chosen IDs and labels
   organisation-account  ask before the edit even with that switch or setting,
                   unless the session's mode is accept-edits
-  launches        when this file exists, each Antigravity process appends
-                  its command-line arguments to it as one JSON line
+  launches        when this file exists, each Antigravity or Muse process
+                  appends its command-line arguments to it as one JSON line
   unavailable-mode omits the named mode from the advertised choices
   no-images       advertises no inline images; files still go as links
   reject-mode     rejects a request to set the mode
@@ -2320,7 +2320,7 @@ if __name__ == "__main__":
     status = command_line(ARGS)
     if status is not None:
         sys.exit(status)
-    if SHAPE == "agy" and marked("launches"):
+    if SHAPE in ("agy", "muse") and marked("launches"):
         with open_fixture_write("FAKE_ACP_STATE", Path(MARKS) / "launches", "a") as launches:
             launches.write(json.dumps(sys.argv[1:]) + "\n")
     if SHAPE == "agy":

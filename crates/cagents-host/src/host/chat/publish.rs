@@ -1028,6 +1028,29 @@ fn start_publishing_inner(
             (None, policy)
         }
     };
+    // Muse's launch decides whether it has a sandbox, and it can act before it
+    // is given another mode, so one that allows less starts in that.
+    let mut muse_opens_in = None;
+    if process_launch.provider == Provider::Muse
+        && !as_defined
+        && !saved_history_only
+        && source.is_none()
+        && restart_launch.is_none()
+        && let Some(mode) = kept_mode_within_limits(host, &requested_source, &process_launch)
+        && chat::acp_permission_mode(&process_launch.recipe, Provider::Muse).is_some_and(
+            |launched| {
+                launched != mode
+                    && crate::agent_execution::permission::allows_no_more(
+                        Provider::Muse,
+                        &launched,
+                        &mode,
+                    )
+            },
+        )
+    {
+        chat::apply_native_permission_mode(&mut process_launch.recipe, Provider::Muse, &mode);
+        muse_opens_in = Some(mode);
+    }
     if !saved_history_only
         && source.is_none()
         && direct_resume
@@ -1931,11 +1954,12 @@ fn start_publishing_inner(
                         if codex_direct && crashed_resume.is_none() {
                             require_codex_idle_policy(&original.handle, &handle)?;
                         }
-                        // Antigravity opened in a mode picked since it stopped,
-                        // where there is one.
+                        // Antigravity and Muse opened in a mode picked since it
+                        // stopped, where there is one.
                         let opened_in = antigravity_policy
                             .as_ref()
                             .map(|policy| policy.mode())
+                            .or(muse_opens_in.as_deref())
                             .or(resume.permission_mode.as_deref());
                         if resume.restores_stopped()
                             && let Some(mode) = opened_in

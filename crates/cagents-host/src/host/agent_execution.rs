@@ -222,10 +222,10 @@ fn session_ceiling(
             // rules its settings chose as it started, caps it rather than
             // refusing every child and the session's own terminals (#7859,
             // #7872).
-            let restrictions = handle
-                .map(|handle| handle.delegation_restrictions())
+            let confinement = handle
+                .map(|handle| handle.confinement())
                 .unwrap_or_default();
-            Ok(restrictions.into_iter().fold(ceiling, Ceiling::restricted))
+            Ok(ceiling.confined(confinement))
         }
         HostedSession::Terminal(source) => {
             // An Antigravity or Claude terminal's settings-derived mode and
@@ -2511,7 +2511,18 @@ fn launch_options(spec: &crate::agent_execution::Spec) -> Vec<String> {
             provider if provider.is_acp() => acp.map_or("--approval-mode", |acp| acp.mode_option),
             _ => "--approval-mode",
         };
-        let mode = acp.map_or(mode.as_str(), |acp| acp.own_mode(mode));
+        let mode = match acp {
+            // Muse's own `never` keeps its sandbox, and full access doesn't,
+            // whichever name the spec has for it.
+            Some(acp)
+                if spec.provider == Provider::Muse
+                    && acp.mode_meaning(mode) == crate::chat::ANTIGRAVITY_BYPASS =>
+            {
+                crate::chat::ANTIGRAVITY_BYPASS
+            }
+            Some(acp) => acp.own_mode(mode),
+            None => mode.as_str(),
+        };
         // A Codex mode may name its sandbox after its approval policy.
         let (mode, sandbox) = match spec.provider {
             Provider::Codex => crate::agent_execution::permission::codex_launch(mode),

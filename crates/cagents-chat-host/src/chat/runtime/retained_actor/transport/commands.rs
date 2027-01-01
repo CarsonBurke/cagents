@@ -1,5 +1,24 @@
 use super::*;
+use crate::agent::muse::SANDBOXED_ALLOW_ALL;
 use serde_json::value::RawValue;
+
+/// Names what a helper for which [`RemoteActor::predates_full_access`] calls
+/// Allow all as what it is: Muse goes on in its sandbox there, and nobody chose
+/// otherwise. What the conversation is taken to have follows it to its next
+/// process, a terminal or another account.
+pub(super) fn name_sandboxed_modes(snapshot: &mut Snapshot) {
+    let modes = [
+        &mut snapshot.permission_mode,
+        &mut snapshot.next_permission_mode,
+        &mut snapshot.refused_permission_mode,
+    ];
+    let offered = snapshot.capabilities.permission_modes.iter_mut();
+    for mode in modes.into_iter().flatten().chain(offered) {
+        if mode == chat::ANTIGRAVITY_BYPASS {
+            *mode = SANDBOXED_ALLOW_ALL.to_owned();
+        }
+    }
+}
 
 /// Why an idle provider isn't known to have retired.
 pub struct RetirementUnconfirmed {
@@ -156,6 +175,13 @@ impl RemoteActor {
         decline_only: bool,
         by_agent: bool,
     ) -> Result<InputPayload, String> {
+        if let Command::SetPermissionMode { mode } = &mut command
+            && mode == SANDBOXED_ALLOW_ALL
+            && self.predates_full_access()
+        {
+            // As its helper names it; see [`name_sandboxed_modes`].
+            *mode = chat::ANTIGRAVITY_BYPASS.to_owned();
+        }
         let shown = match &command {
             Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. }
                 if !self.state().binds_requests =>
@@ -1577,6 +1603,9 @@ impl RemoteActor {
         if self.shows_internal_prompts_as_users() {
             crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
         }
+        if self.predates_full_access() {
+            name_sandboxed_modes(snapshot);
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the
@@ -1808,15 +1837,25 @@ impl RemoteActor {
     /// What the helper says restricts the agents its conversation starts, or
     /// what was found of it when this daemon attached to one that predates the
     /// answer.
-    pub(in crate::chat::runtime) fn delegation_restrictions(&self) -> Vec<Restriction> {
+    pub(in crate::chat::runtime) fn confinement(&self) -> Confinement {
         // Asked for, as the mode they go with is: the published state may
         // still be of the process that ran in the mode before.
         let published = self.state();
-        let restrictions = match self.read_state(published.waiting_state_cursor()) {
-            Ok(Some(state)) => state.delegation_restrictions,
-            Ok(None) | Err(_) => published.delegation_restrictions.clone(),
+        let (restrictions, sandbox_lifted) = match self.read_state(published.waiting_state_cursor())
+        {
+            Ok(Some(state)) => (state.delegation_restrictions, state.sandbox_lifted),
+            // Not known to be lifted still, where the process may have been
+            // replaced since.
+            Err(_) => (published.delegation_restrictions.clone(), None),
+            Ok(None) => (
+                published.delegation_restrictions.clone(),
+                published.sandbox_lifted,
+            ),
         };
-        restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone())
+        Confinement {
+            restrictions: restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone()),
+            sandbox_lifted: sandbox_lifted == Some(true),
+        }
     }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
         let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {

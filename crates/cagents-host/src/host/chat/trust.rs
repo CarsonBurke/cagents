@@ -12,6 +12,7 @@
 
 use super::*;
 use crate::{
+    agent::muse::SANDBOXED_ALLOW_ALL,
     agent_execution::{Agent, Origin},
     chat::{
         Item,
@@ -65,6 +66,8 @@ fn own_settings() -> Option<AppSettings> {
 /// `mode`, which the conversation of `session` had in an earlier process, or
 /// as much of it as its project leaves a chat where that is off. The provider
 /// reported the mode, so the project itself can have set it while it was on.
+/// A Muse chat that an earlier version started to allow everything was in Muse's
+/// sandbox, and its launch keeps it there.
 /// `launch` starts the next process, and a mode somebody asked for with it
 /// stands, as does one somebody picked for the conversation. The caller holds
 /// neither the registry nor the host.
@@ -84,11 +87,18 @@ fn mode_within(
     settings: Option<&AppSettings>,
     mode: String,
 ) -> String {
-    if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
+    let muse_sandboxed = mode == chat::ANTIGRAVITY_BYPASS
+        && launch.provider == Provider::Muse
+        && chat::acp_permission_mode(&launch.recipe, launch.provider).as_deref()
+            == Some(SANDBOXED_ALLOW_ALL);
+    if !muse_sandboxed && !matches!(launch.provider, Provider::Claude | Provider::Codex) {
         return mode;
     }
     if super::super::agent_execution::continuation::is_picked(host, session, &mode) {
         return mode;
+    }
+    if muse_sandboxed {
+        return SANDBOXED_ALLOW_ALL.to_owned();
     }
     let mut spec = ProcessSpec::from(&launch.recipe);
     let Some((place, asked)) = off_now(host, session, &spec, settings) else {
