@@ -22,7 +22,7 @@ use std::{
 
 const MINUTE_MS: u64 = 60 * 1000;
 const FILE_NAME: &str = "prompt-cache.json";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const MAX_BYTES: u64 = 1024 * 1024;
 /// Observations kept per account, newest last.
 const KEPT: usize = 64;

@@ -297,7 +297,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `show_reset_countdown` | boolean | `true` | Shows how long until each account's weekly limit resets, such as `2d 16h`, in a chat's account picker |
 | `context_usage_display` | string | `"used"` | Whether a chat's context shows what is `"used"` or `"left"` |
 | `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
-| `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |
+| `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; `true` or absent shows it once there is history to chart |
 | `usage_history_days` | integer | `3` | How many days back and ahead the usage charts in Accounts reach: `3` or `7`. Picked on the chart |
 | `providers.<provider>` | boolean | absent (on) | `false` turns a provider off, by its command, such as `muse`: the app no longer offers it for new chats. Its open chats keep running |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose chat cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh chat, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |
