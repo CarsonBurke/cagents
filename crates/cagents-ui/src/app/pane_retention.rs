@@ -562,7 +562,7 @@ impl Cagents {
             return 0.0;
         }
         let docked = match self.pane_inspector_layout(card) {
-            Some(pane_inspector::InspectorLayout::Docked) => {
+            Some(crate::design::InspectorLayout::Docked) => {
                 self.pane_inspector_width(card) * self.pane_inspector_progress(card)
             }
             _ => 0.0,
