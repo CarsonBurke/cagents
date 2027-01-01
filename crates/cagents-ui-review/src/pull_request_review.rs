@@ -3101,6 +3101,7 @@ impl State {
             self.place_threads();
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
+        self.activity.return_to_reruns(&target.repository, number);
         self.target = Some(target);
         self.name_lists_after(number);
         self.last_opened = Some(number);
@@ -3184,7 +3185,9 @@ impl State {
         if let Some(description) = &mut self.description {
             description.clear();
         }
-        self.activity.clear();
+        let left =
+            (self.target.as_ref()).map(|target| (&target.repository, target.pull_request.number));
+        self.activity.clear(left);
         self.landing = self
             .description
             .is_none()

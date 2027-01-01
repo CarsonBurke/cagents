@@ -104,6 +104,8 @@ pub(super) struct Activity {
     logs: HashMap<u64, failed_check::Log>,
     /// The Actions runs asked to run again, by the run.
     reruns: HashMap<u64, failed_check::Rerun>,
+    /// Those of pull requests that were left before GitHub showed them.
+    reruns_left: failed_check::RerunsLeft,
 }
 
 struct Check {
@@ -521,21 +523,21 @@ impl Check {
         if let Some(took) = &self.took {
             row = row.trailing(quiet_caption(took.clone()));
         }
-        // One that opens in place says so.
-        if let Some((_, open)) = log {
-            let chevron = if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            };
-            let row = row.trailing(tinted(
-                chevron,
-                design::COMPACT_ICON_SIZE,
-                design::muted_icon_color,
-            ));
-            return crate::interaction::expanded(row, open);
+        // Whether it opens in place or leaves for its own page.
+        let (leads, open) = match log {
+            Some((_, true)) => (Icon::ChevronDown, Some(true)),
+            Some((_, false)) => (Icon::ChevronRight, Some(false)),
+            None => (Icon::PopOut, None),
+        };
+        let row = row.trailing(tinted(
+            leads,
+            design::COMPACT_ICON_SIZE,
+            design::muted_icon_color,
+        ));
+        match open {
+            Some(open) => crate::interaction::expanded(row, open),
+            None => row.into(),
         }
-        row.into()
     }
 }
 
@@ -574,11 +576,16 @@ fn label_color(hex: &str) -> Option<iced::Color> {
 }
 
 impl Activity {
-    /// Forgets the pull request it was about.
-    pub(super) fn clear(&mut self) {
+    /// Forgets the pull request it was about, which was `left`, but for what
+    /// GitHub was asked there and doesn't show yet.
+    pub(super) fn clear(&mut self, left: Option<(&GitHubRepoKey, u64)>) {
+        if let Some((repository, number)) = left {
+            self.leave_reruns(repository, number);
+        }
         // One still under way answers a read this no longer waits for.
         *self = Self {
             asked: self.asked,
+            reruns_left: std::mem::take(&mut self.reruns_left),
             ..Self::default()
         };
     }

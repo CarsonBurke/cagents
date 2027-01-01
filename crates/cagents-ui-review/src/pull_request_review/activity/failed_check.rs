@@ -25,6 +25,9 @@ pub(super) struct Rerun {
     state: RerunState,
 }
 
+/// Runs asked to run again, by the pull request they were asked for in.
+pub(super) type RerunsLeft = Vec<(GitHubRepoKey, u64, HashMap<u64, Rerun>)>;
+
 enum RerunState {
     Asking,
     /// GitHub took it, and doesn't show it yet.
@@ -61,6 +64,22 @@ impl Rerun {
             RerunState::Asked(at) => at.elapsed() < RERUN_SHOWS_WITHIN,
             RerunState::Failed(_) | RerunState::Unsure { .. } => false,
         }
+    }
+
+    /// Whether it is still being found out if GitHub took it.
+    fn is_unsure(&self) -> bool {
+        matches!(
+            self.state,
+            RerunState::Unsure {
+                read_since: false,
+                ..
+            }
+        )
+    }
+
+    /// Whether asking again now could run the jobs twice.
+    fn is_unsettled(&self) -> bool {
+        self.is_under_way() || self.is_unsure()
     }
 }
 
@@ -159,14 +178,42 @@ impl Activity {
 
     /// Whether it is still being found out if `run` runs again.
     fn is_unsure_of(&self, run: u64) -> bool {
-        self.reruns.get(&run).is_some_and(|rerun| {
-            matches!(
-                rerun.state,
-                RerunState::Unsure {
-                    read_since: false,
-                    ..
-                }
-            )
+        self.reruns.get(&run).is_some_and(Rerun::is_unsure)
+    }
+
+    /// Keeps what was asked for in pull request `number`, which is left, where
+    /// GitHub doesn't show it yet.
+    pub(super) fn leave_reruns(&mut self, repository: &GitHubRepoKey, number: u64) {
+        self.reruns_left
+            .push((repository.clone(), number, std::mem::take(&mut self.reruns)));
+        self.reruns_left.retain_mut(|(_, _, reruns)| {
+            reruns.retain(|_, rerun| rerun.is_unsettled());
+            !reruns.is_empty()
+        });
+    }
+
+    /// Takes back what [`Self::leave_reruns`] kept of it.
+    pub(in crate::pull_request_review) fn return_to_reruns(
+        &mut self,
+        repository: &GitHubRepoKey,
+        number: u64,
+    ) {
+        let left = self
+            .reruns_left
+            .iter()
+            .position(|(of, other, _)| of.same_repository(repository) && *other == number);
+        if let Some(left) = left {
+            self.reruns = self.reruns_left.swap_remove(left).2;
+            self.reruns.retain(|_, rerun| rerun.is_unsettled());
+        }
+    }
+
+    /// The `run` asked for, in whichever pull request.
+    fn rerun_mut(&mut self, run: u64) -> Option<&mut Rerun> {
+        self.reruns.get_mut(&run).or_else(|| {
+            self.reruns_left
+                .iter_mut()
+                .find_map(|(_, _, reruns)| reruns.get_mut(&run))
         })
     }
 
@@ -439,20 +486,25 @@ impl State {
         run: u64,
         result: Result<(), NotAsked>,
     ) -> ActionTask {
-        if generation != self.generation {
-            if let Err(why) = result {
-                self.effects.push(super::super::Effect::Refused(
-                    super::super::viewed::refused_in(number, why.said()),
-                ));
-            }
-            return ActionTask::none();
+        // The pull request may have been left, and may be open again since.
+        let here = self.activity.reruns.contains_key(&run);
+        if generation != self.generation
+            && !here
+            && let Err(why) = &result
+        {
+            self.effects.push(super::super::Effect::Refused(
+                super::super::viewed::refused_in(number, why.said()),
+            ));
         }
-        let Some(rerun) = self.activity.reruns.get_mut(&run) else {
+        let Some(rerun) = self.activity.rerun_mut(run) else {
             return ActionTask::none();
         };
         match result {
             Ok(()) => {
                 rerun.state = RerunState::Asked(Instant::now());
+                if !here {
+                    return ActionTask::none();
+                }
                 // In place of a read under way, which may have begun before.
                 self.activity.outdate();
                 self.refresh_activity(true)
@@ -466,6 +518,9 @@ impl State {
                     why: error,
                     read_since: false,
                 };
+                if !here {
+                    return ActionTask::none();
+                }
                 // In place of a read under way, which may have begun before.
                 self.load_activity()
             }
@@ -693,16 +748,66 @@ mod tests {
         );
         assert!(state.activity.is_due(Instant::now()));
 
-        // Left since, the pull request is named with what went wrong.
+        // The job GitHub runs in its place has another number.
+        with_checks(&mut state, vec![check(9, "IN_PROGRESS")]);
+        assert!(state.activity.logs.is_empty());
+        assert!(!state.activity.awaits_rerun());
+    }
+
+    /// Leaving a pull request doesn't take back what was asked for there, so
+    /// coming back before GitHub shows it offers no second run.
+    #[test]
+    fn a_run_asked_for_again_is_still_under_way_on_coming_back() {
+        use super::super::super::Action as Review;
+        let (state, _) = test_support::state();
+        let mut state = state.with_descriptions(true);
+        let open = |state: &mut State, number: u64| {
+            drop(state.update(Review::Open(test_support::target(number))));
+        };
+        let answer = |state: &mut State, generation: u64, result| {
+            act(
+                state,
+                Action::RerunAnswered {
+                    generation,
+                    number: 7,
+                    run: 5,
+                    result,
+                },
+            );
+        };
+        open(&mut state, 7);
+        with_checks(&mut state, vec![check(8, "FAILURE")]);
+        act(&mut state, Action::Rerun);
+        let asked_in = state.generation;
+
+        // Another's checks say nothing of it, and wait for none.
+        open(&mut state, 8);
+        with_checks(&mut state, vec![check(20, "FAILURE")]);
+        assert!(!state.activity.awaits_rerun());
+        open(&mut state, 7);
+        with_checks(&mut state, vec![check(8, "FAILURE")]);
+        assert!(state.activity.is_rerunning(5), "not answered yet");
+        assert!(!state.can_rerun(5));
+
+        // GitHub takes it while the pull request is left again.
+        open(&mut state, 8);
+        answer(&mut state, asked_in, Ok(()));
+        open(&mut state, 7);
+        with_checks(&mut state, vec![check(8, "FAILURE")]);
+        assert!(!state.can_rerun(5), "GitHub doesn’t show it yet");
+        with_checks(&mut state, vec![check(9, "FAILURE")]);
+        assert!(state.can_rerun(5), "it ran, and failed again");
+
+        // Refused meanwhile, the pull request is named with what went wrong,
+        // and the jobs can be asked for again.
+        act(&mut state, Action::Rerun);
+        let asked_in = state.generation;
+        open(&mut state, 8);
         drop(state.take_effects());
-        act(
+        answer(
             &mut state,
-            Action::RerunAnswered {
-                generation: generation.wrapping_sub(1),
-                number: 7,
-                run: 5,
-                result: Err(NotAsked::Refused("Not allowed".into())),
-            },
+            asked_in,
+            Err(NotAsked::Refused("Not allowed".into())),
         );
         assert_eq!(
             state.take_effects(),
@@ -710,11 +815,9 @@ mod tests {
                 "Pull request #7: Not allowed".into()
             )]
         );
-
-        // The job GitHub runs in its place has another number.
-        with_checks(&mut state, vec![check(9, "IN_PROGRESS")]);
-        assert!(state.activity.logs.is_empty());
-        assert!(!state.activity.awaits_rerun());
+        open(&mut state, 7);
+        with_checks(&mut state, vec![check(9, "FAILURE")]);
+        assert!(state.can_rerun(5));
     }
 
     #[test]
