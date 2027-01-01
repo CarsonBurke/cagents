@@ -594,7 +594,7 @@ impl Server {
             takes_once: true,
             ended_turn,
             delegation_restrictions: Some(confinement.restrictions),
-            sandbox_lifted: confinement.sandbox_lifted,
+            sandbox_lifted: Some(confinement.sandbox_lifted),
             record_changes: self.actor.record_changes(),
             preserves_tool_rules: self.actor.preserves_tool_rules(),
             work_hold: Some(work_hold),

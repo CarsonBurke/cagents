@@ -1026,7 +1026,11 @@ impl Adapter for Acp {
         }
         let target = self.restart_to.take()?;
         // The process goes on in its mode, whichever step of this failed.
-        let restarted = self.restarted(&target).map_err(|why| {
+        let restarted = self.restarted(&target).map_err(|mut why| {
+            if self.muse_server.is_some() && target != BYPASS {
+                // It asks already, so only this is left to say.
+                why.push_str(" Muse's sandbox is still off.");
+            }
             if permission::is_reported(&why) {
                 why
             } else {

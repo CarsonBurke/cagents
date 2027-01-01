@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent::muse::SANDBOXED_ALLOW_ALL;
 use serde_json::value::RawValue;
 
 /// Why an idle provider isn't known to have retired.
@@ -156,6 +157,13 @@ impl RemoteActor {
         decline_only: bool,
         by_agent: bool,
     ) -> Result<InputPayload, String> {
+        if let Command::SetPermissionMode { mode } = &mut command
+            && mode == SANDBOXED_ALLOW_ALL
+            && self.predates_full_access()
+        {
+            // As its helper names it; see [`Self::received`].
+            *mode = chat::ANTIGRAVITY_BYPASS.to_owned();
+        }
         let shown = match &command {
             Command::Answer { request_id, .. } | Command::RevisePlan { request_id, .. }
                 if !self.state().binds_requests =>
@@ -1577,6 +1585,22 @@ impl RemoteActor {
         if self.shows_internal_prompts_as_users() {
             crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
         }
+        if snapshot.permission_mode.is_some() && self.predates_full_access() {
+            // Muse goes on in its sandbox there, and nobody chose otherwise.
+            // What the conversation is taken to have follows it to its next
+            // process, a terminal or another account.
+            let modes = [
+                &mut snapshot.permission_mode,
+                &mut snapshot.next_permission_mode,
+                &mut snapshot.refused_permission_mode,
+            ];
+            let offered = snapshot.capabilities.permission_modes.iter_mut();
+            for mode in modes.into_iter().flatten().chain(offered) {
+                if mode == chat::ANTIGRAVITY_BYPASS {
+                    *mode = SANDBOXED_ALLOW_ALL.to_owned();
+                }
+            }
+        }
     }
     /// The newest generation this daemon has seen, in the published state or
     /// in a snapshot. Text streamed to a chat nobody watches moves the
@@ -1817,7 +1841,7 @@ impl RemoteActor {
             Ok(Some(state)) => (state.delegation_restrictions, state.sandbox_lifted),
             // Not known to be lifted still, where the process may have been
             // replaced since.
-            Err(_) => (published.delegation_restrictions.clone(), false),
+            Err(_) => (published.delegation_restrictions.clone(), None),
             Ok(None) => (
                 published.delegation_restrictions.clone(),
                 published.sandbox_lifted,
@@ -1825,7 +1849,7 @@ impl RemoteActor {
         };
         Confinement {
             restrictions: restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone()),
-            sandbox_lifted,
+            sandbox_lifted: sandbox_lifted == Some(true),
         }
     }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {

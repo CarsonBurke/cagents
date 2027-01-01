@@ -1026,6 +1026,27 @@ fn start_publishing_inner(
             (None, policy)
         }
     };
+    // Muse's launch decides whether it has a sandbox, and it can act before it
+    // is given another mode, so one that allows less starts in that.
+    if process_launch.provider == Provider::Muse
+        && !as_defined
+        && !saved_history_only
+        && source.is_none()
+        && restart_launch.is_none()
+        && let Some(mode) = kept_mode_within_limits(host, &requested_source, &process_launch)
+        && chat::acp_permission_mode(&process_launch.recipe, Provider::Muse).is_some_and(
+            |launched| {
+                launched != mode
+                    && crate::agent_execution::permission::allows_no_more(
+                        Provider::Muse,
+                        &launched,
+                        &mode,
+                    )
+            },
+        )
+    {
+        chat::apply_native_permission_mode(&mut process_launch.recipe, Provider::Muse, &mode);
+    }
     if !saved_history_only
         && source.is_none()
         && direct_resume

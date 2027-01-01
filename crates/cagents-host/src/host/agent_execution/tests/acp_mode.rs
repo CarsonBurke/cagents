@@ -462,7 +462,17 @@ fn a_muse_lead_has_full_access_only_where_its_process_has_no_sandbox() {
     };
     keep_by(&retained);
     // An earlier release's helper: nothing restricts it, and no word of the
-    // sandbox that it has.
+    // sandbox that it has. Wherever the conversation goes on from there, it is
+    // taken to be in the sandbox.
+    let sandboxed = crate::agent::muse::SANDBOXED_ALLOW_ALL;
+    assert_eq!(retained.permission_mode().as_deref(), Some(sandboxed));
+    let offered = retained
+        .snapshot(None)
+        .unwrap()
+        .capabilities
+        .permission_modes;
+    assert!(offered.iter().any(|mode| mode == sandboxed));
+    assert!(!offered.iter().any(|mode| mode == bypass));
     assert_eq!(ceiling().tier(), Tier::AutoEdit);
     assert_eq!(
         ceiling().sandbox().as_deref(),
@@ -475,10 +485,10 @@ fn a_muse_lead_has_full_access_only_where_its_process_has_no_sandbox() {
             "{refused}"
         );
     }
-    helper.script.lock().unwrap().sandbox_lifted = true;
+    helper.script.lock().unwrap().sandbox_lifted = Some(true);
     assert_eq!(ceiling().tier(), Tier::Full);
     let mut script = helper.script.lock().unwrap();
-    script.sandbox_lifted = false;
+    script.sandbox_lifted = Some(false);
     script.delegation_restrictions = vec![Restriction::Sandbox];
     drop(script);
     assert_eq!(ceiling().tier(), Tier::AutoEdit);
@@ -710,6 +720,8 @@ fn a_late_follow_up_interrupt_leaves_the_next_interactive_turn_running() {
 
 #[test]
 fn muse_asks_nothing_where_the_person_chose_that() {
+    use crate::agent_execution::permission::Restriction;
+
     if isolated(
         "host::agent_execution::tests::acp_mode::muse_asks_nothing_where_the_person_chose_that",
     )
@@ -768,7 +780,25 @@ fn muse_asks_nothing_where_the_person_chose_that() {
         prompt(&host, &person, follow_up, false).unwrap().0.run.id
     };
 
+    let modes = || -> Vec<String> {
+        frames(&peer)
+            .iter()
+            .filter(|frame| frame["method"] == "session/set_config_option")
+            .filter(|frame| frame["params"]["configId"] == "mode")
+            .map(|frame| frame["params"]["value"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // Each crossing starts Muse again with the other choice of sandbox. It asks
+    // before that, and the new one is told so too.
+    let crossed = |sent: &[&str]| {
+        eventually(
+            || modes() == sent && handle.snapshot(None).is_some_and(|chat| chat.ready),
+            "Muse never started again",
+        );
+    };
     choose("manual");
+    crossed(&["allowAll", "promptUnmatched", "promptUnmatched"]);
+    assert_eq!(handle.confinement().restrictions, [Restriction::Sandbox]);
     let asked = ask("second");
     let [question]: [chat::Request; 1] = pending_requests(&host, agent).try_into().unwrap();
     command(Command::Answer {
@@ -779,16 +809,9 @@ fn muse_asks_nothing_where_the_person_chose_that() {
     assert_eq!(settled(&host, asked).state, State::Succeeded);
 
     choose("bypassPermissions");
+    crossed(&["allowAll", "promptUnmatched", "promptUnmatched", "allowAll"]);
+    assert!(handle.confinement().sandbox_lifted);
     assert_eq!(settled(&host, ask("third")).state, State::Succeeded);
-    let frames = frames(&peer);
-    let modes: Vec<_> = frames
-        .iter()
-        .filter(|frame| frame["method"] == "session/set_config_option")
-        .filter(|frame| frame["params"]["configId"] == "mode")
-        .map(|frame| frame["params"]["value"].as_str().unwrap())
-        .collect();
-    assert_eq!(modes, ["allowAll", "promptUnmatched", "allowAll"]);
-    // All of it in the process it began in.
     assert!(!handle.is_completed());
     assert!(close(&host, &person, agent).unwrap().closed);
 }
@@ -1177,7 +1200,8 @@ fn stopped_antigravity_recovers_a_mode_confirmed_after_readiness() {
     request(ClientRequest::ChatClose { chat_id: id });
 }
 
-/// Muse takes its mode from its launch alone.
+/// Muse takes its mode from its launch alone. One that left full access has its
+/// sandbox from the start, rather than once it is told its mode.
 #[test]
 fn a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened() {
     if isolated("host::agent_execution::tests::acp_mode::a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened").is_some() {
@@ -1187,12 +1211,25 @@ fn a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened() {
     let root = path.parent().unwrap();
     install_fixture_scripts(root);
     install_muse_account();
-    install_fixture_provider(root, "muse", "muse");
+    let peer = install_fixture_provider(root, "muse", "muse");
+    std::fs::write(peer.join("launches"), b"").unwrap();
+    let sandbox_off = || -> Vec<bool> {
+        std::fs::read_to_string(peer.join("launches"))
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let arguments: Vec<String> = serde_json::from_str(line).unwrap();
+                arguments
+                    .iter()
+                    .any(|argument| argument == "--disable-sandbox")
+            })
+            .collect()
+    };
     let Destination::New(spec) = &mut request.destination else {
         unreachable!()
     };
     spec.provider = Provider::Muse;
-    spec.permission_mode = Some("auto".into());
+    spec.permission_mode = Some("bypassPermissions".into());
     let person = Authority::default();
     let accepted = submit(&host, &person, request).unwrap();
     assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
@@ -1217,9 +1254,16 @@ fn a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened() {
         })
         .unwrap();
     drop(choosing);
-    eventually(|| is_manual(&first), "Muse did not confirm its new mode");
+    eventually(
+        || is_manual(&first) && sandbox_off() == [true, false],
+        "Muse did not start again in its new mode",
+    );
+    eventually(
+        || first.snapshot(None).is_some_and(|chat| chat.ready),
+        "Muse never got ready again",
+    );
     let mut running = first;
-    for key in ["first-reopening", "second-reopening"] {
+    for (earlier, key) in [(2, "first-reopening"), (3, "second-reopening")] {
         running.close().unwrap();
         let (next, _) = prompt(
             &host,
@@ -1237,6 +1281,9 @@ fn a_muse_agent_keeps_a_narrower_mode_each_time_it_is_reopened() {
         assert_eq!(run.state, State::Succeeded, "{run:?}");
         running = handle().1;
         assert!(is_manual(&running), "{key}");
+        let launches = sandbox_off();
+        assert_eq!(launches.len(), earlier + 1, "{key}");
+        assert!(!launches[earlier], "{key}");
     }
     crate::host::finish_chat_shutdown(&host).unwrap();
 }

@@ -3352,9 +3352,12 @@ A chat offers what its agent supports:
   the next turn. Muse runs commands in its own sandbox, except in **Allow all**,
   which turns the sandbox off and never asks. Choosing **Allow all** restarts Muse
   on the same chat once any running turn ends. Leaving it has Muse ask at once,
-  and restarts it with the sandbox back on when the turn ends. A chat that came
-  from a Muse terminal started with `--approval-mode never` shows **Allow all in
-  sandbox** and keeps the sandbox until you choose another mode. Contributor mode is always off and contributor models are not
+  and restarts it with the sandbox back on when the turn ends. A chat that an
+  earlier version of cagents started in **Allow all**, or that came from a Muse
+  terminal started with `--approval-mode never`, still has the sandbox and shows
+  **Allow all in sandbox**. To turn the sandbox off there, choose **Allow all**,
+  also after you reopen the chat. If it isn't offered, close and resume the chat
+  first. Contributor mode is always off and contributor models are not
   offered.
 
 Usage and cost are what the agent reports.

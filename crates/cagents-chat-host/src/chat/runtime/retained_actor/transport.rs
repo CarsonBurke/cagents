@@ -495,9 +495,10 @@ pub struct Resident {
     pub delegation_restrictions: Option<Vec<Restriction>>,
     /// Whether that process runs without the sandbox its provider otherwise
     /// keeps, as Muse's does where it allows everything. A helper that
-    /// predates it reports false, so the sandbox counts as on.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub sandbox_lifted: bool,
+    /// predates it says nothing, and the sandbox counts as on; see
+    /// [`RemoteActor::predates_full_access`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_lifted: Option<bool>,
     /// How often the conversation's record changed for a follower that had
     /// read it. A helper that predates it reports none, and serves none.
     #[serde(default)]
@@ -1247,7 +1248,7 @@ impl RemoteActor {
             takes_once: true,
             ended_turn: None,
             delegation_restrictions: Some(Vec::new()),
-            sandbox_lifted: false,
+            sandbox_lifted: None,
             record_changes: 0,
             preserves_tool_rules: false,
             work_hold: None,
@@ -1636,6 +1637,16 @@ impl RemoteActor {
     }
     /// Whether the helper was built before cagents recognized the prompts
     /// it sends, so what it shows still has them as the person's.
+    /// Whether this is a Muse conversation of a helper from before allowing
+    /// everything turned Muse's sandbox off. Its `bypassPermissions` is
+    /// [`SANDBOXED_ALLOW_ALL`](crate::agent::muse::SANDBOXED_ALLOW_ALL), unless
+    /// its launch turned the sandbox off by itself.
+    pub(super) fn predates_full_access(&self) -> bool {
+        let launch = &self.0.source.launch;
+        launch.provider == crate::agent::Provider::Muse
+            && self.state().sandbox_lifted.is_none()
+            && !crate::agent::muse::disables_sandbox(&launch.recipe.arguments)
+    }
     pub(super) fn shows_internal_prompts_as_users(&self) -> bool {
         !has_frame_capability(
             &self.0.identity.record,
