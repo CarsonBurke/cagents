@@ -537,7 +537,10 @@ pub(super) fn section(
     // One under its project is marked there.
     let here = nav.among_bots
         && match bots.iter().find(|bot| bot.selected) {
-            Some(bot) => bot.project.is_none() && collapsed && !compact,
+            Some(bot) => {
+                bot.project.is_none()
+                    && ((collapsed && !compact) || listed.iter().all(|bot| !bot.selected))
+            }
             None => true,
         };
 

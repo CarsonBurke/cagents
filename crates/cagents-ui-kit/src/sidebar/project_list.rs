@@ -2322,8 +2322,8 @@ fn request_rows(
     })
 }
 
-/// The rows of a project's bots, between its heading and its channels. As their
-/// order is the daemon's, none of them is dragged.
+/// The rows of a project's bots, between its heading and its channels. They are
+/// in the order of their names, so none of them is dragged.
 fn bot_rows<'a>(
     bots: impl Iterator<Item = &'a SidebarBot>,
     nav: &NavigationListState,
@@ -3513,14 +3513,19 @@ pub(super) fn project_view<'a>(
     // the project path.
     // Folded, the header speaks for every row under it, so its unread mark
     // stands for their work; open, the rows show their own.
-    let bots_news = bots::folded_news(folded_bots, rail::Badges::folded(header_attention));
+    let unfinished_mark = unfinished_status(unfinished, header_attention);
+    let mut own = rail::Badges::folded(header_attention);
+    if unfinished_mark.is_some() {
+        own.news = Some(rail::News::Agent(AttentionState::Unconfirmed));
+    }
+    let bots_news = bots::folded_news(folded_bots, own);
     let indicator = if let Some(news) = bots_news {
         Some(crate::interaction::tooltip(
             in_slot(bots::news_mark(news)),
             bots_need.clone().unwrap_or_default(),
         ))
     } else if let Some(left) = unfinished
-        && let Some(status) = unfinished_status(unfinished, header_attention)
+        && let Some(status) = unfinished_mark
     {
         // The mark stands for the header's news as well, which it hides.
         let news = Unfinished::news(unfinished, header_attention);
@@ -3553,8 +3558,7 @@ pub(super) fn project_view<'a>(
     let controls = commands.len() + 1;
     let project_identity = project_identity_row(
         entity,
-        selection == Some(SidebarSelection::Project(project_id))
-            || folded_bots.iter().any(|bot| bot.selected),
+        selection == Some(SidebarSelection::Project(project_id)),
         modal_open,
         false,
         &nav.query,
@@ -3900,7 +3904,7 @@ fn compact_project<'a>(
             | Some(SidebarSelection::Worktree { project_id, .. })
             | Some(SidebarSelection::PullRequest { project_id, .. })
             if project_id == entity.id
-    ) || (!expanded && project.bots.iter().any(|bot| bot.selected));
+    );
     let selection = if entity.channels.iter().any(|channel| channel.selected) {
         None
     } else {

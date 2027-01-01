@@ -1102,9 +1102,11 @@ fn a_bot_is_listed_under_the_project_it_works_in_while_that_is_listed() {
         repository: None,
         ..project_bot(&app, "2 from a daemon that names no repository")
     };
+    // Its project isn't open, though its folder is in one that is.
+    let within = app.sidebar_model.projects[0].repository.join("other");
     let elsewhere = Summary {
-        directory: "/fixture/other".into(),
-        repository: Some("/fixture/other/.git".into()),
+        directory: within.clone(),
+        repository: Some(within),
         ..project_bot(&app, "3 in a project that isn't open")
     };
     let general = bot("4 in none");

@@ -132,6 +132,15 @@ fn a_folded_project_shows_the_most_pressing_mark() {
         ),
         None
     );
+    // News of a bot leaves the mark of a chat that was cut off.
+    let cut_off = chats(Some(News::Agent(AttentionState::Unconfirmed)));
+    let told = SidebarBot {
+        unread: true,
+        ..SidebarBot::default()
+    };
+    assert_eq!(bots::folded_news(&[&told], chats(None)), Some(News::Unread));
+    assert_eq!(bots::folded_news(&[&told], cut_off), None);
+    assert_eq!(bots::folded_news(&all, cut_off), Some(waiting));
     assert_eq!(bots::folded_news(&[], chats(None)), None);
     assert_eq!(
         bots::folded_need(&all).as_deref(),

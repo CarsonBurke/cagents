@@ -1728,13 +1728,13 @@ and **Show it here** moves it as it is.
 ## Scheduled automations
 
 cagents calls an automation a bot. A bot that works in one project is listed in
-that project in the sidebar, above its channels. The **Bots** section lists the
-others. Choose **Bots** to list them all there, with **Run history** and
-**Commands** below them. A bot is a place of its own, as a channel is. Choose it to go there: it opens with its latest chat, or
-its page if it has none, and the chat's
-inspector leads to the page too. What you open there stays with the bot, and the
-channel you came from is as you left it. Choose the bot again to go to its latest
-chat.
+that project in the sidebar, above its channels, and a folded project shows when
+one of its bots needs you. The **Bots** section lists the others. Choose **Bots**
+to list them all there, with **Run history** and **Commands** below them. A bot is
+a place of its own, as a channel is. Choose it to go there: it opens with its
+latest chat, or its page if it has none, and the chat's inspector leads to the
+page too. What you open there stays with the bot, and the channel you came from is
+as you left it. Choose the bot again to go to its latest chat.
 
 To make one, right-click its project and choose **New bot**, or choose **+** above
 the **Bots** list. Say what the agent should do, when, and in which project or

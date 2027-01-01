@@ -428,14 +428,15 @@ impl Cagents {
                         .map(|project| (project.repository.as_path(), project.id))
                         .collect::<std::collections::HashMap<_, _>>()
                 });
-                // A daemon before this one names only the directory, which may
-                // be one of the project's other checkouts.
-                let place = row.repository.as_deref().unwrap_or(&row.directory);
-                let project = listed.get(place).copied().or_else(|| {
-                    self.project_holding(place)
+                let project = match &row.repository {
+                    Some(repository) => listed.get(repository.as_path()).copied(),
+                    // A daemon before this one names only the directory, which
+                    // may be one of the project's other checkouts.
+                    None => self
+                        .project_holding(&row.directory)
                         .map(|project| project.id)
-                        .filter(|project| !self.project_elsewhere(*project))
-                })?;
+                        .filter(|project| !self.project_elsewhere(*project)),
+                }?;
                 Some((row.id, project))
             })
             .collect()

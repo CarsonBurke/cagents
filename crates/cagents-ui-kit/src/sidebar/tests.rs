@@ -15658,6 +15658,29 @@ fn the_bots_heading_marks_a_place_that_has_no_row() {
     }
     let folded = marked(vec![bot(true)], true, true, SidebarMode::Expanded);
     assert_eq!(folded, ["Bots"]);
+
+    // So it does for one that a filter leaves out.
+    let asks = SidebarBot {
+        id: uuid::Uuid::from_u128(21),
+        end: Some(crate::bot::End::WaitsForInput),
+        ..bot(false)
+    };
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    model.set_bots(vec![bot(true), asks]);
+    let mut state = SidebarState::default();
+    state.set_among_bots(true);
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let heading = accessible_buttons(view(
+        &model,
+        &state,
+        SidebarMode::Expanded,
+        DEFAULT_EXPANDED_WIDTH,
+        false,
+    ))
+    .iter()
+    .find(|node| node.label().is_some_and(|label| label.starts_with("Bots")))
+    .and_then(|node| node.is_selected());
+    assert_eq!(heading, Some(true));
 }
 
 /// The row on screen is drawn as selected, and says that it is.
