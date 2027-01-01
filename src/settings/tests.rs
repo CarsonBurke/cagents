@@ -425,6 +425,10 @@ fn native_chat_preferences_default_and_round_trip() {
         "chat_expand_tool_groups",
         "chat_content_fraction",
         "panes_side_by_side",
+        "pane_gap",
+        "pane_corner_radius",
+        "pane_outline_width",
+        "pane_highlight_active",
     ] {
         table.remove(key);
     }
@@ -432,10 +436,23 @@ fn native_chat_preferences_default_and_round_trip() {
     assert!(!legacy.chat_expand_tool_groups);
     assert_eq!(legacy.chat_content_fraction, 0.5);
     assert_eq!(legacy.panes_side_by_side, DEFAULT_PANES_SIDE_BY_SIDE);
+    assert_eq!(
+        (
+            legacy.pane_gap,
+            legacy.pane_corner_radius,
+            legacy.pane_outline_width,
+            legacy.pane_highlight_active,
+        ),
+        (8, 10, 1, true)
+    );
     let customized = AppSettings {
         chat_expand_tool_groups: true,
         chat_content_fraction: 0.75,
         panes_side_by_side: 4,
+        pane_gap: 0,
+        pane_corner_radius: 24,
+        pane_outline_width: 4,
+        pane_highlight_active: false,
         ..legacy
     };
     let decoded: AppSettings = toml::from_str(&toml::to_string(&customized).unwrap()).unwrap();
@@ -449,6 +466,22 @@ fn native_chat_preferences_default_and_round_trip() {
             .validate()
             .is_err()
         );
+    }
+    for invalid in [
+        AppSettings {
+            pane_gap: 33,
+            ..customized.clone()
+        },
+        AppSettings {
+            pane_corner_radius: 25,
+            ..customized.clone()
+        },
+        AppSettings {
+            pane_outline_width: 5,
+            ..customized.clone()
+        },
+    ] {
+        assert!(invalid.validate().is_err());
     }
     for invalid in [0, 1, 9] {
         assert!(

@@ -397,6 +397,37 @@ const fn default_panes_side_by_side() -> u32 {
     DEFAULT_PANES_SIDE_BY_SIDE
 }
 
+/// The space between panes that share the workspace, in logical pixels,
+/// until the person sets their own.
+pub const DEFAULT_PANE_GAP: u16 = 8;
+pub const PANE_GAP: std::ops::RangeInclusive<u16> = 0..=32;
+
+const fn default_pane_gap() -> u16 {
+    DEFAULT_PANE_GAP
+}
+
+/// How round the corners of panes that share the workspace are, in logical
+/// pixels.
+pub const DEFAULT_PANE_CORNER_RADIUS: u16 = 10;
+pub const PANE_CORNER_RADIUS: std::ops::RangeInclusive<u16> = 0..=24;
+
+const fn default_pane_corner_radius() -> u16 {
+    DEFAULT_PANE_CORNER_RADIUS
+}
+
+/// How thick the outline of panes that share the workspace is, in logical
+/// pixels.
+pub const DEFAULT_PANE_OUTLINE_WIDTH: u16 = 1;
+pub const PANE_OUTLINE_WIDTH: std::ops::RangeInclusive<u16> = 0..=4;
+
+const fn default_pane_outline_width() -> u16 {
+    DEFAULT_PANE_OUTLINE_WIDTH
+}
+
+const fn default_pane_highlight_active() -> bool {
+    true
+}
+
 const fn default_chat_enter_sends() -> bool {
     true
 }
@@ -1277,6 +1308,17 @@ pub struct AppSettings {
     /// [`Self::default_column_fraction`], which now sizes every new pane.
     #[serde(default = "default_panes_side_by_side")]
     pub panes_side_by_side: u32,
+    /// The space between panes that share the workspace, and around them. A
+    /// pane alone fills the workspace, without a gap, corners or an outline.
+    #[serde(default = "default_pane_gap")]
+    pub pane_gap: u16,
+    #[serde(default = "default_pane_corner_radius")]
+    pub pane_corner_radius: u16,
+    #[serde(default = "default_pane_outline_width")]
+    pub pane_outline_width: u16,
+    /// Whether the active pane's outline stands out from the others'.
+    #[serde(default = "default_pane_highlight_active")]
+    pub pane_highlight_active: bool,
     /// Whether the window keeps a status bar along its bottom edge, which
     /// reports each signed-in provider account's usage limits.
     /// Hiding it also stops the account probes that feed it while
@@ -1701,6 +1743,10 @@ impl Default for AppSettings {
             chat_expand_tool_groups: false,
             chat_content_fraction: default_native_fraction(),
             panes_side_by_side: default_panes_side_by_side(),
+            pane_gap: default_pane_gap(),
+            pane_corner_radius: default_pane_corner_radius(),
+            pane_outline_width: default_pane_outline_width(),
+            pane_highlight_active: default_pane_highlight_active(),
             show_status_bar: default_show_status_bar(),
             account_usage_display: AccountUsageDisplay::default(),
             show_reset_countdown: default_show_reset_countdown(),
@@ -3199,6 +3245,19 @@ impl AppSettings {
         if !PANES_SIDE_BY_SIDE.contains(&self.panes_side_by_side) {
             return Err(SettingsError::Invalid(
                 "panes_side_by_side must be between 2 and 8",
+            ));
+        }
+        if !PANE_GAP.contains(&self.pane_gap) {
+            return Err(SettingsError::Invalid("pane_gap must be between 0 and 32"));
+        }
+        if !PANE_CORNER_RADIUS.contains(&self.pane_corner_radius) {
+            return Err(SettingsError::Invalid(
+                "pane_corner_radius must be between 0 and 24",
+            ));
+        }
+        if !PANE_OUTLINE_WIDTH.contains(&self.pane_outline_width) {
+            return Err(SettingsError::Invalid(
+                "pane_outline_width must be between 0 and 4",
             ));
         }
         if !(0.25..=1.0).contains(&self.default_column_fraction) {

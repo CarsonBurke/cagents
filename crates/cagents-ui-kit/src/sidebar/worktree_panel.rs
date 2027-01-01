@@ -1297,10 +1297,9 @@ fn source_control_panel<'a>(
     )
 }
 
-/// A source-control section of the context inspector's floating card, in
-/// pieces the card lays out itself. Everything is at its natural height: the
-/// card is as tall as its content and scrolls as one region once it runs out
-/// of room, so nothing here scrolls, fades at an edge or fills its height.
+/// A source-control section of the context inspector, in pieces the inspector
+/// lays out itself. Everything is at its natural height: the inspector scrolls
+/// as one region once it runs out of room, so nothing here scrolls, fades at an edge or fills its height.
 ///
 /// The body carries no horizontal inset of its own; the card insets its
 /// sections. Rows keep their own small inset for their hover fill.
@@ -1343,7 +1342,7 @@ pub struct InspectorPanel<'a> {
     pub body: Element<'a, SidebarAction>,
 }
 
-/// The Git section of the context inspector's floating card; see
+/// The Git section of the context inspector; see
 /// [`InspectorPanel`].
 pub fn git_inspector_panel<'a>(
     model: &'a SidebarModel,
@@ -1377,7 +1376,7 @@ pub fn git_inspector_panel_for<'a>(
     )
 }
 
-/// The Files section of the context inspector's floating card; see
+/// The Files section of the context inspector; see
 /// [`InspectorPanel`].
 pub fn files_inspector_panel<'a>(
     model: &'a SidebarModel,

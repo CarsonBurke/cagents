@@ -700,6 +700,7 @@ pub(super) mod tests {
             source_width,
             source_height,
             scrolled_by: 0,
+            corners: None,
         }
     }
 

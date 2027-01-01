@@ -424,6 +424,16 @@ fn setting_stepper<'a>(
     setting_field(label, detail, control)
 }
 
+/// Steps of one pixel through all of `range`.
+fn pixel_steps(range: std::ops::RangeInclusive<u16>, default: u16) -> Steps {
+    Steps {
+        min: f32::from(*range.start()),
+        max: f32::from(*range.end()),
+        step: 1.0,
+        default: f32::from(default),
+    }
+}
+
 /// Editor font size stepper: steps from the terminal's font size while unset,
 /// and resets back to following the terminal with an empty value.
 fn editor_font_size_setting<'a>(
@@ -1920,6 +1930,46 @@ vec![settings_group("", "", fields),            settings_group(
                         step_value,
                     )
                     .keywords("fit panes to window cycle pane width narrowest columns workspace slots panes_side_by_side"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_gap,
+                        SettingsField::PaneGap,
+                        pixel_steps(settings::PANE_GAP, settings::DEFAULT_PANE_GAP),
+                        pixels,
+                    )
+                    .keywords("pane gap gaps tiles tiling margin spacing pane_gap"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_corner_radius,
+                        SettingsField::PaneCornerRadius,
+                        pixel_steps(
+                            settings::PANE_CORNER_RADIUS,
+                            settings::DEFAULT_PANE_CORNER_RADIUS,
+                        ),
+                        pixels,
+                    )
+                    .keywords("rounded corners border radius rounding pane_corner_radius"),
+                    setting_stepper(
+                        "",
+                        &draft.pane_outline_width,
+                        SettingsField::PaneOutlineWidth,
+                        pixel_steps(
+                            settings::PANE_OUTLINE_WIDTH,
+                            settings::DEFAULT_PANE_OUTLINE_WIDTH,
+                        ),
+                        pixels,
+                    )
+                    .keywords("pane border width thickness frame pane_outline_width"),
+                    toggle(
+                        SettingsField::PaneHighlightActive,
+                        if draft.pane_outline_width == "0" {
+                            "Shows only while panes have an outline"
+                        } else {
+                            ""
+                        },
+                        draft.pane_highlight_active,
+                    )
+                    .keywords("focused pane border focus ring outline pane_highlight_active"),
                     toggle(
                         SettingsField::FocusFollowsMouse,
                         "",
@@ -4810,6 +4860,9 @@ mod keyboard_table_tests {
             ("New pane width", SettingsField::DefaultColumnFraction),
             ("Workspace layout", SettingsField::DefaultColumnFraction),
             ("Panes side by side", SettingsField::PanesSideBySide),
+            ("Pane gap", SettingsField::PaneGap),
+            ("Border radius", SettingsField::PaneCornerRadius),
+            ("Pane border", SettingsField::PaneOutlineWidth),
             ("Font family", SettingsField::TerminalFontFamily),
             (
                 "Installed monospace fonts",
@@ -4947,6 +5000,10 @@ mod keyboard_table_tests {
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
             SettingsField::PanesSideBySide,
+            SettingsField::PaneGap,
+            SettingsField::PaneCornerRadius,
+            SettingsField::PaneOutlineWidth,
+            SettingsField::PaneHighlightActive,
             SettingsField::TerminalKeepsShellKeys,
         ] {
             let page = announced_from(

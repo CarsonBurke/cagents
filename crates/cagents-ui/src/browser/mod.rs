@@ -8,6 +8,7 @@
 
 mod cef;
 mod content;
+mod corners;
 mod downloads;
 mod engine;
 mod file;
@@ -25,6 +26,7 @@ pub(crate) use cef::HOST_VERSION_MISMATCH;
 pub(crate) use cef::HostedPage;
 pub use cef::PageWindow;
 pub use content::{UnrenderableDocument, is_pdf_type};
+pub use corners::{CornerStyle, PageCorners};
 pub use downloads::BrowserDownloadsHandle;
 pub use engine::ProcessShutdown;
 pub use file::{Placement, ReceivedFile, Reserved, display_name, save_into};

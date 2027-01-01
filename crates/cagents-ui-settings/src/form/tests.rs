@@ -205,6 +205,25 @@ fn panes_side_by_side_takes_the_whole_count_the_stepper_writes() {
 }
 
 #[test]
+fn how_tiled_panes_look_is_saved_as_chosen() {
+    let settings = AppSettings::default();
+    let changed = |field, value| match settings_update(&settings, field, value) {
+        SettingsDecision::Persist(updated) => updated,
+        decision => panic!("{field:?} = {value:?} gave {decision:?}"),
+    };
+    assert_eq!(changed(SettingsField::PaneGap, "0").pane_gap, 0);
+    assert_eq!(
+        changed(SettingsField::PaneCornerRadius, "24.000").pane_corner_radius,
+        24
+    );
+    assert_eq!(
+        changed(SettingsField::PaneOutlineWidth, "2").pane_outline_width,
+        2
+    );
+    assert!(!changed(SettingsField::PaneHighlightActive, "false").pane_highlight_active);
+}
+
+#[test]
 fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
     let settings = AppSettings::default();
     let refusal = |field, value: &str| match settings_update(&settings, field, value) {
@@ -288,6 +307,21 @@ fn refused_values_are_explained_with_the_label_and_range_the_pane_shows() {
             SettingsField::PanesSideBySide,
             "-3",
             "Most panes side by side must be 2–8.",
+        ),
+        (
+            SettingsField::PaneGap,
+            "33",
+            "Space between panes must be 0–32 px.",
+        ),
+        (
+            SettingsField::PaneCornerRadius,
+            "70000",
+            "Pane corner radius must be 0–24 px.",
+        ),
+        (
+            SettingsField::PaneOutlineWidth,
+            "1.5",
+            "Pane outline must be 0–4 px.",
         ),
         (
             SettingsField::UiScale,
@@ -392,6 +426,7 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         | SettingsField::ShowResetCountdown
         | SettingsField::ComposerStatusBar(_)
         | SettingsField::DictationSends
+        | SettingsField::PaneHighlightActive
         | SettingsField::ShowStatusBar
         | SettingsField::ShowWorktreeChangesIcons
         | SettingsField::ShowMentionedPullRequests
@@ -488,6 +523,11 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
         }
         SettingsField::PanesSideBySide => {
             vec!["lots".into(), "1".into(), "9".into(), "4.5".into()]
+        }
+        SettingsField::PaneGap
+        | SettingsField::PaneCornerRadius
+        | SettingsField::PaneOutlineWidth => {
+            vec!["wide".into(), "-1".into(), "0.5".into(), "99999".into()]
         }
         SettingsField::InspectorWidth => vec!["wide".into(), "NaN".into()],
         // One-shot reset action that ignores its value and always succeeds.
@@ -621,6 +661,10 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::DictationModel,
         SettingsField::DictationSends,
         SettingsField::PanesSideBySide,
+        SettingsField::PaneGap,
+        SettingsField::PaneCornerRadius,
+        SettingsField::PaneOutlineWidth,
+        SettingsField::PaneHighlightActive,
         SettingsField::ShowStatusBar,
         SettingsField::AccountUsageDisplay,
         SettingsField::ShowResetCountdown,

@@ -4344,10 +4344,7 @@ impl Cagents {
         }
         // A page's box is as wide as the page.
         let card = self.hosting_pane(card);
-        self.workspace
-            .presentation_geometry()
-            .card(card)
-            .map_or(self.workspace.viewport_width(), |card| card.width())
+        self.presented_pane_width(card)
             .min(super::layout::READING_COLUMN)
     }
 

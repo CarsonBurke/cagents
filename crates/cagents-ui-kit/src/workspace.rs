@@ -2292,8 +2292,27 @@ impl Workspace {
                     .map(|card| (card.id, (offset - card.start) / card.width()))
             })
             .flatten();
+        // Opening a second pane gives the strip its gaps, and so another
+        // width, while the panes still move to where they were sent.
+        let moving = self.layout_transition.clone();
+        let camera = self.camera;
         self.viewport_width = width;
         self.rebuild_geometry();
+        if width > 0.0
+            && let Some(mut transition) = moving
+        {
+            // The strip is still as long as it is drawn, whatever it ends as.
+            self.camera = camera;
+            transition.geometry = self.geometry.clone();
+            Self::interpolate_layout(
+                &mut transition,
+                &self.geometry,
+                self.viewport_width,
+                self.config,
+            );
+            self.layout_transition = Some(transition);
+            self.visibility_bands = None;
+        }
         if let Some((id, fraction)) = anchor
             && let Some(card) = self.geometry.card(id)
         {
@@ -2309,7 +2328,17 @@ impl Workspace {
         {
             self.camera.jump_to(target);
         }
-        self.camera.clamp(self.geometry.max_offset(width));
+        self.clamp_camera();
+    }
+
+    /// Keeps the camera on the strip, which while it moves is as long as the
+    /// longer of what it is drawn as and what it ends as.
+    fn clamp_camera(&mut self) {
+        self.camera.clamp(
+            self.presentation_geometry()
+                .max_offset(self.viewport_width)
+                .max(self.geometry.max_offset(self.viewport_width)),
+        );
     }
 
     /// Records an exact offset sent to the native scrollable. A bounded ring
@@ -2413,11 +2442,7 @@ impl Workspace {
             self.visibility_bands = None;
         }
         let changed = self.camera.step(elapsed);
-        self.camera.clamp(
-            self.presentation_geometry()
-                .max_offset(self.viewport_width)
-                .max(self.geometry.max_offset(self.viewport_width)),
-        );
+        self.clamp_camera();
         self.refresh_visibility(changed)
     }
 
