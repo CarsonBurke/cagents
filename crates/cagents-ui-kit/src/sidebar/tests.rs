@@ -7855,7 +7855,7 @@ impl PanelKeys {
                 message,
                 SidebarAction::CommitSubjectEditorAction { .. }
                     | SidebarAction::CommitEditorAction {
-                        action: widget::text_editor::Action::ClearSelection,
+                        action: cosmic::iced::widget::text_editor::Action::ClearSelection,
                         ..
                     }
             )
