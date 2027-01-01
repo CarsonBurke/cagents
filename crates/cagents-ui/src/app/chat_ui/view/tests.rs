@@ -6293,6 +6293,7 @@ fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
         let mut frame = reader.frame();
         assert_eq!(frame.read().travel, 0.0, "the chat fits the view");
         assert!(!reader_says(&frame).contains(MARK));
+        frame.redraw();
     }
     // Then its last page of earlier messages comes, read from its middle.
     reader.publish(|snapshot| {
@@ -6301,9 +6302,9 @@ fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
     });
     reader.drain();
     reader.frame().scroll_to(600.0);
-    reader.lay_out();
+    reader.frame().redraw();
     reader.publish(|snapshot| snapshot.has_earlier = false);
-    reader.lay_out();
+    reader.frame().redraw();
     assert!(reader.runtime().beginning().is_none());
     let before = reader.runtime().scroll_memory.places(None);
     assert!(!before.is_empty());
@@ -6319,6 +6320,7 @@ fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
         let mut frame = reader.frame();
         assert_eq!(frame.read().top, 0.0);
         assert!(reader_says(&frame).contains(MARK), "it stays once shown");
+        frame.redraw();
     }
 }
 
