@@ -1597,7 +1597,7 @@ impl Cagents {
     /// Has channel `id` open on its conversation rather than on a finished
     /// sign-in left in front of it, which is an errand and not where the
     /// reader was. One still running is what they come back to.
-    fn set_aside_sign_in(&mut self, id: ChannelId) {
+    pub(super) fn set_aside_sign_in(&mut self, id: ChannelId) {
         let Some(index) = self
             .durable
             .channels

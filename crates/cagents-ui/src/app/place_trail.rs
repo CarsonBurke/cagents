@@ -220,6 +220,7 @@ impl Cagents {
         let shown = match place {
             Place::Channel(channel) => {
                 self.capture_workspace_history();
+                self.set_aside_sign_in(channel);
                 let shown = self.navigate_to_channel(channel);
                 self.select_sidebar_rows(SelectionRow::Channel(channel), SelectionIntent::Navigate);
                 shown
@@ -441,6 +442,7 @@ mod tests {
         app.note_place();
         assert_eq!(app.place_trail.back, back);
     }
+
     #[test]
     fn somewhere_new_ends_the_way_forward_from_a_place_with_no_name_too() {
         let bot = |id| Some(Place::Bot(Uuid::from_u128(id)));
