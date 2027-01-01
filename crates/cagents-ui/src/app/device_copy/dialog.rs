@@ -330,7 +330,7 @@ impl Cagents {
         ))
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
         let width = size.width.min(patch::MAX_WIDTH);
-        let body_width = (width - 2.0 * space::L - design::SCROLLBAR_GUTTER).max(1.0);
+        let body_width = (width - 2.0 * space::L).max(1.0);
         let body: Element<'_, Message> = match (copy.versions(), &comparison.prepared) {
             (Some(_), Some(prepared)) => prepared.view(
                 &comparison.view,
