@@ -74,7 +74,11 @@ impl Fact {
             Shape::Text => reveal(&self.value),
             Shape::Command => None,
         };
-        let detail = reveal_line(&self.detail);
+        // What an explanation says of several lines can have as many.
+        let detail = match self.shape {
+            Shape::Text => reveal(&self.detail),
+            Shape::Line | Shape::Command => reveal_line(&self.detail),
+        };
         let hid = value.is_some() || detail.is_some();
         if let Some(value) = value {
             self.value = value;

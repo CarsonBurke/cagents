@@ -19,20 +19,23 @@ pub struct CommandReview {
 }
 
 impl CommandReview {
-    /// `definition`, and what it replaces if that is a change to `former`.
+    /// `definition` beneath a title that calls the command `titled`, and what
+    /// it replaces if that is a change to `former`.
     pub fn new(
+        titled: &str,
         definition: &Definition,
         former: Option<&Definition>,
         accounts: &[AccountChoice],
         models: &Models,
     ) -> Self {
         let mut named = Vec::with_capacity(2);
-        // Its name is the title over these, so only another one is a row.
-        named.extend(
-            former
-                .filter(|former| former.name != definition.name)
-                .map(|former| replacing("Name", &definition.name, Some(&former.name), true)),
-        );
+        // The title over these has its name, so only another one is a row,
+        // whether or not what it replaces could be read.
+        let renamed = former.is_some_and(|former| former.name != definition.name);
+        if renamed || titled != definition.name {
+            let was = former.map(|former| former.name.as_str());
+            named.push(replacing("Name", &definition.name, was, renamed));
+        }
         let described = former.is_some_and(|former| former.description != definition.description);
         if described || !definition.description.is_empty() {
             let said = |definition: &Definition| match definition.description.as_str() {
@@ -279,7 +282,8 @@ mod tests {
     }
 
     fn lines(definition: &Definition, former: Option<&Definition>) -> String {
-        CommandReview::new(definition, former, &[], &Models::default())
+        let titled = &former.unwrap_or(definition).name;
+        CommandReview::new(titled, definition, former, &[], &Models::default())
             .lines()
             .join("\n")
     }
@@ -301,7 +305,7 @@ mod tests {
             label: "Work Codex".into(),
             new_chats: false,
         }];
-        let review = CommandReview::new(&asked, None, &accounts, &Models::default());
+        let review = CommandReview::new(&asked.name, &asked, None, &accounts, &Models::default());
         assert!(!review.revealed);
         assert_eq!(
             review.lines(),
@@ -342,6 +346,22 @@ mod tests {
         ] {
             assert!(said.contains(expected), "{expected} in {said}");
         }
+
+        // Its new name is said even where what it replaces can't be read.
+        let unread = CommandReview::new(&former.name, &changed, None, &[], &Models::default());
+        assert!(unread.lines().contains(&"Name: Ship it".to_owned()));
+
+        // A description's own lines are nothing hidden.
+        let mut described = definition();
+        described.description = "Verify the release.\nThen tag it.".into();
+        let review = CommandReview::new(
+            &former.name,
+            &former,
+            Some(&described),
+            &[],
+            &Models::default(),
+        );
+        assert!(!review.revealed, "{:?}", review.lines());
 
         // The other way round, what goes is said too.
         let said = lines(&former, Some(&changed));
@@ -391,7 +411,7 @@ mod tests {
     fn a_review_writes_out_what_does_not_show() {
         let mut asked = definition();
         asked.input_label = Some("Version\nPermissions: Plan\u{202e}".into());
-        let review = CommandReview::new(&asked, None, &[], &Models::default());
+        let review = CommandReview::new(&asked.name, &asked, None, &[], &Models::default());
         assert!(review.revealed);
         assert!(
             review

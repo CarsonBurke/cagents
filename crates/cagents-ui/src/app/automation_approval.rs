@@ -538,6 +538,21 @@ fn request_starts(proposal: &crate::automations::Proposal) -> String {
     crate::automation_ui::starts_by(&proposal.definition, &crate::ui_controls::Calendar::now())
 }
 
+/// Why an answer didn't go through, all of it: a long one scrolls.
+fn failure<'a>(reason: String) -> Element<'a, Message> {
+    let reason = design::body(reason)
+        .class(cosmic::theme::Text::Custom(design::destructive_text))
+        .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+    widget::container(widget::scrollable(reason))
+        .max_height(FAILURE_HEIGHT)
+        .width(Length::Fill)
+        .into()
+}
+
+/// How tall a failure gets before it scrolls: some six lines.
+const FAILURE_HEIGHT: f32 = 120.0;
+
 /// What its runs would be, and where they open, as its card says it.
 fn request_runs(proposal: &crate::automations::Proposal) -> String {
     let agent = &proposal.definition.agent;
@@ -556,17 +571,32 @@ fn request_runs(proposal: &crate::automations::Proposal) -> String {
 /// knows the command by.
 fn command_question(
     proposal: &crate::commands::Proposal,
+    former: Option<&crate::commands::Definition>,
     existing: &[crate::commands::Summary],
 ) -> String {
-    let name = &proposal.definition.name;
+    let name = command_name(proposal, former, existing);
     match proposal.change {
         crate::commands::Change::Create => format!("Save the command “{name}”?"),
-        crate::commands::Change::Edit { command, .. } => {
-            let saved = existing.iter().find(|row| row.id == command);
-            let name = saved.map_or(name, |row| &row.name);
-            format!("Change the command “{name}”?")
-        }
+        crate::commands::Change::Edit { .. } => format!("Change the command “{name}”?"),
     }
+}
+
+/// The name the person knows the command of a request by: the one it has now,
+/// by the command list or else by `former`, what the request would replace.
+fn command_name<'a>(
+    proposal: &'a crate::commands::Proposal,
+    former: Option<&'a crate::commands::Definition>,
+    existing: &'a [crate::commands::Summary],
+) -> &'a str {
+    let now = match proposal.change {
+        crate::commands::Change::Create => None,
+        crate::commands::Change::Edit { command, .. } => existing
+            .iter()
+            .find(|row| row.id == command)
+            .map(|row| &row.name)
+            .or(former.map(|former| &former.name)),
+    };
+    now.unwrap_or(&proposal.definition.name)
 }
 
 fn command_change_summary(
@@ -1001,7 +1031,7 @@ impl Cagents {
             Proposal::Command(command) => AutomationRequestProps {
                 id: command.id,
                 revision: command.revision,
-                heading: shown_line(command_question(command, &self.commands.rows)),
+                heading: shown_line(command_question(command, None, &self.commands.rows)),
                 review_name: shown_line(format!(
                     "Review the request to save command {}",
                     command.definition.name
@@ -1739,8 +1769,13 @@ impl Cagents {
             Proposal::Command(command) => {
                 let definition = &command.definition;
                 let former = state.replaced.get(&command.id);
-                let review =
-                    crate::command_ui::CommandReview::new(definition, former, &accounts, models);
+                let review = crate::command_ui::CommandReview::new(
+                    command_name(command, former, &self.commands.rows),
+                    definition,
+                    former,
+                    &accounts,
+                    models,
+                );
                 shown.revealed |= review.revealed;
                 let mut said = vec![asker];
                 if command.requested.variants != definition.variants {
@@ -1767,7 +1802,7 @@ impl Cagents {
                     );
                 }
                 (
-                    command_question(command, &self.commands.rows),
+                    command_question(command, former, &self.commands.rows),
                     said.join(" "),
                     warnings,
                     review.view(),
@@ -1838,7 +1873,7 @@ impl Cagents {
         let error = state
             .error
             .as_deref()
-            .map(|error| notice_surface_details(Shown::default().text(error).into_owned()));
+            .map(|error| failure(Shown::default().text(error).into_owned()));
         let controls = widget::column::with_capacity(2)
             .push_maybe(error)
             .push(controls)
@@ -3333,7 +3368,7 @@ pub(super) mod tests {
         let owner = crate::agent_execution::Lineage(crate::model::TerminalId::new());
         let proposal = command_proposal(owner);
         assert_eq!(
-            command_question(&proposal, &[]),
+            command_question(&proposal, None, &[]),
             "Save the command “Ship checklist”?"
         );
 
@@ -3368,8 +3403,15 @@ pub(super) mod tests {
             last_run_at: None,
         };
         assert_eq!(
-            command_question(&edit, &[saved]),
+            command_question(&edit, None, &[saved]),
             "Change the command “Release checklist”?"
+        );
+        let mut former = edit.definition.clone();
+        former.name = "Release checklist".into();
+        assert_eq!(
+            command_question(&edit, Some(&former), &[]),
+            "Change the command “Release checklist”?",
+            "before the command list loads"
         );
     }
 

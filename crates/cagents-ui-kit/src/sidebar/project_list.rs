@@ -2182,7 +2182,7 @@ fn request_rows(
             )
         };
         let description = format!(
-            "Review the request to schedule {}. {}",
+            "Review the request to turn on {}. {}",
             request.name, request.origin
         );
         let control = grid

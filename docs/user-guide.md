@@ -2143,8 +2143,8 @@ chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** shows the bot as its
 page will: what starts it, its project, where its runs open, agent, account, model
 and permissions, any command it runs first, and its instructions. Hidden characters
-are written out, such as `\u{200b}`. **Turn on** adds the bot and starts it;
-**Decline** adds nothing. The agent is told which you chose.
+are written out, such as `\u{200b}`. **Turn on** adds the bot,
+which then runs on its schedule; **Decline** adds nothing. The agent is told which you chose.
 
 You can also answer from a terminal:
 
