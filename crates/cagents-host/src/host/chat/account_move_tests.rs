@@ -631,6 +631,27 @@ fn a_move_needs_no_second_slot() {
     chat.assert_moved(response);
 }
 
+/// A conversation keeps the account picked for it, until the person picks
+/// another. Their window says so in what the conversation is to go on with.
+#[test]
+fn a_conversation_leaves_the_account_picked_for_it_only_when_told_to() {
+    use crate::account::routing::Hold;
+    let mut chat = AccountMove::new(false);
+    chat.source.id = TerminalId::new();
+    Hold::Pinned.record(&mut chat.source.launch.recipe);
+    chat.handle = open(&chat.host, &chat.source, None);
+    chat._kept.0 = CloseOnDrop(chat.handle.clone());
+    chat.generation = chat.handle.snapshot(None).unwrap().generation;
+    let (refused, _) = chat.run(|_| {});
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code, ProtocolErrorCode::NotAdmitted, "{refused:?}");
+    chat.assert_untouched();
+
+    Hold::Pinned.record(&mut chat.replacement.launch.recipe);
+    let (moved, _) = chat.run(|_| {});
+    chat.assert_moved(moved);
+}
+
 /// Whoever takes a switch back can use the conversation at once, so one taken
 /// back in time never reserves it.
 #[test]

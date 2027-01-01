@@ -24,7 +24,7 @@ impl Runtime {
     /// installed. The messages of a long chat that opens finish parsing over
     /// many updates, and each would otherwise look through the whole window
     /// and copy the session to find that nothing had been published.
-    pub(super) fn refresh_if_published(&mut self) {
+    pub(in crate::app::chat_ui) fn refresh_if_published(&mut self) {
         if !self.shows_publication() {
             self.refresh();
         }

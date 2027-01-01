@@ -781,6 +781,9 @@ impl Cagents {
         if workspace_admitted && let Some(stored) = self.replaced_draft(target) {
             return self.resume_replaced_draft(target, stored);
         }
+        if workspace_admitted && let Some(sent) = self.send_on_next_account(target, mode) {
+            return sent;
+        }
         if workspace_admitted && let Some(refresh) = self.wait_for_routing_usage(target, mode) {
             return refresh;
         }
