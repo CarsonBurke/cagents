@@ -1960,14 +1960,17 @@ impl State {
                     page::Action::Discarded(_, Ok(_)) | page::Action::ChannelReady(Ok(_))
                 );
                 let effects = page.update(action, self.local);
+                let id = page.id();
+                let listed = self.candidates.iter().find(|one| one.id == id);
+                // A page first answered after the list was read has yet to
+                // hear from it what the author was called.
+                if let Some(listed) = listed {
+                    page.name_author(listed);
+                }
                 // The page's candidate is the list's, newer.
                 let newer = page
                     .candidate()
-                    .filter(|candidate| {
-                        self.candidates
-                            .iter()
-                            .any(|listed| listed.id == candidate.id && listed != *candidate)
-                    })
+                    .filter(|candidate| listed.is_some_and(|listed| listed != *candidate))
                     .cloned();
                 if let Some(sessions) = page.sessions_changed() {
                     self.sessions = sessions;

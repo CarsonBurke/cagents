@@ -1418,6 +1418,13 @@ fn a_page_names_an_author_whose_session_is_gone() {
     read(&mut state, Ok(vec![named(Some("Cache keys"))]));
     assert_eq!(on_page(&state).as_deref(), Some("Cache keys"));
 
+    // So does one whose own answer comes after the list's.
+    let mut state = State::default();
+    let ticket = ask_for(&mut state, plain.id);
+    read(&mut state, Ok(vec![named(Some("Cache keys"))]));
+    answer(&mut state, ticket, plain.clone(), Vec::new());
+    assert_eq!(on_page(&state).as_deref(), Some("Cache keys"));
+
     // What a session still there is called now comes first.
     let now = Session {
         id: session(1),
@@ -1436,15 +1443,24 @@ fn a_page_names_an_author_whose_session_is_gone() {
 
 /// Opens `candidate`'s page in `state` and answers its read.
 fn show(state: &mut State, candidate: Candidate, events: Vec<Event>) {
-    let id = candidate.id;
-    let ticket = state
+    let ticket = ask_for(state, candidate.id);
+    answer(state, ticket, candidate, events);
+}
+
+/// Opens a candidate's page, and names the read it asks for.
+fn ask_for(state: &mut State, id: CandidateId) -> Ticket {
+    state
         .open_page(id)
         .into_iter()
         .find_map(|effect| match effect {
             Effect::Page(page::Effect::Show { ticket, .. }) => Some(ticket),
             _ => None,
         })
-        .expect("the page reads its candidate");
+        .expect("the page reads its candidate")
+}
+
+/// Answers the read of a page.
+fn answer(state: &mut State, ticket: Ticket, candidate: Candidate, events: Vec<Event>) {
     state.update(Action::Page(page::Action::Shown(
         ticket,
         Ok(Some(Box::new(page::Shown {
@@ -1881,7 +1897,7 @@ fn an_answer_for_a_page_since_left_never_lands_on_another() {
     state.update(Action::Answer(
         left,
         page::Action::Shown(
-            crate::live_read::Ticket::outdated(),
+            Ticket::outdated(),
             Ok(Some(Box::new(page::Shown {
                 candidate: first.clone(),
                 timeline: TimelinePage {
