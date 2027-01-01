@@ -4,6 +4,7 @@ use crate::agent_execution::transcript::{
     search::{Bound, DEFAULT_MATCHES, MAX_CONTEXT, Pattern, Sender, WINDOW_BYTES, Wanted},
 };
 use jiff::{Span, Timestamp, Zoned, civil};
+use std::borrow::Cow;
 
 #[derive(Debug, clap::Args)]
 pub struct TranscriptArgs {
@@ -142,14 +143,14 @@ fn bound_at(when: &str, now: &Zoned) -> Result<Bound, String> {
         return Ok(Bound::Entry(when.into()));
     }
     let here = |time: civil::DateTime| time.to_zoned(now.time_zone().clone());
-    // A date with a time also reads as a time alone, and that as a span, so
-    // each is tried before what it could be taken for.
-    let time = if let Ok(time) = when.parse::<Timestamp>() {
+    let padded = two_digit_hour(when);
+    // A date with a time also reads as a time alone, so it is tried first.
+    let time = if let Ok(time) = padded.parse::<Timestamp>() {
         Some(time)
-    } else if let Ok(time) = when.parse::<civil::DateTime>() {
+    } else if let Ok(time) = padded.parse::<civil::DateTime>() {
         here(time).ok().map(|time| time.timestamp())
     } else if when.contains(':')
-        && let Ok(clock) = when.parse::<civil::Time>()
+        && let Ok(clock) = padded.parse::<civil::Time>()
     {
         // The last time the clock said so.
         let today = here(now.date().to_datetime(clock));
@@ -161,8 +162,12 @@ fn bound_at(when: &str, now: &Zoned) -> Result<Bound, String> {
             today => today,
         };
         last.ok().map(|time| time.timestamp())
-    } else if let Ok(ago) = when.parse::<Span>() {
-        // Days are the clock's, so `1d` is this time yesterday.
+    } else if !when.contains(':')
+        && let Ok(ago) = when.parse::<Span>()
+    {
+        // With a colon it is a time no clock says, such as `25:00:00`, which
+        // would read as that many hours. Days are the clock's, so `1d` is this
+        // time yesterday.
         let then = now.checked_sub(ago.abs());
         Some(
             then.map_err(|_| format!("{when} is too long ago"))?
@@ -189,6 +194,22 @@ fn bound_at(when: &str, now: &Zoned) -> Result<Bound, String> {
         `2026-12-30 14:00`; or an entry ID"
             .into(),
     )
+}
+
+/// `when` with a zero before an hour of one digit, as in `9:15`, which the
+/// parsers of times refuse.
+fn two_digit_hour(when: &str) -> Cow<'_, str> {
+    let Some(colon) = when.find(':') else {
+        return when.into();
+    };
+    let hour = when[..colon]
+        .rfind([' ', 'T'])
+        .map_or(0, |before| before + 1);
+    if colon - hour == 1 {
+        format!("{}0{}", &when[..hour], &when[hour..]).into()
+    } else {
+        when.into()
+    }
 }
 
 /// `bound` as an option takes it, the same whenever that is.
@@ -241,10 +262,14 @@ mod tests {
             ("2 hours ago", "2026-12-30T15:00:00Z"),
             ("3d", "2026-12-27T17:00:00Z"),
             ("09:15", "2026-12-30T16:15:00Z"),
+            // A clock's time, not so many hours ago.
+            ("9:15", "2026-12-30T16:15:00Z"),
+            ("9:15:00", "2026-12-30T16:15:00Z"),
             // Not yet that late today.
             ("14:00", "2026-12-29T21:00:00Z"),
             ("2026-12-28", "2026-12-28T07:00:00Z"),
             ("2026-12-28 14:00", "2026-12-28T21:00:00Z"),
+            ("2026-12-28 9:05", "2026-12-28T16:05:00Z"),
             ("2026-12-28T14:00:00Z", "2026-12-28T14:00:00Z"),
         ] {
             assert_eq!(bound_at(when, &now), at(time), "{when}");
@@ -252,7 +277,15 @@ mod tests {
         for entry in ["5199ced19c", "1234567890", "msg_011Ch5xYz:0"] {
             assert_eq!(bound_at(entry, &now), Ok(Bound::Entry(entry.into())));
         }
-        for wrong in ["", "30", "soon", "yesterday morning", "25:00"] {
+        for wrong in [
+            "",
+            "30",
+            "soon",
+            "yesterday morning",
+            "25:00",
+            "25:00:00",
+            "9:5:00",
+        ] {
             assert!(bound_at(wrong, &now).is_err(), "{wrong}");
         }
         // Written out again, it says the same.
