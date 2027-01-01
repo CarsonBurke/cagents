@@ -3228,8 +3228,8 @@ such as `BUNDLED` for `assets/skills/cagents/SKILL.md` in
 is its last entry; the message names the hash to append. A Rust test checks
 the same, but this answers in seconds and runs on every pull request.
 
-The four named-tree reconciliation contracts share their cases between the root
-UI target and a focused workspace package. For edits confined to vendored
+The four named-tree reconciliation contracts share their cases between a test of
+`cagents-ui-kit` and a focused workspace package. For edits confined to vendored
 iced-core tree reconciliation, run the focused package first:
 
 ```sh
