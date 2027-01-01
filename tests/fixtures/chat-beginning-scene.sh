@@ -72,13 +72,16 @@ shot agent
 sleep 1
 shot open
 "$ne" drive click 'Hide delivery details' >/dev/null
-links=$("$ne" cli --json agent list | jq -er '[.data.agents[] | select(.name == "links")][0].id')
 in_config fixture-reply.md "$(for page in $(seq 1 30); do
     printf '%s\n\n' "Page $page: every link on it opens the page it names."
 done)"
-"$ne" cli agent send "$links" 'List every page you looked at.' >/dev/null
+# The new chat is beside the one that started it.
+beside=$((260 + (width - 260) * 3 / 4))
+"$ne" drive click "$beside,815" >/dev/null
+"$ne" drive type 'List every page you looked at.' >/dev/null
+"$ne" drive key Return >/dev/null
 sleep 6
-"$ne" drive scroll --at "$((260 + (width - 270) / 2)),400" v -- -80 >/dev/null
+"$ne" drive scroll --at "$beside,400" v -- -80 >/dev/null
 sleep 2
 shot top
 
