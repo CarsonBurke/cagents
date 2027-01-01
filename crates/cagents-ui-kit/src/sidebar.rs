@@ -4417,12 +4417,27 @@ impl NavigationListState {
         }
     }
 
+    /// What the project's linked worktrees ask for together.
+    ///
+    /// A repository can list thousands of worktrees and only a few have
+    /// anything to say, so each is looked up among those few.
     fn grouped_attention(&self, project: &SidebarProject) -> AttentionSummary {
         let primary = primary_worktree_id(project);
+        let first = WorktreeId::from_uuid(uuid::Uuid::nil());
+        let speaking: Vec<(WorktreeId, AttentionSummary)> = self
+            .worktree_attention_map()
+            .range((project.id, first)..)
+            .take_while(|((owner, _), _)| *owner == project.id)
+            .filter(|((_, worktree), _)| Some(*worktree) != primary)
+            .map(|((_, worktree), summary)| (*worktree, *summary))
+            .collect();
         let mut summary = AttentionSummary::default();
+        if speaking.is_empty() {
+            return summary;
+        }
         for worktree in &project.worktrees {
-            if Some(worktree.id) != primary {
-                summary.add(self.worktree_attention(project.id, worktree.id));
+            if let Ok(at) = speaking.binary_search_by_key(&worktree.id, |(id, _)| *id) {
+                summary.add(speaking[at].1);
             }
         }
         summary

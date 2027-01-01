@@ -2539,6 +2539,31 @@ fn rows_in_sidebar_order_match_the_list_as_drawn() {
 }
 
 #[test]
+fn a_worktrees_row_speaks_only_for_its_own_listed_linked_worktrees() {
+    use crate::agent::ActivityState;
+    let working =
+        || crate::agent::Activity::new(crate::agent::Provider::Claude, ActivityState::Working);
+    let entry = display_project();
+    let mut other = display_project();
+    other.id = ProjectId::new();
+    let (primary, linked) = (entry.worktrees[0].id, entry.worktrees[1].id);
+    let mut state = SidebarState::default();
+    state.set_agent_activity(CardId::new(), entry.id, primary, working());
+    state.set_agent_activity(CardId::new(), other.id, other.worktrees[1].id, working());
+    state.set_agent_activity(CardId::new(), entry.id, WorktreeId::new(), working());
+    assert_eq!(state.nav.grouped_attention(&entry).state(), None);
+    state.set_agent_activity(CardId::new(), entry.id, linked, working());
+    assert_eq!(
+        state.nav.grouped_attention(&entry),
+        state.nav.worktree_attention(entry.id, linked)
+    );
+    assert_eq!(
+        state.nav.grouped_attention(&entry).state(),
+        Some(AttentionState::Working)
+    );
+}
+
+#[test]
 fn worktree_display_rolls_up_strongest_attention_without_opening_group() {
     use crate::agent::ActivityState;
     let renderer = headless_renderer();
