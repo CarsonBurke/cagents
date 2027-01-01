@@ -1402,6 +1402,129 @@ fn sessions_on_linked_devices_list_with_their_device() {
     );
 }
 
+/// A listing that leaves linked devices out ends with how much runs on each
+/// and which it can't count; one of what needs attention lists it.
+#[test]
+fn a_listing_counts_what_runs_on_linked_devices() {
+    use cagents::agent_execution::topology::SessionFilter;
+    use cagents::device_trust::{DeviceSessions, RelayState, RowOwner, RowState};
+    let row = |id: usize, state| {
+        let id = format!("{id}c0fba49-0000-4000-8000-000000000001");
+        let mut row = remote_row(&id, "Port the parser", RowOwner::Person);
+        row.row.state = state;
+        row
+    };
+    let device = |name: &str, state, rows, left_out| DeviceSessions {
+        device: name.into(),
+        state,
+        rows,
+        left_out,
+    };
+    let shared = row(3, RowState::Idle);
+    let unreachable = |reason: &str| RelayState::BackingOff {
+        reason: reason.into(),
+    };
+    let devices = vec![
+        device("attic", unreachable("no route"), Vec::new(), 0),
+        device(
+            "lab",
+            RelayState::Connected,
+            vec![
+                row(1, RowState::Question),
+                row(2, RowState::Working),
+                shared.clone(),
+            ],
+            0,
+        ),
+        device("nas", unreachable("timed out"), Vec::new(), 0),
+        device("rack", RelayState::Connected, vec![shared], 2),
+        device("studio", RelayState::Connecting, Vec::new(), 0),
+        device("tower", RelayState::NeedsUpdate, Vec::new(), 0),
+    ];
+    let every = SessionFilter {
+        provider: None,
+        attention: false,
+    };
+    let read = |filter: SessionFilter, counted: bool| {
+        let mut directory = Sessions {
+            caller: None,
+            scope: Scope::Project("/fixture/.git".into()),
+            sessions: vec![live(Entry {
+                relation: Relation::Peer,
+                delegation: None,
+                ..entry()
+            })],
+        };
+        let mut elsewhere = Elsewhere::join(Ok(devices.clone()), &mut directory);
+        if counted {
+            elsewhere.count_only(&mut directory, filter);
+        }
+        let directory = filter.filter_sessions(directory);
+        let listing = Listing {
+            program: "cagents",
+            again: "cagents ls",
+            widened: false,
+            answerers_left_out: 0,
+            elsewhere: &elsewhere,
+            omitted_devices: &[],
+        };
+        let human = sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, 0);
+        let mut data = json!({});
+        elsewhere.report(&mut data);
+        (human, data)
+    };
+
+    let (plain, data) = read(every, true);
+    assert!(!plain.contains("Port the parser"), "{plain}");
+    assert!(
+        plain.contains(
+            "\n(+5 more chats and terminals on linked computers: lab 3, rack 2)\n\
+             (not counted, linked computers out of reach: attic, nas; still connecting: studio; on an older cagents: tower)\n"
+        ),
+        "{plain}"
+    );
+    assert!(
+        plain.ends_with("`cagents ls --all` lists every project and linked computers"),
+        "{plain}"
+    );
+    assert_eq!(
+        data["devices"],
+        json!([
+            { "device": "attic", "state": "unreachable", "reason": "no route" },
+            { "device": "lab", "state": "listed", "left_out": 3 },
+            { "device": "nas", "state": "unreachable", "reason": "timed out" },
+            { "device": "rack", "state": "listed", "left_out": 2 },
+            { "device": "studio", "state": "connecting" },
+            { "device": "tower", "state": "needs_update" },
+        ])
+    );
+
+    let attention = SessionFilter {
+        attention: true,
+        ..every
+    };
+    let (waiting, _) = read(attention, false);
+    assert!(waiting.contains("\nlab:1c0fba49"), "{waiting}");
+    assert_eq!(waiting.matches("Port the parser").count(), 1, "{waiting}");
+    assert!(
+        waiting.contains("(nas is out of reach, so what runs there isn't listed: timed out)"),
+        "{waiting}"
+    );
+
+    // Whose the rows a device had no room for are is unknown.
+    let codex = SessionFilter {
+        provider: Some(cagents::agent::Provider::Codex),
+        ..every
+    };
+    let (counted, _) = read(codex, true);
+    assert!(
+        counted.contains(
+            "(+3 more chats and terminals on linked computers: lab 3)\n(2 more on rack not looked at)\n"
+        ),
+        "{counted}"
+    );
+}
+
 /// A listing without linked devices adds nothing for them, and one that
 /// could not read them says so.
 #[test]
@@ -3529,7 +3652,7 @@ fn reason_yields_before_crushing_readable_title_and_never_drops_age() {
 }
 
 #[test]
-fn linked_devices_mode_includes_attention_and_notes_omitted_listings() {
+fn linked_devices_mode_includes_counts_or_notes_each_listing() {
     let base = || SessionsArgs {
         all: false,
         project: None,
@@ -3594,15 +3717,40 @@ fn linked_devices_mode_includes_attention_and_notes_omitted_listings() {
         LinkedDevices::NoteOmitted
     );
 
-    // Plain `ls`, `--all --tree`, and `--all --rollup` note omitted linked computers in human mode.
+    // Plain `ls` counts what runs on linked computers, and a project's listing leaves them out.
+    for human in [true, false] {
+        assert_eq!(
+            linked_devices_mode(&base(), false, human),
+            LinkedDevices::Count
+        );
+        assert_eq!(
+            linked_devices_mode(
+                &SessionsArgs {
+                    project: Some(PathBuf::from("shop")),
+                    ..base()
+                },
+                false,
+                human,
+            ),
+            LinkedDevices::Skip
+        );
+    }
+    // Selected fields print this computer's rows alone.
     assert_eq!(
-        linked_devices_mode(&base(), false, true),
-        LinkedDevices::NoteOmitted
-    );
-    assert_eq!(
-        linked_devices_mode(&base(), false, false),
+        linked_devices_mode(
+            &SessionsArgs {
+                fields: FieldsArgs {
+                    fields: vec!["id".into()]
+                },
+                ..base()
+            },
+            false,
+            false,
+        ),
         LinkedDevices::Skip
     );
+
+    // `--all --tree` and `--all --rollup` note omitted linked computers in human mode.
     assert_eq!(
         linked_devices_mode(
             &SessionsArgs {

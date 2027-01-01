@@ -35,7 +35,7 @@ const SAME_ACTION: [&[&str]; 7] = [
 /// Words that mean another command than [`SAME_ACTION`] finds beside them:
 /// the commands they were typed after, the words, and what to run.
 const ELSEWHERE: &[(&str, &[&str], &str)] = &[
-    ("", &["status", "list"], "sessions"),
+    ("", &["status"], "sessions"),
     ("", &["spawn", "start", "run"], "agent spawn"),
     ("", &["wait"], "agent wait"),
     ("", &["interrupt"], "agent interrupt"),

@@ -268,6 +268,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     }
     let human = super::human_output();
     let linked_devices = linked_devices_mode(&arguments, cagents::device::is_remote(), human);
+    let counts_elsewhere = linked_devices == LinkedDevices::Count;
     let containing = !arguments.all && arguments.project.is_none();
     let (scope, mut again) = if arguments.all {
         (Scope::All, "ls --all".to_owned())
@@ -306,7 +307,10 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Err(unexpected_reply());
     };
     let mut directory = listing.context.into_sessions();
-    let elsewhere = Elsewhere::join(devices, &mut directory);
+    let mut elsewhere = Elsewhere::join(devices, &mut directory);
+    if counts_elsewhere {
+        elsewhere.count_only(&mut directory, filter);
+    }
     let known_channels = if channel_titles_wanted {
         directory_channels(&directory)
     } else {
@@ -893,7 +897,7 @@ fn sessions_human(
     // prompts. The count is of those this listing left out, so name its
     // project as theirs.
     let answerers = answerers_left_out(listing.answerers_left_out);
-    let has_omitted_devices = !listing.omitted_devices.is_empty();
+    let has_omitted_devices = !listing.omitted_devices.is_empty() || listing.elsewhere.counts();
     let everything = match (&directory.scope, has_omitted_devices, answerers) {
         (Scope::All, false, Some(answerers)) => Some(format!("also lists {answerers}")),
         (Scope::All, true, None) => Some("also lists linked computers".to_owned()),
@@ -2634,6 +2638,8 @@ enum LinkedDevices {
     Skip,
     /// Include sessions on linked devices in the listing.
     Include,
+    /// Leave linked devices' sessions out, but say how many run on each.
+    Count,
     /// Leave linked devices' sessions out, and read linked device names from
     /// local `device-trust.json` with zero daemon IPC so human output can note
     /// that they were omitted.
@@ -2651,10 +2657,19 @@ fn linked_devices_mode(arguments: &SessionsArgs, remote: bool, human: bool) -> L
         && !arguments.rollup
     {
         LinkedDevices::Include
-    } else if human && arguments.project.is_none() {
-        LinkedDevices::NoteOmitted
-    } else {
+    } else if arguments.project.is_some() {
         LinkedDevices::Skip
+    } else if arguments.tree || arguments.rollup {
+        if human {
+            LinkedDevices::NoteOmitted
+        } else {
+            LinkedDevices::Skip
+        }
+    } else if arguments.fields.selected() {
+        // Selected fields print this computer's rows and nothing else.
+        LinkedDevices::Skip
+    } else {
+        LinkedDevices::Count
     }
 }
 
@@ -2696,7 +2711,15 @@ fn read_listing(
             BTreeMap::new()
         };
         let (devices, omitted_devices) = match linked_devices {
-            LinkedDevices::Include => (devices(&mut client), Vec::new()),
+            LinkedDevices::Include => (
+                devices(&mut client).map(Option::unwrap_or_default),
+                Vec::new(),
+            ),
+            LinkedDevices::Count => match devices(&mut client) {
+                // A daemon that can't count them: name the devices at least.
+                Ok(None) => (Ok(Vec::new()), locally_linked_devices()),
+                counted => (counted.map(Option::unwrap_or_default), Vec::new()),
+            },
             LinkedDevices::NoteOmitted => (Ok(Vec::new()), locally_linked_devices()),
             LinkedDevices::Skip => (Ok(Vec::new()), Vec::new()),
         };
@@ -2816,13 +2839,14 @@ fn locally_linked_devices_at(path: &std::path::Path) -> Vec<String> {
         .collect()
 }
 
-/// The sessions on the devices agents here may use. As with [`standings`], a
-/// listing stands without them, saying why, and `client` has no use after
-/// this.
-fn devices(client: &mut ControlClient) -> Devices {
+/// The sessions on the devices agents here may use; `None` from a daemon that
+/// knows of none. As with [`standings`], a listing stands without them, saying
+/// why, and `client` has no use after this.
+fn devices(
+    client: &mut ControlClient,
+) -> Result<Option<Vec<cagents::device_trust::DeviceSessions>>, String> {
     client
         .elsewhere(Authority::from_environment())
-        .map(Option::unwrap_or_default)
         .map_err(|error| error.to_string())
 }
 
