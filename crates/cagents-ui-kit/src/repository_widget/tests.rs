@@ -4092,7 +4092,7 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
             }
             "binary" => "binary data",
             "invalid utf8" => "not valid UTF-8",
-            "oversize" => "editable files are limited",
+            "oversize" => "over the 8 MiB limit for editing",
             _ => unreachable!(),
         };
         let cause = problem.cause().unwrap_or_default();
@@ -18921,9 +18921,9 @@ fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
             kind: OversizeKind::Image,
         },
     );
-    assert!(
-        detail.contains("images are limited to"),
-        "unexpected oversize image detail: {detail}"
+    assert_eq!(
+        detail,
+        "huge.png is 64.0 MiB, over the 64 MiB limit for images."
     );
 }
 

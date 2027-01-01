@@ -6503,10 +6503,12 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
         // document as for a text buffer, so the sentence names what was
         // actually applied rather than claiming the editable one for both.
         ReadOnlyReason::Oversize { bytes, limit, kind } => format!(
-            "{} is {bytes} bytes; {} are limited to {limit} bytes.",
+            "{} is {}, over the {} MiB limit for {}.",
             path.display(),
+            crate::image_surface::format_byte_size(*bytes),
+            limit / (1024 * 1024),
             match kind {
-                OversizeKind::Editable => "editable files",
+                OversizeKind::Editable => "editing",
                 OversizeKind::Image => "images",
                 OversizeKind::Document => "documents",
             }
