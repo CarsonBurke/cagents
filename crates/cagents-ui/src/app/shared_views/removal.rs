@@ -1,5 +1,6 @@
 //! Close retains its original shared source through asynchronous cleanup.
 use super::*;
+use crate::chat;
 use crate::workspace_model::{
     removal::{TerminalCleanupAuthority, TerminalRemovalReceipt},
     views::{CapturedTerminalSource, TerminalRemovalBasis},
@@ -9,6 +10,19 @@ use crate::workspace_model::{
 pub(in crate::app) struct RemovalSource {
     scope: Scope,
     change: Change,
+}
+
+impl RemovalSource {
+    /// The conversation it takes out of its view, for a chat's pane.
+    pub(in crate::app) fn chat(&self) -> Option<&chat::Session> {
+        match &self.change {
+            Change::RemoveSource { before, .. } => match &before.kind {
+                CardKind::Chat(session) => Some(session),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
 }
 
 impl Cagents {

@@ -295,6 +295,7 @@ impl Cagents {
         };
         self.dismiss_confirmation(QUESTION);
         self.shared_views.removals.remove(&intent.card);
+        self.forget_held_chat_close(intent.card);
         self.leave_chat_close_question(&intent)
     }
 

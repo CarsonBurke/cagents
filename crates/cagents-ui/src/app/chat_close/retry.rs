@@ -31,12 +31,14 @@ pub(in crate::app) struct HeldClose {
 }
 
 /// Whether a pane that held `closed` as the person closed it, and holds
-/// `current` now, still holds the same conversation.
+/// `current` now, still holds that conversation as they knew it. One that had
+/// nothing in it then, and has had its first message since, isn't what they
+/// closed any more.
 fn still_holds(closed: &chat::Session, current: &chat::Session) -> bool {
-    if closed.is_unstarted() && current.is_unstarted() {
-        closed.id == current.id
-    } else {
-        chat_ui::returned_pane_source_matches(closed, current)
+    match (closed.is_unstarted(), current.is_unstarted()) {
+        (true, true) => closed.id == current.id,
+        (false, false) => chat_ui::returned_pane_source_matches(closed, current),
+        _ => false,
     }
 }
 
@@ -70,21 +72,30 @@ impl Cagents {
         answered: bool,
     ) -> Task<Message> {
         let earlier = self.terminal_close_state.held_chats.remove(&card);
+        // What was captured may be what no longer holds. It also tells which
+        // conversation the person closed, where the pane holds another by now.
+        let captured = self
+            .shared_views
+            .removals
+            .remove(&card)
+            .and_then(|source| source?.chat().cloned());
         // A fenced pane waits for nothing this window can settle.
-        let conversation = self
+        let current = self
             .closing_conversation(card)
             .filter(|_| !self.shared_views.quarantined.contains(&card))
             .cloned();
-        let Some(conversation) = conversation else {
+        let Some(current) = current else {
             return Task::none();
         };
-        let mut held = earlier
-            .filter(|held| still_holds(&held.conversation, &conversation))
-            .unwrap_or(HeldClose {
-                conversation,
-                answered,
-                tries: 0,
-            });
+        let mut held = earlier.unwrap_or_else(|| HeldClose {
+            conversation: captured.unwrap_or_else(|| current.clone()),
+            answered,
+            tries: 0,
+        });
+        if !still_holds(&held.conversation, &current) {
+            self.report_chat_went_on(card);
+            return Task::none();
+        }
         let Some(wait) = WAITS.get(held.tries).copied() else {
             self.report_held_chat_close(card);
             return Task::none();
@@ -94,8 +105,7 @@ impl Cagents {
         let tries = held.tries;
         tracing::debug!(%card, tries, "a chat's close waits for its views");
         self.terminal_close_state.held_chats.insert(card, held);
-        // What was captured may be what no longer holds. Nothing is said yet.
-        self.shared_views.removals.remove(&card);
+        // Nothing is said yet.
         self.resolve_notice(NoticeKey::CloseKept(card));
         close_again_after(card, tries, wait)
     }
@@ -134,18 +144,19 @@ impl Cagents {
         };
         if !same {
             self.forget_held_chat_close(card);
-            let message = format!(
-                "{} moved on to another conversation as you closed it, so it was kept open. Close it again if you don't need that one either.",
-                self.notice_pane_subject(card)
-            );
-            self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
+            self.report_chat_went_on(card);
             return Task::none();
         }
-        // The person has gone on to something else, or another close is under
-        // way. This one goes on, and asks what it has to, after that. It waits
-        // here rather than in the queue, which doesn't know which conversation
-        // the person closed.
-        if self.close_queue_held() {
+        // The person has gone on to something else, or an update is about to
+        // take the window. What they answered before that may no longer be so.
+        // Closes of other panes it waits for in the queue, like any other.
+        if self.window_exit.update_prepared
+            || self.other_modal_is_open()
+            || self.chrome_ui.is_open()
+        {
+            if let Some(held) = self.terminal_close_state.held_chats.get_mut(&card) {
+                held.answered = false;
+            }
             return close_again_after(card, tries, WAITS[WAITS.len() - 1]);
         }
         let task = if answered {
@@ -163,6 +174,14 @@ impl Cagents {
             self.forget_held_chat_close(card);
         }
         task
+    }
+
+    fn report_chat_went_on(&mut self, card: CardId) {
+        let message = format!(
+            "{} went on to something new as you closed it, so it was kept open. Close it again if you don't need that either.",
+            self.notice_pane_subject(card)
+        );
+        self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
     }
 
     /// Says why `card` is still open and what to do about it.

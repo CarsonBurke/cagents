@@ -1594,7 +1594,7 @@ fn a_held_up_close_keeps_a_pane_that_moved_on_to_another_conversation() {
     assert!(app.terminal_close_state.held_chats.is_empty());
     let notices = notices(&app);
     assert!(
-        notices.len() == 1 && notices[0].contains("moved on to another conversation"),
+        notices.len() == 1 && notices[0].contains("went on to something new"),
         "{notices:?}"
     );
 }
@@ -1666,16 +1666,23 @@ fn a_held_up_close_waits_for_what_the_person_opened_since() {
     assert_eq!(held_up(&app, card), 2, "it isn't started over");
 
     settled_here(&mut app, &pane);
+    let wait = |app: &mut Cagents| {
+        for _ in 0..10 {
+            close_again(app, card);
+        }
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert_eq!(held_up(app, card), 2, "waiting its turn uses up no try");
+        assert!(!app.close_control_enabled(card));
+        assert!(notices(app).is_empty(), "{:?}", notices(app));
+    };
     app.window_exit.update_prepared = true;
-    for _ in 0..10 {
-        close_again(&mut app, card);
-    }
-    assert!(app.card_state(card).unwrap().existence.is_open());
-    assert_eq!(held_up(&app, card), 2, "waiting its turn uses up no try");
-    assert!(!app.close_control_enabled(card));
-    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
-
+    wait(&mut app);
     app.window_exit.update_prepared = false;
+    app.dialogs.transient_work_close = Some(cosmic::iced::window::Id::unique());
+    assert!(app.other_modal_is_open());
+    wait(&mut app);
+    app.dialogs.transient_work_close = None;
+
     close_again(&mut app, card);
     if app.dialogs.chat_close_confirm.is_some() {
         drop(app.confirm_chat_close());
@@ -1701,9 +1708,55 @@ fn a_held_up_close_that_waited_its_turn_keeps_another_conversation() {
     assert!(app.terminal_close_state.held_chats.is_empty());
     let notices = notices(&app);
     assert!(
-        notices.len() == 1 && notices[0].contains("moved on to another conversation"),
+        notices.len() == 1 && notices[0].contains("went on to something new"),
         "{notices:?}"
     );
+}
+
+/// The pane another window cleared between the person's close and its answer,
+/// or its turn, holds a conversation they never closed.
+#[test]
+fn a_close_captured_for_one_conversation_never_takes_the_next() {
+    for answered in [false, true] {
+        let (mut app, _, _, pane) = retained_chat_move_fixture();
+        let card = pane.id;
+        app.reset_shared_removal_for_new_close(card);
+        assert!(app.prepare_shared_removal(card));
+        changed_elsewhere(&mut app, &pane);
+        let listed = listed_kind(&app, card);
+        app.card_state_mut(card).unwrap().kind = listed;
+        drop(if answered {
+            app.begin_chat_close(card)
+        } else {
+            app.continue_chat_close(card)
+        });
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert!(app.terminal_close_state.held_chats.is_empty());
+        assert!(!app.shared_views.removals.contains_key(&card));
+        let notices = notices(&app);
+        assert!(
+            notices.len() == 1 && notices[0].contains("went on to something new"),
+            "{notices:?}"
+        );
+    }
+}
+
+/// Close others, or another press, adds nothing to a close that is held.
+#[test]
+fn a_held_up_close_is_not_made_twice() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    changed_elsewhere(&mut app, &pane);
+    drop(app.request_chat_close(card));
+    settled_here(&mut app, &pane);
+    for message in [Message::EndCard(card), Message::CloseCard(card)] {
+        drop(app.update(message));
+        assert!(app.card_state(card).unwrap().existence.is_open());
+        assert_eq!(held_up(&app, card), 1);
+    }
+    drop(app.continue_card_close(card, false));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(held_up(&app, card), 1);
 }
 
 /// Closed along with other panes, a chat its views hold up goes by itself too.

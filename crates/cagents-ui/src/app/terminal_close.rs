@@ -1189,8 +1189,9 @@ impl Cagents {
 
     fn close_card_as(&mut self, card: CardId, allow_active: bool, unasked: bool) -> Task<Message> {
         // Any pane waits behind a chat's question, so no second dialog opens
-        // underneath it and takes its keys.
-        if self.chat_close_asked(card) {
+        // underneath it and takes its keys. A chat whose close is held goes on
+        // by itself; only one closed without asking has something to add.
+        if self.chat_close_asked(card) || (!unasked && self.chat_close_held(card)) {
             return Task::none();
         }
         if self.chat_close_dialog_visible() {
