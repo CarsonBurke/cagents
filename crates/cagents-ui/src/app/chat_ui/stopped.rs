@@ -193,14 +193,17 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return;
         };
-        if runtime.after_stop != AfterStop::Asked || !runtime.snapshot.exited {
+        // A reply already on its way belongs to the old connection. The
+        // reader can have sent a fresh message while waiting for the next.
+        if !runtime.connected()
+            || runtime.after_stop != AfterStop::Asked
+            || !runtime.snapshot.exited
+        {
             return;
         }
         runtime.after_stop = resumes.map_or(AfterStop::Unasked, AfterStop::Known);
         if runtime.resumes_after_stop() {
-            // The turn this names ended with its provider.
-            runtime.followups_go = None;
-            runtime.followups_stopped = !runtime.followups.is_empty();
+            runtime.hold_after_stop();
             // The daemon waits only for what goes by itself.
             let _ = runtime.present();
         }
@@ -212,6 +215,16 @@ pub(super) const JOIN_REFUSED: &str =
     "This window couldn't join the chat. It may still be running.";
 
 impl Runtime {
+    /// The turn these messages waited for ended with its provider. Even a
+    /// follow-up waiting for a connection now waits for the reader.
+    pub(super) fn hold_after_stop(&mut self) {
+        self.followups_go = None;
+        self.followups_stopped = !self.followups.is_empty();
+        for followup in &mut self.followups {
+            followup.until_connected = false;
+        }
+    }
+
     /// Whether the provider stopped by itself and its daemon can start it
     /// again in this chat.
     pub(super) fn resumes_after_stop(&self) -> bool {

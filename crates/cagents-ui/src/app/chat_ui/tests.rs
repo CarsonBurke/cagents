@@ -29204,6 +29204,209 @@ fn restore_waiting_records_returned_ids_against_later_completed_queue() {
     assert_eq!(chat_runtime(&app, card).composer.text().trim(), msg.text);
 }
 
+/// Another client can restart Codex before this pane reads its last snapshot.
+/// The old queue is offered again by the daemon, and the reader may also
+/// have something held here and a newer draft in the composer.
+#[test]
+fn an_open_pane_rejoins_a_crashed_codex_restarted_elsewhere_without_sending() {
+    for saw_stop in [true, false] {
+        let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+        app.workspace.resize_viewport(1280.0);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.queued_messages = saved_queue();
+            snapshot.busy = !saw_stop;
+            snapshot.exited = saw_stop;
+        });
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        let source = runtime.session.clone();
+        runtime.replace_draft(text_editor::Content::with_text("Held in this window"));
+        runtime.queue_written(!saw_stop);
+        runtime.replace_draft(text_editor::Content::with_text("New draft"));
+        handle.detach_for_test();
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+        )));
+        drop(app.reattach_now(card, Instant::now()));
+        if !saw_stop {
+            // Even if the previous snapshot looked busy, no retry may
+            // start a provider after the first attachment failed.
+            let first = chat_runtime_attempt(&app, card);
+            assert_eq!(
+                app.chat_ui.attempt(card).unwrap().intent,
+                chat::Intent::RestoreExisting
+            );
+            fail_start(&mut app, first, "Still opening", chat::Recovery::Retry);
+            drop(app.reattach_now(card, Instant::now()));
+        }
+        let attempt = app
+            .chat_ui
+            .attempt(card)
+            .expect("reattach to the same chat");
+        assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+        assert_eq!(attempt.session, source);
+        let next = attempt.target;
+        let reply = presentation_text("from-phone", "The list looks current.");
+        let resumed = Snapshot {
+            ready: true,
+            session_id: source.launch.session_id.clone(),
+            items: vec![reply.clone()],
+            ..Snapshot::default()
+        };
+        answer_start(
+            &mut app,
+            next,
+            Ok(Arc::new(ClientHandle::fixture(source.clone(), resumed))),
+        );
+        drop(app.handle_chat_ui(Action::Wake(
+            next,
+            Wake::CompletedQueue {
+                source: Box::new(source),
+                messages: saved_queue(),
+                current: false,
+            },
+        )));
+        drop(app.handle_chat_ui(Action::DispatchQueued(next)));
+        let runtime = chat_runtime(&app, card);
+        assert!(runtime.connected());
+        assert_eq!(runtime.snapshot.items, [reply]);
+        assert!(!runtime.snapshot.exited);
+        assert_eq!(
+            runtime.composer.text().trim(),
+            "Then run the tests\nAnd summarize\nNew draft"
+        );
+        assert_eq!(
+            runtime.attachments,
+            [Attachment::file("/project/notes.txt")]
+        );
+        assert!(runtime.followups_wait_for_reader());
+        assert_eq!(runtime.combined_followups().0, "Held in this window");
+        assert!(runtime.commands.is_idle());
+    }
+}
+
+/// The reply to the old reader's question can arrive while the new reader
+/// is still connecting. Only a message the person just sent goes with it.
+#[test]
+fn an_open_pane_ignores_a_late_stop_reply_after_a_fresh_send() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.after_stop = AfterStop::Asked;
+    runtime.replace_draft(text_editor::Content::with_text("Held before the crash"));
+    runtime.queue_written(false);
+    let mut doubtful = Followup::new(
+        87,
+        "Check delivery first".into(),
+        Vec::new(),
+        runtime.held_prompt_anchor(),
+    );
+    doubtful.restored = Some(update_held::Restored::Doubtful);
+    runtime.followups.push(doubtful);
+    handle.detach_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+    )));
+    write(&mut app, card, "New question");
+    submit(&mut app, card);
+    let next = chat_runtime_attempt(&app, card);
+    assert_eq!(
+        app.chat_ui.attempt(card).unwrap().intent,
+        chat::Intent::RestoreExisting
+    );
+    assert!(chat_runtime(&app, card).holds_until_connected());
+    drop(app.handle_chat_ui(Action::AfterStopKnown(target, Some(true))));
+    let live = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    answer_start(&mut app, next, Ok(live));
+    assert_eq!(sent(&app, card).as_deref(), Some("New question"));
+    settle(&mut app, card, Ok(()));
+    drop(app.dispatch_queued(next));
+    assert_eq!(sent(&app, card), None);
+    assert_eq!(held(&app, card).as_deref(), Some("Check delivery first"));
+    assert_eq!(
+        chat_runtime(&app, card).composer.text().trim(),
+        "Held before the crash"
+    );
+}
+
+/// Neither an ordinary disconnect on a stopped provider nor a subscription
+/// lost before the provider named its conversation can authorize a restart.
+#[test]
+fn an_open_pane_needs_a_missing_subscription_and_a_confirmed_conversation() {
+    for detached in [false, true] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = live_chat(&mut app, (!detached).then_some(KNOWN_THREAD));
+        let runtime = chat_runtime(&app, card);
+        let target = runtime.target;
+        let handle = runtime.handle().unwrap().clone();
+        publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+        if detached {
+            handle.detach_for_test();
+        } else {
+            handle.disconnect_for_test();
+        }
+        drop(app.handle_chat_ui(Action::Wake(
+            target,
+            Wake::Disconnected("The connection ended".into()),
+        )));
+        drop(app.reattach_now(card, Instant::now()));
+        assert!(app.chat_ui.attempt(card).is_none());
+    }
+}
+
+/// A window that starts a resume by sending a fresh message can receive
+/// NOT_ATTACHED on its old subscription before the new one reports ready.
+/// That disconnect must not demote the fresh message that triggered the resume.
+#[test]
+fn a_local_send_to_resume_keeps_its_fresh_message_across_old_stream_detach() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.after_stop = AfterStop::Known(true);
+    write(&mut app, card, "Fresh question");
+    submit(&mut app, card);
+    let next = chat_runtime_attempt(&app, card);
+    assert!(app.start_carries_message(card));
+    assert!(chat_runtime(&app, card).holds_until_connected());
+
+    handle.detach_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+    )));
+    assert!(
+        chat_runtime(&app, card).holds_until_connected(),
+        "old-stream NOT_ATTACHED must not hold the fresh message back"
+    );
+
+    let live = fixture_handle(&app, card, Some(KNOWN_THREAD));
+    answer_start(&mut app, next, Ok(live));
+    assert_eq!(sent(&app, card).as_deref(), Some("Fresh question"));
+}
+
+/// A pane whose earlier resume attempt lost a race must still automatically
+/// reattach via RestoreExisting once its old subscription reports NOT_ATTACHED.
+#[test]
+fn a_failed_resume_still_reattaches_once_the_old_stream_detaches() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Codex);
+    publish(&mut app, target, &handle, |snapshot| snapshot.exited = true);
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.resume_failed = true;
+    handle.detach_for_test();
+    drop(app.handle_chat_ui(Action::Wake(
+        target,
+        Wake::Disconnected(chat::failure::NOT_ATTACHED.into()),
+    )));
+    assert!(!chat_runtime(&app, card).resumes_in_place());
+    drop(app.reattach_now(card, Instant::now()));
+    let attempt = app
+        .chat_ui
+        .attempt(card)
+        .expect("detached pane should reattach despite earlier failed resume");
+    assert_eq!(attempt.intent, chat::Intent::RestoreExisting);
+}
+
 /// A copy was saved, but Codex kept its queue. It is offered once Codex no
 /// longer has the messages.
 #[test]

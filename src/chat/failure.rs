@@ -401,6 +401,9 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
 /// run ended. A connection attached to that chat gets nothing else.
 pub const NOT_HOSTED: &str = "Exact native chat is not hosted; explicit recovery is required";
 
+/// The daemon still has this chat ID, but this connection has no subscription.
+pub const NOT_ATTACHED: &str = "Client is not attached to this chat";
+
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
     pub const HIDDEN: &str = "Make the chat visible before reading its cached content";
