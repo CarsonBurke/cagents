@@ -974,6 +974,7 @@ async fn device_images_above_8mib_use_the_dedicated_image_limit() {
         Path::new(WORKTREE),
         Path::new("too-big.png"),
         crate::editor::PdfTone::Original,
+        |_| false,
     )
     .unwrap();
     assert!(matches!(

@@ -24,7 +24,10 @@ use super::{
 use crate::{
     device_folders::DeviceSession,
     diff_view::read_repository_diff,
-    editor::{FileIoError, FileRead, PdfTone, unsaved::Place},
+    editor::{
+        FileIoError, FileRead, PdfTone,
+        unsaved::{self, Place},
+    },
     file_watch::FileWatch,
     repository::{
         CancellationToken, CommitSummary, DiffBasis, DiffContent, FileInventoryDigest,
