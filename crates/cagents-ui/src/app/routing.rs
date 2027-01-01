@@ -235,6 +235,7 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
         | Message::SelectConflictLayout(_)
         | Message::SettingsChanged { .. }
         | Message::TrustProject { .. }
+        | Message::ProjectPage(project_page::Action::Asked(_))
         | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
         | Message::DeviceWorktreeCleanup(
             device_worktree_cleanup::Action::Retry
@@ -481,6 +482,7 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 | Message::SelectConflictLayout(_)
                 | Message::SettingsChanged { .. }
                 | Message::TrustProject { .. }
+                | Message::ProjectPage(project_page::Action::Asked(_))
                 | Message::DeviceProjectTrust(device_project_trust::Action::Retry)
                 | Message::DeviceWorktreeCleanup(
                     device_worktree_cleanup::Action::Retry
@@ -546,7 +548,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
         | SidebarAction::ActivatePaletteWorkspace(activation),
     ) = message
     {
-        return activation.opens_workspace();
+        return activation.navigates();
     }
     matches!(
         message,
@@ -613,9 +615,10 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                     | SidebarAction::OpenPaletteResultInNewSlot(_)
                     | SidebarAction::CreatePullRequest { .. }
                     | SidebarAction::OpenSettings
+                    | SidebarAction::OpenProjectPage(_)
                     | SidebarAction::OpenBot(_)
                     | SidebarAction::TogglePinBot { .. }
-                    | SidebarAction::NewBot
+                    | SidebarAction::NewBot { .. }
                     | SidebarAction::AddBuiltinBot(_)
                     | SidebarAction::Bots(
                         sidebar::BotsAction::Do { .. }

@@ -14,17 +14,6 @@ pub const DISABLE_AUTOUPDATE_ENV: &str = "OPENCODE_DISABLE_AUTOUPDATE";
 /// primary agents keep their own names.
 pub const MODES: &[(&str, &str)] = &[("build", "default"), ("plan", "plan")];
 
-/// The cagents mode `mode` means: either OpenCode's own mode name (`build`,
-/// `plan`) or a cagents canonical mode name (`default`/`manual`, `plan`).
-pub fn approval_meaning(mode: &str) -> Option<&'static str> {
-    if mode == "manual" {
-        return Some("default");
-    }
-    MODES
-        .iter()
-        .find_map(|&(own, meaning)| (own == mode || meaning == mode).then_some(meaning))
-}
-
 /// Where OpenCode keeps its data (SQLite database and legacy storage):
 /// `$XDG_DATA_HOME/opencode`, falling back to `$HOME/.local/share/opencode`.
 pub fn data_root(launch: &LaunchRecipe, home: &Path) -> PathBuf {
@@ -48,11 +37,6 @@ pub fn config_root(launch: &LaunchRecipe, home: &Path) -> PathBuf {
         .filter(|config| config.is_absolute())
         .unwrap_or_else(|| home.join(".config"))
         .join("opencode")
-}
-
-/// What to tell a person whose OpenCode sign-in is missing or expired.
-pub fn sign_in_advice() -> &'static str {
-    "Run `opencode auth login` to sign in to OpenCode."
 }
 
 pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
@@ -117,6 +101,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--cors",
         "--replay-limit",
     ],
+    new_conversation_options: &[],
     switches: &[
         "--print-logs",
         "--pure",
@@ -140,9 +125,13 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         acp_program: None,
         acp_args: &["acp"],
         mode_option: "--agent",
+        unassured_modes: &[],
+        mode_switches: &[],
+        mode_fallback_option: None,
         effort_option: "--variant",
         modes: MODES,
-        default_mode: "build",
+        default_mode: Some("build"),
+        names_default_mode: true,
     }),
     chat_title: "OpenCode chat",
     family_label: "OpenCode",
@@ -205,14 +194,15 @@ mod tests {
 
     #[test]
     fn maps_opencode_modes_and_aliases() {
+        let acp = Provider::OpenCode.acp().unwrap();
         for (own, meaning) in MODES {
-            assert_eq!(approval_meaning(own), Some(*meaning));
-            assert_eq!(approval_meaning(meaning), Some(*meaning));
+            assert_eq!(acp.known_meaning(own), Some(*meaning));
+            assert_eq!(acp.known_meaning(meaning), Some(*meaning));
             assert!(Provider::OpenCode.check_permission_mode(own).is_ok());
             assert!(Provider::OpenCode.check_permission_mode(meaning).is_ok());
         }
-        assert_eq!(approval_meaning("manual"), Some("default"));
-        assert_eq!(approval_meaning("unknown"), None);
+        assert_eq!(acp.known_meaning("manual"), Some("default"));
+        assert_eq!(acp.known_meaning("unknown"), None);
     }
 
     #[test]

@@ -699,6 +699,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--project",
         "--settings",
     ],
+    new_conversation_options: &[],
     switches: &["--dangerously-skip-permissions", "--sandbox"],
     resume_flag: "--conversation",
     resume_precedes_options: false,
@@ -716,10 +717,14 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         // Telemetry stays off for cagents' ACP sessions.
         acp_args: &["acp", "--disable-telemetry"],
         mode_option: "--mode",
+        unassured_modes: &[],
+        mode_switches: &[],
+        mode_fallback_option: None,
         effort_option: "--effort",
         modes: MODES,
         // `--mode` takes only the other three.
-        default_mode: "default",
+        default_mode: Some("default"),
+        names_default_mode: false,
     }),
     chat_title: "Antigravity chat",
     family_label: "Antigravity",

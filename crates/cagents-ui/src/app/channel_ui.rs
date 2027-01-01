@@ -4696,6 +4696,7 @@ impl Cagents {
         self.mark_stopping();
         self.refresh_attention_projection();
         self.sync_bot_news();
+        self.follow_bot_projects();
         let window_facts = self.window_facts();
         let registry = self.workspace_model.identity;
         let durable = &self.durable;

@@ -274,6 +274,10 @@ pub fn label(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "bypassPermissions") => "Allow all",
         (Provider::OpenCode, "default") => "Build",
         (Provider::OpenCode, "plan") => "Plan",
+        (Provider::Vibe, "default") => "Ask",
+        (Provider::Vibe, "acceptEdits") => "Accept edits",
+        (Provider::Vibe, "auto") => "Smart approve",
+        (Provider::Vibe, "bypassPermissions") => "Auto-approve",
         // Antigravity's own name for its bypass, `always-proceed`.
         (Provider::Antigravity, "bypassPermissions") => "Always proceed",
         _ => generic_label(mode),
@@ -379,6 +383,11 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         (Provider::OpenCode, "plan") => {
             "Explore and plan without the editing tools; commands can still run"
         }
+        // Mistral Vibe's approval policies.
+        (Provider::Vibe, "default") => "Ask for approval before edits and commands",
+        (Provider::Vibe, "acceptEdits") => "Approve file edits without asking; ask before commands",
+        (Provider::Vibe, "auto") => "Approve safe actions automatically; ask before risky ones",
+        (Provider::Vibe, "bypassPermissions") => "Run every action without asking for approval",
         _ => generic_description(mode),
     }
 }

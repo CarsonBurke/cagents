@@ -382,6 +382,7 @@ fn unusable_first(provider: Provider, name: &str) -> bool {
             "compact", "shake", "handoff", "retry", "dump", "export", "share", "fresh",
         ],
         Provider::Muse | Provider::OpenCode => &["compact"],
+        Provider::Vibe => &["compact", "log", "retry"],
         Provider::Codex => &[],
     };
     unusable
@@ -527,7 +528,7 @@ fn own(provider: Provider) -> Vec<SlashCommand> {
         ],
         Provider::Codex => return vec![codex_goal()],
         // The one it is known to list summarizes a conversation.
-        Provider::Muse | Provider::OpenCode => &[],
+        Provider::Muse | Provider::OpenCode | Provider::Vibe => &[],
     };
     own.iter()
         .map(|(name, description)| SlashCommand {

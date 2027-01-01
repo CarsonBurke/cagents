@@ -61,12 +61,14 @@ mod prompt;
 mod rpc;
 pub(super) mod saved_history;
 mod saved_steps;
+mod session_launch;
 mod subagent_records;
 mod subagents;
 #[cfg(test)]
 mod tests;
 mod timers;
 mod tools;
+pub mod vibe;
 
 /// What an agent calls a conversation it has not named yet, as Muse's own
 /// session list does.
@@ -198,6 +200,7 @@ pub fn profile(provider: crate::agent::Provider) -> Option<&'static Profile> {
         crate::agent::Provider::Antigravity => Some(&antigravity::PROFILE),
         crate::agent::Provider::Muse => Some(&muse::PROFILE),
         crate::agent::Provider::OpenCode => Some(&opencode::PROFILE),
+        crate::agent::Provider::Vibe => Some(&vibe::PROFILE),
         _ => None,
     }
 }
@@ -448,6 +451,14 @@ fn prepare_startup(
         spec.environment
             .insert("MUSE_NO_AUTO_UPDATE".into(), "1".into());
         spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
+    }
+    if launch.provider == crate::agent::Provider::Vibe {
+        // Settings that skip every approval would do so in the modes that ask
+        // too, while the chat shows one of those. Auto-approve still asks
+        // nothing.
+        use crate::agent::vibe::BYPASS_ENV;
+        spec.environment.insert(BYPASS_ENV.into(), "false".into());
+        spec.unset_environment.remove(BYPASS_ENV);
     }
     let bypass = startup.bypass;
     let permission_arguments = if bypass {

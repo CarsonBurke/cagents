@@ -1406,6 +1406,7 @@ impl Cagents {
     /// can be seen.
     fn catch_up_watching(&mut self) -> Task<Message> {
         self.device_source_activity(true);
+        self.project_page.catch_up();
         // Someone is back to look: a project the device lost is read now.
         self.device_ui.probe.wake(Instant::now());
         Task::batch([

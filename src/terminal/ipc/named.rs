@@ -407,6 +407,33 @@ impl Operation for RemoveAgentName {
     type Reply = RemoveAgentNameReply;
 }
 
+/// Gives a project the person's name for it, which every window shows. Its
+/// folder keeps its name, and opening the project again changes neither. Only
+/// the person may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProject {
+    /// The open project's key in the registry.
+    pub repository: std::path::PathBuf,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProjectReply {
+    /// What the project is called now.
+    pub name: String,
+    /// The model sequence that includes the name.
+    pub sequence: u64,
+}
+
+impl Operation for RenameProject {
+    const CAPABILITY: Capability = Capability::RenameProject;
+    type Reply = RenameProjectReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Arranges the shared workspace as a window's drag would: a pane's place or
 /// width in its strip, a channel's place in its project's sidebar list, or a
 /// project's place among the projects. An agent arranges what it could
@@ -3137,6 +3164,51 @@ mod tests {
     }
 
     #[test]
+    fn rename_project_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/workspace.project.rename.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RenameProject::CAPABILITY;
+        let asked = RenameProject {
+            repository: "/project".into(),
+            name: "Field notes".into(),
+        };
+        let answered = RenameProjectReply {
+            name: "Field notes".into(),
+            sequence: 9,
+        };
+        let request = NamedEnvelope::new(336, 45, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<RenameProject>().unwrap(), asked);
+        let response = NamedEnvelope::new(336, 45, proof, feature, &answered).unwrap();
+        assert_eq!(
+            response.decode_payload::<RenameProjectReply>().unwrap(),
+            answered
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn remove_agent_name_frames_match_the_recording() {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
         // changes shape afterwards.
@@ -4526,6 +4598,7 @@ mod tests {
             builtin: None,
             pinned: false,
             project_agnostic: false,
+            repository: None,
             trigger_label: None,
             trigger_count: 0,
             other_triggers: Vec::new(),
@@ -8628,121 +8701,235 @@ mod tests {
     fn named_operations_withhold_newer_providers_from_older_peers_and_keep_them_for_current_peers()
     {
         use crate::agent::{Activity, ActivityState, Provider};
-        use crate::terminal_ipc::{BACKGROUND_WORK, OPENCODE, PROTOCOL_VERSION};
+        use crate::terminal_ipc::{BACKGROUND_WORK, MISTRAL_VIBE, OPENCODE, PROTOCOL_VERSION};
 
         let proof = HostSessionProof {
             host_session_id: "named-provider".into(),
             boot_id: "boot".into(),
             host_incarnation: "incarnation".into(),
         };
-        let route = ChatAccountRoute {
-            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
-            provider: Provider::OpenCode,
-            repository: Some("/repo".into()),
-            preferred: "opencode/system".parse().unwrap(),
-            model: None,
-            reasoning_effort: None,
-        };
-        assert!(
-            NamedEnvelope::new(
-                OPENCODE - 1,
+        for (provider, introduced, account, program) in [
+            (Provider::OpenCode, OPENCODE, "opencode/system", "opencode"),
+            (Provider::Vibe, MISTRAL_VIBE, "vibe/system", "vibe"),
+        ] {
+            let route = ChatAccountRoute {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                provider,
+                repository: Some("/repo".into()),
+                preferred: account.parse().unwrap(),
+                model: None,
+                reasoning_effort: None,
+            };
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    1,
+                    proof.clone(),
+                    ChatAccountRoute::CAPABILITY,
+                    &route,
+                )
+                .is_err(),
+                "older peers must not receive {provider:?} in a named operation"
+            );
+            let current = NamedEnvelope::new(
+                PROTOCOL_VERSION,
                 1,
                 proof.clone(),
                 ChatAccountRoute::CAPABILITY,
                 &route,
             )
-            .is_err(),
-            "older peers must not receive Provider::OpenCode in a named operation"
-        );
-        let current = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            1,
-            proof.clone(),
-            ChatAccountRoute::CAPABILITY,
-            &route,
-        )
-        .unwrap();
-        assert_eq!(current.decode_payload::<ChatAccountRoute>().unwrap(), route);
+            .unwrap();
+            assert_eq!(current.decode_payload::<ChatAccountRoute>().unwrap(), route);
 
-        // Fixed-layout `Recorded<T, PROTOCOL>` replies still allow newer
-        // providers for current peers while withholding them from older peers.
-        let recorded = Recorded::<ChatAccountRoute, BACKGROUND_WORK>(route.clone());
-        assert!(
-            NamedEnvelope::new(
-                OPENCODE - 1,
+            // Fixed-layout `Recorded<T, PROTOCOL>` replies still allow newer
+            // providers for current peers while withholding them from older peers.
+            let recorded = Recorded::<ChatAccountRoute, BACKGROUND_WORK>(route.clone());
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    2,
+                    proof.clone(),
+                    SessionListingV2::CAPABILITY,
+                    &recorded,
+                )
+                .is_err()
+            );
+            let current_recorded = NamedEnvelope::new(
+                PROTOCOL_VERSION,
                 2,
                 proof.clone(),
                 SessionListingV2::CAPABILITY,
                 &recorded,
             )
-            .is_err()
-        );
-        let current_recorded = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            2,
-            proof.clone(),
-            SessionListingV2::CAPABILITY,
-            &recorded,
-        )
-        .unwrap();
-        assert_eq!(
-            current_recorded
-                .decode_payload::<Recorded<ChatAccountRoute, BACKGROUND_WORK>>()
-                .unwrap()
-                .0,
-            route
-        );
+            .unwrap();
+            assert_eq!(
+                current_recorded
+                    .decode_payload::<Recorded<ChatAccountRoute, BACKGROUND_WORK>>()
+                    .unwrap()
+                    .0,
+                route
+            );
 
-        // Optional provider-bearing fields marked `absent_where_unknown`
-        // encode as absent for older peers on named operations too.
-        let launch = crate::model::LaunchRecipe {
-            program: "opencode".into(),
-            arguments: Vec::new(),
-            working_directory: "/work".into(),
-            environment: Default::default(),
-            unset_environment: Default::default(),
+            // Optional provider-bearing fields marked `absent_where_unknown`
+            // encode as absent for older peers on named operations too.
+            let launch = crate::model::LaunchRecipe {
+                program: program.into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            let mut terminal = super::super::TerminalDescriptor::relaunchable(
+                TerminalId::from_uuid(uuid::Uuid::from_u128(3)),
+                launch,
+                None,
+            );
+            terminal.agent_activity = Some(Activity::new(provider, ActivityState::Working));
+            let reply = AttachCheckedTerminalReply {
+                terminal: terminal.clone(),
+                worker: uuid::Uuid::from_u128(4),
+            };
+            let older_frame = NamedEnvelope::new(
+                introduced - 1,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                older_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                None
+            );
+            let current_frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                current_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                terminal.agent_activity
+            );
+        }
+    }
+
+    /// A report lists every provider there is. A client from before one of
+    /// them is sent the others, in the binary layout and in the JSON text that
+    /// some replies carry alike.
+    #[test]
+    fn named_reports_leave_out_providers_the_client_predates() {
+        use crate::{
+            account::info::{AccountInfo, Report as Accounts},
+            agent::Provider,
+            model_catalog::{ProviderModels, Report as Models},
+            terminal_ipc::{OPENCODE, PROTOCOL_VERSION},
         };
-        let mut terminal = super::super::TerminalDescriptor::relaunchable(
-            TerminalId::from_uuid(uuid::Uuid::from_u128(3)),
-            launch,
-            None,
-        );
-        terminal.agent_activity = Some(Activity::new(Provider::OpenCode, ActivityState::Working));
-        let reply = AttachCheckedTerminalReply {
-            terminal: terminal.clone(),
-            worker: uuid::Uuid::from_u128(4),
+
+        let proof = HostSessionProof {
+            host_session_id: "named-reports".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
         };
-        let older_frame = NamedEnvelope::new(
-            OPENCODE - 1,
-            3,
-            proof.clone(),
-            AttachCheckedTerminal::CAPABILITY,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            older_frame
-                .decode_payload::<AttachCheckedTerminalReply>()
-                .unwrap()
-                .terminal
-                .agent_activity,
-            None
-        );
-        let current_frame = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            3,
-            proof,
-            AttachCheckedTerminal::CAPABILITY,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            current_frame
-                .decode_payload::<AttachCheckedTerminalReply>()
-                .unwrap()
-                .terminal
-                .agent_activity,
-            terminal.agent_activity
-        );
+        let accounts = AccountReportReply(Accounts {
+            sampled_at: 1,
+            caller: None,
+            accounts: Provider::ALL
+                .into_iter()
+                .map(|provider| AccountInfo {
+                    id: crate::account::Account::system(provider).id(),
+                    provider,
+                    label: None,
+                    registered_identity: None,
+                    observed_identity: None,
+                    identity_conflict: false,
+                    selected_by_caller: false,
+                    default_for_new_chats: true,
+                    archived: false,
+                    usage: None,
+                    remaining: Vec::new(),
+                    credits: None,
+                    credits_remaining_fraction: None,
+                    credits_remaining: None,
+                    age_ms: None,
+                    stale: false,
+                    detail: None,
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        let models = ModelCatalogReply(Models {
+            sampled_at: 1,
+            providers: Provider::ALL
+                .into_iter()
+                .map(|provider| ProviderModels {
+                    provider,
+                    installed: true,
+                    accounts: 1,
+                    available_accounts: 1,
+                    observed_at: None,
+                    default_model: None,
+                    models: Vec::new(),
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        for protocol in [OPENCODE - 1, PROTOCOL_VERSION] {
+            let known: Vec<_> = Provider::ALL
+                .into_iter()
+                .filter(|provider| {
+                    protocol == PROTOCOL_VERSION
+                        || !matches!(provider, Provider::OpenCode | Provider::Vibe)
+                })
+                .collect();
+            let listed: AccountReportReply = NamedEnvelope::new(
+                protocol,
+                1,
+                proof.clone(),
+                AccountReport::CAPABILITY,
+                &accounts,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .accounts
+                    .iter()
+                    .map(|account| account.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+            let listed: ModelCatalogReply = NamedEnvelope::new(
+                protocol,
+                2,
+                proof.clone(),
+                ModelCatalog::CAPABILITY,
+                &models,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .providers
+                    .iter()
+                    .map(|models| models.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+        }
     }
 }

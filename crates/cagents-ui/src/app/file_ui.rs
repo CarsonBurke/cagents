@@ -1062,6 +1062,7 @@ impl Cagents {
                 channel.cards.push(card);
                 channel.focused = Some(card);
             }
+            self.retain_beside_local(card, source);
             self.set_presence(card, Exposure::Visible, Residency::Hot);
             self.hold_repository_pane(card);
             self.workspace.add_card(

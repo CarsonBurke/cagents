@@ -52,6 +52,7 @@ pub struct EditEffects {
     pub navigation_orders: Vec<NavigationOrder>,
     /// Agent records as the edit left them: transferring an agent's pane moves
     /// the agent's placement with it.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub agents: Vec<crate::agent_execution::Agent>,
     pub removed_agents: Vec<AgentId>,
     /// The complete shared project order an order edit left, empty when
@@ -66,7 +67,8 @@ pub struct EditEffects {
     /// card, during a resume or its first send.
     #[serde(
         default,
-        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves"
+        skip_serializing_if = "crate::terminal_ipc::before_resumed_pane_moves",
+        serialize_with = "crate::agent::absent_where_unknown"
     )]
     pub chat_transfer_source: Option<Box<ChatTransferSource>>,
     /// Every agent browser pane, as [`WorkspaceModel::browser_agents`], when
@@ -390,7 +392,8 @@ impl Mirror {
                                         crate::agent::Provider::Codex
                                             | crate::agent::Provider::Antigravity
                                             | crate::agent::Provider::Muse
-                                            | crate::agent::Provider::OpenCode))
+                                            | crate::agent::Provider::OpenCode
+                                            | crate::agent::Provider::Vibe))
                     }) {
                         return None;
                     }

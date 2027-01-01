@@ -208,6 +208,11 @@ impl Outbound {
                 }
             });
         }
+        if let Payload::Direct(ServerMessage::Response { response }) = &mut self.payload {
+            client.leave_out_unknown_providers(response);
+        } else if let Some(edge) = client.restate_edge(self.message()) {
+            self.payload = Payload::Direct(edge);
+        }
         if !client.admits_message(self.message()) {
             self.request_id?;
             tracing::debug!(
@@ -806,6 +811,13 @@ impl DeliveryQueue {
         let _ = self.older.set(client);
     }
 
+    /// The protocol this connection speaks.
+    pub(crate) fn protocol(&self) -> u16 {
+        self.older
+            .get()
+            .map_or(PROTOCOL_VERSION, |client| client.protocol)
+    }
+
     /// Sends nothing more by itself, for a client that asks in words of any
     /// version and can't read this protocol's messages. The connection closes
     /// with the queue, as every other does.
@@ -1072,10 +1084,7 @@ impl DeliveryQueue {
             && !state.close_after_drain
             && let Some(proof) = state.last_word.take()
         {
-            let protocol = self
-                .older
-                .get()
-                .map_or(PROTOCOL_VERSION, |client| client.protocol);
+            let protocol = self.protocol();
             let by_name = state.knows_last_word.then_some(protocol);
             let last_word = super::parting::last_word(proof, by_name);
             state.ready.enqueue(last_word);

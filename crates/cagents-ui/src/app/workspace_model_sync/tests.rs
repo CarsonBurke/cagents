@@ -9667,6 +9667,7 @@ fn a_window_with_a_metadata_label_adopts_the_shared_checkout_name() {
     let repository = PathBuf::from("/device/git-metadata");
     app.sidebar_model.projects[0].repository = repository.clone();
     app.sidebar_model.projects[0].kind = ProjectKind::Git;
+    app.sidebar_model.projects[0].primary = Some("/device/primary".into());
     app.sidebar_model.projects[0].set_name("git-metadata".into());
     let mut model = registry(Vec::new());
     model.projects.push(ModelProject {
@@ -13337,4 +13338,64 @@ fn asking_for_a_strips_channel_reports_the_one_the_daemon_chose() {
     assert!(updates.try_recv().is_err());
     drop(older);
     server.join().unwrap();
+}
+
+/// Another window names a project, or takes the name from it. The registry
+/// holds the name, whatever this window calls the project.
+#[test]
+fn a_projects_name_follows_the_registry() {
+    let (mut app, project, repository) = app_with_project();
+    app.sidebar_model.projects[0] = app.sidebar_model.projects[0]
+        .clone()
+        .with_kind(ProjectKind::Git);
+    app.workspace_model = registry(Vec::new()).into();
+    app.workspace_model.projects.push(held_project(&repository));
+    Arc::make_mut(&mut app.durable).workspace_model_identity = Some(app.workspace_model.identity);
+    let identity = app.workspace_model.identity;
+    let named = |name: &str| ModelProject {
+        name: name.into(),
+        ..held_project(&repository)
+    };
+    let edit = |name: &str| ModelEdit::OpenProject {
+        repository: repository.clone(),
+        name: name.into(),
+        kind: ProjectKind::Git,
+    };
+    let effects = |name: &str| EditEffects {
+        projects: vec![named(name)],
+        ..Default::default()
+    };
+    let shown = |app: &Cagents| app.sidebar_model.project(project).unwrap().name.clone();
+    for name in ["Field notes", "repo", "Notes"] {
+        let sequence = app.workspace_model.sequence + 1;
+        drop(app.update(Message::WorkspaceModelObserved(Box::new(
+            ModelUpdate::Changed {
+                sequence,
+                edit: edit(name),
+                changes: EdgeChanges {
+                    identity: Some(identity),
+                    views: ViewChanges::default(),
+                    effects: effects(name),
+                },
+            },
+        ))));
+        assert_eq!(shown(&app), name);
+    }
+
+    // Its checkout says another name, which the registry answers isn't the
+    // project's, in a row this window already holds.
+    app.sidebar_model.projects[0].set_name("repo".into());
+    drop(app.update(Message::WorkspaceModelObserved(Box::new(
+        ModelUpdate::Committed {
+            receipt: EditReceipt {
+                identity,
+                sequence: app.workspace_model.sequence,
+                effects: effects("Notes"),
+            },
+            edit: edit("repo"),
+            views: ViewChanges::default(),
+        },
+    ))));
+    assert_eq!(shown(&app), "Notes");
+    assert!(app.project_ui.given_names.contains(&repository));
 }

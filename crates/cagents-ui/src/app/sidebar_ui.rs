@@ -90,10 +90,11 @@ impl Cagents {
     }
 
     fn activate_focused_sidebar_row(&mut self, row: SelectionRow) -> Task<Message> {
+        if let SelectionRow::Bot(id) = row {
+            return self.dispatch(Message::Sidebar(SidebarAction::OpenBot(id)));
+        }
         let activation = match Current::find(&self.sidebar_model, row) {
-            Some(Current::Project(project)) => {
-                Activation::project_heading(project, self.sidebar_state.listed_under(project))
-            }
+            Some(Current::Project(project)) => Activation::project_heading(project),
             Some(current) => Some(Activation::open(current)),
             None => None,
         };
@@ -134,14 +135,14 @@ impl Cagents {
 
     fn activate_sidebar_row(&mut self, activation: Activation) -> Option<(bool, Task<Message>)> {
         let current = self.current_sidebar_activation(&activation)?;
-        if activation.opens_workspace() {
+        let Some(action) = activation.heading_action(&current) else {
             return Some(self.open_sidebar_row(OpenRow::current(current)));
-        }
-        let action = activation
-            .heading_action(&current)
-            .expect("a project heading action");
+        };
+        let heading = current.project().map(|project| project.id);
         let task = self.dispatch(Message::Sidebar(action));
-        self.select_sidebar_rows(activation.row(), SelectionIntent::Navigate);
+        if let Some(project) = heading {
+            self.select_sidebar_rows(SelectionRow::Project(project), SelectionIntent::Navigate);
+        }
         Some((true, task))
     }
 
@@ -200,7 +201,7 @@ impl Cagents {
                 Some(current) => OpenRow::current(current),
                 None => return (false, Task::none()),
             },
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => {
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) | SelectionRow::Bot(_) => {
                 return (false, Task::none());
             }
         };
@@ -846,6 +847,7 @@ impl Cagents {
                 Task::batch([Self::reset_files_scroll_for(scope, &key), followup])
             }
             SidebarAction::OpenSettings => self.open_utility_card(CardKind::Settings),
+            SidebarAction::OpenProjectPage(project) => self.open_project_page(project),
             SidebarAction::EnterBotMode => {
                 let refresh = if !self.automation_ui.list_loaded() {
                     self.update_automation_ui(crate::automation_ui::Action::ReadList)
@@ -879,7 +881,7 @@ impl Cagents {
             SidebarAction::TogglePinBot { id, pinned } => {
                 self.handle_bot_inspector(bot_inspector::Action::TogglePin { id, pinned })
             }
-            SidebarAction::NewBot => self.open_new_bot(),
+            SidebarAction::NewBot { project } => self.open_new_bot(project),
             SidebarAction::AddBuiltinBot(key) => self.add_builtin_bot(key),
             SidebarAction::Bots(action) => self.act_on_bots(action),
             SidebarAction::NextDecision => self.open_next_decision(),

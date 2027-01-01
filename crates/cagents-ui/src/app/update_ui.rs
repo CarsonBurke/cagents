@@ -1576,8 +1576,14 @@ impl Cagents {
         self.settings_ui.category == SettingsCategory::About && self.settings_visible()
     }
 
-    /// Whether the user can see a Settings pane.
+    /// Whether the user can see the settings.
     pub(super) fn settings_visible(&self) -> bool {
+        self.project_page.project().is_none() && self.settings_pane_visible()
+    }
+
+    /// Whether the user can see the settings pane, which also shows a
+    /// project's page.
+    pub(super) fn settings_pane_visible(&self) -> bool {
         self.durable.cards.iter().any(|card| {
             card.kind == CardKind::Settings
                 && card.existence.is_open()

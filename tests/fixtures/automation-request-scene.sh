@@ -164,7 +164,7 @@ shot elsewhere
 log review
 show 'Release lead'
 evidence drive click 'Review request' >/dev/null
-await 'Approve and turn on|Approve bot|Approve scheduled work' 60
+await 'Turn on “|Approve bot|Approve scheduled work' 60
 shot review
 evidence drive key Escape >/dev/null
 
@@ -193,7 +193,7 @@ shot closed-elsewhere
 if point=$(sidebar_row 'Daily risk review'); then
     log closed-review
     evidence drive click "$point" >/dev/null
-    await 'Approve and turn on|Approve bot|Approve scheduled work' 60
+    await 'Turn on “|Approve bot|Approve scheduled work' 60
     shot closed-review
     evidence drive key Escape >/dev/null
 fi

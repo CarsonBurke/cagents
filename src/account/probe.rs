@@ -39,6 +39,7 @@ use super::{
 use crate::{agent::Provider, chat::Model};
 
 mod acp;
+mod acp_account;
 #[cfg(feature = "host")]
 pub use acp::{AntigravitySignInCheck, AntigravitySignInLaunch};
 mod antigravity_usage;
@@ -48,7 +49,6 @@ pub mod login_path;
 mod models;
 pub use models::read_models;
 mod muse;
-mod opencode;
 mod reset_consume;
 #[cfg(test)]
 mod reset_contract_tests;
@@ -895,7 +895,9 @@ async fn probe_cli(
             Ok(acp::probe_antigravity(account, program, search_path, deadline).await?)
         }
         Provider::Muse => Ok(muse::probe_muse(account, program, search_path).await?),
-        Provider::OpenCode => Ok(opencode::probe_opencode(account, program, search_path).await?),
+        Provider::OpenCode | Provider::Vibe => {
+            Ok(acp_account::probe(account, program, search_path).await?)
+        }
     }
 }
 
@@ -1498,7 +1500,7 @@ async fn provider_version_inner(
         Provider::OpenCode => {
             command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
         }
-        Provider::Omp | Provider::Codex | Provider::Antigravity => {}
+        Provider::Omp | Provider::Codex | Provider::Antigravity | Provider::Vibe => {}
     }
     let (status, output) = run_provider_command(command, Duration::from_secs(5)).await?;
     if !status.success() {
@@ -2260,7 +2262,11 @@ async fn key_setting(account: &Account) -> Option<&'static str> {
         // Settings that can't be read say nothing either way.
         Provider::Claude => super::claude_settings::deciding(&home).ok().flatten(),
         Provider::Codex => super::codex_settings::deciding(&home).ok().flatten(),
-        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
+        Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => None,
     })
     .await
     .ok()

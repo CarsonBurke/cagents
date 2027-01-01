@@ -153,6 +153,7 @@ mod auth_recovery;
 mod background_close;
 pub(in crate::app) use background_close::shares_conversation;
 mod agents;
+mod beginning;
 #[cfg(test)]
 pub(in crate::app) mod blocked_recovery_tests;
 pub(in crate::app) mod carried_look;
@@ -4903,6 +4904,10 @@ pub(super) struct Runtime {
     unalerted: std::cell::Cell<ending::Unalerted>,
     /// The chat's name while its pane is not the one in use, as last drawn.
     called: std::cell::RefCell<Option<String>>,
+    /// Who started the chat, as last drawn.
+    starter: std::cell::RefCell<beginning::Starter>,
+    /// The chat's first message, by its ID, once it was scrolled out of view.
+    start_passed: std::cell::RefCell<Option<String>>,
     pub(super) limit_refresh_pending: bool,
     visible_limit_episode: Option<failure::LimitEpisode>,
     sign_in_check: Option<auth_recovery::Check>,
@@ -5427,6 +5432,11 @@ pub(super) struct Runtime {
     followed: ActivityState,
     subagent_scroll: HashMap<String, view::Scroll>,
     page_request: Option<(view::Page, u64)>,
+    /// What the chat said and held as earlier messages were last asked for.
+    page_asked_over: history_space::AskedOver,
+    /// What the provider answered in place of earlier messages, while it is
+    /// the last error it reported. The row above the first message says it.
+    page_refusal: Option<String>,
     deferred_page: Option<HistoryNavigation>,
     history_space: history_space::Asked,
     unseen_activity: bool,

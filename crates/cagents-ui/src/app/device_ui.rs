@@ -1267,7 +1267,9 @@ impl Cagents {
             .map(|primary| {
                 crate::workspace_model::repository_display_name(&project.repository, Some(primary))
             })
-            .filter(|name| name != &project.name);
+            .filter(|name| {
+                name != &project.name && !self.project_ui.given_names.contains(&project.repository)
+            });
         // A worktree whose folder the device found gone is as removed as one
         // Git no longer lists, and its channel offers to recreate it. The
         // record Git keeps says which branch it was on.

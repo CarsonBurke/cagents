@@ -4376,3 +4376,43 @@ fn title_bar_tools_show_wherever_two_tabs_can_be_read_beside_them() {
     }
     assert!(folded > 0, "the narrowest windows fold the tools");
 }
+
+#[test]
+fn a_project_is_renamed_or_takes_its_folders_name_back() {
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let project = ProjectId::new();
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project,
+        RepositoryId::new(),
+        "fieldnotes".into(),
+        "/code/fieldnotes/.git".into(),
+        Vec::new(),
+        Vec::new(),
+    ));
+    let target = RenameTarget::Project(project);
+    drop(app.update_chrome(Action::RenameProject(project)));
+    assert_eq!(app.chrome_ui.rename.as_ref().unwrap().1, "fieldnotes");
+    let (_, _, submit) = app.project_rename_copy(project, app.rename_draft(target, " "));
+    assert_eq!(submit, None, "it has its folder's name");
+
+    app.sidebar_model
+        .projects
+        .iter_mut()
+        .find(|shown| shown.id == project)
+        .unwrap()
+        .set_name("Field notes".into());
+    let (placeholder, _, submit) = app.project_rename_copy(project, app.rename_draft(target, " "));
+    assert_eq!(
+        (placeholder.as_ref(), submit),
+        ("fieldnotes", Some("Use folder's name"))
+    );
+    drop(app.update_chrome(Action::RenameChanged("Notes".into())));
+    let asked = app.update_chrome(Action::RenameSubmit);
+    assert!(asked.units() > 0);
+    assert!(!app.chrome_ui.is_renaming());
+    assert_eq!(
+        app.sidebar_model.project(project).unwrap().name,
+        "Field notes",
+        "the registry's edge renames it"
+    );
+}

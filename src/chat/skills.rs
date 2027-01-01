@@ -96,6 +96,12 @@ fn discover_at(launch: &Launch, home: &Path, root: &Path) -> Vec<Skill> {
                 roots.push((directory.join(".opencode/skills"), false));
                 roots.push((directory.join(".agents/skills"), false));
             }
+            // Mistral Vibe looks only in the folder it works in.
+            Provider::Vibe if directory == cwd => {
+                roots.push((directory.join(".vibe/skills"), false));
+                roots.push((directory.join(".agents/skills"), false));
+            }
+            Provider::Vibe => {}
         }
         if directory == home || crate::git_marker::present(&directory.join(".git")).unwrap_or(false)
         {
@@ -137,6 +143,10 @@ fn discover_at(launch: &Launch, home: &Path, root: &Path) -> Vec<Skill> {
             roots.push((home.join(".agents/skills"), false));
         }
         Provider::OpenCode => {
+            roots.push((root.join("skills"), false));
+            roots.push((home.join(".agents/skills"), false));
+        }
+        Provider::Vibe => {
             roots.push((root.join("skills"), false));
             roots.push((home.join(".agents/skills"), false));
         }
@@ -846,6 +856,7 @@ mod tests {
             Provider::Codex => "CODEX_HOME",
             Provider::Claude => "CLAUDE_CONFIG_DIR",
             Provider::Omp => "PI_CODING_AGENT_DIR",
+            Provider::Vibe => "VIBE_HOME",
             Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
                 unreachable!("no native chat")
             }

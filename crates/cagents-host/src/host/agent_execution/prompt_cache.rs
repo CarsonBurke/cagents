@@ -232,7 +232,8 @@ impl Calibration {
             | Provider::Omp
             | Provider::Antigravity
             | Provider::Muse
-            | Provider::OpenCode => None,
+            | Provider::OpenCode
+            | Provider::Vibe => None,
         };
         let (ttl_ms, basis) = match (activity.ttl_ms, provider) {
             (Some(ttl_ms), _) => (ttl_ms, TtlBasis::Reported),
