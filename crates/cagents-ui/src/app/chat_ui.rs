@@ -151,7 +151,7 @@ mod asked_steps;
 pub(in crate::app) mod attachment_inserts;
 mod auth_recovery;
 mod background_close;
-pub(in crate::app) use background_close::shares_conversation;
+pub(in crate::app) use background_close::{returned_pane_source_matches, shares_conversation};
 mod agents;
 mod beginning;
 #[cfg(test)]

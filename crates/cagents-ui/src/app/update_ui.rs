@@ -1392,6 +1392,7 @@ impl Cagents {
             || self.chat_ui.transition_pending()
             || self.chat_ui.closing_in_background()
             || self.terminal_closing_in_background()
+            || self.chat_closes_held()
         {
             return Some("Finish pending operations and dialogs before updating.".into());
         }
