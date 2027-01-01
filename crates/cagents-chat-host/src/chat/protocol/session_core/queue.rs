@@ -148,10 +148,24 @@ impl<P> BufferedQueue<P> {
         self.queued.push_front(prompt);
     }
 
-    pub(crate) fn prepend(&mut self, prompts: impl DoubleEndedIterator<Item = P>) {
-        for prompt in prompts.rev() {
-            self.queued.push_front(prompt);
-        }
+    /// Puts `prompt` right behind the last one that `goes_first` selects, or
+    /// at the front where it selects none.
+    pub(crate) fn insert_behind(&mut self, prompt: P, goes_first: impl Fn(&P) -> bool) {
+        let at = self
+            .queued
+            .iter()
+            .rposition(goes_first)
+            .map_or(0, |last| last + 1);
+        self.queued.insert(at, prompt);
+    }
+
+    /// Takes the prompts `which` selects, in their order.
+    pub(crate) fn take_where(&mut self, which: impl Fn(&P) -> bool) -> Vec<P> {
+        let (taken, kept) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition::<Vec<_>, _>(which);
+        self.queued = kept.into();
+        taken
     }
 
     pub(crate) fn pop_front(&mut self) -> Option<P> {
