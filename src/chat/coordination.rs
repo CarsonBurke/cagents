@@ -2794,7 +2794,7 @@ mod tests {
     /// `sent_note` must not absorb that wake-up notice into the send.
     #[test]
     fn ask_cold_wake_notice_after_send_belongs_to_the_ask() {
-        let cold_ask = "Session bbbbbbbb's prompt cache had likely expired, so its provider reads all 1.2M tokens of its context again.\n\nab12  from session bbbbbbbb\n  Ready.\n";
+        let cold_ask = "Session bbbbbbbb had been inactive for 14 hours, so waking it rereads 1.2M tokens.\n\nab12  from session bbbbbbbb\n  Ready.\n";
         let output = format!("{SENT_A}{cold_ask}");
         let read = steps("cagents send a hi; cagents ask b 'ready?'", &output);
         assert_eq!(printed_by(&read, &output), [SENT_A, cold_ask]);
@@ -2803,7 +2803,8 @@ mod tests {
 
         // When both the send and the ask wake cold recipients, only the
         // send's own line (without a trailing blank line) stays with the send.
-        let cold_send = "Session aaaaaaaa's prompt cache had likely expired, so its provider reads all 200k tokens of its context again.\n";
+        let cold_send =
+            "Session aaaaaaaa had been inactive for 2 hours, so waking it rereads 200k tokens.\n";
         let both = format!("{SENT_A}{cold_send}{cold_ask}");
         let read = steps("cagents send a hi; cagents ask b 'ready?'", &both);
         assert_eq!(
@@ -2837,8 +2838,8 @@ mod tests {
         assert_eq!(read[1].outcome.messages.len(), 1);
 
         // 3. Both asks print cold-wake notices followed by blank lines before replies.
-        let cold_a = "Session aaaaaaaa's prompt cache had likely expired.\n\nab12  from session aaaaaaaa\n  Ready A.\n";
-        let cold_b = "Session bbbbbbbb's prompt cache had likely expired.\n\ncd34  from session bbbbbbbb\n  Ready B.\n";
+        let cold_a = "Session aaaaaaaa had been inactive for 2 hours, so waking it rereads 200k tokens.\n\nab12  from session aaaaaaaa\n  Ready A.\n";
+        let cold_b = "Session bbbbbbbb had been inactive for 2 hours, so waking it rereads 200k tokens.\n\ncd34  from session bbbbbbbb\n  Ready B.\n";
         let output = format!("{cold_a}{cold_b}");
         let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
         assert_eq!(printed_by(&read, &output), [cold_a, cold_b]);

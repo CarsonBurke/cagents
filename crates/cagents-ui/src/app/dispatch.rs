@@ -4207,6 +4207,19 @@ impl Cagents {
             Projection::SourceControl => {
                 Task::batch([self.reconcile_notice_popup(), self.project_source_control()])
             }
+            Projection::SidebarStatus => {
+                let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
+                let now = crate::chat::now_ms().unwrap_or_default();
+                self.note_chat_readings();
+                projection_stage!("sidebar_status", self.refresh_sidebar_status_at(now));
+                if reconcile_row_selection {
+                    projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                }
+                projection_stage!("candidate_halts", self.refresh_candidate_halts());
+                // An open palette shows each pane's standing from `card_agent`.
+                projection_stage!("palette", self.refresh_palette());
+                notices
+            }
             // Panning and resizing the workspace move no label, selected
             // worktree or repository binding. A frame can end an animation
             // that releases a pane, so its worktree protection is kept.
