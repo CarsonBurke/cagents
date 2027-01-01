@@ -131,6 +131,7 @@ fn a_corrupt_courier_candidate_does_not_block_its_batch() {
     let mut checked = Vec::new();
     let items = store
         .reader()
+        .unwrap()
         .receipt_candidates(&pending, &mut checked)
         .unwrap();
     assert_eq!(checked.into_iter().collect::<HashSet<_>>(), pending);
@@ -296,51 +297,54 @@ fn measure_disk_writes_per_streamed_turn() {
 
     let root = tempfile::tempdir_in("/var/tmp").unwrap();
     let delta = "A streamed fragment of an answer";
-    for visible in [false, true] {
-        let mut store = Store::at(root.path().to_owned()).unwrap();
-        let synchronous: u32 = store
-            .db
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
-        assert_eq!(synchronous, 0);
-        store.settle();
-        let before = io_bytes();
-        // Eight provider deltas per 50 ms presentation tick, 128 ticks.
-        // A hidden window does not request intermediate presentations.
-        for _ in 0..128 {
-            for _ in 0..8 {
-                store
-                    .apply(Event::TextDelta {
-                        id: "answer".into(),
-                        role: Role::Assistant,
-                        thinking: false,
-                        delta: delta.into(),
-                    })
-                    .unwrap();
+    for gathers in [false, true] {
+        for visible in [false, true] {
+            let mut store = Store::at(root.path().to_owned()).unwrap();
+            store.gathers = gathers;
+            let synchronous: u32 = store
+                .db
+                .pragma_query_value(None, "synchronous", |row| row.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 0);
+            store.settle().unwrap();
+            let before = io_bytes();
+            // Eight provider deltas per 50 ms presentation tick, 128 ticks.
+            // A hidden window does not request intermediate presentations.
+            for _ in 0..128 {
+                for _ in 0..8 {
+                    store
+                        .apply(Event::TextDelta {
+                            id: "answer".into(),
+                            role: Role::Assistant,
+                            thinking: false,
+                            delta: delta.into(),
+                        })
+                        .unwrap();
+                }
+                if visible {
+                    store.window().unwrap();
+                }
             }
-            if visible {
-                store.window().unwrap();
-            }
+            store
+                .apply(Event::TurnFinished {
+                    key: None,
+                    outcome: crate::notifications::Kind::Succeeded,
+                })
+                .unwrap();
+            let after = io_bytes();
+            assert_eq!(wal_bytes(&store), 0);
+            let expected = delta.repeat(1024);
+            assert_eq!(
+                store.field("answer", 0, 0, expected.len()).unwrap(),
+                expected.as_bytes()
+            );
+            eprintln!(
+                "gathers={gathers} visible={visible}: {} transcript bytes, {} write syscall bytes, {} write_bytes",
+                delta.len() * 1024,
+                after.0 - before.0,
+                after.1 - before.1,
+            );
         }
-        store
-            .apply(Event::TurnFinished {
-                key: None,
-                outcome: crate::notifications::Kind::Succeeded,
-            })
-            .unwrap();
-        let after = io_bytes();
-        assert_eq!(wal_bytes(&store), 0);
-        let expected = delta.repeat(1024);
-        assert_eq!(
-            store.field("answer", 0, 0, expected.len()).unwrap(),
-            expected.as_bytes()
-        );
-        eprintln!(
-            "visible={visible}: {} transcript bytes, {} write syscall bytes, {} write_bytes",
-            delta.len() * 1024,
-            after.0 - before.0,
-            after.1 - before.1,
-        );
     }
 }
 
@@ -382,6 +386,7 @@ fn repeated_large_rewrites_bound_retained_wal_without_changing_transcript() {
         ("cache_size", -PAGE_CACHE_BYTES / 1024),
         ("wal_autocheckpoint", 256),
         ("journal_size_limit", WAL_LIMIT as i64),
+        ("temp_store", 2),
     ] {
         let actual: i64 = store
             .db
@@ -421,7 +426,7 @@ fn a_finished_turn_empties_the_wal_and_the_page_cache() {
         outcome: crate::notifications::Kind::Succeeded,
     };
     // A reader's snapshot keeps the WAL; finishing the turn still succeeds.
-    let reader = Connection::open(&store.reader.path).unwrap();
+    let reader = Connection::open(store.directory().join("transcript.sqlite")).unwrap();
     reader.execute_batch("BEGIN").unwrap();
     reader
         .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -451,6 +456,43 @@ fn a_finished_turn_empties_the_wal_and_the_page_cache() {
 }
 
 #[test]
+fn streamed_text_is_written_once_its_turn_or_provider_ends() {
+    let turn_ends = |store: &mut Store| {
+        let finished = Event::TurnFinished {
+            key: None,
+            outcome: crate::notifications::Kind::Succeeded,
+        };
+        store.apply(finished).unwrap();
+    };
+    let provider_ends = |store: &mut Store| store.stop_gathering().unwrap();
+    for end in [turn_ends, provider_ends] {
+        let mut store = Store::new().unwrap();
+        store.settle().unwrap();
+        for _ in 0..200 {
+            store
+                .apply(Event::TextDelta {
+                    id: "answer".into(),
+                    role: Role::Assistant,
+                    thinking: false,
+                    delta: "word ".into(),
+                })
+                .unwrap();
+            // As someone who watches the answer has it written.
+            store.flush_pending().unwrap();
+        }
+        assert_eq!(wal_bytes(&store), 0);
+        end(&mut store);
+        assert!(store.db.is_autocommit(), "a transaction is left open");
+        assert_eq!(wal_bytes(&store), 0);
+        let expected = "word ".repeat(200);
+        assert_eq!(
+            store.field("answer", 0, 0, expected.len()).unwrap(),
+            expected.as_bytes()
+        );
+    }
+}
+
+#[test]
 fn large_commit_wal_held_by_a_reader_is_trimmed_when_a_pending_write_flushes() {
     let more = Event::TextDelta {
         id: "pinned".into(),
@@ -468,7 +510,7 @@ fn large_commit_wal_held_by_a_reader_is_trimmed_when_a_pending_write_flushes() {
             .unwrap();
         assert!(wal_bytes(&store) <= WAL_LIMIT);
         // A reader snapshot keeps the checkpoint from resetting the WAL.
-        let reader = Connection::open(&store.reader.path).unwrap();
+        let reader = Connection::open(store.directory().join("transcript.sqlite")).unwrap();
         reader.execute_batch("BEGIN").unwrap();
         reader
             .query_row("SELECT count(*) FROM chunks", [], |row| {
@@ -1327,7 +1369,10 @@ fn output_appends_preserve_existing_chunks_and_final_rewrites() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(chunks, 4, "the original chunk survives each append");
+    assert_eq!(
+        chunks, 2,
+        "the original chunk survives batched appends without rewriting"
+    );
     let window = store.window().unwrap();
     assert!(
         matches!(&window.items[0].content, ItemContent::Tool { input, output, .. } if input == "args" && output == "αβββ")
@@ -1449,6 +1494,7 @@ fn rejected_window_preserves_residents_after_an_unchanged_item() {
             [vec![0xff_u8]],
         )
         .unwrap();
+    store.changed("older");
     assert!(store.window_reusing(&mut previous).is_err());
     assert_eq!(retained.len(), previous.len());
     for (before, after) in retained.iter().zip(&previous) {
@@ -1855,7 +1901,7 @@ fn own(rows: u32) -> crate::chat::own_window::Ask {
     }
 }
 
-fn item_ids(items: &[Arc<Item>]) -> Vec<&str> {
+fn item_ids(items: &[std::sync::Arc<Item>]) -> Vec<&str> {
     items.iter().map(|item| item.id.as_str()).collect()
 }
 
@@ -4959,4 +5005,315 @@ fn recovered_history_cannot_replace_known_tools_roles_or_different_outcomes() {
         })
         .unwrap();
     assert_eq!(store.window().unwrap().items[0].as_ref(), &original);
+}
+
+#[test]
+fn batched_output_deltas_coalesce_chunks_and_preserve_offset_errors() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "cmd".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Command {
+                command: "cargo test".into(),
+                label: "Run tests".into(),
+                working_directory: "/project".into(),
+                action: crate::chat::CommandAction::Run,
+                status: crate::chat::ToolStatus::Running,
+                exit_code: None,
+                duration_ms: None,
+                output: "start\n".into(),
+            },
+        }))
+        .unwrap();
+    store
+        .db
+        .execute_batch(
+            "CREATE TEMP TABLE out_writes (
+                 bytes INTEGER NOT NULL, inserted INTEGER NOT NULL, replaced INTEGER NOT NULL
+             );
+             INSERT INTO out_writes VALUES (0, 0, 0);
+             CREATE TEMP TRIGGER out_insert AFTER INSERT ON chunks BEGIN
+                 UPDATE out_writes SET bytes=bytes+length(new.data), inserted=inserted+1;
+             END;
+             CREATE TEMP TRIGGER out_delete AFTER DELETE ON chunks BEGIN
+                 UPDATE out_writes SET replaced=replaced+length(old.data);
+             END;
+             CREATE TEMP TRIGGER out_update AFTER UPDATE ON chunks BEGIN
+                 UPDATE out_writes SET replaced=replaced+length(old.data);
+             END;",
+        )
+        .unwrap();
+
+    let line = format!("{}\n", "x".repeat(99));
+    let mut offset = "start\n".len();
+    let mut expected = String::from("start\n");
+    for _ in 0..1_000 {
+        store
+            .apply(Event::OutputDelta {
+                id: "cmd".into(),
+                offset,
+                delta: line.clone(),
+            })
+            .unwrap();
+        offset += line.len();
+        expected.push_str(&line);
+    }
+    // A bad offset while a batch is still buffered must flush the valid prefix
+    // and synchronously reject the mismatch.
+    assert!(
+        store
+            .apply(Event::OutputDelta {
+                id: "cmd".into(),
+                offset: offset - 1,
+                delta: "bad".into(),
+            })
+            .is_err()
+    );
+
+    let (inserted_bytes, inserted, replaced): (usize, usize, usize) = store
+        .db
+        .query_row(
+            "SELECT bytes, inserted, replaced FROM out_writes",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    let appended_bytes = expected.len() - "start\n".len();
+    assert_eq!(inserted_bytes, appended_bytes);
+    assert_eq!(replaced, 0);
+    assert!(
+        inserted <= appended_bytes.div_ceil(APPEND_BATCH_BYTES - line.len()),
+        "1,000 output deltas should batch into ~2 chunks, got {inserted}"
+    );
+    let source = store.copy_parent_source("cmd").unwrap().unwrap();
+    assert_eq!(source.bytes as usize, expected.len());
+    assert_eq!(
+        store.field("cmd", 0, 0, expected.len()).unwrap(),
+        expected.as_bytes()
+    );
+
+    // Non-tool items still reject OutputDelta synchronously.
+    store
+        .apply(Event::Item(history_item("prose", "hello")))
+        .unwrap();
+    assert!(
+        store
+            .apply(Event::OutputDelta {
+                id: "prose".into(),
+                offset: 5,
+                delta: "!".into(),
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let long_prose = "word ".repeat(PART_BYTES / 5 + 200);
+    store
+        .apply(Event::Item(history_item("multi", &long_prose)))
+        .unwrap();
+    store
+        .apply(Event::Item(Item {
+            id: "diff".into(),
+            role: Role::Assistant,
+            started_at: None,
+            at: None,
+            content: ItemContent::Changes {
+                changes: vec![crate::chat::FileChange {
+                    path: "src/lib.rs".into(),
+                    kind: crate::chat::ChangeKind::Updated,
+                    diff: "@@ -1 +1 @@\n-old\n+new\n".into(),
+                    lines: crate::chat::LineOrigin::default(),
+                    patch_too_large: false,
+                }],
+                status: crate::chat::ToolStatus::Succeeded,
+            },
+        }))
+        .unwrap();
+    for index in 0..118 {
+        store
+            .apply(Event::Item(history_item(
+                &format!("msg-{index:03}"),
+                &format!("message body {index} with realistic text payload"),
+            )))
+            .unwrap();
+    }
+    store
+        .apply(Event::Item(history_item("stream", "begin")))
+        .unwrap();
+
+    let mut presented = Vec::new();
+    let initial = store.window_reusing(&mut presented).unwrap();
+    presented = initial.items;
+    let baseline: Vec<_> = presented[..presented.len() - 1]
+        .iter()
+        .map(std::sync::Arc::clone)
+        .collect();
+
+    for step in 0..100 {
+        store
+            .apply(Event::TextDelta {
+                id: "stream".into(),
+                role: Role::Assistant,
+                thinking: false,
+                delta: format!(" token-{step}"),
+            })
+            .unwrap();
+        let next = store.window_reusing(&mut presented).unwrap();
+        assert_eq!(next.changes.len(), 1);
+        assert_eq!(next.items.len(), baseline.len() + 1);
+        for (old, kept) in baseline.iter().zip(&next.items[..baseline.len()]) {
+            assert!(
+                std::sync::Arc::ptr_eq(old, kept),
+                "unchanged item {} must reuse its resident Arc",
+                old.id
+            );
+        }
+        presented = next.items;
+    }
+    let reused_projection = store.copy_projection.clone();
+    let cold = store.window().unwrap();
+    assert_eq!(presented.len(), cold.items.len());
+    for (reused, fresh) in presented.iter().zip(&cold.items) {
+        assert_eq!(reused.as_ref(), fresh.as_ref());
+    }
+    assert_eq!(reused_projection, store.copy_projection);
+}
+
+#[test]
+fn a_reused_window_is_what_a_new_one_would_be_after_any_change() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let paragraphs = |count: usize| "A paragraph of some words.\n\n".repeat(count);
+    let command = |output: &str| {
+        let mut item = history_item("command", "");
+        item.content = ItemContent::Command {
+            command: "cargo test".into(),
+            label: "Run tests".into(),
+            working_directory: "/project".into(),
+            action: crate::chat::CommandAction::Run,
+            status: crate::chat::ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: output.into(),
+        };
+        item
+    };
+    let long = PART_BYTES / 10;
+    let output = "a line of output\n".repeat(PART_BYTES / 4);
+    let mut presented = Vec::new();
+    for event in [
+        Event::Item(history_item("first", "First.")),
+        Event::Item(history_item("parts", &paragraphs(long))),
+        Event::Item(command("")),
+        Event::Item(history_item("last", "Last.")),
+        // Grows past what a row shows of it.
+        Event::OutputDelta {
+            id: "command".into(),
+            offset: 0,
+            delta: output.clone(),
+        },
+        Event::OutputDelta {
+            id: "command".into(),
+            offset: output.len(),
+            delta: output.clone(),
+        },
+        // Comes to more parts, then to fewer.
+        Event::Item(history_item("parts", &paragraphs(3 * long))),
+        Event::Item(history_item("parts", &paragraphs(1))),
+        Event::Item(command("done")),
+        Event::TextDelta {
+            id: "last".into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: " More.".into(),
+        },
+    ] {
+        store.apply(event).unwrap();
+        presented = store.window_reusing(&mut presented).unwrap().items;
+        let copies = store.copy_projection.clone();
+        // Nothing that was counted for the rows before helps the new one.
+        store.presented_cursors.clear();
+        let new = store.window().unwrap();
+        assert_eq!(presented, new.items);
+        assert_eq!(copies, store.copy_projection);
+    }
+}
+
+/// Wall time of what a working chat asks of its store, best of several rounds.
+/// It uses nothing but the store's own calls, so it runs on an older revision
+/// for comparison.
+#[test]
+#[ignore = "timing measurement; run optimized, on its own, with --ignored --nocapture"]
+fn measure_streaming_beside_a_full_window() {
+    const ROUNDS: usize = 15;
+    let command = || {
+        let mut item = history_item("cmd", "");
+        item.content = ItemContent::Command {
+            command: "cargo test".into(),
+            label: "Run tests".into(),
+            working_directory: "/project".into(),
+            action: crate::chat::CommandAction::Run,
+            status: crate::chat::ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: String::new(),
+        };
+        item
+    };
+    // How many deltas arrive between two presentations; none for a chat that
+    // nobody looks at.
+    for presented_every in [None, Some(8)] {
+        for output in [false, true] {
+            let mut best = std::time::Duration::MAX;
+            let mut rows = 0;
+            for _ in 0..ROUNDS {
+                let root = tempfile::tempdir_in("/var/tmp").unwrap();
+                let mut store = Store::at(root.path().to_owned()).unwrap();
+                for index in 0..200 {
+                    store
+                        .apply(Event::Item(history_item(
+                            &format!("message-{index}"),
+                            &format!("A message of ordinary length, number {index}. ").repeat(8),
+                        )))
+                        .unwrap();
+                }
+                store.apply(Event::Item(command())).unwrap();
+                let mut presented = store.window().unwrap().items;
+                rows = presented.len();
+                let delta = format!("{}\n", "x".repeat(99));
+                let started = std::time::Instant::now();
+                for step in 0..1_000 {
+                    store
+                        .apply(if output {
+                            Event::OutputDelta {
+                                id: "cmd".into(),
+                                offset: step * delta.len(),
+                                delta: delta.clone(),
+                            }
+                        } else {
+                            Event::TextDelta {
+                                id: "answer".into(),
+                                role: Role::Assistant,
+                                thinking: false,
+                                delta: delta.clone(),
+                            }
+                        })
+                        .unwrap();
+                    if presented_every.is_some_and(|every| step % every == every - 1) {
+                        presented = store.window_reusing(&mut presented).unwrap().items;
+                    }
+                }
+                store.window_reusing(&mut presented).unwrap();
+                best = best.min(started.elapsed());
+            }
+            eprintln!(
+                "1,000 deltas, output={output}, presented every {presented_every:?}, {rows} rows: {best:?}"
+            );
+        }
+    }
 }

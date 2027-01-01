@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_fixture::write_script;
 
 #[test]
 fn registry_keeps_the_selected_primary_among_remote_endpoints() {
@@ -270,12 +271,11 @@ fn a_device_window_holds_more_streams_than_the_customary_descriptor_limit_allows
         // It predates multiplexing, so each connection is its own stream,
         // as with a device running an older cagents.
         let ssh = bin.join("ssh");
-        fs::write(
+        write_script(
             &ssh,
-            b"#!/bin/sh\ncase \"$*\" in *--multiplex*)\n  echo \"error: unexpected argument '--multiplex' found\" >&2\n  exit 2;;\nesac\nexec cat\n",
+            "#!/bin/sh\ncase \"$*\" in *--multiplex*)\n  echo \"error: unexpected argument '--multiplex' found\" >&2\n  exit 2;;\nesac\nexec cat\n",
         )
         .unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env(CHILD, "1")
@@ -439,8 +439,7 @@ fn a_stopped_bridge_is_rebuilt_rather_than_reused() {
     }
     // The rebuilt bridge forwards the test's connection; this SSH fails it.
     let ssh = root.path().join("bin/ssh");
-    fs::write(&ssh, b"#!/bin/sh\nexit 1\n").unwrap();
-    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+    write_script(&ssh, "#!/bin/sh\nexit 1\n").unwrap();
     let name = std::thread::current().name().unwrap().to_owned();
     let output = Command::new(std::env::current_exe().unwrap())
         .args(["--exact", &name, "--nocapture"])
@@ -2794,8 +2793,7 @@ fn ssh_bridge_forwards_before_an_unpublished_master_and_propagates_eof() {
         let bin = directory.path().join("bin");
         fs::create_dir(&bin).unwrap();
         let ssh = bin.join("ssh");
-        fs::write(&ssh, b"#!/bin/sh\nIFS= read -r request || exit 1\nprintf 'reply:%s\\n' \"$request\"\ncat >/dev/null\n").unwrap();
-        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&ssh, "#!/bin/sh\nIFS= read -r request || exit 1\nprintf 'reply:%s\\n' \"$request\"\ncat >/dev/null\n").unwrap();
         let output = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "device::tests::ssh_bridge_forwards_before_an_unpublished_master_and_propagates_eof", "--nocapture"])
             .env(CHILD, directory.path())
@@ -3392,8 +3390,6 @@ fn prepared_client_matches_exact_socket_and_authority_is_take_once_and_clears_on
 }
 #[test]
 fn default_remote_bridge_finds_the_installed_link_after_path() {
-    use std::os::unix::fs::PermissionsExt;
-
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("remote home");
     let path = root.path().join("path");
@@ -3401,9 +3397,7 @@ fn default_remote_bridge_finds_the_installed_link_after_path() {
     fs::create_dir(&path).unwrap();
     fs::create_dir_all(&installed).unwrap();
     let executable = |directory: &Path, body: &str| {
-        let target = directory.join("cagents");
-        fs::write(&target, body).unwrap();
-        fs::set_permissions(target, fs::Permissions::from_mode(0o700)).unwrap();
+        write_script(&directory.join("cagents"), body).unwrap();
     };
     executable(&installed, "#!/bin/sh\nprintf 'installed %s\\n' \"$*\"\n");
     let bridge = |configured: &str| {

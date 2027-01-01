@@ -38,15 +38,23 @@ pub enum DeviceAnswers<'a> {
 }
 
 impl<'a> Trust<'a> {
-    pub(super) fn settings(&self, draft: &SettingsDraft) -> Vec<Setting<'a, Action>> {
+    pub(super) fn settings(
+        &self,
+        draft: &SettingsDraft,
+        trusted_projects: &'a ui_controls::MultiSelectState<String>,
+    ) -> Vec<Setting<'a, Action>> {
         match self {
-            Self::Here(answers) => trust_settings(draft, answers),
-            Self::Device { device, answers } => device_settings(device, answers),
+            Self::Here(answers) => trust_settings(draft, answers, trusted_projects),
+            Self::Device { device, answers } => device_settings(device, answers, trusted_projects),
         }
     }
 }
 
-fn device_settings<'a>(device: &str, answers: &DeviceAnswers<'a>) -> Vec<Setting<'a, Action>> {
+fn device_settings<'a>(
+    device: &str,
+    answers: &DeviceAnswers<'a>,
+    trusted_projects: &'a ui_controls::MultiSelectState<String>,
+) -> Vec<Setting<'a, Action>> {
     let (line, elsewhere, again) = match answers {
         DeviceAnswers::Known {
             automatic,
@@ -55,7 +63,7 @@ fn device_settings<'a>(device: &str, answers: &DeviceAnswers<'a>) -> Vec<Setting
             automatic_error,
             projects_error,
         } => {
-            return switches(device, *automatic, projects, !saving)
+            return switches(device, *automatic, projects, !saving, trusted_projects)
                 .into_iter()
                 .zip([*automatic_error, *projects_error])
                 .map(|(setting, error)| setting.error(error))
@@ -140,6 +148,7 @@ fn switches<'a>(
     automatic: bool,
     projects: &[ProjectAnswer],
     enabled: bool,
+    trusted_projects: &'a ui_controls::MultiSelectState<String>,
 ) -> Vec<Setting<'a, Action>> {
     let field = SettingsField::TrustProjectsInChats;
     let mut settings = vec![
@@ -155,18 +164,15 @@ fn switches<'a>(
         )
         .keywords(KEYWORDS),
     ];
-    if !projects.is_empty() {
-        settings.push(
-            setting_field(
-                "Trusted projects",
-                format!(
-                    "New chats on {device} leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it."
-                ),
-                project_rows(projects, enabled),
-            )
-            .stacked()
-            .keywords("trust project_trust"),
-        );
+    if let Some(projects_setting) = trusted_projects_setting(
+        format!(
+            "New chats on {device} leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it."
+        ),
+        projects,
+        enabled,
+        trusted_projects,
+    ) {
+        settings.push(projects_setting);
     }
     settings
 }

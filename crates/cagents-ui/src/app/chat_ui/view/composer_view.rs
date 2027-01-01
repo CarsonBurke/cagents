@@ -74,10 +74,14 @@ impl Runtime {
                     )),
                 );
             }
-            HistoryNotice::NotKept => {
+            HistoryNotice::NotKept { gone } => {
+                let says = if gone {
+                    chat::failure::HISTORY_NOT_SAVED
+                } else {
+                    "These messages can’t be shown right now."
+                };
                 return widget::container(
-                    design::transcript("These messages can’t be shown right now.")
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                    design::transcript(says).class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
                 .center_x(Length::Fill)
                 .into();
@@ -106,37 +110,6 @@ impl Runtime {
             }),
             Some(retry),
         )
-    }
-
-    /// The plan the conversation is working to, or nothing where the provider
-    /// has published none.
-    ///
-    /// Only the newest plan is drawn, and only as its steps' current state:
-    /// the point of a pinned plan is what is left, not the document the agent
-    /// wrote about it. It is a card of its own, headed by how far along it is;
-    /// its steps scroll under that heading past [`PLAN_CEILING`], so a plan
-    /// cannot take the pane from the conversation it is about.
-    ///
-    /// The plan is the lead's, so a subagent's transcript doesn't show it;
-    /// [`chat::Snapshot::pinned_plan`] says for how long it is shown.
-    pub(super) fn plan_view(&self, pane_height: f32) -> Option<Element<'_, Message>> {
-        let working = self.plan_shown()?;
-        Some(plan_card_in(
-            &self.snapshot.plan,
-            working,
-            self.plan_collapsed,
-            plan_ceiling(pane_height),
-            Some(Action::TogglePlan(self.target)),
-        ))
-    }
-
-    /// Whether the pinned plan is drawn, and if so whether the agent is at
-    /// work on its step in hand; see [`Self::plan_view`].
-    pub(in crate::app::chat_ui) fn plan_shown(&self) -> Option<bool> {
-        if self.selected_subagent.is_some() {
-            return None;
-        }
-        self.snapshot.pinned_plan(self.plan_turn)
     }
 
     /// The submit modes the send controls expose, in the order the keyboard
@@ -274,7 +247,7 @@ impl Runtime {
     }
 
     /// Why Stop cannot be pressed right now when no stop is already on its way.
-    fn stop_disabled_reason(&self) -> Cow<'static, str> {
+    pub(super) fn stop_disabled_reason(&self) -> Cow<'static, str> {
         if self.closed_elsewhere {
             "This chat was closed in another window.".into()
         } else if self.queued.is_some() {
@@ -859,32 +832,72 @@ impl Runtime {
                         })
                         .into(),
                     );
+                    let mut fork_rows: Vec<Element<'_, Message>> =
+                        Vec::with_capacity(snapshot.branch_points.len() + usize::from(codex));
                     if codex {
-                        choices.push(
-                            crate::ui_controls::button::secondary("Fork entire chat")
-                                .width(Length::Fill)
-                                .on_press_maybe(enabled.then(|| {
-                                    action(Action::Command(target, Command::Branch { id: None }))
-                                }))
-                                .into(),
-                        );
+                        fork_rows.push(crate::ui_controls::listbox::option(
+                            menu_row(
+                                Some(Icon::Branch),
+                                "Fork entire chat",
+                                "",
+                                crate::ui_controls::FadeEdge::End,
+                                None,
+                                RowCurrent::Menu,
+                            )
+                            .name("Fork entire chat")
+                            .on_press_maybe(enabled.then(|| {
+                                action(Action::Command(target, Command::Branch { id: None }))
+                            })),
+                            false,
+                        ));
                     }
                     for point in &snapshot.branch_points {
-                        choices.push(crate::interaction::tooltip(
-                            crate::ui_controls::button::secondary(point.label.as_str())
-                                .limit(36)
-                                .name(point.label.as_str())
-                                .width(Length::Fill)
-                                .on_press_maybe(enabled.then(|| {
-                                    action(Action::Command(
-                                        target,
-                                        Command::Branch {
-                                            id: Some(point.id.clone()),
-                                        },
-                                    ))
-                                })),
+                        let row: Element<'_, Message> = menu_row(
+                            None,
                             point.label.as_str(),
+                            "",
+                            crate::ui_controls::FadeEdge::End,
+                            None,
+                            RowCurrent::Menu,
+                        )
+                        .name(point.label.as_str())
+                        .on_press_maybe(enabled.then(|| {
+                            action(Action::Command(
+                                target,
+                                Command::Branch {
+                                    id: Some(point.id.clone()),
+                                },
+                            ))
+                        }))
+                        .into();
+                        fork_rows.push(crate::ui_controls::listbox::option(
+                            crate::interaction::tooltip(row, point.label.as_str()),
+                            false,
                         ));
+                    }
+                    if !fork_rows.is_empty() {
+                        let list = crate::interaction::overflow_fade_y(
+                            widget::scrollable(crate::ui_controls::listbox::listbox(
+                                crate::ui_controls::pointer_moves_focus(
+                                    widget::column::with_children(fork_rows)
+                                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
+                                ),
+                                card_option_id(target.card, "chat-fork-options"),
+                                "Fork points",
+                            ))
+                            .id(card_control_id(target.card, "chat-fork-rows"))
+                            .direction(iced::widget::scrollable::Direction::Vertical(
+                                design::scrollbar(),
+                            ))
+                            .class(cosmic::style::iced::Scrollable::Minimal)
+                            .height(Length::Shrink),
+                            design::floating_fill,
+                        );
+                        choices.push(
+                            widget::container(list)
+                                .max_height(COMPOSER_MENU_CEILING)
+                                .into(),
+                        );
                     }
                     if snapshot.branch_points.is_empty() && self.goes_by_returning() {
                         // Only the agent can list them, and opening this starts
@@ -985,6 +998,12 @@ impl Runtime {
                 );
                 divided = true;
             }
+            let current = chosen.map_or(RowCurrent::Menu, |chosen| RowCurrent::Searched {
+                enter: chosen == index,
+            });
+            // The pointer moves the row Enter takes, as the arrows do.
+            let marks = (enabled && chosen.is_some_and(|chosen| chosen != index))
+                .then(|| action(Action::ComposerActionsPoint(target, control.clone())));
             let row_element: Element<'_, Message> = match entry {
                 MenuEntry::Row(row) => {
                     saw_action = true;
@@ -993,7 +1012,7 @@ impl Runtime {
                         match row {
                             ComposerRow::Attach => (
                                 Icon::Attachment,
-                                "Attach files or images…".into(),
+                                "Attach files or images".into(),
                                 "Add to this draft".into(),
                                 None,
                             ),
@@ -1046,7 +1065,7 @@ impl Runtime {
                             }
                             ComposerRow::Fork => (
                                 Icon::Branch,
-                                "Fork chat…".into(),
+                                "Fork chat".into(),
                                 "Branch from an earlier turn".into(),
                                 None,
                             ),
@@ -1057,9 +1076,6 @@ impl Runtime {
                                 Some("Compact the chat: summarize earlier turns to free context"),
                             ),
                         };
-                    let current = RowCurrent::Menu {
-                        enter: chosen == Some(index),
-                    };
                     let mut button = menu_row(
                         Some(icon),
                         label.clone(),
@@ -1086,9 +1102,7 @@ impl Runtime {
                         name.description,
                         crate::ui_controls::FadeEdge::End,
                         badge,
-                        RowCurrent::Menu {
-                            enter: chosen == Some(index),
-                        },
+                        current,
                     )
                     .name(format!("{kind}: {}", name.label()))
                     .id(control)
@@ -1099,7 +1113,7 @@ impl Runtime {
                 }
             };
             rows.push(crate::ui_controls::listbox::option(
-                row_element,
+                crate::ui_controls::pointed(row_element, marks),
                 chosen == Some(index),
             ));
         }
@@ -1342,7 +1356,12 @@ impl Runtime {
 
     /// Whether the turn under way can change files, whatever the next one may.
     fn turn_may_edit(&self) -> bool {
-        let mode = self.snapshot.permission_mode.as_deref();
+        // A grant to a subagent can hide the parent's own mode.
+        let mode = self
+            .snapshot
+            .permission_mode
+            .as_deref()
+            .or_else(|| self.snapshot.granted_access.as_ref()?.turn_mode.as_deref());
         self.snapshot.busy
             && mode.is_some_and(|mode| !chat::permission_mode::codex_reads_only(mode))
     }
@@ -1415,7 +1434,7 @@ impl Runtime {
             }
             let (words, tone) = gauge?.shorter_warning.as_ref()?;
             let text =
-                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.text_class());
             Some(if fit == FooterFit::Wide {
                 text.into()
             } else {
@@ -1597,7 +1616,6 @@ impl Runtime {
                 .enumerate()
                 .map(|(rank, (index, choice))| {
                     let mut row: Vec<Element<'a, Message>> = Vec::new();
-                    let outlook = choice.outlook();
                     let ring = match choice.usage_fraction {
                         Some(fraction) => crate::ui_controls::budget_radial_toned(
                             fraction,
@@ -1608,7 +1626,7 @@ impl Runtime {
                     let about = choice
                         .unread
                         .map(str::to_owned)
-                        .or_else(|| Some(outlook.as_ref()?.detail.clone()));
+                        .or_else(|| choice.outlook());
                     row.push(match about {
                         Some(about) => crate::interaction::tooltip_above(ring, about),
                         None => ring,
@@ -1623,42 +1641,17 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    // One that won't last says when it runs out in place of
-                    // when it resets, which its tip says too.
-                    let mut shorter = choice.shorter;
-                    if let Some(outlook) = outlook
-                        && let Some(runs_out) = outlook.runs_out
-                    {
-                        let time = design::caption(runs_out)
-                            .class(cosmic::theme::Text::Custom(design::muted_text));
-                        let caption: Element<'a, Message> =
-                            match shorter.take_if(|_| outlook.shorter) {
-                                Some(limit) => widget::row::with_children(vec![
-                                    design::caption(limit.figure())
-                                        .class(limit.tone.alert_class())
-                                        .into(),
-                                    time.into(),
-                                ])
-                                .spacing(space::S)
-                                .wrap()
-                                .vertical_spacing(1)
-                                .into(),
-                                None => time.into(),
-                            };
-                        captions.push(crate::interaction::tooltip_above(caption, outlook.detail));
-                    } else if let Some(resets_in) = choice.resets_in {
-                        // Whichever limit leads, the week or not, the tip
-                        // names it.
+                    if let Some(resets_in) = choice.resets_in {
                         captions.push(crate::interaction::tooltip_above(
                             design::caption(resets_in.text.as_str())
                                 .class(cosmic::theme::Text::Custom(design::muted_text)),
                             resets_in.tip.as_str(),
                         ));
                     }
-                    if let Some(shorter) = shorter {
+                    if let Some(shorter) = choice.shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
-                                .class(shorter.tone.alert_class())
+                                .class(shorter.tone.text_class())
                                 .into(),
                         );
                     }
@@ -1752,7 +1745,7 @@ impl Runtime {
                 );
             }
             rows.push(
-                widget::button::custom(design::caption("Manage accounts…"))
+                widget::button::custom(design::caption("Manage accounts"))
                     .id(card_control_id(target.card, "chat-manage-accounts"))
                     .class(crate::sidebar::menu_row_style())
                     .padding([step::GAP_XS, step::GAP_S])

@@ -2312,6 +2312,12 @@ fn quick_open_keyboard_selection_stays_visible_and_queries_reset_scroll() {
     assert_eq!(dialog_scroll_step(&app, &mut tree, id.clone(), next), 0.0);
     let previous = app.update(Message::QuickOpenStep(ListStep::Previous));
     assert!(dialog_scroll_step(&app, &mut tree, id.clone(), previous) > 1000.0);
+    // The pointer moves the row Enter takes, and the keys go on from it.
+    drop(app.update(Message::QuickOpenPointed(4)));
+    assert_eq!(app.quick_open.as_ref().unwrap().selection(), 4);
+    drop(app.update(Message::QuickOpenStep(ListStep::Previous)));
+    assert_eq!(app.quick_open.as_ref().unwrap().selection(), 3);
+    drop(app.update(Message::QuickOpenStep(ListStep::Last)));
     // Every row still matches, so shorter content can't clamp the scroll
     // and disguise a missing reveal operation.
     let query = app.update(Message::QuickOpenQueryChanged("file".into()));
@@ -2785,16 +2791,24 @@ fn a_path_with_a_line_opens_the_file_at_that_line() {
 }
 
 fn completion_find_fixture() -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
+    completion_find_fixture_at("code.rs")
+}
+
+/// [`completion_find_fixture`] over a file that has a preview as well as a
+/// language server, which hides the buffer.
+fn previewable_completion_find_fixture() -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
+    completion_find_fixture_at("code.md")
+}
+
+fn completion_find_fixture_at(name: &str) -> (Editor, tempfile::TempDir, CardId, LspDocumentId) {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(directory.path().join("code.rs"), "tail tail\n").unwrap();
+    std::fs::write(directory.path().join(name), "tail tail\n").unwrap();
     let mut app = editor();
-    let card = add(
-        &mut app,
-        directory.path().to_str().unwrap(),
-        Some("code.rs"),
-    );
+    let card = add(&mut app, directory.path().to_str().unwrap(), Some(name));
     load_selected(&mut app, card);
-    app.lsp = LspManager::new(AppSettings::default().language_servers);
+    let mut servers = AppSettings::default().language_servers;
+    servers[0].languages[0].extensions.push("md".into());
+    app.lsp = LspManager::new(servers);
     app.language_server_assistance = true;
     app.tab_mut(card).unwrap().runtime.resync_lsp();
     drop(app.drain(card));
@@ -2813,7 +2827,7 @@ fn language_actions_wait_for_the_buffer_and_a_diagnostic_click_shows_it() {
         .build()
         .unwrap();
     let _entered = executor.enter();
-    let (mut app, _directory, card, doc) = completion_find_fixture();
+    let (mut app, _directory, card, doc) = previewable_completion_find_fixture();
     drop(
         app.tab_mut(card)
             .unwrap()
@@ -4063,7 +4077,7 @@ fn standalone_deferred_find_admission_preserves_rejected_callbacks_and_retires_r
         .unwrap();
     let _entered = executor.enter();
     for hidden in [false, true] {
-        let (mut app, _directory, card, doc) = completion_find_fixture();
+        let (mut app, _directory, card, doc) = previewable_completion_find_fixture();
         drop(app.update(Message::Repository(RepositoryAction::OpenFind { card })));
         drop(
             app.update(Message::Repository(RepositoryAction::FindOptionsChanged {
@@ -9099,7 +9113,7 @@ fn save_as_turns_a_note_into_its_file_where_the_note_was() {
     let other = app.active.unwrap();
     drop(app.select_tab(id));
     load_selected(&mut app, id);
-    paste(&mut app, id, "# Plan\n\nkeep this\n");
+    paste(&mut app, id, "## Plan\n\nkeep this\n");
     let caret = app
         .tab(id)
         .unwrap()
@@ -9108,22 +9122,15 @@ fn save_as_turns_a_note_into_its_file_where_the_note_was() {
         .and_then(|navigation| navigation.editor)
         .unwrap()
         .caret;
-    drop(
-        app.tab_mut(id)
-            .unwrap()
-            .runtime
-            .update(RepositoryAction::ApplyMarkdownMode {
-                card: id,
-                preview: true,
-            }),
-    );
+    // Reads the pasted note as Markdown now, as typing settling would.
+    drop(app.tab_mut(id).unwrap().runtime.preview_at(id, 0.0));
     let destination = directory.path().join("kept.md");
     let scratch = app.untitled_scratch_path(id).unwrap();
     drop(app.save_as(id));
     let task = app.finish_save_as(id, Ok(Some(destination.clone())));
     assert_eq!(
         std::fs::read_to_string(&destination).unwrap(),
-        "# Plan\n\nkeep this\n"
+        "## Plan\n\nkeep this\n"
     );
     run_tasks(&mut app, task);
 

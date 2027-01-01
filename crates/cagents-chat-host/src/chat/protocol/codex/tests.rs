@@ -3424,10 +3424,23 @@ fn a_message_queued_after_reopening_a_stopped_chat_starts_its_queue() {
                 source_order: 1,
             },
         );
-        adapter
+        let step = adapter
             .receive(json!({"id":"attach","result":{"thread":{"id":"thread-exact","status":{"type":"idle"},"canAcceptDirectInput":true},
                 "initialTurnsPage":{"data":[{"id":"last","status":status,"items":[]}],"nextCursor":null}}}))
             .unwrap();
+        let expected_detail = if status == "interrupted" {
+            chat::TURN_INTERRUPTED
+        } else {
+            "Connected to Codex"
+        };
+        assert!(
+            step.events.iter().any(|event| matches!(
+                event,
+                Event::Status { busy: false, detail } if detail == expected_detail
+            )),
+            "expected status detail {expected_detail:?} for {status}, got {:?}",
+            step.events
+        );
         adapter
             .receive(json!({"method":"thread/queue/changed","params":{"threadId":"thread-exact"}}))
             .unwrap();
@@ -4370,6 +4383,7 @@ pub(super) fn adapter() -> Codex {
         ahead: None,
         given: Vec::new(),
         next_mode_told: None,
+        access_told: None,
         left_told: String::new(),
         unarchives: false,
         awaited_mode: None,
@@ -4676,6 +4690,55 @@ fn retry_notices_are_timeline_items_and_exhausted_retries_are_errors() {
     let mut foreign = frame;
     foreign["params"]["threadId"] = json!("another-thread");
     assert!(adapter.receive(foreign).unwrap().events.is_empty());
+}
+
+/// Frames recorded from Codex 0.177.1 whose provider answered every attempt
+/// with "Request blocked.": the same sentence comes as each attempt's cause,
+/// as the final error and as what the turn failed on.
+#[test]
+fn a_turn_that_fails_after_an_outage_says_why_once_live_and_in_history() {
+    let said = "stream disconnected before completion: Request blocked.";
+    let failed = json!({"message":said,"codexErrorInfo":"other","additionalDetails":null});
+    let turn =
+        |status: &str, error: Value| json!({"id":"turn","status":status,"items":[],"error":error});
+    let mut frames = vec![
+        json!({"method":"turn/started","params":{"threadId":"thread-exact","turn":turn("inProgress", Value::Null)}}),
+        json!({"method":"item/completed","params":{"threadId":"thread-exact","turnId":"turn","item":{"type":"agentMessage","id":"work","text":"Reading the importer."}}}),
+    ];
+    frames.extend((1..=5).map(|attempt| {
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":true,
+            "error":{"message":format!("Reconnecting... {attempt}/5"),"additionalDetails":said}}})
+    }));
+    frames.extend([
+        json!({"method":"error","params":{"threadId":"thread-exact","turnId":"turn","willRetry":false,"error":failed}}),
+        json!({"method":"turn/completed","params":{"threadId":"thread-exact","turn":turn("failed", failed.clone())}}),
+    ]);
+    let (_, state) = crate::chat::runtime::notification_frames_with_snapshot_for_test(
+        Box::new(adapter()),
+        frames,
+        false,
+    );
+    let ids: Vec<_> = state.items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["turn/work", "codex-notice:failed:turn"]);
+    assert_eq!(
+        chat::failure::provider_error_text(Provider::Codex, &state.items[1]),
+        Some(said)
+    );
+
+    // Reading the turn again finds the item that is there.
+    let mut step = Step::default();
+    adapter()
+        .page(
+            &json!({"data":[turn("failed", failed)],"nextCursor":null}),
+            &mut step,
+            true,
+        )
+        .unwrap();
+    assert!(step.events.iter().any(|event| matches!(
+        event,
+        Event::History { items, .. } | Event::LatestHistory { items, .. }
+            if items.last().is_some_and(|item| item.id == ids[1])
+    )));
 }
 
 #[test]

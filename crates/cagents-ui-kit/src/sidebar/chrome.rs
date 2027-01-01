@@ -1,4 +1,5 @@
 use super::*;
+use crate::design::Pointer;
 
 /// A child that comes and goes shifts every sibling behind it, and iced
 /// reconciles a child carrying a custom widget name at the index that name held
@@ -54,88 +55,55 @@ pub(super) fn gated(action: SidebarAction, modal_open: bool) -> Option<SidebarAc
 
 /// Neutral text, transparent rows, and restrained pointer/keyboard feedback.
 pub fn sidebar_button_style(selected: bool) -> theme::Button {
-    row_button_style::<true, false, SIDEBAR_FILL>(selected)
+    row_button_style::<true, false, false>(selected)
 }
 
 /// A header that pins to the top of its list: as [`sidebar_button_style`],
 /// with the keyboard's ring inside the row. Not for a row that shows its
 /// commands over its own end, which would cover the ring there.
 pub fn pinning_row_style(selected: bool) -> theme::Button {
-    row_button_style::<true, false, PINNING_FILL>(selected)
+    row_button_style::<true, false, true>(selected)
 }
 
-/// A row of a list whose selection a field's keys move, such as the
-/// workspace switcher's or the resume picker's: the selected row is the one
-/// Enter takes, tinted with the accent as [`highlighted_row_style`]'s is. It
-/// takes no hover fill of its own.
-pub fn navigation_row_style(selected: bool) -> theme::Button {
-    row_button_style::<false, false, HIGHLIGHTED_FILL>(selected)
+/// A row of a list whose keys come from elsewhere, such as the command
+/// palette's from its search field: the `current` row is the one Enter takes,
+/// filled as chosen. The pointer's row takes no fill of its own, so the two
+/// can't be mistaken for each other; where choosing is all a row is for, the
+/// pointer moves the current row instead.
+pub fn navigation_row_style(current: bool) -> theme::Button {
+    row_button_style::<false, false, false>(current)
 }
 
 /// A row of a menu or of a picker's list: the row the keyboard is on, the
-/// one Enter takes, is tinted with the accent as the command palette's
-/// highlighted row is (see [`design::current_row_fill`]), and the pointer's
-/// hover is the neutral fill of a hovered sidebar row.
+/// one Enter takes, is filled as chosen.
 ///
-/// A menu has no selection for the fill to be mistaken for: the row the
-/// keyboard is on is the one Enter takes, as the row under the pointer is the
-/// one a click takes, so the two are drawn alike and the row stands out by
-/// its fill alone, as in a native menu, rather than by the focus ring a
-/// control elsewhere takes. A picker marks its current choice with a check
-/// mark instead of a fill. A high-contrast theme, which asks for edges at
-/// full strength, rings the row as well. Pair the rows with
+/// A menu's current choice has a check mark instead of a fill, so the fill
+/// has nothing to be mistaken for: the row the keyboard is on is the one
+/// Enter takes, as the row under the pointer is the one a click takes, and it
+/// stands out by its fill alone, as in a native menu, rather than by the
+/// focus ring a control elsewhere takes. A high-contrast theme, which asks
+/// for edges at full strength, rings the row as well. Pair the rows with
 /// [`crate::ui_controls::pointer_moves_focus`] so the pointer moves the
 /// keyboard's row and only one row is ever filled.
 pub fn menu_row_style() -> theme::Button {
-    row_button_style::<true, true, MENU_FILL>(false)
+    row_button_style::<true, true, false>(false)
 }
-
-/// A row of a list whose highlight a field's keys move while the keyboard
-/// stays in the field, as the command palette's results: the highlighted
-/// row is the one Enter takes, and no focus ring marks it, so it is filled
-/// as [`design::current_row_fill`], with the accent, while the pointer's row
-/// takes the neutral [`HOVERED_ROW_ALPHA`] of the text color. The two differ
-/// in hue, not only in shade, so the pointer's row can't be taken for the
-/// highlighted one in any theme, the light one included. A row that has the
-/// keyboard itself is ringed as a sidebar row is.
-pub fn highlighted_row_style(highlighted: bool) -> theme::Button {
-    row_button_style::<true, false, HIGHLIGHTED_FILL>(highlighted)
-}
-
-/// How strongly a selected navigation row is tinted with the text color.
-pub const SELECTED_ROW_ALPHA: f32 = 0.10;
-/// How much more strongly a hovered sidebar row is.
-pub(crate) const HOVERED_ROW_ALPHA: f32 = 0.06;
-/// How much more strongly a sidebar row held down by the pointer is.
-pub(crate) const PRESSED_ROW_ALPHA: f32 = 0.10;
-
-/// A selection filled as the sidebar's: see [`SELECTED_ROW_ALPHA`].
-pub(super) const SIDEBAR_FILL: u8 = 0;
-/// A selection tinted with the accent as a menu's keyboard row: see
-/// [`menu_row_style`].
-pub(super) const MENU_FILL: u8 = 1;
-/// A selection tinted with the accent as a field's highlighted row: see
-/// [`highlighted_row_style`].
-pub(super) const HIGHLIGHTED_FILL: u8 = 2;
-
-/// [`SIDEBAR_FILL`], on a row that can pin: see [`pinning_row_style`].
-pub(super) const PINNING_FILL: u8 = 3;
 
 /// Inset navigation fills use the theme radius; project labels remain plain
 /// on hover. `MENU` fills the row the keyboard is on rather than ringing it:
-/// see [`menu_row_style`]. `FILL` says how strongly a selection is filled:
-/// [`SIDEBAR_FILL`], [`PINNING_FILL`], [`MENU_FILL`] or [`HIGHLIGHTED_FILL`].
-pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: u8>(
+/// see [`menu_row_style`]. `PINS` draws its edges inside it: see
+/// [`pinning_row_style`].
+pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const PINS: bool>(
     selected: bool,
 ) -> theme::Button {
     fn appearance(
         theme: &cosmic::Theme,
         focused: bool,
         selected: bool,
-        alpha: f32,
+        pointer: Pointer,
         disabled: bool,
         menu: bool,
-        fill: u8,
+        pins: bool,
     ) -> button::Style {
         let mut style = button::Style::new();
         let foreground: cosmic::iced::Color = theme.current_container().on.into();
@@ -153,28 +121,20 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
             design::muted_icon_color(theme)
         });
         style.border_radius = theme.cosmic().corner_radii.radius_s.into();
-        if selected || alpha > 0.0 {
-            let surface = if disabled {
-                foreground.scale_alpha(0.04)
-            } else if selected && matches!(fill, MENU_FILL | HIGHLIGHTED_FILL) {
-                // The row Enter or a click takes, in a menu or a list a
-                // field steers: a selected control's fill under the accent,
-                // so it differs from the pointer's neutral hover in hue as
-                // well as strength. The pointer over it, or pressing it,
-                // strengthens the fill.
-                design::current_row_fill(theme, alpha)
-            } else {
-                // A sidebar row is selected in the text color, a shade
-                // lighter beside its own focus ring.
-                foreground.scale_alpha(if selected { SELECTED_ROW_ALPHA } else { 0.0 } + alpha)
-            };
-            style.background = Some(cosmic::iced::Background::Color(surface));
+        let fill = if disabled {
+            (selected || pointer != Pointer::Away).then(|| foreground.scale_alpha(0.04))
+        } else {
+            design::highlight(theme, selected, pointer)
+        };
+        style.background = fill.map(cosmic::iced::Background::Color);
+        if selected && !disabled {
+            style = crate::ui_controls::chosen_ring(style, pins, theme);
         }
         // Keyboard focus rings a navigation row; a fill would read as hover
         // or as a second selection. A menu's row is filled instead, and
         // ringed only where the theme asks for full-strength edges.
         let ring = focused && (!menu || theme.cosmic().is_high_contrast);
-        if fill == PINNING_FILL {
+        if pins {
             crate::ui_controls::focus_ring_within(style, ring, theme)
         } else {
             crate::ui_controls::focus_ring(style, ring, theme)
@@ -182,13 +142,15 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
     }
     // Noncapturing closures keep the boxed callbacks allocation-free for the
     // hundreds of file rows rebuilt on terminal wakes.
-    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool, const FILL: u8>()
+    fn class<const SELECTED: bool, const HOVER: bool, const MENU: bool, const PINS: bool>()
     -> theme::Button {
         theme::Button::Custom {
             active: Box::new(|focused, theme| {
-                appearance(theme, focused, SELECTED, 0.0, false, MENU, FILL)
+                appearance(theme, focused, SELECTED, Pointer::Away, false, MENU, PINS)
             }),
-            disabled: Box::new(|theme| appearance(theme, false, SELECTED, 0.0, true, MENU, FILL)),
+            disabled: Box::new(|theme| {
+                appearance(theme, false, SELECTED, Pointer::Away, true, MENU, PINS)
+            }),
             // In a menu the pointer over the keyboard's row adds nothing:
             // the two are one row, and stacking the fills would make a row
             // the pointer moved the keyboard to stronger than one it stepped
@@ -203,13 +165,13 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
                     focused,
                     SELECTED,
                     if HOVER && !(MENU && focused) && !keyboard_fill {
-                        HOVERED_ROW_ALPHA
+                        Pointer::Over
                     } else {
-                        0.0
+                        Pointer::Away
                     },
                     false,
                     MENU,
-                    FILL,
+                    PINS,
                 )
             }),
             pressed: Box::new(|focused, theme| {
@@ -217,18 +179,18 @@ pub(super) fn row_button_style<const HOVER: bool, const MENU: bool, const FILL: 
                     theme,
                     focused,
                     SELECTED,
-                    if HOVER { PRESSED_ROW_ALPHA } else { 0.0 },
+                    if HOVER { Pointer::Down } else { Pointer::Away },
                     false,
                     MENU,
-                    FILL,
+                    PINS,
                 )
             }),
         }
     }
     if selected {
-        class::<true, HOVER, MENU, FILL>()
+        class::<true, HOVER, MENU, PINS>()
     } else {
-        class::<false, HOVER, MENU, FILL>()
+        class::<false, HOVER, MENU, PINS>()
     }
 }
 
@@ -480,11 +442,104 @@ pub(super) struct FilteredProject<'a> {
     /// Pane rows: the Attention list's, or every open pane's while the
     /// project's checkouts are hidden.
     pub(super) cards: Vec<&'a SidebarCard>,
+    /// Precomputed search ranks parallel to `channels`, `worktrees`, and
+    /// `cards` when a search query is active; empty otherwise.
+    pub(super) channel_ranks: Vec<usize>,
+    pub(super) worktree_ranks: Vec<usize>,
+    pub(super) card_ranks: Vec<usize>,
     pub(super) menus: ProjectMenus<'a>,
     pub(super) nav: &'a NavigationListState,
     pub(super) drawn_followed_card: Option<CardId>,
     /// Where the project's name gives way when it does not fit.
     pub(super) name_edge: crate::ui_controls::FadeEdge,
+    /// Whether the list has another project to move this one past, in an
+    /// order that is the projects' own.
+    pub(super) movable: bool,
+}
+
+/// Stable O(N) partition placing non-grouped members before grouped ones.
+pub(super) fn stable_partition_grouped<T>(
+    members: &mut [T],
+    project: &SidebarProject,
+    row: impl Fn(&T) -> SelectionRow,
+) {
+    let primary = super::project_list::primary_worktree_id(project);
+    stable_partition_slice(members, |entry| {
+        !super::project_list::member_is_grouped(primary, row(entry))
+    });
+}
+
+/// Stable O(N) partition of `slice` so elements where `keep(x)` is true come
+/// first, preserving relative order of both halves without requiring `T: Clone`.
+fn stable_partition_slice<T>(slice: &mut [T], mut keep: impl FnMut(&T) -> bool) {
+    let mut flags = Vec::with_capacity(slice.len());
+    let mut kept = 0usize;
+    for item in slice.iter() {
+        let is_kept = keep(item);
+        flags.push(is_kept);
+        kept += usize::from(is_kept);
+    }
+    if kept == 0 || kept == slice.len() {
+        return;
+    }
+    // In-place cycle-following permutation takes O(N) moves and zero T::Clone.
+    let mut dest = Vec::with_capacity(slice.len());
+    let mut left = 0usize;
+    let mut right = kept;
+    for is_kept in flags {
+        if is_kept {
+            dest.push(left);
+            left += 1;
+        } else {
+            dest.push(right);
+            right += 1;
+        }
+    }
+    for start in 0..dest.len() {
+        while dest[start] != start {
+            let target = dest[start];
+            slice.swap(start, target);
+            dest.swap(start, target);
+        }
+    }
+}
+
+/// Merges pre-sorted `(item, rank)` runs for channels, worktrees, and cards in
+/// O(N), breaking ties in exact `channels -> worktrees -> cards` order.
+pub(super) fn merge_ranked_members<T>(
+    channels: impl IntoIterator<Item = (T, usize)>,
+    worktrees: impl IntoIterator<Item = (T, usize)>,
+    cards: impl IntoIterator<Item = (T, usize)>,
+    project: &SidebarProject,
+    nav: &NavigationListState,
+    row: impl Fn(&T) -> SelectionRow,
+) -> Vec<T> {
+    let mut channels = channels.into_iter().peekable();
+    let mut worktrees = worktrees.into_iter().peekable();
+    let mut cards = cards.into_iter().peekable();
+    let mut merged =
+        Vec::with_capacity(channels.size_hint().0 + worktrees.size_hint().0 + cards.size_hint().0);
+    loop {
+        let c = channels.peek().map(|(_, rank)| *rank);
+        let w = worktrees.peek().map(|(_, rank)| *rank);
+        let k = cards.peek().map(|(_, rank)| *rank);
+        match (c, w, k) {
+            (None, None, None) => break,
+            (Some(cr), wr, kr) if wr.is_none_or(|wr| cr <= wr) && kr.is_none_or(|kr| cr <= kr) => {
+                merged.push(channels.next().unwrap().0);
+            }
+            (_, Some(wr), kr) if kr.is_none_or(|kr| wr <= kr) => {
+                merged.push(worktrees.next().unwrap().0);
+            }
+            _ => {
+                merged.push(cards.next().unwrap().0);
+            }
+        }
+    }
+    if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
+        stable_partition_grouped(&mut merged, project, row);
+    }
+    merged
 }
 
 /// Cache each visible row's rank once. Newly created channels precede the
@@ -557,25 +612,29 @@ pub(super) fn navigation_search_ranks(
     project: &SidebarProject,
     query: &str,
 ) -> std::collections::HashMap<SelectionRow, usize> {
+    let prepared = crate::search_match::PreparedQuery::new(query);
     project
         .channels
         .iter()
         .map(|channel| {
             (
                 SelectionRow::Channel(channel.id),
-                search_score(&channel.folded_title, query).unwrap_or(usize::MAX),
+                prepared.score(&channel.folded_title).unwrap_or(usize::MAX),
             )
         })
         .chain(project.worktrees.iter().map(|worktree| {
             (
                 SelectionRow::Worktree(project.id, worktree.id),
-                worktree.search_rank(query).unwrap_or(usize::MAX),
+                worktree
+                    .search_rank_prepared(query, &prepared)
+                    .unwrap_or(usize::MAX),
             )
         }))
         .chain(project.panes.iter().map(|card| {
             (
                 SelectionRow::Card(card.id),
-                card.search_rank(Some(project), query).unwrap_or(usize::MAX),
+                card.search_rank_prepared(Some(project), query, &prepared)
+                    .unwrap_or(usize::MAX),
             )
         }))
         .collect()
@@ -676,29 +735,66 @@ pub fn visible_selection_rows(
     ) {
         rows.push(SelectionRow::Project(project.project.id));
         if searching || !nav.collapsed_projects.contains(&project.project.id) {
-            let first = rows.len();
-            rows.extend(
-                project
-                    .channels
-                    .iter()
-                    .filter(|channel| channel.deletion != Some(RowDeletion::Deleting))
-                    .filter(|channel| !compact || compact_rail_shows_channel(nav, channel))
-                    .map(|channel| SelectionRow::Channel(channel.id)),
-            );
-            rows.extend(
-                project
-                    .worktrees
-                    .iter()
-                    .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
-                    .filter(|worktree| {
-                        !compact || compact_rail_shows_worktree(nav, project.project.id, worktree)
-                    })
-                    .map(|worktree| SelectionRow::Worktree(project.project.id, worktree.id)),
-            );
-            rows.extend(project.cards.iter().map(|card| SelectionRow::Card(card.id)));
-            ordered_members(&mut rows[first..], project.project, nav, compact, |row| {
-                *row
-            });
+            if searching {
+                let merged = merge_ranked_members(
+                    project
+                        .channels
+                        .iter()
+                        .zip(&project.channel_ranks)
+                        .filter(|(channel, _)| channel.deletion != Some(RowDeletion::Deleting))
+                        .filter(|(channel, _)| !compact || compact_rail_shows_channel(nav, channel))
+                        .map(|(channel, &rank)| (SelectionRow::Channel(channel.id), rank)),
+                    project
+                        .worktrees
+                        .iter()
+                        .zip(&project.worktree_ranks)
+                        .filter(|(worktree, _)| worktree.deletion != Some(RowDeletion::Deleting))
+                        .filter(|(worktree, _)| {
+                            !compact
+                                || compact_rail_shows_worktree(nav, project.project.id, worktree)
+                        })
+                        .map(|(worktree, &rank)| {
+                            (
+                                SelectionRow::Worktree(project.project.id, worktree.id),
+                                rank,
+                            )
+                        }),
+                    project
+                        .cards
+                        .iter()
+                        .zip(&project.card_ranks)
+                        .map(|(card, &rank)| (SelectionRow::Card(card.id), rank)),
+                    project.project,
+                    nav,
+                    |row| *row,
+                );
+                rows.extend(merged);
+            } else {
+                let first = rows.len();
+                rows.extend(
+                    project
+                        .channels
+                        .iter()
+                        .filter(|channel| channel.deletion != Some(RowDeletion::Deleting))
+                        .filter(|channel| !compact || compact_rail_shows_channel(nav, channel))
+                        .map(|channel| SelectionRow::Channel(channel.id)),
+                );
+                rows.extend(
+                    project
+                        .worktrees
+                        .iter()
+                        .filter(|worktree| worktree.deletion != Some(RowDeletion::Deleting))
+                        .filter(|worktree| {
+                            !compact
+                                || compact_rail_shows_worktree(nav, project.project.id, worktree)
+                        })
+                        .map(|worktree| SelectionRow::Worktree(project.project.id, worktree.id)),
+                );
+                rows.extend(project.cards.iter().map(|card| SelectionRow::Card(card.id)));
+                ordered_members(&mut rows[first..], project.project, nav, compact, |row| {
+                    *row
+                });
+            }
         }
     }
     rows.extend(
@@ -737,10 +833,15 @@ pub(super) fn other_folder_rows<'a>(
     compact: bool,
 ) -> Vec<&'a SidebarCard> {
     let query = project_filter_query(nav, compact);
+    let prepared = (!query.is_empty()).then(|| crate::search_match::PreparedQuery::new(&query));
     cards
         .iter()
         .filter(|card| nav.filter == SidebarFilter::All || nav.lists_card(card))
-        .filter(|card| query.is_empty() || card.search_rank(None, query.as_ref()).is_some())
+        .filter(|card| {
+            prepared
+                .as_ref()
+                .is_none_or(|prepared| card.search_rank_prepared(None, &query, prepared).is_some())
+        })
         .collect()
 }
 
@@ -752,18 +853,34 @@ pub(super) fn filtered_projects<'a>(
     compact: bool,
 ) -> Vec<FilteredProject<'a>> {
     let query = project_filter_query(nav, compact);
+    let prepared = (!query.is_empty()).then(|| crate::search_match::PreparedQuery::new(&query));
     let menus = ProjectMenus {
         selected_undeletable: nav.selected_undeletable(projects),
         ..menus
     };
-    let mut filtered: Vec<_> = projects
+    let mut filtered: Vec<(usize, FilteredProject<'a>)> = projects
         .iter()
         .filter_map(|project| {
-            let project_matches = query.is_empty() || project.matches(query.as_ref());
+            let project_rank = prepared
+                .as_ref()
+                .and_then(|prepared| project.search_rank_prepared(&query, prepared));
+            let project_matches = prepared.is_none() || project_rank.is_some();
             // Each request is a row of the project's own, found by its name.
-            let offers_request = nav.project_requests(project.id).iter().any(|request| {
-                project_matches || search_score(&fold(&request.name), query.as_ref()).is_some()
-            });
+            let mut best_request_rank = usize::MAX;
+            let mut offers_request = false;
+            for request in nav.project_requests(project.id) {
+                if let Some(prepared) = &prepared {
+                    if let Some(rank) = prepared.score(&fold(&request.name)) {
+                        best_request_rank = best_request_rank.min(rank);
+                        offers_request = true;
+                    } else if project_matches {
+                        offers_request = true;
+                    }
+                } else {
+                    offers_request = true;
+                    break;
+                }
+            }
             // A project that stands in for its contents (see
             // `SidebarProject::stand_in`) draws none of its children, so it must
             // not be matched or counted through them either: the attention
@@ -773,54 +890,106 @@ pub(super) fn filtered_projects<'a>(
             // cannot be read is exactly something needing attention, and
             // hiding it is the complaint this row exists to answer.
             if project.stand_in().is_some() {
+                let best_rank = project_rank.unwrap_or(usize::MAX).min(best_request_rank);
                 return (project_matches || offers_request || !project.operations.is_empty())
-                    .then_some(FilteredProject {
-                        project,
-                        worktrees: Vec::new(),
-                        channels: Vec::new(),
-                        cards: Vec::new(),
-                        menus,
-                        nav,
-                        drawn_followed_card,
-                        name_edge: Default::default(),
-                    });
+                    .then_some((
+                        best_rank,
+                        FilteredProject {
+                            project,
+                            worktrees: Vec::new(),
+                            channels: Vec::new(),
+                            cards: Vec::new(),
+                            channel_ranks: Vec::new(),
+                            worktree_ranks: Vec::new(),
+                            card_ranks: Vec::new(),
+                            menus,
+                            nav,
+                            drawn_followed_card,
+                            name_edge: Default::default(),
+                            movable: false,
+                        },
+                    ));
             }
-            let mut channels =
-                channels_in_display_order(project.channels.iter().filter(|channel| {
-                    (project_matches
-                        || search_score(&channel.folded_title, query.as_ref()).is_some())
-                        && match nav.filter {
+            let (channels, channel_ranks) = if let Some(prepared) = &prepared {
+                let mut pairs: Vec<(&'a SidebarChannel, usize)> =
+                    channels_in_display_order(project.channels.iter().filter(|channel| {
+                        match nav.filter {
                             SidebarFilter::All => true,
                             SidebarFilter::Attention => nav.lists_channel(channel),
                         }
-                }));
+                    }))
+                    .into_iter()
+                    .filter_map(|channel| {
+                        let rank = prepared.score(&channel.folded_title);
+                        if project_matches || rank.is_some() {
+                            Some((channel, rank.unwrap_or(usize::MAX)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                pairs.sort_by_key(|(_, rank)| *rank);
+                pairs.into_iter().unzip()
+            } else {
+                let channels =
+                    channels_in_display_order(project.channels.iter().filter(|channel| {
+                        match nav.filter {
+                            SidebarFilter::All => true,
+                            SidebarFilter::Attention => nav.lists_channel(channel),
+                        }
+                    }));
+                (channels, Vec::new())
+            };
             // The Attention list names the panes needing the user instead of
             // their checkouts; hidden checkouts give way to every open pane.
             let lists_panes = nav.lists_panes(project);
-            let mut cards = if nav.filter == SidebarFilter::Attention || lists_panes {
-                cards_in_display_order(
+            let (cards, card_ranks) = if nav.filter == SidebarFilter::Attention || lists_panes {
+                if let Some(prepared) = &prepared {
+                    let mut pairs: Vec<(&'a SidebarCard, usize)> = cards_in_display_order(
+                        project,
+                        nav.worktree_sort,
+                        project
+                            .panes
+                            .iter()
+                            .filter(|card| lists_panes || nav.lists_card(card)),
+                    )
+                    .into_iter()
+                    .filter_map(|card| {
+                        let rank = card.search_rank_prepared(Some(project), &query, prepared);
+                        if project_matches || rank.is_some() {
+                            Some((card, rank.unwrap_or(usize::MAX)))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                    pairs.sort_by_key(|(_, rank)| *rank);
+                    pairs.into_iter().unzip()
+                } else {
+                    let cards = cards_in_display_order(
+                        project,
+                        nav.worktree_sort,
+                        project
+                            .panes
+                            .iter()
+                            .filter(|card| lists_panes || nav.lists_card(card)),
+                    );
+                    (cards, Vec::new())
+                }
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let (worktrees, worktree_ranks) = if let Some(prepared) = &prepared {
+                let ranked = nav.drawn_worktrees_ranked(project, &query, prepared, project_matches);
+                sort_ranked_worktrees(project, nav.worktree_sort, ranked)
+            } else {
+                let worktrees = worktrees_in_display_order(
                     project,
                     nav.worktree_sort,
-                    project.panes.iter().filter(|card| {
-                        (lists_panes || nav.lists_card(card))
-                            && (project_matches
-                                || card.search_rank(Some(project), query.as_ref()).is_some())
-                    }),
-                )
-            } else {
-                Vec::new()
+                    nav.drawn_unfiltered_worktrees(project),
+                );
+                (worktrees, Vec::new())
             };
-            let worktrees =
-                listed_worktrees(project, nav, &query, nav.drawn_worktrees(project, compact));
-            if !query.is_empty() {
-                channels.sort_by_key(|channel| {
-                    search_score(&channel.folded_title, &query).unwrap_or(usize::MAX)
-                });
-                cards.sort_by_key(|card| {
-                    card.search_rank(Some(project), &query)
-                        .unwrap_or(usize::MAX)
-                });
-            }
             let visible = match nav.filter {
                 SidebarFilter::All => {
                     project_matches
@@ -838,52 +1007,87 @@ pub(super) fn filtered_projects<'a>(
                         || (project_matches && project.read_failure().is_some())
                 }
             };
-            (visible || !project.operations.is_empty()).then_some(FilteredProject {
-                project,
-                worktrees,
-                channels,
-                cards,
-                menus,
-                nav,
-                drawn_followed_card,
-                name_edge: Default::default(),
-            })
+            let best_rank = project_rank
+                .unwrap_or(usize::MAX)
+                .min(best_request_rank)
+                .min(channel_ranks.first().copied().unwrap_or(usize::MAX))
+                .min(worktree_ranks.first().copied().unwrap_or(usize::MAX))
+                .min(card_ranks.first().copied().unwrap_or(usize::MAX));
+            (visible || !project.operations.is_empty()).then_some((
+                best_rank,
+                FilteredProject {
+                    project,
+                    worktrees,
+                    channels,
+                    cards,
+                    channel_ranks,
+                    worktree_ranks,
+                    card_ranks,
+                    menus,
+                    nav,
+                    drawn_followed_card,
+                    name_edge: Default::default(),
+                    movable: false,
+                },
+            ))
         })
         .collect();
-    if !query.is_empty() {
-        filtered.sort_by_key(|project| {
-            project
-                .project
-                .search_rank(&query)
-                .into_iter()
-                .chain(
-                    project
-                        .channels
-                        .iter()
-                        .filter_map(|channel| search_score(&channel.folded_title, &query)),
-                )
-                .chain(
-                    project
-                        .worktrees
-                        .iter()
-                        .filter_map(|worktree| worktree.search_rank(&query)),
-                )
-                .chain(
-                    project
-                        .cards
-                        .iter()
-                        .filter_map(|card| card.search_rank(Some(project.project), &query)),
-                )
-                .chain(
-                    nav.project_requests(project.project.id)
-                        .iter()
-                        .filter_map(|request| search_score(&fold(&request.name), &query)),
-                )
-                .min()
-                .unwrap_or(usize::MAX)
-        });
+    if prepared.is_some() {
+        filtered.sort_by_key(|(rank, _)| *rank);
     }
-    filtered
+    filtered.into_iter().map(|(_, project)| project).collect()
+}
+
+/// Orders worktrees with precomputed search ranks in a single pass: search rank
+/// first, then primary worktree first, then the user's worktree sort order,
+/// then path. Matches `worktrees_in_display_order` followed by a stable sort
+/// by rank.
+fn sort_ranked_worktrees<'a>(
+    project: &SidebarProject,
+    sort: crate::settings::WorktreeSort,
+    rows: Vec<(&'a SidebarWorktree, usize)>,
+) -> (Vec<&'a SidebarWorktree>, Vec<usize>) {
+    let primary = project.primary_row().map(|row| project.worktrees[row].id);
+    let mut keyed: Vec<(usize, bool, &'a SidebarWorktree)> = rows
+        .into_iter()
+        .map(|(worktree, rank)| (rank, Some(worktree.id) == primary, worktree))
+        .collect();
+    keyed.sort_by(|(lr, lp, left), (rr, rp, right)| {
+        lr.cmp(rr)
+            .then_with(|| rp.cmp(lp))
+            .then_with(|| compare_worktree_display_order(sort, left, right))
+    });
+    let mut worktrees = Vec::with_capacity(keyed.len());
+    let mut ranks = Vec::with_capacity(keyed.len());
+    for (rank, _, worktree) in keyed {
+        worktrees.push(worktree);
+        ranks.push(rank);
+    }
+    (worktrees, ranks)
+}
+
+fn compare_worktree_display_order(
+    sort: crate::settings::WorktreeSort,
+    left: &SidebarWorktree,
+    right: &SidebarWorktree,
+) -> std::cmp::Ordering {
+    use crate::settings::WorktreeSort;
+    match sort {
+        WorktreeSort::Alphabetical => left.chrome.label.cmp(&right.chrome.label),
+        order => match (left.created_at_unix_ms, right.created_at_unix_ms) {
+            (Some(left), Some(right)) => {
+                if order == WorktreeSort::Newest {
+                    right.cmp(&left)
+                } else {
+                    left.cmp(&right)
+                }
+            }
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        },
+    }
+    .then_with(|| left.path.cmp(&right.path))
 }
 
 /// Those of a project's worktrees a list draws, `rows`, in the order
@@ -894,11 +1098,20 @@ pub(super) fn listed_worktrees<'a>(
     query: &str,
     rows: impl IntoIterator<Item = &'a SidebarWorktree>,
 ) -> Vec<&'a SidebarWorktree> {
-    let mut worktrees = worktrees_in_display_order(project, nav.worktree_sort, rows);
     if !query.is_empty() {
-        worktrees.sort_by_key(|worktree| worktree.search_rank(query).unwrap_or(usize::MAX));
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        let ranked = rows
+            .into_iter()
+            .map(|worktree| {
+                let rank = worktree
+                    .search_rank_prepared(query, &prepared)
+                    .unwrap_or(usize::MAX);
+                (worktree, rank)
+            })
+            .collect();
+        return sort_ranked_worktrees(project, nav.worktree_sort, ranked).0;
     }
-    worktrees
+    worktrees_in_display_order(project, nav.worktree_sort, rows)
 }
 
 /// The one place a project's worktree rows are ordered for display.
@@ -923,35 +1136,17 @@ pub fn worktrees_in_display_order<'a>(
     sort: crate::settings::WorktreeSort,
     rows: impl IntoIterator<Item = &'a SidebarWorktree>,
 ) -> Vec<&'a SidebarWorktree> {
-    use crate::settings::WorktreeSort;
-    // The primary-worktree test compares paths, and the comparator ran it for
-    // both sides of every comparison: a fact that is one per row cost
-    // O(n log n) path comparisons per project per frame, on a list rebuilt by
-    // every terminal wake. Resolve it once per row instead.
-    let is_primary = same_path_as(project.primary_worktree());
+    // Resolve the primary worktree once instead of comparing paths on every
+    // row and every sort step.
+    let primary = project.primary_row().map(|row| project.worktrees[row].id);
     let mut keyed = rows
         .into_iter()
-        .map(|worktree| (is_primary(&worktree.path), worktree))
+        .map(|worktree| (Some(worktree.id) == primary, worktree))
         .collect::<Vec<_>>();
     keyed.sort_by(|(left_primary, left), (right_primary, right)| {
         right_primary
             .cmp(left_primary)
-            .then_with(|| match sort {
-                WorktreeSort::Alphabetical => left.chrome.label.cmp(&right.chrome.label),
-                order => match (left.created_at_unix_ms, right.created_at_unix_ms) {
-                    (Some(left), Some(right)) => {
-                        if order == WorktreeSort::Newest {
-                            right.cmp(&left)
-                        } else {
-                            left.cmp(&right)
-                        }
-                    }
-                    (Some(_), None) => std::cmp::Ordering::Less,
-                    (None, Some(_)) => std::cmp::Ordering::Greater,
-                    (None, None) => std::cmp::Ordering::Equal,
-                },
-            })
-            .then_with(|| left.path.cmp(&right.path))
+            .then_with(|| compare_worktree_display_order(sort, left, right))
     });
     keyed.into_iter().map(|(_, worktree)| worktree).collect()
 }
@@ -1166,15 +1361,20 @@ pub(super) enum InProgressItem<'a> {
     Card(&'a SidebarCard),
 }
 
-impl InProgressRow<'_> {
-    /// Where the row is, as its suffix and accessible name say: the project,
-    /// and for a pane the checkout or the folder it runs in.
-    pub(super) fn place(self) -> String {
-        let within = match self.item {
+impl<'a> InProgressRow<'a> {
+    /// Where a pane runs in its project, or else its folder, as its row says
+    /// after its title under the project's name.
+    pub(super) fn within(self) -> Option<&'a str> {
+        match self.item {
             InProgressItem::Card(card) => card.place(self.project),
             InProgressItem::Channel(_) => None,
-        };
-        match (self.project, within) {
+        }
+    }
+
+    /// Where the row is, as its tooltip and accessible name say: the project,
+    /// and for a pane the checkout or the folder it runs in.
+    pub(super) fn place(self) -> String {
+        match (self.project, self.within()) {
             (Some(project), Some(within)) => format!("{} › {within}", project.name),
             (Some(project), None) => project.name.clone(),
             (None, within) => within.unwrap_or(OTHER_FOLDERS).to_owned(),
@@ -1503,17 +1703,54 @@ pub(super) fn search_text(
         )
 }
 
-/// [`search_text`] filling its row.
-pub(super) fn search_label(
-    label: &str,
-    query: &str,
-    size: f32,
-    class: theme::Text,
-    weight: TitleWeight,
+/// What a row draws of its name, for a tooltip that says only what the row
+/// leaves out: the name itself only where the row has no room for all of it.
+#[derive(Clone, Default)]
+pub(super) struct NameShown(std::rc::Rc<std::cell::Cell<bool>>);
+
+impl NameShown {
+    /// For a row that draws no name, as the rail's rows do.
+    pub(super) fn none() -> Self {
+        Self(std::rc::Rc::new(std::cell::Cell::new(true)))
+    }
+
+    pub(super) fn text(
+        &self,
+        text: crate::ui_controls::FadeText<'static>,
+    ) -> crate::ui_controls::FadeText<'static> {
+        text.reports_cut(self.0.clone())
+    }
+
+    /// `tip` without the `name` it starts with, where the row shows that.
+    pub(super) fn beyond<'a>(&self, tip: &'a str, name: &str) -> &'a str {
+        if self.0.get() {
+            return tip;
+        }
+        match tip.strip_prefix(name) {
+            Some(rest)
+                if rest.is_empty() || rest.starts_with(['\n']) || rest.starts_with(" · ") =>
+            {
+                rest.trim_start_matches([' ', '·', '\n'])
+            }
+            _ => tip,
+        }
+    }
+}
+
+/// A row's tooltip: beside the sidebar, clear of the rows around it, and only
+/// what the row leaves out of `tip`, which starts with its `name`.
+pub(super) fn beyond_name(
+    control: impl Into<Element<'static, SidebarAction>>,
+    shown: NameShown,
+    name: String,
+    tip: String,
+    description: String,
 ) -> Element<'static, SidebarAction> {
-    search_text(label, query, size, class, weight)
-        .width(Length::Fill)
-        .into()
+    crate::interaction::tooltip_beside_worded_on_open(
+        control,
+        move || shown.beyond(&tip, &name).to_owned().into(),
+        description,
+    )
 }
 
 /// How strong a row's title is.

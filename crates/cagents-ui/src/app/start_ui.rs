@@ -162,13 +162,18 @@ pub enum Action {
     /// Every agent turned out to need installing or signing in to, after a
     /// conversation had opened by itself.
     NoAgentUsable,
+    /// Expands the collapsed projects sidebar from the project chooser.
+    ShowSidebar,
     Clone(clone::Action),
 }
 
 impl Action {
     pub(super) fn is_from_reader(&self) -> bool {
         match self {
-            Self::SignIn { .. } | Self::Install(_) | Self::CheckAgain { .. } => true,
+            Self::SignIn { .. }
+            | Self::Install(_)
+            | Self::CheckAgain { .. }
+            | Self::ShowSidebar => true,
             Self::AgentsShown | Self::AgentReady | Self::NoAgentUsable => false,
             Self::Clone(action) => action.is_from_reader(),
         }
@@ -315,6 +320,22 @@ impl Cagents {
                 let _ = self.discard_unused_default_chats();
                 let removed = self.workspace.remove_cards(&HashSet::from([card]));
                 self.apply_viewport(removed, true, DurableChange::None)
+            }
+            Action::ShowSidebar => {
+                if !self.chrome_ui.projects_collapsed {
+                    return Task::none();
+                }
+                self.set_projects_collapsed(false);
+                let save = self.save_settings_task(false);
+                let focus = if sidebar::search_is_reachable(
+                    &self.sidebar_model,
+                    self.projects_sidebar_mode(),
+                ) {
+                    self.dispatch(Message::FocusProjectSearch)
+                } else {
+                    Task::none()
+                };
+                Task::batch([save, focus])
             }
             Action::Clone(action) => self.update_clone(action),
         }
@@ -507,9 +528,18 @@ impl Cagents {
             },
             widget::Id::new(match page {
                 Page::Scoped => NEW_CHAT_ID,
+                Page::First if self.start_page_layout_unread() => "start.reopen-window",
                 _ => OPEN_FOLDER_ID,
             }),
         )
+    }
+
+    fn start_page_layout_unread(&self) -> bool {
+        self.session.is_none()
+            && self
+                .save_health
+                .as_ref()
+                .is_some_and(SaveHealthState::writer_is_unavailable)
     }
 
     /// This computer's projects are read in a moment, so nothing is said
@@ -527,27 +557,45 @@ impl Cagents {
 
     fn first_content(&self) -> Vec<Element<'_, Message>> {
         // Saving can also stop later, in a window whose layout was read.
-        let unread = self.session.is_none()
-            && self
-                .save_health
-                .as_ref()
-                .is_some_and(SaveHealthState::writer_is_unavailable);
-        let mut content = vec![
-            if unread {
+        let unread = self.start_page_layout_unread();
+        let reopening = self.is_reopening_window();
+        let lead = if unread {
+            widget::column::with_children(vec![
                 introduction(
                     "This window’s saved layout couldn’t be opened",
-                    "Your chats are still on this computer. Restart cagents to try again. You can open a project folder now, but this window won’t remember it.",
-                )
-            } else {
-                introduction(
-                    "Put coding agents to work on your projects",
-                    "Run Claude Code, Codex and others side by side, and review what they change.",
-                )
-            },
+                    "Your chats are still on this computer. You can open a project folder now, but this window won’t remember it.",
+                ),
+                button::primary("Reopen window")
+                    .instead("Reopening…", reopening)
+                    .id(widget::Id::new("start.reopen-window"))
+                    .on_press_maybe(
+                        (!reopening && !self.modal_is_open()).then_some(Message::ReopenWindow),
+                    )
+                    .into(),
+            ])
+            .spacing(space::M)
+            .into()
+        } else {
+            introduction(
+                "Put coding agents to work on your projects",
+                "Run Claude Code, Codex and others side by side, and review what they change.",
+            )
+        };
+        let open_folder_button = if unread {
+            button::secondary("Open folder")
+                .icon(Icon::OpenFolder)
+                .id(widget::Id::new(OPEN_FOLDER_ID))
+                .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
+                .into()
+        } else {
+            open_folder("Open folder")
+        };
+        let mut content = vec![
+            lead,
             section(
                 "1. Open a project folder",
                 Some("Agents read and edit the files in it. A Git repository works best."),
-                self.with_clone(open_folder("Open folder…")),
+                self.with_clone(open_folder_button),
             ),
             section(
                 "2. Check your agents",
@@ -568,7 +616,7 @@ impl Cagents {
                     "This window works on {device}. Agents run there, with its files and its sign-ins."
                 ),
             ),
-            open_folder(format!("Open folder on {device}…")),
+            open_folder(format!("Open folder on {device}")),
         ];
         content.extend(self.conversations_section());
         content.push(section(
@@ -620,18 +668,41 @@ impl Cagents {
             })
             .collect();
         let more = projects.len() > PROJECTS || rows.is_empty();
+        let sidebar_hidden = self.chrome_ui.projects_collapsed;
         let mut content = vec![introduction(
             "Choose a project",
-            if more {
+            if more && sidebar_hidden {
+                if rows.is_empty() {
+                    "Open the sidebar to see your projects and start new chats."
+                } else {
+                    "Open the sidebar to see the rest of your projects and start new chats."
+                }
+            } else if more {
                 "Pick one from the sidebar to see its chats and start new ones."
             } else {
                 "Its chats open here, and you can start new ones."
             },
         )];
+        let show_sidebar = (more && sidebar_hidden).then(|| {
+            button::secondary("Show sidebar")
+                .id(widget::Id::new("start.show-sidebar"))
+                .on_press(Message::Start(Action::ShowSidebar))
+                .into()
+        });
         if !rows.is_empty() {
-            content.push(list(rows));
+            if let Some(show_sidebar) = show_sidebar {
+                content.push(
+                    widget::column::with_children(vec![list(rows), show_sidebar])
+                        .spacing(space::S)
+                        .into(),
+                );
+            } else {
+                content.push(list(rows));
+            }
+        } else if let Some(show_sidebar) = show_sidebar {
+            content.push(show_sidebar);
         }
-        let open_folder = button::secondary("Open another folder…")
+        let open_folder = button::secondary("Open another folder")
             .icon(Icon::OpenFolder)
             .on_press(Message::Sidebar(SidebarAction::OpenRepositoryPicker))
             .into();
@@ -760,7 +831,12 @@ impl Cagents {
         actions.push(quick(
             Icon::Browser,
             "Browser",
-            NEW_BROWSER.into(),
+            if self.browser_is_external_only() {
+                "Open in system browser"
+            } else {
+                NEW_BROWSER
+            }
+            .into(),
             "empty.new-browser",
             Message::NewBrowser,
         ));
@@ -782,7 +858,10 @@ impl Cagents {
                         .width(Length::Fill)
                         .into(),
                     button::secondary("Open Settings")
-                        .on_press(Message::Sidebar(SidebarAction::OpenSettings))
+                        .id(widget::Id::new("start.open-accounts-settings"))
+                        .on_press(Message::Palette(palette_ui::Action::OpenSettingsPage(
+                            SettingsCategory::Accounts,
+                        )))
                         .into(),
                 ])
                 .spacing(space::M)
@@ -981,7 +1060,7 @@ impl Cagents {
             "Saved chats".to_owned()
         };
         let show_all = || {
-            button::quiet("Show all…")
+            button::quiet("Show all")
                 .name(title.clone())
                 .on_press(Message::ResumeConversation(resume_ui::Action::Open))
         };

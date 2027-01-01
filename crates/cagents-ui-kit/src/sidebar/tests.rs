@@ -35,6 +35,20 @@ fn in_progress_rows<'a>(
     super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
+fn in_progress_section_of(
+    rows: &[InProgressRow<'_>],
+    state: &SidebarState,
+) -> Element<'static, SidebarAction> {
+    in_progress_section(
+        rows,
+        &state.nav,
+        &BTreeSet::new(),
+        state.drawn_followed_card(),
+        false,
+        false,
+    )
+}
+
 fn header_selection(
     project: &SidebarProject,
     state: &SidebarState,
@@ -1461,13 +1475,15 @@ fn highlighted_labels_fade_within_their_slot_and_read_whole() {
     assert!(natural("feat") >= natural("") - 0.5);
     for width in [55.0, 105.0, 170.0] {
         let texts = drawn_texts(
-            search_label(
+            search_text(
                 label,
                 "feat",
                 child_row_text_size(),
                 theme::Text::Default,
                 TitleWeight::Row,
-            ),
+            )
+            .width(Length::Fill)
+            .into(),
             width,
         );
         assert_eq!(texts.len(), 1, "{texts:?}");
@@ -1547,6 +1563,8 @@ use cosmic::iced::{
     advanced::{Layout, layout, widget::Tree},
 };
 use uuid::Uuid;
+
+mod found_rows;
 
 #[test]
 fn navigation_cache_invalidates_attention_query_and_disclosure_but_reuses_identical_views() {
@@ -2229,6 +2247,8 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
         Some(&StatusSnapshot {
             untracked_omitted: false,
             untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
             head: crate::repository::HeadState::Unknown,
             tracking: TrackingState::NoUpstream,
             dirty: DirtyState {
@@ -5080,6 +5100,47 @@ fn row_selection_is_explicit_and_delete_targets_the_focused_row_unless_selected(
     );
 }
 
+/// A row's tip leaves out the name the row shows, and says it where the row
+/// has no room for all of it.
+#[test]
+fn a_rows_tip_says_only_what_the_row_leaves_out() {
+    let lay_out = |width: f32| {
+        let shown = NameShown::default();
+        let mut label: Element<'static, SidebarAction> = shown
+            .text(search_text(
+                "Weekly dependency check",
+                "",
+                14.0,
+                theme::Text::Default,
+                TitleWeight::Row,
+            ))
+            .width(Length::Fill)
+            .into();
+        let mut tree = cosmic::iced::advanced::widget::Tree::new(&label);
+        label.as_widget_mut().layout(
+            &mut tree,
+            &headless_renderer(),
+            &cosmic::iced::advanced::layout::Limits::new(
+                cosmic::iced::Size::ZERO,
+                cosmic::iced::Size::new(width, 32.0),
+            ),
+        );
+        shown
+    };
+    let name = "Weekly dependency check";
+    let roomy = lay_out(400.0);
+    let tip = format!("{name} · Every project");
+    assert_eq!(roomy.beyond(&tip, name), "Every project");
+    assert_eq!(roomy.beyond(&format!("{name}\nOn main"), name), "On main");
+    assert_eq!(roomy.beyond(name, name), "");
+    assert_eq!(
+        roomy.beyond("Weekly dependency checks", name),
+        "Weekly dependency checks"
+    );
+    assert_eq!(lay_out(60.0).beyond(&tip, name), tip);
+    assert_eq!(NameShown::none().beyond(&tip, name), tip);
+}
+
 /// Resting on one of a row's actions opens that action's tooltip alone.
 /// Beside it, the row's own opens.
 #[test]
@@ -5823,6 +5884,31 @@ fn navigation_rows(
     }
 }
 
+/// The [`navigation_rows`] inside retained rows, which the list's layout has
+/// only the bounds of.
+#[derive(Default)]
+struct KeptRows(Vec<(cosmic::iced::Rectangle, Vec<cosmic::iced::Rectangle>)>);
+
+impl cosmic::iced::advanced::widget::Operation for KeptRows {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&Id>,
+        bounds: cosmic::iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(crate::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+            let layout = Layout::with_offset(bounds.position() - node.bounds().position(), node);
+            navigation_rows(layout, &mut self.0);
+        }
+    }
+}
+
 fn grid_fixture() -> SidebarModel {
     let mut entry = project();
     // The first worktree is the repository itself, so `main` is the
@@ -5942,8 +6028,13 @@ fn navigation_rows_share_one_content_grid() {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 512.0)),
         );
-        let mut rows = Vec::new();
+        let mut kept = KeptRows::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut rows = kept.0;
         navigation_rows(Layout::new(&node), &mut rows);
+        rows.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
         rows
     };
     // `RowInteraction::group` stashes its header's layout for sticky
@@ -5973,6 +6064,7 @@ fn navigation_rows_share_one_content_grid() {
                 None,
                 false,
                 row_interaction::StickyViewport::default(),
+                None,
             ),
             width,
         )
@@ -6031,7 +6123,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         ..
-    } = row_button_style::<false, false, SIDEBAR_FILL>(false)
+    } = row_button_style::<false, false, false>(false)
     else {
         unreachable!();
     };
@@ -6056,7 +6148,7 @@ fn project_drag_label_stays_plain_and_inset_navigation_states_are_rounded() {
         hovered,
         pressed,
         disabled,
-    } = row_button_style::<true, false, SIDEBAR_FILL>(true)
+    } = row_button_style::<true, false, false>(true)
     else {
         unreachable!();
     };
@@ -6087,7 +6179,7 @@ fn a_row_of_a_list_whose_headers_pin_is_ringed_inside_itself() {
     // unselected ones use the neutral focus fill (plus an inner neutral edge
     // in high contrast). Never an outer outline or accent color.
     for (style, selected) in [
-        (row_button_style::<false, false, PINNING_FILL>(false), false),
+        (row_button_style::<false, false, true>(false), false),
         (pinning_row_style(false), false),
         (pinning_row_style(true), true),
     ] {
@@ -6141,17 +6233,12 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
             ProjectIdentityDetails::default(),
         ),
         vec![
+            project_grip(&model.projects[0], false),
             icon_action(
                 Icon::ChannelAdd,
                 "New channel",
                 None,
                 Id::new("test.channel"),
-            ),
-            icon_action(
-                Icon::WorktreeAdd,
-                "New worktree",
-                None,
-                Id::new("test.worktree"),
             ),
         ],
         icon_action(
@@ -6203,6 +6290,81 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     );
     assert_eq!(resting.1, hovered.1, "the disclosure target stays in place");
     assert_eq!(hovered.1.x + hovered.1.width, width);
+}
+
+/// Resting on a heading shows its commands, which the tooltip it also opens
+/// leaves in reach.
+#[test]
+fn a_headings_tooltip_opens_past_its_commands() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let renderer = headless_renderer();
+    let model = grid_fixture();
+    let state = SidebarState::default();
+    let mut projects = filtered_projects(&model, &state, false);
+    // Its grip is one of them.
+    projects[0].movable = true;
+    let width = design::NAVIGATION_DEFAULT_WIDTH;
+    let mut element = project_view(
+        &projects[0],
+        true,
+        false,
+        None,
+        false,
+        row_interaction::StickyViewport::default(),
+        None,
+    );
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(width, 512.0));
+    let screen = Rectangle::with_size(Size::new(900.0, 512.0));
+    let at = Point::new(40.0, PROJECT_HEADER_HEIGHT / 2.0);
+    for event in [
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )),
+    ] {
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &screen,
+        );
+    }
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    let mut open = element
+        .as_widget_mut()
+        .overlay(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &screen,
+            Vector::ZERO,
+        )
+        .expect("the heading's tooltip");
+    let groups = open.as_overlay_mut().layout(&renderer, screen.size());
+    let mut tip = &groups;
+    while tip.size() == screen.size() {
+        tip = &tip.children()[0];
+    }
+    assert!(
+        tip.bounds().x >= width,
+        "{:?} covers the heading's commands",
+        tip.bounds()
+    );
 }
 
 /// Rows with open panes keep a full-strength glyph and idle rows quiet
@@ -7470,7 +7632,7 @@ fn the_panel_fetches_pulls_or_asks_how_to() {
 
     let diverged = standing(2, 1);
     let (names, actions) = shows(&diverged, &state);
-    assert!(says(&names, "Pull 1 commit from origin/main…"), "{names:?}");
+    assert!(says(&names, "Pull 1 commit from origin/main"), "{names:?}");
     assert_eq!(pulls(&actions), [], "it asks first");
     let ask = actions
         .iter()
@@ -7802,8 +7964,16 @@ impl PanelKeys {
         self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
-        messages
-            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
+        messages.retain(|message| {
+            !matches!(
+                message,
+                SidebarAction::CommitSubjectEditorAction { .. }
+                    | SidebarAction::CommitEditorAction {
+                        action: cosmic::iced::widget::text_editor::Action::ClearSelection,
+                        ..
+                    }
+            )
+        });
         messages
     }
 
@@ -7978,6 +8148,12 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
         bounds: cosmic::iced::Rectangle,
         state: &mut dyn std::any::Any,
     ) {
+        if let Some(lookup) = state.downcast_mut::<crate::interaction::RowLookup>() {
+            if let Some(target) = self.target {
+                lookup.wanted.push(target);
+            }
+            return;
+        }
         if let (Some(mark), Some((view, offset))) = (
             state.downcast_ref::<crate::interaction::RowMark>(),
             self.view,
@@ -8291,8 +8467,8 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
-/// The commit box goes with the last change, its description with the
-/// message, and the publish form with what it was opened for.
+/// The commit box goes with the last change, and the publish form with what it
+/// was opened for.
 #[test]
 fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     let key = main_key();
@@ -8327,7 +8503,11 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
         &PanelScope::Standalone.entity("panel.commit.description", id),
     );
     panel.state.apply(&message(""));
-    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+    assert_eq!(
+        panel.focused_id(&left),
+        Some(PanelScope::Standalone.entity("panel.commit.description", id)),
+        "the description stays while there are files to commit"
+    );
 
     let mut panel = PanelKeys::new();
     panel.state.apply(&SidebarAction::OpenPublish {
@@ -8349,6 +8529,8 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
 fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     let stash = |seed: u8| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some("main".into()),
         message: format!("stash {seed}"),
         unix_seconds: 0,
@@ -8842,7 +9024,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
     let with_paths = |commands: &[&'static str]| [commands, &paths].concat();
     assert_eq!(
         labels(&state, ChangeArea::Unstaged, "a.rs"),
-        with_paths(&["Open", "Stage", "Discard changes…", "Select", "Select all"])
+        with_paths(&["Open", "Stage", "Discard changes", "Select", "Select all"])
     );
     assert_eq!(
         labels(&state, ChangeArea::Staged, "s.rs"),
@@ -8859,7 +9041,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         labels(&state, ChangeArea::Unstaged, "a.rs"),
         [
             "Stage 3 files",
-            "Discard 3 files…",
+            "Discard 3 files",
             "Deselect",
             "Clear selection"
         ]
@@ -8869,7 +9051,7 @@ fn a_changed_files_menu_is_about_the_files_picked_with_it() {
         with_paths(&[
             "Open",
             "Stage",
-            "Discard changes…",
+            "Discard changes",
             "Add to .gitignore",
             "Select",
             "Select all"
@@ -9866,7 +10048,7 @@ fn only_a_managed_folder_row_offers_new_files_and_folders() {
         new_entry_commands(true, menus(true))
             .map(|(label, _, directory)| (label, directory))
             .collect::<Vec<_>>(),
-        vec![("New file…", false), ("New folder…", true)],
+        vec![("New file", false), ("New folder", true)],
     );
     for (directory, file_management) in [(false, true), (true, false), (false, false)] {
         assert_eq!(
@@ -10021,7 +10203,7 @@ fn an_unreadable_projects_checkout_offers_only_what_can_work() {
         );
     }
     // A selection deletes those of its rows that can go, and counts no other.
-    for (selected, label) in [(2, "Delete 1 worktree…"), (3, "Delete 2 worktrees…")] {
+    for (selected, label) in [(2, "Delete 1 worktree"), (3, "Delete 2 worktrees")] {
         assert_eq!(
             offered(selected, 1),
             [(label.to_owned(), ProjectCommand::Delete)]
@@ -10091,7 +10273,7 @@ fn a_selection_counts_the_checkouts_that_stay() {
                 RowOffers::default(),
             )
         };
-        let label = "Delete 1 worktree…";
+        let label = "Delete 1 worktree";
         assert_eq!(
             chosen_in_menu(menu(), label).and_then(|sent| sent.last().cloned()),
             deletes.then_some(SidebarAction::DeleteSelectedRows),
@@ -10502,7 +10684,7 @@ fn chosen_in_menu(
 /// missing or signed out: greyed, with what to do about it, on which device.
 #[test]
 fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
-    const PULL_REQUEST: &str = "Open or create pull request…";
+    const PULL_REQUEST: &str = "Open or create pull request";
     const REASON: &str = "Sign in with gh auth login";
     let (project, worktree) = (project_id(17), worktree(1, "feature", false).id);
     let checkout = |has_branch, github, device, known_pull_request| {
@@ -10569,7 +10751,7 @@ fn a_refused_pull_request_entry_says_why_and_sends_nothing() {
 /// as unborn.
 #[test]
 fn an_unborn_branch_disables_new_worktree_from_this_branch_with_a_reason() {
-    const NEW_WORKTREE: &str = "New worktree from this branch…";
+    const NEW_WORKTREE: &str = "New worktree from this branch";
     const REASON: &str = "Commit something first";
     let record = WorktreeRecord {
         id: WorktreeId::from_uuid(Uuid::from_u128(19)),
@@ -11816,6 +11998,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 
     for expanded in [true, false] {
         let mut sidebar = Sidebar::roomy();
+        sidebar.model.projects.push(other_project());
         let project = sidebar.model.projects[0].id;
         let chrome = sidebar.model.projects[0].chrome.clone();
         if !expanded {
@@ -11831,7 +12014,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
         assert_eq!(
             hovered_identity.width,
             resting_identity.width - 2.0 * ICON_CONTROL_SIZE,
-            "pointer movement alone reveals creation commands (expanded={expanded})",
+            "pointer movement alone reveals the grip and New channel (expanded={expanded})",
         );
         assert_eq!(
             hovered_disclosure, resting_disclosure,
@@ -11854,7 +12037,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 }
 
 #[test]
-fn project_drag_does_not_activate_the_pressed_header() {
+fn only_a_projects_grip_drags_it() {
     use cosmic::iced::{
         Event, Point, Rectangle,
         advanced::{Shell, clipboard},
@@ -11862,15 +12045,16 @@ fn project_drag_does_not_activate_the_pressed_header() {
     };
     let renderer = headless_renderer();
     let content = widget::column::with_children((1..=2).map(|id| {
-        button::custom(design::body("Project"))
-            .height(PROJECT_HEADER_HEIGHT)
-            .width(240)
-            .on_press(SidebarAction::ToggleProject(project_id(id)))
-            .into()
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
     }));
     let mut element = RowInteraction::projects(
         content.into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -11881,18 +12065,19 @@ fn project_drag_does_not_activate_the_pressed_header() {
         &renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
-    let origin = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let heading = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let origin = Point::new(GRIP_X, PROJECT_HEADER_HEIGHT / 2.0);
     let end = Point::new(100.0, 1.9 * PROJECT_HEADER_HEIGHT);
-    assert_eq!(
+    assert_ne!(
         element.as_widget().mouse_interaction(
             &tree,
             Layout::new(&node),
-            mouse::Cursor::Available(origin),
+            mouse::Cursor::Available(heading),
             &viewport,
             &renderer,
         ),
         mouse::Interaction::Grab,
-        "project titles expose their existing drag gesture",
+        "a heading is pressed, never dragged",
     );
     let mut dispatch = |event: Event, point: Point| {
         let mut messages = Vec::new();
@@ -11908,6 +12093,21 @@ fn project_drag_does_not_activate_the_pressed_header() {
         );
         messages
     };
+    // A press on the heading that slips stays a press of the heading.
+    let slipped = Point::new(heading.x + 40.0, heading.y);
+    for (event, point) in [
+        (mouse::Event::ButtonPressed(mouse::Button::Left), heading),
+        (mouse::Event::CursorMoved { position: slipped }, slipped),
+    ] {
+        assert!(dispatch(Event::Mouse(event), point).is_empty());
+    }
+    assert_eq!(
+        dispatch(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            slipped
+        ),
+        vec![SidebarAction::ToggleProject(project_id(1))],
+    );
     // A scrollable translates the cursor but not CursorMoved's raw position.
     // Jitter below the threshold must remain a click even after scrolling.
     assert!(
@@ -11933,7 +12133,7 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             jitter
         ),
-        vec![SidebarAction::ToggleProject(project_id(1))],
+        vec![SidebarAction::FocusProjectGrip(project_id(1))],
     );
     assert!(
         dispatch(
@@ -11955,10 +12155,13 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     // A release outside the pane cancels instead of using a stale target.
     assert!(
@@ -11982,6 +12185,166 @@ fn project_drag_does_not_activate_the_pressed_header() {
         )
         .is_empty()
     );
+}
+
+/// Where [`heading_with_grip`] puts its grip's middle.
+const GRIP_X: f32 = 240.0 - ICON_CONTROL_SIZE / 2.0;
+
+/// A project heading 240 wide, ending in the project's grip.
+fn heading_with_grip(
+    heading: button::Button<'static, SidebarAction>,
+    id: u128,
+) -> Element<'static, SidebarAction> {
+    let mut entry = project();
+    entry.id = project_id(id);
+    widget::row::with_children(vec![
+        heading
+            .width(240.0 - ICON_CONTROL_SIZE)
+            .height(PROJECT_HEADER_HEIGHT)
+            .into(),
+        project_grip(&entry, false),
+    ])
+    .height(PROJECT_HEADER_HEIGHT)
+    .into()
+}
+
+fn other_project() -> SidebarProject {
+    SidebarProject::new(
+        project_id(99),
+        RepositoryId(Uuid::from_u128(99)),
+        "Notes".into(),
+        "/repo/notes".into(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn alt_arrows_move_the_project_whose_grip_has_the_keyboard() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard::{self, key::Named},
+        mouse,
+    };
+    let renderer = headless_renderer();
+    let headings = [1, 2, 9, 3].map(|id| {
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .id(selection_row_focus_id(SelectionRow::Project(project_id(
+                    id,
+                ))))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
+    });
+    // The third row is a project that could not be read, which has no place
+    // of its own to move past.
+    let mut element = RowInteraction::projects(
+        widget::column::with_children(headings).into(),
+        vec![
+            Some(project_id(1)),
+            Some(project_id(2)),
+            None,
+            Some(project_id(3)),
+        ],
+        // A filter hides the one after them.
+        Some(project_id(4)),
+        true,
+        row_interaction::StickyViewport::default(),
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(240.0, 4.0 * PROJECT_HEADER_HEIGHT));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut press = |focus: Id, key: Named, modifiers: keyboard::Modifiers| {
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(focus),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let captured = shell.is_event_captured();
+        (messages, captured)
+    };
+    let moved = |id, before: Option<u128>| {
+        (
+            vec![
+                SidebarAction::ReorderProject {
+                    project: project_id(id),
+                    before: before.map(project_id),
+                },
+                SidebarAction::FocusProjectGrip(project_id(id)),
+            ],
+            true,
+        )
+    };
+    let alt = keyboard::Modifiers::ALT;
+    let grip = |id| project_grip_id(project_id(id));
+    assert_eq!(press(grip(2), Named::ArrowUp, alt), moved(2, Some(1)));
+    assert_eq!(press(grip(2), Named::ArrowDown, alt), moved(2, Some(4)));
+    assert_eq!(press(grip(1), Named::ArrowDown, alt), moved(1, Some(3)));
+    // At either end the keys are still the grip's, rather than a shortcut's.
+    assert_eq!(press(grip(1), Named::ArrowUp, alt), (Vec::new(), true));
+    assert_eq!(press(grip(3), Named::ArrowDown, alt), (Vec::new(), true));
+    let heading = selection_row_focus_id(SelectionRow::Project(project_id(2)));
+    assert_eq!(press(heading, Named::ArrowUp, alt), (Vec::new(), false));
+    assert_eq!(
+        press(grip(2), Named::ArrowUp, alt | keyboard::Modifiers::SHIFT),
+        (Vec::new(), false),
+    );
+}
+
+/// A grip is offered only where moving the project means something: beside
+/// another project, in the projects' own order, with room for it. One that
+/// could not be read moves as any other does.
+#[test]
+fn a_grip_shows_only_where_its_project_can_move() {
+    let renderer = headless_renderer();
+    let grips = |model: &SidebarModel, state: &SidebarState, compact| {
+        accessible_names(&renderer, body(model, state, compact, false))
+            .into_iter()
+            .filter(|name| name.ends_with("project, Alt with an arrow key"))
+            .count()
+    };
+    let alone = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let mut unread = other_project();
+    unread.unreachable = Some("Git is not installed".into());
+    unread.channels.clear();
+    unread.panes.clear();
+    let pair = SidebarModel::ready(SidebarMode::Expanded, vec![project(), unread]);
+    let mut state = SidebarState::default();
+    assert_eq!(grips(&alone, &state, false), 0);
+    assert_eq!(grips(&pair, &state, false), 2);
+    assert_eq!(grips(&pair, &state, true), 0);
+    // Both are in it.
+    state.apply(&SidebarAction::SearchChanged("/repo/".into()));
+    assert_eq!(grips(&pair, &state, false), 0, "a search has its own order");
 }
 
 #[test]
@@ -12714,6 +13077,7 @@ fn nested_member_drag_translates_accessibility_bounds_once_when_scrolled() {
     let mut element = RowInteraction::projects(
         widget::column::with_children(vec![members]).into(),
         vec![Some(project_id(9))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -12971,18 +13335,17 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
                 Id::unique()
             })
             .name(format!("Sticky project {id}"))
-            .width(240)
-            .height(PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::ToggleProject(project_id(id)));
         let member = button::custom(design::body("Worktree"))
             .width(240)
             .height(3.0 * PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::OpenRepositoryPicker);
-        RowInteraction::group(header.into(), member.into(), sticky.clone())
+        RowInteraction::group(heading_with_grip(header, id), member.into(), sticky.clone())
     });
     let mut element = RowInteraction::projects(
         widget::column::with_children(groups).into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         sticky,
     );
@@ -13051,7 +13414,7 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             "the displayed header owns the click, not the worktree underneath",
         );
     }
-    let origin = Point::new(100.0, 80.0);
+    let origin = Point::new(GRIP_X, 80.0);
     let end = Point::new(100.0, 150.0);
     assert!(
         dispatch(
@@ -13077,10 +13440,13 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             64.0,
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     element.as_widget_mut().operate(
         &mut tree,
@@ -13509,6 +13875,7 @@ fn project_section(
         state.drawn_selection(),
         false,
         row_interaction::StickyViewport::default(),
+        None,
     )
 }
 
@@ -14362,10 +14729,9 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each Working row
-/// names the project and the checkout its pane runs in, and is drawn as
-/// every other row is, its kind first and its work in the indicator slot,
-/// where the header keeps its count too.
+/// Two working panes in one project read apart: each Working row names the
+/// checkout its pane runs in, under the project's name, and is drawn as every
+/// other row is, its kind first and its work in the indicator slot.
 #[test]
 fn in_progress_rows_say_where_they_are() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -14400,8 +14766,7 @@ fn in_progress_rows_say_where_they_are() {
     }
 
     let rows = in_progress_rows(&model, &state, false);
-    let section =
-        || in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = || in_progress_section_of(&rows, &state);
     let mut element = section();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -14411,33 +14776,27 @@ fn in_progress_rows_say_where_they_are() {
     );
     let mut grid = Vec::new();
     navigation_rows(Layout::new(&node), &mut grid);
-    assert_eq!(grid.len(), 3, "the header and two rows");
-    let status = grid[0].1[2];
-    let chevron = grid[0].1[3];
-    let count = drawn_texts(section(), 260.0)
-        .into_iter()
-        .find(|(text, _)| text == "2")
-        .expect("the header's count")
-        .1;
-    let label = grid[0].1[1];
+    assert_eq!(grid.len(), 2, "the two rows");
+    let drawn = drawn_texts(section(), 260.0);
+    let text = |wanted: &str| {
+        let found: Vec<_> = drawn.iter().filter(|(text, _)| text == wanted).collect();
+        assert_eq!(found.len(), 1, "{wanted}: {drawn:?}");
+        found[0].1
+    };
+    // The project is named once, above its rows, which say only their checkout.
+    let (header, count, heading) = (text("Working"), text("2"), text("Cagents"));
     assert!(
-        label.contains(count.center()) && count.x + count.width <= status.x,
-        "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
+        header.x + header.width <= count.x,
+        "the count follows the label"
     );
-    assert!(
-        chevron.x >= status.x + status.width,
-        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
-    );
-    // The header's disclosure chevron sits at the trailing edge where its
-    // rows' spinners end.
-    for (_, slots) in &grid[1..] {
-        assert_eq!(
-            slots[2].x + slots[2].width,
-            chevron.x + chevron.width,
-            "one trailing column"
-        );
-        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
+    assert!(header.y < heading.y && heading.y < grid[0].0.y);
+    assert!((header.x - heading.x).abs() < 0.5, "one leading edge");
+    for checkout in [main.label(), feature.label()] {
+        text(&format!(" · {checkout}"));
     }
+    // Every row's spinner is in one trailing column.
+    assert_eq!(grid[0].1[2].width, ROW_STATUS_WIDTH);
+    assert_eq!(grid[0].1[2].x, grid[1].1[2].x);
     assert!(draws_work_spinner(&section()));
 
     state.set_agent_activity(root, project, main.id, activity(ActivityState::Idle));
@@ -14447,6 +14806,62 @@ fn in_progress_rows_say_where_they_are() {
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
+}
+
+/// Working rows of several projects stand under each project's name, in the
+/// list's order, and a pane outside them under Other folders. Folded, none of
+/// them is named, and the header's spinner speaks for them.
+#[test]
+fn in_progress_rows_stand_under_their_project() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut checkout = worktree(40, "main", false);
+    checkout.path = "/repo/santa".into();
+    let other = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Santa".into(),
+        "/repo/santa".into(),
+        vec![checkout],
+        Vec::new(),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project(), other]);
+    let cards = [201, 202, 203, 204].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let first = model.projects[0].worktrees[0].clone();
+    let second = model.projects[1].worktrees[0].clone();
+    let durable = pane_workspace(&[
+        (cards[0], &first.path),
+        (cards[1], &second.path),
+        (cards[2], &first.path),
+        (cards[3], Path::new("/srv/notes")),
+    ]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let working = || Activity::new(Provider::Codex, ActivityState::Working);
+    for (card, project, worktree) in [
+        (cards[0], project_id(1), first.id),
+        (cards[1], project_id(2), second.id),
+        (cards[2], project_id(1), first.id),
+    ] {
+        state.set_agent_activity(card, project, worktree, working());
+    }
+    state.set_card_activity(cards[3], working());
+    refresh_attention(&mut state, &mut model, &durable);
+
+    let headings = |state: &SidebarState| {
+        let rows = in_progress_rows(&model, state, false);
+        assert_eq!(rows.len(), 4);
+        drawn_texts(in_progress_section_of(&rows, state), 260.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| ["Cagents", "Santa", OTHER_FOLDERS].contains(&text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headings(&state), ["Cagents", "Santa", OTHER_FOLDERS]);
+
+    state.apply(&SidebarAction::ToggleInProgress);
+    assert!(headings(&state).is_empty());
+    let rows = in_progress_rows(&model, &state, false);
+    assert!(draws_work_spinner(&in_progress_section_of(&rows, &state)));
 }
 
 #[test]
@@ -14504,7 +14919,7 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
     // Working channel row renders its members' counted mark rather than a
     // generic channel icon.
     let rows = in_progress_rows(&model, &state, false);
-    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = in_progress_section_of(&rows, &state);
     let texts: Vec<String> = drawn_texts(section, 260.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -14625,7 +15040,14 @@ fn a_highlighted_title_keeps_its_width_and_its_place_gives_way() {
     let width = natural + 40.0;
     for query in ["", "review"] {
         let texts = drawn_texts(
-            titled_label(title, Some(place), query, RowInk::Full, TitleWeight::Row),
+            titled_label(
+                title,
+                Some(place),
+                query,
+                RowInk::Full,
+                TitleWeight::Row,
+                &NameShown::default(),
+            ),
             width,
         );
         let (_, bounds) = texts
@@ -15625,7 +16047,8 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
 
     // Keyboard focus onto a project header reveals its commands too. The
     // window moves focus with an operation, which has no shell, and then
-    // redraws: that redraw must ask for the layout that reveals them.
+    // redraws: that redraw narrows the base row locally without invalidating
+    // the surrounding retained subtree layout.
     let focus = selection_row_focus_id(SelectionRow::Project(project_id(1)));
     for (element, tree, node) in [
         (&mut cached, &mut cached_tree, &cached_node),
@@ -15648,8 +16071,20 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
             &mut shell,
             &viewport,
         );
-        assert!(shell.is_layout_invalid(), "the redraw after focus relays");
+        assert!(
+            !shell.is_layout_invalid(),
+            "focus reveal updates the header base layout locally without full-list relayout"
+        );
     }
+    let focused_local = header(&mut cached, &mut cached_tree, &cached_node);
+    assert_eq!(
+        focused_local,
+        header(&mut fresh, &mut fresh_tree, &fresh_node)
+    );
+    assert!(
+        focused_local.width < resting.width,
+        "focus reveals the header's commands locally: {resting:?} {focused_local:?}"
+    );
     cached_node = cached
         .as_widget_mut()
         .layout(&mut cached_tree, &renderer, &limits);
@@ -15688,6 +16123,8 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     let mut element = make(false);
     let mut tree = Tree::new(&element);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 640.0));
+    // The list's own layout, with that of each channel's row.
+    let whole = 1 + display_project().channels.len();
     let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
     let start = layouts();
     let node = element
@@ -15706,7 +16143,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
                 .layout(&mut tree, &renderer, &limits),
         );
     }
-    assert_eq!(layouts() - start, 1, "an unchanged list keeps its layout");
+    assert_eq!(
+        layouts() - start,
+        whole,
+        "an unchanged list keeps its layout"
+    );
 
     // An event the rows ignore leaves a pending window relayout pending.
     let mut messages = Vec::new();
@@ -15732,7 +16173,7 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     );
     assert_eq!(
         layouts() - start,
-        1,
+        whole,
         "another widget's relayout keeps the list's"
     );
 
@@ -15741,7 +16182,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 2, "new limits lay the list out again");
+    assert_eq!(
+        layouts() - start,
+        2 * whole,
+        "new limits lay the list out again"
+    );
     element = make(true);
     tree.diff(element.as_widget_mut());
     drop(element.as_widget_mut().layout(
@@ -15749,7 +16194,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 3, "a rebuilt list is laid out again");
+    assert_eq!(
+        layouts() - start,
+        3 * whole,
+        "a list whose rows all changed is laid out again"
+    );
 }
 
 /// A row content that notes each update, cursor query and overlay
@@ -16698,29 +17147,105 @@ fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
     assert_eq!(focused(&mut element, &mut tree), Some(heading));
 }
 
-/// The list reconciles its own named states when it is rebuilt, so a
-/// focused row stays focused when it moves, as it does when a project
-/// before it is added.
-#[test]
-fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
-    use cosmic::iced::advanced::widget::operation;
-    #[derive(Default)]
-    struct Focused(Option<Id>);
-    impl operation::Operation for Focused {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&Id>,
-            _bounds: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if state.is_focused() {
-                self.0 = id.cloned();
-            }
+/// The control with keyboard focus, and the texts beside it.
+#[derive(Default)]
+struct Shown {
+    focused: Option<Id>,
+    texts: Vec<String>,
+}
+impl cosmic::iced::advanced::widget::operation::Operation for Shown {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::operation::Operation),
+    ) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.focused = id.cloned();
         }
     }
+    fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+        self.texts.push(text.to_owned());
+    }
+}
+
+/// A channel goes between its project's rows and Working as its agent asks
+/// for something and goes on, and its row stays focused.
+#[test]
+fn a_channel_row_keeps_focus_between_its_project_and_working() {
+    use cosmic::iced::advanced::widget::operation;
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.nav.in_progress_open = true;
+    let waiting = AttentionSummary {
+        waiting: 1,
+        ..AttentionSummary::default()
+    };
+    let working = AttentionSummary {
+        working: 1,
+        ..AttentionSummary::default()
+    };
+    let model = |attention| {
+        let mut project = display_project();
+        project.channels[0].attention = attention;
+        project.channels[1].attention = waiting;
+        SidebarModel::ready(SidebarMode::Expanded, vec![project])
+    };
+    let focus = selection_row_focus_id(SelectionRow::Channel(display_project().channels[0].id));
+    for compact in [false, true] {
+        for (before, after) in [(working, waiting), (waiting, working)] {
+            let list = |attention: AttentionSummary| {
+                let model = model(attention);
+                assert_eq!(
+                    in_progress_rows(&model, &state, compact).len(),
+                    attention.working,
+                    "the channel is in Working only while it works"
+                );
+                crate::retained_subtree::view_pure(
+                    SidebarProjectsProps::capture(&model, &state, compact, false),
+                    build_project_list,
+                )
+            };
+            let mut element = list(before);
+            let mut tree = Tree::new(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::focusable::focus::<()>(focus.clone()),
+            );
+            let mut element = list(after);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut shown = Shown::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+            assert_eq!(shown.focused, Some(focus.clone()), "compact: {compact}");
+        }
+    }
+}
+
+/// The list reconciles its own named states when it is rebuilt, so a
+/// focused row stays focused when it moves, as it does when a project
+/// before it is added. It says what it now should, and a row that only moved
+/// is not laid out again.
+#[test]
+fn rebuilt_cached_project_list_keeps_moved_rows() {
+    use cosmic::iced::advanced::widget::operation;
     let renderer = headless_renderer();
     let state = expanded_worktree_state();
     let mut other = project();
@@ -16734,7 +17259,18 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
     other.channels.clear();
     other.pull_requests.clear();
     let before = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
-    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, display_project()]);
+    let mut moved = display_project();
+    moved.channels[0] = SidebarChannel::new(
+        moved.channels[0].id,
+        "Planning the release".into(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        1,
+    );
+    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, moved]);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
     let mut element = crate::retained_subtree::view_pure(
         SidebarProjectsProps::capture(&before, &state, false, false),
@@ -16757,15 +17293,25 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
         SidebarProjectsProps::capture(&after, &state, false, false),
         build_project_list,
     );
+    let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
+    let start = layouts();
     tree.diff(element.as_widget_mut());
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut focused = Focused::default();
+    assert_eq!(
+        layouts() - start,
+        2,
+        "the list and the renamed channel are laid out, not the other channel"
+    );
+    let mut shown = Shown::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
-    assert_eq!(focused.0, Some(focus));
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+    assert_eq!(shown.focused, Some(focus));
+    let drawn = |title: &str| shown.texts.iter().any(|text| text == title);
+    assert!(drawn("Planning the release"), "{:?}", shown.texts);
+    assert!(!drawn("Planning"), "{:?}", shown.texts);
 }
 
 #[test]
@@ -16965,8 +17511,8 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
             &viewport,
             &renderer
         ),
-        mouse::Interaction::Grab,
-        "the cached project header keeps its existing reorder gesture"
+        mouse::Interaction::Pointer,
+        "the cached project header is pressed, and only its grip drags"
     );
     element.as_widget_mut().update(
         &mut tree,
@@ -18269,7 +18815,7 @@ fn an_unavailable_rows_reason_is_aligned_with_its_name() {
     }
 }
 
-/// A dialog disables an unavailable row's Try again and Remove… without
+/// A dialog disables an unavailable row's Try again and Remove without
 /// dropping either, so the row keeps its shape under the dialog (#7465).
 #[test]
 fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
@@ -18286,12 +18832,12 @@ fn an_unavailable_row_keeps_both_actions_drawn_under_a_dialog() {
     let state = SidebarState::default();
     let drawn = |modal_open: bool| {
         let mut texts = drawn_texts(project_list(&model, &state, false, modal_open), 320.0);
-        texts.retain(|(text, _)| text == "Try again" || text == "Remove…");
+        texts.retain(|(text, _)| text == "Try again" || text == "Remove");
         texts
     };
     let open = drawn(false);
     assert_eq!(
-        open.iter().filter(|(text, _)| text == "Remove…").count(),
+        open.iter().filter(|(text, _)| text == "Remove").count(),
         2,
         "{open:?}"
     );
@@ -19882,19 +20428,19 @@ fn ignored_files_and_folders_are_muted_without_affecting_change_review() {
 }
 
 #[test]
-fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
+fn change_list_reaches_every_file_without_paging_and_bulk_commands_cover_the_entire_group() {
     let paths: Vec<_> = (0..501)
         .map(|index| repo_path(&format!("file-{index:04}.rs")))
         .collect();
     let tree = file_rows(&paths);
-    let mut visited = Vec::new();
-    for page in 0..3 {
-        let (rows, total) = change_row_page(&tree, None, true, page);
-        assert_eq!(total, 501);
-        assert!(rows.len() <= MAX_VISIBLE_CHANGE_ROWS);
-        visited.extend(rows.into_iter().map(|row| row.path.clone()));
-    }
-    assert_eq!(visited, paths);
+    let (rows, total) = visible_change_rows(&tree, None, true);
+    assert_eq!(total, 501);
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>(),
+        paths
+    );
     let mut source = source_control();
     let group = ChangeGroup::new(
         source.key.worktree_id,
@@ -19925,6 +20471,136 @@ fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
     };
     assert_eq!(selection.len(), 501);
     assert_eq!(selection.last().unwrap().path, paths[500]);
+
+    // Virtualized rendering mounts only the visible viewport slice and shows
+    // no pager controls even when a group holds far more than 200 changes.
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    let body = git_inspector_panel(&model, &state, false).body;
+    let names = accessible_names(&renderer, body);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
+        "virtualized changes must not show a pager: {names:?}"
+    );
+    let file_buttons = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("file-"))
+        .count();
+    assert!(
+        file_buttons > 10 && file_buttons < 120,
+        "expected only visible + overscan change rows built, got {file_buttons}"
+    );
+}
+
+#[test]
+fn large_40k_change_group_virtualizes_and_focuses_last_file() {
+    use cosmic::iced::{
+        advanced::widget::operation::Outcome,
+        futures::{FutureExt, StreamExt},
+    };
+
+    let count = 40_000usize;
+    let prefix = "some/deeply/nested/directory/structure/for/a/realistic/monorepo/package";
+    let mut source = source_control();
+    let changes: Vec<ChangeRow> = (0..count)
+        .map(|index| {
+            let path = repo_path(&format!("{prefix}/module_file_number_{index}.ts"));
+            ChangeRow::new(
+                source.key.worktree_id,
+                &changed(path, ChangeArea::Unstaged, ChangeKind::Modified, None),
+            )
+        })
+        .collect();
+    source.groups = vec![ChangeGroup::new(
+        source.key.worktree_id,
+        ChangeArea::Unstaged,
+        changes,
+    )];
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+
+    let renderer = headless_renderer();
+    let panel = Id::new("inspector-40k");
+    let mut element: Element<'_, SidebarAction> =
+        widget::scrollable(git_inspector_panel(&model, &state, false).body)
+            .id(panel.clone())
+            .height(300.0)
+            .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(380.0, 300.0)),
+    );
+    // The scrollable content carries the full 40k-row height while mounting
+    // only a screenful of widgets.
+    let content_height = node.children()[0].size().height;
+    assert!(
+        content_height > count as f32 * PANEL_ROW_HEIGHT,
+        "content height must span all 40k rows: {content_height}"
+    );
+    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    let mounted_files = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("module_file_number_"))
+        .count();
+    assert!(
+        mounted_files > 10 && mounted_files < 120,
+        "40k-change group must only mount visible + overscan rows, got {mounted_files}"
+    );
+
+    // Jumping to file #39,999 locates the unmounted row through RowLookup and
+    // scrolls it into view.
+    let last_path = repo_path(&format!("{prefix}/module_file_number_{}.ts", count - 1));
+    let task: cosmic::iced::Task<()> = focus_review_row(
+        panel.clone(),
+        &main_key(),
+        &ReviewScope::Changes(ChangeArea::Unstaged),
+        &last_path,
+    );
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) = actions.next().now_or_never()
+    else {
+        panic!("focus_review_row must emit a widget operation");
+    };
+    loop {
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, walk.as_mut());
+        match walk.finish() {
+            Outcome::Chain(next) => walk = next,
+            _ => break,
+        }
+    }
+    let mut found = MarkedControls::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+    let focused = found
+        .focused
+        .map(|index| found.controls[index])
+        .expect("unmounted row 39,999 must become focused");
+    assert_eq!(focused.mark.kind, crate::interaction::RowKind::Item);
+    assert_eq!(
+        focused.mark,
+        change_row_mark(
+            &main_key(),
+            PanelSection::Unstaged,
+            crate::interaction::RowKind::Item,
+            &last_path,
+        )
+    );
 }
 
 #[test]
@@ -21124,6 +21800,8 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
     let stash = |seed: u8, branch: &str, message: &str| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some(branch.into()),
         message: message.into(),
         unix_seconds: 0,
@@ -21901,10 +22579,10 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
-/// Until a message is begun, the box is the line it is written on. Amending
-/// needs none, so it is offered apart.
+/// Subject, Description, Commit and Amend stay visible before and after a
+/// message is typed so typing never shifts the file list beneath the box.
 #[test]
-fn an_empty_commit_box_is_one_line() {
+fn an_empty_commit_box_keeps_controls_visible() {
     let renderer = headless_renderer();
     let mut staged = snapshot();
     staged
@@ -21927,7 +22605,7 @@ fn an_empty_commit_box_is_one_line() {
             commands.iter().any(|label| label == "Amend last commit"),
         )
     };
-    assert_eq!(shown(&state), (true, false, true));
+    assert_eq!(shown(&state), (true, true, false));
     state.apply(&SidebarAction::CommitMessageChanged {
         key: main_key(),
         message: "Say something".into(),
@@ -22711,7 +23389,7 @@ fn a_commits_menu_copies_it_and_starts_a_worktree_there() {
             ("Copy commit ID".to_owned(), run(CommitCommand::CopyId)),
             ("Copy message".to_owned(), run(CommitCommand::CopyMessage)),
             (
-                "New worktree from here…".to_owned(),
+                "New worktree from here".to_owned(),
                 run(CommitCommand::NewWorktree)
             ),
         ]
@@ -23127,6 +23805,52 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
             "{texts:?}"
         );
     }
+}
+
+#[test]
+fn capped_untracked_files_show_first_entries_and_omitted_count() {
+    let mut snapshot = snapshot();
+    snapshot
+        .status
+        .entries
+        .retain(|entry| entry.area == ChangeArea::Untracked);
+    snapshot.status.untracked_omitted = false;
+    snapshot.status.untracked_overflow = true;
+    snapshot.status.untracked_overflow_count = 30_000;
+    snapshot.status.untracked_overflow_at_least = false;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(
+        !source.commits_all(),
+        "Commit all must not silently leave overflowed untracked files behind"
+    );
+    assert!(source.commit_all_selection().is_empty());
+    assert!(
+        source.omits_untracked(),
+        "capped untracked overflow omits unlisted untracked files"
+    );
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000 more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001"), "{texts:?}");
+
+    snapshot.status.untracked_overflow_at_least = true;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(!source.commits_all());
+    assert!(source.omits_untracked());
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000+ more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001+"), "{texts:?}");
 }
 
 /// Someone who wrote a message to amend one commit must see that another came
@@ -23843,6 +24567,35 @@ fn a_channel_describes_the_members_its_badge_counts() {
         row("main", 0, shells).tooltip_for_test(),
         "main\n2 Terminals"
     );
+
+    // Chats that go on without a tab, beside nothing, a chat and an agent.
+    let nobody = ChannelMembers::default();
+    for (chats, members, tooltip, name) in [
+        (
+            0,
+            nobody,
+            "main · 1 chat without a tab",
+            "Open channel main, 1 chat without a tab",
+        ),
+        (
+            1,
+            nobody,
+            "main · 1 chat · 1 chat without a tab",
+            "Open channel main, 1 chat, 1 chat without a tab",
+        ),
+        (
+            1,
+            agent,
+            "main\nClaude Code, idle; 1 chat without a tab",
+            "Open channel main, Claude Code, idle; 1 chat without a tab",
+        ),
+    ] {
+        let channel = row("main", chats, members).with_chats_without_a_tab(1);
+        assert_eq!(channel.tooltip_for_test(), tooltip);
+        assert_eq!(channel.accessible_name_for_test(), name);
+    }
+    // A file or browser tab alone is no chat to count.
+    assert_eq!(row("main", 0, nobody).tooltip_for_test(), "main");
     assert_eq!(
         row("main", 1, agent).tooltip_for_test(),
         "main\nClaude Code, idle"
@@ -24092,26 +24845,177 @@ fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
 
 /// More files than a page puts the page controls after the rows they turn,
 /// inside the Files section: the card stacks other sections, and controls
-/// pinned beneath all of them would sit under whichever was on screen.
+/// The virtualized Files tree mounts only rows near the viewport and shows no
+/// pager even when hundreds or thousands of rows are visible.
 #[test]
-fn the_inspector_files_pager_follows_its_rows() {
+fn the_inspector_files_tree_virtualizes_without_a_pager() {
     let renderer = headless_renderer();
     let mut model = panel_model();
-    let paths: Vec<_> = (0..450)
-        .map(|index| repo_path(&format!("file-{index:03}.txt")))
+    let paths: Vec<_> = (0..1_200)
+        .map(|index| repo_path(&format!("src/file-{index:04}.txt")))
         .collect();
     model.source_control.as_mut().unwrap().files = file_rows(&paths);
-    let state = panel_state(&model);
+    let mut state = panel_state(&model);
+    state
+        .worktree_view
+        .expanded_directories
+        .insert(repo_path("src"));
     let files = files_inspector_panel(&model, &state, false);
     let body = accessible_names(&renderer, files.body);
-    let at = |wanted: &str| body.iter().position(|name| name == wanted);
-    let next = at("Next page").expect("the pager");
-    assert!(at("Previous page").is_some(), "{body:?}");
-    let last_row = body
+    assert!(
+        !body
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
+        "virtualized files tree must not render a pager: {body:?}"
+    );
+    let row_count = body
         .iter()
-        .rposition(|name| name.starts_with("Open file "))
-        .expect("file rows");
-    assert!(last_row < next, "{body:?}");
+        .filter(|name| name.starts_with("Open file ") || name.starts_with("Folder "))
+        .count();
+    assert!(
+        row_count > 10 && row_count < 150,
+        "expected only rows near the viewport to mount for 1,200 files, got {row_count}"
+    );
+}
+
+/// Focusing an unmounted row deep inside a virtualized Files tree scrolls it
+/// into view, mounts it on the next layout, and hands native focus to its row.
+#[test]
+fn focus_and_reveal_file_row_reaches_unmounted_virtualized_row() {
+    use crate::repository_widget::RepositoryFile;
+    use cosmic::iced::{
+        Rectangle, Vector,
+        advanced::widget::{
+            Operation,
+            operation::{Focusable, Outcome, Scrollable},
+        },
+        futures::{FutureExt, StreamExt},
+    };
+
+    let renderer = headless_renderer();
+    let key = main_key();
+    let files: Vec<RepositoryFile> = (0..1_000)
+        .map(|index| RepositoryFile {
+            path: PathBuf::from(format!("file_{index:04}.rs")),
+            ..RepositoryFile::default()
+        })
+        .collect();
+    let source = SourceControlModel::directory_listing(
+        key.clone(),
+        Arc::new(FolderListing {
+            files,
+            ..FolderListing::default()
+        }),
+    );
+    let mut model = panel_model();
+    model.file_management = true;
+    model.source_control = Some(source);
+    let state = panel_state(&model);
+
+    let mut element = file_panel(&model, &state, design::NAVIGATION_DEFAULT_WIDTH, false);
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(design::NAVIGATION_DEFAULT_WIDTH, 220.0));
+    let mut node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    // Row 850 is far beyond the initial culled mount window (~60 rows).
+    let target = repo_path("file_0850.rs");
+    let task: cosmic::iced::Task<()> = focus_and_reveal_file_row(
+        &key,
+        target.clone(),
+        Some(new_entry_control_id(&key, false)),
+    );
+    let mut stream = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let action = stream.next().now_or_never().unwrap().unwrap();
+    let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+        panic!("expected widget operation");
+    };
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            operation.as_mut(),
+        );
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+    assert_eq!(passes, 2, "focus pass chains into scroll reveal pass");
+
+    // Re-layout so the virtualized tree mounts the awaited row and transfers
+    // native focus to its button.
+    node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    #[derive(Default)]
+    struct Inspect {
+        worktree_id: Option<WorktreeId>,
+        current: Option<RepoPath>,
+        focused_rows: Vec<RepoPath>,
+        scroll_y: Option<f32>,
+        scroll_id: Option<Id>,
+    }
+    impl Operation<()> for Inspect {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            visit(self);
+        }
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+            match state.downcast_ref::<worktree_panel::FileRowMarker>() {
+                Some(worktree_panel::FileRowMarker::Enter { worktree_id, path })
+                    if Some(*worktree_id) == self.worktree_id =>
+                {
+                    self.current = Some(path.clone());
+                }
+                Some(worktree_panel::FileRowMarker::Exit) => {
+                    self.current = None;
+                }
+                _ => {}
+            }
+        }
+        fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused()
+                && let Some(path) = &self.current
+            {
+                self.focused_rows.push(path.clone());
+            }
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            _: Rectangle,
+            translation: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == self.scroll_id.as_ref() {
+                self.scroll_y = Some(translation.y);
+            }
+        }
+    }
+    let mut inspect = Inspect {
+        worktree_id: Some(key.worktree_id),
+        scroll_id: Some(files_scroll_id(&key)),
+        ..Inspect::default()
+    };
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+    assert_eq!(inspect.focused_rows, vec![target]);
+    assert!(
+        inspect.scroll_y.is_some_and(|y| y > 20_000.0),
+        "focusing row 850 must scroll deep into the 1,000-row Files tree: {:?}",
+        inspect.scroll_y
+    );
 }
 
 /// The commit box comes with the Uncommitted view while there is something
@@ -24761,6 +25665,7 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
         ])
         .into(),
         vec![None, Some(project_id(1))],
+        None,
         true,
         sticky,
     );
@@ -26910,9 +27815,9 @@ fn a_bots_menu_groups_what_its_row_offers() {
             "-",
             "Pin",
             "Duplicate",
-            "Export…",
+            "Export",
             "-",
-            "Remove…"
+            "Remove"
         ]
     );
     bot.pinned = true;
@@ -27385,4 +28290,233 @@ fn abort_confirmation_reports_extra_changed_files_and_snapshot() {
         "{many}"
     );
     assert!(many.contains("saved first"), "{many}");
+}
+
+/// The single-pass ranked search merge produces the exact same visible row
+/// order as `ordered_members` across rank ties, primary checkouts, grouped vs
+/// expanded worktree display, and worktrees whose branch differs from their
+/// label.
+#[test]
+fn ranked_search_merge_matches_ordered_members_across_ties_and_grouping() {
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    // Add a worktree whose branch differs from its path-derived label and a
+    // channel that ties on search rank with a worktree.
+    let mut branch_diff = worktree(4, "wt-label", false);
+    branch_diff.branch = Some("alpha-special".into());
+    branch_diff.chrome.folded_branch = Some(fold("alpha-special"));
+    entity.worktrees.push(branch_diff);
+    let tied_channel = SidebarChannel::new(
+        ChannelId::new(),
+        "fix-sidebar".into(),
+        false,
+        None,
+        false,
+        1,
+        true,
+        99,
+    );
+    entity.channels.push(tied_channel);
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+
+    for display in [
+        crate::settings::SidebarWorktrees::Expanded,
+        crate::settings::SidebarWorktrees::Grouped,
+    ] {
+        for query in ["fix", "alpha", "main"] {
+            let mut state = SidebarState::default();
+            state.nav.sidebar_worktrees = display;
+            state.nav.controls_expanded = true;
+            state.nav.query = query.into();
+
+            let merged = visible_selection_rows(&model, &state, false);
+
+            // Reference order using `ordered_members` directly on the filtered rows.
+            let filtered = filtered_projects(&model, &state, false);
+            let mut expected = Vec::new();
+            for listed in filtered {
+                expected.push(SelectionRow::Project(listed.project.id));
+                let first = expected.len();
+                expected.extend(
+                    listed
+                        .channels
+                        .iter()
+                        .map(|channel| SelectionRow::Channel(channel.id)),
+                );
+                expected.extend(
+                    listed
+                        .worktrees
+                        .iter()
+                        .map(|worktree| SelectionRow::Worktree(listed.project.id, worktree.id)),
+                );
+                expected.extend(listed.cards.iter().map(|card| SelectionRow::Card(card.id)));
+                ordered_members(
+                    &mut expected[first..],
+                    listed.project,
+                    &state.nav,
+                    false,
+                    |row| *row,
+                );
+            }
+            assert_eq!(merged, expected, "display={display:?}, query={query:?}");
+        }
+    }
+}
+
+/// Hovering a row with reserved action width re-lays out its base row locally
+/// without invalidating the surrounding layout tree.
+#[test]
+fn hovering_actions_row_relays_base_locally_without_invalidating_layout() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Id, Operation, Tree},
+        },
+    };
+
+    let base_id = Id::new("hover-local-base");
+    let mut row = RowInteraction::actions(
+        widget::button::custom(design::body("Channel"))
+            .id(base_id.clone())
+            .width(Length::Fill)
+            .height(Length::Fixed(WORKTREE_ROW_HEIGHT))
+            .into(),
+        widget::Space::new()
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(WORKTREE_ROW_HEIGHT))
+            .into(),
+        48.0,
+    );
+    let mut tree = Tree::new(row.as_widget());
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(240.0, WORKTREE_ROW_HEIGHT));
+    let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let viewport = Rectangle::new(Point::ORIGIN, Size::new(240.0, 200.0));
+
+    let base_width = |row: &mut Element<'_, SidebarAction>, tree: &mut Tree| -> f32 {
+        struct WidthOf(Id, Option<f32>);
+        impl Operation for WidthOf {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+            ) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds.width);
+                }
+            }
+        }
+        let mut op = WidthOf(base_id.clone(), None);
+        row.as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut op);
+        op.1.expect("base button bounds")
+    };
+
+    assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+
+    // Move pointer over the row: base narrows by 48px without layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let over = Point::new(40.0, 12.0);
+    row.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::CursorMoved { position: over }),
+        Layout::new(&node),
+        mouse::Cursor::Available(over),
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !shell.is_layout_invalid(),
+        "hover reveal must not invalidate surrounding layout"
+    );
+    assert!((base_width(&mut row, &mut tree) - 192.0).abs() < 0.5);
+
+    // Move pointer away: base returns to full 240px without layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let away = Point::new(40.0, 120.0);
+    row.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::CursorMoved { position: away }),
+        Layout::new(&node),
+        mouse::Cursor::Available(away),
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !shell.is_layout_invalid(),
+        "hover leave must not invalidate surrounding layout"
+    );
+    assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+}
+
+#[test]
+fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_terminal() {
+    use super::project_list::MARK_READ_LABEL;
+    let menu_for = |unread: usize| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = unread;
+        let id = channel.id;
+        let build = || {
+            channel_view(
+                &project(),
+                &channel,
+                Listing::Live,
+                channel.attention,
+                false,
+                false,
+                Some(1),
+                "",
+                ChannelOffers::default(),
+            )
+        };
+        (
+            id,
+            chosen_in_menu(build(), MARK_READ_LABEL),
+            chosen_in_menu(build(), "New chat"),
+            chosen_in_menu(build(), "New terminal"),
+        )
+    };
+
+    let (read_channel, read_mark, read_chat, read_terminal) = menu_for(0);
+    assert_eq!(
+        read_mark, None,
+        "Mark as read must be hidden when channel has no unread items"
+    );
+    assert_eq!(
+        read_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(read_channel))
+    );
+    assert_eq!(
+        read_terminal.expect("New terminal in channel menu").last(),
+        Some(&SidebarAction::NewChannelTerminal(read_channel))
+    );
+
+    let (unread_channel, unread_mark, unread_chat, unread_terminal) = menu_for(2);
+    assert_eq!(
+        unread_mark
+            .expect("Mark as read when channel is unread")
+            .last(),
+        Some(&SidebarAction::MarkChannelRead(unread_channel))
+    );
+    assert_eq!(
+        unread_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(unread_channel))
+    );
+    assert_eq!(
+        unread_terminal
+            .expect("New terminal in channel menu")
+            .last(),
+        Some(&SidebarAction::NewChannelTerminal(unread_channel))
+    );
 }

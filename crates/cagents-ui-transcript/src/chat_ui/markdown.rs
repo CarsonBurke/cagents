@@ -24,8 +24,9 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
-use super::table_layout::{Face, Measure};
-use super::{image_preview, math, pull_request_links};
+use super::math::{self, Delimiters};
+use super::table_layout::{Face, Measure, Run as TableRun};
+use super::{image_preview, pull_request_links};
 use crate::document_link::{EXTENSIONLESS_FILES, file_extension, names_host, written_position};
 use crate::ui_controls::ReferenceState;
 use cosmic::iced::widget::{span, text};
@@ -97,6 +98,16 @@ struct Section {
     items: usize,
     content: String,
     references: HashSet<ReferenceLabel>,
+}
+
+impl super::markdown_source::Growing for Content {
+    fn push_str(&mut self, text: &str) {
+        self.push_str(text);
+    }
+
+    fn replace_from(&mut self, from: usize, text: &str) -> bool {
+        self.replace_from(from, text)
+    }
 }
 
 impl Content {
@@ -977,64 +988,6 @@ enum Inline {
     },
 }
 
-/// The delimiters a formula was written in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Delimiters {
-    /// `$…$`
-    Dollar,
-    /// `$$…$$`
-    Dollars,
-    /// `\(…\)`
-    Parentheses,
-    /// `\[…\]`
-    Brackets,
-}
-
-impl Delimiters {
-    /// The math the parser read as `tex`, which [`super::markdown_source`]
-    /// hands over in dollar signs around TeX's own delimiters when they
-    /// were written, and the delimiters it was written in.
-    fn of(tex: &str, display: bool) -> (Self, Cow<'_, str>) {
-        let tex = math_source(tex);
-        let (open, close, written, dollars) = if display {
-            ("\\[", "\\]", Self::Brackets, Self::Dollars)
-        } else {
-            ("\\(", "\\)", Self::Parentheses, Self::Dollar)
-        };
-        let inner = tex
-            .strip_prefix(open)
-            .and_then(|tex| tex.strip_suffix(close))
-            .map(str::to_owned);
-        match inner {
-            Some(inner) => (written, Cow::Owned(inner)),
-            None => (dollars, tex),
-        }
-    }
-
-    fn open(self) -> &'static str {
-        match self {
-            Self::Dollar => "$",
-            Self::Dollars => "$$",
-            Self::Parentheses => "\\(",
-            Self::Brackets => "\\[",
-        }
-    }
-
-    fn close(self) -> &'static str {
-        match self {
-            Self::Dollar => "$",
-            Self::Dollars => "$$",
-            Self::Parentheses => "\\)",
-            Self::Brackets => "\\]",
-        }
-    }
-
-    /// `tex` in these delimiters, as it was written.
-    fn around(self, tex: &str) -> String {
-        format!("{}{tex}{}", self.open(), self.close())
-    }
-}
-
 /// Where a paragraph's pull request links put their glyphs, and what Copy
 /// gives for the text that stands in for their addresses.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -1524,11 +1477,22 @@ impl Text {
 
     /// How much room this text wants as a table's cell.
     pub fn measure(&self) -> Measure {
-        Measure::of_runs(
+        let mut formulas = self
+            .spans
+            .inlines
+            .iter()
+            .flat_map(|inlines| inlines.formulas.iter())
+            .peekable();
+        Measure::of_spans(
             &self.spans.text,
-            self.spans.runs.iter().map(|run| {
-                let Attributes { code, strong, .. } = run.attributes;
-                (run.end, Face { code, strong })
+            self.spans.runs.iter().enumerate().map(|(index, run)| {
+                let width = if let Some((_, formula)) = formulas.next_if(|(at, _)| *at == index) {
+                    TableRun::formula(formula.advance())
+                } else {
+                    let Attributes { code, strong, .. } = run.attributes;
+                    TableRun::Text(Face { code, strong })
+                };
+                (run.end, width)
             }),
         )
     }
@@ -1705,14 +1669,10 @@ impl SpanRef<'_> {
         if let Some(formula) = self.formula {
             // The TeX is laid out as a box the formula's width, which the
             // formula is drawn over, and its own glyphs are drawn clear.
-            let line = match text::LineHeight::default() {
-                text::LineHeight::Relative(line) => line,
-                text::LineHeight::Absolute(_) => 1.3,
-            };
             let span = span(text[range].to_owned())
                 .font(style.font)
                 .inline_box(formula.advance())
-                .line_height(text::LineHeight::Relative(formula.line_height(line)))
+                .line_height(formula.line())
                 .color(math::clear(link.as_ref().map(|_| style.link_color)));
             return match link {
                 Some(link) => span.link(link.clone()),
@@ -2038,14 +1998,7 @@ impl SpanBuffer {
         attributes: Attributes,
         link: Option<Uri>,
     ) {
-        self.text
-            .extend(formula.source.trim().chars().map(|character| {
-                if character.is_whitespace() {
-                    ' '
-                } else {
-                    character
-                }
-            }));
+        self.text.extend(math::on_one_line(&formula.source));
         self.runs.push(Run {
             end: self.text.len(),
             link,
@@ -3098,37 +3051,14 @@ fn parse_with<'a>(
                     strikethrough,
                     code: false,
                 };
+                let tex = math_source(&tex);
                 let (delimiters, tex) = Delimiters::of(&tex, false);
-                // A closing dollar sign straight before a digit is a price, as
-                // in "from $5 to $10" written "$5-$10" (Pandoc's rule), and one
-                // straight before a name is a shell variable, as in
-                // "$PATH:$HOME". Prefer a shell expansion before a brace
-                // or parenthesis, except for a single-letter function
-                // followed by its argument, as in "$f$(x)".
-                let not_math = delimiters == Delimiters::Dollar
-                    && markdown[source.end..]
-                        .chars()
-                        .next()
-                        .is_some_and(|next| match next {
-                            '{' | '_' => true,
-                            '(' => {
-                                !(tex.starts_with(char::is_alphabetic)
-                                    && tex.chars().nth(1).is_none())
-                            }
-                            _ => next.is_alphanumeric(),
-                        });
                 // Alt text is plain text.
-                if not_math || image.is_some() {
-                    spans.push(delimiters.around(&tex).into(), attributes, link.clone());
+                let next = markdown[source.end..].chars().next();
+                if image.is_some() || !delimiters.hold_math(tex, next) {
+                    spans.push(delimiters.around(tex).into(), attributes, link.clone());
                 } else {
-                    push_formula(
-                        &mut spans,
-                        &tex,
-                        false,
-                        delimiters,
-                        attributes,
-                        link.clone(),
-                    );
+                    push_formula(&mut spans, tex, false, delimiters, attributes, link.clone());
                 }
                 None
             }
@@ -3140,9 +3070,10 @@ fn parse_with<'a>(
                     strikethrough,
                     code: false,
                 };
+                let tex = math_source(&tex);
                 let (delimiters, tex) = Delimiters::of(&tex, true);
                 if image.is_some() {
-                    spans.push(delimiters.around(&tex).into(), attributes, link.clone());
+                    spans.push(delimiters.around(tex).into(), attributes, link.clone());
                     return None;
                 }
                 // A heading, a table cell or a link has no room for a block of its
@@ -3151,18 +3082,11 @@ fn parse_with<'a>(
                     || link.is_some()
                     || matches!(stack.last(), Some(Scope::Table { .. }));
                 if in_line {
-                    push_formula(
-                        &mut spans,
-                        &tex,
-                        false,
-                        delimiters,
-                        attributes,
-                        link.clone(),
-                    );
+                    push_formula(&mut spans, tex, false, delimiters, attributes, link.clone());
                     return None;
                 }
-                let Some(formula) = math::typeset(&tex, true) else {
-                    push_formula(&mut spans, &tex, true, delimiters, attributes, None);
+                let Some(formula) = math::typeset(tex, true) else {
+                    push_formula(&mut spans, tex, true, delimiters, attributes, None);
                     return None;
                 };
                 // Display math is a block of its own, wherever in a paragraph
@@ -3274,20 +3198,7 @@ fn push_formula(
 /// and without the backslash it escapes each `<` outside code with, which
 /// math, read verbatim, would otherwise keep.
 fn math_source(tex: &str) -> Cow<'_, str> {
-    use super::markdown_source::{CRLF, LINE};
-    let tex = unescaped(tex);
-    if !tex.contains([LINE, CRLF]) {
-        return tex;
-    }
-    let mut lines = String::with_capacity(tex.len() + 4);
-    for character in tex.chars() {
-        match character {
-            LINE => lines.push('\n'),
-            CRLF => lines.push_str("\r\n"),
-            _ => lines.push(character),
-        }
-    }
-    Cow::Owned(lines)
+    math::lines(unescaped(tex))
 }
 
 /// `tex` without the backslash the rewrite escapes each `<` with.

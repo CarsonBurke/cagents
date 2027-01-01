@@ -29,6 +29,8 @@ pub struct Script {
     pub failure: Option<String>,
     pub finished_at: Option<u64>,
     pub prompt_cache: chat::prompt_cache::Activity,
+    /// The conversation's context as of its latest usage reading.
+    pub context_tokens: Option<u64>,
     pub latest: chat::latest::Latest,
     /// What goes on for the agent while it does nothing itself.
     pub background: Option<crate::agent::background::Background>,
@@ -310,6 +312,9 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             }
             if script.finished_at.is_some() {
                 resident.finished_at = script.finished_at;
+            }
+            if let Some(tokens) = script.context_tokens {
+                resident.usage.context_tokens = tokens;
             }
             if script.prompt_cache != chat::prompt_cache::Activity::default() {
                 resident.prompt_cache = script.prompt_cache.clone();

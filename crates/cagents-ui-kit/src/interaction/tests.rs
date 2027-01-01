@@ -1738,13 +1738,13 @@ impl<'a> Tips<'a> {
         });
     }
 
-    /// `named` is pressed and released.
-    fn key(&mut self, named: cosmic::iced::keyboard::key::Named) {
+    /// `named` is pressed and released, and what that published.
+    fn key(&mut self, named: cosmic::iced::keyboard::key::Named) -> Vec<u8> {
         use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
         let key = Key::Named(named);
         let physical =
             keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
-        self.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        let mut published = self.send(Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key.clone(),
             physical_key: physical,
@@ -1753,13 +1753,14 @@ impl<'a> Tips<'a> {
             text: None,
             repeat: false,
         }));
-        self.send(Event::Keyboard(keyboard::Event::KeyReleased {
+        published.extend(self.send(Event::Keyboard(keyboard::Event::KeyReleased {
             key: key.clone(),
             modified_key: key,
             physical_key: physical,
             location: Location::Standard,
             modifiers: Modifiers::empty(),
-        }));
+        })));
+        published
     }
 
     /// Keyboard focus moves to the control `id`, as a task does.
@@ -1782,6 +1783,34 @@ impl<'a> Tips<'a> {
         self.operate(&mut shown);
         shown.0
     }
+}
+
+/// Enter on a row can be the list's while Enter on a button in the row still
+/// presses that button.
+#[test]
+fn a_controls_own_key_leaves_the_controls_inside_it_theirs() {
+    use cosmic::iced::keyboard::{Event, Key, key::Named};
+    let inner = cosmic::widget::button::text("Open its chat")
+        .id(Id::new("inner"))
+        .on_press(1u8);
+    let row = cosmic::widget::button::custom(inner)
+        .id(Id::new("row"))
+        .on_press(2u8);
+    let mut keys = Tips::new(control_key(Id::new("row"), row, |event| {
+        matches!(
+            event,
+            Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                ..
+            }
+        )
+        .then_some(3)
+    }));
+    assert!(keys.key(Named::Enter).is_empty());
+    keys.focus("row");
+    assert_eq!(keys.key(Named::Enter), [3]);
+    keys.focus("inner");
+    assert_eq!(keys.key(Named::Enter), [1]);
 }
 
 /// An arrow in a keyboard list moves focus itself and takes the key, so
@@ -4753,7 +4782,7 @@ fn any_press_beyond_a_click_away_surface_dismisses_it() {
 #[test]
 fn a_retained_row_words_its_tip_again_each_time_it_opens() {
     let builds = Cell::new(0);
-    let mut tips = Tips::new(tooltip_worded_on_open(
+    let mut tips = Tips::new(tooltip_beside_worded_on_open(
         cosmic::iced::widget::Space::new().width(80).height(20),
         || {
             builds.set(builds.get() + 1);

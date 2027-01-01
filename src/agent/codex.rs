@@ -71,6 +71,14 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_sandboxes: &["read-only", "workspace-write", "danger-full-access"],
     approves_through_questions: false,
     acp: None,
+    chat_title: "Codex chat",
+    family_label: "Codex",
+    search_aliases: &["chatgpt", "codex", "openai"],
+    login_args: Some(&["login"]),
+    device_login_args: Some(&["login", "--device-auth"]),
+    home_variable: Some("CODEX_HOME"),
+    preserved_env_prefixes: &["CODEX", "OPENAI"],
+    ambient_root_env_vars: &["HOME", "CODEX_HOME"],
     #[cfg(feature = "host")]
     forwards_to_native_child: true,
 };
@@ -247,7 +255,7 @@ pub fn rollout_ids(stem: &str) -> Option<(&str, Option<&str>)> {
 pub const ROLLOUT_SCAN: usize = 262_144;
 
 #[cfg(any(feature = "ui", feature = "host"))]
-const MISSING: &str = "The Codex thread's rollout is missing";
+pub const MISSING: &str = "The Codex thread's rollout is missing";
 
 /// Where Codex keeps, among other things, which rollout each thread is at.
 #[cfg(any(feature = "ui", feature = "host"))]

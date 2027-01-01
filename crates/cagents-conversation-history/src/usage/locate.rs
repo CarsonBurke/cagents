@@ -62,6 +62,15 @@ impl Locator {
         if let Some(located) = checkout(directory) {
             return located;
         }
+        if let Some(bot_dir) = directory
+            .ancestors()
+            .find(|ancestor| cagents::automations::folder_bot(ancestor).is_some())
+        {
+            return Located {
+                project: bot_dir.to_owned(),
+                worktree: None,
+            };
+        }
         let project = self
             .projects
             .iter()
@@ -197,5 +206,27 @@ mod tests {
                 Path::new(project)
             );
         }
+    }
+
+    #[test]
+    fn a_bot_workspace_and_its_subdirectories_locate_to_the_bot_root() {
+        let id = uuid::Uuid::new_v4();
+        let bot_dir = cagents::automations::bot_workspace_dir(Path::new("/data"), id);
+        let sub_dir = bot_dir.join("nested/scratch");
+        let mut locator = Locator::new([]);
+        assert_eq!(
+            *locator.locate(&bot_dir),
+            Located {
+                project: bot_dir.clone(),
+                worktree: None,
+            }
+        );
+        assert_eq!(
+            *locator.locate(&sub_dir),
+            Located {
+                project: bot_dir,
+                worktree: None,
+            }
+        );
     }
 }

@@ -942,7 +942,7 @@ impl Cagents {
             remember,
             remember_harness,
             skills,
-            self.save_snapshot_soon(),
+            self.save_durable_snapshot_soon(),
             iced::widget::operation::focus(card_control_id(target.card, "chat-composer"))
                 .map(cosmic::Action::App),
         ])
@@ -1527,19 +1527,10 @@ impl Cagents {
         }
         limit_wait::Ways {
             next_message_moves: !runtime.is_draft()
-                && runtime.session.launch.provider != Provider::Antigravity
-                && self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
-                && self.account_to_leave(runtime).is_some_and(|current| {
+                && self
+                    .account_taken_over(runtime)
                     // Its limit may have lifted, or be one model's.
-                    self.account_is_out(runtime, &current)
-                        && self
-                            .available_routing_account(
-                                &current,
-                                self.chat_account_limited_to(runtime).as_ref(),
-                                runtime.chosen_model().id,
-                            )
-                            .is_some()
-                }),
+                    .is_some_and(|current| self.account_is_out(runtime, &current)),
             another_account: self
                 .chat_account(
                     runtime.session.launch.provider,
@@ -1549,6 +1540,32 @@ impl Cagents {
                 .is_some_and(|current| self.another_account(&current)),
             offer: self.accounts_to_continue_on(runtime),
         }
+    }
+
+    /// The account `runtime`'s conversation is on, where another one has room
+    /// and takes the next message once this one is out.
+    fn account_taken_over(&self, runtime: &Runtime) -> Option<Account> {
+        if self.card_device(runtime.target.card) != crate::device::DeviceKey::Primary {
+            return None;
+        }
+        self.account_to_leave(runtime).filter(|current| {
+            self.available_routing_account(
+                current,
+                self.chat_account_limited_to(runtime).as_ref(),
+                runtime.chosen_model().id,
+            )
+            .is_some()
+        })
+    }
+
+    /// Whether work in the pane goes on by itself on another account once its
+    /// own takes no more. An agent in a terminal stays on the account it was
+    /// started on.
+    pub(in crate::app) fn another_account_takes_over(&self, card: CardId) -> bool {
+        matches!(
+            self.cards.get(&card),
+            Some(CardRuntime::Chat(runtime)) if self.account_taken_over(runtime).is_some()
+        )
     }
 
     /// The account `runtime`'s conversation leaves with its next message once
@@ -3926,6 +3943,7 @@ impl Cagents {
         self.chat_ui.phases.remove(&card);
         self.carry_unsent_chat(card, false);
         self.chat_ui.peer_started.remove(&card);
+        self.reattach_forget(card);
         self.cards.remove(&card);
         self.lifecycle.remove(card);
         self.resolve_notice(NoticeKey::ChatAttach(card));

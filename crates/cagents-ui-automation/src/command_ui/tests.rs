@@ -368,9 +368,28 @@ fn routing_names_the_account_and_why_it_was_chosen() {
         window: None,
         refused: Vec::new(),
     };
+    let models = Models {
+        latest: BTreeMap::from([(
+            Provider::Codex,
+            vec![crate::chat::Model {
+                id: "gpt-5".into(),
+                label: "GPT-5".into(),
+                reasoning: vec!["xhigh".into()],
+            }],
+        )]),
+        accounts: BTreeMap::new(),
+    };
     assert_eq!(
-        routing_line(&decision, "Work"),
-        "Codex · Work · gpt-5 — most usage to spare: 60% left with 25% of its window to go"
+        routing_line(&decision, "Work", &models),
+        "Codex · Work · GPT-5 — most usage to spare: 60% left with 25% of its window to go"
+    );
+    let with_effort = RoutingDecision {
+        effort: Some("xhigh".into()),
+        ..decision.clone()
+    };
+    assert_eq!(
+        routing_line(&with_effort, "Work", &models),
+        "Codex · Work · GPT-5 · Extra high effort — most usage to spare: 60% left with 25% of its window to go"
     );
     let capacity = |safe, risk_basis_points| RoutingDecision {
         reason: RoutingReason::Capacity {
@@ -385,12 +404,12 @@ fn routing_names_the_account_and_why_it_was_chosen() {
     };
     // A safe account's own small chance of running out is not news.
     assert_eq!(
-        routing_line(&capacity(true, 1_400), "Work"),
-        "Codex · Work · gpt-5 — most of its usage limit likely to go unused: 35% left, about 12% expected for work in progress"
+        routing_line(&capacity(true, 1_400), "Work", &models),
+        "Codex · Work · GPT-5 — most of its usage limit likely to go unused: 35% left, about 12% expected for work in progress"
     );
     assert_eq!(
-        routing_line(&capacity(false, 4_000), "Work"),
-        "Codex · Work · gpt-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session usage limit resets"
+        routing_line(&capacity(false, 4_000), "Work", &models),
+        "Codex · Work · GPT-5 — every account may run out; this one stalls the least work: 35% left, about 12% expected for work in progress, 40% likely to run out before the session usage limit resets"
     );
     // An account the window does not list is never named by its ID.
     let other: AccountId = format!("claude/{}", Uuid::from_u128(9)).parse().unwrap();
@@ -611,7 +630,7 @@ fn a_command_form_asks_for_the_models_of_each_agent() {
     let draft = state.draft.as_ref().unwrap();
     let launch = &draft.variants[0].launch;
     let (offered, _, selected) = launch.model_options(&[], |id| id.into());
-    assert_eq!(offered, ["Default", "some-model", "Another model…"]);
+    assert_eq!(offered, ["Default", "some-model", "Another model"]);
     assert_eq!(selected, 1);
     let kept = draft.definition(&state.models, &state.accounts).unwrap();
     assert_eq!(kept.variants, saved.definition.variants);
@@ -1039,8 +1058,8 @@ fn drawn(state: &State, width: f32, height: f32) -> Drawn {
     drawn
 }
 
-/// Save is at the foot of a form that scrolls, so why it was refused stands
-/// above the form, whole, however long the form is.
+/// A form scrolls under its heading, so why a save was refused stands above
+/// the form, whole, however long the form is.
 #[test]
 fn a_refused_save_says_why_above_the_form_that_scrolls() {
     let mut state = State::default();
@@ -1244,7 +1263,7 @@ fn the_form_that_was_open_opens_again_with_what_was_written() {
 fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
     fn focused(effect: Option<Effect>) -> Option<widget::Id> {
         match effect {
-            Some(Effect::Focus(id)) => Some(id),
+            Some(Effect::Focus(id) | Effect::Return { focus: id, .. }) => Some(id),
             _ => None,
         }
     }
@@ -1269,7 +1288,227 @@ fn cancelling_a_command_draft_returns_focus_to_the_control_that_opened_it() {
     );
     assert_eq!(focused(state.update(Action::DiscardDraft)), Some(edit_id()));
 
-    // Cancelling a new command opened while a saved command is open returns to New command.
+    // A saved command's page has no New command, so cancelling one started
+    // over it, as the palette can, returns to the page's first control.
     assert_eq!(focused(state.update(Action::New)), Some(name_id()));
-    assert_eq!(focused(state.update(Action::CancelEdit)), Some(new_id()));
+    assert_eq!(focused(state.update(Action::CancelEdit)), Some(back_id()));
+
+    // Cancelling a duplicate returns focus to Duplicate.
+    assert_eq!(focused(state.update(Action::Duplicate)), Some(name_id()));
+    assert_eq!(
+        focused(state.update(Action::CancelEdit)),
+        Some(duplicate_id())
+    );
+}
+
+/// A command opens in the list's place, so going back finds the list as it
+/// was left, on the command's row, once a changed draft was asked about.
+#[test]
+fn going_back_returns_to_the_command_s_row_where_the_list_was_left() {
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let id = saved.id;
+    state.update(Action::Scrolled(240.0));
+    open(&mut state, saved);
+    for changed in [false, true] {
+        if changed {
+            open(&mut state, command("Review PR", 3));
+            state.update(Action::Edit);
+            type_name(&mut state, "Changed");
+        }
+        let mut left = state.update(Action::Browse);
+        if changed {
+            assert!(matches!(left, Some(Effect::Focus(id)) if id == keep_editing_id()));
+            left = state.update(Action::DiscardDraft);
+        }
+        assert!(
+            matches!(
+                left,
+                Some(Effect::Return { ref focus, offset }) if *focus == row_id(id) && offset == 240.0
+            ),
+            "{changed}"
+        );
+        assert!(!state.is_open());
+    }
+}
+
+/// The list and an open command take each other's place at every width, and
+/// an open command has one way back.
+#[test]
+fn an_open_command_takes_the_list_s_place() {
+    let mut state = State::default();
+    let saved = command("Review PR", 3);
+    let summary = Summary {
+        description: "Lists what could break".into(),
+        accepts: Accepts::PullRequest,
+        ..summary(&saved)
+    };
+    state.set_catalog(std::slice::from_ref(&summary), Catalog::Read);
+    for width in [400.0, 1_200.0] {
+        let texts = texts(&state, width);
+        assert!(
+            texts.contains(&"Lists what could break".into()),
+            "{texts:?}"
+        );
+        assert_eq!(
+            texts.contains(&"Pull request".into()),
+            width >= TARGET_MIN_WIDTH,
+            "{texts:?}"
+        );
+    }
+    open(&mut state, saved);
+    for width in [400.0, 1_200.0] {
+        let texts = texts(&state, width);
+        assert!(texts.contains(&"Review PR".into()), "{texts:?}");
+        assert!(!texts.contains(&"Commands".into()), "{texts:?}");
+    }
+    let names = names(&state);
+    assert_eq!(
+        names
+            .iter()
+            .filter(|name| *name == "Back to commands")
+            .count(),
+        1,
+        "{names:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "Duplicate"),
+        "open command header must include Duplicate: {names:?}"
+    );
+}
+
+#[test]
+fn command_detail_shows_human_model_and_effort_labels() {
+    let mut state = State::default();
+    state.set_models(Models {
+        latest: BTreeMap::from([(
+            Provider::Codex,
+            vec![crate::chat::Model {
+                id: "gpt-6-luna".into(),
+                label: "GPT-6 Luna".into(),
+                reasoning: vec!["xhigh".into()],
+            }],
+        )]),
+        accounts: BTreeMap::new(),
+    });
+    let mut saved = command("Audit", 1);
+    saved.definition.variants = vec![Variant {
+        provider: Provider::Codex,
+        model: Some("gpt-6-luna".into()),
+        reasoning_effort: Some("xhigh".into()),
+        permission_mode: None,
+    }];
+    open(&mut state, saved);
+    let shown = texts(&state, 900.0);
+    assert!(
+        shown
+            .iter()
+            .any(|text| text == "1. Codex · GPT-6 Luna · Extra high effort"),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|text| text.contains("gpt-6-luna") || text.contains("xhigh")),
+        "{shown:?}"
+    );
+}
+
+#[test]
+fn command_editor_puts_cancel_and_save_in_sticky_header() {
+    let mut state = State::default();
+    state.start_new();
+    let header_names = crate::ui_controls::accessibility_probe::assert_controls_whole_at(
+        |width| state.header(width),
+        1200.0,
+        &[900.0, 420.0, 320.0],
+    );
+    assert!(
+        header_names.iter().any(|name| name == "Cancel"),
+        "{header_names:?}"
+    );
+    assert!(
+        header_names.iter().any(|name| name == "Save command"),
+        "{header_names:?}"
+    );
+    assert!(
+        !header_names.iter().any(|name| name == "New command"),
+        "editing header replaces New command: {header_names:?}"
+    );
+    // Cancel and Save command appear once as controls in the whole pane (in the header, not duplicated in the footer).
+    let pane_controls: Vec<String> =
+        crate::ui_controls::accessibility_probe::control_bounds(state.view(Some(&[])), 900.0)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+    assert_eq!(
+        pane_controls
+            .iter()
+            .filter(|name| *name == "Cancel")
+            .count(),
+        1,
+        "{pane_controls:?}"
+    );
+    assert_eq!(
+        pane_controls
+            .iter()
+            .filter(|name| *name == "Save command")
+            .count(),
+        1,
+        "{pane_controls:?}"
+    );
+}
+
+#[test]
+fn duplicating_a_command_creates_a_clean_copy_draft_without_taking_unsent_new_draft() {
+    let mut state = State::default();
+    // An unrelated unsent new draft must not overwrite a duplicated command.
+    state.start_new();
+    type_name(&mut state, "Unrelated");
+    let saved_unsent = state.unsent();
+    let mut state = State::default();
+    state.restore_unsent(saved_unsent);
+
+    let first = command("Review", 2);
+    let mut second = command("Review copy", 1);
+    second.id = Uuid::from_u128(8);
+    state.set_catalog(&[summary(&first), summary(&second)], Catalog::Read);
+    open(&mut state, first.clone());
+
+    assert!(matches!(state.update(Action::Duplicate), Some(Effect::Focus(id)) if id == name_id()));
+    let draft = state.draft.as_ref().unwrap();
+    assert_eq!(draft.base, None);
+    assert_eq!(draft.name, "Review copy 2");
+    assert!(!state.has_draft(), "an untouched duplicate is not dirty");
+
+    let Request::Create { definition, .. } = sent(state.update(Action::Save)) else {
+        panic!("saving a duplicate creates a new command");
+    };
+    assert_eq!(definition.name, "Review copy 2");
+    assert_eq!(definition.prompt, first.definition.prompt);
+    assert_eq!(definition.accepts, first.definition.accepts);
+}
+
+#[test]
+fn failed_command_history_offers_try_again_that_reloads_history() {
+    let mut state = State::default();
+    let saved = command("Review", 1);
+    let effect = state.update(Action::Select(saved.id));
+    let history = reply(&mut state, effect, Response::Command(Box::new(saved)));
+    let Some(Effect::Request { sequence, .. }) = history else {
+        panic!("expected history request");
+    };
+    state.update(Action::Received {
+        sequence,
+        result: Arc::new(Err("Connection lost".into())),
+    });
+    assert!(matches!(state.history, History::Failed(_)));
+    let pane_names = names(&state);
+    assert!(
+        pane_names.iter().any(|name| name == "Try again"),
+        "{pane_names:?}"
+    );
+    let retry = state.update(Action::ReloadHistory);
+    assert!(reads_history(&retry), "Try again must re-request history");
+    assert!(matches!(state.history, History::Unread));
 }

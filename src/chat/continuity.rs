@@ -4,10 +4,7 @@ use crate::account::routing::Hold;
 /// Whether `provider` speaks line-delimited JSON, so that its process can run
 /// in a helper that outlives the daemon.
 pub fn supports_retained_json_lines(provider: Provider) -> bool {
-    matches!(
-        provider,
-        Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse
-    )
+    matches!(provider, Provider::Claude | Provider::Omp) || provider.is_acp()
 }
 
 /// Whether `provider` names its conversations with UUIDs.
@@ -136,6 +133,20 @@ pub fn is_account_recovery(source: &Session, replacement: &Session) -> bool {
     original == candidate
 }
 
+/// Whether a chat opened again may have `next` where it had `saved`. A Codex
+/// that ended can come back as the release installed since.
+fn continuity_may_become(saved: &NativeContinuity, next: &NativeContinuity) -> bool {
+    saved == next
+        || matches!(
+            (saved, next),
+            (NativeContinuity::ReconnectOnly, _)
+                | (
+                    NativeContinuity::Durable { .. },
+                    NativeContinuity::Durable { .. }
+                )
+        )
+}
+
 /// The narrow descriptor change an authenticated daemon upgrade may commit.
 /// This predicate is not provenance: callers must also have resolved the exact
 /// source through ResolveUpgradeChat and attached its confirmed replacement.
@@ -168,8 +179,7 @@ pub fn is_upgrade_recovery(source: &Session, replacement: &Session) -> bool {
         || (source.native_continuity.is_retained_actor() && old.boot_id != new.boot_id)
         || !upgrade_recipe_matches(source, replacement)
         || source.owned_codex_listener != replacement.owned_codex_listener
-        || (source.native_continuity != replacement.native_continuity
-            && !matches!(source.native_continuity, NativeContinuity::ReconnectOnly))
+        || !continuity_may_become(&source.native_continuity, &replacement.native_continuity)
         || !replacement.has_valid_native_continuity()
         || (!unnamed_retained
             && !source
@@ -332,13 +342,14 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
                 && source.native_continuity == NativeContinuity::ReconnectOnly
         }
         // An ACP connection serves one conversation for its entire lifetime.
-        Provider::Antigravity | Provider::Muse => {
+        provider if provider.is_acp() => {
             valid_acp_session_id(id)
                 && source.launch.session_id.is_none()
                 && source.owned_codex_listener.is_none()
                 && (source.native_continuity == NativeContinuity::ReconnectOnly
                     || source.native_continuity.is_supported_retained_actor())
         }
+        _ => false,
     };
     if !learns
         || !source.has_valid_native_continuity()
@@ -367,10 +378,8 @@ pub fn is_confirmed_identity_update(source: &Session, replacement: &Session) -> 
 /// Their adapters keep the same conversation throughout each actor's lifetime,
 /// so a stale copy without an ID can safely learn it from the saved copy.
 pub fn is_first_stable_identity_update(source: &Session, replacement: &Session) -> bool {
-    matches!(
-        source.launch.provider,
-        Provider::Codex | Provider::Antigravity | Provider::Muse
-    ) && is_confirmed_identity_update(source, replacement)
+    (source.launch.provider == Provider::Codex || source.launch.provider.is_acp())
+        && is_confirmed_identity_update(source, replacement)
 }
 
 /// A formerly hosted pane may never have observed its first provider identity.

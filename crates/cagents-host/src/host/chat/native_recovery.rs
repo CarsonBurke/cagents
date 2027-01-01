@@ -4,9 +4,10 @@ use super::*;
 use crate::{
     daemon::holder_registry::{self as registry, Kind},
     diagnostics::{AdoptionProblem as Problem, AdoptionStep as Step},
-    host::taking_up::Left,
+    host::{steps, taking_up::Left},
 };
 use chat::protocol::SetupError;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(super) fn workspace_defers_adoption(host: &SharedHost, client: ClientId) -> bool {
     #[cfg(target_os = "linux")]
@@ -813,6 +814,7 @@ fn restore_authenticated(
     let id = session.id;
     let execution_instance = uuid::Uuid::new_v4();
     let handle = Handle::start_adopted(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
@@ -997,11 +999,23 @@ fn restore_authenticated(
         completion_observed: false,
     };
     drop(state);
-    let response = super::retained_actor::deliver_adoption_snapshot(
+    let response = match super::retained_actor::deliver_adoption_snapshot(
         delivery,
         &record.session(),
         &record.handle(),
-    )?;
+    ) {
+        Ok(response) => response,
+        Err(error) => {
+            // Finish detaching this uncommitted connection before another
+            // adoption can use the same holder.
+            handle.close().map_err(|cleanup| {
+                SetupError::Unavailable(format!(
+                    "{error}. Local attachment cleanup is unconfirmed: {cleanup}"
+                ))
+            })?;
+            return Err(error);
+        }
+    };
     #[cfg(test)]
     BEFORE_PUBLICATION.with(|slot| {
         if let Some(action) = slot.borrow_mut().take() {
@@ -1410,15 +1424,20 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
     let taking_up = host.lifecycle().taking_up();
     taking_up.expect(records.len());
     let begun = Begun::default();
+    let slowest = AtomicU64::new(0);
+    let reattach = |record: &registry::Record, first: &dyn Fn(&Orphan) -> bool| {
+        let began = Instant::now();
+        let reattached = reattach_orphan(host, record, &proof, &stopped, preserved, first);
+        slowest.fetch_max(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        reattached
+    };
     let done = super::super::state::side_by_side::each(&records, |record| {
         if crate::daemon::termination_requested() {
             taking_up.interrupt();
             taking_up.settled(host, Kind::Native, record.terminal, Left::Returning);
             return true;
         }
-        let otherwise = match reattach_orphan(host, record, &proof, &stopped, preserved, |orphan| {
-            begun.first(orphan)
-        }) {
+        let otherwise = match reattach(record, &|orphan| begun.first(orphan)) {
             // One that is still being reattached can fail and give its room back.
             Err(error) if error.code == ProtocolErrorCode::ChatCapacity => return false,
             Err(error) => unattached(record, &error),
@@ -1433,13 +1452,17 @@ pub(in crate::host) fn restore_orphaned_native_preserving(
             taking_up.interrupt();
             Left::Returning
         } else {
-            match reattach_orphan(host, record, &proof, &stopped, preserved, |_| true) {
+            match reattach(record, &|_| true) {
                 Err(error) => unattached(record, &error),
                 Ok(_) => Left::Refused,
             }
         };
         taking_up.settled(host, Kind::Native, record.terminal, otherwise);
     }
+    steps::took_up(steps::Helpers {
+        count: records.len(),
+        slowest: Duration::from_micros(slowest.into_inner()),
+    });
     Ok(())
 }
 

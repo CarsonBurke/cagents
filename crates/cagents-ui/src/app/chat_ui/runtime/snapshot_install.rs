@@ -199,6 +199,7 @@ impl Runtime {
             self.follow_agents_hold();
             return TranscriptPass::Skipped;
         }
+        self.observe_requested_page(&snapshot);
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
@@ -240,7 +241,7 @@ impl Runtime {
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the
-    /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
+    /// installed snapshot's plan was shown. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
@@ -262,7 +263,7 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() || replaced {
-            self.plan_collapsed = false;
+            self.plan_finished_shown = false;
         }
         pinned
     }
@@ -364,7 +365,7 @@ impl Runtime {
             stamp.outcome = stamp.outcome.since(&snapshot);
         }
         let last_active = (snapshot.finished_at.is_none() && !snapshot.busy)
-            .then(|| LastActive::of(&snapshot.items))
+            .then(|| chat::turn_outcome::last_active(&snapshot.items))
             .flatten();
         if self.last_active.as_ref().map(|active| active.at) != last_active {
             self.last_active = last_active.and_then(|at| {

@@ -28,7 +28,10 @@
 //! Stop, a close, that they settled something, or wrote to a chat they had
 //! stopped. Whoever carries it out waits for that with [`Handle::keep`]. What
 //! chats report by themselves is written [soon after](GATHER), and nothing
-//! waits for it: a daemon killed in between asks the helpers that outlived it.
+//! waits for it. If the daemon is killed in between, the next asks the helpers
+//! that outlived it what their chats do and what was said last. They don't say
+//! whether the last turn failed, so that can be missing, or stand for a turn
+//! longer.
 //!
 //! # Lock order
 //!
@@ -702,6 +705,8 @@ struct Inner {
     /// Some of it is someone's word or is waited for, so the writer doesn't
     /// wait for more.
     at_once: bool,
+    /// The daemon leaves for another, and the writer no longer waits for more.
+    leaving: bool,
     /// How many batches of changes the writer took, and how many of them it
     /// wrote or failed to.
     taken: u64,
@@ -955,7 +960,7 @@ impl Handle {
                 };
                 let mut inner = changed
                     .wait_timeout_while(inner, gather, |inner| {
-                        inner.pending && !inner.at_once && !inner.closed
+                        inner.pending && !inner.at_once && !inner.leaving && !inner.closed
                     })
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
@@ -1020,6 +1025,13 @@ impl Handle {
                 return;
             }
         }
+    }
+
+    /// From now on every change is written at once, and so is what was
+    /// gathered: the daemon ends soon, and may have no time to wait for it.
+    pub(super) fn stop_gathering(&self) {
+        self.lock().leaving = true;
+        self.0.changed.notify_one();
     }
 
     /// Returns once what changed so far is on disk, or couldn't be written. The

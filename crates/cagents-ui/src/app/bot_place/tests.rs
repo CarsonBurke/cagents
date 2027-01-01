@@ -935,12 +935,21 @@ fn open_noticed_run(
     run
 }
 
+/// Presses "Try again" on the page as it is drawn.
+fn try_again(app: &mut Cagents) {
+    let view = || app.automation_ui.view();
+    let pressed = crate::ui_controls::accessibility_probe::press_control(view, "Try again");
+    assert_eq!(pressed.len(), 1);
+    for action in pressed {
+        drop(app.update(Message::AutomationUi(action)));
+    }
+}
+
 /// Answers the page's read of `run`, a run of `bot`, or fails it.
 fn answer_run(app: &mut Cagents, run: crate::model::RunId, bot: Option<Uuid>) {
-    let read = app.automation_ui.update(Action::InspectRun(run));
-    let Some(Effect::Request { sequence, .. }) = read else {
-        panic!("the run is read");
-    };
+    let (sequence, read) =
+        crate::automation_ui::test_support::noticed_run(&app.automation_ui).expect("a run is read");
+    assert_eq!(read, run);
     let result = bot.map(|bot| {
         let mut automation = automation();
         automation.id = bot;
@@ -1003,10 +1012,12 @@ fn a_run_that_could_not_be_read_is_read_again_in_its_bots_place() {
     let run = open_noticed_run(&mut app, session);
     for _ in 0..2 {
         answer_run(&mut app, run, None);
+        settle(&mut app);
         assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
         assert!(app.automation_ui.shows_all_history());
 
-        drop(app.update(Message::AutomationUi(Action::Refresh)));
+        try_again(&mut app);
+        settle(&mut app);
         assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
         assert!(!app.automation_ui.shows_all_history());
         assert_eq!(app.automation_ui.page_bot(), None);
@@ -1016,8 +1027,6 @@ fn a_run_that_could_not_be_read_is_read_again_in_its_bots_place() {
     answer_run(&mut app, run, None);
     drop(app.update(Message::AutomationUi(Action::AllHistory)));
     assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
-    drop(app.update(Message::AutomationUi(Action::Refresh)));
-    assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
 
     // One left there isn't gone back to.
     let run = open_noticed_run(&mut app, session);
@@ -1026,4 +1035,42 @@ fn a_run_that_could_not_be_read_is_read_again_in_its_bots_place() {
     drop(app.show_bot_place(BotPlace::Shared));
     settle(&mut app);
     assert_eq!(app.bot_places.unread_run, None);
+}
+
+/// It opens among all bots, and again there when it couldn't be read. Once it
+/// is, it is shown in the place of its bot, which goes with it unless a chat of
+/// the bot is still there.
+#[test]
+fn a_run_of_a_removed_bot_is_shown_until_it_is_closed() {
+    for chat_left in [true, false] {
+        let (mut app, mut runs, _, channel) = Runs::new();
+        let bot = runs.bot.id;
+        let session = chat_left.then(|| {
+            runs.start(&mut app);
+            let session = runs.model.agents.last().unwrap().session.as_ref();
+            session.unwrap().id()
+        });
+        list(&mut app, &[]);
+        settle(&mut app);
+        assert!(app.bot_is_gone(bot));
+        assert_eq!(app.durable.active_channel, Some(channel));
+
+        let run = open_noticed_run(&mut app, session);
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+        answer_run(&mut app, run, None);
+        try_again(&mut app);
+        settle(&mut app);
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
+
+        answer_run(&mut app, run, Some(bot));
+        settle(&mut app);
+        assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
+        assert_eq!(app.automation_ui.page_bot(), Some(bot));
+        assert_eq!(app.workspace.focused(), Some(page(&app)));
+
+        drop(app.update(Message::AutomationUi(Action::CloseRun)));
+        settle(&mut app);
+        assert_eq!(app.bot_place_holds_panes(bot), chat_left);
+        assert_eq!(app.shown_bot_place() == Some(BotPlace::Bot(bot)), chat_left);
+    }
 }

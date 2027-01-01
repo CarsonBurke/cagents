@@ -2,7 +2,8 @@
 
 use crate::repository::{
     CancellationToken, CommandSpec, Oid, ProcessExecutor, ProcessFailure, ProcessFailureKind,
-    ProcessOutput, RepoPath, RepositoryService, SystemProcessExecutor,
+    ProcessOutput, RepoPath, RepositoryService, StreamControl, StreamedProcessOutput,
+    SystemProcessExecutor,
 };
 use std::{
     path::Path,
@@ -97,23 +98,39 @@ pub fn unstarted_failure() -> ProcessFailure {
 
 pub struct IsolatedExecutor;
 
+impl IsolatedExecutor {
+    fn isolated(command: &CommandSpec) -> CommandSpec {
+        command
+            .clone()
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Cagents Contract")
+            .env("GIT_AUTHOR_EMAIL", "contract@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Cagents Contract")
+            .env("GIT_COMMITTER_EMAIL", "contract@example.invalid")
+    }
+}
+
 impl ProcessExecutor for IsolatedExecutor {
     fn execute(
         &self,
         command: &CommandSpec,
         cancellation: &CancellationToken,
     ) -> Result<ProcessOutput, ProcessFailure> {
-        SystemProcessExecutor.execute(
-            &command
-                .clone()
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Cagents Contract")
-                .env("GIT_AUTHOR_EMAIL", "contract@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Cagents Contract")
-                .env("GIT_COMMITTER_EMAIL", "contract@example.invalid"),
+        SystemProcessExecutor.execute(&Self::isolated(command), cancellation)
+    }
+
+    fn execute_streaming_stdout(
+        &self,
+        command: &CommandSpec,
+        cancellation: &CancellationToken,
+        on_stdout: &mut dyn FnMut(&[u8]) -> StreamControl,
+    ) -> Result<StreamedProcessOutput, ProcessFailure> {
+        SystemProcessExecutor.execute_streaming_stdout(
+            &Self::isolated(command),
             cancellation,
+            on_stdout,
         )
     }
 }

@@ -78,6 +78,7 @@ where
     width: Length,
     text_size: f32,
     quiet: bool,
+    in_list: bool,
 }
 
 /// Builds a [`Select`] control over `options`.
@@ -103,6 +104,7 @@ where
         width: Length::Shrink,
         text_size: design::text_body(),
         quiet: false,
+        in_list: false,
     }
 }
 
@@ -137,6 +139,13 @@ where
     /// as the icons of a bar are.
     pub fn quiet(mut self) -> Self {
         self.quiet = true;
+        self
+    }
+
+    /// Leaves the arrow keys to the list the control is in, which steps
+    /// through its rows with them, until Enter or Space opens the menu.
+    pub fn in_list(mut self) -> Self {
+        self.in_list = true;
         self
     }
 
@@ -320,7 +329,7 @@ impl State {
         self.scroll_to_highlighted = false;
     }
 
-    fn open(&mut self, len: usize, selected: Option<usize>) {
+    pub(super) fn open(&mut self, len: usize, selected: Option<usize>) {
         if len == 0 {
             return;
         }
@@ -432,8 +441,17 @@ where
         let metrics_changed = !state.measured_at(self.text_size);
         if options_changed || state.selected != self.selected || metrics_changed {
             // An option whose words changed is still the one at its place, as
-            // when a figure in it moves, so an open menu stays open.
+            // when a figure in it moves, so an open menu stays open. Where the
+            // options changed places, the highlight goes with its own.
             let count_changed = state.source.len() != self.options.len();
+            let moved = self.options.iter().enumerate().any(|(index, option)| {
+                state.source.get(index).map(String::as_str) != Some(option.as_ref())
+                    && state.source.iter().any(|was| was == option.as_ref())
+            });
+            let highlight = moved
+                .then(|| state.source.get(state.highlighted?))
+                .flatten()
+                .and_then(|was| self.options.iter().position(|now| now.as_ref() == was));
             if options_changed || metrics_changed {
                 state.source = self
                     .options
@@ -447,8 +465,10 @@ where
             if self.options.is_empty() {
                 state.focused = false;
                 state.close();
-            } else if count_changed {
+            } else if count_changed || (moved && highlight.is_none()) {
                 state.close();
+            } else if moved {
+                state.highlighted = highlight;
             }
         }
     }
@@ -610,12 +630,13 @@ where
             && !state.is_open
         {
             let opens = activation_key(key)
-                || matches!(
-                    key,
-                    keyboard::Key::Named(
-                        keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
-                    )
-                );
+                || (!self.in_list
+                    && matches!(
+                        key,
+                        keyboard::Key::Named(
+                            keyboard::key::Named::ArrowDown | keyboard::key::Named::ArrowUp
+                        )
+                    ));
             if opens && !repeat {
                 state.focus_visible = true;
                 state.open(self.options.len(), self.selected);
@@ -1158,6 +1179,9 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 }
                 match key {
                     keyboard::Key::Named(Named::Escape) => {
+                        if !repeat {
+                            crate::interaction::note_menu_escape();
+                        }
                         self.state.close();
                         shell.request_redraw();
                         shell.capture_event();
@@ -1276,14 +1300,10 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                 let is_selected = self.selected == Some(index);
                 let is_highlighted = self.state.highlighted == Some(index);
 
-                let fill = match (is_selected, is_highlighted) {
-                    (true, true) => Some(design::selected_option_hover_fill(theme)),
-                    (true, false) => Some(design::selected_option_fill(theme)),
-                    (false, true) => Some(design::option_hover_fill(theme)),
-                    (false, false) => None,
-                };
-                if let Some(fill) = fill {
-                    let border = if is_highlighted && high_contrast {
+                // The pointer and the keys move the one highlighted row; the
+                // current choice is said by its check mark.
+                if is_highlighted {
+                    let border = if high_contrast {
                         Border {
                             color: design::focus_edge(theme),
                             width: design::BORDER_WIDTH * 1.5,
@@ -1302,7 +1322,7 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                             shadow: Shadow::default(),
                             snap: true,
                         },
-                        fill,
+                        design::chosen_fill(theme),
                     );
                 }
 
@@ -1638,6 +1658,17 @@ mod tests {
         let mut moved = build(&["Home", "Work · 42% left"]);
         tree.diff(moved.as_widget_mut());
         assert!(tree.state.downcast_ref::<State>().is_open);
+        // The highlight follows its option to another place.
+        let mut reordered = build(&["Work · 42% left", "Home"]);
+        tree.diff(reordered.as_widget_mut());
+        let state = tree.state.downcast_ref::<State>();
+        assert!(state.is_open);
+        assert_eq!(state.highlighted, Some(1));
+        // One that can't be told from the rest any more isn't guessed at.
+        let mut renamed = build(&["Personal", "Work · 42% left"]);
+        tree.diff(renamed.as_widget_mut());
+        assert!(!tree.state.downcast_ref::<State>().is_open);
+        tree.state.downcast_mut::<State>().open(2, Some(0));
         let mut shorter = build(&["Home"]);
         tree.diff(shorter.as_widget_mut());
         assert!(!tree.state.downcast_ref::<State>().is_open);
@@ -1908,6 +1939,55 @@ mod tests {
             menu_node.bounds().y + menu_node.bounds().height <= node.bounds().y,
             "menu flips above trigger near viewport bottom"
         );
+    }
+
+    /// In a list, the arrows pass the select by, and Enter still opens it.
+    #[test]
+    fn a_select_in_a_list_leaves_the_arrows_to_it() {
+        use keyboard::key::Named;
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 300.0));
+        let opens = |in_list: bool, named: Named| {
+            let control = select(&["First", "Second"][..], Some(0), |index| index);
+            let mut element: Element<'_, usize> = if in_list {
+                control.in_list().into()
+            } else {
+                control.into()
+            };
+            let mut tree = Tree::new(element.as_widget());
+            let node = element.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport.size()),
+            );
+            tree.state.downcast_mut::<State>().focus();
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: keyboard::Key::Named(named),
+                    modified_key: keyboard::Key::Named(named),
+                    physical_key: keyboard::key::Physical::Unidentified(
+                        keyboard::key::NativeCode::Unidentified,
+                    ),
+                    location: keyboard::Location::Standard,
+                    modifiers: keyboard::Modifiers::empty(),
+                    text: None,
+                    repeat: false,
+                }),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+            tree.state.downcast_ref::<State>().is_open
+        };
+        assert!(opens(false, Named::ArrowDown));
+        assert!(!opens(true, Named::ArrowDown));
+        assert!(!opens(true, Named::ArrowUp));
+        assert!(opens(true, Named::Enter));
     }
 
     /// A reader opens the select, hears the option the arrows reach, and picks one.

@@ -106,7 +106,12 @@ mod tests {
         };
 
         let (before, after) = (OLDEST_PROTOCOL - 1, PROTOCOL_VERSION + 1);
-        for (oldest, newest) in [(after, after), (after, after + 3), (before, before)] {
+        for (oldest, newest) in [
+            (after, after),
+            (after, after + 3),
+            (before, before),
+            (333, 333),
+        ] {
             assert_eq!(
                 other_cli(&hello(oldest, newest, "serving"), &own),
                 Some(serving.clone()),
@@ -114,6 +119,8 @@ mod tests {
             );
         }
         for (oldest, newest) in [
+            (OLDEST_PROTOCOL, OLDEST_PROTOCOL),
+            (333, PROTOCOL_VERSION),
             (PROTOCOL_VERSION, PROTOCOL_VERSION),
             (before, after),
             (PROTOCOL_VERSION, after),

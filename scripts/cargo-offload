@@ -126,6 +126,17 @@ CALLER_SIGN = 30
 # What a lease's caller says as it ends the lease itself. One whose input ends
 # without it lost its caller, and keeps the build's place in line.
 LEASE_DONE = b"."
+# What it sends instead when the build failed. If that was before any test ran,
+# its place in line is kept for the checkout's next build, this many times.
+LEASE_FAILED = b"!"
+FAILURES_FORGIVEN = 2
+# How Cargo exits when something didn't compile or a test failed, and what the
+# lanes' script exits with for a warning, which Cargo itself passes.
+CARGO_FAILED = 101
+LANE_WARNED = 1
+# What a hold is recorded as whose caller says that it only checks a lane, as
+# `check:*` without arguments does.
+CHECKS = "hold:checks"
 # The commands that only compile, so that one whose connection was lost can run
 # again without repeating what it did, and how many times it does.
 REPEATABLE = {"build", "check", "clippy", "doc"}
@@ -143,6 +154,15 @@ TRAIN_LEAD = 60 * 60
 # so its turn always comes. On fw16's
 # busiest day, the longest waits for a slot were around two and a half hours.
 GIVES_WAY = 2 * 60 * 60
+# A quick build gets in line this many seconds before it came, so it passes the
+# longer ones that came within them, but none that has waited longer, or that
+# can wait and came more than GIVES_WAY earlier still. A lane's CHECKS are
+# quick, and else a build if those of its kind lately held their slots for less
+# than QUICK seconds, by the median of at least QUICK_NEEDED. On December 30's
+# 699 builds this takes their median wait from 16 to 19 minutes down to 1, and
+# adds about one to the others'.
+QUICK_LEAD = 2 * 60 * 60
+QUICK, QUICK_NEEDED = 5 * 60, 5
 # How often, in seconds, a waiting build hears how many are ahead of it now.
 LINE_TOLD = 5 * 60
 RUN_READY = b"cargo-offload-ready\n"
@@ -953,10 +973,12 @@ timing = types.ModuleType("cargo_lease_timing")
 sys.modules[timing.__name__] = timing
 exec(compile({_timing_source!r}, "cargo_lease_timing.py", "exec"), timing.__dict__)
 BOOTSTRAP_CODE = {BOOTSTRAP_CODE!r}
-LEASE_DONE = {LEASE_DONE!r}
+LEASE_DONE, LEASE_FAILED, FAILURES_FORGIVEN = {LEASE_DONE!r}, {LEASE_FAILED!r}, {FAILURES_FORGIVEN}
+CARGO_FAILED, CHECKS = {CARGO_FAILED}, {CHECKS!r}
 TIMED_COMMANDS = {TIMED_COMMANDS!r}
 EXPIRED, TRAIN_LEAD, PLACE_KEPT, CALLER_SILENCE = {EXPIRED}, {TRAIN_LEAD}, {PLACE_KEPT}, {CALLER_SILENCE}
 GIVES_WAY, LINE_TOLD = {GIVES_WAY}, {LINE_TOLD}
+QUICK_LEAD, QUICK, QUICK_NEEDED = {QUICK_LEAD}, {QUICK}, {QUICK_NEEDED}
 ''' + r'''
 import base64, contextlib, fcntl, glob, hashlib, json, marshal, os, pwd, re, resource, select, shutil, signal, stat, subprocess, sys, threading, time, zlib
 command, base = sys.argv[1], os.path.expanduser(sys.argv[2])
@@ -1135,9 +1157,17 @@ DEPENDENCY_IDLE = 3 * 86400
 # a day behind the last read: a unit that goes after this has gone unread
 # for at least a day, and a lane that builds daily keeps it.
 WORKSPACE_IDLE = 48 * 3600
-# How often a slot's compiled dependencies are looked through for those, unless
-# the disk is short and emptying another slot is not enough.
-DEPENDENCY_SWEEPS = 6 * 3600
+# The most bytes of workspace members' units a slot keeps, those its builds
+# used last. Time alone does not bound them: a busy slot is lent to many
+# checkouts a day, whose dependencies and features differ, and each leaves its
+# own copy of every large crate. Slots kept up to 137 GiB of them, which filled
+# the disk, so that whole slots were emptied and their checkouts built cold.
+# One checkout's lanes take 10-25 GiB.
+WORKSPACE_BUDGET = 30 * GIB
+# How often a slot's compiled units are looked through for those, unless
+# the disk is short and emptying another slot is not enough. A busy slot adds
+# up to 30 GiB in 6 hours.
+DEPENDENCY_SWEEPS = 2 * 3600
 
 
 def free_space(path):
@@ -1280,24 +1310,33 @@ class Place:
 
     A file is complete once it appears, and its name is never used again, so
     who waits for a locked one waits for that very build. That is always an
-    earlier one: no two wait for each other. One that gets in line `lead`
-    seconds before it came passes those that came within them, and only those.
+    earlier one: no two wait for each other.
 
-    One that `yields` gets in line GIVES_WAY after it came, so whoever comes
+    A merge train's build and a quick one get in line TRAIN_LEAD and QUICK_LEAD
+    seconds before they came, and pass those that came within them, and only
+    those. One that `yields` gets in line GIVES_WAY after it came, so whoever comes
     within that passes it, an older gate's build too, which knows only the
     time in the file. The file's name says so, for the checkout's next build:
-    it goes by when the place was taken and by whether it yields itself."""
+    it goes by when the place was taken and by whether it yields itself.
 
+    A build that failed before any test ran leaves its place too, but only
+    FAILURES_FORGIVEN times, or one that never compiles would hold the front
+    of the line. The file's name counts them."""
+
+    LEADS = {"train": TRAIN_LEAD, "quick": QUICK_LEAD}
     YIELDS = "-yields"
+    FAILED = re.compile(r"-failed(\d+)")
 
-    def __init__(self, base, checkout, lead=0, yields=False):
+    def __init__(self, base, checkout, standing=""):
         self.directory = os.path.join(base, "waiting")
         # Nothing can come back to the place of a build without a checkout.
         self.checkout = checkout and hashlib.sha256(checkout.encode()).hexdigest()[:24]
-        self.lead = lead
-        self.yields = yields
+        self.standing = standing
+        self.lead = self.LEADS.get(standing, 0)
+        self.yields = standing == "yields"
         self.since = self.path = self.file = None
         self.held = self.returned = False
+        self.failures = 0
 
     @contextlib.contextmanager
     def changing(self):
@@ -1305,6 +1344,20 @@ class Place:
         with open(os.path.join(self.directory, ".lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
+
+    def marks(self):
+        """What the file's name says of the build: how it stands to others,
+        and whether it came back to the place."""
+        return ((f"-{self.standing}" if self.lead else "") + ("-back" if self.returned else "")
+                + (f"-failed{self.failures}" if self.failures else "") + (self.YIELDS if self.yields else ""))
+
+    @classmethod
+    def came(cls, name, since):
+        """When the build of the place with this file name came."""
+        if name.endswith(cls.YIELDS):
+            return since - GIVES_WAY * 10**9
+        return since + sum(lead for standing, lead in cls.LEADS.items()
+                           if standing in name.split("-")) * 10**9
 
     def write(self, held=""):
         """The place's file, locked until it is closed."""
@@ -1314,7 +1367,7 @@ class Place:
         file.write(f"{self.since}\n")
         file.flush()
         self.path = os.path.join(self.directory, f"{held}{self.checkout or 'none'}-{os.urandom(8).hex()}"
-                                 + (self.YIELDS if self.yields else ""))
+                                 + self.marks())
         os.replace(new, self.path)
         return file
 
@@ -1335,16 +1388,17 @@ class Place:
                     elif name.startswith("held-") and age <= CALLER_SILENCE and since != lost:
                         continue
                     elif self.checkout and name.removeprefix("held-").startswith(f"{self.checkout}-"):
-                        came = since - GIVES_WAY * 10**9 if path.endswith(self.YIELDS) else since
-                        left.append((came, path))
+                        left.append((self.came(name, since), path))
             if self.since is None:
-                came = time.time_ns() - self.lead * 10**9
+                came = time.time_ns()
                 if left:
                     since, path = min(left)
                     came = min(came, since)
                     self.returned = True
+                    if failed := self.FAILED.search(os.path.basename(path)):
+                        self.failures = int(failed[1])
                     os.unlink(path)
-                self.since = came + GIVES_WAY * 10**9 if self.yields else came
+                self.since = came + (GIVES_WAY if self.yields else -self.lead) * 10**9
             self.file = self.write()
 
     def step_out(self):
@@ -1392,6 +1446,23 @@ class Place:
             elif self.since is not None:
                 self.write().close()
 
+    def fail(self):
+        """Leaves the place of a build that failed before any test ran, or
+        gives it up after too many. Whether it is kept."""
+        if not self.held or self.failures >= FAILURES_FORGIVEN:
+            self.step_out()
+            return False
+        with self.changing():
+            self.failures += 1
+            kept = os.path.join(self.directory, f"{self.checkout}-{os.urandom(8).hex()}{self.marks()}")
+            try:
+                os.utime(self.path)
+                os.rename(self.path, kept)
+            except FileNotFoundError:
+                return False  # The checkout's next build has it already.
+            self.path = kept
+        return True
+
     def places(self):
         """Each place's file, since when it is, and whether its build is in
         line."""
@@ -1414,10 +1485,23 @@ class Place:
         return sorted((since, path) for path, since, waiting in self.places()
                       if waiting and since is not None and (since, path) < mine)
 
+    def passed_by(self, ahead):
+        """Of the builds `ahead`, how many got in line after this one, by what
+        let them: NAME=COUNT words. An older gate's build doesn't say."""
+        found = {}
+        for _, path in ahead:
+            with contextlib.suppress(OSError):  # one that left the line
+                if os.stat(path).st_mtime_ns > os.stat(self.path).st_mtime_ns:
+                    marks = os.path.basename(path).split("-")
+                    why = next((mark for mark in ("back", *self.LEADS) if mark in marks), None)
+                    if why:
+                        found[why] = found.get(why, 0) + 1
+        return [f"{why}={count}" for why, count in sorted(found.items())]
+
     def wait(self, told):
-        """Waits to be the first in line, telling `told` how many are ahead."""
+        """Waits to be the first in line, telling `told` who is ahead."""
         while ahead := self.ahead():
-            told(len(ahead))
+            told(ahead)
             with contextlib.suppress(FileNotFoundError), open(ahead[-1][1]) as earlier:
                 fcntl.flock(earlier, fcntl.LOCK_SH)
 
@@ -1555,7 +1639,8 @@ def trim(slot, budget, pressed):
     the incremental sessions of the crates its builds compiled most recently
     until they fill `budget` bytes, or a quarter of it when `pressed`, and
     moves out the rest, and every few hours, or at once when `pressed`,
-    compiled units no build has looked at for days.
+    compiled units no build has looked at for days, or that builds used
+    longest ago beyond WORKSPACE_BUDGET.
     Returns the bytes moved out. A crate whose session a rustc holds stays,
     whatever started it."""
     if pressed:
@@ -1661,7 +1746,7 @@ def trim(slot, budget, pressed):
     if due and not os.statvfs(slot).f_flag & os.ST_NOATIME:
         try:
             moved += sweep_dependencies(slot, time.time() - DEPENDENCY_IDLE,
-                                        time.time() - WORKSPACE_IDLE)
+                                        time.time() - WORKSPACE_IDLE, WORKSPACE_BUDGET)
             open(swept, "a").close()
             os.utime(swept)
         except OSError:
@@ -1686,11 +1771,13 @@ def record_unreadable(slot, profiles):
         pass
 
 
-def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
+def sweep_dependencies(slot, cutoff, workspace_cutoff=0, workspace_budget=None):
     """Moves out of each profile of the slot's target the compiled units
     that no build has used since `cutoff`, or since `workspace_cutoff` for a
-    workspace member's, and returns the bytes moved. Cargo builds again
-    whatever a build needs of what goes; see layout.dated_outputs.
+    workspace member's, and returns the bytes moved. Of the members' units
+    left, those used last stay until they fill `workspace_budget` bytes over
+    all profiles, the one that crosses it included, and the rest go. Cargo
+    builds again whatever a build needs of what goes; see layout.dated_outputs.
 
     So does a scratch directory a killed rustc left in deps/, which would
     otherwise hide the whole profile from this sweep, and an example's output
@@ -1700,21 +1787,33 @@ def sweep_dependencies(slot, cutoff, workspace_cutoff=0):
     the slot's UNREADABLE_PROFILES, which the guard's trim reports.
     """
     moved = 0
+    def move_out(output):
+        nonlocal moved
+        for index, (path, held) in enumerate(zip(output.parts, output.sizes)):
+            try:
+                evict(slot, path)
+            except OSError:
+                if index == 0:
+                    break
+                continue
+            moved += held
+    members = []
     build = Path(slot).resolve() / "src/target"
     profiles, unreadable = layout.CargoDirectories(build, build).debris_profiles()
     record_unreadable(slot, unreadable)
     for profile in profiles:
         for output in layout.dated_outputs(profile):
-            if not output.unused_since(cutoff, workspace_cutoff):
-                continue
-            for index, (path, held) in enumerate(zip(output.parts, output.sizes)):
-                try:
-                    evict(slot, path)
-                except OSError:
-                    if index == 0:
-                        break
-                    continue
-                moved += held
+            if output.unused_since(cutoff, workspace_cutoff):
+                move_out(output)
+            elif workspace_budget is not None and output.workspace_member():
+                members.append(output)
+    kept = 0
+    for output in sorted(members, key=lambda output: output.used, reverse=True):
+        if kept < workspace_budget:
+            kept += sum(output.sizes)
+            layout.date_next_use(output.unit)
+        else:
+            move_out(output)
     return moved
 
 
@@ -2131,6 +2230,14 @@ def median(values):
     return values[len(values) // 2] if values else None
 
 
+def quick(holds, kind):
+    """Whether a build of `kind` is expected to hold its slot only briefly."""
+    if kind == CHECKS:
+        return True
+    alike = [held for held, _, other in holds if other == kind]
+    return len(alike) >= QUICK_NEEDED and median(alike) < QUICK
+
+
 def worth_waiting(holds, kind):
     """How much longer a lease of `kind` that moved to another checkout's
     slot took than one that stayed in its own, by those of its kind when
@@ -2378,20 +2485,25 @@ if command == "lease":
     leases = []
     waiting_for = None
     # Whose place in line this is; empty for one that must not keep any.
-    # A merge train's build goes ahead of those that came shortly before it.
-    # One marked as able to wait goes after those that come shortly after it.
-    train = sys.argv[14:15] == ["train"]
-    yields = sys.argv[14:15] == ["yields"]
-    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", TRAIN_LEAD if train else 0, yields)
+    # A merge train's build goes ahead of those that came shortly before it,
+    # and so does a quick one. One marked as able to wait goes after those that
+    # come shortly after it.
+    standing = sys.argv[14] if len(sys.argv) > 14 else ""
+    if not standing and quick(recent_holds(base), kind):
+        standing = "quick"
+    yields = standing == "yields"
+    place = Place(base, sys.argv[12] if len(sys.argv) > 12 else "", standing)
     # How long it may have the slot, however its caller does.
     limit = float(sys.argv[13]) if len(sys.argv) > 13 else None
     # Whose slot its caller lost, as since when that build was in line.
     lost = int(sys.argv[16]) if len(sys.argv) > 16 and sys.argv[16] else None
-    # Whether the caller said that it needs the lease no more.
-    done = False
+    # Whether the caller said that it needs the lease no more, and that its
+    # build failed.
+    done = failed = False
     def heard(signs):
-        global done
-        done = done or LEASE_DONE in signs
+        global done, failed
+        failed = failed or LEASE_FAILED in signs
+        done = done or failed or LEASE_DONE in signs
         place.heard()
     proof_gate = threading.Lock()
     lease_proof = None
@@ -2400,6 +2512,18 @@ if command == "lease":
     granted_ns = None
     generation = None
     phase_log = None
+    def did_not_compile():
+        """Whether the last Cargo command of this lease that failed did so for
+        the code, or its lane for a warning, and no test or program ran."""
+        try:
+            events = [json.loads(line) for line in phase_log.read_bytes().splitlines()]
+        except (AttributeError, OSError, ValueError):
+            return False
+        # Documentation tests are built and run in one, which is `combined_ms`.
+        if any(event[0] in ("run_started_ns", "combined_ms") for event in events):
+            return False
+        ended = [event[1] for event in events if event[0] == "status"][-1:]
+        return ended == [CARGO_FAILED] or ended == [0] and kind == CHECKS
     def release(status=0):
         # Revoke new admission before waiting for already-admitted work.
         # Keep proof_gate through exit so startup cannot publish afterwards.
@@ -2409,7 +2533,10 @@ if command == "lease":
         if leases:
             # At once, though the slot is free only once the command ended.
             try:
-                if done or status:
+                if failed and not status and did_not_compile():
+                    if place.fail():
+                        say("kept", FAILURES_FORGIVEN - place.failures)
+                elif done or status:
                     place.step_out()
                 else:
                     place.leave()
@@ -2480,8 +2607,11 @@ if command == "lease":
         global announced, line_told
         with telling:
             if not announced:
-                say("wait line", ahead)
-                announced, line_told = True, ahead
+                line_told = line(ahead)
+                say(*line_told)
+                announced = True
+    def line(ahead):
+        return "wait line", len(ahead), *place.passed_by(ahead)
     def keep_told():
         """Says how many are ahead as that changes, which a build far back,
         waiting for the one just before it, doesn't otherwise look at."""
@@ -2491,10 +2621,10 @@ if command == "lease":
                 # A wait outside the line has a reason of its own.
                 if leased_slot.is_set() or place.file is None:
                     continue
-                ahead = len(place.ahead())
-                if ahead != line_told:
-                    say("wait line", ahead)
-                    line_told = ahead
+                now = line(place.ahead())
+                if now != line_told:
+                    say(*now)
+                    line_told = now
     threading.Thread(target=keep_told, daemon=True).start()
     def join_queue(back=False):
         global announced
@@ -2720,7 +2850,8 @@ if command == "lease":
                  "previous": previous, "key": key, "waited": round(own_waited or 0, 1),
                  "distance": near, "queue_ms": granted["queue_ms"],
                  "kind": kind, "warm_route": warm_route,
-                 "returned": place.returned, "train": train, "yields": yields})
+                 "returned": place.returned, "train": standing == "train", "quick": standing == "quick",
+                 "yields": yields})
     # What this build is, at once, so that a request for the same build
     # waits for it rather than build it again elsewhere.
     with open(os.path.join(slot, "claim.new"), "w") as file:
@@ -3501,7 +3632,7 @@ class Offload:
         # after a lost connection gets its place again.
         self.since = None
         # Whether the build ended because its connection was lost.
-        self.lost = False
+        self.lost = self.failed = False
         # Whether any of the command's own output went to the caller.
         self.passed_on = False
         self.held_operation = None
@@ -3752,7 +3883,7 @@ class Offload:
         """Builds in a slot of its own, and tells in `lost` whether its
         connection was lost."""
         self.command = self.slot_generation = None
-        self.lost = False
+        self.lost = self.failed = False
         self.share_connection()
         try:
             status, slot = self.lease_slot(base, top)
@@ -3761,6 +3892,7 @@ class Offload:
             trace("leased a slot")
             try:
                 status = self.build(slot, top, workspace, cwd, metadata)
+                self.failed = status == CARGO_FAILED
                 if status == 255:
                     # ssh's status for a lost connection and for a command a
                     # signal killed there, such as for its memory. Only the
@@ -3790,12 +3922,13 @@ class Offload:
 
     def finish_lease(self):
         """Tells the build host that the build needs its place in line no
-        more. After a lost connection this doesn't arrive, and the place is
-        kept."""
+        more, or that it failed, and the host keeps the place if no test ran.
+        After a lost connection this doesn't arrive, and the place is kept."""
         if self.lease is not None:
             # Not through the file, which `show_signs` may be writing to.
             with contextlib.suppress(OSError, ValueError):
-                os.write(self.lease.stdin.fileno(), LEASE_DONE)
+                os.write(self.lease.stdin.fileno(),
+                         LEASE_FAILED if self.failed and not self.cancelled else LEASE_DONE)
 
     def end_lease(self):
         if not self.lost:
@@ -3805,6 +3938,18 @@ class Offload:
             self.lease.wait(timeout=10)
         except subprocess.TimeoutExpired:
             self.stop(self.lease)
+        if self.failed:
+            self.tell_kept()
+
+    def tell_kept(self):
+        """Says that the place in line of this failed build is kept, if so."""
+        with contextlib.suppress(TimeoutError):
+            while (line := self.lease_lines.next(1)) is not None:
+                if line.startswith("kept "):
+                    more = int(line.split()[1])
+                    say(f"this failed before any test ran, so this checkout's next build within "
+                        f"{format_duration(PLACE_KEPT)} takes its place in line on {self.host}"
+                        + ("" if more else "; if that one fails too, its place is given up"))
 
     def stop(self, child):
         # The supervisor drains its entire tree on TERM before it exits.
@@ -3836,6 +3981,14 @@ class Offload:
             if os.fstat(descriptor).st_uid != os.getuid():
                 return None
             fcntl.flock(descriptor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            if (held.get("host"), held.get("base")) == (self.host, base):
+                # It lost its connection, which the build host may not have
+                # noticed yet. Its place in line is this build's.
+                # Another at the same time gets one of its own, as does any
+                # that can't leave a mark here, whose directory may be full.
+                with contextlib.suppress(OSError):
+                    open(held["lock"] + ".reclaimed", "x").close()
+                    self.since = held.get("since")
             return None
         except BlockingIOError:
             pass
@@ -4030,7 +4183,7 @@ class Offload:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
         threading.Thread(target=self.show_signs, args=(lease,), daemon=True).start()
-        lines = Lines(lease.stdout)
+        lines = self.lease_lines = Lines(lease.stdout)
 
         def next_line(limit):
             # The gate's admission budget covers the wait for a slot on the
@@ -4061,7 +4214,8 @@ class Offload:
                     told.add("line")
                     say(f"still waiting for a build slot on {self.host} after "
                         f"{format_duration(time.monotonic() - waiting_since)}, "
-                        + (f"behind {ahead} other build{'s' if ahead != 1 else ''}" if ahead else "next in line"))
+                        + (f"behind {ahead} other build{'s' if ahead != 1 else ''}" if ahead else "next in line")
+                        + went_ahead(words[3:]))
                 elif reason not in told:
                     told.add(reason)
                     if reason == "trim":
@@ -4076,11 +4230,12 @@ class Offload:
                         told.add("slot")
                         say(f"waiting for a build slot on {self.host}, behind {ahead} other "
                             f"build{'s' if ahead != 1 else ''}"
-                            + (f"; if this is stopped, this checkout's next build within "
+                            + (f"; if this is stopped or doesn't compile, this checkout's next build within "
                                f"{format_duration(PLACE_KEPT)} takes its place in line"
                                if self.place(top) else "")
                             + (f"; as CAGENTS_BUILD_IDLE={self.environment['CAGENTS_BUILD_IDLE']} asks, builds without it that come in the "
-                               f"{GIVES_WAY // 3600} hours after it go first"
+                               f"{GIVES_WAY // 3600} hours after it go first, and quick ones in the "
+                               f"{(GIVES_WAY + QUICK_LEAD) // 3600} hours"
                                if self.standing(top) == "yields" else ""))
                     else:
                         say(f"waiting for a build slot on {self.host}")
@@ -4824,9 +4979,10 @@ class Hold(Offload):
     its own memory shares there. The slot stays leased until the command
     ends, so hold only for what builds or runs tests there."""
 
-    def __init__(self, host, command, environment, loopback=False):
+    def __init__(self, host, command, environment, loopback=False, checks=False):
         super().__init__(host, None, environment, loopback)
         self.program = command
+        self.checks = checks
 
     def build_identity(self, directory):
         return ""
@@ -4840,7 +4996,9 @@ class Hold(Offload):
 
     def lease_kind(self):
         # By what it runs: the script an interpreter runs, such as
-        # test-lib, or else the program.
+        # test-lib, or else the program. A lane's checks say what they are.
+        if self.checks:
+            return CHECKS
         program = next((word for word in self.program[1:]
                         if not word.startswith("-") and os.path.isfile(word)), self.program[0])
         return "hold:" + os.path.basename(program)
@@ -4901,8 +5059,12 @@ class Hold(Offload):
                 environment[HELD] = json.dumps({"host": self.host, "base": base, "top": top,
                                                 "slot": slot, "marker": self.marker,
                                                 "generation": self.slot_generation,
+                                                "since": self.since,
                                                 "lock": lock, "control": self.control})
-                return self.execute(environment)
+                status = self.execute(environment)
+                # A script may pass Cargo's failure on as its own.
+                self.failed = status in (LANE_WARNED, CARGO_FAILED)
+                return status
             finally:
                 self.end_lease()
                 shutil.rmtree(directory, ignore_errors=True)
@@ -4938,6 +5100,17 @@ def positive(environment, name, default, least=1):
         say(f"{name} must be a {'positive' if least else 'nonnegative'} integer")
         sys.exit(2)
     return int(value)
+
+
+def went_ahead(passed):
+    """Why some of the builds ahead in line are, that came after this one, by
+    the NAME=COUNT words of the build host."""
+    counts = dict(word.split("=") for word in passed)
+    reasons = [text.format(counts[name]) for name, text in (
+        ("quick", f"{{}} quick, which usually take a few minutes"),
+        ("back", "{} back in the place it had"),
+        ("train", "{} testing several pull requests at once")) if name in counts]
+    return f"; went ahead of this one: {', '.join(reasons)}" if reasons else ""
 
 
 def format_duration(seconds):
@@ -5072,12 +5245,14 @@ def main(arguments):
     if here:
         return FALL_BACK
     if arguments[:1] == ["--hold"]:
-        if len(arguments) < 2:
+        checks = arguments[1:2] == ["--checks"]
+        held = arguments[2 if checks else 1:]
+        if not held:
             say("missing command for --hold")
             return 2
         if not supervised and __name__ == "__main__":
             supervise_client(arguments, host, loopback)
-        return Hold(host, arguments[1:], environment, loopback).run()
+        return Hold(host, held, environment, loopback, checks).run()
     try:
         plan = parse(arguments)
     except Refusal as refusal:

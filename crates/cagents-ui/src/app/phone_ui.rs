@@ -1291,7 +1291,7 @@ impl Cagents {
                     Ok(message) => design::caption(message.as_str())
                         .class(cosmic::theme::Text::Custom(design::success_text)),
                     Err(message) => design::caption(message.as_str())
-                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                        .class(cosmic::theme::Text::Custom(design::destructive_text)),
                 })
                 .into(),
             );
@@ -1310,7 +1310,7 @@ impl Cagents {
                 if paired {
                     rows.push(design::horizontal_rule());
                     rows.push(
-                        crate::ui_controls::list_row(Some(Icon::Plus), "Pair another phone…")
+                        crate::ui_controls::list_row(Some(Icon::Plus), "Pair another phone")
                             .dense()
                             .id(pair_id())
                             .on_press_maybe(enabled.then_some(Message::Phone(Action::Pair)))
@@ -1328,16 +1328,30 @@ impl Cagents {
                     );
                 }
                 if let Some(blocker) = blocker.clone() {
-                    // Still checking is no problem yet.
-                    let caption = design::caption(blocker);
-                    rows.push(
-                        inset(if status.network.is_some() {
-                            caption.class(cosmic::theme::Text::Custom(design::warning_text))
+                    // Don't repeat an authorized_keys error that phones_section
+                    // already displayed above.
+                    let duplicated = status
+                        .phones
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| error == &blocker);
+                    if !duplicated {
+                        // Unconfigured local SSH/network prerequisites and
+                        // probing read as calm setup guidance rather than
+                        // alarm yellow; actual write/permission failures use
+                        // error tone only when nothing above already reported
+                        // them.
+                        let caption = if pairing_blocker_is_setup(status)
+                            || (status.unwritable.is_none() && status.devices.unreadable.is_some())
+                        {
+                            muted(blocker)
                         } else {
-                            caption
-                        })
-                        .into(),
-                    );
+                            design::caption(blocker)
+                                .class(cosmic::theme::Text::Custom(design::destructive_text))
+                                .into()
+                        };
+                        rows.push(inset(caption).into());
+                    }
                 }
             }
         }
@@ -1345,13 +1359,7 @@ impl Cagents {
         if blocker.is_none()
             && let Some(caution) = pairing_caution(status, progress)
         {
-            rows.push(
-                inset(
-                    design::caption(caution)
-                        .class(cosmic::theme::Text::Custom(design::warning_text)),
-                )
-                .into(),
-            );
+            rows.push(inset(muted(caution)).into());
         }
         if let Some(network) = &status.network {
             // Details are for when something is wrong, or for whoever asks.
@@ -1473,7 +1481,7 @@ impl Cagents {
                 if let Some(error) = &devices.unreadable {
                     asks.push(
                         design::caption(format!("{CANNOT_PAIR} {error}"))
-                            .class(cosmic::theme::Text::Custom(design::warning_text))
+                            .class(cosmic::theme::Text::Custom(design::destructive_text))
                             .into(),
                     );
                 } else if !offered.is_empty() {
@@ -1765,7 +1773,7 @@ fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<
     let unreadable = status.devices.unreadable.iter().map(|error| {
         Element::from(inset(
             design::caption(error.as_str())
-                .class(cosmic::theme::Text::Custom(design::warning_text)),
+                .class(cosmic::theme::Text::Custom(design::destructive_text)),
         ))
     });
     // One being let in on now has a row that says so.
@@ -1838,9 +1846,15 @@ fn still_allowed<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element<
         }))
         .into();
         let mut said = vec![
-            design::body(title)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into(),
+            // One the person removed may still get in, and one allowed less
+            // asks what to do. The rest waits for the device alone.
+            if left.what == Unsettled::Removal || less.is_some() {
+                design::body(title)
+                    .class(cosmic::theme::Text::Custom(design::warning_text))
+                    .into()
+            } else {
+                design::body(title).into()
+            },
             muted(caption),
         ];
         let mut beside: Option<Element<'_, Message>> = None;
@@ -1887,6 +1901,18 @@ fn answers<'a>(
     )
     .align_right(Length::Fill)
     .into()
+}
+
+/// Whether [`pairing_blocker`] describes a calm setup prerequisite (probing,
+/// local SSH not turned on yet, missing host key, or no reachable network)
+/// rather than a file or permission failure.
+fn pairing_blocker_is_setup(status: &host::Status) -> bool {
+    match &status.network {
+        None => true,
+        Some(network) => {
+            !network.listening || network.host_key.is_none() || network.hosts().is_empty()
+        }
+    }
 }
 
 /// Why a phone can't pair now, if it can't.
@@ -1973,9 +1999,8 @@ fn muted<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a, Mes
 /// beside "Connection details".
 fn reach(network: &host::Network) -> Element<'static, Message> {
     if unreachable(network) {
-        return design::caption("Unreachable")
-            .class(cosmic::theme::Text::Custom(design::warning_text))
-            .into();
+        // What to do about it is said above.
+        return muted("Unreachable");
     }
     let tailscale = network.hosts().len() > network.lan.len();
     muted(match (tailscale, network.lan.is_empty()) {
@@ -2025,7 +2050,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
             rows.push(
                 inset(
                     design::caption(error.as_str())
-                        .class(cosmic::theme::Text::Custom(design::warning_text)),
+                        .class(cosmic::theme::Text::Custom(design::destructive_text)),
                 )
                 .into(),
             );
@@ -2058,7 +2083,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
         rows.push(
             inset(
                 design::caption(format!("Couldn't check what your phones may do. {error}"))
-                    .class(cosmic::theme::Text::Custom(design::warning_text)),
+                    .class(cosmic::theme::Text::Custom(design::destructive_text)),
             )
             .into(),
         );
@@ -2146,16 +2171,12 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
                 .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             // Set up by hand, or by something else, and not by the person here.
-            None if known && allowed.is_none() => {
-                design::caption("Not allowed yet, so it can't connect")
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
-            }
+            None if known && allowed.is_none() => muted("Not allowed yet, so it can't connect"),
             None if lacks => muted(cannot(allowed.as_ref())),
             None => short_fingerprint(fingerprint.clone()),
         };
         let allow = (lacks && phone.missing_executable.is_none()).then(|| {
-            crate::ui_controls::button::secondary("Allow…")
+            crate::ui_controls::button::secondary("Allow")
                 .compact()
                 .id(allow_id(&fingerprint))
                 .on_press_maybe(
@@ -2199,7 +2220,7 @@ fn phones_section<'a>(state: &'a State, status: &'a host::Status) -> Vec<Element
         if !offers.is_empty() {
             let devices = names(offers.iter().map(|offer| offer.device.name.as_str()));
             rows.push(
-                crate::ui_controls::list_row(Some(Icon::Plus), format!("Also reach {devices}…"))
+                crate::ui_controls::list_row(Some(Icon::Plus), format!("Also reach {devices}"))
                     .name(format!("Also let {} reach {devices}", phone.name))
                     .dense()
                     .id(reach_id(&fingerprint))
@@ -2306,27 +2327,14 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
                         if !network.maybe_blocked.contains(address) {
                             return value(address.clone());
                         }
-                        let note = format!("{address} · firewall may block SSH");
-                        // Only a note while another way in works.
-                        if network.may_be_blocked() {
-                            design::caption(note)
-                                .class(cosmic::theme::Text::Custom(design::warning_text))
-                                .into()
-                        } else {
-                            muted(note)
-                        }
+                        muted(format!("{address} · firewall may block SSH"))
                     })
-                    .chain(network.blocked.iter().map(|address| {
-                        let note = format!("{address} · firewall blocks SSH");
-                        // Only a note while another way in works.
-                        if network.hosts().is_empty() {
-                            design::caption(note)
-                                .class(cosmic::theme::Text::Custom(design::warning_text))
-                                .into()
-                        } else {
-                            muted(note)
-                        }
-                    }))
+                    .chain(
+                        network
+                            .blocked
+                            .iter()
+                            .map(|address| muted(format!("{address} · firewall blocks SSH"))),
+                    )
                     .collect(),
             )
         },
@@ -2336,9 +2344,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
         if network.listening {
             value(format!("{} · port {}", network.user, network.port))
         } else {
-            design::caption(format!("Not running on port {}", network.port))
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into()
+            muted(format!("Not running on port {}", network.port))
         },
     ));
     if let Some(host_key) = &network.host_key {
@@ -2358,12 +2364,7 @@ fn connect_section(network: &host::Network) -> Element<'_, Message> {
             .into(),
         ));
     } else {
-        rows.push(fact(
-            "Host key",
-            design::caption("Couldn't read")
-                .class(cosmic::theme::Text::Custom(design::warning_text))
-                .into(),
-        ));
+        rows.push(fact("Host key", muted("Couldn't read")));
     }
     if !matches!(network.tailscale, host::Tailscale::Connected { .. }) && !network.lan.is_empty() {
         rows.push(muted(
@@ -3616,5 +3617,64 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    #[test]
+    fn unconfigured_local_ssh_is_classified_as_setup_guidance() {
+        let mut stopped = network();
+        stopped.listening = false;
+        let setup_status = host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: None,
+            connections: Vec::new(),
+            network: Some(stopped),
+            devices: devices::Devices::default(),
+        };
+        assert!(pairing_blocker_is_setup(&setup_status));
+        assert!(pairing_blocker(&setup_status).is_some());
+
+        let unwritable_status = host::Status {
+            phones: Ok(Vec::new()),
+            unknown: None,
+            unwritable: Some("Permission denied".into()),
+            connections: Vec::new(),
+            network: Some(network()),
+            devices: devices::Devices::default(),
+        };
+        assert!(!pairing_blocker_is_setup(&unwritable_status));
+
+        // When authorized_keys fails to read, phones and unwritable carry the
+        // same error string; phone_popover must not render it twice.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        app.phone_ui.status = Some(host::Status {
+            phones: Err("Permission denied".into()),
+            unknown: None,
+            unwritable: Some("Permission denied".into()),
+            connections: Vec::new(),
+            network: Some(network()),
+            devices: devices::Devices::default(),
+        });
+        let popover = app.phone_popover();
+        let mut element = popover;
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut tree = iced::advanced::widget::Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &iced::advanced::layout::Limits::new(iced::Size::ZERO, iced::Size::new(360.0, 800.0)),
+        );
+        let nodes = element.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::advanced::mouse::Cursor::Unavailable,
+        );
+        let matches = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .filter(|entry| entry.node().label() == Some("Permission denied"))
+            .count();
+        assert_eq!(matches, 1, "identical read/write error must appear once");
     }
 }

@@ -224,7 +224,7 @@ impl Cagents {
             && self.chat_runtime_mut(target).is_some()
             && self.checkpoint_card_recovered_prompts(target.card)
         {
-            Task::batch([task, self.save_snapshot_soon()])
+            Task::batch([task, self.save_durable_snapshot_soon()])
         } else {
             task
         };
@@ -233,14 +233,14 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.quick_chat.card(target.card).is_some() {
+                let save = if self.is_boxed_draft(target.card) {
                     self.save_unsent_text_soon()
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
                 {
-                    self.save_navigation_soon()
+                    self.save_durable_navigation_soon()
                 } else {
-                    self.save_snapshot_soon()
+                    self.save_durable_snapshot_soon()
                 };
                 Task::batch([task, save])
             }
@@ -814,7 +814,7 @@ impl Cagents {
                 }
             }
             // Only a redraw, which every update brings.
-            Action::MathRendered | Action::EditPreviewsRead => {}
+            Action::EditPreviewsRead => {}
             Action::FlowAvailable => {
                 let targets: Vec<_> = self
                     .cards
@@ -1593,14 +1593,19 @@ impl Cagents {
                 });
             }
             Action::Reconnect(target)
-                if self
-                    .chat_runtime(target)
-                    .and_then(|runtime| runtime.start_blocked)
-                    .is_some_and(blocked_recovery::Reopen::reopens_on_send) =>
+                if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.start_blocked.is_some_and(|reopen| {
+                        reopen.reopens_on_send_from(
+                            runtime.files_elsewhere.is_some()
+                                || crate::device::selected().is_some(),
+                        )
+                    })
+                }) =>
             {
                 return self.reopen_stopped(target.card);
             }
             Action::Reconnect(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)
@@ -1671,6 +1676,7 @@ impl Cagents {
                 return self.start_chat(target.card, session, intent, None, false);
             }
             Action::ResumeSaved(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)
@@ -1985,7 +1991,7 @@ impl Cagents {
                     // says it is leaving, and it lands in the composer.
                     if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
-                            composer_note::Cause::Recalling,
+                            composer_note::Cause::Returning,
                             "That message is already on its way back to the composer.",
                         );
                     } else if runtime.awaits_recall() {
@@ -2440,6 +2446,9 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
+                if runtime.reads_saved_view_again() {
+                    return Task::none();
+                }
                 if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
                     return Task::none();
                 }
@@ -2938,6 +2947,11 @@ impl Cagents {
                     return view::reveal_composer_row(target, row, after_divider);
                 }
             }
+            Action::ComposerActionsPoint(target, control) => {
+                if let Some(runtime) = self.chat_runtime_mut(target) {
+                    runtime.composer_marked = Some(control);
+                }
+            }
             Action::ComposerActionsSubmit(target) => {
                 let (transitioning, waiting) = self.composer_menu_waits(target.card);
                 let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) else {
@@ -3390,6 +3404,7 @@ impl Cagents {
                             for refusal in [
                                 chat::failure::HISTORY_NOT_KEPT,
                                 chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                                chat::failure::HISTORY_NOT_SAVED,
                             ] {
                                 runtime.withdraw_attempt(refusal);
                             }
@@ -3825,9 +3840,9 @@ impl Cagents {
                     runtime.toggle_fold(&key);
                 }
             }
-            Action::TogglePlan(target) => {
+            Action::PlanFinished(target, shown) => {
                 if let Some(runtime) = self.chat_runtime_mut(target) {
-                    runtime.plan_collapsed = !runtime.plan_collapsed;
+                    runtime.plan_finished_shown = shown;
                 }
             }
             Action::ToggleFailure(target, key) => {
@@ -4876,7 +4891,7 @@ impl Cagents {
                         self.remember_chat_model(provider, Some(model), reasoning)
                     });
                     self.replace_chat_conversation(target.card, session);
-                    return Task::batch([self.save_snapshot_soon(), remember, refocus]);
+                    return Task::batch([self.save_durable_snapshot_soon(), remember, refocus]);
                 }
                 let command = Command::SetModel { model, reasoning };
                 if let Some(refusal) = self.chat_choice_refusal(target, &command) {

@@ -1494,24 +1494,16 @@ fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
         "ALL_PROXY",
         "NO_PROXY",
     ];
-    let prefixes: &[&str] = match provider {
+    let extra_prefixes: &[&str] = match provider {
         Provider::Omp => PREFIXES,
-        Provider::Claude => &[
-            "ANTHROPIC",
-            "CLAUDE",
-            "AWS_",
-            "GOOGLE_",
-            "GCLOUD",
-            "VERTEX",
-            "BEDROCK",
-            "FOUNDRY",
-            "AZURE",
-        ],
-        Provider::Codex => &["CODEX", "OPENAI"],
-        Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
-        Provider::Muse => &["MUSE"],
+        Provider::Claude => &["VERTEX", "BEDROCK"],
+        _ => &[],
     };
-    if prefixes.iter().any(|prefix| starts_with(prefix))
+    if provider
+        .preserved_env_prefixes()
+        .iter()
+        .chain(extra_prefixes)
+        .any(|prefix| starts_with(prefix))
         || documented_claude_setting(provider, name)
     {
         return true;
@@ -1627,7 +1619,7 @@ pub fn fresh_environment_key(
     // a saved value would outlive its socket and keep a terminal from
     // following the user manager.
     !persistable
-        || (!crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+        || (!crate::instance::is_session_runtime_variable(name)
             && persistable_environment_entry(name, value))
 }
 
@@ -1747,36 +1739,22 @@ fn return_environment_key(provider: Provider, name: &str) -> bool {
     {
         return true;
     }
-    let prefixes: &[&str] = match provider {
-        Provider::Claude => &[
-            "ANTHROPIC",
-            "CLAUDE",
-            "AWS_",
-            "GOOGLE_",
-            "GCLOUD",
-            "FOUNDRY",
-            "AZURE",
-        ],
-        Provider::Codex => &["CODEX", "OPENAI"],
-        Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
-        Provider::Muse => &["MUSE"],
-        Provider::Omp => {
-            return (provider_setting_environment_key(provider, name)
-                && !native_runtime_environment_key(name))
-                || matches!(
-                    name,
-                    "OMP_PROFILE"
-                        | "PI_PROFILE"
-                        | "PI_CONFIG_DIR"
-                        | "PI_CODING_AGENT_DIR"
-                        | "XDG_CONFIG_HOME"
-                        | "XDG_DATA_HOME"
-                        | "XDG_STATE_HOME"
-                        | "XDG_CACHE_HOME"
-                );
-        }
-    };
-    prefixes.iter().any(|prefix| {
+    if provider == Provider::Omp {
+        return (provider_setting_environment_key(provider, name)
+            && !native_runtime_environment_key(name))
+            || matches!(
+                name,
+                "OMP_PROFILE"
+                    | "PI_PROFILE"
+                    | "PI_CONFIG_DIR"
+                    | "PI_CODING_AGENT_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CACHE_HOME"
+            );
+    }
+    provider.preserved_env_prefixes().iter().any(|prefix| {
         name.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })

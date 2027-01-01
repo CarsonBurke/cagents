@@ -2,7 +2,8 @@
 //! open project, as an ordinary automation the person turns on, edits or
 //! removes like their own. One removed is never added back unasked; the
 //! person adds it again from the list. One never edited follows the newer
-//! defaults a later release brings; one edited keeps its edits.
+//! defaults a later release brings; one edited keeps its edits. One that is no
+//! longer offered is removed once, unless the person made something of it.
 //!
 //! The Permission reviewer was its own feature before it was a built-in: what
 //! it kept in its own file is carried over once, when its built-in is added,
@@ -52,6 +53,22 @@ fn seed_from(host: &SharedHost, legacy: Option<&Path>) -> bool {
     if let Err(error) = ruled {
         done = false;
         tracing::warn!(%error, "the rules for answering prompts could not be added to the automations that had them");
+    }
+    for key in builtin::RETIRED {
+        let retired = agent_execution::registry(host).and_then(|registry| {
+            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.retire_builtin(key, service::now()?)
+        });
+        match retired {
+            Ok(None) => {}
+            Ok(Some(id)) => {
+                tracing::info!(automation = %id, builtin = key, "removed a built-in automation that is no longer offered and was never used");
+            }
+            Err(error) => {
+                done = false;
+                tracing::warn!(%error, builtin = key, "a built-in automation that is no longer offered could not be removed");
+            }
+        }
     }
     for key in builtin::KEYS {
         match seed_one(host, key, legacy) {

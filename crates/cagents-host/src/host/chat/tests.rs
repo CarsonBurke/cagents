@@ -3037,6 +3037,21 @@ fn open_long_saved(host: &SharedHost, session: Session) -> (Handle, chat::Snapsh
     (handle, opened)
 }
 
+/// Reading it again would not bring it back, which the window goes by.
+#[test]
+fn a_saved_conversation_that_is_gone_says_so() {
+    let (root, host, mut session) = long_saved_claude(None);
+    std::fs::remove_dir_all(root.path().join("claude-config")).unwrap();
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        session.launch.provider = provider;
+        let home = root.path().to_str().unwrap().to_owned();
+        let environment = &mut session.launch.recipe.environment;
+        environment.insert("HOME".into(), home);
+        let refused = super::capacity::open_saved_history(&host, 1, session.clone()).unwrap_err();
+        assert_eq!(refused.message, chat::failure::HISTORY_NOT_SAVED);
+    }
+}
+
 /// A saved Claude conversation too long to read at once opens on its newest
 /// messages, and paging back reads all of it.
 #[test]
@@ -6916,6 +6931,17 @@ fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_recei
 
     let fault = rusqlite::Connection::open(&db_path).unwrap();
     // Write-only SQLite failures must propagate without deadlocking or being swallowed.
+    fault
+        .execute_batch(
+            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
+             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
+        )
+        .unwrap();
+    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
+    assert!(error.contains("fixture commit storage failure"), "{error}");
+    fault
+        .execute_batch("DROP TRIGGER reject_retirement_commit;")
+        .unwrap();
     #[cfg(target_os = "linux")]
     {
         fault
@@ -6930,18 +6956,6 @@ fn reconcile_retired_actors_forgets_abandoned_pending_and_isolates_corrupt_recei
             .execute_batch("DROP TRIGGER reject_pending_forget;")
             .unwrap();
     }
-
-    fault
-        .execute_batch(
-            "CREATE TRIGGER reject_retirement_commit BEFORE INSERT ON native_actor_retirements
-             BEGIN SELECT RAISE(ABORT, 'fixture commit storage failure'); END;",
-        )
-        .unwrap();
-    let error = retained_actor::reconcile_retired_actors(&host).unwrap_err();
-    assert!(error.contains("fixture commit storage failure"), "{error}");
-    fault
-        .execute_batch("DROP TRIGGER reject_retirement_commit;")
-        .unwrap();
     drop(fault);
 
     retained_actor::reconcile_retired_actors(&host).unwrap();

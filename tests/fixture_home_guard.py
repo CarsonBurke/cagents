@@ -103,7 +103,7 @@ SCENES = (
     "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
-    "busy-workspace-scene.sh",
+    "busy-workspace-scene.sh", "editor-formulas-scene.sh",
     "storage-scene.sh",
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
@@ -112,7 +112,7 @@ SCENES = (
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
     "plan-card-scene.sh", "plan-reopen-scene.sh", "queued-for-agent-scene.sh",
-    "reasoning-row-scene.sh", "ended-chat-scene.sh", "reboot-scene.sh", "result-in-chat-scene.sh",
+    "reasoning-row-scene.sh", "ended-chat-scene.sh", "failed-turn-scene.sh", "reboot-scene.sh", "result-in-chat-scene.sh",
     "seed-refusal-scene.sh", "sidebar-rail-scene.sh", "spawn-label-attention-scene.sh",
     "spawn-placement-scene.sh", "stranded-agent-scene.sh", "streaming-chats-scene.sh",
     "transcript-rhythm-scene.sh",
@@ -651,6 +651,30 @@ class FixtureDevice(Home):
                               capture_output=True, text=True, timeout=30, check=True).stdout
         self.assertIn(f"to the device: {len(sent)} bytes", read)
         self.assertRegex(read, r" 2 x probe \(largest 20, 1 distinct\)")
+
+    def test_a_recorded_link_counts_the_words_that_opened_a_stream_once(self):
+        frame = lambda kind, stream, body: bytes([kind]) + struct.pack(">II", stream, len(body)) + body
+        ask = lambda request: b"\0\1" + bytes([request]) + b"\0\0\0\5probe" + b"body"
+        message = lambda body: struct.pack(">I", len(body)) + body
+        opening, rest = message(ask(1)), message(ask(2))
+        hello = frame(1, 0, b"cagents-multiplex\1")
+        asked = hello + frame(2, 1, opening)
+        taken = hello + frame(3, 1, struct.pack(">I", len(opening)))
+        links = {
+            "a device that takes the words": ((0, asked), (1, taken), (0, frame(5, 1, rest))),
+            "a window that goes on before it did": ((0, asked + frame(5, 1, rest)), (1, taken)),
+            "an older device, which is sent them again":
+                ((0, asked), (1, hello + frame(3, 1, b"")), (0, frame(5, 1, opening + rest))),
+        }
+        for name, pieces in links.items():
+            with self.subTest(name):
+                recording = self.base / "one-recording"
+                recording.write_bytes(b"".join(struct.pack(">dBI", when, direction, len(data)) + data
+                                               for when, (direction, data) in enumerate(pieces)))
+                read = subprocess.run([sys.executable, "-I", "-B", ROOT / "scripts/device-traffic", recording],
+                                      capture_output=True, text=True, timeout=30, check=True).stdout
+                self.assertRegex(read, r" 40 bytes +2 x probe \(largest 20, 1 distinct\)")
+                self.assertRegex(read, r" 9 bytes +1 x stream open ")
 
     @unittest.skipIf(sys.version_info < (3, 14), "zstd came with Python 3.14")
     def test_a_recorded_link_says_what_a_device_packed(self):

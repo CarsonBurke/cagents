@@ -316,14 +316,15 @@ impl DevicesRow {
     /// `host` is the device the bot is on, unless that is this computer.
     fn options(&self, host: Option<&str>) -> Vec<MultiOption<Place>> {
         let here = match host {
-            Some(host) => MultiOption::new(Place::Here, shown_line(host)).icon(Icon::Server),
-            None => MultiOption::new(Place::Here, "This computer").icon(Icon::Display),
+            Some(host) => MultiOption::new(Place::Here, shown_line(host)),
+            None => MultiOption::new(Place::Here, "This computer"),
         }
+        .icon(Icon::computer(host.is_none()))
         .fixed();
         let devices = self.devices.devices.iter().map(|device| {
             let place = Place::Device(device.device.clone());
-            let mut option =
-                MultiOption::new(place, shown_line(&device.device).into_owned()).icon(Icon::Server);
+            let mut option = MultiOption::new(place, shown_line(&device.device).into_owned())
+                .icon(Icon::computer(false));
             if self.chosen == Chosen::All && !self.covers(device) {
                 option = if self.answers(device) {
                     option.taken_in()

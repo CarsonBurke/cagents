@@ -119,6 +119,7 @@ pub enum SettingsField {
     ManagedWorktreeDirectory,
     NotifyMergedWorktrees,
     DeleteFinishedWorktrees,
+    DeleteFinishedWorktreesAfterHours,
     WorktreeSort,
     SidebarWorktrees,
     DefaultWorktreePane,
@@ -481,6 +482,7 @@ impl SettingsField {
             Self::InspectorWidth => "Width",
             Self::NotifyMergedWorktrees => "Tell me when a merged worktree still has my files",
             Self::DeleteFinishedWorktrees => "Delete finished worktrees",
+            Self::DeleteFinishedWorktreesAfterHours => "Wait before deleting",
             Self::RelaunchAgentsOnUpgrade => "Update even if an agent has to be reopened by hand",
             Self::ResumeSessionsAfterReboot => "Reopen chats and agents",
             Self::CreditCagentsInCommits => "Credit cagents in agents’ commits",
@@ -495,11 +497,7 @@ impl SettingsField {
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => {
                 "Closing a terminal that is running something"
             }
-            Self::Confirm(settings::Confirmation::DeleteChannel) => "Deleting a channel",
             Self::Confirm(settings::Confirmation::RemoveProject) => "Removing a project",
-            Self::Confirm(settings::Confirmation::DeleteSidebarSelection) => {
-                "Deleting several at once"
-            }
             Self::UseProvider(provider) => provider.label(),
             Self::Experiment(experiment) => experiment.title(),
             Self::FocusFollowsMouse => "Pointing at a pane selects it",
@@ -559,6 +557,7 @@ impl SettingsField {
             Self::WorkStaleAfterDays
             | Self::ManagedWorktreeDirectory
             | Self::DeleteFinishedWorktrees
+            | Self::DeleteFinishedWorktreesAfterHours
             | Self::WorktreeSort
             | Self::SidebarWorktrees
             | Self::DefaultWorktreePane
@@ -869,6 +868,7 @@ pub struct SettingsDraft {
     pub(crate) managed_worktree_directory: String,
     pub(crate) notify_merged_worktrees: bool,
     pub(crate) delete_finished_worktrees: bool,
+    pub(crate) delete_finished_worktrees_after_hours: u16,
     pub(crate) worktree_sort: String,
     pub(crate) sidebar_worktrees: settings::SidebarWorktrees,
     pub(crate) default_worktree_pane: settings::DefaultPane,
@@ -1048,6 +1048,7 @@ impl SettingsDraft {
             managed_worktree_directory: settings.managed_worktree_directory.clone(),
             notify_merged_worktrees: settings.notify_merged_worktrees,
             delete_finished_worktrees: settings.delete_finished_worktrees,
+            delete_finished_worktrees_after_hours: settings.delete_finished_worktrees_after_hours,
             worktree_sort: match settings.worktree_sort {
                 settings::WorktreeSort::Newest => "newest",
                 settings::WorktreeSort::Oldest => "oldest",
@@ -1144,6 +1145,11 @@ impl SettingsDraft {
             SettingsField::NotifyMergedWorktrees => self.notify_merged_worktrees = value == "true",
             SettingsField::DeleteFinishedWorktrees => {
                 self.delete_finished_worktrees = value == "true"
+            }
+            SettingsField::DeleteFinishedWorktreesAfterHours => {
+                if let Ok(hours) = value.trim().parse::<u16>() {
+                    self.delete_finished_worktrees_after_hours = hours;
+                }
             }
             SettingsField::WorktreeSort => self.worktree_sort = value,
             SettingsField::SidebarWorktrees => {
@@ -1748,6 +1754,11 @@ pub fn settings_update(
             .parse::<bool>()
             .map(|enabled| next.delete_finished_worktrees = enabled)
             .map_err(|_| "Choose whether finished worktrees are deleted.".to_owned()),
+        SettingsField::DeleteFinishedWorktreesAfterHours => value
+            .trim()
+            .parse::<u16>()
+            .map(|hours| next.delete_finished_worktrees_after_hours = hours)
+            .map_err(|_| format!("{} must be a number of hours.", field.label())),
         SettingsField::RelaunchAgentsOnUpgrade => value
             .parse::<bool>()
             .map(|enabled| next.relaunch_agents_on_upgrade = enabled)
@@ -2137,6 +2148,13 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
         ),
         SettingsField::WorkStaleAfterDays => {
             format!("{label} must be 1–{} days.", work::MAX_STALE_AFTER_DAYS)
+        }
+        SettingsField::DeleteFinishedWorktreesAfterHours => {
+            format!(
+                "{label} must be {}–{} hours.",
+                settings::MIN_DELETE_FINISHED_WORKTREES_AFTER_HOURS,
+                settings::MAX_DELETE_FINISHED_WORKTREES_AFTER_HOURS,
+            )
         }
         SettingsField::TerminalFontFamily
             if attempted.terminal_font_family.len() > settings::MAX_TERMINAL_FONT_FAMILY_BYTES =>

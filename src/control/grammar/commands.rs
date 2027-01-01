@@ -11,6 +11,7 @@ use uuid::Uuid;
 #[command(defer = true)]
 pub enum CommandCommand {
     /// List saved commands.
+    #[command(alias = "ls")]
     List {
         /// Continue after the last command ID in the previous page.
         #[arg(long)]
@@ -67,6 +68,7 @@ pub enum CommandCommand {
         request_id: Option<Uuid>,
     },
     /// Remove a command and retain its run history.
+    #[command(alias = "rm")]
     Remove {
         /// Saved command name or UUID.
         #[arg(value_name = "NAME_OR_UUID")]
@@ -144,6 +146,7 @@ pub enum CommandCommand {
         revision: u64,
     },
     /// Reject a pending proposal.
+    #[command(alias = "decline")]
     Reject {
         /// Pending proposal UUID from command proposals.
         id: Uuid,

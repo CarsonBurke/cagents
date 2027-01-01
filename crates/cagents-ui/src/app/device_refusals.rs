@@ -49,7 +49,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SelectChanges { key, .. }
         | A::ClearPickedChanges { key }
         | A::ChangePicked { key, .. }
-        | A::ChangePage { key, .. }
         | A::OpenCommit { key, .. }
         | A::CommitCommand { key, .. }
         | A::CloseCommit { key }
@@ -81,6 +80,9 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::ConfirmAbortOperation { key, .. }
         | A::StashesRead { key, .. }
         | A::Stash { key }
+        | A::ToggleStash { key, .. }
+        | A::StashFilesRead { key, .. }
+        | A::OpenStashFile { key, .. }
         | A::RestoreStash { key, .. }
         | A::RequestDropStash { key, .. }
         | A::ConfirmDropStash { key, .. }
@@ -121,7 +123,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         }
         // Keys move through the list or fold it; Enter activates the row,
         // which answers for itself.
-        A::NavigateRow { .. } => Reach::Window,
+        A::NavigateRow { .. } | A::FocusProjectGrip(_) => Reach::Window,
         // Closing a pane is the pane's own, as its toolbar's close is.
         A::DeleteRow(SelectionRow::Card(_)) => Reach::Window,
         A::DeleteRow(row) => Reach::Row(*row),
@@ -159,6 +161,8 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::RefreshProject { project_id, .. }
         | A::CreatePullRequest { project_id, .. } => Reach::Project(*project_id),
         A::RenameChannel(channel)
+        | A::NewChannelChat(channel)
+        | A::NewChannelTerminal(channel)
         | A::RetryChannelDeletion {
             channel_id: channel,
         }
@@ -290,13 +294,6 @@ impl Cagents {
     /// Whether `card`'s pane is on a device other than the primary.
     pub(super) fn card_elsewhere(&self, card: CardId) -> bool {
         self.card_elsewhere_device(card).is_some()
-    }
-
-    /// Whether pull request pane `card`'s main area says why it lists
-    /// nothing: only for another device's pane, which nothing else on screen
-    /// explains while its side panel is `collapsed`.
-    pub(super) fn review_explained_in_main_area(&self, card: CardId, collapsed: bool) -> bool {
-        collapsed && self.card_elsewhere(card)
     }
 
     /// The device other than the primary that `card`'s pane is on.
@@ -1094,45 +1091,6 @@ mod tests {
         assert_eq!(
             shown(&app).1.as_deref(),
             Some("https://github.com/acme/widgets/pull/7")
-        );
-
-        // The main area repeats the reason only while the side panel that
-        // gives it is folded away.
-        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
-            panic!("the pane is attached");
-        };
-        let (prompt, link) = super::super::review_placeholder(&pane.review, true);
-        assert_eq!(Some(prompt), reason.as_deref());
-        assert_eq!(
-            link.map(url::Url::as_str),
-            Some("https://github.com/acme/widgets/pull/7")
-        );
-        assert_eq!(
-            super::super::review_placeholder(&pane.review, false),
-            ("Select a pull request", None)
-        );
-
-        // Only another device's pane explains itself there, and only while
-        // folded; a pane here keeps its ordinary prompt.
-        assert!(app.review_explained_in_main_area(card, true));
-        assert!(!app.review_explained_in_main_area(card, false));
-        let (here, task) = app.add_repository_card(
-            ProjectId::new(),
-            "/other/.git".into(),
-            "/other".into(),
-            None,
-        );
-        drop(task);
-        assert!(!app.card_elsewhere(here));
-        assert!(!app.review_explained_in_main_area(here, true));
-
-        // A pane whose source is still being found states no reason, so
-        // it keeps the ordinary prompt even while folded.
-        let (api, git) = cagents_source_control::window_review(std::path::Path::new("/repo/.git"));
-        let restored = pull_request_review::State::with_git(api, git);
-        assert_eq!(
-            super::super::review_placeholder(&restored, true),
-            ("Select a pull request", None)
         );
     }
 

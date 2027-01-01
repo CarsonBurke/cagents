@@ -45,7 +45,8 @@ impl State {
                 .iter()
                 .any(|entry| entry.firing == Some(*firing) && entry.is_held()),
             steward_ui::Command::Ask(Request::Read | Request::Move { .. })
-            | steward_ui::Command::OpenAgent(_) => false,
+            | steward_ui::Command::OpenAgent(_)
+            | steward_ui::Command::OpenPrMerger => false,
         }
     }
 

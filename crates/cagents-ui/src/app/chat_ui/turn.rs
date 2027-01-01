@@ -1041,7 +1041,7 @@ pub(super) fn group<'c, T: Borrow<Item>>(
         {
             continue;
         }
-        // The plan card shows what the agent's plan now says, so its call
+        // The inspector shows what the agent's plan now says, so its call
         // publishing the plan would only say "Updated the plan" again. A
         // question asked after it still ends the group, so that call stays.
         if presented.publishes_plan(item) && !asked_after.contains(item.id.as_str()) {
@@ -1916,8 +1916,8 @@ pub(super) trait Presented<'c> {
     fn helper(&self, _agent: &str) -> Option<&'c chat::Subagent> {
         None
     }
-    /// Whether `item` is the agent publishing its plan, which the pinned
-    /// plan card above the transcript already shows, so it draws no row.
+    /// Whether `item` is the agent publishing its plan, which the
+    /// inspector already shows, so it draws no row.
     fn publishes_plan(&self, _item: &Item) -> bool {
         false
     }

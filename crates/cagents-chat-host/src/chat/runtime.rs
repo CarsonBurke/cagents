@@ -47,6 +47,8 @@ pub use delivery::{
 mod actor;
 mod execution;
 mod handle;
+mod joins;
+pub use joins::LocalWorkers;
 mod listed_commands;
 mod local_handle;
 mod process;
@@ -918,11 +920,11 @@ impl PromptCache {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).activity()
     }
 
-    fn model(&self, model: Option<&str>) {
+    fn model(&self, model: Option<&str>) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .model(model);
+            .model(model)
     }
 }
 
@@ -996,7 +998,28 @@ struct CompactionReceipts {
     outcomes: VecDeque<(uuid::Uuid, crate::agent_execution::CompactionOutcome)>,
 }
 
+/// This is what weak handles name. Its contents move to the join service
+/// when the last handle disappears, without keeping the handle usable.
 struct Inner {
+    actor: Option<Box<LocalActor>>,
+    ready: Option<Arc<joins::Ready>>,
+}
+
+impl std::ops::Deref for Inner {
+    type Target = LocalActor;
+    fn deref(&self) -> &LocalActor {
+        self.actor.as_deref().expect("only taken on final drop")
+    }
+}
+
+#[derive(Default)]
+struct LocalWorker {
+    thread: Option<JoinHandle<()>>,
+    // Retrying a holder RPC must not erase a failed join.
+    panicked: bool,
+}
+
+struct LocalActor {
     commands: crossbeam_channel::Sender<CommandRequest>,
     wake: Mutex<UnixStream>,
     state: Arc<Mutex<Snapshot>>,
@@ -1039,9 +1062,9 @@ struct Inner {
     server_gone: Arc<AtomicBool>,
     draining: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<LocalWorker>,
     store: Arc<Mutex<Store>>,
-    cache_reader: store::CacheReader,
+    cache: store::SharedCache,
     notify: Arc<dyn Fn(Update) + Send + Sync>,
     execution_environment: crate::terminal_ipc::ChatExecutionEnvironment,
     recovery_environment: BTreeMap<String, String>,
@@ -1316,22 +1339,26 @@ fn preflight_inner(
 }
 impl Drop for Inner {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        let _ = self
+        let mut actor = self.actor.take().unwrap();
+        actor.stop.store(true, Ordering::Release);
+        let _ = actor
             .wake
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
             .write(&[1]);
-        if let Some(worker) = self
+        if let Some(ready) = &self.ready {
+            ready.retire(actor);
+        } else if let Some(worker) = actor
             .worker
             .get_mut()
             .unwrap_or_else(|p| p.into_inner())
+            .thread
             .take()
-            // The worker's own final notification can release the last
-            // handle, for example when the host retires its record. That
-            // thread is already finishing, and joining itself panics.
             && worker.thread().id() != thread::current().id()
         {
+            // A retained helper runs its one actor in a separate process.
+            // There is no daemon host lock there and the worker must finish
+            // before the helper sweeps its children and exits.
             let _ = worker.join();
         }
     }
@@ -1347,6 +1374,7 @@ impl super::protocol::LaunchCleanup for LocalHandle {
         while !self.is_completed()
             && !self.0.worker.try_lock().is_ok_and(|worker| {
                 worker
+                    .thread
                     .as_ref()
                     .is_none_or(std::thread::JoinHandle::is_finished)
             })
@@ -1369,9 +1397,9 @@ impl super::protocol::LaunchCleanup for LocalHandle {
 }
 
 struct Actor {
-    /// See [`Inner::mode_refused`].
+    /// See [`LocalActor::mode_refused`].
     mode_refused: Arc<AtomicBool>,
-    /// See [`Inner::mode_tells_all`].
+    /// See [`LocalActor::mode_tells_all`].
     mode_tells_all: Arc<AtomicBool>,
     /// A restart the adapter asked for, which ends [`Actor::run`] for the
     /// worker to carry out; see [`Adapter::take_restart`].

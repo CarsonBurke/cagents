@@ -5,7 +5,7 @@
 use std::{collections::BTreeMap, path::Path};
 
 use cagents::account::{
-    Account, AccountHome, AccountId, UsageStatus,
+    self, Account, AccountHome, AccountId, UsageStatus,
     observations::{Entry, cli_name},
     plan_display,
     registry::Registry,
@@ -29,6 +29,7 @@ pub(super) struct Standing {
     pub allowance: Option<api::Allowance>,
     pub limited: bool,
     pub signed_out: bool,
+    pub usage_state: Option<api::UsageState>,
 }
 
 impl AccountView<'_> {
@@ -136,14 +137,22 @@ impl AccountView<'_> {
 
     /// What `account` has left, as the desktop's summaries say it.
     pub(super) fn standing(&self, account: &Account) -> Standing {
-        let Some(usage) = self
-            .entries
-            .get(&account.id())
-            .map(|entry| &entry.snapshot)
-            .filter(|usage| usage.status != UsageStatus::Unavailable)
-        else {
-            return Standing::default();
+        let Some(usage) = self.entries.get(&account.id()).map(|entry| &entry.snapshot) else {
+            return Standing {
+                usage_state: Some(if account::reports_usage_limits(account.provider) {
+                    api::UsageState::Unread
+                } else {
+                    api::UsageState::Unreported
+                }),
+                ..Standing::default()
+            };
         };
+        if usage.status == UsageStatus::Unavailable {
+            return Standing {
+                usage_state: Some(api::UsageState::Unavailable),
+                ..Standing::default()
+            };
+        }
         if usage.status == UsageStatus::NeedsLogin {
             return Standing {
                 signed_out: true,
@@ -157,20 +166,33 @@ impl AccountView<'_> {
             usage.lead_window(self.now)
         };
         let back_at = usage.back_at(self.now);
+        // A refused account's figures are shown only where they say when
+        // it is back.
+        let allowance = shown
+            .filter(|_| {
+                !limited || back_at.is_some() || usage.ordinary_usage_allowed != Some(false)
+            })
+            .map(|window| api::Allowance {
+                label: window.label.clone(),
+                left_percent: left_percent(window.used),
+                resets_at: if limited { back_at } else { window.reset_ms() },
+            });
+        let usage_state = if limited || allowance.is_some() {
+            None
+        } else if !account::reports_usage_limits(account.provider) {
+            Some(api::UsageState::Unreported)
+        } else if account::limits_expected(account.provider) && usage.windows.is_empty() {
+            Some(api::UsageState::Unavailable)
+        } else if usage.windows.is_empty() {
+            Some(api::UsageState::Unreported)
+        } else {
+            Some(api::UsageState::Unread)
+        };
         Standing {
             limited,
-            // A refused account's figures are shown only where they say when
-            // it is back.
-            allowance: shown
-                .filter(|_| {
-                    !limited || back_at.is_some() || usage.ordinary_usage_allowed != Some(false)
-                })
-                .map(|window| api::Allowance {
-                    label: window.label.clone(),
-                    left_percent: left_percent(window.used),
-                    resets_at: if limited { back_at } else { window.reset_ms() },
-                }),
+            allowance,
             signed_out: false,
+            usage_state,
         }
     }
 }

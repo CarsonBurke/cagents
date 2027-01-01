@@ -92,9 +92,6 @@ const FOLDER_STILL_PAUSED: &str = "Folder confirmed, but it's still off.";
 /// How many of an automation's newest lifecycle receipts are read to find
 /// why it was paused: enough to reach past the edits made since.
 const PAUSE_CAUSE_EVENTS: usize = 20;
-/// Narrower than this, the header's primary command is drawn as an icon so
-/// the header keeps one row.
-const COMPACT_HEADER_WIDTH: f32 = 440.0;
 /// The most of a pane's height that why a form wasn't saved takes from it.
 const REFUSAL_SHARE: f32 = 0.4;
 const SCHEDULES: [&str; 5] = [
@@ -364,6 +361,8 @@ pub enum Action {
     /// Shows every decision the selected automation kept about prompts, or
     /// only the latest again.
     AllDecisions(bool),
+    /// Retries loading decisions after a failed read.
+    RetryDecisions,
     /// Opens the session a decision answered. The application handles it.
     OpenPromptSession(crate::model::TerminalId),
     Confirm(u64),
@@ -699,12 +698,31 @@ enum Pending {
         refresh: HistoryRefresh,
         before: Option<HistoryKey>,
     },
-    ViewRun,
+    ViewRun(AskedRun),
     OpenRun,
     /// What the selected automation decided about permission prompts.
     Decisions {
         id: Uuid,
     },
+}
+
+/// A run the person asked to see.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AskedRun {
+    /// As a notification names it, which doesn't say whose it is.
+    Noticed(crate::model::RunId),
+    /// As a list of runs does.
+    Listed(Uuid),
+}
+
+impl AskedRun {
+    /// Asks for it again.
+    fn action(self) -> Action {
+        match self {
+            Self::Noticed(run) => Action::InspectRun(run),
+            Self::Listed(id) => Action::Run(id),
+        }
+    }
 }
 
 impl Pending {
@@ -2176,12 +2194,34 @@ impl Draft {
             account_chosen: self.account_chosen,
             command,
             precheck: if self.precheck && self.takes_precheck() {
+                let command = self.shell.text();
+                if command.trim().is_empty() {
+                    return Err("Enter the command to run first".into());
+                }
+                if command.len() > crate::automations::MAX_PRECHECK_BYTES || command.contains('\0')
+                {
+                    return Err(format!(
+                        "The first command must fit in {} bytes, without NUL characters",
+                        crate::automations::MAX_PRECHECK_BYTES
+                    ));
+                }
+                let timeout_seconds = self
+                    .timeout
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|seconds| {
+                        (1..=crate::automations::MAX_PRECHECK_SECONDS).contains(seconds)
+                    })
+                    .ok_or_else(|| {
+                        format!(
+                            "Enter how many seconds the first command may run, from 1 to {}",
+                            crate::automations::MAX_PRECHECK_SECONDS
+                        )
+                    })?;
                 Some(crate::automations::Precheck {
-                    command: self.shell.text(),
-                    timeout_seconds: self
-                        .timeout
-                        .parse()
-                        .map_err(|_| "Enter how many seconds the command may run, from 1 to 300")?,
+                    command,
+                    timeout_seconds,
                 })
             } else {
                 None
@@ -2372,6 +2412,9 @@ pub struct State {
     error: Option<String>,
     /// A command failure belongs to the user's action, not to later reads.
     error_is_command: bool,
+    /// The run that `error` says why it couldn't be read, unless it is gone
+    /// for good.
+    unopened: Option<AskedRun>,
     notice: Option<String>,
     /// The run `notice` says was asked for, until it has started.
     requested_run: Option<Uuid>,
@@ -3202,6 +3245,7 @@ impl State {
     fn clear_error(&mut self) {
         self.error = None;
         self.error_is_command = false;
+        self.unopened = None;
     }
 
     /// Whether a run or the run history of every automation is shown in the
@@ -3219,6 +3263,7 @@ impl State {
         if command || !self.error_is_command {
             self.error = Some(error);
             self.error_is_command = command;
+            self.unopened = None;
         }
     }
 
@@ -5032,11 +5077,12 @@ impl State {
                         self.notice = Some(format!("{nothing}."));
                         return None;
                     }
+                    let gone = error.contains(crate::automations::RUN_DETAILS_EXPIRED);
                     // No poll retries a run or an automation the person asked
                     // for and could not open, so a poll's success must not
                     // erase why it did not.
                     let opening = match pending {
-                        Pending::ViewRun => self.run.is_none(),
+                        Pending::ViewRun(_) => self.run.is_none(),
                         Pending::Show { .. } => true,
                         _ => false,
                     };
@@ -5049,6 +5095,12 @@ impl State {
                             form.error = Some(error);
                         }
                         _ => self.set_error(error, pending.command() || opening),
+                    }
+                    if let Pending::ViewRun(run) = pending
+                        && opening
+                        && !gone
+                    {
+                        self.unopened = Some(run);
                     }
                     // It may be refused because it changed since it was read
                     // here, which is read again before anything else is done.
@@ -5427,7 +5479,7 @@ impl State {
                         self.run = Some(detail.clone());
                         return Some(Effect::OpenRun(detail));
                     }
-                    let read = if matches!(pending, Pending::ViewRun) {
+                    let read = if matches!(pending, Pending::ViewRun(_)) {
                         RunRead::from_detail(&detail).map(Effect::ReadRun)
                     } else {
                         None
@@ -5517,7 +5569,10 @@ impl State {
             self.run = None;
             self.history.clear();
             self.history_next = None;
-            return self.request(Pending::ViewRun, Request::ShowRun { run });
+            return self.request(
+                Pending::ViewRun(AskedRun::Noticed(run)),
+                Request::ShowRun { run },
+            );
         }
         // Hiding the receipts reads nothing, so it is never held up by a
         // request in flight; one still reading them is dropped.
@@ -5782,6 +5837,12 @@ impl State {
                         return self.read_decisions();
                     }
                 }
+            }
+            Action::RetryDecisions => {
+                if let Some(decisions) = &mut self.decisions {
+                    decisions.error = None;
+                }
+                return self.read_decisions();
             }
             Action::Trigger(index) if index < KINDS.len() => {
                 if let Some(draft) = &mut self.draft {
@@ -6213,7 +6274,10 @@ impl State {
                 if self.run.as_ref().map(|detail| detail.firing.id) != Some(id) {
                     self.notice = None;
                 }
-                return self.request(Pending::ViewRun, Request::ShowFiring { id });
+                return self.request(
+                    Pending::ViewRun(AskedRun::Listed(id)),
+                    Request::ShowFiring { id },
+                );
             }
             Action::CloseRun => {
                 if self.run.is_some() {
@@ -6440,10 +6504,21 @@ impl State {
             _ => None,
         };
         let said = [
-            self.error
-                .as_ref()
-                .filter(|error| history_failure != Some(error))
-                .map(|error| crate::design::failure(error)),
+            match (&self.error, self.unopened) {
+                // The history page says it in place, with the one retry.
+                (Some(_), Some(_)) if history_failure.is_some() && self.selected.is_none() => None,
+                (Some(error), Some(run)) => Some(
+                    widget::column::with_capacity(2)
+                        .spacing(space::S)
+                        .push(crate::design::failure(error))
+                        .push(button("Try again", run.action(), !busy))
+                        .into(),
+                ),
+                (Some(error), None) if history_failure != Some(error) => {
+                    Some(crate::design::failure(error))
+                }
+                _ => None,
+            },
             self.notice
                 .as_ref()
                 .map(|notice| crate::design::body(notice).into()),
@@ -6527,11 +6602,7 @@ impl State {
         )
         .max_height(size.height * REFUSAL_SHARE)
         .width(Length::Fill);
-        let top = if width < COMPACT_HEADER_WIDTH {
-            space::M
-        } else {
-            space::XL
-        };
+        let top = crate::ui_controls::page_top(width);
         widget::column::with_children(vec![
             page::column(heading, width, top, 0.0).into(),
             refusal.into(),
@@ -6570,7 +6641,7 @@ fn removal_question(confirmation: &Confirmation, busy: bool) -> Element<'_, Acti
         widget::column::with_children(vec![
             crate::design::title("Remove this bot?").into(),
             crate::design::body(format!(
-                "{stops}{folder} Its finished runs stay in history for {} days. Active or uncertain work must be closed before removal.",
+                "{stops}{folder} Its finished runs stay in history for {} days.",
                 crate::automations::REMOVED_HISTORY_RETENTION_DAYS
             ))
             .into(),
@@ -6602,16 +6673,36 @@ impl State {
         calendar: &Calendar,
         busy: bool,
     ) -> Element<'a, Action> {
-        use crate::settings_widgets::{card, list_card, titled};
+        use crate::settings_widgets::{card, field, list_card, titled};
         let mut section = widget::column::with_capacity(3)
             .spacing(space::S)
             .width(Length::Fill);
-        if let Some(error) = &decisions.error {
-            section = section.push(crate::design::failure_caption(error));
-        }
         let Some(list) = &decisions.list else {
+            section = match &decisions.error {
+                Some(error) => section.push(card(vec![
+                    field(
+                        "Couldn't load decisions",
+                        crate::design::failure_cause(error),
+                        button("Try again", Action::RetryDecisions, !busy),
+                    )
+                    .shown(),
+                ])),
+                None => section.push(crate::design::caption("Loading decisions…")),
+            };
             return titled("Decisions", section);
         };
+        if let Some(error) = &decisions.error {
+            section = section.push(
+                widget::row::with_children(vec![
+                    widget::container(crate::design::failure_caption(error))
+                        .width(Length::Fill)
+                        .into(),
+                    button("Try again", Action::RetryDecisions, !busy),
+                ])
+                .spacing(space::S)
+                .align_y(Alignment::Center),
+            );
+        }
         if list.is_empty() {
             return titled(
                 "Decisions",
@@ -6727,6 +6818,15 @@ pub mod test_support {
         Action::Received {
             sequence,
             result: std::sync::Arc::new(Ok(Response::Automation(Box::new(automation)))),
+        }
+    }
+
+    /// The run being read for a notification that named it, and the sequence
+    /// its reply bears.
+    pub fn noticed_run(state: &State) -> Option<(u64, crate::model::RunId)> {
+        match state.pending? {
+            (sequence, Pending::ViewRun(AskedRun::Noticed(run))) => Some((sequence, run)),
+            _ => None,
         }
     }
 

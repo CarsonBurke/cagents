@@ -28,7 +28,7 @@ use crate::{
         state::{ClientId, watchers::SharedWatchers},
     },
     model::{HostSessionProof, TerminalId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
+    terminal_ipc::{ProtocolError, ServerMessage},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -68,6 +68,9 @@ pub(in crate::host) struct ChatStream {
     /// The terminal such a chat still waits for: one that started, but
     /// couldn't be shown in the chat's place.
     pub(in crate::host) returning_to: Option<crate::model::TerminalId>,
+    /// Its helper retired for a resume, but the phone still needs its last
+    /// presentation until a successor has actually taken over.
+    pub(super) retired_for_resume: bool,
     /// Whether this attachment has already queued a `provider_ended` update
     /// for its confirmed provider exit or retirement.
     pub(in crate::host) provider_end_noted: bool,
@@ -105,6 +108,7 @@ impl ChatStream {
                 observations,
                 returning_terminal: false,
                 returning_to: None,
+                retired_for_resume: false,
                 provider_end_noted: false,
                 start_mode: StartMode::Unknown,
                 starts_unnoted: false,
@@ -156,11 +160,7 @@ impl ChatStream {
             ));
         }
         if !self.subscribers.contains_key(&client) {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                "Client is not attached to this chat",
-                false,
-            ));
+            return Err(super::not_attached());
         }
         Ok(())
     }
@@ -718,6 +718,18 @@ impl SharedChatPresentation {
             .collect()
     }
 
+    /// Whether the agent of chat `id` ended and a message can start it again.
+    pub(in crate::host) fn resumes_ended(&self, id: TerminalId) -> bool {
+        let Some(stream) = self.streams.lock().get(&id).cloned() else {
+            return false;
+        };
+        let (handle, returning) = {
+            let stream = stream.lock();
+            (stream.handle.clone(), stream.returning_terminal)
+        };
+        !returning && super::resumes_ended(&handle)
+    }
+
     /// Captures one hosted chat worker for point directory lookup without
     /// acquiring `HostMutex<HostState>`.
     pub(in crate::host) fn hosted_entry(
@@ -1203,6 +1215,13 @@ impl Record {
 
     pub(in crate::host) fn execution_instance(&self) -> uuid::Uuid {
         self.stream().execution_instance
+    }
+
+    /// A parked chat or an ended one retained through a resume attempt.
+    /// Neither needs closing again when its successor takes over.
+    pub(in crate::host) fn awaits_successor(&self) -> bool {
+        let stream = self.stream();
+        stream.retired_for_resume || stream.handle.provider_parked()
     }
 
     pub(in crate::host) fn has_subscriber(&self, client: ClientId) -> bool {

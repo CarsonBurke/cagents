@@ -238,8 +238,9 @@ impl Fixture {
     }
 
     fn rotate_host_without_discovery(&mut self) {
+        let ended = self.handle().is_completed();
         let mut proof = self.host.lock().unwrap().proof().clone();
-        proof.host_incarnation = "successor".into();
+        proof.host_incarnation = format!("{}-successor", proof.host_incarnation).into();
         let mut state = HostState::new(proof.clone());
         state.install_model(
             super::super::model::Registry::at(&self.root.join("registry.sqlite3")).unwrap(),
@@ -249,7 +250,7 @@ impl Fixture {
         drop(std::mem::replace(&mut self.host, successor));
         drop(self.lease.take());
         assert!(self.identity.record.holder.is_current());
-        assert!(self.identity.record.root.is_current());
+        assert_ne!(self.identity.record.root.is_current(), ended);
         let paths = crate::daemon::RuntimePaths::discover().unwrap();
         self.lease = Some(crate::daemon::HostLease::acquire(&paths, &proof).unwrap());
         let broker = super::super::notifications::Broker::start(
@@ -1513,4 +1514,269 @@ fn real_retirement_commit_failure_cannot_reinstall_a_completed_cleanup_owner() {
     assert_eq!(retirement.owner(), &fixture.identity.record);
     assert_eq!(retirement.scope(), Ok(&original_scope));
     fixture.no_prompt();
+}
+
+/// How an agent came to have ended before the daemon that hosted it did.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ended {
+    Killed,
+    ByItself,
+    PausedForIdleness,
+}
+
+/// A chat whose agent ended while its helper stayed, under the daemon that an
+/// `updates` updates started. Returns it with the descriptor its window saved
+/// before the first.
+fn ended_before_updates(root: PathBuf, how: Ended, updates: usize) -> (Fixture, Session) {
+    fs::write(root.join("persist-history"), b"").unwrap();
+    let mut fixture = Fixture::with_provider(
+        root,
+        Some((
+            "        (root/'provider-done').write_text('done')",
+            r#"        (root/'provider-done').write_text('done')
+        if (root/'end-after-turn').exists(): sys.exit(0)"#,
+        )),
+    );
+    fixture
+        .handle()
+        .command(chat::Command::Prompt {
+            text: "A turn that finished before the update".into(),
+            attachments: Vec::new(),
+            mode: chat::PromptMode::Send,
+        })
+        .unwrap();
+    wait(
+        || fixture.root.join("provider-done").exists(),
+        "the offline turn did not finish",
+    );
+    let saved = fixture.publicly_attached_identity(None, "the conversation was not confirmed");
+    let handle = fixture.handle();
+    match how {
+        Ended::Killed => stop_fixture_process(&fixture.identity.record.root),
+        Ended::ByItself => {
+            fs::write(fixture.root.join("end-after-turn"), b"").unwrap();
+            handle
+                .command(chat::Command::Prompt {
+                    text: "A last turn".into(),
+                    attachments: Vec::new(),
+                    mode: chat::PromptMode::Send,
+                })
+                .unwrap();
+        }
+        Ended::PausedForIdleness => wait(
+            || {
+                handle
+                    .try_retire_idle_provider(
+                        handle.resident_generation(),
+                        crate::daemon::owned_children::DetachedWork::Spare,
+                    )
+                    .unwrap_or(false)
+            },
+            "the idle agent was not paused",
+        ),
+    }
+    wait(|| handle.is_completed(), "the agent did not end");
+    assert_eq!(handle.provider_parked(), how == Ended::PausedForIdleness);
+    drop(handle);
+    for _ in 0..updates {
+        if how == Ended::Killed {
+            fixture.rotate_host();
+            assert!(fixture.handle().is_completed());
+        } else {
+            // Nothing is left to answer for, so the daemon finishes the helper
+            // as it starts.
+            fixture.rotate_host_without_discovery();
+            restore_orphaned_native(&fixture.host, &[]).unwrap();
+            assert!(fixture.host.lock().unwrap().chats.is_empty(), "{how:?}");
+            assert!(!fixture.identity.record.holder.is_current(), "{how:?}");
+        }
+    }
+    (fixture, saved)
+}
+
+fn prepare_resume(fixture: &Fixture, source: &Session) -> Session {
+    let ServerResponse::ChatResumePrepared { session } = process(
+        &fixture.host,
+        11,
+        ClientRequest::ChatPrepareResume {
+            source: source.clone(),
+        },
+    )
+    .unwrap() else {
+        panic!("wrong resume response")
+    };
+    session
+}
+
+/// Its window has the descriptor of the daemon before the update. The chat
+/// opens with its messages, and continues once its helper is proved gone.
+fn opens_and_continues_after(how: Ended, updates: usize) {
+    let Some(root) = isolated() else { return };
+    let (fixture, saved) = ended_before_updates(root, how, updates);
+    let shown = if how == Ended::Killed {
+        opens_from_its_helper(&fixture, &saved)
+    } else {
+        // Its window shows the saved conversation once it hears this.
+        let refusal = super::upgrade_resolution::resolve_existing(&fixture.host, 11, &saved)
+            .expect_err("no helper has the chat");
+        assert_eq!(
+            refusal.code,
+            ProtocolErrorCode::TerminalNotFound,
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.retryable,
+            "a window asks to continue only such a chat"
+        );
+        saved.clone()
+    };
+    continues_once(&fixture, how, &saved, &shown);
+}
+
+fn launches(fixture: &Fixture) -> Vec<String> {
+    fs::read_to_string(fixture.root.join("launches"))
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The chat as the helper of its killed agent still has it.
+fn opens_from_its_helper(fixture: &Fixture, saved: &Session) -> Session {
+    // A window asks again whenever it is shown, and gets the same each time.
+    let resolved = fixture.resolve(11, saved).unwrap();
+    assert_eq!(fixture.resolve(11, saved).unwrap(), resolved);
+    assert!(
+        chat::is_upgrade_recovery(saved, &resolved),
+        "a window takes only this for the chat it saved"
+    );
+    let ServerResponse::ChatAttached { session, snapshot } = fixture.attach(11, &resolved).unwrap()
+    else {
+        panic!("expected the ended chat's attachment")
+    };
+    assert_eq!(session.launch.session_id, saved.launch.session_id);
+    assert!(
+        serde_json::to_string(&snapshot.items)
+            .unwrap()
+            .contains("FRAME_000|"),
+        "its messages are shown"
+    );
+    let mut foreign = saved.clone();
+    foreign.launch.recipe.arguments.push("--foreign".into());
+    assert!(fixture.resolve(12, &foreign).is_err());
+    session
+}
+
+/// A message in the opened chat, `shown`, starts one agent on its conversation.
+fn continues_once(fixture: &Fixture, how: Ended, saved: &Session, shown: &Session) {
+    assert_eq!(
+        launches(fixture).len(),
+        1,
+        "{how:?}: opening it starts no agent"
+    );
+
+    let next = prepare_resume(fixture, shown);
+    assert_ne!(next.id, saved.id, "{how:?}: a message starts a new agent");
+    assert_eq!(next.launch.session_id, saved.launch.session_id);
+    assert!(chat::is_retained_resume_successor(shown, &next));
+    assert!(!fixture.identity.record.holder.is_current());
+    assert!(
+        super::super::agent_execution::registry(&fixture.host)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .native_actor_retirement(fixture.identity.instance)
+            .unwrap()
+            .is_some(),
+        "{how:?}: only once the ended helper is proved gone"
+    );
+
+    let start = || {
+        process(
+            &fixture.host,
+            11,
+            ClientRequest::ChatStart {
+                session: next.clone(),
+                source: None,
+                terminate_source: false,
+                execution_environment: Default::default(),
+            },
+        )
+    };
+    start().unwrap();
+    let successor = fixture.host.lock().unwrap().chats[&next.id].handle();
+    wait(
+        || successor.attachment_snapshot().ready,
+        "the successor did not start",
+    );
+    // Whatever a repeated request is answered, it starts nothing.
+    let _ = start();
+    assert_eq!(
+        launches(fixture)[1..],
+        [saved.launch.session_id.clone().unwrap()],
+        "{how:?}: one agent resumes the conversation"
+    );
+    successor.close().unwrap();
+    successor.finish_retained_close().unwrap();
+}
+
+#[test]
+fn a_chat_whose_agent_was_killed_opens_and_continues_after_an_update() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_and_continues_after(Ended::Killed, 1);
+}
+
+#[test]
+fn a_chat_whose_agent_ended_by_itself_opens_and_continues_after_an_update() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_and_continues_after(Ended::ByItself, 1);
+}
+
+#[test]
+fn a_chat_paused_for_being_idle_opens_and_continues_after_an_update() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_and_continues_after(Ended::PausedForIdleness, 1);
+}
+
+/// One that an earlier update already left stuck: its window still has the
+/// descriptor of the first daemon, and never saw the second.
+#[test]
+fn a_chat_stranded_by_an_earlier_update_opens_and_continues_after_the_next() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    opens_and_continues_after(Ended::Killed, 2);
+}
+
+/// An older window, or a phone, continues it with the descriptor it saved
+/// before the update.
+#[test]
+fn a_saved_descriptor_from_before_the_update_continues_an_ended_chat() {
+    #[cfg(target_os = "linux")]
+    if crate::retained_fixture::run_isolated() {
+        return;
+    }
+    let Some(root) = isolated() else { return };
+    let (fixture, saved) = ended_before_updates(root, Ended::Killed, 1);
+    let mut foreign = saved.clone();
+    foreign.launch.recipe.arguments.push("--foreign".into());
+    assert!(
+        !super::retained_actor::finish_exited_attachment_for_start(&fixture.host, &foreign)
+            .unwrap(),
+        "a descriptor this daemon can't prove ends nothing"
+    );
+    let next = prepare_resume(&fixture, &saved);
+    assert_ne!(next.id, saved.id);
+    assert_eq!(next.launch.session_id, saved.launch.session_id);
+    assert!(!fixture.identity.record.root.is_current());
 }

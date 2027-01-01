@@ -319,6 +319,7 @@ impl Cagents {
         }
         let needs_name = self.channel_needs_name(target.card);
         let card_activity = self.sidebar_state.card_activity(target.card);
+        let start_carries_message = self.start_carries_message(target.card);
         if let Some(runtime) = self.chat_ui.parked.get_mut(&target.card)
             && runtime.target == target
         {
@@ -359,9 +360,12 @@ impl Cagents {
             }
             return Task::batch([given_up, self.observe_update_resume_advance(target.card)]);
         }
-        let Some(runtime) = self.chat_runtime_mut(target) else {
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&target.card) else {
             return Task::none();
         };
+        if runtime.target != target {
+            return Task::none();
+        }
         // Wakes come only from a live connection.
         let Some(handle) = runtime.handle().cloned() else {
             return Task::none();
@@ -426,7 +430,8 @@ impl Cagents {
                     );
                 // What the provider holds is saved as it changes, so a
                 // queue outlives a provider that goes with the computer.
-                let restored_waiting = runtime.restore_exited_queue();
+                let restored_waiting =
+                    runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
                 let queue_changed = before.queued_messages != runtime.snapshot.queued_messages;
                 let ended = runtime.snapshot.exited || runtime.disconnected;
                 let takes_commands = !ended && runtime.snapshot.ready;
@@ -482,12 +487,12 @@ impl Cagents {
                     .set_card_schedule(target.card, handle.schedule());
                 self.commit_chat_session(target.card, session);
                 self.trim_warm_chats();
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || queue_changed
-                    || restored_waiting
-                    || draft_echo_settled
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if queue_changed || restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed {
+                    self.persist_reconstructible();
                 }
                 let save_accepted = if accepted_changed {
                     self.save_snapshot_soon()
@@ -620,6 +625,12 @@ impl Cagents {
                         card_activity,
                     );
                 runtime.set_disconnected(true);
+                if runtime.lost_attachment() && !start_carries_message {
+                    // A quick restart can race the last stopped snapshot.
+                    // Keep what waited for that provider with the reader, unless
+                    // this window's own fresh send started the resume.
+                    runtime.hold_after_stop();
+                }
                 runtime.error = Some(error.clone());
                 runtime.side_question_lost();
                 let session = runtime.session.clone();

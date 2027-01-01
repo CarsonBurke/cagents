@@ -251,7 +251,7 @@ impl State {
             agent
                 .model
                 .as_deref()
-                .map(|model| Fact::new("Model", model, "")),
+                .map(|model| Fact::new("Model", self.models.label(agent.provider, model), "")),
         );
         facts.extend(
             agent
@@ -633,7 +633,7 @@ impl State {
                         .into()
                 });
                 field(
-                    event.cause.label(),
+                    change_cause_label(event.cause),
                     "",
                     widget::row::with_children(
                         std::iter::once(crate::design::body(occurred).into()).chain(run),
@@ -664,14 +664,29 @@ impl State {
     ) -> Result<Vec<Element<'_, Action>>, Element<'_, Action>> {
         let rows = self.run_rows(calendar);
         if rows.is_empty() {
+            if matches!(self.pending, Some((_, Pending::ViewRun(_)))) {
+                return Err(crate::ui_controls::placeholder("Loading run…").into());
+            }
             return Err(match &self.history_status {
-                HistoryStatus::Failed(error) => {
-                    crate::ui_controls::placeholder("Couldn't load run history")
+                HistoryStatus::Failed(history) => {
+                    let (what, error, retry, action) = match (&self.error, self.unopened) {
+                        // They came for the run, not for the history.
+                        (Some(error), Some(run)) => {
+                            ("Couldn't open this run", error, "Try again", run.action())
+                        }
+                        _ => (
+                            "Couldn't load run history",
+                            history,
+                            "Retry",
+                            Action::Refresh,
+                        ),
+                    };
+                    crate::ui_controls::placeholder(what)
                         .icon(crate::ui_controls::Icon::Warning.handle())
                         .detail(crate::design::failure_cause(error))
                         .action(
-                            crate::ui_controls::button::secondary("Retry")
-                                .on_press_maybe((!busy).then_some(Action::Refresh)),
+                            crate::ui_controls::button::secondary(retry)
+                                .on_press_maybe((!busy).then_some(action)),
                         )
                         .into()
                 }
@@ -805,5 +820,57 @@ mod tests {
         assert_eq!(at(&bot), Some(1));
         bot.definition.bot.extra_triggers.push(daily(17));
         assert_eq!(at(&bot), Some(2));
+    }
+
+    #[test]
+    fn bot_page_formats_human_model_and_effort_labels_and_default_permissions() {
+        let mut state = State::default();
+        state.set_models(Models {
+            latest: BTreeMap::from([(
+                Provider::Codex,
+                vec![crate::chat::Model {
+                    id: "gpt-6-luna".into(),
+                    label: "GPT-6 Luna".into(),
+                    reasoning: vec!["xhigh".into()],
+                }],
+            )]),
+            accounts: BTreeMap::new(),
+        });
+        let mut bot = super::super::test_support::automation();
+        bot.definition.agent.provider = Provider::Codex;
+        bot.definition.agent.model = Some("gpt-6-luna".into());
+        bot.definition.agent.reasoning_effort = Some("xhigh".into());
+        bot.definition.agent.permission_mode = None;
+        let facts = state.facts(&bot);
+        assert!(
+            facts.contains(&Fact::new("Model", "GPT-6 Luna", "")),
+            "{facts:?}"
+        );
+        assert!(
+            facts.contains(&Fact::new("Effort", "Extra high", "")),
+            "{facts:?}"
+        );
+        assert!(
+            facts.contains(&Fact::new("Permissions", "Default", "")),
+            "{facts:?}"
+        );
+    }
+
+    #[test]
+    fn change_cause_label_maps_precheck_to_first_command() {
+        use crate::automations::LifecycleCause;
+        assert_eq!(
+            change_cause_label(LifecycleCause::PrecheckInterrupted),
+            "First command interrupted"
+        );
+        assert_eq!(
+            change_cause_label(LifecycleCause::PrecheckRecovered),
+            "First command cleanup recovered"
+        );
+        assert_eq!(
+            change_cause_label(LifecycleCause::PrecheckPaused),
+            "Paused after first command"
+        );
+        assert_eq!(change_cause_label(LifecycleCause::Enabled), "Turned on");
     }
 }

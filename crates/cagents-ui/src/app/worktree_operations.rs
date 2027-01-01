@@ -454,7 +454,7 @@ impl Cagents {
         operation.reopenable_draft()?;
         self.sidebar_model.project(operation.project)?;
         Some(NoticeAction::new(
-            "Edit…",
+            "Edit",
             format!("Edit and retry creating {}", operation.label),
             control,
             Message::Sidebar(SidebarAction::EditWorktreeOperation(id)),

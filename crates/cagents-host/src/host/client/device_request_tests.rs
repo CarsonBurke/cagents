@@ -16,6 +16,7 @@ use std::{
 
 mod device_files;
 mod project_trust;
+mod worktree_cleanup;
 mod worktree_creation;
 mod worktree_deletion;
 

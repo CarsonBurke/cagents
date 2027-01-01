@@ -84,6 +84,7 @@ import dev.cagents.mobile.client.HistoryQuery
 import dev.cagents.mobile.client.historyHint
 import dev.cagents.mobile.client.pairAgainToStartWork
 import dev.cagents.mobile.client.placeOf
+import dev.cagents.mobile.client.savedModelLabel
 import dev.cagents.mobile.protocol.SavedConversation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -427,7 +428,7 @@ internal fun SavedConversationSheet(
                     Text(
                         listOfNotNull(
                             conversation.providerLabel,
-                            conversation.model,
+                            savedModelLabel(conversation.model),
                             conversation.project.ifBlank { null },
                             relativeAge(conversation.updatedAt, now),
                             conversation.messages.takeIf { it > 0 }?.let { if (it == 1) "1 message" else "$it messages" },

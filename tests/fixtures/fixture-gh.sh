@@ -38,6 +38,10 @@
 #       what it said, or `refused` or `limited` before what GitHub didn't do.
 #       fixtureComments are the comments on the pull request itself, in the
 #       shape of the review query's nodes. Posting one adds it here.
+#       fixtureTimeline are other nodes of its timeline, in the shape of the
+#       activity query's, which the comments and reviews join by when they
+#       were made. fixtureAssignees and fixtureRequested are logins, and
+#       fixtureUnlistedChecks counts checks past the ones GitHub listed.
 #       fixtureCommits lists its commits' IDs, oldest first, or else it has
 #       only its head.
 #   home/.config/fixture-forge-base-checks.json  An array of checks in the
@@ -51,7 +55,20 @@
 #       fixtureClosedBy says what closed a CLOSED one: the number of a seeded
 #       pull request or a commit's SHA; without it, a person did. An open seed
 #       into main whose body says `Closes #N` would close issue N, and merging
-#       it here does.
+#       it here does. Issues are listed, searched, read, commented on, closed
+#       and reopened too: id names one in a change, or else I_fixtureN; labels,
+#       fixtureAssignees, fixtureComments and fixtureTimeline are as a pull
+#       request's, and fixtureLocked locks it. fixture-forge-activity-error
+#       and fixture-forge-comment-error refuse for issues as well.
+#   home/.config/fixture-forge-job-logs/JOB.log  The whole log of the Actions
+#       job JOB, each line after the time it was printed, as GitHub keeps it.
+#       Without it, GitHub has none (404).
+#   home/.config/fixture-forge-job-logs/JOB.json  The job itself, as GitHub's
+#       REST API answers it: `steps`, each with name, conclusion, started_at
+#       and completed_at. Without it, no step is known to have failed (404).
+#   home/.config/fixture-forge-rerun-error  GitHub's words as it refuses to run
+#       failed jobs again. Without it, the failed checks whose detailsUrl names
+#       the run are in progress from then on, as jobs with new numbers.
 #   home/.config/fixture-forge-canonical-repository  The canonical OWNER/NAME
 #       to return for case-insensitive matches in repo view.
 #   home/.config/fixture-forge-delay  Seconds every answer waits first.
@@ -68,6 +85,8 @@
 #       read by the daemon fails; the windows' reads still answer.
 #   home/.config/fixture-forge-discussion-error  What gh says on stderr
 #       when loading discussion, while the review context and files still load.
+#   home/.config/fixture-forge-activity-error  What gh says on stderr when
+#       loading a pull request's checks and conversation.
 #   home/.config/fixture-forge-comment-error  GitHub's words as it refuses a
 #       comment on a pull request.
 #   home/.config/fixture-forge-viewed-error  GitHub's words as it refuses to
@@ -183,6 +202,12 @@ threads_jq='
     def seen: (.author.login == $login) as $own
         | {viewerDidAuthor: $own, viewerCanUpdate: $own, viewerCanDelete: $own, commentState: "SUBMITTED"} + .;
     def seen_thread: .comments.nodes |= map(seen);'
+# A seeded issue as a list shows it, and its node ID.
+issue_jq='
+    def issue_id: .id // "I_fixture\(.number)";
+    def issue_row: {number, title, url, state, createdAt: (.createdAt // .updatedAt), updatedAt, author: (.author // {login: "octocat"}),
+        stateReason: (.stateReason // (if .state == "CLOSED" then "COMPLETED" else null end)),
+        labels: {nodes: (.labels // [])}, comments: {totalCount: (.fixtureComments // [] | length)}};'
 # Ends each of a request's fields where they are kept together.
 separator=$(printf '\036')
 pull_requests=$config/fixture-forge-prs.json
@@ -433,6 +458,67 @@ seeded_issues() {
         map(select(.url | ascii_downcase | startswith($prefix | ascii_downcase)))' "$issues"
 }
 
+# One issue with its conversation, or only that the number is a pull request's.
+issue_read() {
+    if [ -f "$config/fixture-forge-activity-error" ]; then
+        cat -- "$config/fixture-forge-activity-error" >&2
+        exit 1
+    fi
+    check_seed
+    found_issues=$(seeded_issues "$owner/$name")
+    found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" --arg login "$login" \
+        --argjson issues "$found_issues" "$issue_jq"'
+        if any(.[]; .number == $number) then {__typename: "PullRequest"}
+        else $issues | map(select(.number == $number)) | first // empty
+            | {__typename: "Issue", id: issue_id, body: (.body // ""),
+               locked: (.fixtureLocked // false), viewerCanClose: true, viewerCanReopen: true,
+               assignees: {nodes: (.fixtureAssignees // [] | map({login: .}))}, milestone: null,
+               timelineItems: ([(.fixtureComments // [] | .[] | {__typename: "IssueComment", isMinimized: false} + .),
+                    (.fixtureTimeline // [] | .[])] | sort_by(.createdAt)
+                    | {nodes: .[-60:], pageInfo: {hasPreviousPage: (length > 60)}})} + issue_row
+        end')
+    ! "$include" || headers '200 OK' graphql
+    if [ -z "$found" ]; then
+        message="Could not resolve to an issue or pull request with the number of ${number:-0}."
+        jq -nc --arg message "$message" '{data: {repository: {issueOrPullRequest: null}},
+            errors: [{type: "NOT_FOUND", path: ["repository", "issueOrPullRequest"], message: $message}]}'
+        printf 'gh: %s\n' "$message" >&2
+        exit 1
+    fi
+    printf '%s\n' "$found" | jq -c --arg login "$login" '{data: {viewer: {login: $login},
+        repository: {viewerPermission: "WRITE", issueOrPullRequest: .}}}'
+}
+
+# closeIssue and reopenIssue on a seeded issue, found by its node ID.
+set_issue_state() {
+    state=OPEN reason=
+    case $query in
+        *stateReason:COMPLETED*) state=CLOSED reason=COMPLETED ;;
+        *stateReason:NOT_PLANNED*) state=CLOSED reason=NOT_PLANNED ;;
+    esac
+    ! "$include" || headers '200 OK' graphql
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    if ! jq -e --arg id "$node" "$issue_jq"'any(.[]; issue_id == $id)' "$issues" >/dev/null 2>&1; then
+        jq -nc --arg field "$mutation" --arg id "$node" '{data: {($field): null}, errors: [{type: "NOT_FOUND",
+            path: [$field], message: "Could not resolve to a node with the global id of \($id)"}]}'
+        printf 'gh: Could not resolve to a node with the global id of %s\n' "$node" >&2
+        exit 1
+    fi
+    now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    next=$(mktemp "$issues.XXXXXX")
+    jq --arg id "$node" --arg now "$now" --arg login "$login" --arg state "$state" --arg reason "$reason" "$issue_jq"'
+        map(if issue_id == $id and .state != $state then
+            . + {state: $state, updatedAt: $now, stateReason: (if $reason == "" then null else $reason end)}
+            | .fixtureTimeline += [{__typename: (if $state == "OPEN" then "ReopenedEvent" else "ClosedEvent" end),
+                actor: {login: $login}, createdAt: $now}
+                + (if $state == "OPEN" then {} else {stateReason: $reason} end)]
+            else . end)' "$issues" > "$next"
+    mv -- "$next" "$issues"
+    log_review_write "$mutation	$node	$reason"
+    jq -nc --arg field "$mutation" --arg state "$state" '{data: {($field): {issue: {state: $state}}}}'
+}
+
 pr_not_found() {
     printf 'GraphQL: Could not resolve to a PullRequest with the number of %s. (repository.pullRequest)\n' "$1" >&2
     exit 1
@@ -598,15 +684,48 @@ review_read() {
                 exit 1
             fi
             ;;
+        activity)
+            if [ -f "$config/fixture-forge-activity-error" ]; then
+                cat -- "$config/fixture-forge-activity-error" >&2
+                exit 1
+            fi
+            ;;
     esac
     check_seed
+    known_issues=$issues
+    [ -f "$known_issues" ] || known_issues=/dev/null
     found=$(seeded "$owner/$name" | jq -c --argjson number "${number:-0}" '
         first(.[] | select(.number == $number and (.fixtureReviewFiles | type) == "array")) // empty')
     if [ -z "$found" ]; then
         review_not_found
     fi
     ! "$include" || headers '200 OK' graphql
-    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" "$checks_jq$threads_jq"'
+    printf '%s\n' "$found" | jq -c --arg login "$login" --arg section "$review_section" --argjson offset "${cursor:-0}" \
+        --slurpfile issues "$known_issues" "$checks_jq$threads_jq$closes_jq"'
+        def timeline:
+            .updatedAt as $updated
+            | [(.fixtureComments // [] | .[] | {__typename: "IssueComment", isMinimized: false} + .),
+               (.fixtureReviews // [] | .[]
+                | {__typename: "PullRequestReview", body: "", submittedAt: $updated, isMinimized: false,
+                   comments: {totalCount: 0}} + .),
+               (.fixtureTimeline // [] | .[])]
+            | sort_by(.createdAt // .submittedAt // .commit.committedDate);
+        def activity:
+            (.url | sub("/pull/[0-9]+$"; "/issues/") | ascii_downcase) as $prefix
+            | closes as $closed
+            | {number, url, headRefOid, labels: {nodes: (.labels // [])}, milestone: null,
+               assignees: {nodes: (.fixtureAssignees // [] | map({login: .}))},
+               reviewRequests: {nodes: (.fixtureRequested // [] | map({requestedReviewer: {login: .}}))},
+               latestOpinionatedReviews: {nodes: (.fixtureReviews // []
+                    | map(select(.state | IN("COMMENTED", "PENDING") | not)) | group_by(.author.login) | map(last))},
+               closingIssuesReferences: {nodes: ($issues[0] // []
+                    | map(select((.url | ascii_downcase | startswith($prefix))
+                        and (.number as $number | any($closed[]; . == $number)))))},
+               commits: {nodes: [{commit: {statusCheckRollup:
+                    (if (.statusCheckRollup // [] | length) == 0 then null
+                     else (.fixtureUnlistedChecks // 0) as $more
+                        | {contexts: (.statusCheckRollup | contexts(0) | .totalCount += $more)} end)}}]},
+               timelineItems: (timeline | {nodes: .[-60:], pageInfo: {hasPreviousPage: (length > 60)}})};
         def checkout_head:
             {headRefName, headRefOid, maintainerCanModify: false,
              headRef: (if .fixtureHeadBranchDeleted then null else {name: .headRefName} end),
@@ -642,6 +761,8 @@ review_read() {
             {files: files}
          elif $section == "reviewThreads" then
             {reviewThreads: connection(.fixtureReviewThreads // [] | map(seen_thread); null)}
+         elif $section == "activity" then
+            activity
          elif $section == "reviews" then
             {reviews: connection(.fixtureReviews // [] | map({viewerDidAuthor: (.author.login == $login)} + .); null)}
          elif $section == "comments" then
@@ -716,7 +837,8 @@ merge_pull_request() {
         {id: $id, state: "MERGED", updatedAt: $now, mergedAt: $now}}}}'
 }
 
-# addComment on a seed, found by its node id, by the viewer.
+# addComment on a seeded pull request or issue, found by its node id, by the
+# viewer.
 add_comment() {
     check_seed
     ! "$include" || headers '200 OK' graphql
@@ -734,15 +856,19 @@ add_comment() {
     exec 9>>"$config/fixture-forge-create.lock"
     flock 9
     now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-    next=$(mktemp "$pull_requests.XXXXXX")
-    jq --arg id "$node" --arg now "$now" --arg login "$login" --arg body "$merge_body" '
-        map(if .id == $id then
+    commented=$pull_requests
+    if [ -f "$issues" ] && jq -e --arg id "$node" "$issue_jq"'any(.[]; issue_id == $id)' "$issues" >/dev/null; then
+        commented=$issues
+    fi
+    next=$(mktemp "$commented.XXXXXX")
+    jq --arg id "$node" --arg now "$now" --arg login "$login" --arg body "$merge_body" "$issue_jq"'
+        map(if (.id // issue_id) == $id then
             (.fixtureComments // [] | length + 1) as $count
             | .updatedAt = $now
             | .fixtureComments += [{id: "IC_fixture\($count)", author: {login: $login}, body: $body,
                 createdAt: $now, url: "\(.url)#issuecomment-\($count)"}]
-            else . end)' "$pull_requests" > "$next"
-    mv -- "$next" "$pull_requests"
+            else . end)' "$commented" > "$next"
+    mv -- "$next" "$commented"
     printf '%s\n' '{"data":{"addComment":{"clientMutationId":null}}}'
 }
 
@@ -920,6 +1046,49 @@ review_write() {
     fi
 }
 
+# What the Actions job at $endpoint, which a seeded check names, said and when
+# its steps ran.
+actions_job() {
+    name=${endpoint##*/actions/jobs/}
+    case $name in
+        */logs) name=${name%/logs}.log ;;
+        *) name=$name.json ;;
+    esac
+    case $name in *[!0-9a-z.]*) rest_not_found ;; esac
+    [ -f "$config/fixture-forge-job-logs/$name" ] || rest_not_found
+    if ! "$escapes" && grep -q "$(printf '\033')" "$config/fixture-forge-job-logs/$name"; then
+        printf '%s\n' 'the response contains terminal escape sequences; pass --allow-escape-sequences to output it anyway' >&2
+        exit 1
+    fi
+    cat -- "$config/fixture-forge-job-logs/$name"
+}
+
+# The failed jobs of the Actions run at $endpoint run again.
+actions_rerun() {
+    run=${endpoint%/rerun-failed-jobs}
+    run=${run##*/}
+    case $run in '' | *[!0-9]*) rest_not_found ;; esac
+    check_seed
+    if [ -f "$config/fixture-forge-rerun-error" ]; then
+        refusal=$(cat -- "$config/fixture-forge-rerun-error")
+        jq -cn --arg message "$refusal" '{message: $message, status: "403"}'
+        printf 'gh: %s (HTTP 403)\n' "$refusal" >&2
+        exit 1
+    fi
+    exec 9>>"$config/fixture-forge-create.lock"
+    flock 9
+    next=$(mktemp "$pull_requests.XXXXXX")
+    jq --arg run "$run" --arg now "$(date -u +%Y-%m-%dT%H:%M:%SZ)" '
+        map(if .statusCheckRollup then .statusCheckRollup |= map(
+            if .conclusion == "FAILURE" and (.detailsUrl // "" | contains("/actions/runs/\($run)/job/"))
+            then . + {status: "IN_PROGRESS", conclusion: null, startedAt: $now, completedAt: null,
+                detailsUrl: (.detailsUrl | sub("/job/(?<job>[0-9]+)$"; "/job/\(.job | tonumber + 1000)"))}
+            else . end) else . end)' "$pull_requests" > "$next"
+    mv -- "$next" "$pull_requests"
+    log_review_write "rerun	$run"
+    printf '{}\n'
+}
+
 rest_not_found() {
     ! "$include" || headers '404 Not Found' core
     printf '%s' '{"message":"Not Found","documentation_url":"https://docs.github.com/rest","status":"404"}'
@@ -940,10 +1109,11 @@ api() {
     include=false method= endpoint= query= number= cursor= fields=false owner= name= limit=50
     mutation= variables= slug= node= review_path= branches= numbers= merge_head= merge_method= merge_title= merge_body=
     search_open= search_all= search_text= open_cursor= open_limit=50 all_limit=100 if_none_match=
-    projection=.
+    projection=. escapes=false
     while [ "$#" -gt 0 ]; do
         case $1 in
             -i | --include) include=true ;;
+            --allow-escape-sequences) escapes=true ;;
             -X | --method) need "$#" "$1"; shift; method=$1 ;;
             -H | --header)
                 need "$#" "$1"
@@ -974,6 +1144,7 @@ api() {
                     pullRequest=*) node=${1#pullRequest=} ;;
                     pr=*) node=${1#pr=} ;;
                     pull=*) node=${1#pull=} ;;
+                    issue=*) node=${1#issue=} ;;
                     path=*) review_path=${1#path=} ;;
                     head=*) merge_head=${1#head=} ;;
                     method=*) merge_method=${1#method=} ;;
@@ -1290,6 +1461,37 @@ api() {
                                  requestedReviewer: {__typename: "User", id: $reviewer}}],
                                 pageInfo: {hasPreviousPage: false, startCursor: null}}}}}}'
                 ;;
+            'query CagentsIssues('* | 'query CagentsIssueSearch('*)
+                # A page of issues, newest first: the open or the closed ones,
+                # or those whose title or author a search names.
+                author= title= wanted=OPEN slug=$owner/$name connection=issues
+                case $query in *states:CLOSED*) wanted=CLOSED ;; esac
+                case $query in
+                    'query CagentsIssueSearch('*)
+                        connection=search
+                        scope=${search_text%% *}
+                        slug=${scope#repo:}
+                        case $search_text in *' is:closed '*) wanted=CLOSED ;; esac
+                        terms=${search_text#*sort:created-desc }
+                        case $terms in
+                            author:*) author=${terms#author:} ;;
+                            *) title=${terms#\"}; title=${title%\" in:title} ;;
+                        esac
+                        ;;
+                esac
+                found_issues=$(seeded_issues "$slug")
+                ! "$include" || headers '200 OK' graphql
+                printf '%s\n' "$found_issues" | jq -c --argjson from "${cursor:-0}" --arg state "$wanted" \
+                    --arg author "$author" --arg title "$title" --arg connection "$connection" "$browser_jq$issue_jq"'
+                    map(select(.state == $state
+                        and ($author == "" or ((.author.login // "octocat") | ascii_downcase) == ($author | ascii_downcase))
+                        and (.title | ascii_downcase | contains($title | ascii_downcase))))
+                    | sort_by(-.number) | pull_request_page($from; issue_row)
+                    | if $connection == "search" then {data: {search: .}}
+                      else {data: {repository: {issues: .}}} end'
+                ;;
+            'query CagentsIssue('*) issue_read ;;
+            'mutation('*'){closeIssue('* | 'mutation('*'){reopenIssue('*) set_issue_state ;;
             *'search(type:ISSUE,query:$searchText,'*)
                 # The PR browser sends the repository and one title phrase or
                 # author as a variable. Keep the same page order as the open list.
@@ -1350,6 +1552,7 @@ api() {
                              else {contexts: ($checks | contexts(0))} end)}]}}},
                         pullRequest: {commits: {nodes: []}}}}}'
                 ;;
+            'query CagentsPullRequestActivity('*) review_read activity ;;
             'query('*'pullRequest(number:$number){headRefName headRefOid maintainerCanModify '*) review_read checkout ;;
             'query('*'pullRequest(number:$number){'*'reviews(first:10,'*) review_read context ;;
             'query('*'pullRequest(number:$number){...Reviewed}'*) review_read context ;;
@@ -1439,6 +1642,8 @@ api() {
             ! "$include" || headers '200 OK' core
             printf '%s\n' "$item" | jq -c "$projection"
             ;;
+        GET:repos/*/actions/jobs/*) actions_job ;;
+        POST:repos/*/actions/runs/*/rerun-failed-jobs) actions_rerun ;;
         POST:repos/*/pulls/*/comments)
             slug=${endpoint#repos/}
             slug=${slug%%/pulls/*}

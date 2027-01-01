@@ -23,6 +23,8 @@ pub(super) struct FailedReply {
     pub(super) worked: bool,
     /// What Try again can ask, if anything.
     pub(super) request: Option<Request>,
+    /// Whether the message is among the loaded rows.
+    pub(super) loaded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -67,16 +69,10 @@ impl Runtime {
             return None;
         }
         let said_failed = outcome == view::TurnOutcome::Failed;
-        let mut rendered = self
-            .snapshot
-            .items
-            .iter()
-            .rev()
-            .filter(|item| turn::renders(&item.content));
         // The outcome can be missing: an older daemon reported only the error
         // the transcript ends on.
-        let ended_on_error = rendered
-            .next()
+        let ended_on_error = self
+            .last_rendered()
             .is_some_and(|item| chat::failure::provider_error_text(provider, item).is_some());
         if !said_failed && !ended_on_error {
             return None;
@@ -122,7 +118,11 @@ impl Runtime {
                     // arrived, and the one here is an older one.
                     return None;
                 };
-                return Some(FailedReply { worked, request });
+                return Some(FailedReply {
+                    worked,
+                    request,
+                    loaded: true,
+                });
             }
             // Codex compacts in a turn of its own, or before it records the
             // message, so the message here may be one it has answered.
@@ -135,8 +135,26 @@ impl Runtime {
                 worked = true;
             }
         }
-        // The message is further back than what is loaded.
-        None
+        // The message is further back than what is loaded. All since then is
+        // work on it, which is what the agent is asked to carry on from. ACP
+        // may have dropped the message, so there the reader says it again.
+        let answers_it = self.snapshot.has_earlier && !self.snapshot.has_later && worked;
+        (answers_it && (reported || provider == Provider::Claude)).then(|| FailedReply {
+            worked,
+            request: (!provider.speaks_acp()).then_some(Request::Continue),
+            loaded: false,
+        })
+    }
+
+    /// The last item the transcript draws, other than one saying that a
+    /// provider was trying again: what became of that is said after it, or
+    /// before it by a history read again since.
+    fn last_rendered(&self) -> Option<&Arc<chat::Item>> {
+        self.snapshot
+            .items
+            .iter()
+            .rev()
+            .find(|item| turn::renders(&item.content) && !chat::is_retry_notice(item))
     }
 
     /// [`Self::failed_reply`], where `incident` is what ended it and trying
@@ -149,7 +167,10 @@ impl Runtime {
                 if !matches!(
                     reported.kind,
                     None | Some(
-                        FailureKind::Capacity | FailureKind::Connection | FailureKind::Interrupted
+                        FailureKind::Capacity
+                            | FailureKind::Connection
+                            | FailureKind::Interrupted
+                            | FailureKind::Blocked
                     )
                 ) {
                     return None;
@@ -182,11 +203,7 @@ impl Runtime {
                     .as_deref()
                     .is_some_and(|error| !chat::failure::is_notice(error))
                 || self
-                    .snapshot
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|item| turn::renders(&item.content))
+                    .last_rendered()
                     .is_some_and(|item| {
                         chat::failure::provider_error_text(self.session.launch.provider, item)
                             .is_some()
@@ -208,27 +225,29 @@ impl Runtime {
                 .any(|incident| self.ends_with(incident))
     }
 
-    /// When the reply stopped, what of it is kept, and what to do: `advice`
-    /// is the failure's own.
-    pub(super) fn failed_reply_text(&self, failed: FailedReply, advice: &str) -> String {
-        let mut text = String::new();
-        if let Some(stamp) = &self.finished_stamp {
-            text = format!("Stopped {}. ", stamp.when);
-        }
-        text.push_str(if failed.worked {
-            "Your message and the work so far are saved."
+    /// When the reply stopped, whether what it had done is kept, and what to
+    /// do: `advice` is the failure's own.
+    pub(super) fn failed_reply_text(&self, failed: FailedReply, advice: &str) -> Option<String> {
+        let stopped = self
+            .finished_stamp
+            .as_ref()
+            .map(|stamp| format!("Stopped {}.", stamp.when));
+        let next = if !self.composer_is_untouched() {
+            "Send what you've written to continue."
+        } else if failed.request.is_some() {
+            advice
+        } else if failed.loaded {
+            "Your message's attachments aren't kept, so write it again to continue."
         } else {
-            "Your message is saved."
-        });
-        if failed.request.is_none() {
-            text.push_str(" Its attachments aren't kept, so write it again to continue.");
-        } else if !self.composer_is_untouched() {
-            text.push_str(" Send what you've written to continue.");
-        } else if !advice.is_empty() {
-            text.push(' ');
-            text.push_str(advice);
-        }
-        text
+            "Write what to do next to continue."
+        };
+        let sentences: Vec<&str> = stopped
+            .as_deref()
+            .into_iter()
+            .chain(failed.worked.then_some("Its work so far is kept."))
+            .chain((!next.is_empty()).then_some(next))
+            .collect();
+        (!sentences.is_empty()).then(|| sentences.join(" "))
     }
 
     /// Whether Try again is offered: never where it would set aside a draft.
@@ -278,13 +297,18 @@ impl Runtime {
 
     pub(super) fn unexplained_failure_card(&self) -> Option<Element<'static, Message>> {
         let failed = self.unexplained_failure()?;
-        Some(self.failure_card(
-            crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
-            self.unexplained_heading(),
-            vec![failure::card_text(self.failed_reply_text(failed, ""))],
-            self.try_again_button(failed).into_iter().collect(),
-            None,
-        ))
+        Some(
+            self.failure_card(
+                crate::ui_controls::passive_icon(Icon::Warning, design::LEADING_ICON_SIZE),
+                self.unexplained_heading(),
+                self.failed_reply_text(failed, "")
+                    .map(failure::card_text)
+                    .into_iter()
+                    .collect(),
+                self.try_again_button(failed).into_iter().collect(),
+                None,
+            ),
+        )
     }
 
     /// What a failed reply's card draws that its incident does not hold.
@@ -471,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_reply_is_said_once_with_what_was_kept() {
+    fn a_failed_reply_is_said_once_with_when() {
         let (app, card, ..) = failed(
             Provider::Claude,
             vec![
@@ -483,12 +507,7 @@ mod tests {
         );
         let said = visible_text(&app, card).join("\n");
         assert_eq!(said.matches("temporarily at capacity").count(), 1, "{said}");
-        assert_eq!(
-            said.matches("Your message and the work so far are saved.")
-                .count(),
-            1,
-            "{said}"
-        );
+        assert_eq!(said.matches("Stopped ").count(), 1, "{said}");
         assert!(!said.contains("Finished"), "{said}");
         assert!(!said.contains("Failed "), "{said}");
         assert!(offers(&app, card));
@@ -512,7 +531,8 @@ mod tests {
                     chat_runtime(&app, card).failed_reply(),
                     Some(FailedReply {
                         worked,
-                        request: Some(request)
+                        request: Some(request),
+                        loaded: true,
                     }),
                     "{provider:?}"
                 );
@@ -752,14 +772,10 @@ mod tests {
     #[test]
     fn a_failed_codex_reply_can_be_tried_again() {
         let lost = || retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
-        for (done, kept, asks) in [
-            (vec![], "Your message is saved.", "Tidy the notes"),
-            (vec![lost()], "Your message is saved.", "Tidy the notes"),
-            (
-                vec![work(), lost()],
-                "Your message and the work so far are saved.",
-                CONTINUE,
-            ),
+        for (done, asks) in [
+            (vec![], "Tidy the notes"),
+            (vec![lost()], "Tidy the notes"),
+            (vec![work(), lost()], CONTINUE),
         ] {
             let mut items = vec![asked("ask", "Tidy the notes")];
             items.extend(done);
@@ -771,11 +787,187 @@ mod tests {
                 1,
                 "{said}"
             );
-            assert!(said.contains(kept), "{said}");
+            assert!(said.contains("Stopped "), "{said}");
+            assert_eq!(
+                said.contains("Its work so far is kept."),
+                asks == CONTINUE,
+                "{said}"
+            );
             drop(app.handle_chat_ui(Action::TryAgain(target)));
             drop(app.handle_chat_ui(Action::TryAgain(target)));
             assert_eq!(sent(&app, card), [asks]);
         }
+    }
+
+    const BLOCKED: &str = "stream disconnected before completion: Request blocked.";
+
+    /// The error as a history read again while the chat was open left it: a
+    /// second time, ahead of the outage that led to it.
+    #[test]
+    fn a_failure_ahead_of_its_outage_still_closes_the_turn() {
+        let lost = retry(chat::CODEX_RETRY_PREFIX, "Lost the connection");
+        for reported in [BLOCKED, "An error nobody has seen before"] {
+            let items = vec![
+                asked("ask", "Tidy the notes"),
+                work(),
+                error(Provider::Codex, "failed", reported),
+                lost.clone(),
+            ];
+            let (app, card, ..) = failed(Provider::Codex, items, None);
+            assert!(offers(&app, card), "{reported}");
+            let runtime = chat_runtime(&app, card);
+            assert_eq!(runtime.closing(), None, "{reported}");
+            let turn = runtime.turns.last().unwrap();
+            let [(before, _)] = runtime.placed_turn_notices(turn)[..] else {
+                panic!("one notice");
+            };
+            assert_eq!(before, runtime.turn_row_count(turn), "after all of it");
+        }
+    }
+
+    #[test]
+    fn a_refusal_that_gives_its_reason_says_it_on_the_card() {
+        let flagged = "This request has been flagged for possible cybersecurity risk.";
+        for (reported, given) in [(BLOCKED, false), (flagged, true)] {
+            let items = vec![
+                asked("ask", "Tidy the notes"),
+                work(),
+                error(Provider::Codex, "failed", reported),
+            ];
+            let (app, card, ..) = failed(Provider::Codex, items, Some(reported));
+            let said = visible_text(&app, card).join("\n");
+            assert!(said.contains("Codex's service refused to answer"), "{said}");
+            assert_eq!(said.matches(reported).count(), usize::from(given), "{said}");
+        }
+    }
+
+    #[test]
+    fn an_error_of_unknown_wording_is_named_plainly_with_its_words_under_details() {
+        let said = "Unhandled frame 0x1f in decoder";
+        for (provider, heading) in [
+            (Provider::Codex, "Codex stopped with an error"),
+            (Provider::Omp, "Oh My Pi stopped with an error"),
+        ] {
+            let items = vec![
+                asked("ask", "Tidy the notes"),
+                work(),
+                error(provider, "failed", said),
+            ];
+            let (mut app, card, target, _) = failed(provider, items, Some(said));
+            let shown = visible_text(&app, card).join("\n");
+            assert_eq!(shown.matches(heading).count(), 1, "{shown}");
+            assert!(!shown.contains(said), "{shown}");
+            assert!(shown.contains("Its work so far is kept."), "{shown}");
+            let key = chat_runtime(&app, card).failure_ui.incidents[0].key.clone();
+            drop(app.handle_chat_ui(Action::ToggleFailure(target, key.clone())));
+            let details = chat_runtime(&app, card).failure_details(&key).unwrap();
+            assert!(details.contains(said));
+        }
+    }
+
+    /// A long turn pushes the message it answers out of the loaded rows, as
+    /// it does in a chat opened again later.
+    #[test]
+    fn a_long_turn_can_be_tried_again_without_its_message_loaded() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
+            let items = vec![work(), error(provider, "failed", BLOCKED)];
+            let (mut app, card, target, handle) = failed(provider, items, None);
+            assert!(!offers(&app, card), "nothing says there is a message");
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_earlier = true;
+            });
+            assert!(offers(&app, card), "{provider:?}");
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
+            drop(app.handle_chat_ui(Action::TryAgain(target)));
+            assert_eq!(sent(&app, card), [CONTINUE]);
+        }
+        // The agent may have dropped a message nobody here can quote.
+        let items = vec![work(), error(Provider::Muse, "failed", BLOCKED)];
+        let (mut app, card, target, handle) = failed(Provider::Muse, items, None);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.has_earlier = true;
+        });
+        assert!(!offers(&app, card));
+        let said = visible_text(&app, card).join("\n");
+        assert!(
+            said.contains("Write what to do next to continue."),
+            "{said}"
+        );
+    }
+
+    /// The transcript's item, the snapshot's error and the note kept of it
+    /// are one failure, also where the message they concern isn't loaded.
+    #[test]
+    fn a_long_turns_failure_stays_one_once_another_message_follows() {
+        for provider in [Provider::Claude, Provider::Codex, Provider::Omp] {
+            let (mut app, card, target, handle) = {
+                let more = presentation_text("more", "Now the other notes.");
+                failed(provider, vec![work(), more], None)
+            };
+            publish(&mut app, target, &handle, |snapshot| {
+                snapshot.has_earlier = true;
+                snapshot.items.push(error(provider, "failed", BLOCKED));
+                snapshot.error = Some(BLOCKED.into());
+            });
+            assert!(offers(&app, card), "{provider:?}");
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
+            publish(&mut app, target, &handle, |snapshot| {
+                // The oldest loaded row makes room.
+                snapshot.items.remove(0);
+                snapshot.items.push(asked("next", "Go on"));
+                snapshot.items.push(presentation_text("done", "Done."));
+                snapshot.error = None;
+            });
+            let said = visible_text(&app, card).join("\n");
+            assert_eq!(
+                said.matches("service refused to answer").count(),
+                1,
+                "{said}"
+            );
+            assert_eq!(chat_runtime(&app, card).failure_ui.incidents.len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_failure_with_messages_since_is_one_line_of_the_record() {
+        let items = vec![
+            asked("ask", "Tidy the notes"),
+            work(),
+            error(Provider::Codex, "failed", BLOCKED),
+        ];
+        let (mut app, card, target, handle) = failed(Provider::Codex, items, Some(BLOCKED));
+        assert!(offers(&app, card));
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.items.push(asked("next", "Go on"));
+            snapshot.items.push(presentation_text("done", "Done."));
+            snapshot.detail.clear();
+            snapshot.error = None;
+            snapshot.finished_at = snapshot.finished_at.map(|at| at + 1);
+        });
+        assert!(!offers(&app, card));
+        let runtime = chat_runtime(&app, card);
+        let [incident] = &runtime.failure_ui.incidents[..] else {
+            panic!("one notice");
+        };
+        assert!(!incident.current());
+        assert!(!runtime.failure_notice(incident, None).1, "a line");
+        let said = visible_text(&app, card).join("\n");
+        assert_eq!(
+            said.matches("service refused to answer").count(),
+            1,
+            "{said}"
+        );
+        assert!(!said.contains("Stopped "), "{said}");
     }
 
     /// Errors about something else, which replace the one that ended the turn.

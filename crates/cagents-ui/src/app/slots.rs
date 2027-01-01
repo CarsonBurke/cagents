@@ -647,7 +647,8 @@ impl Cagents {
                 } else {
                     Task::none()
                 };
-                Task::batch([strip, self.save_window_view_soon()])
+                let close = self.close_stale_slot_picker().unwrap_or_else(Task::none);
+                Task::batch([strip, close, self.save_window_view_soon()])
             }
             Action::OpenInChannel(card) => {
                 // A pane with no place of its own would leave the window
@@ -704,6 +705,18 @@ impl Cagents {
         }
     }
 
+    /// Closes the open slot picker when the slot it was replacing has left the
+    /// workspace, or when workspace slots are no longer shown. Returns `Some`
+    /// only when a stale picker was actually closed.
+    pub(super) fn close_stale_slot_picker(&mut self) -> Option<Task<Message>> {
+        let stale = match self.slot_pick() {
+            Some(Pick::Replace(card)) => !self.is_workspace_slot(card),
+            Some(Pick::Add) => !self.slots_shown(),
+            None => false,
+        };
+        stale.then(|| self.update_palette(palette_ui::Action::Close))
+    }
+
     /// Where `card`, chosen in the slot picker, goes for `pick`, or `None`
     /// with the reason in `status` when it cannot go there. Checked before
     /// the picker closes, so a refusal stays in it.
@@ -717,7 +730,7 @@ impl Cagents {
                 None => {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
-                        "That slot has left the workspace. Close this list and choose a slot again.",
+                        "That slot has left the workspace.",
                     ));
                     return None;
                 }
@@ -1014,10 +1027,11 @@ impl Cagents {
         self.slots_ui.installed = true;
         let offset = self.slots_ui.saved_offset.take();
         let installed = self.install_strip(strip, offset, change);
+        let close = self.close_stale_slot_picker().unwrap_or_else(Task::none);
         if changed {
-            Task::batch([installed, self.save_window_view_soon()])
+            Task::batch([installed, close, self.save_window_view_soon()])
         } else {
-            installed
+            Task::batch([installed, close])
         }
     }
 
@@ -1113,7 +1127,9 @@ impl Cagents {
                 Task::batch([self.install_slots(), save])
             } else if self.slots_enabled() {
                 self.slots_ui.arrival = None;
-                self.leave_slots()
+                let leave = self.leave_slots();
+                let close = self.close_stale_slot_picker().unwrap_or_else(Task::none);
+                Task::batch([leave, close])
             } else {
                 // The experiment was turned off with the workspace showing:
                 // the window leaves it as Leave workspace would.
@@ -1124,10 +1140,11 @@ impl Cagents {
                 self.slots_ui.slots.entered_from = None;
                 let save = self.save_window_view_soon();
                 let leave = self.leave_slots();
+                let close = self.close_stale_slot_picker().unwrap_or_else(Task::none);
                 let open = open.map_or_else(Task::none, |card| {
                     self.dispatch(Message::Sidebar(SidebarAction::OpenCard { card }))
                 });
-                Task::batch([leave, open, save])
+                Task::batch([leave, close, open, save])
             });
         }
         if !on
@@ -1136,7 +1153,7 @@ impl Cagents {
                 .order()
                 .eq(self.slots_ui.slots.cards().iter().copied())
         {
-            return None;
+            return self.close_stale_slot_picker();
         }
         let strip = self.workspace.order().collect::<Vec<_>>();
         let slots = self.slots_ui.slots.cards().len();
@@ -1162,7 +1179,15 @@ impl Cagents {
         } else {
             Task::none()
         };
-        (followed.changed || followed.rebuild).then(|| Task::batch([rebuild, save]))
+        let close = self.close_stale_slot_picker();
+        if !followed.changed && !followed.rebuild {
+            return close;
+        }
+        let mut tasks = vec![rebuild, save];
+        if let Some(close) = close {
+            tasks.push(close);
+        }
+        Some(Task::batch(tasks))
     }
 
     /// Where leaving the workspace goes: to what the person was last
@@ -1446,7 +1471,7 @@ impl Cagents {
                         .width(Length::Fill),
                 )
                 .name(accessible_name)
-                .class(sidebar::highlighted_row_style(false))
+                .class(sidebar::sidebar_button_style(false))
                 .padding([0.0, space::S])
                 .height(Length::Fixed(40.0))
                 .width(Length::Fill)

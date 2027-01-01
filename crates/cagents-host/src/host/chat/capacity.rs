@@ -1257,7 +1257,16 @@ fn load_saved_page(session: &Session) -> Result<LoadedHistory, chat::protocol::S
             }
         }
     }
-    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+    chat::protocol::create_history_for_start(&session.launch)
+        .and_then(load_history_adapter)
+        .map_err(
+            |error| match chat::protocol::saved_transcript(&session.launch) {
+                Ok(chat::protocol::SavedTranscript::Missing) => {
+                    chat::protocol::SetupError::Unavailable(chat::failure::HISTORY_NOT_SAVED.into())
+                }
+                _ => error,
+            },
+        )
 }
 
 fn load_automation_history(
@@ -1366,7 +1375,7 @@ pub(in crate::host) fn open_saved_history(
         || session.native_continuity.retains_provider()
     {
         return Err(error(
-            "Read-only history must name a saved Claude or Codex conversation",
+            "Read-only history must name a conversation that its provider saved",
         ));
     }
     let attachment = {
@@ -1488,7 +1497,9 @@ fn install_saved_history(
         .is_some()
         .then(|| std::sync::mpsc::sync_channel(1))
         .unzip();
+    let execution_instance = uuid::Uuid::new_v4();
     let handle = Handle::start_owned(
+        &host.services().chat_workers(),
         spec,
         adapter,
         initial,
@@ -1502,7 +1513,7 @@ fn install_saved_history(
             {
                 let _ = ready.try_send(());
             }
-            changed(&weak, id, update);
+            changed_owned(&weak, id, execution_instance, update);
         },
     )
     .map_err(retryable_unavailable)?;
@@ -1545,7 +1556,6 @@ fn install_saved_history(
                 after_generation: handle.observe_next_update(),
                 ..Observation::default()
             };
-            let execution_instance = uuid::Uuid::new_v4();
             let subscribers = if client == 0 {
                 BTreeMap::new()
             } else {

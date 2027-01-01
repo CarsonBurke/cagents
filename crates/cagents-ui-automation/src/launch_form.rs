@@ -164,13 +164,7 @@ pub fn effort_label(effort: &str) -> Cow<'_, str> {
 
 /// The providers saved agent work can start, in the order the editors list
 /// them: those with native chat, which every saved launch runs as.
-pub const PROVIDERS: [Provider; 5] = [
-    Provider::Claude,
-    Provider::Codex,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub const PROVIDERS: [Provider; Provider::DISPLAY_ORDER.len()] = Provider::DISPLAY_ORDER;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelChoice {
@@ -409,7 +403,7 @@ impl ModelSelection {
             labels.push(if taken { chosen.to_owned() } else { label });
             choices.push(ModelChoice::Listed(chosen.to_owned()));
         }
-        labels.push("Another model…".to_owned());
+        labels.push("Another model".to_owned());
         choices.push(ModelChoice::Custom);
         let selected = if self.custom {
             choices.len() - 1

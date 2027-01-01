@@ -24,19 +24,16 @@ impl Cagents {
         if self.modal_is_open() {
             return None;
         }
-        self.forget_home_question()
+        self.account_menu_question()
             .or_else(|| self.usage_reset_question(true))
             .or_else(|| self.pane_question())
             .or_else(|| self.usage_reset_question(false))
     }
 
-    fn forget_home_question(&self) -> Option<(Question, Message)> {
-        self.account_forget_asked().then(|| {
-            (
-                Question::ForgetHome,
-                Message::AccountUi(account_ui::Action::RemoveCancel),
-            )
-        })
+    /// The question the open account menu asks in place of its items.
+    fn account_menu_question(&self) -> Option<(Question, Message)> {
+        self.account_menu_asks()
+            .map(|(question, dismiss)| (question, Message::AccountUi(dismiss)))
     }
 
     fn usage_reset_question(&self, in_popover: bool) -> Option<(Question, Message)> {
@@ -56,10 +53,9 @@ impl Cagents {
             return None;
         }
         match self.cards.get(&card)? {
-            // Its questions are asked in the review's summary, which a narrow
-            // card hides while a file is open: Escape can't answer what isn't
-            // there.
-            CardRuntime::PullRequests(pane) if self.review_summary_shown(card, pane) => {
+            // Its questions are asked in the review's header, which a branch in
+            // its place hides: Escape can't answer what isn't there.
+            CardRuntime::PullRequests(pane) if self.review_summary_shown(pane) => {
                 let (question, action) = pane.review.pane_question()?;
                 Some((question, Message::PullRequestReview { card, action }))
             }
@@ -83,20 +79,19 @@ impl Cagents {
 
     /// What Escape answers in an account's popups, ahead of the menu and
     /// popover they sit in, which would otherwise close around them: a
-    /// Forget home question goes back to its menu, and a usage reset asked
+    /// question an account menu asks goes back to that menu, and a usage reset asked
     /// in the account popover is withdrawn.
     ///
     /// Unlike a dialog, an inline question doesn't hold the keyboard, so a
     /// key a focused control captured, such as a composer interrupting its
     /// agent or a terminal taking Escape, was that control's and answers no
-    /// question. Forget home is the exception: it is asked inside an
-    /// account menu, which, like every popup, takes Escape however it
+    /// question. One asked inside an account menu is the exception: the menu, like every popup, takes Escape however it
     /// arrives, and backing out of the question is the menu's first step.
     pub(super) fn account_question_escape(&self, captured: bool) -> Option<Message> {
         if self.modal_is_open() {
             return None;
         }
-        self.forget_home_question()
+        self.account_menu_question()
             .or_else(|| {
                 (!captured)
                     .then(|| self.usage_reset_question(true))
@@ -138,8 +133,8 @@ impl Cagents {
         let Some(CardRuntime::PullRequests(pane)) = self.cards.get(&card) else {
             return None;
         };
-        // The popover hangs from the review's summary and hides with it.
-        if !self.review_summary_shown(card, pane) {
+        // The popover hangs from the review's header and hides with it.
+        if !self.review_summary_shown(pane) {
             return None;
         }
         pane.review

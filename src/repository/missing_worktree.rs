@@ -231,7 +231,7 @@ impl MissingWorktree {
             return Err(format!(
                 "cagents is still deleting or restoring the worktree at {place}. Try again in a \
                  moment. If it still says so after a few minutes and the app still lists that \
-                 worktree, choose Delete worktree… for it: that finishes the job or says what to \
+                 worktree, choose “Delete worktree” for it: that finishes the job or says what to \
                  do. {elsewhere}"
             ));
         }

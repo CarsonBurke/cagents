@@ -37,7 +37,7 @@ pub(super) fn shutdown(
         &source,
         paired.as_ref(),
         pin,
-        None,
+        CloseBasis::Attached,
     )?;
     // Explicit shutdown permits active work, but still needs the same
     // inspected family cleanup proof as a checked close. A plain worker
@@ -186,7 +186,7 @@ pub(super) fn release_completed(
         &source,
         paired.as_ref(),
         pin,
-        cleanup.capture.as_ref(),
+        CloseBasis::Saved(cleanup.capture.as_ref()),
     )?;
     if running {
         let outcome = handle.close_checked(allow_active);
@@ -331,7 +331,7 @@ pub(super) fn abandon_exited(
         &source,
         paired.as_ref(),
         pin,
-        capture.as_ref(),
+        CloseBasis::Saved(capture.as_ref()),
     )?;
     let outcome = handle.abandon_exited_terminal(close.deadline);
     match &outcome {
@@ -392,7 +392,11 @@ pub(super) fn close_checked(
         &source,
         paired.as_ref(),
         pin,
-        cleanup.capture.as_ref(),
+        if cleanup.source.is_none() && !inventory_close {
+            CloseBasis::Attached
+        } else {
+            CloseBasis::Saved(cleanup.capture.as_ref())
+        },
     )?;
     let outcome = if cleanup.source.is_some()
         && !allow_active

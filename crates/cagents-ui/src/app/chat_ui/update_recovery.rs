@@ -50,8 +50,8 @@ const HELD: &str = "The update couldn't reopen some chats. Any that were still r
 /// computer's daemon instead, while it is this window that has to reopen.
 fn held_steps(device: Option<&str>) -> String {
     let stop = device.map_or_else(
-        || "run \"cagents daemon stop\" and reopen cagents".to_owned(),
-        |device| format!("run \"cagents daemon stop\" on {device} and reopen cagents here"),
+        || "run `cagents daemon stop` and reopen cagents".to_owned(),
+        |device| format!("run `cagents daemon stop` on {device} and reopen cagents here"),
     );
     format!(
         "To get them back, let the chats and terminals that weren't reopened finish or close them, then {stop}. That also closes any you started since."
@@ -494,7 +494,7 @@ mod tests {
         ] {
             assert!(
                 text.contains(
-                    "run \"cagents daemon stop\" on recovery-test and reopen cagents here."
+                    "run `cagents daemon stop` on recovery-test and reopen cagents here."
                 ),
                 "{text}"
             );
@@ -588,11 +588,11 @@ mod tests {
     fn the_steps_for_ending_a_hold_name_the_device_the_window_shows() {
         assert_eq!(
             held_steps(Some("build-host")),
-            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run \"cagents daemon stop\" on build-host and reopen cagents here. That also closes any you started since."
+            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run `cagents daemon stop` on build-host and reopen cagents here. That also closes any you started since."
         );
         assert_eq!(
             held_steps(None),
-            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run \"cagents daemon stop\" and reopen cagents. That also closes any you started since."
+            "To get them back, let the chats and terminals that weren't reopened finish or close them, then run `cagents daemon stop` and reopen cagents. That also closes any you started since."
         );
     }
 }

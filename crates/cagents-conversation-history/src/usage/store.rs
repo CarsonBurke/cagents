@@ -272,6 +272,48 @@ impl Store {
         tx.commit().map_err(failed)
     }
 
+    /// Marks conversations cagents ran and returns those already present in the
+    /// store (whether newly marked or previously marked), so callers need not
+    /// re-send them on later sweeps while still retrying sessions whose
+    /// transcripts have not yet been indexed.
+    pub fn mark_hosted<'a>(
+        &mut self,
+        sessions: impl IntoIterator<Item = (Provider, &'a str)>,
+    ) -> Result<Vec<(Provider, String)>, String> {
+        self.flush()?;
+        let tx = self.db.transaction().map_err(failed)?;
+        let mut confirmed = Vec::new();
+        for (provider, session) in sessions {
+            let existing: Option<bool> = tx
+                .prepare_cached(
+                    "SELECT hosted FROM conversations WHERE provider = ?1 AND session = ?2",
+                )
+                .and_then(|mut statement| {
+                    statement
+                        .query_row(params![provider.executable(), session], |row| row.get(0))
+                        .optional()
+                })
+                .map_err(failed)?;
+            match existing {
+                Some(true) => confirmed.push((provider, session.to_owned())),
+                Some(false) => {
+                    tx.prepare_cached(
+                        "UPDATE conversations SET hosted = 1
+                         WHERE provider = ?1 AND session = ?2 AND hosted = 0",
+                    )
+                    .and_then(|mut statement| {
+                        statement.execute(params![provider.executable(), session])
+                    })
+                    .map_err(failed)?;
+                    confirmed.push((provider, session.to_owned()));
+                }
+                None => {}
+            }
+        }
+        tx.commit().map_err(failed)?;
+        Ok(confirmed)
+    }
+
     /// Takes the totals a live conversation reports at the end of a turn.
     ///
     /// The part of its cost that is new since the last ones covers the
@@ -394,6 +436,63 @@ impl Store {
         // or none.
         let tx = self.db.transaction().map_err(failed)?;
         recorded(&tx, from_ms, until_ms).map_err(failed)
+    }
+
+    /// Finds one main (non-helper) transcript path for each requested session
+    /// ID present in the store, without decoding every transcript in the table.
+    pub fn transcript_paths(&self, sessions: &[&str]) -> Result<HashMap<String, PathBuf>, String> {
+        let mut found = HashMap::new();
+        if sessions.is_empty() {
+            return Ok(found);
+        }
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT path, place FROM transcripts
+                 WHERE helps IS NULL AND instr(CAST(path AS TEXT), ?1) > 0
+                 LIMIT 8",
+            )
+            .map_err(failed)?;
+        for &session in sessions {
+            if session.is_empty() || found.contains_key(session) {
+                continue;
+            }
+            let rows = statement
+                .query_map([session], |row| {
+                    Ok((path(row, 0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(failed)?;
+            let mut fallback: Option<PathBuf> = None;
+            for row in rows {
+                let (transcript, place_bytes) = row.map_err(failed)?;
+                if transcript
+                    .components()
+                    .any(|part| part.as_os_str() == "subagents")
+                {
+                    continue;
+                }
+                let place: Place = postcard::from_bytes(&place_bytes).unwrap_or_default();
+                if place.is_helper() {
+                    continue;
+                }
+                if place.conversation().is_some_and(|id| id != session) {
+                    continue;
+                }
+                if transcript.is_file() {
+                    found.insert(session.to_owned(), transcript);
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(transcript);
+                }
+            }
+            if !found.contains_key(session)
+                && let Some(transcript) = fallback
+            {
+                found.insert(session.to_owned(), transcript);
+            }
+        }
+        Ok(found)
     }
 }
 

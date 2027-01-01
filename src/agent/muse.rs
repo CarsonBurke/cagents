@@ -123,6 +123,9 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
     permission_sandboxes: &[],
     approves_through_questions: false,
     acp: Some(super::Acp {
+        acp_program: None,
+        // Contributor mode stays off for cagents' ACP sessions.
+        acp_args: &["acp", "--contributor-mode", "off"],
         mode_option: "--approval-mode",
         effort_option: "--reasoning-effort",
         // Its terminal's approval modes, which its sessions call "Ask before
@@ -135,9 +138,32 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         ],
         default_mode: "on-request",
     }),
+    chat_title: "Muse chat",
+    family_label: "Muse",
+    search_aliases: &["muse", "meta"],
+    login_args: Some(&["login"]),
+    device_login_args: None,
+    home_variable: None,
+    preserved_env_prefixes: &["MUSE"],
+    ambient_root_env_vars: &["HOME", "XDG_DATA_HOME"],
     #[cfg(feature = "host")]
     forwards_to_native_child: false,
 };
+
+/// Where Muse keeps its durable session data: `$XDG_DATA_HOME/muse`, by the
+/// XDG Base Directory Specification (which ignores a relative `XDG_DATA_HOME`),
+/// falling back to `$HOME/.local/share/muse`.
+pub fn data_root_in(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    environment("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|data| data.is_absolute())
+        .or_else(|| {
+            environment("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| Path::new(&home).join(".local/share"))
+        })
+        .map(|data| data.join("muse"))
+}
 
 /// Directory entries looked at when finding a conversation by its ID, which
 /// alone does not say which day it was started on.
@@ -397,6 +423,21 @@ fn opening(launch: &crate::chat::Launch) -> Option<Opening> {
     Some(opening)
 }
 
+/// The permission mode, as a launch spec names it, in which Muse can only
+/// read and never asks: `denyUnmatched` (`dontAsk`) paired with
+/// `--disable-write` and `--disable-shell`, which `muse acp` fixes for the
+/// server's lifetime.
+pub const READ_ONLY: &str = "dontAsk/read-only";
+
+/// The options that launch Muse in [`READ_ONLY`]: deny unmatched actions and
+/// withhold non-shell workspace writes and shell execution.
+pub const READ_ONLY_OPTIONS: [&str; 4] = [
+    "--approval-mode",
+    "dontAsk",
+    "--disable-write",
+    "--disable-shell",
+];
+
 /// Muse's ACP mode identifiers paired with their cagents names.
 pub const SESSION_MODES: &[(&str, &str)] = &[
     ("promptUnmatched", "manual"),
@@ -413,6 +454,238 @@ pub fn approval_meaning(mode: &str) -> Option<&'static str> {
         .iter()
         .find(|(session, meaning)| *session == mode || *meaning == mode)
         .map(|(_, meaning)| *meaning)
+}
+
+/// Returns an actionable explanation when `stderr` shows a misconfigured
+/// `muse` wrapper script (for example, one that injects root options before a
+/// subcommand or points to a missing `muse-upstream`).
+pub fn wrapper_diagnostic(stderr: &str) -> Option<&'static str> {
+    let lower = stderr
+        .chars()
+        .take(4096)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if lower.contains("muse-upstream")
+        && (lower.contains("no such file")
+            || lower.contains("not found")
+            || lower.contains("cannot execute")
+            || lower.contains("permission denied"))
+    {
+        return Some(
+            "Your `muse` wrapper points to a missing or unrunnable `muse-upstream` binary. Reinstall Muse or put `muse-upstream` on PATH.",
+        );
+    }
+    let bad_arg = lower.contains("unexpected argument")
+        || lower.contains("unknown argument")
+        || lower.contains("unrecognized option");
+    let mentions_subcommand = lower.contains("'acp'")
+        || lower.contains("\"acp\"")
+        || lower.contains("`acp`")
+        || lower.contains("'usage'")
+        || lower.contains("\"usage\"")
+        || lower.contains("`usage`")
+        || lower.contains("before a subcommand");
+    if bad_arg && mentions_subcommand {
+        return Some(
+            "Your `muse` wrapper appears to pass options before the subcommand (`acp`/`usage`), which Muse refuses. Expose the unwrapped launcher as `muse-upstream` beside `muse` (or on PATH), or update the wrapper so subcommands come first.",
+        );
+    }
+    None
+}
+
+/// Recognizes a pushed Muse `subagent_result` event or `<subagent_result>`
+/// runtime context envelope and renders it as a subagent report delivery.
+pub fn subagent_result_delivery(
+    text: &str,
+    meta: Option<&Value>,
+) -> Option<crate::chat::ItemContent> {
+    let meta_source = meta.and_then(|meta| {
+        meta["source"]
+            .as_str()
+            .or_else(|| meta["dev.muse"]["source"].as_str())
+            .or_else(|| meta["sessionUpdate"].as_str())
+    });
+    let from_meta = meta_source == Some("subagent_result");
+    let trimmed = text.trim();
+    let wrapped = unwrap_tag(trimmed, "subagent_result");
+    if !from_meta && wrapped.is_none() {
+        return None;
+    }
+
+    let (open_attrs, inner) = match wrapped {
+        Some((attrs, body)) => (attrs, body.trim()),
+        None => ("", trimmed),
+    };
+
+    let mut sender = meta
+        .and_then(|meta| {
+            meta["subagent_id"]
+                .as_str()
+                .or_else(|| meta["dev.muse"]["subagent_id"].as_str())
+                .or_else(|| meta["agent_path"].as_str())
+                .or_else(|| meta["dev.muse"]["agent_path"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut from = meta
+        .and_then(|meta| {
+            meta["task_name"]
+                .as_str()
+                .or_else(|| meta["dev.muse"]["task_name"].as_str())
+                .or_else(|| meta["agent_path"].as_str())
+                .or_else(|| meta["dev.muse"]["agent_path"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let mut summary = meta
+        .and_then(|meta| {
+            meta["summary"]
+                .as_str()
+                .or_else(|| meta["dev.muse"]["summary"].as_str())
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_default();
+
+    if sender.is_empty()
+        && let Some(attr) = xml_attr(open_attrs, "subagent_id")
+            .or_else(|| xml_attr(open_attrs, "id"))
+            .or_else(|| xml_attr(open_attrs, "agent_path"))
+    {
+        sender = attr.to_owned();
+    }
+    if from.is_empty()
+        && let Some(attr) = xml_attr(open_attrs, "task_name")
+            .or_else(|| xml_attr(open_attrs, "name"))
+            .or_else(|| xml_attr(open_attrs, "agent_path"))
+    {
+        from = attr.to_owned();
+    }
+
+    let mut body = inner.to_owned();
+    if let Ok(parsed) = serde_json::from_str::<Value>(inner)
+        && parsed.is_object()
+    {
+        if sender.is_empty()
+            && let Some(id) = parsed["subagent_id"]
+                .as_str()
+                .or_else(|| parsed["agent_path"].as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            sender = id.to_owned();
+        }
+        if from.is_empty()
+            && let Some(name) = parsed["task_name"]
+                .as_str()
+                .or_else(|| parsed["agent_path"].as_str())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            from = name.to_owned();
+        }
+        if summary.is_empty()
+            && let Some(text) = parsed["summary"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
+            summary = text.to_owned();
+        }
+        if let Some(result) = ["result", "final_answer", "answer", "message", "summary"]
+            .into_iter()
+            .find_map(|key| {
+                parsed[key]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+            })
+        {
+            body = result.to_owned();
+        }
+    } else if wrapped.is_some() {
+        if sender.is_empty()
+            && let Some((_, id)) = unwrap_tag(inner, "subagent_id")
+                .or_else(|| unwrap_tag(inner, "agent_path"))
+                .filter(|(_, value)| !value.trim().is_empty())
+        {
+            sender = id.trim().to_owned();
+        }
+        if from.is_empty()
+            && let Some((_, name)) = unwrap_tag(inner, "task_name")
+                .or_else(|| unwrap_tag(inner, "agent_path"))
+                .filter(|(_, value)| !value.trim().is_empty())
+        {
+            from = name.trim().to_owned();
+        }
+        if summary.is_empty()
+            && let Some((_, text)) =
+                unwrap_tag(inner, "summary").filter(|(_, value)| !value.trim().is_empty())
+        {
+            summary = text.trim().to_owned();
+        }
+        if let Some((_, result)) = unwrap_tag(inner, "result")
+            .or_else(|| unwrap_tag(inner, "final_answer"))
+            .or_else(|| unwrap_tag(inner, "output"))
+            .or_else(|| unwrap_tag(inner, "message"))
+        {
+            body = result.trim().to_owned();
+        }
+    }
+
+    if from == sender {
+        from.clear();
+    }
+    if summary == body {
+        summary.clear();
+    }
+    if sender.is_empty() && from.is_empty() && body.is_empty() && summary.is_empty() {
+        return None;
+    }
+    Some(crate::chat::ItemContent::Delivery {
+        kind: crate::chat::DeliveryKind::Report,
+        from,
+        sender,
+        summary,
+        body,
+    })
+}
+
+fn unwrap_tag<'a>(text: &'a str, tag: &str) -> Option<(&'a str, &'a str)> {
+    let open = format!("<{tag}");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)?;
+    let after_name = &text[start + open.len()..];
+    let first = after_name.chars().next()?;
+    if first != '>' && !first.is_ascii_whitespace() {
+        return None;
+    }
+    let gt = after_name.find('>')?;
+    let attrs = &after_name[..gt];
+    let rest = &after_name[gt + 1..];
+    let end = rest.rfind(&close)?;
+    Some((attrs, &rest[..end]))
+}
+
+fn xml_attr<'a>(attrs: &'a str, name: &str) -> Option<&'a str> {
+    for quote in ['"', '\''] {
+        let prefix = format!("{name}={quote}");
+        if let Some(start) = attrs.find(&prefix) {
+            let rest = &attrs[start + prefix.len()..];
+            if let Some(end) = rest.find(quote) {
+                let value = rest[..end].trim();
+                if !value.is_empty() {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The executable a wrapper named `muse` conventionally runs.
@@ -525,5 +798,102 @@ mod tests {
         fs::create_dir(session).unwrap();
         symlink(other_log, log).unwrap();
         assert!(open_session_log(&root, SESSION).is_err());
+    }
+
+    #[test]
+    fn wrapper_diagnostic_explains_misconfigured_muse_wrappers() {
+        assert!(
+            wrapper_diagnostic(
+                "/home/user/.local/bin/muse: line 3: muse-upstream: No such file or directory"
+            )
+            .is_some_and(|msg| msg.contains("muse-upstream"))
+        );
+        assert!(
+            wrapper_diagnostic("error: unexpected argument 'acp' found")
+                .is_some_and(|msg| msg.contains("before the subcommand"))
+        );
+        assert!(
+            wrapper_diagnostic("muse: unknown argument 'usage'")
+                .is_some_and(|msg| msg.contains("before the subcommand"))
+        );
+        assert_eq!(wrapper_diagnostic("network unreachable"), None);
+    }
+
+    #[test]
+    fn subagent_result_delivery_parses_xml_json_and_metadata() {
+        use crate::chat::{DeliveryKind, ItemContent};
+        let xml = "<subagent_result subagent_id=\"sub-1\" task_name=\"Reviewer\"><summary>Review done</summary><result>All tests pass.</result></subagent_result>";
+        assert_eq!(
+            subagent_result_delivery(xml, None),
+            Some(ItemContent::Delivery {
+                kind: DeliveryKind::Report,
+                from: "Reviewer".into(),
+                sender: "sub-1".into(),
+                summary: "Review done".into(),
+                body: "All tests pass.".into(),
+            })
+        );
+
+        let meta = serde_json::json!({
+            "dev.muse": {
+                "source": "subagent_result",
+                "subagent_id": "sub-2",
+                "task_name": "Scout",
+            }
+        });
+        assert_eq!(
+            subagent_result_delivery("Found 3 call sites.", Some(&meta)),
+            Some(ItemContent::Delivery {
+                kind: DeliveryKind::Report,
+                from: "Scout".into(),
+                sender: "sub-2".into(),
+                summary: String::new(),
+                body: "Found 3 call sites.".into(),
+            })
+        );
+
+        let json_wrapped = "<subagent_result>{\"subagent_id\":\"sub-3\",\"final_answer\":\"Clean diff.\"}</subagent_result>";
+        assert_eq!(
+            subagent_result_delivery(json_wrapped, None),
+            Some(ItemContent::Delivery {
+                kind: DeliveryKind::Report,
+                from: String::new(),
+                sender: "sub-3".into(),
+                summary: String::new(),
+                body: "Clean diff.".into(),
+            })
+        );
+
+        assert_eq!(subagent_result_delivery("Ordinary prompt", None), None);
+    }
+
+    #[test]
+    fn data_root_in_follows_xdg_data_home_or_home_fallback() {
+        let env = |vars: &[(&str, &str)]| {
+            let map: HashMap<String, String> = vars
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
+            move |name: &str| map.get(name).cloned()
+        };
+        assert_eq!(
+            data_root_in(&env(&[("HOME", "/home/alice")])),
+            Some(PathBuf::from("/home/alice/.local/share/muse"))
+        );
+        assert_eq!(
+            data_root_in(&env(&[
+                ("HOME", "/home/alice"),
+                ("XDG_DATA_HOME", "relative/data"),
+            ])),
+            Some(PathBuf::from("/home/alice/.local/share/muse"))
+        );
+        assert_eq!(
+            data_root_in(&env(&[
+                ("HOME", "/home/alice"),
+                ("XDG_DATA_HOME", "/srv/xdg-data"),
+            ])),
+            Some(PathBuf::from("/srv/xdg-data/muse"))
+        );
+        assert_eq!(data_root_in(&env(&[])), None);
     }
 }

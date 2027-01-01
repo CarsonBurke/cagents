@@ -4494,3 +4494,89 @@ fn apply_local_with_panels_preserves_secondary_inspector_untracked_counts() {
         Some(3)
     );
 }
+
+#[test]
+fn untracked_watch_change_updates_non_inspected_sidebar_worktree() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().canonicalize().unwrap();
+    let main = root.join("main");
+    let feature = root.join("feature");
+    let snapshot = fixture(&main);
+    git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature",
+            feature.to_str().unwrap(),
+        ],
+    );
+    let project_id = ProjectId::new();
+    let (snapshot, _) = read_local(
+        project_id,
+        snapshot,
+        git_watch::Change {
+            topology: true,
+            ..Default::default()
+        },
+        CancellationToken::default(),
+    )
+    .unwrap();
+    let feature_id = snapshot
+        .worktrees
+        .iter()
+        .find(|(record, _)| record.path == feature)
+        .unwrap()
+        .0
+        .id;
+    let main_id = snapshot
+        .worktrees
+        .iter()
+        .find(|(record, _)| record.path == main)
+        .unwrap()
+        .0
+        .id;
+    let main_read_before = snapshot.read_at(main_id);
+
+    // Without an open Changes panel, an untracked-only watch change still
+    // skips workspace projection while queueing a targeted sidebar read.
+    let (mut app, _) = catalog_app(&snapshot);
+    let project = app.sidebar_model.projects[0].id;
+    app.refresh_ui
+        .git
+        .entries
+        .insert(project, Entry::new(snapshot.clone(), 1, None));
+    app.refresh_ui
+        .git
+        .work
+        .insert((project, feature_id), git_watch::Interest::Active);
+    let change = git_watch::Change {
+        untracked: BTreeSet::from([feature_id]),
+        ..Default::default()
+    };
+    assert!(
+        !app.apply_git_changes([(project, change.clone())]),
+        "untracked-only watch change skips workspace projection"
+    );
+    assert!(
+        app.refresh_ui.git.queue.contains(&project),
+        "non-inspected watched worktree queues a sidebar status read"
+    );
+
+    // The targeted read picks up the new untracked file without re-reading siblings.
+    fs::write(feature.join("new_file.rs"), "pub fn hi() {}\n").unwrap();
+    let (updated, _) =
+        read_local(project_id, snapshot, change, CancellationToken::default()).unwrap();
+    assert_eq!(updated.read_at(main_id), main_read_before);
+    apply_local(&mut app.sidebar_model.projects[0], &updated, None);
+    let feature_row = app.sidebar_model.projects[0]
+        .worktrees
+        .iter()
+        .find(|row| row.id == feature_id)
+        .unwrap();
+    assert_eq!(
+        sidebar::worktree_indicators(feature_row).dirty_count,
+        Some(1)
+    );
+}

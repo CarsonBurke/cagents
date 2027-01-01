@@ -108,7 +108,7 @@ fn arity(provider: Provider, flag: &str) -> Option<ArgumentArity> {
             _ => None,
         },
         // An ACP agent's terminal options are all it is started with.
-        Provider::Omp | Provider::Antigravity | Provider::Muse => {
+        provider if provider == Provider::Omp || provider.is_acp() => {
             if provider.is_value_option(flag) || (provider == Provider::Omp && flag == "--mode") {
                 Some(Value)
             } else if provider.is_switch(flag) {
@@ -117,6 +117,7 @@ fn arity(provider: Provider, flag: &str) -> Option<ArgumentArity> {
                 None
             }
         }
+        _ => None,
     }
 }
 

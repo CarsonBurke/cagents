@@ -15,12 +15,14 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::{Session, command_with_path, find_executable};
+use super::{
+    Session,
+    acp::{self, AUTH_REQUIRED, METHOD_NOT_FOUND},
+    command_with_path, find_executable,
+};
 use crate::{account::Account, agent::Provider};
 
-/// ACP's `auth_required` error code.
-const AUTH_REQUIRED: i64 = -32000;
-const METHOD_NOT_FOUND: i64 = -32601;
+const LIST_REFUSAL: &str = "cagents is only listing conversations";
 
 /// How long a listing may take, every page included.
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -65,19 +67,18 @@ pub async fn list(
 ) -> Result<Option<Vec<Listed>>, Unlisted> {
     let provider = account.provider;
     let label = super::cli_name(provider);
-    let arguments: &[&str] = match provider {
-        // Telemetry stays off for cagents' ACP sessions.
-        Provider::Antigravity => &["acp", "--disable-telemetry"],
-        // So does contributor mode, as in Muse's native chat.
-        Provider::Muse => &["acp", "--contributor-mode", "off"],
-        Provider::Claude | Provider::Codex | Provider::Omp => return Ok(None),
-    };
-    let Some(program) = find_executable(provider.executable(), search_path) else {
+    let Some(acp) = provider.acp() else {
         return Ok(None);
     };
-    // Muse's own executable is a wrapper; its upstream one serves ACP.
+    let arguments = acp.acp_args;
+    let Some(program) = find_executable(acp.server_program(provider), search_path) else {
+        return Ok(None);
+    };
+    // Resolves a separate ACP binary or wrapper's upstream executable (such as
+    // Muse's `muse-upstream`).
     let program = match program.to_str() {
-        Some(found) => PathBuf::from(provider.subcommand_program(
+        Some(found) => PathBuf::from(acp.resolve_program(
+            provider,
             found,
             Path::new("/"),
             search_path.and_then(OsStr::to_str).unwrap_or_default(),
@@ -97,7 +98,11 @@ pub async fn list(
             command_with_path(account, &program, search_path)
         };
         if provider == Provider::Muse {
+            command.env("MUSE_NO_AUTO_UPDATE", "1");
             data = muse_data(&command);
+        }
+        if provider == Provider::OpenCode {
+            command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
         }
         command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
@@ -176,15 +181,10 @@ impl From<String> for Asked {
 
 /// `initialize`, then `session/list` page by page.
 async fn ask(session: &mut Session) -> Result<Option<Vec<Listed>>, Asked> {
-    session
-        .send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
-            "protocolVersion": 1,
-            "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false},
-            "clientInfo": {"name": "cagents", "title": "cagents", "version": env!("CARGO_PKG_VERSION")},
-        }}))
-        .await?;
-    let initialized = reply(session, 1).await?.map_err(|error| refusal(&error))?;
-    if !initialized["agentCapabilities"]["sessionCapabilities"]["list"].is_object() {
+    let initialized = acp::initialize(session, LIST_REFUSAL)
+        .await?
+        .map_err(|error| refusal(&error.value))?;
+    if !initialized.capabilities["sessionCapabilities"]["list"].is_object() {
         return Ok(None);
     }
     let mut listed = Vec::new();
@@ -199,7 +199,7 @@ async fn ask(session: &mut Session) -> Result<Option<Vec<Listed>>, Asked> {
         session
             .send(&json!({"jsonrpc": "2.0", "id": id, "method": "session/list", "params": params}))
             .await?;
-        let result = match reply(session, id).await? {
+        let result = match acp::response(session, id, LIST_REFUSAL).await?.value {
             Ok(result) => result,
             Err(error) if error["code"].as_i64() == Some(METHOD_NOT_FOUND) => {
                 return Ok(None);
@@ -270,31 +270,6 @@ fn refusal(error: &Value) -> Asked {
     )
 }
 
-/// The reply to request `id`, refusing any request of the agent's own and
-/// passing over its notifications.
-async fn reply(session: &mut Session, id: u64) -> Result<Result<Value, Value>, String> {
-    loop {
-        let frame = session.next().await?;
-        if frame.get("method").is_some() {
-            if let Some(request) = frame.get("id") {
-                session
-                    .send(&json!({"jsonrpc": "2.0", "id": request, "error": {
-                        "code": METHOD_NOT_FOUND, "message": "cagents is only listing conversations",
-                    }}))
-                    .await?;
-            }
-            continue;
-        }
-        if frame["id"].as_u64() != Some(id) {
-            continue;
-        }
-        return Ok(match frame.get("error") {
-            Some(error) => Err(error.clone()),
-            None => Ok(frame["result"].clone()),
-        });
-    }
-}
-
 /// Which of `ids`, conversations `provider` keeps under `root`, a running
 /// process holds now, by the lock the agent takes on a conversation while
 /// it runs it:
@@ -329,7 +304,7 @@ pub fn held<'a>(
             })
             .collect(),
         Provider::Muse => muse_session_locks(&root.join("sessions"), &ids),
-        Provider::Claude | Provider::Codex | Provider::Omp => Vec::new(),
+        _ => Vec::new(),
     };
     #[cfg(target_os = "linux")]
     return held_linux(locks, Path::new("/proc"), || {

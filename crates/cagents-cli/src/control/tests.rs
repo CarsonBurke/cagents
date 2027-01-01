@@ -249,6 +249,10 @@ fn error_exit_code_maps_timeouts_and_shutdown_timeouts_to_three() {
         ExitCode::from(3)
     );
     assert_eq!(
+        error_exit_code(&AppError::new("asks_first", "not sent")),
+        ExitCode::from(6)
+    );
+    assert_eq!(
         error_exit_code(&AppError::new("protocol", "bad request")),
         ExitCode::FAILURE
     );

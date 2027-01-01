@@ -95,6 +95,9 @@ pub fn start_off(
         Provider::Omp => sentences.push(
             "Oh My Pi can’t leave out what a project brings. Its extensions, hooks, MCP servers, rules and skills still run.".into(),
         ),
+        Provider::OpenCode => sentences.push(
+            "OpenCode can’t leave out what a project brings. Its project config, MCP servers, agents, commands and skills may still run.".into(),
+        ),
     }
     Some(off(Some(place), settings_unread, sentences))
 }

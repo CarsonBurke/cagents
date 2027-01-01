@@ -66,6 +66,7 @@ fn sessions_wide(
         widened: false,
         answerers_left_out: 0,
         elsewhere: &Elsewhere::default(),
+        omitted_devices: &[],
     };
     sessions_human(directory, placement, &listing, WIDE, now)
 }
@@ -227,11 +228,12 @@ fn a_large_state_lists_in_a_bounded_page() {
         widened: true,
         answerers_left_out: 0,
         elsewhere: &Elsewhere::default(),
+        omitted_devices: &[],
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     let (lines, bytes) = size(&human);
     assert!(
-        lines <= 30 && bytes <= 3_300,
+        lines <= 30 && bytes <= 3_200,
         "{lines} lines, {bytes} bytes:\n{human}"
     );
     // Every line keeps to the width, the hint's too.
@@ -304,12 +306,15 @@ fn a_large_state_lists_in_a_bounded_page() {
     assert!(all.lines().all(|line| fits(line, bounds.width)), "{all}");
 }
 
-/// #7395: a plain shell's whole ID and long account labels leave a row's
-/// context too little room, so the labels are cut and the row still fits.
+/// #7395: IDs that only their last digit tells apart and long account labels
+/// leave a row's context too little room, so the labels are cut and the row
+/// still fits.
 #[test]
-fn long_account_labels_give_way_beside_a_shells_whole_id() {
+fn long_account_labels_give_way_beside_long_ids() {
     let now = 1_800_000_000_000;
     let mut directory = large_directory(now);
+    directory.sessions.last_mut().unwrap().session.id =
+        "ffffffff-0000-4000-8000-000000000001".parse().unwrap();
     for member in directory.caller.iter_mut().chain(&mut directory.sessions) {
         if let Some(account) = &mut member.account {
             account.label = Some(format!(
@@ -328,6 +333,7 @@ fn long_account_labels_give_way_beside_a_shells_whole_id() {
         widened: true,
         answerers_left_out: 0,
         elsewhere: &Elsewhere::default(),
+        omitted_devices: &[],
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, bounds, now);
     assert!(
@@ -466,16 +472,17 @@ fn a_crowded_row_gives_way_by_what_matters_least() {
     }
 }
 
-/// A reason whose last grapheme is wider than its characters still
-/// gives way. With several reasons the short one leaves room for the rest.
+/// A reason yields before a readable title is crushed, and a grapheme wider
+/// than its characters still fits within the row. With several reasons the
+/// short one leaves room for the rest.
 #[test]
 fn a_row_cuts_each_reason_to_its_share() {
     let parts = vec![
         Part::Title("x".repeat(20)),
-        Part::Reason(format!("{}#\u{fe0f}…", "a".repeat(26))),
+        Part::Reason(format!("{}#\u{fe0f}…", "a".repeat(15))),
     ];
     let row = fitted(parts, MIN_CONTEXT_WIDTH);
-    assert_eq!(row, format!("\"{}…\"; {}…", "x".repeat(15), "a".repeat(19)));
+    assert_eq!(row, format!("\"{}\"; {}…", "x".repeat(20), "a".repeat(15)));
     assert_eq!(row.width(), MIN_CONTEXT_WIDTH);
 
     let parts = vec![
@@ -916,6 +923,66 @@ fn a_providers_long_reset_wording_is_cut() {
     assert!(reset.width() <= 28 && reset.ends_with('…'), "{shown}");
 }
 
+/// `cagents send` asks first only where the context is large and the cache is
+/// known to be gone. A lifetime nothing measured counts only after a day.
+#[test]
+fn a_sender_is_asked_only_about_a_chat_known_to_be_cold() {
+    use cagents::agent_execution::directory::{ContextUsage, PromptCache, TtlBasis};
+    const HOUR: u64 = 3600 * 1000;
+    let mut told = live(entry());
+    told.active_at = Some(0);
+    told.cache = Some(PromptCache {
+        requested_at: 0,
+        ttl_ms: HOUR,
+        basis: TtlBasis::Reported,
+        context_tokens: 160_000,
+    });
+    assert_eq!(told.asked_about(HOUR - 1), None);
+    let cost = told.asked_about(14 * HOUR).unwrap();
+    assert_eq!(
+        (cost.inactive_ms, cost.context_tokens),
+        (14 * HOUR, 160_000)
+    );
+
+    let mut small = told.clone();
+    small.cache.as_mut().unwrap().context_tokens = 100_000;
+    assert_eq!(small.asked_about(14 * HOUR), None);
+    assert!(small.wake_cost(14 * HOUR).is_some());
+    let mut limited = told.clone();
+    limited.limit = Some(UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: None,
+        resets_at: None,
+    });
+    assert_eq!(limited.asked_about(14 * HOUR), None);
+
+    let mut assumed = told.clone();
+    assumed.cache.as_mut().unwrap().basis = TtlBasis::Assumed;
+    let mut guessed = told.clone();
+    guessed.cache = None;
+    guessed.context = Some(ContextUsage {
+        tokens: 160_000,
+        budget: None,
+    });
+    // One that waits for an answer was active when it asked.
+    let mut asking = guessed.clone();
+    asking.session.state = ActivityState::Approval;
+    asking.request = Some(
+        serde_json::from_value(json!({"kind": "Approval", "summary": "Run cargo test?"})).unwrap(),
+    );
+    asking.request.as_mut().unwrap().asked_at_ms = Some(10 * HOUR);
+    assert_eq!(asking.asked_about(34 * HOUR - 1), None);
+    assert_eq!(
+        asking.asked_about(34 * HOUR).unwrap().inactive_ms,
+        24 * HOUR
+    );
+    for untold in [assumed, guessed] {
+        assert!(untold.wake_cost(14 * HOUR).is_some());
+        assert_eq!(untold.asked_about(24 * HOUR - 1), None);
+        assert!(untold.asked_about(24 * HOUR).is_some());
+    }
+}
+
 /// What an agent left running is said in every form of a listing, and
 /// nowhere once it exits or is back at work.
 #[test]
@@ -1237,18 +1304,19 @@ fn sessions_on_linked_devices_list_with_their_device() {
         widened: false,
         answerers_left_out: 0,
         elsewhere: &elsewhere,
+        omitted_devices: &[],
     };
     let human = sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, 0);
     let table = human.split("\nhint:").next().unwrap();
     assert_eq!(
         table,
         [
-            "SESSION                               DEVICE     PROVIDER  STATE         CONTEXT",
-            "lab:7c0fba49                          lab        codex     working       \"Run the tests\"; [api]; my agent lab:51c3e8a2",
-            "00000000                              local      claude    waiting       \"Fix login\"; [Fixture]; /fixture/linked",
-            "lab:3e81d0aa                          lab, rack  newcomer  left running  \"Port the parser\"; [api]",
-            "lab:5d2e90c4                          lab        unknown   unknown       \"Tidy the docs\"; [api]",
-            "aaaaaaaa-0000-4000-8000-000000000001  lab        shell     -             \"htop\"; [api]",
+            "SESSION       DEVICE     PROVIDER  STATE         CONTEXT",
+            "lab:7c0fba49  lab        codex     working       \"Run the tests\"; [api]; my agent lab:51c3e8a2",
+            "00000000      local      claude    waiting       \"Fix login\"; [Fixture]; /fixture/linked",
+            "lab:3e81d0aa  lab, rack  newcomer  left running  \"Port the parser\"; [api]",
+            "lab:5d2e90c4  lab        unknown   unknown       \"Tidy the docs\"; [api]",
+            "aaaaaaaa      lab        shell     -             \"htop\"; [api]",
             "(+2 more chats and terminals on lab)",
             "(nas is out of reach, so what runs there isn't listed: timed out)",
             "(older needs a newer cagents before what runs there can be listed; update it with `cagents device update older`)",
@@ -1386,6 +1454,7 @@ fn an_empty_listing_still_says_which_devices_it_lacks() {
         widened: false,
         answerers_left_out: 0,
         elsewhere: &elsewhere,
+        omitted_devices: &[],
     };
     let bounds = Bounds {
         rows: 20,
@@ -2075,6 +2144,7 @@ fn a_listing_says_how_many_prompt_answering_sessions_it_left_out() {
             widened: false,
             answerers_left_out: left_out,
             elsewhere: &Elsewhere::default(),
+            omitted_devices: &[],
         };
         sessions_human(&directory(scope), &BTreeMap::new(), &listing, bounds, 0)
     };
@@ -2333,8 +2403,8 @@ fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
     ));
     assert_eq!(
         list_wide(std::iter::once(Row::from(&caller)), 0),
-        "SESSION                               PROVIDER  CONTEXT\n\
-             00000000-0000-4000-8000-000000000001  shell     me"
+        "SESSION   PROVIDER  CONTEXT\n\
+             00000000  shell     me"
     );
 }
 
@@ -2342,11 +2412,11 @@ fn readable_sessions_empty_and_plain_shell_rows_are_explicit() {
 /// that shell whose provider has not said what it is doing.
 fn shell_and_agent() -> [Member; 3] {
     let caller = live(shell(
-        "00000000-0000-4000-8000-000000000011",
+        "51000000-0000-4000-8000-000000000011",
         Relation::Myself,
     ));
     let parent = live(shell(
-        "00000000-0000-4000-8000-000000000012",
+        "52000000-0000-4000-8000-000000000012",
         Relation::Parent,
     ));
     let agent = live(Entry {
@@ -2373,16 +2443,55 @@ fn a_shells_state_is_blank_beside_agents() {
     let rows = |parent: &Member| list_wide([&caller, parent, &agent].into_iter().map(Row::from), 0);
     assert_eq!(
         rows(&parent),
-        "SESSION                               PROVIDER  STATE    CONTEXT\n\
-             00000000-0000-4000-8000-000000000011  shell     -        me\n\
-             00000000-0000-4000-8000-000000000012  shell     -        my parent\n\
-             7c0fba49                              claude    unknown"
+        "SESSION   PROVIDER  STATE    CONTEXT\n\
+             51000000  shell     -        me\n\
+             52000000  shell     -        my parent\n\
+             7c0fba49  claude    unknown"
     );
     parent.exited = true;
     assert_eq!(
         rows(&parent).lines().nth(2).unwrap(),
-        "00000000-0000-4000-8000-000000000012  shell     exited   my parent"
+        "52000000  shell     exited   my parent"
     );
+}
+
+/// A shell's ID is shortened as a chat's is, to what `terminal` commands take:
+/// longer where a listed one starts alike, and refused with every whole ID it
+/// could mean where another terminal starts so.
+#[test]
+fn a_shells_short_id_names_only_it() {
+    let ids: [TerminalId; 3] = [
+        "9f005968-f15a-4000-8000-000000000001".parse().unwrap(),
+        "9f005968-f15b-4000-8000-000000000002".parse().unwrap(),
+        "9f005968-f15b-4000-8000-000000000003".parse().unwrap(),
+    ];
+    let shells = ids.map(|id| live(shell(&id.to_string(), Relation::Peer)));
+    let shown = |shells: &[Member]| -> Vec<String> {
+        list_wide(shells.iter().map(Row::from), 0)
+            .lines()
+            .skip(1)
+            .map(|line| line.split_whitespace().next().unwrap().to_owned())
+            .collect()
+    };
+    let named = |id: &str, among: &[TerminalId]| {
+        super::super::channels::only_id(among.iter().copied(), id, "terminal")
+    };
+    let rows = shown(&shells[..2]);
+    assert_eq!(rows, ["9f005968-f15a", "9f005968-f15b"]);
+    for (row, id) in rows.iter().zip(ids) {
+        assert_eq!(named(row, &ids[..2]).unwrap(), Some(id));
+    }
+    // One started since, or left out of the listing, shares the second's.
+    let error = named(&rows[1], &ids).unwrap_err();
+    assert_eq!(error.kind, "ambiguous");
+    assert!(
+        error.message.contains(&ids[1].to_string())
+            && error.message.contains(&ids[2].to_string())
+            && !error.message.contains(&ids[0].to_string()),
+        "{}",
+        error.message
+    );
+    assert_eq!(shown(&shells[..1]), ["9f005968"]);
 }
 
 /// #5706: `--json` leaves out a state a shell does not have, and
@@ -2394,7 +2503,7 @@ fn a_shells_json_row_has_no_state() {
     assert_eq!(
         session_row(&caller, None, Detail::Sparse, 0),
         json!({
-            "id": "00000000-0000-4000-8000-000000000011",
+            "id": "51000000-0000-4000-8000-000000000011",
             "relation": "me",
             "surface": "terminal",
         })
@@ -2697,6 +2806,46 @@ fn rollup_and_topology_human_surface_cold_caches_providers_accounts_and_blocks()
         "expected a limited session among the states of the tree header:\n{tree}"
     );
     assert!(tree.contains("Pending approvals (1):"));
+    let approval_line = tree
+        .lines()
+        .skip_while(|line| !line.starts_with("Pending approvals"))
+        .nth(1)
+        .expect("approval line");
+    let full_id = sessions.sessions[0].session.id.to_string();
+    let short_id = &full_id[..8];
+    assert!(
+        approval_line.starts_with(&format!("  {short_id} (")),
+        "pending approval should use minimal unique prefix, got: {approval_line}"
+    );
+    assert!(
+        !approval_line.contains(&full_id),
+        "pending approval should not print raw 36-char UUID: {approval_line}"
+    );
+
+    // Colliding 8-char prefixes expand past the hyphen in both tree and pending approvals.
+    let mut first = sessions.sessions[0].clone();
+    first.session.id = "abcdef00-0000-4000-8000-000000000001".parse().unwrap();
+    let mut second = sessions.sessions[1].clone();
+    second.session.id = "abcdef00-1000-4000-8000-000000000002".parse().unwrap();
+    let colliding_tree = topology_human(&cagents::agent_execution::topology::build_topology(
+        &Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: vec![first, second],
+        },
+    ));
+    assert!(
+        colliding_tree.contains("  abcdef00-0 ("),
+        "{colliding_tree}"
+    );
+    assert!(
+        colliding_tree.contains("abcdef00-1  codex"),
+        "{colliding_tree}"
+    );
+    assert!(
+        !colliding_tree.contains("abcdef00-0000-4000"),
+        "{colliding_tree}"
+    );
 
     let rollup = rollup_human(
         &cagents::agent_execution::topology::build_rollup_at(&sessions, now),
@@ -3232,4 +3381,463 @@ fn watch_suppresses_ansi_clear_screen_on_dumb_or_empty_term() {
         tty_rendered.starts_with("\x1b[2J\x1b[HWatching chats and terminals every 2s"),
         "{tty_rendered:?}"
     );
+}
+
+#[test]
+fn account_column_shrinks_to_keep_titles_readable_at_100_and_120_columns() {
+    const MINUTE: u64 = 60_000;
+    let now = 1_800_000_000_000;
+    let email = |name: &str, suffix: &str| SessionAccount {
+        id: format!("claude/a84362d7-c93d-4130-af49-34e6fd23b5{suffix}")
+            .parse()
+            .unwrap(),
+        label: Some(format!("{name}.engineering@company-domain.example")),
+        status: Some(cagents::account::UsageStatus::Ok),
+        ..account(0.8, false)
+    };
+    let make_row = |id: &str, title: &str, account: SessionAccount, failure: Option<&str>| {
+        let mut session = entry();
+        session.id = id.parse().unwrap();
+        session.lineage = Lineage(session.id);
+        session.relation = Relation::Peer;
+        session.delegation = None;
+        session.view_scope = None;
+        session.title = Some(title.into());
+        session.state = if failure.is_some() {
+            ActivityState::Idle
+        } else {
+            ActivityState::Working
+        };
+        let mut member = live(session);
+        member.account = Some(account);
+        member.active_at = Some(now - 5 * MINUTE);
+        member.failure = failure.map(str::to_owned);
+        member
+    };
+    let rows = [
+        make_row(
+            "11111111-0000-4000-8000-000000000001",
+            "Fix authentication middleware timeout on slow proxies",
+            email("alice", "01"),
+            Some("provider exited with status 1 while running test suite"),
+        ),
+        make_row(
+            "22222222-0000-4000-8000-000000000002",
+            "Refactor billing ledger reconciliation worker",
+            email("bob", "02"),
+            None,
+        ),
+    ];
+
+    for width in [100, 120] {
+        let rendered = list_human(
+            rows.iter().map(Row::from),
+            None,
+            None,
+            None,
+            Bounds { rows: 20, width },
+            now,
+        )
+        .text;
+        let table_lines: Vec<&str> = rendered
+            .lines()
+            .take_while(|line| !line.starts_with('('))
+            .collect();
+        for line in &table_lines {
+            assert!(
+                line.width() <= width,
+                "width={width}: line exceeded budget ({}): {line}\n{rendered}",
+                line.width()
+            );
+        }
+        // ACCOUNT shrank from LABEL_WIDTH (24) rather than starving CONTEXT.
+        assert!(
+            !rendered.contains("alice.engineering@compa"),
+            "width={width}: ACCOUNT should shrink before starving CONTEXT:\n{rendered}"
+        );
+        // Both rows keep a readable title (>= READABLE_TITLE_WIDTH) and their age.
+        let first_row = table_lines[1];
+        assert!(
+            first_row.contains("\"Fix authentication middleware"),
+            "width={width}: first title was crushed:\n{rendered}"
+        );
+        assert!(
+            first_row.contains("active 5 min ago"),
+            "width={width}: age was dropped:\n{rendered}"
+        );
+        let second_row = table_lines[2];
+        assert!(
+            second_row.contains("\"Refactor billing ledger reconc"),
+            "width={width}: second title was crushed:\n{rendered}"
+        );
+        assert!(
+            second_row.contains("active 5 min ago"),
+            "width={width}: age was dropped:\n{rendered}"
+        );
+        if width == 120 {
+            assert!(
+                first_row.contains("failed: provider"),
+                "width=120: shortened reason should fit beside readable title + age:\n{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn reason_yields_before_crushing_readable_title_and_never_drops_age() {
+    let parts = || {
+        vec![
+            Part::Title("Implement the new authentication middleware".into()),
+            Part::Essential("active 5 min ago".into()),
+            Part::Reason("needs (waiting 3m): Run cargo test --workspace".into()),
+            Part::Optional(Rank::Project, "[backend]".into()),
+        ]
+    };
+    // Room 70: readable title (>= 32 chars) + age + a cleanly clipped reason,
+    // without crushing the title.
+    let at_70 = fitted(parts(), 70);
+    assert!(at_70.width() <= 70, "{at_70}");
+    assert!(
+        at_70.starts_with(
+            "\"Implement the new authentication…\"; active 5 min ago; needs (waiting…"
+        ),
+        "{at_70}"
+    );
+
+    // Room 58: only 4 columns would remain for Reason (< MIN_SHORT_REASON_WIDTH),
+    // so Reason is dropped cleanly instead of leaving a useless stub or crushing Title.
+    let at_58 = fitted(parts(), 58);
+    assert!(at_58.width() <= 58, "{at_58}");
+    assert!(
+        at_58.contains("active 5 min ago") && !at_58.contains("needs"),
+        "{at_58}"
+    );
+    assert!(
+        at_58.starts_with("\"Implement the new authentication midd…\""),
+        "{at_58}"
+    );
+
+    // Room 45: narrower than readable title + age (52). Reason drops first, age
+    // stays intact, and Title uses all remaining width (25 cols > MIN_TITLE_WIDTH).
+    let at_45 = fitted(parts(), 45);
+    assert!(at_45.width() <= 45, "{at_45}");
+    assert!(
+        at_45.ends_with("\"; active 5 min ago") && !at_45.contains("needs"),
+        "{at_45}"
+    );
+    assert!(at_45.starts_with("\"Implement the new authe"), "{at_45}");
+}
+
+#[test]
+fn linked_devices_mode_includes_attention_and_notes_omitted_listings() {
+    let base = || SessionsArgs {
+        all: false,
+        project: None,
+        channel: None,
+        limit: None,
+        tree: false,
+        rollup: false,
+        provider: None,
+        attention: false,
+        watch: None,
+        fields: FieldsArgs::default(),
+    };
+    // `--attention` checks linked computers by default in both human and JSON modes.
+    let attention = SessionsArgs {
+        attention: true,
+        ..base()
+    };
+    assert_eq!(
+        linked_devices_mode(&attention, false, true),
+        LinkedDevices::Include
+    );
+    assert_eq!(
+        linked_devices_mode(&attention, false, false),
+        LinkedDevices::Include
+    );
+    // Restricted by `--device`, `--project`, `--tree`, or `--rollup`: never queries Elsewhere to include.
+    assert_eq!(
+        linked_devices_mode(&attention, true, true),
+        LinkedDevices::Skip
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                project: Some(PathBuf::from("shop")),
+                ..attention.clone()
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::Skip
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                tree: true,
+                ..attention.clone()
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::NoteOmitted
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                rollup: true,
+                ..attention
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::NoteOmitted
+    );
+
+    // Plain `ls`, `--all --tree`, and `--all --rollup` note omitted linked computers in human mode.
+    assert_eq!(
+        linked_devices_mode(&base(), false, true),
+        LinkedDevices::NoteOmitted
+    );
+    assert_eq!(
+        linked_devices_mode(&base(), false, false),
+        LinkedDevices::Skip
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                all: true,
+                tree: true,
+                ..base()
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::NoteOmitted
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                all: true,
+                rollup: true,
+                ..base()
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::NoteOmitted
+    );
+    assert_eq!(
+        linked_devices_mode(
+            &SessionsArgs {
+                all: true,
+                ..base()
+            },
+            false,
+            true,
+        ),
+        LinkedDevices::Include
+    );
+}
+
+#[test]
+fn attention_filter_surfaces_linked_computer_waiting_and_failed_chats() {
+    use cagents::device_trust::{
+        DeviceSessions, DirectoryRow, ElsewhereRow, RelayState, RowOwner, RowState,
+    };
+
+    let row = |id: &str, title: &str, state: RowState| ElsewhereRow {
+        row: DirectoryRow {
+            session: id.parse().unwrap(),
+            lineage: Lineage(id.parse().unwrap()),
+            terminal: false,
+            name: None,
+            provider: Some("claude".into()),
+            title: Some(title.into()),
+            project: Some("api".into()),
+            state,
+            owner: RowOwner::Person,
+            agent: None,
+            run: None,
+        },
+        yours: false,
+    };
+    let devices = vec![DeviceSessions {
+        device: "fw16".into(),
+        state: RelayState::Connected,
+        rows: vec![
+            row(
+                "11111111-0000-4000-8000-000000000001",
+                "Approve migration",
+                RowState::Approval,
+            ),
+            row(
+                "22222222-0000-4000-8000-000000000002",
+                "Broken deploy",
+                RowState::Failed,
+            ),
+            row(
+                "33333333-0000-4000-8000-000000000003",
+                "Quiet idle chat",
+                RowState::Idle,
+            ),
+        ],
+        left_out: 0,
+    }];
+    let mut directory = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: Vec::new(),
+    };
+    let elsewhere = Elsewhere::join(Ok(devices), &mut directory);
+    let filtered = cagents::agent_execution::topology::SessionFilter {
+        provider: None,
+        attention: true,
+    }
+    .filter_sessions(directory);
+    let rendered = sessions_human(
+        &filtered,
+        &BTreeMap::new(),
+        &Listing {
+            program: "cagents",
+            again: "cagents ls --attention",
+            widened: false,
+            answerers_left_out: 0,
+            elsewhere: &elsewhere,
+            omitted_devices: &[],
+        },
+        WIDE,
+        0,
+    );
+    assert!(rendered.contains("fw16:11111111"), "{rendered}");
+    assert!(rendered.contains("Approve migration"), "{rendered}");
+    assert!(rendered.contains("fw16:22222222"), "{rendered}");
+    assert!(rendered.contains("Broken deploy"), "{rendered}");
+    assert!(!rendered.contains("Quiet idle chat"), "{rendered}");
+    assert!(
+        !rendered.contains("No live chats or terminals"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn omitted_linked_computers_note_appears_for_plain_widened_tree_and_rollup() {
+    let omitted = vec!["fw16".to_owned(), "devx".to_owned()];
+
+    // Empty local listing with linked computers omitted still tells the user.
+    let empty = Sessions {
+        caller: None,
+        scope: Scope::All,
+        sessions: Vec::new(),
+    };
+    let widened_empty = sessions_human(
+        &empty,
+        &BTreeMap::new(),
+        &Listing {
+            program: "cagents",
+            again: "cagents ls",
+            widened: true,
+            answerers_left_out: 0,
+            elsewhere: &Elsewhere::default(),
+            omitted_devices: &omitted,
+        },
+        Bounds {
+            rows: 20,
+            width: 120,
+        },
+        0,
+    );
+    assert!(
+        widened_empty.contains("(linked computers omitted: devx, fw16)"),
+        "{widened_empty}"
+    );
+    assert!(
+        widened_empty.contains("`cagents ls --all` also lists linked computers"),
+        "{widened_empty}"
+    );
+
+    // Project-scoped listing combines project + linked computers in the hint.
+    let project_dir = Sessions {
+        caller: None,
+        scope: Scope::Project(PathBuf::from("/fixture/.git")),
+        sessions: vec![live(entry())],
+    };
+    let project_plain = sessions_human(
+        &project_dir,
+        &BTreeMap::new(),
+        &Listing {
+            program: "cagents",
+            again: "cagents ls",
+            widened: false,
+            answerers_left_out: 0,
+            elsewhere: &Elsewhere::default(),
+            omitted_devices: &omitted[..1],
+        },
+        Bounds {
+            rows: 20,
+            width: 120,
+        },
+        0,
+    );
+    assert!(
+        project_plain.contains("(linked computer omitted: fw16)"),
+        "{project_plain}"
+    );
+    assert!(
+        project_plain.contains("`cagents ls --all` lists every project and linked computers"),
+        "{project_plain}"
+    );
+
+    // `--all --tree` and `--all --rollup` append a direct note naming `cagents ls --all`.
+    let tree = append_omitted_devices(
+        topology_human_at(
+            &cagents::agent_execution::topology::build_topology(&empty),
+            0,
+        ),
+        &omitted,
+        "cagents",
+    );
+    assert!(
+        tree.contains(
+            "(linked computers omitted: devx, fw16; `cagents ls --all` lists linked computers)"
+        ),
+        "{tree}"
+    );
+    let rollup = append_omitted_devices(
+        rollup_human(
+            &cagents::agent_execution::topology::build_rollup_at(&empty, 0),
+            &BTreeMap::new(),
+            &[],
+        ),
+        &omitted[..1],
+        "cagents",
+    );
+    assert!(
+        rollup
+            .contains("(linked computer omitted: fw16; `cagents ls --all` lists linked computers)"),
+        "{rollup}"
+    );
+
+    // Control-only or invisible-only device names produce no note rather than a blank list.
+    let blank_names = vec!["\n\t\u{200b}\u{202e}".to_owned(), "   ".to_owned()];
+    assert_eq!(
+        omitted_devices_note(&blank_names, Some("cagents"), None),
+        None
+    );
+    let mixed_names = vec!["\n\u{200b}".to_owned(), "fw16\u{202e}\n".to_owned()];
+    assert_eq!(
+        omitted_devices_note(&mixed_names, None, None).as_deref(),
+        Some("(linked computer omitted: fw16)")
+    );
+
+    // Local trust-file discovery returns only allowed links and fails open when absent.
+    let dir = tempfile::tempdir().unwrap();
+    let trust = dir.path().join("device-trust.json");
+    assert!(locally_linked_devices_at(&trust).is_empty());
+    std::fs::write(
+        &trust,
+        r#"{"links":[{"device":"fw16","agents_allowed":true},{"device":"denied","agents_allowed":false},{"device":"devx","agents_allowed":true}]}"#,
+    )
+    .unwrap();
+    assert_eq!(locally_linked_devices_at(&trust), vec!["fw16", "devx"]);
 }

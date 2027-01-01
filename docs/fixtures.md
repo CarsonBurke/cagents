@@ -528,7 +528,7 @@ its version.
 `localhost` in a device window opens a server you run beside the fixture.
 
 Save a profile whose host is `fixture-device` and whose command is the default
-`cagents`, through **Connect to a device…** or in the fixture's
+`cagents`, through **Connect to a device** or in the fixture's
 `devices.json` (under `cagents-development-NAME` for a session started with
 `--instance NAME`), then choose it from the window's device menu:
 
@@ -562,7 +562,7 @@ session with `--ui-trace`. Seed the folder once inside that session:
 evidence env /usr/bin/python3 -c "$(cat tests/fixtures/device-files-large.py)"
 ```
 
-Open the fixture device's window and choose **Browse device files…** from
+Open the fixture device's window and choose **Browse device files** from
 its device menu. Paste the printed directory into **Directory** and press
 Enter. Use the same viewport and scroll gestures for both revisions, then
 compare the frame work in their `logs/ui-SIDE.log`. Stop the first session
@@ -975,7 +975,9 @@ the project the remote `https://github.com/Octo-Org/Fixture-App` while the
 forge reports `octo-org/fixture-app` as the canonical name. The forge answers
 review context, files, discussion and checkout reads for #57. Git fetches the
 base, pull request head and `fix/cache-key` branch from the fixture's local
-repository.
+repository. Add `--discussed` for comments, a review that asks for changes,
+checks in every state, labels, reviewers, an issue it closes, and other open
+and closed issues to list, read, answer, close and reopen.
 
 ```sh
 scripts/native-evidence env python3 -I "$PWD/tests/fixtures/offline-review-cache.py" --live
@@ -1255,7 +1257,7 @@ the separate option below.
 | `child-errors` | `codex-child-errors.py` | reports subagent diagnostics before a failed turn. `failed-turn`, `retry`, `disconnect`, `closed-after-finish` and `auth-required` pick the neighbouring cases. `pending-approval` leaves the child Quinn waiting on its command approval, so its transcript's bar says it waits for your permission. `delete-with-pending-approval` deletes a child after it asks for command approval. `delete-with-late-approval` sends a second approval after deletion. `request-limit` leaves 130 approvals pending, two more than cagents holds. |
 | `terminal-escape` | `terminal-escape-codex.py` | streams terminal escapes; see the script for the file that completes the stream |
 | `usage-resets` | `codex-usage-resets.py` | reports invented usage and reset credits; consumes update only its private fixture state |
-| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, "report" to run a script longer than the card, "notes" to write Markdown from the shell, "build folder" to run a command whose reason has two lines and whose own text names a folder, "backup" to run a command sent with a field Codex doesn't have, "install" to install packages with network access, extra permissions and rules to remember, "mirror" to remember a command and a host too long for one line of a narrow card, "change files" to edit, add and delete a file, "change many files" to edit forty, "change a large file" to edit one file and another whose patch is too large for the card to show, anything else to run the tests. A permission request sent to a reviewer, such as the Permission reviewer, is answered in a sentence instead: allow the tests, deny the deletion, and leave the deploy for the person after reading two files. What you write in that chat gets an ordinary reply. With `home/.codex/fixture-user-items`, what each turn was sent shows in its chat too, as it does with Codex. A chat whose title, the first line of its first prompt, includes "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
+| `permission-review` | `codex-permission-review.py` | asks to run a command and waits on its approval: "clean" asks to delete old builds outside the worktree, "deploy" to deploy to production, "report" to run a script longer than the card, "notes" to write Markdown from the shell, "build folder" to run a command whose reason has two lines and whose own text names a folder, "backup" to run a command sent with a field Codex doesn't have, "install" to install packages with network access, extra permissions and rules to remember, "mirror" to remember a command and a host too long for one line of a narrow card, "long mirror" to offer a 250-character host rule alongside a one-time approval, "permanent mirror" to offer the same rule without a one-time approval, "change files" to edit, add and delete a file, "change many files" to edit forty, "change a large file" to edit one file and another whose patch is too large for the card to show, anything else to run the tests. A permission request sent to a reviewer, such as the Permission reviewer, is answered in a sentence instead: allow the tests, deny the deletion, and leave the deploy for the person after reading two files. What you write in that chat gets an ordinary reply. With `home/.codex/fixture-user-items`, what each turn was sent shows in its chat too, as it does with Codex. A chat whose title, the first line of its first prompt, includes "take your time" keeps that run deciding for 25 seconds first. One that includes "stop responding" hangs it, and "stop responding once" hangs only the first run, so cagents ends it after six minutes and the next one decides. "crash once" ends the first run's app server mid-turn |
 
 `start` copies the peers and their shared helpers into
 `TASK/fixture/libexec/codex`, since the peers load their transport from beside them, creates `home/.codex`, and
@@ -1400,7 +1402,8 @@ app-server items such as `commandExecution` and `fileChange`, and give the
 reply. An optional `"threadId"` UUID keeps the conversation's ID across
 captures, `"running"` holds the turn working mid-task, with its `"thinking"`
 streamed word by word meanwhile, and `"tokenUsage"` publishes its context
-counts. Without the file the thread is named `Offline tool rows`. A thread that
+counts. `"failure"` ends the turn on its `"message"` instead of the answer,
+after `"retries"` attempts to reconnect. Without the file the thread is named `Offline tool rows`. A thread that
 `home/.codex/session_index.jsonl` names, as a seeded workspace's are, keeps
 that name either way. The sidebar's row is the `Open channel NAME` target that
 `evidence drive click` takes, not screen text. For example, to capture a sent
@@ -1415,7 +1418,7 @@ evidence cli --json agent spawn --provider codex --surface chat \
 evidence drive click 'Open channel Read the budget' >/dev/null
 evidence drive wait 'One sheet.' --timeout 20 >/dev/null
 evidence drive click 'Attach files and more actions' >/dev/null
-evidence drive click 'Attach files or images…' >/dev/null
+evidence drive click 'Attach files or images' >/dev/null
 ```
 
 With `--portal gtk`, `ctrl+l`, the file's path and `Return` choose it in the
@@ -1724,7 +1727,8 @@ does not sandbox the real executable's network access.
 | A pane Close the registry refuses and keeps the pane through | [`.cagents-fixture-refuse-close`](#a-refused-pane-close) |
 | A terminal that keeps its selection and Find results after a refused Clear scrollback | [`refuse-clear-scrollback`](#a-refused-scrollback-clear) |
 | Saved Claude terminals after a reboot, one of them cleared with `/clear` | [`tests/fixtures/cleared-terminal-recovery.py`](#saved-claude-terminals-after-a-reboot) |
-| A chat whose agent is gone, what a message sent there does, one whose start fails, and chats whose daemon aborts under an open window | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
+| A long Codex turn that lost its connection and failed, then another message after it, and one that failed on an unknown error | [`tests/fixtures/failed-turn-scene.sh`](../tests/fixtures/failed-turn-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is, with `--codex tool-rows`; its header lists its shots |
+| A chat whose agent is gone, what a message sent there does, one whose start fails, chats whose daemon aborts under an open window, a long chat read on after its idle agent was stopped, and an Antigravity chat read without its agent | [`tests/fixtures/ended-chat-scene.sh`](../tests/fixtures/ended-chat-scene.sh), run as [`reboot-scene.sh`](#a-computer-that-lost-power) is; its header lists its shots |
 | Five agents and a terminal cut off by a power cut or a crash of the background service: at work, with a message queued, with a background command, finished, and waiting for an answer | [`tests/fixtures/reboot-scene.sh`](#a-computer-that-lost-power) |
 | A saved terminal whose conversation another terminal holds, after the daemon restarted | [A saved terminal another pane resumed](#a-saved-terminal-another-pane-resumed) |
 
@@ -2380,7 +2384,10 @@ once it closes, and Muse's `.session.lock` in the conversation's dated
 directory under `~/.local/share/muse/sessions`. The Resume chat
 picker reads these locks to say a conversation is open elsewhere. Set it
 only for a `$HOME` that is the fixture's own; `fixture-acp.sh` sets it when
-that is so.
+that is so. In the Antigravity shape it then also saves the steps of a
+conversation where and as `agy` does,
+`~/.gemini/antigravity-cli/conversations/ID.db`, which cagents reads once no
+agent runs.
 
 The first of these words a prompt contains chooses what it does:
 
@@ -2626,7 +2633,7 @@ mobile bridges. In a native-evidence task, a JSON file at
 `home/.cagents-fixture-mobile-host` stands in for all of them; paired phones
 still come from the fixture HOME's `.ssh/authorized_keys`, which pairing also
 writes, and what each may do from the fixture's daemon. A line added while
-that daemon runs shows as not allowed until **Allow…** or
+that daemon runs shows as not allowed until **Allow** or
 `scripts/native-evidence cli mobile allow SHA256:...` allows it, by its key's
 fingerprint as `cli mobile phones` lists it; one already there when it first
 starts is allowed what it says:

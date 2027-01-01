@@ -427,6 +427,11 @@ pub const CONFIRM_ENABLING: &str = "Confirm unattended execution before enabling
 /// The refusal to read or change an automation that isn't there.
 pub const NOT_FOUND: &str = "Automation was removed or does not exist";
 
+/// The refusal to show a run the history no longer has. An alert or a row on
+/// screen can outlive the entry it points to.
+pub const RUN_DETAILS_EXPIRED: &str =
+    "This run's details are no longer available. Older run history is removed over time.";
+
 /// The refusal to create an automation again under an ID whose automation has
 /// another definition.
 pub const SAVED_OTHERWISE: &str =

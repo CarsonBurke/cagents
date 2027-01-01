@@ -47,7 +47,7 @@ use crate::{
     mobile::{
         notify::Settings,
         pairing::AuthorizedKeys,
-        push::{Enrolment, Enrolments, VapidKey, read_private, still_paired, write_private},
+        push::{Enrolment, Enrolments, VapidKey, read_private, still_paired},
     },
     notifications::{Event, Kind, Target},
 };
@@ -55,6 +55,10 @@ use crate::{
 const BASE64: base64::engine::GeneralPurpose = base64::engine::general_purpose::URL_SAFE_NO_PAD;
 /// How often the journal is read while a phone is registered.
 const POLL: Duration = Duration::from_secs(1);
+/// How long dirty `phone-wakes.json` snapshots coalesce before an atomic
+/// unsynced rename so a notice's arrive -> wake -> read -> clear transitions
+/// write at most once per burst (and once on clean daemon shutdown).
+const SAVE_COALESCE: Duration = Duration::from_secs(30);
 /// The longest wait between attempts to read a journal that keeps failing.
 const MAX_POLL_BACKOFF: Duration = Duration::from_secs(60);
 const WATCH_RETRY: Duration = Duration::from_secs(60);
@@ -268,12 +272,33 @@ fn run(
     stopping: Receiver<()>,
     poll: Duration,
     phones_watching: impl Fn(Instant) -> Watching,
+    send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
+) {
+    run_with_coalesce(
+        paths,
+        keys,
+        stopping,
+        poll,
+        SAVE_COALESCE,
+        phones_watching,
+        send,
+    );
+}
+
+fn run_with_coalesce(
+    paths: &Paths,
+    keys: &AuthorizedKeys,
+    stopping: Receiver<()>,
+    poll: Duration,
+    save_coalesce: Duration,
+    phones_watching: impl Fn(Instant) -> Watching,
     mut send: impl FnMut(&Enrolment, Wake, Urgency) -> Result<(), Failure>,
 ) {
     let mut wakes = Wakes::default();
     let owed_path = paths.journal.with_file_name("phone-wakes.json");
     // What that file says, as far as this daemon knows.
     let mut saved = None;
+    let mut dirty_since: Option<Instant> = None;
     let mut save_failed = false;
     let mut journal = Reader::default();
     // Journal reads that failed in a row, which lengthen the wait before
@@ -315,6 +340,7 @@ fn run(
             wakes = Wakes::default();
             failures = 0;
             saved = None;
+            dirty_since = None;
             if !unreadable
                 && let Err(error) = fs::remove_file(&owed_path)
                 && error.kind() != io::ErrorKind::NotFound
@@ -382,18 +408,24 @@ fn run(
             }
             let owed = wakes.owed();
             if owed.is_some() && owed != saved {
-                match owed.as_ref().map(|owed| owed.save(&owed_path)) {
-                    Some(Err(error)) => {
-                        if !save_failed {
-                            tracing::warn!(%error, "Could not save the phone wakes to send");
+                let since = *dirty_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= save_coalesce {
+                    match owed.as_ref().map(|owed| owed.save(&owed_path)) {
+                        Some(Err(error)) => {
+                            if !save_failed {
+                                tracing::warn!(%error, "Could not save the phone wakes to send");
+                            }
+                            save_failed = true;
                         }
-                        save_failed = true;
-                    }
-                    _ => {
-                        save_failed = false;
-                        saved = owed;
+                        _ => {
+                            save_failed = false;
+                            saved = owed;
+                            dirty_since = None;
+                        }
                     }
                 }
+            } else {
+                dirty_since = None;
             }
         }
         let tick = if enrolled {
@@ -407,7 +439,17 @@ fn run(
             after(watch_retry.saturating_duration_since(Instant::now()))
         };
         select_biased! {
-            recv(stopping) -> _ => return,
+            recv(stopping) -> _ => {
+                // Flush any coalesced wake state once on clean shutdown so the
+                // successor daemon picks up right where this one stopped.
+                let owed = wakes.owed();
+                if owed.is_some() && owed != saved
+                    && let Some(Err(error)) = owed.as_ref().map(|owed| owed.save(&owed_path))
+                {
+                    tracing::warn!(%error, "Could not save the phone wakes to send");
+                }
+                return;
+            }
             recv(changed) -> _ => {
                 if watch_failed.swap(false, Ordering::AcqRel) {
                     watching = None;
@@ -483,9 +525,28 @@ impl Owed {
         })
     }
 
+    /// Atomically replaces `path` with `0o600` permissions without calling
+    /// `sync_all` on either the file or parent directory: `phone-wakes.json`
+    /// is best-effort restart continuity (unread notices remain durable in
+    /// `attention.sqlite3`), so crash-atomic rename suffices with zero fsyncs.
     fn save(&self, path: &Path) -> io::Result<()> {
-        write_private(path, &serde_json::to_vec(self)?)
+        write_owed_unsynced(path, &serde_json::to_vec(self)?)
     }
+}
+
+fn write_owed_unsynced(path: &Path, contents: &[u8]) -> io::Result<()> {
+    use std::{io::Write as _, os::unix::fs::PermissionsExt as _};
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("no directory"))?;
+    let mut file = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o600))
+        .tempfile_in(directory)?;
+    file.write_all(contents)?;
+    file.persist(path).map_err(|error| error.error)?;
+    #[cfg(test)]
+    tests::record_owed_save(path);
+    Ok(())
 }
 
 /// Which wakes are due, from what the attention journal shows.
