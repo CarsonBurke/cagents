@@ -112,7 +112,7 @@ pub(in crate::app::chat_ui) enum NoteTone {
     /// earlier messages).
     Progress,
     /// Calm informational state (already stopping, returning to composer,
-    /// new-chat defaults).
+    /// waiting to reopen, new-chat defaults).
     Info,
     /// Genuine refusal, missing tool, or condition the reader should watch.
     Warning,
