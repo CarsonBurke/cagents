@@ -2935,7 +2935,6 @@ impl Cagents {
     /// already lists a checkout), nothing can be said to lie outside them.
     pub(super) fn lies_outside_projects(&self, directory: &Path) -> bool {
         let projects_known = !self.worktree_paths.first_row.is_empty()
-            || !self.sidebar_model.projects.is_empty()
             || (self.sidebar_model.data_state == crate::sidebar::SidebarDataState::Ready
                 && !self.sidebar_model.awaiting_device);
         projects_known

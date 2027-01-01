@@ -749,8 +749,9 @@ impl Cagents {
     }
 
     /// The folder `view` shows the files of, where nothing Projects lists
-    /// holds it, as Show files opens one. An editor on one file or on a Git
-    /// repository isn't an outside plain folder.
+    /// holds it, as Show files opens one. An editor on one file isn't on its
+    /// folder, and one that names a repository apart from its folder shows
+    /// that repository.
     pub(super) fn outside_folder(&self, view: &RepositoryView) -> Option<ActiveWorktreeKey> {
         (view.selected_file.is_none()
             && view.repository == view.worktree
