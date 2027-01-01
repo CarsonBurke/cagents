@@ -2980,6 +2980,7 @@ impl Runtime {
                 transcript.push_line(row);
             }
         } else if show_transcript {
+            self.watch_beginning();
             main_transcript = Some(self.main_transcript_descriptors(
                 content_width,
                 markdown_settings,

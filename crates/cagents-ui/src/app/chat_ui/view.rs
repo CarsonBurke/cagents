@@ -4414,7 +4414,6 @@ impl Cagents {
                         .map(|state| self.card_display_title(state).to_owned()),
                 );
                 runtime.starter.replace(self.starter(runtime));
-                runtime.watch_beginning();
                 runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(
                     self.left_unfinished(&runtime.session),
