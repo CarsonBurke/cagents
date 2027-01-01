@@ -1914,6 +1914,7 @@ fn carry(
                 | After::Waits
                 | After::Slot
                 | After::Holds
+                | After::WentOn
         )
     {
         // Nothing else has what they did once the move has ended, and another
