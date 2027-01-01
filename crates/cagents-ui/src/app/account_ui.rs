@@ -159,6 +159,9 @@ pub(super) struct State {
     /// Whether `installed` was judged on this process's own `PATH` before the
     /// shell's was read, so that a CLI only the shell finds reads as absent.
     installed_provisional: bool,
+    /// The providers the device's cagents is too old to run, which `installed`
+    /// lists as missing.
+    unsupported: BTreeSet<Provider>,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
     /// Whether the read `discovery_generation` counts has yet to answer.
@@ -493,7 +496,7 @@ impl State {
     pub(super) fn provider_settings_status(&self, provider: Provider) -> Cow<'static, str> {
         match crate::device::selected() {
             Some(device) if self.installed.get(&provider) == Some(&false) => {
-                missing_device_cli(provider, &device.name).into()
+                self.missing_on_device(provider, &device.name).into()
             }
             _ => self.provider_status(provider).into(),
         }
@@ -543,6 +546,7 @@ impl State {
             accounts: Vec::new(),
             installed: BTreeMap::new(),
             installed_provisional: false,
+            unsupported: BTreeSet::new(),
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
@@ -1190,6 +1194,9 @@ impl State {
         };
         let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
             .contains(&provider);
+        if self.uses(provider) && self.is_unsupported(provider) {
+            return Standing::Unavailable(Unavailable::Unsupported);
+        }
         if let Some(why) = Unavailable::of(
             self.uses(provider),
             self.cli_missing(provider).then_some(false),
@@ -1818,6 +1825,21 @@ impl State {
     /// absence.
     pub(super) fn cli_missing(&self, provider: Provider) -> bool {
         !self.installed_provisional && self.cli_installed(provider) == Some(false)
+    }
+
+    /// Whether the device's cagents is too old to run `provider`, so that
+    /// installing its CLI there wouldn't help.
+    pub(super) fn is_unsupported(&self, provider: Provider) -> bool {
+        self.unsupported.contains(&provider)
+    }
+
+    /// Why `provider` can't run on `device`, where [`Self::cli_missing`].
+    fn missing_on_device(&self, provider: Provider, device: &str) -> String {
+        if self.is_unsupported(provider) {
+            format!("{} needs a newer cagents on {device}", provider.label())
+        } else {
+            format!("{} isn’t installed on {device}", probe::cli_name(provider))
+        }
     }
 
     /// Whether the last discovery found a CLI for `provider`, if it has
@@ -4805,10 +4827,6 @@ pub(super) struct ChatAccounts<'a> {
     /// Why a new conversation starts on another account than the reader's
     /// default, where this is that default or the account in its place.
     pub rerouted: Option<&'static str>,
-}
-
-fn missing_device_cli(provider: Provider, device: &str) -> String {
-    format!("{} isn’t installed on {device}", probe::cli_name(provider))
 }
 
 /// The settings, by name, that the new account at `home` was made without.

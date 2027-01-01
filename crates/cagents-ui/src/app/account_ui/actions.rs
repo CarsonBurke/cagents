@@ -1731,7 +1731,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.account_ui.discovery_running = false;
-                let snapshot = match result {
+                let mut snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
                         self.account_ui.discovery_failed = true;
@@ -1748,6 +1748,11 @@ impl Cagents {
                             .unwrap_or_else(Task::none);
                     }
                 };
+                let unsupported = crate::new_agents::unsupported(&snapshot.installed);
+                snapshot
+                    .installed
+                    .extend(unsupported.iter().map(|provider| (*provider, false)));
+                self.account_ui.unsupported = unsupported;
                 self.account_ui.homes = snapshot.homes;
                 self.account_ui.remote_system_homes = snapshot.system_homes;
                 let new_agents = snapshot.new_agents;

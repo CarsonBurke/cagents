@@ -6276,6 +6276,54 @@ fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_c
     );
 }
 
+/// The mark comes in while the start is out of sight, so nothing the reader
+/// sees moves, and then stays. A chat that fits the view has none.
+#[test]
+fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
+    const MARK: &str = "Beginning of chat";
+    let turn = |index: usize| {
+        [
+            said(&format!("asked-{index}"), chat::Role::User, "And then?"),
+            said(&format!("told-{index}"), chat::Role::Assistant, "This."),
+        ]
+    };
+    let mut reader = NativeReader::new(&[turn(0), turn(1)].concat());
+    reader.drain();
+    for _ in 0..3 {
+        let mut frame = reader.frame();
+        assert_eq!(frame.read().travel, 0.0, "the chat fits the view");
+        assert!(!reader_says(&frame).contains(MARK));
+        frame.redraw();
+    }
+    // Then its last page of earlier messages comes, read from its middle.
+    reader.publish(|snapshot| {
+        snapshot.items = (0..60).flat_map(turn).map(Arc::new).collect();
+        snapshot.has_earlier = true;
+    });
+    reader.drain();
+    reader.frame().scroll_to(600.0);
+    reader.frame().redraw();
+    reader.publish(|snapshot| snapshot.has_earlier = false);
+    reader.frame().redraw();
+    assert!(reader.runtime().beginning().is_none());
+    let before = reader.runtime().scroll_memory.places(None);
+    assert!(!before.is_empty());
+    reader.lay_out();
+    assert_eq!(reader.runtime().beginning().as_deref(), Some(MARK));
+    let after = reader.runtime().scroll_memory.places(None);
+    for ((row, was, _), (same, is, _)) in before.iter().zip(&after) {
+        assert_eq!(row, same);
+        assert!((was - is).abs() <= 1.0, "{row} moved from {was} to {is}");
+    }
+    assert_eq!(reader.frame().wheel(10_000.0).top, 0.0);
+    for _ in 0..2 {
+        let mut frame = reader.frame();
+        assert_eq!(frame.read().top, 0.0);
+        assert!(reader_says(&frame).contains(MARK), "it stays once shown");
+        frame.redraw();
+    }
+}
+
 /// Everything the frame's accessibility tree says.
 fn reader_says(frame: &ReaderFrame<'_>) -> String {
     let tree = frame.element.as_widget().a11y_nodes(

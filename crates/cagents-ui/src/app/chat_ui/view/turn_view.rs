@@ -766,6 +766,7 @@ impl Runtime {
                 .hash(&mut hasher);
         }
         turn.key.hash(&mut hasher);
+        (turn.prompt.first() == Some(&0) && self.starts_with_task()).hash(&mut hasher);
         self.find
             .as_ref()
             .filter(|_| self.find_turn_matches(&turn.key))
@@ -3026,7 +3027,14 @@ impl Runtime {
                     body,
                 },
                 None,
-            ) => self.delivery_heading(*kind, from, sender, summary, body),
+            ) => {
+                let heading = self.delivery_heading(*kind, from, sender, summary, body);
+                if self.starts_chat(item) {
+                    beginning::opening_heading(heading)
+                } else {
+                    heading
+                }
+            }
             _ => String::new(),
         }
     }
@@ -3219,6 +3227,10 @@ impl Runtime {
             &heading,
         );
         let request = cagents::agent_execution::mailbox::asks_permission(*kind, sender, summary);
+        // The start of the task the chat was started with, which the row has
+        // more room for than for a long name before it.
+        let task =
+            (cached.message_preview.as_deref()).filter(|_| !expanded && self.starts_chat(item));
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, in the row's
         // own words, without the "Agent" and quotes the provider's heading
@@ -3238,13 +3250,20 @@ impl Runtime {
                 },
                 kept: name,
             },
-            None => match request {
-                Some(asked) => disclosure::Headline::Request {
+            None => match (request, task) {
+                (Some(asked), _) => disclosure::Headline::Request {
                     from: chat::delivery_sender(from, sender),
                     asked: asked.chars().take(DELIVERY_TITLE_CHARS).collect(),
                 },
+                (None, Some(task)) => {
+                    let kept = beginning::short_opening(title);
+                    disclosure::Headline::Line {
+                        text: format!("{kept}: {task}"),
+                        kept,
+                    }
+                }
                 // Open, the message itself is beneath its row.
-                None => (stopped.is_none() && remainder.is_empty() && !expanded)
+                (None, None) => (stopped.is_none() && remainder.is_empty() && !expanded)
                     .then(|| {
                         delivery_message_line(
                             *kind,

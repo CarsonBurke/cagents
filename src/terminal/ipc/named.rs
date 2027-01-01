@@ -8823,4 +8823,113 @@ mod tests {
             );
         }
     }
+
+    /// A report lists every provider there is. A client from before one of
+    /// them is sent the others, in the binary layout and in the JSON text that
+    /// some replies carry alike.
+    #[test]
+    fn named_reports_leave_out_providers_the_client_predates() {
+        use crate::{
+            account::info::{AccountInfo, Report as Accounts},
+            agent::Provider,
+            model_catalog::{ProviderModels, Report as Models},
+            terminal_ipc::{OPENCODE, PROTOCOL_VERSION},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "named-reports".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let accounts = AccountReportReply(Accounts {
+            sampled_at: 1,
+            caller: None,
+            accounts: Provider::ALL
+                .into_iter()
+                .map(|provider| AccountInfo {
+                    id: crate::account::Account::system(provider).id(),
+                    provider,
+                    label: None,
+                    registered_identity: None,
+                    observed_identity: None,
+                    identity_conflict: false,
+                    selected_by_caller: false,
+                    default_for_new_chats: true,
+                    archived: false,
+                    usage: None,
+                    remaining: Vec::new(),
+                    credits: None,
+                    credits_remaining_fraction: None,
+                    credits_remaining: None,
+                    age_ms: None,
+                    stale: false,
+                    detail: None,
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        let models = ModelCatalogReply(Models {
+            sampled_at: 1,
+            providers: Provider::ALL
+                .into_iter()
+                .map(|provider| ProviderModels {
+                    provider,
+                    installed: true,
+                    accounts: 1,
+                    available_accounts: 1,
+                    observed_at: None,
+                    default_model: None,
+                    models: Vec::new(),
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        for protocol in [OPENCODE - 1, PROTOCOL_VERSION] {
+            let known: Vec<_> = Provider::ALL
+                .into_iter()
+                .filter(|provider| {
+                    protocol == PROTOCOL_VERSION
+                        || !matches!(provider, Provider::OpenCode | Provider::Vibe)
+                })
+                .collect();
+            let listed: AccountReportReply = NamedEnvelope::new(
+                protocol,
+                1,
+                proof.clone(),
+                AccountReport::CAPABILITY,
+                &accounts,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .accounts
+                    .iter()
+                    .map(|account| account.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+            let listed: ModelCatalogReply = NamedEnvelope::new(
+                protocol,
+                2,
+                proof.clone(),
+                ModelCatalog::CAPABILITY,
+                &models,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .providers
+                    .iter()
+                    .map(|models| models.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+        }
+    }
 }

@@ -1864,7 +1864,7 @@ impl Runtime {
         self.own_error()
             .filter(|_| !self.pane_speaks_for_connection())
             .into_iter()
-            .chain(self.snapshot.error.as_deref())
+            .chain(self.provider_error())
             .filter(|message| !chat::failure::is_notice(message))
     }
 
@@ -3003,6 +3003,7 @@ impl Runtime {
                 transcript.push_line(row);
             }
         } else if show_transcript {
+            self.watch_beginning();
             main_transcript = Some(self.main_transcript_descriptors(
                 content_width,
                 markdown_settings,
