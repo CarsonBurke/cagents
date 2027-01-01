@@ -439,11 +439,7 @@ impl Cagents {
             Bots::More => self.update_automation_ui(Action::More),
             Bots::Retry => self.update_automation_ui(Action::ReadList),
             Bots::Open(BotsPage::Commands) => self.show_commands(),
-            Bots::Open(BotsPage::History) => {
-                self.automation_ui.leave_commands();
-                let open = self.open_bots_page(BotPlace::Shared);
-                Task::batch([open, self.update_automation_ui(Action::AllHistory)])
-            }
+            Bots::Open(BotsPage::History) => self.open_all_history(),
             Bots::ToggleSearch if self.modal_is_open() => Task::none(),
             // Whichever the search is now under the keyboard.
             Bots::ToggleSearch => {
@@ -738,6 +734,33 @@ impl Cagents {
         self.refresh_automation_choices();
         let add = self.update_automation_ui(Action::AddBuiltin(key));
         Task::batch([open, add])
+    }
+
+    /// Goes to the built-in PR merger, or to adding it where the person removed
+    /// it. Until the list is read far enough to know, it shows that, beside the
+    /// runs of every bot.
+    pub(super) fn open_pr_merger(&mut self) -> Task<Message> {
+        use crate::automations::builtin::PR_MERGER;
+        let merger =
+            self.automation_ui.summaries().iter().find(|row| {
+                (row.builtin.as_ref()).is_some_and(|reference| reference.key == PR_MERGER)
+            });
+        let list = self.bot_list();
+        match merger.map(|row| row.id) {
+            Some(id) => self.open_automation(id),
+            None if list.complete() && list.takes_builtins => self.add_builtin_bot(PR_MERGER),
+            None => {
+                self.sidebar_state.set_bot_mode(true);
+                self.open_all_history()
+            }
+        }
+    }
+
+    /// Opens the page of every bot's runs.
+    fn open_all_history(&mut self) -> Task<Message> {
+        self.automation_ui.leave_commands();
+        let open = self.open_bots_page(BotPlace::Shared);
+        Task::batch([open, self.update_automation_ui(Action::AllHistory)])
     }
 
     /// Automations, their runs or their receipts changed: `told` by the

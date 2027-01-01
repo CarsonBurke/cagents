@@ -184,7 +184,7 @@ pub use window_frame::WindowNow;
 use window_lifecycle::StripAttempt;
 pub(crate) use window_state::Bootstrap;
 use window_state::*;
-pub use window_state::{PullRequestDialog, SettingsSaved, Startup};
+pub use window_state::{PullRequestBranchField, PullRequestDialog, SettingsSaved, Startup};
 pub(crate) use worktree_pr_refresh::worktree_pr_pushed;
 use worktree_pr_refresh::*;
 pub use worktree_pr_refresh::{ArchivedPrRefresh, ArchivedWorktreePr, LoadedRepository};

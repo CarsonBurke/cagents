@@ -3797,3 +3797,28 @@ fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
     })));
     assert!(!offered(&app));
 }
+
+#[test]
+fn in_use_warning_names_panes_not_cards_for_linked_homes() {
+    let singular = accessible(in_use_warning(1, true), iced::Size::new(300.0, 120.0));
+    let plural = accessible(in_use_warning(3, true), iced::Size::new(300.0, 120.0));
+    assert!(
+        singular
+            .iter()
+            .any(|(name, _, _)| name.contains("1 open pane uses this home")),
+        "{singular:#?}"
+    );
+    assert!(
+        plural
+            .iter()
+            .any(|(name, _, _)| name.contains("3 open panes use this home")),
+        "{plural:#?}"
+    );
+    assert!(
+        !singular
+            .iter()
+            .chain(plural.iter())
+            .any(|(name, _, _)| name.to_lowercase().contains("card")),
+        "user-facing warning must not leak internal 'card' term"
+    );
+}

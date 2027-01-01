@@ -361,6 +361,8 @@ impl Cagents {
                 | SidebarAction::OpenBranchFile { key, .. }
                 | SidebarAction::OpenCommit { key, .. }
                 | SidebarAction::OpenCommitFile { key, .. }
+                | SidebarAction::ToggleStash { key, .. }
+                | SidebarAction::OpenStashFile { key, .. }
                 | SidebarAction::CloseCommit { key, .. }
                 | SidebarAction::ShowMoreCommitFiles { key, .. }
                 | SidebarAction::SetChangesTab { key, .. }
@@ -576,6 +578,9 @@ impl Cagents {
                 Task::none,
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
             ),
+            SidebarAction::FocusProjectGrip(project) => {
+                sidebar::focus_and_reveal(sidebar::project_grip_id(project)).map(cosmic::Action::App)
+            }
             SidebarAction::NavigateRow { row, key } => {
                 use keyboard::key::Named;
                 if matches!(key, Named::Enter | Named::ArrowLeft | Named::ArrowRight)
@@ -1085,6 +1090,83 @@ impl Cagents {
                     message,
                 };
                 self.stash_task(key, MutationKind::Stash, MutationOperation::Stash, request)
+            }
+            SidebarAction::ToggleStash { key, stash } => {
+                let Some(open) = self.sidebar_state.expanded_stash(&key) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                if open.oid != stash.oid || open.result.is_some() {
+                    return ControlFlow::Break(Task::none());
+                }
+                let Some(parent) = stash.parent.clone() else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let oid = stash.oid.clone();
+                let untracked = stash.untracked.clone();
+                cosmic::task::future(async move {
+                    let worktree = key.canonical_path.clone();
+                    let cancel = CancellationToken::default();
+                    let tracked_oid = oid.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut files = Vec::new();
+                        let tracked = cagents_source_control::answer_repository(
+                            RepositoryRequest::CommitFiles {
+                                worktree: worktree.clone(),
+                                oid: tracked_oid.clone(),
+                                parent: Some(parent.clone()),
+                            },
+                            &cancel,
+                        )?
+                        .into_files()?;
+                        for entry in tracked {
+                            files.push(sidebar::StashFileEntry {
+                                entry,
+                                basis_oid: tracked_oid.clone(),
+                                basis_parent: Some(parent.clone()),
+                            });
+                        }
+                        if let Some(untracked_oid) = untracked {
+                            let untracked_files = cagents_source_control::answer_repository(
+                                RepositoryRequest::CommitFiles {
+                                    worktree,
+                                    oid: untracked_oid.clone(),
+                                    parent: None,
+                                },
+                                &cancel,
+                            )?
+                            .into_files()?;
+                            for entry in untracked_files {
+                                files.push(sidebar::StashFileEntry {
+                                    entry,
+                                    basis_oid: untracked_oid.clone(),
+                                    basis_parent: None,
+                                });
+                            }
+                        }
+                        Ok::<_, String>(files)
+                    })
+                    .await
+                    .map_err(|error| format!("Stash reader failed: {error}"))
+                    .and_then(|result| result);
+                    Message::Sidebar(SidebarAction::StashFilesRead { key, oid, result })
+                })
+            }
+            SidebarAction::StashFilesRead { .. } => Task::none(),
+            SidebarAction::OpenStashFile {
+                key,
+                path,
+                old_path,
+                oid,
+                parent,
+            } => {
+                let opener = self.panel_opener();
+                self.open_committed_file(
+                    key,
+                    path,
+                    old_path,
+                    DiffBasis::CommitToParent { oid, parent },
+                    opener,
+                )
             }
             SidebarAction::RestoreStash { key, stash } => {
                 let request = RepositoryRequest::RestoreStash {
