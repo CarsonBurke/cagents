@@ -154,6 +154,13 @@ impl Adapter for Claude {
             .flatten()
             .map(|wait| format!("{wait}. Ask Claude to stop that work or choose another mode"))
     }
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        // The mode in force is the one the conversation reopens in.
+        std::mem::take(&mut self.next_mode_told)
+            .then_some(Event::NextPermissionMode(None))
+            .into_iter()
+            .collect()
+    }
     fn take_restart(&mut self) -> Option<Result<super::super::ProviderRestart, String>> {
         if !self.bypass_awaited || !self.ready_to_restart(Instant::now()) {
             return None;
@@ -1307,6 +1314,7 @@ impl Adapter for Claude {
             self.queue_for_restart(&mut step)?;
         }
         self.settle_restart_wait(&mut step);
+        self.publish_next_mode(&mut step);
         self.publish_level_tasks(&mut step);
         // A conversation whose schedule cagents keeps shows that one.
         if let Some(schedule) = self.schedule.take_change()

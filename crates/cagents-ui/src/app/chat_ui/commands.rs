@@ -6742,6 +6742,36 @@ mod tests {
         }
     }
 
+    /// Claude Code ends what runs in the background with its process, so such
+    /// a command keeps the mode in force as well.
+    #[test]
+    fn a_command_left_running_keeps_claudes_mode_until_it_ends() {
+        let (mut app, card, target) = live_app_for(Provider::Claude, Some("choices"));
+        let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+        snapshot.ready = true;
+        snapshot.busy = false;
+        snapshot.subagents.clear();
+        snapshot.permission_mode = Some("manual".into());
+        snapshot.next_permission_mode = Some("bypassPermissions".into());
+        snapshot.left_running =
+            crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+                None,
+                "Dev server",
+                true,
+            )]);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.permission_mode_from_next_turn(),
+            Some("bypassPermissions")
+        );
+        assert!(runtime.turn_keeps_mode().is_some());
+        let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+        snapshot.left_running = Default::default();
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(runtime.chosen_permission_mode(), Some("bypassPermissions"));
+        assert_eq!(runtime.permission_mode_from_next_turn(), None);
+    }
+
     /// An error that goes away as the provider takes a choice refuses
     /// nothing.
     #[test]

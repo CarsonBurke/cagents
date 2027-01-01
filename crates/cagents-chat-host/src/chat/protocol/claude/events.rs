@@ -386,6 +386,8 @@ impl Claude {
             forget: [
                 stop_causes,
                 session_id,
+                // Gone with the snapshot, so it is told again below.
+                next_mode_told,
                 history,
                 history_rest,
                 history_missing,

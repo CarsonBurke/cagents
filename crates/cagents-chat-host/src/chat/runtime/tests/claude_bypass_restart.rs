@@ -142,7 +142,7 @@ exec "$FIXTURE" "$@"
     };
 
     // A running turn holds the switch, and what is queued behind it, until
-    // it ends. The mode shown stays the one the process is in.
+    // it ends. The choice shows at once, beside the mode the turn goes on in.
     prompt("Look around", PromptMode::Send);
     let running = eventually(&handle, |snapshot| {
         snapshot.busy && snapshot.session_id.is_some()
@@ -150,9 +150,10 @@ exec "$FIXTURE" "$@"
     choose(BYPASS);
     prompt("Then tidy up", PromptMode::Queue);
     let waiting = eventually(&handle, |snapshot| {
-        snapshot.detail.contains("when this turn ends")
+        snapshot.detail.contains("when this turn ends") && snapshot.next_permission_mode.is_some()
     });
     assert_eq!(waiting.permission_mode.as_deref(), Some("manual"));
+    assert_eq!(waiting.permission_mode_ahead(), Some(BYPASS));
     assert_eq!(launches(&record).len(), 1);
     fs::remove_file(&hold).unwrap();
 
@@ -163,6 +164,7 @@ exec "$FIXTURE" "$@"
             && users(snapshot) == 2
             && snapshot.permission_mode.as_deref() == Some(BYPASS)
     });
+    assert_eq!(switched.next_permission_mode, None);
     assert_eq!(switched.session_id, running.session_id);
     assert!(switched.error.is_none(), "{:?}", switched.error);
     let started = launches(&record);
