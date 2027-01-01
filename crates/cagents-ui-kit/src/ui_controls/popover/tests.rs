@@ -1461,6 +1461,15 @@ fn return_focus_focuses_the_opener() {
     assert!(!focuses(iced::Task::<()>::none(), &opener));
 }
 
+/// An opener that went with its popover leaves the keyboard to the fallback.
+#[test]
+fn return_focus_or_falls_back_where_the_opener_has_gone() {
+    let [opener, fallback] = ["opener", "fallback"].map(widget::Id::new);
+    let returned = || return_focus_or::<()>(opener.clone(), fallback.clone());
+    assert!(focuses(returned(), &opener));
+    assert!(focuses(returned(), &fallback));
+}
+
 /// A Close control pressed from the keyboard hands focus back to the
 /// opener, and so does Escape. Clicked with the pointer, it leaves focus
 /// where the click put it, so the opener doesn't wear the focus ring for

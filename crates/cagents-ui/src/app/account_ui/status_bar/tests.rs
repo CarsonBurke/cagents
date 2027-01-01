@@ -1855,6 +1855,107 @@ fn an_open_popup_keeps_its_preview_until_it_closes() {
     assert!(!has_codex(&app), "turned off, it goes once closed");
 }
 
+/// A preview that was in the bar only for its open popup goes as that closes,
+/// so the keyboard goes back to the icon beside it.
+#[test]
+fn escape_returns_to_the_icon_where_the_preview_went_with_its_popup() {
+    use crate::app::tests::Keyboard;
+    use cosmic::iced::keyboard::key::Named;
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    weekly_account(&mut app, Provider::Claude, 1, 0.40, 0.10);
+    weekly_account(&mut app, Provider::Codex, 2, 0.20, 0.10);
+    let scope = PopupScope::Provider(Provider::Codex);
+    let mut keyboard = Keyboard::new(&mut app);
+    keyboard.focus(&scope.opener());
+    keyboard.press(Named::Enter);
+    assert_eq!(keyboard.app.accounts_popup_scope(), Some(scope));
+    keyboard
+        .app
+        .settings
+        .usage_preview_rows
+        .insert(Provider::Codex.executable().to_owned(), Vec::new());
+    keyboard.press(Named::Escape);
+    assert_eq!(keyboard.app.accounts_popup_scope(), None);
+    assert_eq!(keyboard.focused(), Some(PopupScope::All.opener()));
+}
+
+/// An app whose figures are of now, which opening a popup goes by.
+fn app_now() -> Cagents {
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    app.account_ui.now_ms = now_ms();
+    app
+}
+
+/// Where there is no room for the preview of an agent that isn't in front,
+/// it is in the bar while its popup hangs from it, and only then.
+#[test]
+fn a_narrow_bar_keeps_the_preview_whose_popup_is_open() {
+    let mut app = app_now();
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    account(&mut app, Provider::Codex, 2, 0.2);
+    chat_on(&mut app, &front);
+    let least = DETAILS[DETAILS.len() - 1];
+    let left = |app: &Cagents| -> Vec<Provider> {
+        app.bar_segments()
+            .iter()
+            .filter(|segment| segment.visible_parts(least).is_some())
+            .map(|segment| segment.provider)
+            .collect()
+    };
+    assert_eq!(left(&app), [Provider::Claude]);
+    let codex = PopupScope::Provider(Provider::Codex);
+    drop(app.update(Message::AccountUi(Action::AccountList(codex))));
+    assert_eq!(open_scope(&app), Some(codex));
+    assert_eq!(left(&app), [Provider::Claude, Provider::Codex]);
+    drop(app.update(Message::AccountUi(Action::Dismiss(codex.opener()))));
+    assert_eq!(left(&app), [Provider::Claude]);
+}
+
+/// The account the bar names as running low opens on those running low when
+/// it is pressed.
+#[test]
+fn pressing_the_account_running_low_opens_those_running_low() {
+    let mut app = app_now();
+    let front = account(&mut app, Provider::Claude, 1, 0.41);
+    let low = account(&mut app, Provider::Claude, 2, 0.92);
+    chat_on(&mut app, &low);
+    chat_on(&mut app, &front);
+    assert_eq!(named(&app), (vec![front], vec![low.clone()]));
+    let scope = app.bar_segments()[1].scope;
+    assert_eq!(scope, PopupScope::RunningLow);
+    drop(app.update(Message::AccountUi(Action::AccountList(scope))));
+    assert_eq!(open_scope(&app), Some(scope));
+    assert_eq!(app.account_popover().map(|account| &account.id), Some(&low));
+}
+
+/// In a narrow window an answer takes the figures' place, but not while an
+/// agent's popup hangs from one of them. The popup on every account hangs
+/// from the icon, which stays.
+#[test]
+fn an_answer_leaves_the_preview_an_open_popup_hangs_from() {
+    let mut app = app();
+    app.settings.show_status_bar = true;
+    weekly_account(&mut app, Provider::Claude, 1, 0.40, 0.10);
+    app.window_geometry.width = 900.0;
+    assert!(!app.answer_takes_figures(), "nothing is said");
+    app.notices.record(TransientNotice::error(
+        Raised::Asked,
+        "Couldn't close the terminal.",
+    ));
+    app.settle_notice_row();
+    assert!(app.answer_takes_figures());
+    for (scope, takes) in [
+        (PopupScope::All, true),
+        (PopupScope::Provider(Provider::Claude), false),
+    ] {
+        drop(app.update(Message::AccountUi(Action::AccountList(scope))));
+        assert_eq!(open_scope(&app), Some(scope));
+        assert_eq!(app.answer_takes_figures(), takes, "{scope:?}");
+    }
+}
+
 /// An account opened from elsewhere, such as a chat's shortcut, opens beside
 /// its agent's preview; one no control in the bar speaks for opens beside the
 /// icon; and the account running low after the previews opens on those

@@ -108,14 +108,30 @@ impl<Message> Close<Message> {
 /// it holds it: the popover closed because the surface took its place, and
 /// the keyboard is the surface's. Any other popover's opener takes it back.
 pub fn return_focus<T>(opener: widget::Id) -> iced::Task<T> {
+    takes_focus_back(opener).map_or_else(iced::Task::none, iced::widget::operation::focus)
+}
+
+/// [`return_focus`], to `fallback` where `opener` is no longer drawn: for an
+/// opener shown only while its popover was open, which goes with it.
+pub fn return_focus_or<T: Send + 'static>(
+    opener: widget::Id,
+    fallback: widget::Id,
+) -> iced::Task<T> {
+    takes_focus_back(opener).map_or_else(iced::Task::none, |opener| {
+        crate::workspace_widget::focus_or(opener, fallback)
+    })
+}
+
+/// `opener`, where [`return_focus`] gives it the keyboard.
+fn takes_focus_back(opener: widget::Id) -> Option<widget::Id> {
     if crate::interaction::closed_beneath_front(&opener) {
-        return iced::Task::none();
+        return None;
     }
     if crate::interaction::pointer_pressed_last() {
         crate::interaction::continue_tab_from(opener);
-        return iced::Task::none();
+        return None;
     }
-    iced::widget::operation::focus(opener)
+    Some(opener)
 }
 
 /// Puts the keyboard on the first control of the popover just opened, whose

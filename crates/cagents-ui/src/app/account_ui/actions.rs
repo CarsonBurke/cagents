@@ -2059,9 +2059,8 @@ impl Cagents {
                 self.escape_account_popup(opener)
             }
             Action::Dismiss(opener) => {
-                let opened_for = self
-                    .popup_opened_for()
-                    .filter(|_| self.accounts_popup_is_open());
+                let in_bar = self.accounts_popup_is_open();
+                let opened_for = self.popup_opened_for().filter(|_| in_bar);
                 let open = self.close_account_popover()
                     | std::mem::take(&mut self.account_ui.table.add_menu)
                     | self.account_ui.table.menu.take().is_some()
@@ -2069,6 +2068,12 @@ impl Cagents {
                 self.account_ui.table.confirm_remove = None;
                 if !open {
                     return Task::none();
+                }
+                // A preview can be in the bar only for its open popup, as in
+                // a narrow window. The icon is always there.
+                if in_bar && opened_for.is_none() {
+                    return crate::ui_controls::return_focus_or(opener, PopupScope::All.opener())
+                        .map(cosmic::Action::App);
                 }
                 self.leave_popup(opened_for, opener)
             }
