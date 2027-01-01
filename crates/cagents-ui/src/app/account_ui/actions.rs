@@ -540,6 +540,15 @@ impl Cagents {
         self.reload_registry()
     }
 
+    /// Shows the accounts of `registry`, and has the new chats that would
+    /// start on one it no longer lists start on another. Which those are is
+    /// looked up first: an account that was forgotten is unknown afterwards.
+    fn adopt_registry(&mut self, registry: Registry) -> Task<Message> {
+        let drafts = self.chat_draft_accounts();
+        self.account_ui.set_registry(registry);
+        self.leave_removed_accounts(drafts)
+    }
+
     /// Applies `change` to the registry on the blocking pool and reports the
     /// result as [`Action::Saved`].
     pub(super) fn save_registry(
@@ -567,8 +576,7 @@ impl Cagents {
             // for as long as it runs.
             let mut registry = self.account_ui.registry.clone();
             change(&mut registry);
-            self.account_ui.set_registry(registry);
-            return Task::none();
+            return self.adopt_registry(registry);
         };
         cosmic::task::future(async move {
             let result = tokio::task::spawn_blocking(move || store.update(change))
@@ -1753,6 +1761,7 @@ impl Cagents {
                     .installed
                     .extend(unsupported.iter().map(|provider| (*provider, false)));
                 self.account_ui.unsupported = unsupported;
+                let drafts = self.chat_draft_accounts();
                 self.account_ui.homes = snapshot.homes;
                 self.account_ui.remote_system_homes = snapshot.system_homes;
                 let new_agents = snapshot.new_agents;
@@ -1798,10 +1807,12 @@ impl Cagents {
                     catalogs: snapshot.catalogs,
                     provisional: false,
                 })));
-                // With the accounts in place, so a new chat that moves to
-                // the device's defaults picks its account as a new one would.
+                // With the accounts in place, so a new chat that leaves a
+                // removed one, or moves to the device's defaults, picks its
+                // account as a new one would.
+                let moved = self.leave_removed_accounts(drafts);
                 let defaults = self.take_device_new_agents(new_agents);
-                Task::batch([loaded, defaults])
+                Task::batch([loaded, moved, defaults])
             }
             Action::RemoteLogin(id, owner, result) => {
                 if !self.finish_login_preparation(&id, owner) {
@@ -2228,10 +2239,8 @@ impl Cagents {
                         .iter()
                         .map(|state| state.account.clone())
                         .collect();
-                    let drafts = self.chat_draft_accounts();
                     let was_ready = self.account_ui.registry_ready;
-                    self.account_ui.set_registry(*registry);
-                    let moved = self.leave_removed_accounts(drafts);
+                    let moved = self.adopt_registry(*registry);
                     for id in std::mem::take(&mut self.account_ui.login_changes_unconfirmed) {
                         self.report_login_change(&id);
                     }
@@ -2269,7 +2278,7 @@ impl Cagents {
             Action::Saved { origin, result } => {
                 let raised = Raised::asked_if(matches!(origin, RegistrySaveOrigin::Requested));
                 match result {
-                    Ok(registry) => self.account_ui.set_registry(*registry),
+                    Ok(registry) => return self.adopt_registry(*registry),
                     // Refused before anything was saved: the accounts still
                     // show what the device has, and the same change can be
                     // made again.
@@ -2920,10 +2929,11 @@ impl Cagents {
                 let name = account.map(|state| self.account_ui.display_name(state));
                 let provider = account.map(|state| state.account.provider);
                 let key = NoticeKey::AccountRemove(id.clone());
+                let mut moved = Task::none();
                 let notice = match result {
                     Ok((registry, left_behind)) => {
                         self.account_ui.table.neighbour = table::neighbour(&self.account_ui, &id);
-                        self.account_ui.set_registry(registry);
+                        moved = self.adopt_registry(registry);
                         // It is forgotten; only what it left behind went
                         // wrong. A clean removal withdraws what an earlier
                         // attempt said.
@@ -2964,11 +2974,12 @@ impl Cagents {
                 }
                 // A reply kept by the forgotten row can no longer release
                 // the provider's next check, even if it arrives later.
-                provider
+                let probes = provider
                     .filter(|_| self.account_ui.account(&id).is_none())
                     .map_or_else(Task::none, |provider| {
                         self.drain_queued_probes(QueuedProbes::Forced(Some(provider)))
-                    })
+                    });
+                Task::batch([moved, probes])
             }
             Action::Menu(id) => {
                 let id = id.filter(|id| self.account_ui.table.menu.as_ref() != Some(id));

@@ -9338,6 +9338,75 @@ async fn selected_daemon_removal_refusal_keeps_managed_history_and_linked_forget
     );
 }
 
+/// How a window hears that an account is gone.
+#[derive(Clone, Copy, Debug)]
+enum Gone {
+    /// It was forgotten in this window.
+    Here,
+    /// This window merged it into another with the same login.
+    Duplicate,
+    /// Another window, or a command, changed the saved accounts.
+    Elsewhere,
+    /// The computer this window shows listed its accounts again.
+    Device,
+}
+
+/// A new chat shows the account it would start on, so it leaves one that is
+/// gone right away, however this window hears of that.
+#[test]
+fn a_new_chat_leaves_an_account_that_is_gone_however_that_is_heard() {
+    use crate::app::chat_ui::{Action as ChatAction, tests::draft_chat_for_provider};
+    let provider = Provider::Codex;
+    let system = Account::system(provider);
+    for gone in [Gone::Here, Gone::Duplicate, Gone::Elsewhere, Gone::Device] {
+        let mut app = context_inspector_test_app(false);
+        app.account_ui.set_cli_for_test(provider, true);
+        let (linked, _home) = table::tests::linked_home(&mut app);
+        let card = draft_chat_for_provider(&mut app, provider);
+        let draft = |app: &Cagents| match app.cards.get(&card) {
+            Some(CardRuntime::Chat(runtime)) => (
+                runtime.target,
+                app.chat_account(provider, &runtime.session.launch.recipe),
+            ),
+            _ => unreachable!("a draft is a chat"),
+        };
+        let (target, _) = draft(&app);
+        drop(app.update(Message::ChatUi(ChatAction::ChooseAccount(
+            target,
+            linked.clone(),
+        ))));
+        assert_eq!(draft(&app).1.as_ref(), Some(&linked), "{gone:?}");
+
+        let mut registry = app.account_ui.registry.clone();
+        let key = app.known_account(&linked).unwrap().registry_key().unwrap();
+        if matches!(gone, Gone::Duplicate) {
+            assert!(registry.archive_duplicate(key, &system));
+        } else {
+            assert!(registry.unregister(key).is_some());
+        }
+        let heard = match gone {
+            Gone::Here => Action::Removed {
+                id: linked,
+                result: Ok(Box::new((registry, None))),
+            },
+            Gone::Duplicate => Action::Saved {
+                origin: RegistrySaveOrigin::Requested,
+                result: Ok(Box::new(registry)),
+            },
+            Gone::Elsewhere => Action::RegistryLoaded(Ok(Box::new(registry))),
+            Gone::Device => Action::RemoteLoaded(
+                app.account_ui.discovery_generation,
+                Ok(Box::new(accounts_snapshot(
+                    registry,
+                    BTreeMap::from([(provider, true)]),
+                ))),
+            ),
+        };
+        drop(app.update(Message::AccountUi(heard)));
+        assert_eq!(draft(&app).1, Some(system.id()), "{gone:?}");
+    }
+}
+
 /// Removing an account cagents made archives it at once, and copies none of
 /// its chats: each goes on with another account at its next message.
 #[tokio::test]
