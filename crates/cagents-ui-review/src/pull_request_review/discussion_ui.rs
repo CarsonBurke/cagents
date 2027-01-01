@@ -2945,7 +2945,6 @@ impl State {
                         .direction(iced::widget::scrollable::Direction::Vertical(
                             design::scrollbar(),
                         ))
-                        .class(cosmic::style::iced::Scrollable::Minimal)
                         .width(Length::Fill)
                         .height(Length::Shrink),
                         design::sunken,

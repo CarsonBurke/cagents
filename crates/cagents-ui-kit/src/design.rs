@@ -146,17 +146,23 @@ pub const WINDOW_RESIZE_BORDER: f32 = 8.0;
 ///
 /// The three constants are one contract, not three independent numbers. A
 /// scrollbar occupies `SCROLLBAR_GUTTER` on its axis; the visible thumb is
-/// `SCROLLBAR_THUMB_WIDTH` and sits centred in that rail. Content is inset by
-/// the full rail, so a floating thumb never overlaps a label, icon, badge, or
-/// interactive target even at fractional display scales.
+/// `SCROLLBAR_THUMB_WIDTH` and sits centred in that rail, all of which grabs
+/// it. Content is inset by the full rail, so a floating thumb never overlaps a
+/// label, icon, badge, or interactive target even at fractional display
+/// scales.
 pub use crate::layout_metrics::{SCROLLBAR_GUTTER, SCROLLBAR_MARGIN, SCROLLBAR_THUMB_WIDTH};
 pub const BORDER_WIDTH: f32 = 1.0;
 
+/// The app's one scrollbar: a thin thumb with no track, shown while there is
+/// more than fits.
+///
+/// A scrollable that names no direction has it too, as it is the default of
+/// our copy of `iced_widget`, so this is for naming an axis. Nothing sizes or
+/// colors a bar of its own: `clippy.toml` refuses the setters that would. A
+/// widget that scrolls its own content draws its thumb with iced's
+/// `scrollable::draw_scroller`.
 pub fn scrollbar() -> iced::widget::scrollable::Scrollbar {
     iced::widget::scrollable::Scrollbar::default()
-        .width(SCROLLBAR_THUMB_WIDTH)
-        .scroller_width(SCROLLBAR_THUMB_WIDTH)
-        .margin(SCROLLBAR_MARGIN)
 }
 
 /// Reserves the vertical scrollbar's rail inside `padding`.
@@ -417,4 +423,36 @@ pub fn chrome_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message>
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::vertical()
+}
+
+#[cfg(test)]
+mod scrollbar_tests {
+    use super::*;
+    use iced::widget::scrollable::{Catalog, Direction, Status};
+
+    /// A scrollable that names no scrollbar gets the measures its content is
+    /// inset by, which are also what the terminal's grid leaves free, and no
+    /// track.
+    #[test]
+    fn the_default_scrollbar_is_the_apps() {
+        #[expect(clippy::disallowed_methods, reason = "the measures themselves")]
+        let measured = iced::widget::scrollable::Scrollbar::default()
+            .width(SCROLLBAR_THUMB_WIDTH)
+            .scroller_width(SCROLLBAR_THUMB_WIDTH)
+            .margin(SCROLLBAR_MARGIN);
+        assert_eq!(scrollbar(), measured);
+        assert_eq!(Direction::default(), Direction::Vertical(measured));
+
+        for theme in [Theme::dark(), Theme::light()] {
+            let style = theme.style(
+                &<Theme as Catalog>::default(),
+                Status::Active {
+                    is_horizontal_scrollbar_disabled: false,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            assert_eq!(style.vertical_rail.background, None);
+            assert_eq!(style.horizontal_rail, style.vertical_rail);
+        }
+    }
 }

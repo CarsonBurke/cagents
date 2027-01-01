@@ -68,6 +68,12 @@ A scrollable's scroller is proportional to the visible share of its content, but
 
 Why: upstream's minimum is 2 pixels. A transcript sized for its whole conversation, not just its loaded window, can be thousands of viewports tall, so its scroller shrank to a dot that was hard to see and to grab (cagents #3102). A track click centres the scroller on the pointer, so a click within half the scroller of either end lands on that end. Coverage: the `scrollable::tests` in this crate (`scripts/cargo-gate test --locked -p iced_widget --lib scrollable::`). Remove this when upstream's minimum is usable on very tall content.
 
+## One scrollbar, and its parts for other widgets
+
+`Scrollbar::default` is 4 wide with a margin of 2 rather than 10 wide against the edge, so a scrollable that names no direction gets the app's scrollbar. `Scrollbar::hidden` has no margin, as upstream's. `scroller_length` and `draw_scroller` are public: the app's code editor and terminal scroll their own content, and draw their thumbs with them.
+
+Why: about 35 scrollables relied on the default and drew a bar twice as thick as the sidebar's. `the_default_scrollbar_is_the_apps` in `crates/cagents-ui-kit/src/design.rs` holds it to the app's measures. Remove this if upstream lets an application choose the default.
+
 ## Grid accessibility (cagents #3153)
 
 `Grid` forwards its cells' accessibility nodes, in reading order, the way `Row` and `Column` do. Upstream's `Grid` has no `a11y_nodes`, so every control inside one was missing from the accessibility tree. The transcript's image gallery is a `Grid` of buttons, one per picture (crates/cagents-ui/src/app/chat_ui/images/tiles.rs); its tests read the tiles' names from that tree. Remove this when upstream's `Grid` forwards them.

@@ -6616,7 +6616,6 @@ impl State {
                     ))
                     .id(widget::Id::new(id))
                     .direction(vertical())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
                     .height(Length::Fill)
                     .width(Length::Fill),
                 ),
@@ -6637,7 +6636,6 @@ impl State {
                         crate::interaction::overflow_fade_y(
                             widget::scrollable(page::column(refusal, width, space::S, 0.0))
                                 .direction(vertical())
-                                .class(cosmic::style::iced::Scrollable::Minimal)
                                 .width(Length::Fill),
                             crate::design::base,
                         )

@@ -1524,7 +1524,6 @@ pub(super) fn project_scroll(
             widget::scrollable(content)
                 .id(stable_id("projects.scroll"))
                 .direction(sidebar_scroll_direction())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .into(),

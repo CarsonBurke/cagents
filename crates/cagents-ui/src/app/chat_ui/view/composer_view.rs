@@ -890,7 +890,6 @@ impl Runtime {
                             .direction(iced::widget::scrollable::Direction::Vertical(
                                 design::scrollbar(),
                             ))
-                            .class(cosmic::style::iced::Scrollable::Minimal)
                             .height(Length::Shrink),
                             design::floating_fill,
                         );
