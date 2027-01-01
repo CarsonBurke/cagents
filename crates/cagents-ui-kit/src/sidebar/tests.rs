@@ -20633,6 +20633,28 @@ fn partial_status_does_not_claim_untracked_files_are_clean() {
 }
 
 #[test]
+fn a_row_knows_which_branch_its_commits_were_counted_against() {
+    let mut row =
+        SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("topic".into()));
+    let tracking = |upstream: &str| StatusSnapshot {
+        tracking: TrackingState::Compared {
+            upstream: upstream.into(),
+            ahead: 2,
+            behind: 0,
+        },
+        ..StatusSnapshot::default()
+    };
+    row.apply_status(&tracking("origin/main"));
+    assert_eq!(row.upstream.as_deref(), Some("origin/main"));
+    // The counts alone can stay as they were.
+    assert!(!row.shows_status(&tracking("origin/topic")));
+    row.apply_status(&tracking("origin/topic"));
+    assert_eq!(row.upstream.as_deref(), Some("origin/topic"));
+    row.apply_status(&StatusSnapshot::default());
+    assert_eq!((row.ahead, row.upstream), (None, None));
+}
+
+#[test]
 fn worktree_change_badge_clears_after_clean_status_read() {
     let mut worktree =
         SidebarWorktree::from_durable(WorktreeId::new(), "/repo".into(), Some("main".into()));
