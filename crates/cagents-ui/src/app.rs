@@ -434,8 +434,6 @@ pub struct BrowserFactoryBinding {
 }
 
 const TOOLBAR_FOCUS_ID: &str = "cagents-workspace-toolbar";
-/// The room the title bar leaves beneath its tabs.
-const TAB_CLEARANCE: f32 = (design::HEADER_HEIGHT - design::PRIMARY_CONTROL_SIZE) / 2.0;
 const BROWSER_TOOLBAR_HEIGHT: f32 = design::ROW_HEIGHT;
 #[cfg(target_os = "linux")]
 const BROWSER_PROGRESS_HEIGHT: f32 = 2.0;
