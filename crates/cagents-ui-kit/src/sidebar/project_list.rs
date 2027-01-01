@@ -1282,7 +1282,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         in_progress_section(
             &in_progress,
             nav,
-            &props.names_alike,
+            &props.names_alike.0,
             props.drawn_followed_card,
             compact,
             modal_open,
