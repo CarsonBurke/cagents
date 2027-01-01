@@ -2087,7 +2087,7 @@ impl Client {
             }
         } else {
             BrowserEvent::Unreached {
-                reason: could_not_start(host::UNANSWERED),
+                reason: could_not_start(host.unanswered()),
             }
         };
         self.lose_host(event);
@@ -4165,6 +4165,33 @@ mod tests {
             said.iter().any(|event| matches!(
                 event,
                 BrowserEvent::Unreached { reason } if reason.contains(host::UNANSWERED)
+            )),
+            "{said:?}"
+        );
+    }
+
+    /// The window that started the host has nobody else to hear it from. A slow
+    /// start gets its time.
+    #[test]
+    fn a_page_says_that_the_browser_its_window_started_never_answered() {
+        let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
+        let (mut host, _peer) = host::Host::fixture();
+        host.ready = false;
+        client.host = Some(host);
+        let start = Instant::now();
+        let later = |seconds| start + Duration::from_secs(seconds);
+        client.give_up_on_host(later(60));
+        client.give_up_on_host(later(70));
+        assert!(client.host.is_some(), "it may still be starting");
+        client.give_up_on_host(later(100));
+        client.give_up_on_host(later(110));
+        assert!(client.host.is_none());
+        let said: Vec<_> = std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect();
+        assert!(
+            said.iter().any(|event| matches!(
+                event,
+                BrowserEvent::Unreached { reason }
+                    if reason == "The browser couldn't start: it didn't respond in time. Retry in a moment."
             )),
             "{said:?}"
         );

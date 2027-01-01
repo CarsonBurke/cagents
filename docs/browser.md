@@ -155,7 +155,9 @@ Chromium's subprocesses.
   process group if that takes ten seconds, or if its message loop is stuck and
   doesn't notice. A window gives a host that doesn't answer thirty seconds: it
   sends `Request::Ping` two seconds after a request, and once no answer comes its
-  panes say so and it lets go. A message loop that hasn't noticed a window
+  panes say so and it lets go. A host that the window started itself gets ninety
+  seconds for its first answer, since an earlier one may still be closing and the
+  disk may be slow. A message loop that hasn't noticed a window
   leaving after twenty seconds hangs for the others too, so the host tells every
   window that it stopped responding and ends, and **Retry** starts another. Time
   the computer slept doesn't count, and time the host was itself stopped counts

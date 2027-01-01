@@ -30,6 +30,12 @@ const ATTEMPTS: u32 = 5;
 /// one never does, and keeps the profile until its windows are closed.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the host this window started may take to answer it: up to 15 seconds
+/// for an earlier host that is still closing, two for the keyring, and the rest
+/// for Chromium to start from a slow disk. One given up on while it was only slow
+/// ends by itself, as no window has it.
+const START_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// How long after a request the host is asked whether it acts on them, so that a
 /// person at work in a page has it answer once in a while, not each time.
 const PING_AFTER: Duration = Duration::from_secs(2);
@@ -46,6 +52,7 @@ const REAL_WAIT: Duration = Duration::from_secs(5);
 // Why there is no browser, as said after "The browser couldn't start: ".
 pub(super) const UNANSWERED: &str =
     "the one your other windows share isn't responding. Retry in a moment";
+const SLOW: &str = "it didn't respond in time. Retry in a moment";
 const HOSTED: &str =
     "a window opened from a cagents chat or terminal has it. Close that window, then retry";
 const HELD: &str = "another copy of cagents has it. Close your other cagents windows, then retry";
@@ -298,14 +305,23 @@ impl Host {
         }
     }
 
+    /// Why a host that never answered the greeting serves no page.
+    pub(super) fn unanswered(&self) -> &'static str {
+        if self.is_ours() { SLOW } else { UNANSWERED }
+    }
+
     /// How long from `now` the host still has to answer, while that is awaited:
-    /// the greeting, if another window started it, or a ping.
+    /// the greeting or a ping.
     pub(super) fn answers_within(&self, now: Instant) -> Option<Duration> {
         if self.ready {
             return self.answers.answers_within(now);
         }
-        (self.starts_over() && !self.waits())
-            .then(|| (self.greeted + ANSWER_TIMEOUT).saturating_duration_since(now))
+        let limit = if self.is_ours() {
+            START_TIMEOUT
+        } else {
+            ANSWER_TIMEOUT
+        };
+        (!self.waits()).then(|| (self.greeted + limit).saturating_duration_since(now))
     }
 
     /// Whether the time it had to answer is over, and was already [`GRACE`] ago:
@@ -783,6 +799,7 @@ mod tests {
         assert!(!host.starts_over(), "it served, and crashed");
         host.ready = false;
         assert!(!host.starts_over(), "ours couldn't start");
+        assert_eq!(host.answers_within(host.greeted), Some(START_TIMEOUT));
         host.wait_for_other();
         assert!(host.starts_over());
         let (mut host, _peer) = Host::fixture();
