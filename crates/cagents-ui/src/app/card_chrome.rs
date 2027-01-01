@@ -277,7 +277,10 @@ impl Cagents {
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
         self.note_chat_readings();
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
-        projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
+        projection_stage!(
+            "sidebar_channels",
+            self.refresh_sidebar_channels_for_project()
+        );
         projection_stage!("decision_inbox", self.sync_decision_inbox_summary());
         projection_stage!(
             "retained_attention",

@@ -326,7 +326,11 @@ impl Cagents {
         );
         let reconcile_row_selection = !matches!(
             &message,
-            Message::Sidebar(SidebarAction::ScrollProjects(_) | SidebarAction::NavigateRow { .. })
+            Message::Sidebar(
+                SidebarAction::ScrollProjects(_)
+                    | SidebarAction::NavigateRow { .. }
+                    | SidebarAction::FocusProjectGrip(_)
+            )
         ) && matches!(
             &message,
             Message::RepositoryLoaded { .. }
@@ -2493,7 +2497,7 @@ impl Cagents {
                 }
             }
             Message::OpenDocumentLink(card, uri) => self.open_document_link(Some(card), &uri),
-            Message::PreviewLocalFile(card) => self.preview_local_file(card),
+            Message::OpenPageInBrowser(card) => self.open_page_in_browser(card),
             Message::OpenTerminalOutput(intent) => intent.open(self),
             Message::ExternalLinkOpened(result) => {
                 if let Err(error) = result {
@@ -2940,14 +2944,40 @@ impl Cagents {
             Message::PullRequestBaseChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.base = value;
+                    self.dialogs.pull_request_branch_field = Some(PullRequestBranchField::Base);
                 }
                 self.pull_request_edited()
             }
             Message::PullRequestHeadChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
                     dialog.head = value;
+                    self.dialogs.pull_request_branch_field = Some(PullRequestBranchField::Head);
                 }
                 self.pull_request_edited()
+            }
+            Message::PullRequestBranchRefsLoaded { generation, refs } => {
+                if generation == self.dialogs.pull_request_generation
+                    && self.dialogs.pull_request.is_some()
+                {
+                    self.dialogs.pull_request_refs = refs.map(|refs| (generation, refs));
+                }
+                Task::none()
+            }
+            Message::PickPullRequestBranch(field, name) => {
+                let focus_id = match field {
+                    PullRequestBranchField::Head => widget::Id::new("dialog.pull-request.head"),
+                    PullRequestBranchField::Base => widget::Id::new("dialog.pull-request.base"),
+                };
+                if let Some(dialog) = &mut self.dialogs.pull_request {
+                    match field {
+                        PullRequestBranchField::Head => dialog.head = name,
+                        PullRequestBranchField::Base => dialog.base = name,
+                    }
+                    self.dialogs.pull_request_branch_field = None;
+                }
+                let edited = self.pull_request_edited();
+                let focus = iced::widget::operation::focus(focus_id).map(cosmic::Action::App);
+                Task::batch([edited, focus])
             }
             Message::PullRequestTitleChanged(value) => {
                 if let Some(dialog) = &mut self.dialogs.pull_request {
@@ -4333,6 +4363,19 @@ impl Cagents {
             ]),
             Projection::SourceControl => {
                 Task::batch([self.reconcile_notice_popup(), self.project_source_control()])
+            }
+            Projection::SidebarStatus => {
+                let notices = projection_stage!("notice_popup", self.reconcile_notice_popup());
+                let now = crate::chat::now_ms().unwrap_or_default();
+                self.note_chat_readings();
+                projection_stage!("sidebar_status", self.refresh_sidebar_status_at(now));
+                if reconcile_row_selection {
+                    projection_stage!("row_selection", self.prune_sidebar_row_selection());
+                }
+                projection_stage!("candidate_halts", self.refresh_candidate_halts());
+                // An open palette shows each pane's standing from `card_agent`.
+                projection_stage!("palette", self.refresh_palette());
+                notices
             }
             // Panning and resizing the workspace move no label, selected
             // worktree or repository binding. A frame can end an animation

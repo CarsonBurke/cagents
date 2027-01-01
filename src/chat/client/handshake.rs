@@ -712,9 +712,9 @@ pub(super) fn native_environment(
     ipc::ChatExecutionEnvironment(environment)
 }
 
-/// The saved descriptor can ask the daemon to prove an intentional Codex park.
-/// Only the daemon can establish that the old writer stopped.
-pub fn is_parked_codex_retry_source(session: &Session) -> bool {
+/// The saved descriptor can ask the daemon to prove that its retained Codex
+/// stopped. Only the daemon can establish that the old writer is gone.
+pub fn is_stopped_codex_retry_source(session: &Session) -> bool {
     session.terminal.is_none()
         && matches!(
             session.native_continuity,
@@ -856,12 +856,8 @@ pub(super) fn restore_with_environment(
     if session.proof.as_ref() == Some(proof) && !retry_explicit_start {
         return Ok(ClientRequest::ChatAttach { session });
     }
-    if retry_explicit_start && is_parked_codex_retry_source(&session) {
-        if !session
-            .proof
-            .as_ref()
-            .is_some_and(|prior| prior != proof && prior.boot_id == proof.boot_id)
-        {
+    if retry_explicit_start && is_stopped_codex_retry_source(&session) {
+        if session.proof.as_ref().is_none_or(|prior| prior == proof) {
             return Err(
                 "The background service cannot verify how Codex stopped. Your draft is kept."
                     .into(),
@@ -903,6 +899,10 @@ pub(super) fn restore_with_environment(
         };
         let mut expected = session.clone();
         expected.proof = Some(proof.clone());
+        // Codex can have been updated since.
+        if is_stopped_codex_retry_source(&reopened) {
+            expected.native_continuity = reopened.native_continuity.clone();
+        }
         if reopened != expected {
             return Err("The daemon changed the saved Codex conversation during reopen.".into());
         }

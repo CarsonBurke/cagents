@@ -338,7 +338,7 @@ impl Cagents {
                 rows.extend(again);
             }
             if !going.is_empty() {
-                rows.extend(self.listed_worktree_deletion_rows(&going, members.len(), losing));
+                rows.extend(self.listed_worktree_deletion_rows(&going, losing));
             }
         }
         let sure = checking == 0 && ready > 0;

@@ -1619,7 +1619,7 @@ pub fn fresh_environment_key(
     // a saved value would outlive its socket and keep a terminal from
     // following the user manager.
     !persistable
-        || (!crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+        || (!crate::instance::is_session_runtime_variable(name)
             && persistable_environment_entry(name, value))
 }
 

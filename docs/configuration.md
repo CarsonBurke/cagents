@@ -285,7 +285,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `editor_replace_preserve_case` | boolean | `false` | Preserve upper, lower and title case in plain-text replacements |
 | `editor_syntax_theme` | string | `"auto"` | Syntax colors for editors, diffs and chat code blocks: `"auto"` (follows the app theme: a named theme's palette colors keywords magenta, functions blue, types and builtins cyan, numbers and constants yellow, strings green, invalid code red, and comments in a muted italic; a light `"system"` or `"light"` colors them the same way from the Light terminal preset, and a dark `"system"` or `"dark"` takes Ocean), `"solarized_dark"`, `"mocha"`, `"ocean"`, `"eighties"`, or `"inspired_github"` (`"inspired_git_hub"`, written by earlier versions, is also read) |
 | `confirm_terminal_close` | boolean | `true` | Asks before closing a terminal that has a foreground program or background jobs. An idle shell closes without asking |
-| `confirmations.<question>` | boolean | absent (asks) | `false` stops one routine question: `stop_working_chat`, `delete_channel`, `remove_project` or `delete_sidebar_selection`. Questions about losing work or files always ask |
+| `confirmations.<question>` | boolean | absent (asks) | `false` stops one routine question: `stop_working_chat` or `remove_project`. Questions about losing work or files always ask |
 | `chat_enter_sends` | boolean | `true` | When on, Enter sends a chat message and Shift+Enter starts a new line. When off, Enter starts a new line and Ctrl+Enter sends |
 | `chat_expand_tool_groups` | boolean | `false` | Shows an agent's grouped tool calls opened instead of folded to a line |
 | `chat_content_fraction` | float | `0.5` | `0.25` through `1.0`. No longer used; kept for older versions sharing the file |
@@ -297,7 +297,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `show_reset_countdown` | boolean | `true` | Shows how long until each account's weekly limit resets, such as `2d 16h`, in a chat's account picker |
 | `context_usage_display` | string | `"used"` | Whether a chat's context shows what is `"used"` or `"left"` |
 | `usage_preview_rows.<provider>` | array of strings | absent | Which of a provider's usage rows the status bar previews. Set from the bar's own menu |
-| `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; absent, it shows once there is some |
+| `usage_history.<provider>` | boolean | absent | Shows or hides a provider's usage history in Accounts; `true` or absent shows it once there is history to chart |
 | `usage_history_days` | integer | `3` | How many days back and ahead the usage charts in Accounts reach: `3` or `7`. Picked on the chart |
 | `providers.<provider>` | boolean | absent (on) | `false` turns a provider off, by its command, such as `muse`: the app no longer offers it for new chats. Its open chats keep running |
 | `relaunch_agents_on_upgrade` | boolean | `true` | When a daemon upgrade finds an agent whose chat cannot be resumed exactly, relaunches it into its provider's resume picker (or a fresh chat, when it had none yet) instead of refusing the upgrade. Other running jobs still block the upgrade. `cagents daemon prepare-upgrade` and `install.sh --restart-daemon` follow this unless told otherwise; see [Daemon and upgrades](daemon.md#full-daemon-upgrades) |

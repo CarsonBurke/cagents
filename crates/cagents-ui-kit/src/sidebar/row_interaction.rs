@@ -1,5 +1,5 @@
 use super::{
-    ActiveWorktreeKey, ChangeArea, ChangeGesture, HEADER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT,
+    ActiveWorktreeKey, ChangeArea, ChangeGesture, MEMBER_ACTION_WIDTH, PROJECT_HEADER_HEIGHT,
     ProjectId, RepoPath, SidebarAction, SidebarFilter,
 };
 use crate::interaction::{PinnedHeaders, RowMark, over_tooltip_control};
@@ -154,12 +154,18 @@ enum Kind {
     Search {
         enabled: bool,
     },
+    /// Rows the pointer puts in another order: a project's channels and
+    /// worktrees, each dragged by its row, or, with no `project`, the
+    /// projects, each dragged by its grip alone.
     Reorder {
         /// One per row, in order. A row with none, an unavailable
         /// project, is neither dragged nor dropped before.
         ids: Vec<Option<super::SelectionRow>>,
         disabled: Vec<super::SelectionRow>,
         project: Option<ProjectId>,
+        /// The project that follows the last of `ids` where a filter hides
+        /// it, so that the end of this list isn't the end of them all.
+        beyond: Option<ProjectId>,
         enabled: bool,
         viewport: StickyViewport,
     },
@@ -523,6 +529,7 @@ impl<'a> RowInteraction<'a> {
     pub(super) fn projects(
         content: Element<'a, SidebarAction>,
         ids: Vec<Option<ProjectId>>,
+        beyond: Option<ProjectId>,
         enabled: bool,
         viewport: StickyViewport,
     ) -> Element<'a, SidebarAction> {
@@ -535,6 +542,7 @@ impl<'a> RowInteraction<'a> {
                     .collect(),
                 disabled: Vec::new(),
                 project: None,
+                beyond,
                 enabled,
                 viewport,
             },
@@ -554,6 +562,7 @@ impl<'a> RowInteraction<'a> {
                 ids: ids.into_iter().map(Some).collect(),
                 disabled,
                 project: Some(project),
+                beyond: None,
                 enabled,
                 viewport: StickyViewport::default(),
             },
@@ -723,13 +732,14 @@ impl<'a> RowInteraction<'a> {
         }
     }
 
-    fn header_at(&self, layout: Layout<'_>, point: Point) -> Option<super::SelectionRow> {
+    /// The channel or worktree a press at `point` would drag.
+    fn member_at(&self, layout: Layout<'_>, point: Point) -> Option<super::SelectionRow> {
         let Kind::Reorder {
             ids,
             enabled: true,
-            viewport,
-            project,
+            project: Some(_),
             disabled,
+            ..
         } = &self.kind
         else {
             return None;
@@ -738,19 +748,13 @@ impl<'a> RowInteraction<'a> {
             .zip(layout.children().next()?.children())
             .filter_map(|(id, row)| Some((id.as_ref()?, row)))
             .find_map(|(id, row)| {
-                let bounds = if project.is_some() {
-                    row.bounds()
-                } else {
-                    sticky_header_bounds(row.bounds(), PROJECT_HEADER_HEIGHT, viewport.0.get())
+                let bounds = row.bounds();
+                // Leave the controls at its end to their own presses.
+                let handle = Rectangle {
+                    width: (bounds.width - MEMBER_ACTION_WIDTH).max(0.0),
+                    ..bounds
                 };
-                // Leave expansion and new-worktree buttons as ordinary controls.
-                let header = Rectangle {
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: (bounds.width - HEADER_ACTION_WIDTH).max(0.0),
-                    height: bounds.height,
-                };
-                (header.contains(point) && !disabled.contains(id)).then_some(*id)
+                (handle.contains(point) && !disabled.contains(id)).then_some(*id)
             })
     }
 
@@ -779,6 +783,14 @@ impl<'a> RowInteraction<'a> {
             }
         }
         (None, layout.bounds().y + layout.bounds().height)
+    }
+}
+
+/// The project a row of the project list is, if it is one.
+fn listed_project(row: Option<super::SelectionRow>) -> Option<ProjectId> {
+    match row? {
+        super::SelectionRow::Project(project) => Some(project),
+        _ => None,
     }
 }
 
@@ -1187,6 +1199,45 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                 return;
             }
         }
+        // Alt+Up and Alt+Down move the project whose grip has the keyboard,
+        // past the projects listed beside it.
+        if let Kind::Reorder {
+            ids,
+            project: None,
+            beyond,
+            enabled: true,
+            ..
+        } = &self.kind
+            && let Event::Keyboard(keyboard::Event::KeyPressed {
+                key:
+                    keyboard::Key::Named(
+                        named @ (keyboard::key::Named::ArrowUp | keyboard::key::Named::ArrowDown),
+                    ),
+                modifiers,
+                ..
+            }) = event
+            && *modifiers == keyboard::Modifiers::ALT
+            && !shell.is_event_captured()
+            && let Some(project) = crate::section_reorder::focused_grip::<ProjectId, _>(
+                &mut self.children[0],
+                &mut tree.children[0],
+                layout.child(0).with_virtual_offset(layout.virtual_offset()),
+                renderer,
+            )
+        {
+            let order: Vec<_> = ids.iter().copied().filter_map(listed_project).collect();
+            let up = *named == keyboard::key::Named::ArrowUp;
+            if let Some(before) = crate::section_reorder::step(&order, project, up) {
+                shell.publish(SidebarAction::ReorderProject {
+                    project,
+                    before: before.or(*beyond),
+                });
+                shell.publish(SidebarAction::FocusProjectGrip(project));
+            }
+            // The keys are the grip's, even at the end of the list.
+            shell.capture_event();
+            return;
+        }
         // A file's Space never presses its row, which would open the file:
         // while Git still has the file, there is nothing for it to do.
         if let Kind::Listed {
@@ -1337,9 +1388,19 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     if hovered && state.modifiers.is_empty() =>
                 {
                     if let Some(point) = cursor.position() {
-                        state.origin = self
-                            .header_at(layout, point)
-                            .map(|id| (id, point - layout.virtual_offset()));
+                        let row = if matches!(self.kind, Kind::Reorder { project: None, .. }) {
+                            crate::section_reorder::grip_at(
+                                &mut self.children[0],
+                                &mut tree.children[0],
+                                layout.child(0).with_virtual_offset(layout.virtual_offset()),
+                                renderer,
+                                point,
+                            )
+                            .map(super::SelectionRow::Project)
+                        } else {
+                            self.member_at(layout, point)
+                        };
+                        state.origin = row.map(|id| (id, point - layout.virtual_offset()));
                     }
                 }
                 Event::Mouse(mouse::Event::CursorMoved { .. }) => {
@@ -1379,32 +1440,32 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                         && state.dragging
                     {
                         if let Some((before, _)) = state.drop.take().filter(|_| hovered) {
-                            shell.publish(match (&self.kind, project) {
+                            match (&self.kind, project) {
                                 (
                                     Kind::Reorder {
                                         project: Some(owner),
                                         ..
                                     },
                                     source,
-                                ) => SidebarAction::ReorderMember {
+                                ) => shell.publish(SidebarAction::ReorderMember {
                                     project: *owner,
                                     source,
                                     before,
-                                },
-                                (_, super::SelectionRow::Project(project)) => {
-                                    SidebarAction::ReorderProject {
+                                }),
+                                (
+                                    Kind::Reorder { beyond, .. },
+                                    super::SelectionRow::Project(project),
+                                ) => {
+                                    shell.publish(SidebarAction::ReorderProject {
                                         project,
-                                        before: before.and_then(|row| {
-                                            if let super::SelectionRow::Project(id) = row {
-                                                Some(id)
-                                            } else {
-                                                None
-                                            }
-                                        }),
-                                    }
+                                        before: listed_project(before).or(*beyond),
+                                    });
+                                    // So that the arrow keys take it on from
+                                    // there.
+                                    shell.publish(SidebarAction::FocusProjectGrip(project));
                                 }
                                 _ => unreachable!(),
-                            });
+                            }
                         }
                         state.dragging = false;
                         shell.request_redraw();
@@ -1601,7 +1662,7 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         if cursor.is_over(*viewport)
             && cursor
                 .position()
-                .and_then(|point| self.header_at(layout, point))
+                .and_then(|point| self.member_at(layout, point))
                 .is_some()
         {
             return mouse::Interaction::Grab;

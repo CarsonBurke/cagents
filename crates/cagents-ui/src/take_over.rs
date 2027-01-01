@@ -446,12 +446,14 @@ mod tests {
         let ready_flag = std::sync::Arc::clone(&ready);
         let served_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let served_counter = std::sync::Arc::clone(&served_calls);
+        let (asked, was_asked) = std::sync::mpsc::channel();
 
         let handle = std::thread::spawn(move || {
             guest.take_once_when_ready(
                 Duration::from_secs(2),
                 move || {
                     served_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = asked.send(());
                     true
                 },
                 move || ready_flag.load(std::sync::atomic::Ordering::Acquire),
@@ -459,6 +461,8 @@ mod tests {
         });
 
         // While pre-lease init is still running, the host must not hear Ready.
+        // The guest's thread can take a while to start on a busy computer.
+        was_asked.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(matches!(
             host_listener.hear(Some(Instant::now() + Duration::from_millis(40))),
             Heard::Nothing

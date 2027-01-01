@@ -5,13 +5,171 @@ use super::*;
 use crate::github::{
     PullRequest, PullRequestKey,
     merging::{
-        Asked, Confirmed, Held, MergeMessage, Question, Reply, Request, put_back, said, unseen,
+        Against, Asked, Confirmed, Held, MergeMessage, Question, Reply, Request, put_back, said,
+        unseen,
     },
 };
 use iced::widget::text_editor;
 use request_failure::{Activity, Failure};
 
 mod unsent;
+
+/// Local work on this pull request's branch or worktree that merging on GitHub
+/// could leave behind or collide with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalWarning {
+    AgentWorking,
+    StewardActive,
+    UnpushedCommits(Option<u64>),
+    UncommittedChanges,
+}
+
+impl LocalWarning {
+    fn sentence(&self) -> String {
+        match self {
+            Self::AgentWorking => "An agent is still working on this branch".to_owned(),
+            Self::StewardActive => "A steward run is active on this branch".to_owned(),
+            Self::UnpushedCommits(Some(1)) => "1 local commit isn't pushed".to_owned(),
+            Self::UnpushedCommits(Some(count)) => {
+                format!("{count} local commits aren't pushed")
+            }
+            Self::UnpushedCommits(None) => "Local commits aren't pushed".to_owned(),
+            Self::UncommittedChanges => "Uncommitted changes in this worktree".to_owned(),
+        }
+    }
+}
+
+/// Visual tone for a line shown before merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeTone {
+    Error,
+    Warning,
+    Muted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AgainstLine {
+    text: String,
+    tone: NoticeTone,
+}
+
+/// What stands against a merge — both from GitHub and from local work — each
+/// with its semantic tone.
+fn against_lines(against: &[Against], local: &[LocalWarning]) -> Vec<AgainstLine> {
+    let mut lines = Vec::new();
+    let push_said = |lines: &mut Vec<AgainstLine>, slice: &[Against], tone: NoticeTone| {
+        for text in said(slice) {
+            lines.push(AgainstLine { text, tone });
+        }
+    };
+    let mut failed = Vec::new();
+    let mut running = Vec::new();
+    let mut has_checks = false;
+    let mut has_checks_may_start = false;
+    let mut unlisted = Vec::new();
+    for item in against {
+        match item {
+            Against::NewCommits(_) => {
+                push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Warning);
+            }
+            Against::Objection(_) => {
+                push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Error);
+            }
+            Against::FailedCheck(_) => failed.push(item.clone()),
+            Against::RunningCheck(_) => running.push(item.clone()),
+            Against::Checks => has_checks = true,
+            Against::ChecksMayStart => has_checks_may_start = true,
+            Against::UnlistedChecks(_) => unlisted.push(item.clone()),
+        }
+    }
+    if !failed.is_empty() {
+        push_said(&mut lines, &failed, NoticeTone::Error);
+    }
+    if !running.is_empty() {
+        push_said(&mut lines, &running, NoticeTone::Muted);
+    }
+    if has_checks {
+        push_said(&mut lines, &[Against::Checks], NoticeTone::Warning);
+    }
+    if has_checks_may_start {
+        push_said(&mut lines, &[Against::ChecksMayStart], NoticeTone::Warning);
+    }
+    for item in &unlisted {
+        push_said(&mut lines, std::slice::from_ref(item), NoticeTone::Warning);
+    }
+    for warning in local {
+        lines.push(AgainstLine {
+            text: warning.sentence(),
+            tone: NoticeTone::Warning,
+        });
+    }
+    lines
+}
+
+fn session_is_working(session: &crate::work::Session) -> bool {
+    use crate::agent::standing::Standing as AgentStanding;
+    use crate::work::WorkSession as _;
+
+    if !session.is_agent() {
+        return false;
+    }
+    match session.standing {
+        Some(standing) => {
+            matches!(
+                standing,
+                AgentStanding::Working
+                    | AgentStanding::Stopping
+                    | AgentStanding::Approval
+                    | AgentStanding::Plan
+                    | AgentStanding::Question
+                    | AgentStanding::Waiting
+                    | AgentStanding::Starting
+            ) || (standing == AgentStanding::Background && session.state.is_unfinished())
+        }
+        None => session.state.is_unfinished(),
+    }
+}
+
+fn steward_entry_matches(
+    entry: &crate::candidates::steward::Entry,
+    key: &PullRequestKey,
+    board_items: &[&crate::work::Item],
+    matched_projects: &[&Path],
+    head_branch: Option<&str>,
+    worktree_paths: &[&Path],
+) -> bool {
+    if let Some(url) = entry.item.pull_request.as_deref() {
+        return PullRequestKey::from_url(url)
+            .is_ok_and(|entry_key| unsent::is_same(&entry_key, key));
+    }
+    if board_items
+        .iter()
+        .any(|item| entry.item.project == item.project && entry.item.key == item.key)
+    {
+        return true;
+    }
+    match &entry.item.key {
+        crate::work::ItemKey::Branch(identity) => {
+            matched_projects.contains(&entry.item.project.as_path())
+                && head_branch.is_some_and(|branch| {
+                    *identity == crate::work::branch_identity(std::ffi::OsStr::new(branch))
+                })
+        }
+        crate::work::ItemKey::Worktree(path) => worktree_paths.contains(&path.as_path()),
+    }
+}
+
+/// Resolves `dir` to its owning checkout via longest-prefix match against all
+/// known worktree roots, so a nested worktree (e.g. `/repo/.worktrees/other`)
+/// never falsely matches the primary checkout `/repo`.
+fn directory_belongs_to_worktrees<'a>(
+    dir: &'a Path,
+    all_roots: &[&'a Path],
+    matched: &[&Path],
+) -> bool {
+    worktree_ui::worktree_root(dir, all_roots.iter().copied())
+        .is_some_and(|root| matched.contains(&root))
+}
 
 #[derive(Default)]
 pub(super) struct State {
@@ -87,6 +245,9 @@ struct Dialog {
     left_out: Vec<String>,
     /// Merge despite what stands against it.
     anyway: bool,
+    /// Local warnings that were visible when the person ticked "Merge anyway".
+    /// A new local warning that arrives afterwards requires confirming again.
+    acknowledged_local: Vec<LocalWarning>,
     /// Why the last attempt, or the last question, came to nothing.
     failure: Option<String>,
     /// An answer already given came to nothing, or it was asked again. The
@@ -168,6 +329,7 @@ impl Dialog {
             put: None,
             left_out: Vec::new(),
             anyway: false,
+            acknowledged_local: Vec::new(),
             failure: None,
             second_look: false,
             unclear: false,
@@ -194,6 +356,9 @@ impl Dialog {
         let keeps = self.edited && earlier.is_none_or(|earlier| earlier.methods.first() == method);
         self.anyway &= earlier
             .is_some_and(|earlier| unseen(&question.standing.against, &earlier.against).is_empty());
+        if !self.anyway {
+            self.acknowledged_local.clear();
+        }
         if !keeps && let Some(message) = &question.message {
             let (shown, mut earlier) = (kept.iter())
                 .find(|kept| unsent::is_same(&kept.pull_request, &self.key))
@@ -277,30 +442,48 @@ impl Dialog {
         (standing.held.is_none() && standing.without_checks).then_some("No checks")
     }
 
+    /// Whether "Merge anyway" covers all current local warnings too.
+    fn anyway_holds(&self, local: &[LocalWarning]) -> bool {
+        self.anyway
+            && local
+                .iter()
+                .all(|warning| self.acknowledged_local.contains(warning))
+    }
+
+    fn set_anyway(&mut self, anyway: bool, local: Vec<LocalWarning>) {
+        self.anyway = anyway;
+        if anyway {
+            self.acknowledged_local = local;
+        } else {
+            self.acknowledged_local.clear();
+        }
+    }
+
     /// Whether merging it is all that is left to do about it, with nothing the
     /// person should look at first.
-    fn ready(&self) -> bool {
+    fn ready(&self, local: &[LocalWarning]) -> bool {
         !self.second_look
             && self.earlier.is_empty()
             && !self.back
-            && self.confirmed().is_some()
+            && local.is_empty()
+            && self.confirmed(local).is_some()
             && (self.question.as_ref()).is_some_and(|question| question.standing.against.is_empty())
     }
 
     /// Whether the keyboard goes to the merge as it becomes ready.
-    fn opens_on_merging(&self) -> bool {
-        self.ready() && !self.typing
+    fn opens_on_merging(&self, local: &[LocalWarning]) -> bool {
+        self.ready(local) && !self.typing
     }
 
     /// What pressing the button confirms, once there is nothing left to
     /// answer.
-    fn confirmed(&self) -> Option<Confirmed> {
+    fn confirmed(&self, local: &[LocalWarning]) -> Option<Confirmed> {
         let question = self
             .question
             .as_ref()
             .filter(|_| self.doing == Doing::Waiting && self.held().is_none())?;
         let standing = &question.standing;
-        if !standing.against.is_empty() && !self.anyway {
+        if (!standing.against.is_empty() || !local.is_empty()) && !self.anyway_holds(local) {
             return None;
         }
         let message = match &question.message {
@@ -501,12 +684,26 @@ impl Cagents {
                 Task::batch([self.ask_about_merge(), self.focus_merge_question()])
             }
             Action::Confirm => self.merge_confirmed(),
+            Action::Anyway(anyway) => {
+                let local = if anyway {
+                    self.local_merge_warnings_for_dialog()
+                } else {
+                    Vec::new()
+                };
+                let state = &mut self.merge_pull_request;
+                // What a merge under way was confirmed with stays as it is.
+                if let Some(dialog) =
+                    (state.dialog.as_mut()).filter(|dialog| dialog.doing != Doing::Merging)
+                {
+                    dialog.set_anyway(anyway, local);
+                }
+                Task::none()
+            }
             Action::Title(_)
             | Action::Body(_)
             | Action::PutBack
             | Action::UseEarlier
-            | Action::UseSuggested
-            | Action::Anyway(_) => {
+            | Action::UseSuggested => {
                 let state = &mut self.merge_pull_request;
                 // What a merge under way was confirmed with stays as it is.
                 let Some(dialog) =
@@ -590,10 +787,20 @@ impl Cagents {
             }
         };
         let (found, read) = (question.pull_request.clone(), question.read);
-        dialog.doing = Doing::Waiting;
-        dialog.unclear = false;
-        dialog.take(question, &state.unsent, &state.aside);
-        let focus = if dialog.opens_on_merging() {
+        let (key, merged, number) = {
+            dialog.doing = Doing::Waiting;
+            dialog.unclear = false;
+            dialog.take(question, &state.unsent, &state.aside);
+            (
+                dialog.key.clone(),
+                dialog.held() == Some(&Held::Merged),
+                dialog.key.number,
+            )
+        };
+        let local = self.local_merge_warnings(&key, Some(&found));
+        let focus = if let Some(dialog) = self.merge_pull_request.dialog.as_mut()
+            && dialog.opens_on_merging(&local)
+        {
             dialog.offered = Some(Instant::now());
             dialog_ui::Question::MergePullRequest
                 .focus_task_after(close_focus_id(), close_focus_id(), confirm_focus_id())
@@ -601,8 +808,6 @@ impl Cagents {
         } else {
             Task::none()
         };
-        let merged = dialog.held() == Some(&Held::Merged);
-        let number = dialog.key.number;
         if merged {
             return if from_closed_look {
                 self.say_merged(&found, read)
@@ -623,6 +828,7 @@ impl Cagents {
     }
 
     fn merge_confirmed(&mut self) -> Task<Message> {
+        let local = self.local_merge_warnings_for_dialog();
         let state = &mut self.merge_pull_request;
         let Some(dialog) = state.dialog.as_mut() else {
             return Task::none();
@@ -637,7 +843,7 @@ impl Cagents {
         if dialog.just_put() {
             return Task::none();
         }
-        let Some(confirmed) = dialog.confirmed() else {
+        let Some(confirmed) = dialog.confirmed(&local) else {
             return Task::none();
         };
         state.ticket += 1;
@@ -721,6 +927,7 @@ impl Cagents {
             dialog.unclear = true;
             dialog.second_look = true;
             dialog.anyway = false;
+            dialog.acknowledged_local.clear();
             let asked = Asked {
                 pull_request: dialog.key.clone(),
                 shown: dialog.shown.clone(),
@@ -737,6 +944,7 @@ impl Cagents {
         dialog.second_look = true;
         // Something may stand against it that did not when this was ticked.
         dialog.anyway = false;
+        dialog.acknowledged_local.clear();
         Task::batch([self.ask_about_merge(), self.focus_merge_question()])
     }
 
@@ -858,12 +1066,286 @@ impl Cagents {
         Task::batch(read_again.into_iter().chain([saved]))
     }
 
+    /// Live local-work warnings for the currently open merge dialog.
+    fn local_merge_warnings_for_dialog(&self) -> Vec<LocalWarning> {
+        let Some(dialog) = self.merge_pull_request.dialog.as_ref() else {
+            return Vec::new();
+        };
+        self.local_merge_warnings(
+            &dialog.key,
+            dialog
+                .question
+                .as_ref()
+                .map(|question| &question.pull_request),
+        )
+    }
+
+    /// Inspects live board, steward, sidebar worktree, and open-card state for
+    /// local work on this pull request's branch or worktree.
+    fn local_merge_warnings(
+        &self,
+        key: &PullRequestKey,
+        pull_request: Option<&PullRequest>,
+    ) -> Vec<LocalWarning> {
+        let board_items: Vec<&crate::work::Item> = self
+            .work_ui
+            .board()
+            .map(|board| {
+                board
+                    .items
+                    .iter()
+                    .filter(|item| {
+                        item.pull_request.as_ref().is_some_and(|pr| {
+                            PullRequestKey::from_url(&pr.url)
+                                .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut worktree_paths: Vec<&Path> = Vec::new();
+        for item in &board_items {
+            if let Some(worktree) = &item.worktree {
+                let path = worktree.path.as_path();
+                if !worktree_paths.contains(&path) {
+                    worktree_paths.push(path);
+                }
+            }
+        }
+
+        let sidebar_pr = self
+            .sidebar_model
+            .projects
+            .iter()
+            .flat_map(|project| project.pull_requests.iter())
+            .find(|pr| {
+                PullRequestKey::from_url(pr.url.as_str())
+                    .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+            });
+        let pane_head_repo = self.cards.values().find_map(|runtime| {
+            let CardRuntime::PullRequests(pane) = runtime else {
+                return None;
+            };
+            if let Some(target) = pane.review.target().filter(|target| {
+                PullRequestKey::from_url(target.pull_request.url.as_str())
+                    .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+            }) {
+                return target.pull_request.head_repository_key();
+            }
+            pane.review
+                .listed_target(key.number)
+                .filter(|target| {
+                    PullRequestKey::from_url(target.pull_request.url.as_str())
+                        .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+                })
+                .and_then(|target| target.pull_request.head_repository_key())
+        });
+        let head_branch = pull_request
+            .map(|pr| pr.head_ref_name.as_str())
+            .or_else(|| sidebar_pr.map(|pr| pr.head_ref.as_str()));
+        let head_repo = pull_request
+            .and_then(PullRequest::head_repository_key)
+            .or_else(|| sidebar_pr.and_then(|pr| pr.head_repository.clone()))
+            .or(pane_head_repo);
+        // A same-repository PR cannot merge a branch into itself, so when the
+        // head repository is absent and head_ref_name == base_ref_name it is a
+        // fork PR: do not fall back to the base repository or match local
+        // branches of it.
+        let target_repo = match &head_repo {
+            Some(repo) => Some(repo),
+            None if pull_request.is_some_and(|pr| pr.head_ref_name == pr.base_ref_name) => None,
+            None => Some(&key.repository),
+        };
+
+        let mut all_roots: Vec<&Path> = self
+            .known_worktree_roots
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        if let Some(board) = self.work_ui.board() {
+            for item in &board.items {
+                if let Some(worktree) = &item.worktree {
+                    all_roots.push(worktree.path.as_path());
+                }
+            }
+        }
+
+        let mut matched_projects: Vec<&Path> = Vec::new();
+        let mut matched_worktrees: Vec<&crate::sidebar::SidebarWorktree> = Vec::new();
+        for project in &self.sidebar_model.projects {
+            let project_lists_pr = project.pull_requests.iter().any(|pr| {
+                PullRequestKey::from_url(pr.url.as_str())
+                    .is_ok_and(|pr_key| unsent::is_same(&pr_key, key))
+            });
+            let project_repo = self
+                .repository_load
+                .github_availability
+                .get(&project.id)
+                .and_then(GitHubAvailability::repository_key)
+                .or_else(|| self.repository_load.read_repository(project.id))
+                .or_else(|| project_lists_pr.then_some(&key.repository));
+            let project_matches_target = target_repo.is_some_and(|target_repo| {
+                project_repo.is_some_and(|repo| repo.same_repository(target_repo))
+            });
+            if project_matches_target {
+                let repo_path = project.repository.as_path();
+                if !matched_projects.contains(&repo_path) {
+                    matched_projects.push(repo_path);
+                }
+            }
+            for worktree in project.worktrees.iter() {
+                all_roots.push(worktree.path.as_path());
+                let by_board = board_items.iter().any(|item| {
+                    item.worktree
+                        .as_ref()
+                        .is_some_and(|wt| wt.path == worktree.path)
+                });
+                let by_branch = target_repo.is_some_and(|target_repo| {
+                    !worktree.detached
+                        && head_branch
+                            .is_some_and(|branch| worktree.branch.as_deref() == Some(branch))
+                        && match &worktree.head_repository {
+                            Some(wt_repo) => wt_repo.same_repository(target_repo),
+                            None => project_matches_target,
+                        }
+                });
+                if by_board || by_branch {
+                    matched_worktrees.push(worktree);
+                    let path = worktree.path.as_path();
+                    if !worktree_paths.contains(&path) {
+                        worktree_paths.push(path);
+                    }
+                }
+            }
+        }
+
+        let mut warnings = Vec::new();
+
+        let board_agent_working = board_items
+            .iter()
+            .any(|item| item.sessions.iter().any(session_is_working));
+        let card_agent_working = !worktree_paths.is_empty()
+            && self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && matches!(card.kind, CardKind::Chat(_) | CardKind::Terminal(_))
+                    && worktree_ui::card_directory(card).is_some_and(|dir| {
+                        directory_belongs_to_worktrees(dir, &all_roots, &worktree_paths)
+                    })
+                    && self
+                        .sidebar_state
+                        .card_activity(card.id)
+                        .is_some_and(|activity| activity.state.is_unfinished())
+            });
+        if board_agent_working || card_agent_working {
+            warnings.push(LocalWarning::AgentWorking);
+        }
+
+        let steward_active = self.steward.queue.as_deref().is_some_and(|queue| {
+            queue.entries.iter().any(|entry| {
+                (entry.state == crate::candidates::steward::State::Running || entry.is_held())
+                    && steward_entry_matches(
+                        entry,
+                        key,
+                        &board_items,
+                        &matched_projects,
+                        head_branch,
+                        &worktree_paths,
+                    )
+            })
+        });
+        if steward_active {
+            warnings.push(LocalWarning::StewardActive);
+        }
+
+        let pr_head_oid = pull_request
+            .map(|pr| pr.head_ref_oid.as_str())
+            .filter(|oid| !oid.is_empty());
+        let item_matches_pr_head = |item: &crate::work::Item| {
+            pr_head_oid
+                .is_some_and(|pr_oid| item.head.as_ref().is_some_and(|head| head.oid == pr_oid))
+        };
+
+        let mut has_unpushed = false;
+        let mut unpushed_count: Option<u64> = None;
+        for item in &board_items {
+            if item_matches_pr_head(item) {
+                continue;
+            }
+            let item_unpushed = item.head.is_some()
+                && match item.head_comparison {
+                    Some(compared) => compared.unpushed == Some(true),
+                    None => item
+                        .pull_request
+                        .as_ref()
+                        .is_some_and(|pr| !pr.contains_local_head),
+                };
+            if item_unpushed {
+                has_unpushed = true;
+            }
+        }
+        for worktree in &matched_worktrees {
+            let matching_item = board_items.iter().copied().find(|item| {
+                item.worktree
+                    .as_ref()
+                    .is_some_and(|wt| wt.path == worktree.path)
+            });
+            let synced_with_pr = matching_item.is_some_and(|item| {
+                item_matches_pr_head(item)
+                    || item
+                        .head_comparison
+                        .is_some_and(|compared| compared.unpushed == Some(false))
+                    || (item.head_comparison.is_none()
+                        && item.head.as_ref().is_some_and(|head| {
+                            item.pull_request
+                                .as_ref()
+                                .is_some_and(|pr| pr.contains_local_head && head.oid == pr.head_oid)
+                        }))
+            });
+            if !synced_with_pr && let Some(ahead) = worktree.ahead.filter(|&count| count > 0) {
+                has_unpushed = true;
+                unpushed_count = Some(unpushed_count.map_or(ahead, |best| best.max(ahead)));
+            }
+        }
+        if has_unpushed {
+            warnings.push(LocalWarning::UnpushedCommits(unpushed_count));
+        }
+
+        let board_dirty = board_items
+            .iter()
+            .any(|item| item.dirty.as_ref().is_some_and(|dirty| dirty.paths > 0));
+        let worktree_dirty = matched_worktrees.iter().any(|worktree| {
+            worktree
+                .dirty
+                .as_ref()
+                .is_some_and(crate::repository::DirtyState::is_dirty)
+        });
+        let editor_dirty = !worktree_paths.is_empty()
+            && self.cards.values().any(|runtime| match runtime {
+                CardRuntime::Repository(runtime) => {
+                    runtime.blocks_navigation()
+                        && directory_belongs_to_worktrees(
+                            runtime.descriptor.worktree.as_path(),
+                            &all_roots,
+                            &worktree_paths,
+                        )
+                }
+                _ => false,
+            });
+        if board_dirty || worktree_dirty || editor_dirty {
+            warnings.push(LocalWarning::UncommittedChanges);
+        }
+
+        warnings
+    }
+
     /// Where the open question takes the keyboard: its merge once that is
     /// ready, or is under way, and otherwise the way out.
     pub(super) fn merge_pull_request_focus(&self) -> Option<widget::Id> {
         let dialog = self.merge_pull_request.dialog.as_ref()?;
+        let local = self.local_merge_warnings_for_dialog();
         Some(dialog_ui::Question::MergePullRequest.initial_focus_if(
-            dialog.doing == Doing::Merging || dialog.opens_on_merging(),
+            dialog.doing == Doing::Merging || dialog.opens_on_merging(&local),
             close_focus_id(),
             confirm_focus_id(),
         ))
@@ -871,7 +1353,8 @@ impl Cagents {
 
     pub(super) fn merge_pull_request_dialog(&self) -> Option<Element<'_, Message>> {
         let dialog = self.merge_pull_request.dialog.as_ref()?;
-        Some(dialog.view())
+        let local = self.local_merge_warnings_for_dialog();
+        Some(dialog.view(&local))
     }
 }
 
@@ -918,10 +1401,6 @@ impl Dialog {
                 self.show(self.suggested.clone(), &self.all_left_out());
                 return true;
             }
-            Action::Anyway(anyway) => {
-                self.anyway = anyway;
-                false
-            }
             _ => false,
         };
         self.edited |= edits;
@@ -964,14 +1443,25 @@ impl Dialog {
     }
 
     /// What stands against it, and the choice to merge all the same.
-    fn against<'a>(&self, question: &Question) -> Option<Element<'a, Message>> {
-        let against = said(&question.standing.against);
+    fn against<'a>(
+        &self,
+        question: &Question,
+        local: &[LocalWarning],
+    ) -> Option<Element<'a, Message>> {
+        let against = against_lines(&question.standing.against, local);
         if against.is_empty() {
             return None;
         }
-        let mut rows: Vec<Element<'a, Message>> = against.into_iter().map(notice_warning).collect();
+        let mut rows: Vec<Element<'a, Message>> = against
+            .into_iter()
+            .map(|line| match line.tone {
+                NoticeTone::Error => notice_error(line.text),
+                NoticeTone::Warning => notice_warning(line.text),
+                NoticeTone::Muted => notice_muted(line.text),
+            })
+            .collect();
         rows.push(
-            crate::ui_controls::field::checkbox(self.anyway)
+            crate::ui_controls::field::checkbox(self.anyway_holds(local))
                 .id(anyway_focus_id())
                 .label("Merge anyway")
                 .on_toggle(|on| Message::MergePullRequest(Action::Anyway(on)))
@@ -1063,7 +1553,7 @@ impl Dialog {
         ))
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    fn view(&self, local: &[LocalWarning]) -> Element<'_, Message> {
         use crate::ui_controls::button;
         let mut rows: Vec<Element<'_, Message>> = vec![design::title(self.heading()).into()];
         rows.extend(
@@ -1071,7 +1561,7 @@ impl Dialog {
                 .as_ref()
                 .map(|question| self.subject(question)),
         );
-        rows.extend(self.failure.as_deref().map(notice_warning));
+        rows.extend(self.failure.as_deref().map(notice_error));
         match &self.question {
             None if self.failure.is_none() => rows.push(notice_detail("Asking GitHub…")),
             None => {}
@@ -1095,7 +1585,7 @@ impl Dialog {
                         ));
                     }
                     rows.extend(self.checks_note().map(notice_detail));
-                    rows.extend(self.against(question));
+                    rows.extend(self.against(question, local));
                 }
             },
         }
@@ -1122,7 +1612,7 @@ impl Dialog {
             button::primary(label)
                 .id(confirm_focus_id())
                 .on_press_maybe(
-                    self.confirmed()
+                    self.confirmed(local)
                         .map(|_| Message::MergePullRequest(Action::Confirm)),
                 )
                 .focus_stop(self.doing == Doing::Merging)

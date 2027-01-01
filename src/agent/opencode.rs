@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 pub const DISABLE_AUTOUPDATE_ENV: &str = "OPENCODE_DISABLE_AUTOUPDATE";
 
 /// OpenCode's primary ACP modes beside the cagents mode that means the same.
-/// `build` is OpenCode's default interactive agent mode; `plan` is its
-/// read-only exploration/planning mode. Custom primary agents keep their own
-/// names.
+/// `build` is OpenCode's default interactive agent mode; `plan` explores and
+/// plans without the editing tools, though it can still run commands. Custom
+/// primary agents keep their own names.
 pub const MODES: &[(&str, &str)] = &[("build", "default"), ("plan", "plan")];
 
 /// The cagents mode `mode` means: either OpenCode's own mode name (`build`,
