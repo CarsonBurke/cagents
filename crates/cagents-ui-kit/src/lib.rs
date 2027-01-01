@@ -69,6 +69,7 @@ pub mod markdown_links;
 pub mod markdown_source;
 pub mod math;
 pub mod operation_recovery;
+pub mod pane_frame;
 pub mod pdf_viewer;
 pub mod picture_grid;
 pub mod project_search;

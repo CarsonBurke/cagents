@@ -5515,6 +5515,17 @@ impl RepositoryRuntime {
                 if document.dirty)
     }
 
+    /// The version of the file its editor last read or saved.
+    pub fn saved_version(&self) -> Option<blake3::Hash> {
+        match &self.document {
+            DocumentState::Editable(document)
+            | DocumentState::Loading {
+                predecessor: Some(document),
+            } => Some(document.disk_hash),
+            _ => None,
+        }
+    }
+
     /// The text of a buffer with unsaved changes, which the disk lacks.
     pub fn unsaved_text(&self) -> Option<String> {
         match &self.document {
@@ -5543,6 +5554,26 @@ impl RepositoryRuntime {
 
     pub fn can_open_external(&self) -> bool {
         !self.standalone && self.selected.is_some() && !self.is_saving()
+    }
+
+    /// Whether the pane's selected file can be copied from its device and
+    /// opened in this computer's default app.
+    pub fn can_open_in_system_app(&self) -> bool {
+        if !self.files_on_device() || self.selected_path().is_none() || self.is_saving() {
+            return false;
+        }
+        match &self.document {
+            DocumentState::Editable(_)
+            | DocumentState::Image { .. }
+            | DocumentState::Pdf { .. } => true,
+            DocumentState::ReadOnly { reason, .. } => !matches!(
+                reason,
+                ReadOnlyReason::NotRegularFile | ReadOnlyReason::Symlink { .. }
+            ),
+            DocumentState::None | DocumentState::Loading { .. } | DocumentState::Failed { .. } => {
+                false
+            }
+        }
     }
 
     /// Whether the open buffer reads as Markdown, by its name, its content or

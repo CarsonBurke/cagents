@@ -411,6 +411,8 @@ impl Runtime {
                 answered,
                 returns: true,
                 batch: None,
+                // The account picked for it is gone with that window.
+                moves: None,
                 doubtful: true,
                 again: false,
                 // Whoever asked is gone, so closing waits for none of them.

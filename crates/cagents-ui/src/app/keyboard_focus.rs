@@ -53,7 +53,7 @@ pub(super) struct State {
     /// Where the keyboard goes back to once the dialogs have closed, if the
     /// control that had it went as they opened: the opener of the menu an
     /// item of which asked for the dialog, or what the palette opened over.
-    dialog_opener: Option<widget::Id>,
+    pub(super) dialog_opener: Option<widget::Id>,
     /// Set while what is shown follows from something other than a choice made
     /// here; see [`Cagents::unasked`].
     unasked: Option<Unasked>,
@@ -1581,9 +1581,8 @@ impl Cagents {
         ) && self.palette.take_query_entered();
         // A surface answered this Escape before the window saw it: running
         // the chain too would answer it twice, such as by closing the menu
-        // whose question an account popover withdrew, or the Files dialog
-        // the image viewer just closed back to. A select's menu answers it
-        // within its control, which sends nothing.
+        // whose question an account popover withdrew. A select's menu answers
+        // it within its control, which sends nothing.
         let answered = std::mem::take(&mut self.input_focus.escape_answered);
         if is_escape_press(&event) && (crate::interaction::take_menu_escape() | answered) {
             return (Task::none(), Projection::Unchanged);

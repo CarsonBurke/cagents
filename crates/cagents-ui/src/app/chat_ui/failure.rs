@@ -399,7 +399,7 @@ impl Exchanges {
             }
         }
         if !runtime.snapshot.has_later {
-            for error in [runtime.snapshot.error.as_deref(), runtime.own_error()]
+            for error in [runtime.provider_error(), runtime.own_error()]
                 .into_iter()
                 .flatten()
             {
@@ -1142,7 +1142,7 @@ impl State {
         let needs_contexts = !runtime.snapshot.subagents.is_empty()
             || !runtime.failures.is_empty()
             || runtime.error.is_some()
-            || runtime.snapshot.error.is_some()
+            || runtime.provider_error().is_some()
             || !runtime.failure_ui.item_metadata.is_empty()
             || runtime
                 .snapshot
@@ -1413,7 +1413,7 @@ impl State {
                     .map(|raw| Source::Local(raw.clone())),
                 runtime.own_error(),
             ),
-            (Some(Source::Snapshot), runtime.snapshot.error.as_deref()),
+            (Some(Source::Snapshot), runtime.provider_error()),
         ] {
             if let Some(text) = text
                 && let Some(source) = source

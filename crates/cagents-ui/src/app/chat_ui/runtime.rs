@@ -1200,6 +1200,11 @@ impl Runtime {
             && !self.followups_go_after(snapshot)
             && !self.update_holds
         {
+            if let Some(next) = &mut self.next_account
+                && next.yield_hold_to_stop(snapshot.turn_generation)
+            {
+                self.drop_waiting_message_note();
+            }
             self.followups_stopped = true;
         }
         if self.followups_stopped != waited {
@@ -1714,6 +1719,9 @@ impl Runtime {
             }
             match answer {
                 Some(removal) if removal.removed && !recall.returns => {}
+                Some(removal) if removal.removed && recall.moves.is_some() => {
+                    self.queue_from_provider(recall);
+                }
                 Some(removal) if removal.removed => {
                     let queued = match recall.message.delivery {
                         chat::QueueDelivery::NextStep | chat::QueueDelivery::WithAgent => {
@@ -2466,6 +2474,7 @@ impl Runtime {
             draft_mode_chosen: false,
             unlisted_preference: None,
             moved_with_model: None,
+            next_account: None,
             target,
             session,
             snapshot: Arc::new(Snapshot {
@@ -2497,6 +2506,8 @@ impl Runtime {
             ending: Default::default(),
             unalerted: Default::default(),
             called: Default::default(),
+            starter: Default::default(),
+            start_passed: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2716,6 +2727,8 @@ impl Runtime {
             followed: ActivityState::Unknown,
             subagent_scroll: HashMap::new(),
             page_request: None,
+            page_asked_over: Default::default(),
+            page_refusal: None,
             deferred_page: None,
             history_space: Default::default(),
             unseen_activity: false,
@@ -2757,6 +2770,8 @@ impl Runtime {
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
         self.page_request = None;
+        self.page_asked_over = Default::default();
+        self.page_refusal = None;
         self.deferred_page = None;
         self.history_space = Default::default();
         self.scroll = view::Scroll::default();
@@ -3826,10 +3841,19 @@ impl Runtime {
     }
 
     pub(in crate::app) fn set_session(&mut self, session: chat::Session) {
+        self.replace_session(session);
+    }
+
+    /// Sets the session, returning the one it takes the place of. A move that
+    /// ends with it is no longer ahead.
+    pub(in crate::app) fn replace_session(&mut self, session: chat::Session) -> chat::Session {
         if self.session.id != session.id {
             Self::bump_global_label_revision();
         }
-        self.session = session;
+        let previous = std::mem::replace(&mut self.session, session);
+        self.next_account
+            .take_if(|next| !next.is_ahead_of(&self.session));
+        previous
     }
 
     /// Has the chat's pull request links labeled again after this update.
@@ -4031,9 +4055,15 @@ impl Runtime {
         mode: PromptMode,
         held_for_update: bool,
     ) -> bool {
-        ((held_for_update || self.going_followups().next().is_some()) && mode != PromptMode::Steer
+        ((held_for_update
+            || self.going_followups().next().is_some()
+            // What the provider holds goes first, on the account it runs on.
+            || self.next_account.is_some() && !self.snapshot.queued_messages.is_empty())
+            && mode != PromptMode::Steer
             || mode == PromptMode::Queue
-                && !self.snapshot.capabilities.queue
+                // The provider's own queue goes with its process, on the
+                // account it runs on.
+                && (!self.snapshot.capabilities.queue || self.next_account.is_some())
                 && self.turn_under_way())
             && !self.disconnected
             && !self.snapshot.exited
@@ -4244,6 +4274,8 @@ impl Runtime {
     /// reached the daemon, so the same one is sent again rather than awaited.
     pub(super) fn forget_history_requests(&mut self) {
         self.page_request = None;
+        self.page_asked_over = Default::default();
+        self.page_refusal = None;
         self.history_space.connection_ended();
         self.earlier_asked = None;
         self.later_asked = None;

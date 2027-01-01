@@ -370,9 +370,8 @@ pub(super) fn view_inner<'a>(
             ))
             .padding([0.0, space::XS]),
         )
-        // The rule beneath the header runs on from the window's, across
-        // the pane's own layer.
-        .push(design::window_horizontal_rule());
+        // The window's header ends in the same line.
+        .push(design::chrome_horizontal_rule());
 
     if state.nav.bot_mode {
         content = content.push(

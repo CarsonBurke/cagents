@@ -291,9 +291,22 @@ sent on another one: it goes back to the composer with the reason. When the chat
 account is out and every account with usage left lacks the model, the message
 isn't sent, and the composer says to choose another model.
 
-A started chat keeps its account until the provider reports that its
-allowance is exhausted or its login needs attention; see below. Shell
-terminals for Claude and Codex, whose homes are environment variables, keep
+A started chat keeps its account until you pick another for it, or the
+provider reports that its allowance is exhausted or its login needs attention;
+see below.
+
+To move a started Claude or Codex chat, pick the account in the same menu under
+its message box. Nothing happens until your next message, which takes the chat
+there with its history, model and permissions. Pick its last account again to
+take the choice back. A message sent while the agent works still belongs to that
+turn, and one you queue goes to the new account. The chat can't move while a
+subagent works or while its provider holds a wakeup or job for it. If the move
+would end commands left running in the background, the composer says so, and
+sending again goes ahead. The other account has to read the whole conversation
+once; the menu says how much while that costs more than staying. A chat in a
+pane from another computer can't be moved from here.
+
+Shell terminals for Claude and Codex, whose homes are environment variables, keep
 using the current account until its provider reports it exhausted, then open
 on the eligible account with the most reported allowance left.
 

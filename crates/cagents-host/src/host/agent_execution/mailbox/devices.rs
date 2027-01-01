@@ -1993,10 +1993,19 @@ mod tests {
         );
         // A connection that proved nothing is told of no session.
         refused_with(person.relay_watch(watch(), soon()));
+        // Nor through the first revision, which it lists by too.
+        person.forget_capability(Capability::DeviceSessionsV2);
+        assert_eq!(
+            person.elsewhere(Authority::default()).unwrap(),
+            Some(Vec::new())
+        );
+        refused_with(person.relay_watch(watch(), soon()));
         person.forget_capability(Capability::DeviceSessions);
         assert_eq!(person.elsewhere(Authority::default()).unwrap(), None);
         // Nor is one with a linked session's capability told of any device.
         let mut stranger = device_connection(&host, 82);
+        refused_with(stranger.elsewhere(Authority::session("peer-0".into())));
+        stranger.forget_capability(Capability::DeviceSessionsV2);
         refused_with(stranger.elsewhere(Authority::session("peer-0".into())));
 
         let (mut linked, _) = relay(&host, 83);
@@ -2007,6 +2016,9 @@ mod tests {
         let refused = refused_with(linked.elsewhere(Authority::default()));
         assert!(refused.contains("may do nothing else"), "{refused}");
         refused_with(linked.device_relay_statuses());
+        linked.forget_capability(Capability::DeviceSessionsV2);
+        let refused = refused_with(linked.elsewhere(Authority::default()));
+        assert!(refused.contains("may do nothing else"), "{refused}");
     }
 
     /// A connection proved for a linked computer's session is refused even
@@ -2071,6 +2083,7 @@ mod tests {
             terminal: false,
             state: RowState::Working,
             owner,
+            rest: None,
         }
     }
 

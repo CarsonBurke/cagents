@@ -766,6 +766,7 @@ impl Runtime {
                 .hash(&mut hasher);
         }
         turn.key.hash(&mut hasher);
+        (turn.prompt.first() == Some(&0) && self.starts_with_task()).hash(&mut hasher);
         self.find
             .as_ref()
             .filter(|_| self.find_turn_matches(&turn.key))
@@ -1806,6 +1807,7 @@ impl Runtime {
         let overdue = self.send_now_overdue();
         let compacting = self.waiting_for_compaction();
         let after_stop = self.queue_after_stop();
+        let waits_for_answer = self.waits_for_answer_above();
         for queued in &self.snapshot.queued_messages {
             if self.queue_taken_back(&queued.id) {
                 continue;
@@ -1885,6 +1887,7 @@ impl Runtime {
                     after_stop,
                 ) {
                     QueueTiming::Leaving if overdue => QueueTiming::Overdue,
+                    QueueTiming::NextTurn if waits_for_answer => QueueTiming::WaitingForAnswer,
                     timing => timing,
                 },
                 text: preview.as_ref().map_or_else(
@@ -2212,6 +2215,7 @@ impl Runtime {
                     | QueueTiming::WithSignIn
                     | QueueTiming::OnceRunning
                     | QueueTiming::OnceConnected
+                    | QueueTiming::WaitingForAnswer
                     | QueueTiming::Held
                     | QueueTiming::Check,
                 ) => send_now != Some(chat::SendNow::Declined),
@@ -2268,6 +2272,41 @@ impl Runtime {
             );
         }
         Some(docked(widget::column::with_children(panel).into()))
+    }
+
+    /// That the agent waits for an answer that can't be given here, with the
+    /// one way out.
+    pub(super) fn unshown_answer_notice(
+        &self,
+        transitioning: bool,
+    ) -> Option<Element<'_, Message>> {
+        if !self.waits_for_unshown_answer() {
+            return None;
+        }
+        let target = self.target;
+        let text = design::caption(
+            "Antigravity is waiting for an answer cagents can't show. Stop it, then send your \
+             message.",
+        );
+        let stop = crate::ui_controls::button::secondary("Stop")
+            .compact()
+            .id(card_control_id(target.card, "chat-unshown-answer-stop"))
+            .name("Stop Antigravity")
+            .on_press_maybe((!transitioning).then(|| action(Action::Interrupt(target))));
+        Some(
+            widget::container(
+                crate::ui_controls::labeled_controls(text, vec![stop.into()])
+                    .min_label(160.0)
+                    .spacing(space::S)
+                    .label_gap(space::M)
+                    .stacked_gap(space::XS)
+                    .stacked_align(iced::alignment::Horizontal::Left)
+                    .stack_if_shorter(),
+            )
+            .padding([step::GAP_XS, COMPOSER_PADDING])
+            .width(Length::Fill)
+            .into(),
+        )
     }
 
     /// Whether item `id`'s own Copy is saying what its copy did.
@@ -2988,7 +3027,14 @@ impl Runtime {
                     body,
                 },
                 None,
-            ) => self.delivery_heading(*kind, from, sender, summary, body),
+            ) => {
+                let heading = self.delivery_heading(*kind, from, sender, summary, body);
+                if self.starts_chat(item) {
+                    beginning::opening_heading(heading)
+                } else {
+                    heading
+                }
+            }
             _ => String::new(),
         }
     }
@@ -3181,6 +3227,10 @@ impl Runtime {
             &heading,
         );
         let request = cagents::agent_execution::mailbox::asks_permission(*kind, sender, summary);
+        // The start of the task the chat was started with, which the row has
+        // more room for than for a long name before it.
+        let task =
+            (cached.message_preview.as_deref()).filter(|_| !expanded && self.starts_chat(item));
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, in the row's
         // own words, without the "Agent" and quotes the provider's heading
@@ -3200,13 +3250,20 @@ impl Runtime {
                 },
                 kept: name,
             },
-            None => match request {
-                Some(asked) => disclosure::Headline::Request {
+            None => match (request, task) {
+                (Some(asked), _) => disclosure::Headline::Request {
                     from: chat::delivery_sender(from, sender),
                     asked: asked.chars().take(DELIVERY_TITLE_CHARS).collect(),
                 },
+                (None, Some(task)) => {
+                    let kept = beginning::short_opening(title);
+                    disclosure::Headline::Line {
+                        text: format!("{kept}: {task}"),
+                        kept,
+                    }
+                }
                 // Open, the message itself is beneath its row.
-                None => (stopped.is_none() && remainder.is_empty() && !expanded)
+                (None, None) => (stopped.is_none() && remainder.is_empty() && !expanded)
                     .then(|| {
                         delivery_message_line(
                             *kind,

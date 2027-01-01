@@ -1991,6 +1991,8 @@ enum QueueTiming {
     AfterStop,
     /// Held for the reader once the turn being stopped has.
     HeldByStop,
+    /// Goes in no sooner than a question or approval shown above is answered.
+    WaitingForAnswer,
     /// Held until the reader sends or removes it, as the conversation may
     /// already have it.
     Check,
@@ -2084,6 +2086,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's agent has connected",
             ),
+            Self::WaitingForAnswer => (
+                Some(Icon::AgentWaiting),
+                "Sent when this turn ends, after you answer",
+            ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
@@ -2126,6 +2132,7 @@ impl QueueTiming {
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::OnceConnected => "Once connected",
+            Self::WaitingForAnswer => "Waiting for your answer above",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
@@ -2157,6 +2164,7 @@ impl QueueTiming {
             | Self::AfterReader
             | Self::OnceRunning
             | Self::OnceConnected
+            | Self::WaitingForAnswer
             | Self::Held
             | Self::AfterStop
             | Self::HeldByStop
@@ -3363,7 +3371,7 @@ pub struct Scroll {
     /// until the transcript has laid out its rows.
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
-    unloaded: Unloaded,
+    pub(super) unloaded: Unloaded,
     /// Where the rows start, on the far side, that a page for the space on
     /// screen leaves out. Known only while such space is on screen.
     next_drops: Option<f32>,
@@ -4292,8 +4300,14 @@ impl Cagents {
             .shown_model()
             .id
             .or_else(|| crate::chat::fresh::claude_option(&launch.recipe.arguments, "--model"));
-        let mut accounts = self.chat_accounts_for_model(launch.provider, &launch.recipe, model)?;
-        if runtime.said_out_of_usage().is_some() {
+        let mut accounts =
+            self.chat_accounts_for_model(launch.provider, runtime.next_recipe(), model)?;
+        accounts.leaves = runtime
+            .next_account
+            .as_ref()
+            .and_then(|_| self.chat_account_name(launch.provider, &launch.recipe));
+        accounts.movable = self.can_pick_next_account(runtime);
+        if runtime.said_out_of_usage().is_some() && accounts.leaves.is_none() {
             accounts.gauge = accounts.gauge.filter(|gauge| !gauge.out);
         }
         Some(accounts)
@@ -4330,10 +4344,7 @@ impl Cagents {
         }
         // A page's box is as wide as the page.
         let card = self.hosting_pane(card);
-        self.workspace
-            .presentation_geometry()
-            .card(card)
-            .map_or(self.workspace.viewport_width(), |card| card.width())
+        self.presented_pane_width(card)
             .min(super::layout::READING_COLUMN)
     }
 
@@ -4413,6 +4424,7 @@ impl Cagents {
                         .filter(|_| !in_use)
                         .map(|state| self.card_display_title(state).to_owned()),
                 );
+                runtime.starter.replace(self.starter(runtime));
                 runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(
                     self.left_unfinished(&runtime.session),

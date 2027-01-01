@@ -126,6 +126,7 @@ pub enum Capability {
     ChatReopens,
     LinkedPrompts,
     DeviceSessions,
+    DeviceSessionsV2,
     StartUpdate,
     UpdateStatus,
     TerminalTyping,
@@ -255,6 +256,7 @@ impl Capability {
         Self::ChatReopens,
         Self::LinkedPrompts,
         Self::DeviceSessions,
+        Self::DeviceSessionsV2,
         Self::StartUpdate,
         Self::UpdateStatus,
         Self::TerminalTyping,
@@ -381,6 +383,7 @@ impl Capability {
             // session gives an agent as that session's, or refuses it.
             Self::LinkedPrompts => "agent.linked_prompts.v1",
             Self::DeviceSessions => "device.sessions.v1",
+            Self::DeviceSessionsV2 => "device.sessions.v2",
             Self::StartUpdate => "update.start.v1",
             Self::UpdateStatus => "update.status.v1",
             Self::TerminalTyping => "terminal.typing.v1",

@@ -2457,16 +2457,22 @@ impl Cagents {
         };
         // The header starts where the traffic lights end, should they reach
         // past the projects pane.
-        widget::container(header)
+        let header = widget::container(header)
             .center_y(design::HEADER_CONTENT_HEIGHT)
             .padding(
                 Padding::ZERO
                     .left(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading))
                     .right(inset),
             )
-            .width(Length::Fill)
-            .class(cosmic::theme::Container::Background)
-            .into()
+            .width(Length::Fill);
+        let rounded = window_controls && !self.window_corners_sharp();
+        design::chrome_layer(
+            widget::column::with_children(vec![header.into(), design::chrome_horizontal_rule()]),
+            move |radius| {
+                iced::border::Radius::default().top_right(if rounded { radius } else { 0.0 })
+            },
+        )
+        .into()
     }
 
     /// What the header holding the window controls leaves free at its end:
@@ -2546,8 +2552,8 @@ impl Cagents {
 
     fn workspace_header_width(&self) -> f32 {
         let width = self.workspace_base_header_width();
-        if self.workspace.viewport_width() > 0.0 {
-            width.min(self.workspace.viewport_width())
+        if self.untiled_strip_width() > 0.0 {
+            width.min(self.untiled_strip_width())
         } else {
             width
         }
@@ -2634,7 +2640,7 @@ impl Cagents {
     /// out, that is reckoned from the window and the header's other controls.
     fn last_tab_strip_width(&self) -> f32 {
         self.chrome_ui.tabs_strip_width.unwrap_or_else(|| {
-            self.workspace.viewport_width()
+            self.untiled_strip_width()
                 - self.workspace_header_width()
                 - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
                 - self.header_trailing_inset()
@@ -2775,7 +2781,7 @@ impl Cagents {
         // the window draws.
         #[cfg(target_os = "linux")]
         let header = self.chrome_tips(super::chrome_tip::TipSource::TitleBar, header);
-        widget::column::with_children(vec![header, crate::design::horizontal_rule(), content])
+        widget::column::with_children(vec![header, content])
             .width(Length::Fill)
             .height(Length::Fill)
             .into()
@@ -2787,7 +2793,7 @@ impl Cagents {
     /// tools stay put as tabs come and go.
     pub(super) fn titlebar_overflow_folded(&self) -> bool {
         const READABLE_TABS: usize = 2;
-        let width = self.workspace.viewport_width();
+        let width = self.untiled_strip_width();
         // The notice control's room is always kept, so a notice that comes
         // or goes never folds the tools or brings them back.
         let notice = design::PRIMARY_CONTROL_SIZE + 2.0;

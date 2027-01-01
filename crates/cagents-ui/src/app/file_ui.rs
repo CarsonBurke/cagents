@@ -138,13 +138,26 @@ pub(super) struct DeviceFileOpen {
     device: String,
     /// How far its notice last said the copy had come, in tenths.
     tenths: u64,
-    /// Set when the device dialog's Files started the copy.
-    pub(super) dialog: Option<DialogOpen>,
+    /// Whether the device dialog's Files asked for the copy: its notices go to
+    /// the dialog while the dialog is open, since the window's notices can't
+    /// be opened over it.
+    pub(super) in_dialog: bool,
+    edited: EditedHere,
     /// The pane it was opened from, which ends the copy when it closes;
     /// none for a copy asked for elsewhere, or from more than one pane.
-    asker: Option<CardId>,
+    pub(super) asker: Option<CardId>,
     /// Ends the copy when this open is forgotten.
     pub(super) fetch: FetchHold,
+}
+
+/// What the pane a copy was asked for in has of the file, when it edits it.
+#[derive(Clone, Copy, Debug, Default)]
+struct EditedHere {
+    /// The version the pane last read or saved, so a press after a save
+    /// copies the file again rather than joining a copy made before it.
+    saved: Option<blake3::Hash>,
+    /// Whether the pane holds unsaved edits, which the copy leaves out.
+    unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -182,18 +195,6 @@ impl DeviceFileSource {
     }
 }
 
-/// A copy the device dialog's Files started: its notices go to the dialog
-/// while the dialog is open, since the window's notices can't be opened
-/// over it.
-pub(super) struct DialogOpen {
-    /// The digest of the text the dialog last read or saved, so a press after
-    /// a save copies the saved file again rather than joining an older copy;
-    /// none for a file the dialog hasn't loaded, such as one it can't show.
-    pub(super) saved: Option<blake3::Hash>,
-    /// Whether the dialog held unsaved edits, which the copy leaves out.
-    pub(super) unsaved: bool,
-}
-
 /// A device file copied here, with the save-back result for ordinary files.
 #[derive(Clone, Debug)]
 pub struct Fetched {
@@ -228,30 +229,20 @@ fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     }
 }
 
-/// What the device dialog says once a copy it asked for has opened.
-fn dialog_opened(
-    name: &str,
-    device: &str,
-    dialog: &DialogOpen,
-    writable: Result<(), &ReadOnly>,
-) -> String {
-    match (dialog.unsaved, writable) {
+/// What is said of a copy once it has opened. `unsaved` is whether the pane
+/// it was asked for in holds edits it leaves out.
+fn copy_opened(name: &str, device: &str, unsaved: bool, writable: Result<(), &ReadOnly>) -> String {
+    match (unsaved, writable) {
         (false, Ok(())) => {
             format!("Opened {name} in this computer's app. Saves there go back to {device}.")
         }
-        (true, Ok(())) => format!(
-            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
-             to include them. Saves in this computer's app go back to {device}."
-        ),
-        // Files can save a file it shows; one it can't show has no other
-        // way back.
-        (false, Err(reason)) if dialog.saved.is_some() => format!(
-            "Opened a read-only copy of {name}: {}. To save on {device}, edit here in Files.",
-            read_only_reason(reason, device)
-        ),
         (false, Err(reason)) => format!(
             "Opened a read-only copy of {name}: {}.",
             read_only_reason(reason, device)
+        ),
+        (true, Ok(())) => format!(
+            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
+             to include them. Saves in this computer's app go back to {device}."
         ),
         (true, Err(reason)) => format!(
             "Opened {name} as saved on {device}, without your unsaved edits here; save first \
@@ -443,7 +434,7 @@ impl Cagents {
             }
             return self.copy_device_item_to_system(
                 DeviceFileSource::ShownPage(shown.path.clone()),
-                None,
+                false,
                 Some(asker),
             );
         }
@@ -610,43 +601,59 @@ impl Cagents {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
             return Task::none();
         }
-        self.copy_device_item_to_system(DeviceFileSource::File(path), None, asker)
+        self.copy_device_item_to_system(DeviceFileSource::File(path), false, asker)
     }
 
     /// [`Self::open_device_file_in_system`] for a control in the dialog that
     /// covers the workspace, such as the device dialog's Files, which the
     /// workspace's input guard would refuse.
-    pub(super) fn copy_device_file_to_system(
-        &mut self,
-        path: PathBuf,
-        dialog: DialogOpen,
-    ) -> Task<Message> {
-        self.copy_device_item_to_system(DeviceFileSource::File(path), Some(dialog), None)
+    pub(super) fn copy_device_file_to_system(&mut self, path: PathBuf) -> Task<Message> {
+        self.copy_device_item_to_system(DeviceFileSource::File(path), true, None)
+    }
+
+    /// What the pane `asker` has of the device's file at `path`.
+    fn edited_here(&self, asker: Option<CardId>, path: &Path) -> EditedHere {
+        match asker.and_then(|card| self.cards.get(&card)) {
+            Some(CardRuntime::Repository(runtime))
+                if runtime
+                    .selected_path()
+                    .is_some_and(|shown| runtime.descriptor.worktree.join(shown) == path) =>
+            {
+                EditedHere {
+                    saved: runtime.saved_version(),
+                    unsaved: runtime.is_dirty(),
+                }
+            }
+            _ => EditedHere::default(),
+        }
     }
 
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
-        dialog: Option<DialogOpen>,
+        in_dialog: bool,
         asker: Option<CardId>,
     ) -> Task<Message> {
-        let saved = dialog.as_ref().map(|dialog| dialog.saved);
-        if let Some((id, open)) =
-            self.external_opens
-                .device_file_opens
-                .iter_mut()
-                .find(|(_, open)| {
-                    open.source == source
-                        && open.dialog.as_ref().map(|dialog| dialog.saved) == saved
-                })
+        let edited = match &source {
+            DeviceFileSource::File(path) => self.edited_here(asker, path),
+            DeviceFileSource::ShownPage(_) => EditedHere::default(),
+        };
+        if let Some((id, open)) = self
+            .external_opens
+            .device_file_opens
+            .iter_mut()
+            .find(|(_, open)| open.source == source && open.edited.saved == edited.saved)
         {
+            open.edited = edited;
+            // What now shows the copy on its way is told how it ends.
+            open.in_dialog |= in_dialog;
             if open.asker != asker {
                 open.asker = None;
             }
             // Already on its way: say again how far it has come, in case
             // its notice was dismissed.
             let notice = open.notice(*id, (open.tenths > 0).then_some(open.tenths * 10));
-            self.report_file_open(dialog.is_some(), notice);
+            self.report_file_open(in_dialog, notice);
             return Task::none();
         }
         let id = uuid::Uuid::new_v4();
@@ -656,13 +663,14 @@ impl Cagents {
                 .map_or_else(|| "the device".to_owned(), |device| device.name.clone()),
             source: source.clone(),
             tenths: 0,
-            dialog,
+            in_dialog,
+            edited,
             asker,
             fetch: FetchHold::default(),
         };
         let device = open.device.clone();
         let cancel = open.fetch.token();
-        self.report_file_open(open.dialog.is_some(), open.notice(id, None));
+        self.report_file_open(open.in_dialog, open.notice(id, None));
         self.external_opens.device_file_opens.insert(id, open);
         use cosmic::iced::futures::SinkExt;
         cosmic::task::stream(cosmic::iced::stream::channel(
@@ -746,7 +754,7 @@ impl Cagents {
         {
             open.tenths = tenths;
             let notice = open.notice(id, Some(tenths * 10));
-            let in_dialog = open.dialog.is_some();
+            let in_dialog = open.in_dialog;
             self.report_file_open(in_dialog, notice);
         }
     }
@@ -768,7 +776,7 @@ impl Cagents {
                 },
             );
         };
-        let in_dialog = open.dialog.is_some();
+        let in_dialog = open.in_dialog;
         match fetched {
             Ok(fetched) => {
                 let Fetched { copy, save_back } = *fetched;
@@ -777,26 +785,19 @@ impl Cagents {
                 let Some(writable) = save_back else {
                     return self.hand_to_system(&copy, in_dialog);
                 };
-                if let Some(dialog) = &open.dialog
-                    && self.device_ui.open
-                {
-                    self.device_ui.notice = Some(dialog_opened(
-                        &open.name,
-                        &open.device,
-                        dialog,
-                        writable.as_ref().map(|_| ()),
-                    ));
-                } else if let Err(reason) = &writable {
-                    // A file someone may expect to edit: say why its
-                    // copy is read-only.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        format!(
-                            "Opened a read-only copy of {}: {}.",
-                            open.name,
-                            read_only_reason(reason, &open.device)
-                        ),
-                    ));
+                let unsaved = open.edited.unsaved;
+                let opened = copy_opened(
+                    &open.name,
+                    &open.device,
+                    unsaved,
+                    writable.as_ref().map(|_| ()),
+                );
+                if in_dialog && self.device_ui.open {
+                    self.device_ui.notice = Some(opened);
+                } else if unsaved || writable.is_err() {
+                    // A file someone may expect to edit, or to hold what
+                    // they typed.
+                    self.status = Some(TransientNotice::warning(Raised::Asked, opened));
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);
@@ -851,34 +852,48 @@ impl Cagents {
         path: PathBuf,
         fragment: Option<String>,
     ) -> Task<Message> {
+        self.open_file_in_pane_with_result(source, path, fragment).1
+    }
+
+    /// [`Self::open_file_in_pane`], also reporting whether a pane was opened
+    /// or focused (`true`) versus refused (`false`).
+    pub(super) fn open_file_in_pane_with_result(
+        &mut self,
+        source: Option<CardId>,
+        path: PathBuf,
+        fragment: Option<String>,
+    ) -> (bool, Task<Message>) {
         if self.workspace_inputs_blocked() || self.refuse_in_deleting_worktree(&path) {
-            return Task::none();
+            return (false, Task::none());
         }
         let Some((directory, name)) = path.parent().zip(path.file_name()) else {
             self.status = Some(TransientNotice::error(
                 Raised::Asked,
                 "That link doesn't lead to a file.",
             ));
-            return Task::none();
+            return (false, Task::none());
         };
         let source = source.or_else(|| self.placement_anchor());
         // A path a pane on another device names is that device's, not this
         // computer's, and this computer's file has no place in its channel.
         if source.is_some_and(|card| self.refuse_card_elsewhere(card)) {
-            return Task::none();
+            return (false, Task::none());
         }
         // With nothing to place it beside, it opens in the active channel.
         if source.is_none()
             && let Some(channel) = self.durable.active_channel
             && self.refuse_channel_elsewhere(channel)
         {
-            return Task::none();
+            return (false, Task::none());
         }
         let channel = self
             .durable
             .channels
             .iter()
-            .find(|channel| source.is_some_and(|source| channel.cards.contains(&source)))
+            .find(|channel| match source {
+                Some(source) => channel.cards.contains(&source),
+                None => !self.slots_shown() && self.durable.active_channel == Some(channel.id),
+            })
             .map(|channel| (channel.id, channel.project_id));
         let scope = if channel.is_some() {
             None
@@ -953,7 +968,11 @@ impl Cagents {
                     .nth(1);
                 [Some(source), next].into_iter().flatten().find(|card| {
                     file_pane(*card).is_some_and(|runtime| {
-                        runtime.descriptor.selected_file.is_some() && !runtime.blocks_navigation()
+                        // Edits kept for a file come back once it is read, so
+                        // until then nothing says whether the pane has any.
+                        runtime.descriptor.selected_file.is_some()
+                            && !runtime.document_opening()
+                            && !runtime.blocks_navigation()
                     })
                 })
             });
@@ -976,7 +995,10 @@ impl Cagents {
                 .workspace
                 .focus(card)
                 .unwrap_or_else(|_| ViewportUpdate::unchanged());
-            return Task::batch([jump, self.apply_viewport(update, true, DurableChange::None)]);
+            return (
+                true,
+                Task::batch([jump, self.apply_viewport(update, true, DurableChange::None)]),
+            );
         }
         let view = RepositoryView {
             project,
@@ -1000,7 +1022,7 @@ impl Cagents {
                 .insert(card, CardRuntime::Repository(Box::new(runtime)));
         }
         let Some(CardRuntime::Repository(runtime)) = self.cards.get_mut(&card) else {
-            return Task::none();
+            return (false, Task::none());
         };
         let load = repository_task(runtime.retarget_file(card, view.clone()));
         let jump = fragment.map_or_else(Task::none, |fragment| {
@@ -1033,7 +1055,9 @@ impl Cagents {
                 durable.card_scopes.insert(card, scope.clone());
                 self.worktree_owners.insert(card, scope);
             }
-            if let Some((owner, _)) = channel
+            if source.is_none() {
+                self.register_channel_card(card);
+            } else if let Some((owner, _)) = channel
                 && let Some(channel) = Arc::make_mut(&mut self.durable)
                     .channels
                     .iter_mut()
@@ -1053,11 +1077,14 @@ impl Cagents {
             )
         }
         .unwrap_or_else(|_| ViewportUpdate::unchanged());
-        Task::batch([
-            load,
-            jump,
-            self.apply_viewport(update, true, DurableChange::Content),
-        ])
+        (
+            true,
+            Task::batch([
+                load,
+                jump,
+                self.apply_viewport(update, true, DurableChange::Content),
+            ]),
+        )
     }
 
     pub(super) fn open_page_in_browser(&mut self, card: CardId) -> Task<Message> {

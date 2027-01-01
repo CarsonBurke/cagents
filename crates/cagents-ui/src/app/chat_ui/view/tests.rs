@@ -6276,6 +6276,54 @@ fn native_app_reader_survives_cold_source_placeholder_until_actual_preparation_c
     );
 }
 
+/// The mark comes in while the start is out of sight, so nothing the reader
+/// sees moves, and then stays. A chat that fits the view has none.
+#[test]
+fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
+    const MARK: &str = "Beginning of chat";
+    let turn = |index: usize| {
+        [
+            said(&format!("asked-{index}"), chat::Role::User, "And then?"),
+            said(&format!("told-{index}"), chat::Role::Assistant, "This."),
+        ]
+    };
+    let mut reader = NativeReader::new(&[turn(0), turn(1)].concat());
+    reader.drain();
+    for _ in 0..3 {
+        let mut frame = reader.frame();
+        assert_eq!(frame.read().travel, 0.0, "the chat fits the view");
+        assert!(!reader_says(&frame).contains(MARK));
+        frame.redraw();
+    }
+    // Then its last page of earlier messages comes, read from its middle.
+    reader.publish(|snapshot| {
+        snapshot.items = (0..60).flat_map(turn).map(Arc::new).collect();
+        snapshot.has_earlier = true;
+    });
+    reader.drain();
+    reader.frame().scroll_to(600.0);
+    reader.frame().redraw();
+    reader.publish(|snapshot| snapshot.has_earlier = false);
+    reader.frame().redraw();
+    assert!(reader.runtime().beginning().is_none());
+    let before = reader.runtime().scroll_memory.places(None);
+    assert!(!before.is_empty());
+    reader.lay_out();
+    assert_eq!(reader.runtime().beginning().as_deref(), Some(MARK));
+    let after = reader.runtime().scroll_memory.places(None);
+    for ((row, was, _), (same, is, _)) in before.iter().zip(&after) {
+        assert_eq!(row, same);
+        assert!((was - is).abs() <= 1.0, "{row} moved from {was} to {is}");
+    }
+    assert_eq!(reader.frame().wheel(10_000.0).top, 0.0);
+    for _ in 0..2 {
+        let mut frame = reader.frame();
+        assert_eq!(frame.read().top, 0.0);
+        assert!(reader_says(&frame).contains(MARK), "it stays once shown");
+        frame.redraw();
+    }
+}
+
 /// Everything the frame's accessibility tree says.
 fn reader_says(frame: &ReaderFrame<'_>) -> String {
     let tree = frame.element.as_widget().a11y_nodes(
@@ -8953,6 +9001,8 @@ fn fixture_accounts() -> ChatAccounts<'static> {
         choices: Default::default(),
         held: None,
         rerouted: None,
+        movable: false,
+        leaves: None,
     }
 }
 
@@ -10041,6 +10091,8 @@ fn the_account_ring_fits_the_footer_and_a_sole_account_offers_no_picker() {
                 choices: Default::default(),
                 held: None,
                 rerouted: None,
+                movable: false,
+                leaves: None,
             };
             let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
             let names = laid.footer_names.join(" | ");
@@ -10111,6 +10163,8 @@ fn the_footer_shows_a_critical_shorter_limit_beside_the_weekly_ring() {
             choices: Default::default(),
             held: None,
             rerouted: None,
+            movable: false,
+            leaves: None,
         };
         let laid = lay_out(&runtime, width, Some(accounts), &["chat-account-picker"]);
         let expected_name =
@@ -23151,4 +23205,104 @@ fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
         (label.x - design::POPOVER_ROW_INSET_X).abs() <= 0.5,
         "Remove default label should align with the caption: {label:?}"
     );
+}
+
+/// A queued message says it waits for the question above it, and a turn that
+/// waits for one cagents can't show says so, with Stop.
+#[test]
+fn antigravity_says_what_a_queued_message_waits_for() {
+    use iced::advanced::{Layout, mouse};
+
+    const ABOVE: &str = "Waiting for your answer above";
+    const UNSHOWN: &str =
+        "Antigravity is waiting for an answer cagents can't show. Stop it, then send your message.";
+    let mut runtime = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        chat::Session {
+            id: crate::model::TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Antigravity,
+                recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/unused")).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        },
+        Snapshot::default(),
+        true,
+        crate::settings::SyntaxTheme::default(),
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.waiting = true;
+    snapshot.capabilities.queue = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new(
+        "q1".into(),
+        "Check the tests next.".into(),
+    )];
+    snapshot.requests.push(chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "req-1".into(),
+        title: "Choose an option".into(),
+        description: String::new(),
+        fields: vec![],
+        actions: vec![],
+        subject: None,
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(600.0, 800.0);
+    let shown = |runtime: &Runtime| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        let notice = runtime.unshown_answer_notice(false);
+        let notice = notice.map_or_else(Vec::new, |mut notice| texts(&mut notice, size));
+        (names, notice)
+    };
+    let (queue, notice) = shown(&runtime);
+    assert!(
+        queue.iter().any(|name| name.starts_with(ABOVE)),
+        "{queue:?}"
+    );
+    assert!(notice.is_empty(), "{notice:?}");
+
+    Arc::make_mut(&mut runtime.snapshot).requests.clear();
+    let (queue, notice) = shown(&runtime);
+    assert!(
+        !queue.iter().any(|name| name.starts_with(ABOVE)),
+        "{queue:?}"
+    );
+    assert!(notice.iter().any(|text| text == UNSHOWN), "{notice:?}");
+    let mut notice = runtime.unshown_answer_notice(false).unwrap();
+    let (mut tree, node) = laid_out(&mut notice, &renderer, size);
+    let accessible =
+        notice
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let stop = button_bounds(&accessible, "Stop Antigravity").unwrap();
+    let mut messages = vec![];
+    click(
+        &mut notice,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(stop)),
+        &iced::Rectangle::with_size(size),
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::Interrupt(target))] if *target == runtime.target
+        ),
+        "{messages:?}"
+    );
+    drop(notice);
+
+    Arc::make_mut(&mut runtime.snapshot).waiting = false;
+    assert!(runtime.unshown_answer_notice(false).is_none());
 }

@@ -524,6 +524,22 @@ class CodexToolRowsFixture(unittest.TestCase):
             [resumed] = replacement.request(resume, str(second))
             self.assertEqual(resumed["result"]["thread"]["id"], original.thread)
             self.assertEqual(replacement.thread, original.thread)
+            self.assertEqual(resumed["result"]["initialTurnsPage"]["data"], [])
+
+            # What the first home recorded of its turns comes with the copy.
+            for turn, prompt, answer in (("one", "Draft the notes.", "Drafted."),
+                                         ("two", "Add the steps.", "Added.")):
+                PEER["append_turn"](str(first), original.thread, {
+                    "id": turn, "items": [{"id": "answer", "type": "agentMessage", "text": answer}]},
+                    prompt)
+            copy.write_bytes(written.read_bytes())
+            Path(second, "fixture-thread-history").touch()
+            [replayed] = PEER["Scenario"]().request(resume, str(second))
+            said = [(turn["id"], turn["status"],
+                     [item.get("text") or item["content"][0]["text"] for item in turn["items"]])
+                    for turn in replayed["result"]["initialTurnsPage"]["data"]]
+            self.assertEqual(said, [("two", "completed", ["Add the steps.", "Added."]),
+                                    ("one", "completed", ["Draft the notes.", "Drafted."])])
 
     def test_a_resume_is_answered_with_the_permissions_it_names(self):
         with tempfile.TemporaryDirectory(dir="/var/tmp") as directory:

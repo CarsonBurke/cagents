@@ -24,10 +24,7 @@ impl Cagents {
     /// width, including animations; Responsive would hide the review and its
     /// controls from AccessKit.
     pub(super) fn pull_request_card_width(&self, id: CardId) -> f32 {
-        self.workspace
-            .presentation_geometry()
-            .card(id)
-            .map_or(self.workspace.viewport_width(), |card| card.width())
+        self.presented_pane_width(id)
     }
 
     /// Whether the pull request card shows the list of its files beside the
@@ -280,6 +277,7 @@ impl Cagents {
         id: CardId,
         card: Option<&CardState>,
         chrome: Option<&CardChrome>,
+        focused: bool,
         show_resize_splitter: bool,
         surface: Element<'a, Message>,
     ) -> Element<'a, Message> {
@@ -290,6 +288,7 @@ impl Cagents {
             id,
             card,
             chrome,
+            focused,
             show_resize_splitter,
             default_splitter_width,
         );
@@ -664,6 +663,7 @@ impl Cagents {
                 ))
                 .ui_scale(self.settings.ui_scale)
                 .virtual_offset(self.workspace.camera().offset())
+                .corners(self.page_corner_style(focused))
                 .input_method(browser.ime.clone())
                 .cursor(browser.cursor)
                 .on_error(move |error| Message::BrowserError {
@@ -1199,7 +1199,12 @@ impl Cagents {
         } else {
             surface
         };
-        self.wrap_card_chrome(id, card, chrome, show_resize_splitter, surface)
+        let surface = if self.slots_shown() {
+            self.slot_frame(id, surface)
+        } else {
+            surface
+        };
+        self.wrap_card_chrome(id, card, chrome, focused, show_resize_splitter, surface)
     }
 }
 

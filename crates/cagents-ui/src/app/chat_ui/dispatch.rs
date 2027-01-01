@@ -439,6 +439,7 @@ impl Cagents {
             self.say_in_chat(target.card, why);
             return Task::none();
         }
+        runtime.drop_waiting_message_note();
         if runtime.send_now_skips_usage() {
             return self.send_queue_before_usage(target);
         }
@@ -473,7 +474,7 @@ impl Cagents {
     /// Asks the provider to let go of its queued `message`, whose text comes
     /// back to the composer once it has if `returns`. Asking again for one
     /// whose answer was lost takes the place of having asked before.
-    fn recall_queued(
+    pub(super) fn recall_queued(
         &mut self,
         target: Target,
         message: chat::QueuedMessage,
@@ -505,6 +506,7 @@ impl Cagents {
                 answered,
                 returns,
                 batch,
+                moves: None,
                 doubtful: false,
                 again,
                 asked: Instant::now(),
@@ -1067,13 +1069,16 @@ impl Cagents {
                 } else {
                     None
                 };
+                let picks = self
+                    .chat_runtime(target)
+                    .is_some_and(|runtime| self.can_pick_next_account(runtime));
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
                 runtime.close_footer_menus();
                 runtime.picker_keyboard = false;
                 runtime.picker_opener = None;
-                runtime.account_picker = listed.is_some() && runtime.choosing();
+                runtime.account_picker = listed.is_some() && (runtime.choosing() || picks);
                 runtime.model_picker = None;
                 runtime.close_scope_picker();
                 runtime.permission_picker = false;
@@ -2444,7 +2449,9 @@ impl Cagents {
                 if runtime.reads_saved_view_again() {
                     return Task::none();
                 }
-                if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
+                if !(runtime.failed_history_seek().is_some() || runtime.earlier_failed())
+                    || !runtime.can_retry_history_seek()
+                {
                     return Task::none();
                 }
                 return self.retry_history(target);
@@ -3579,11 +3586,18 @@ impl Cagents {
                         let missed = runtime.space_left_by(&pending).filter(|_| !starting);
                         if let Some(page) = missed {
                             runtime.page_missed(page, Some(error.clone()));
+                            // The chat reports the same refusal as its error.
+                            if page == view::Page::Earlier && runtime.page_failure().is_some() {
+                                runtime.said_above(error.clone());
+                                runtime.refresh_failure_ui();
+                            }
                         }
                         // It is asked for once more, or the space left for it
                         // says that it failed.
-                        let said_in_space =
-                            missed.is_some_and(|page| runtime.parent_scroll().shows_space(page));
+                        let said_in_space = missed.is_some_and(|page| {
+                            runtime.parent_scroll().shows_space(page)
+                                || page == view::Page::Earlier && runtime.offers_earlier()
+                        });
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3640,7 +3654,8 @@ impl Cagents {
                         // it can; scrolling on over it says nothing more.
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
-                                && runtime.failed_history_seek().is_some();
+                                && (runtime.failed_history_seek().is_some()
+                                    || runtime.earlier_failed());
                             if asked && !unasked && !said_in_place && !starting {
                                 runtime.note_attempt(error);
                             }
