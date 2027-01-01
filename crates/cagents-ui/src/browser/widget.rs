@@ -547,8 +547,13 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for BrowserWidget<'_, Mess
             self.ui_scale,
         );
         native.placement.corners = self.corners.and_then(|style| {
+            // Of a pane mostly out of view, as its frame draws them.
+            let seen = bounds.intersection(viewport)?;
             PageCorners::new(
-                style,
+                CornerStyle {
+                    radius: style.radius.min(seen.width / 2.0),
+                    ..style
+                },
                 pane_corners(bounds, *viewport),
                 self.scale_factor,
                 self.ui_scale,

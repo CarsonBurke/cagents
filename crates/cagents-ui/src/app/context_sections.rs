@@ -15,9 +15,9 @@
 //! Which sections are expanded is the window's, so every pane's inspector
 //! folds the same way.
 //!
-//! The sections stack in a floating card, each at its content's height, so a
-//! pane with little to show has a short card. Past the height the pane gives
-//! it, the card scrolls as one beneath its toolbar. Nothing is pinned below
+//! The sections stack in a column of the pane, each at its content's height.
+//! Past the height the pane gives it, the column scrolls as one beneath its
+//! toolbar. Nothing is pinned below
 //! the sections: what a section offers, such as the commit box, scrolls with
 //! it, so it never sits under another section. Sections are set apart by
 //! space rather than rules, as Projects' are.

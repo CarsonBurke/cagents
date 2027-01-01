@@ -2196,6 +2196,7 @@ impl Cagents {
             || Message::ContextInspector(InspectorAction::ResizeFinished),
         )
         .default_width(default_width)
+        .after_rule()
         .closes(
             !self.pane_inspectors.is_open(card),
             0.0,

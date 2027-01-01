@@ -121,8 +121,9 @@ fn window_rule(theme: &Theme) -> Color {
 }
 
 /// The window's own frame around the panes: the header, the status bar and
-/// the ground tiled panes lie on, all in the sidebar's tone. Opaque even
-/// while the system theme is frosted, as panes' corners are covered in it.
+/// the ground tiled panes lie on, in the sidebar's tone. Opaque even while
+/// the system theme is frosted and the sidebar isn't, as panes' corners are
+/// covered in it.
 pub fn chrome(theme: &Theme) -> Color {
     theme.cosmic().primary(false).base.into()
 }

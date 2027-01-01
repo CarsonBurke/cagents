@@ -736,11 +736,7 @@ impl Corners {
         placement: SurfacePlacement,
     ) -> Result<bool, String> {
         let size = (placement.logical_width, placement.logical_height);
-        // A sliver has no room for them.
-        let wanted = placement
-            .corners
-            .filter(|corners| size.0 >= 2 * corners.side && size.1 >= corners.side)
-            .map(|corners| (corners, size));
+        let wanted = placement.corners.map(|corners| (corners, size));
         if self.drawn == wanted {
             return Ok(false);
         }

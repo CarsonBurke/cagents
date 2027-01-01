@@ -60,6 +60,8 @@ pub struct Splitter<'a, Message> {
     /// Whether it draws its rule while nothing hovers, focuses or drags it.
     rule_at_rest: bool,
     hit_width: f32,
+    /// Whether the pointer is taken past the rule only, not before it.
+    hit_after: bool,
     id: Id,
     label: Cow<'a, str>,
     on_resize: Box<dyn Fn(f32) -> Message + 'a>,
@@ -90,6 +92,7 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
             modal_open,
             rule_at_rest: true,
             hit_width: HIT_WIDTH,
+            hit_after: false,
             id,
             label: label.into(),
             on_resize: Box::new(on_resize),
@@ -139,6 +142,13 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
         self
     }
 
+    /// Takes the pointer on the rule and past it, leaving what comes before
+    /// it, such as a scrollbar, its own presses.
+    pub fn after_rule(mut self) -> Self {
+        self.hit_after = true;
+        self
+    }
+
     pub fn default_width(mut self, width: f32) -> Self {
         self.default_width = clamp(width, self.min, self.max);
         self
@@ -146,7 +156,11 @@ impl<'a, Message: 'a> Splitter<'a, Message> {
 
     fn hit_bounds(&self, bounds: Rectangle) -> Rectangle {
         Rectangle {
-            x: bounds.center_x() - self.hit_width / 2.0,
+            x: if self.hit_after {
+                bounds.x
+            } else {
+                bounds.center_x() - self.hit_width / 2.0
+            },
             width: self.hit_width,
             ..bounds
         }

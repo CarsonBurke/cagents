@@ -2512,12 +2512,22 @@ impl Application for Cagents {
                 left: gap,
             }
         });
+        // With no status bar beneath it, the ground ends in the window's corner.
+        let window_corner = !self.settings.show_status_bar && !self.window_corners_sharp();
         let workspace: Element<'_, Message> = widget::container(workspace)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
                     background: tiling
                         .is_some()
                         .then(|| iced::Background::Color(design::chrome(theme))),
+                    border: iced::Border {
+                        radius: iced::border::Radius::default().bottom_right(if window_corner {
+                            design::window_corner_radius(theme)
+                        } else {
+                            0.0
+                        }),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 }
             }))

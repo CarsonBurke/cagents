@@ -663,7 +663,7 @@ impl Cagents {
                 ))
                 .ui_scale(self.settings.ui_scale)
                 .virtual_offset(self.workspace.camera().offset())
-                .corners(self.page_corner_style(card_focused))
+                .corners(self.page_corner_style(focused))
                 .input_method(browser.ime.clone())
                 .cursor(browser.cursor)
                 .on_error(move |error| Message::BrowserError {
