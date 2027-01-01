@@ -60,7 +60,7 @@ pub(super) use file_open::open_file;
 #[cfg(test)]
 pub(super) use pane_move::before_transfer;
 pub(super) use pane_move::move_pane;
-pub(super) use rename::{remove_agent_name, rename};
+pub(super) use rename::{remove_agent_name, rename, rename_project};
 
 /// A store that has no room, or that another write holds, refused nothing
 /// about the request itself, so a window keeps its change and asks again.

@@ -598,6 +598,14 @@ impl State {
         state
     }
 
+    /// Whether the project that `repository` records chose account `id`.
+    pub(super) fn is_project_default(&self, repository: &std::path::Path, id: &AccountId) -> bool {
+        self.account(id).is_some_and(|account| {
+            self.registry
+                .is_project_default(repository, &account.account)
+        })
+    }
+
     fn account(&self, id: &AccountId) -> Option<&AccountState> {
         self.accounts.iter().find(|account| &account.id == id)
     }
@@ -3351,7 +3359,8 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
         | Provider::Omp
         | Provider::Antigravity
         | Provider::Muse
-        | Provider::OpenCode => &window.key,
+        | Provider::OpenCode
+        | Provider::Vibe => &window.key,
     };
     format!("window:{key}")
 }

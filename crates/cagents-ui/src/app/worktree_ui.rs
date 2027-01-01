@@ -3188,6 +3188,24 @@ impl Cagents {
         )
     }
 
+    /// Goes to the strip of the main checkout at `path`, with whatever is
+    /// open there, for a page that is about to open in it. Returns the
+    /// strip's own path, or `None` where the window can't hold it open.
+    pub(super) fn show_checkout_strip(&mut self, path: &Path) -> Option<(PathBuf, Task<Message>)> {
+        let path = self
+            .refresh_worktree_owners(Some(path))
+            .expect("selected scope");
+        // The page also shows that a folder is gone.
+        if let Err(error) = self.worktree_protections.protect_next(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            self.status = Some(worktree_hold_notice(error));
+            return None;
+        }
+        let shown = self.show_worktree_strip(path.clone(), false, DurableChange::Navigation, false);
+        Some((path, shown))
+    }
+
     pub(super) fn show_worktree_strip(
         &mut self,
         path: PathBuf,

@@ -109,6 +109,7 @@ pub(super) use views::shows_resumed;
 mod device_relay;
 mod navigation;
 mod page_titles;
+mod project_names;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
@@ -1651,6 +1652,8 @@ impl Registry {
                     } else {
                         false
                     };
+                    let given = project_names::given(&transaction, key)?;
+                    let name = given.as_ref().unwrap_or(name);
                     let existing: Option<(String, String)> = transaction
                         .query_row(
                             "SELECT name, kind FROM projects WHERE repository = ?1",

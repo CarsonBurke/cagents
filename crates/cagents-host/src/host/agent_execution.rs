@@ -4116,6 +4116,7 @@ pub(super) fn persist_confirmed_identity(
                 | crate::agent::Provider::Antigravity
                 | crate::agent::Provider::Muse
                 | crate::agent::Provider::OpenCode
+                | crate::agent::Provider::Vibe
         )
     {
         return Ok(false);

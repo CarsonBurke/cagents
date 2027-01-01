@@ -485,7 +485,10 @@ impl Cagents {
             sidebar::workspace_rows(&self.sidebar_model, &self.sidebar_state)
                 .into_iter()
                 .filter_map(|current| {
-                    let action = SidebarAction::ActivateRow(Activation::open(current));
+                    let action = SidebarAction::ActivateRow(
+                        self.page_activation(current)
+                            .unwrap_or_else(|| Activation::open(current)),
+                    );
                     let destination = workspace_destination(&action)?;
                     if !seen.insert(destination) {
                         return None;
@@ -517,6 +520,23 @@ impl Cagents {
                 }),
         );
         rows
+    }
+
+    /// How to go to `current` where that leads to its project's page: to a
+    /// folder, or to a repository's main checkout that shows it.
+    fn page_activation(&self, current: Current<'_>) -> Option<Activation> {
+        let folder = match current {
+            Current::Project(project) => project.folder(),
+            Current::Worktree(project, worktree)
+                if worktree.path == project.folder() && self.leads_to_project_page(project.id) =>
+            {
+                &worktree.path
+            }
+            _ => return None,
+        };
+        (!self.legacy_strip_holds_panes(folder))
+            .then(|| Activation::heading_at(current))
+            .flatten()
     }
 
     /// What goes to the workspace the window was at before `here`, or else to

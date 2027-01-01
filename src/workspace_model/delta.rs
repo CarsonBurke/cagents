@@ -390,7 +390,8 @@ impl Mirror {
                                         crate::agent::Provider::Codex
                                             | crate::agent::Provider::Antigravity
                                             | crate::agent::Provider::Muse
-                                            | crate::agent::Provider::OpenCode))
+                                            | crate::agent::Provider::OpenCode
+                                            | crate::agent::Provider::Vibe))
                     }) {
                         return None;
                     }

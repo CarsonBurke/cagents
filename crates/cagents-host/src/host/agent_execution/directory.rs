@@ -1308,7 +1308,11 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     match provider {
         Provider::Claude => crate::account::claude::window_scope(window),
         Provider::Codex => crate::account::codex::window_scope(window),
-        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
+        Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => None,
     }
 }
 

@@ -705,7 +705,7 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
     match action {
         SidebarAction::ActivateRow(activation)
         | SidebarAction::ActivatePaletteWorkspace(activation)
-            if activation.opens_workspace() =>
+            if activation.navigates() =>
         {
             match activation.row() {
                 sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),

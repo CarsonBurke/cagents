@@ -260,7 +260,11 @@ impl Candidate {
                     .map(|cache| cache.expires_at())
             }
             Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
-            Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
+            Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode
+            | Provider::Vibe => None,
         };
         now >= deadline(self.finished_at.unwrap_or(observed_idle_at), due_at)
     }

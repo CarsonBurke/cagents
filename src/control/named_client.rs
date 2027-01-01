@@ -286,6 +286,16 @@ impl ControlClient {
         self.request_named(target)
     }
 
+    /// Names a project for every window, as the person; see
+    /// [`crate::terminal_ipc::named::RenameProject`]. `Ok(None)` from a daemon
+    /// that predates it.
+    pub fn rename_project(
+        &mut self,
+        request: crate::terminal_ipc::named::RenameProject,
+    ) -> Result<Option<crate::terminal_ipc::named::RenameProjectReply>, ControlError> {
+        self.request_named(request)
+    }
+
     /// The channel every window puts the panes it holds outside any channel
     /// into; see [`crate::terminal_ipc::named::CheckoutChannel`]. `Ok(None)`
     /// from a daemon that predates it.

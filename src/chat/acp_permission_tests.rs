@@ -76,6 +76,31 @@ fn an_acp_terminal_names_its_mode_in_its_own_words() {
     assert_eq!(acp_permission_mode(&launch, Provider::Codex), None);
 }
 
+/// Mistral Vibe's switches outrank the policy its option names, so a chosen
+/// mode replaces them too.
+#[test]
+fn a_chosen_mode_replaces_the_switches_that_would_outrank_it() {
+    let provider = Provider::Vibe;
+    let named = |launch: &LaunchRecipe| acp_permission_mode(launch, provider);
+    let mut launch = recipe(&["--yolo", "--model", "m", "--approval-policy", "ask"]);
+    launch.program = "vibe".into();
+    assert_eq!(named(&launch).as_deref(), Some("bypassPermissions"));
+    assert!(apply_acp_permission_mode(&mut launch, provider, "default"));
+    assert_eq!(
+        launch.arguments,
+        ["--model", "m", "--approval-policy", "ask"]
+    );
+    assert_eq!(named(&launch).as_deref(), Some("default"));
+    // The person's settings choose what nothing names.
+    launch.arguments = ["--model", "m"].map(String::from).to_vec();
+    assert_eq!(named(&launch), None);
+    apply_terminal_permission_mode(&mut launch, provider, None).unwrap();
+    assert_eq!(launch.arguments, ["--model", "m"]);
+    launch.arguments = vec!["--auto-approve".into()];
+    apply_terminal_permission_mode(&mut launch, provider, None).unwrap();
+    assert_eq!(launch.arguments, ["--approval-policy", "auto-approve"]);
+}
+
 /// A recipe that runs as the person whose home is `home`.
 #[cfg(any(feature = "host", feature = "ui"))]
 fn recipe_at(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {

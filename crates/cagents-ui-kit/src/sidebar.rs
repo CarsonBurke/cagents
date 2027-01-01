@@ -734,6 +734,7 @@ impl SidebarModel {
             unborn: false,
             steward: self.steward_queue,
             pull_requests: None,
+            fold: None,
         }
     }
 
@@ -4278,44 +4279,6 @@ impl NavigationListState {
         self.worktree_display(project).shows_checkouts()
     }
 
-    /// What the list draws under `project`'s heading, and so whether pressing
-    /// the heading has anything to fold.
-    fn listed_under(&self, project: &SidebarProject) -> navigation::Listed {
-        match self.filter {
-            // A repository's open pane has a row there, its own or its
-            // checkout's, unless its checkouts were never read. A folder's
-            // has none.
-            SidebarFilter::All => {
-                let checkouts = self.shows_checkouts(project.id);
-                navigation::Listed {
-                    search: self.has_search_query(),
-                    channels: true,
-                    checkouts,
-                    panes: self.lists_panes(project)
-                        || (project.kind == ProjectKind::Git
-                            && checkouts
-                            && !project.worktrees.is_empty()),
-                    bots: !self.project_bots(project.id).is_empty(),
-                }
-            }
-            // It names the channels and panes that need the person, and keeps
-            // those at work apart from the heading, under Working.
-            SidebarFilter::Attention => navigation::Listed {
-                search: self.has_search_query(),
-                channels: project
-                    .channels
-                    .iter()
-                    .any(|channel| self.lists_channel(channel)),
-                checkouts: false,
-                panes: project.panes.iter().any(|card| self.lists_card(card)),
-                bots: self
-                    .project_bots(project.id)
-                    .iter()
-                    .any(|bot| self.lists_bot(bot)),
-            },
-        }
-    }
-
     /// How many selected checkouts a deletion of the selection leaves out: a
     /// project's main one, and every one of a project that could not be read.
     fn selected_undeletable(&self, projects: &[SidebarProject]) -> usize {
@@ -4454,12 +4417,27 @@ impl NavigationListState {
         }
     }
 
+    /// What the project's linked worktrees ask for together.
+    ///
+    /// A repository can list thousands of worktrees and only a few have
+    /// anything to say, so each is looked up among those few.
     fn grouped_attention(&self, project: &SidebarProject) -> AttentionSummary {
         let primary = primary_worktree_id(project);
+        let first = WorktreeId::from_uuid(uuid::Uuid::nil());
+        let speaking: Vec<(WorktreeId, AttentionSummary)> = self
+            .worktree_attention_map()
+            .range((project.id, first)..)
+            .take_while(|((owner, _), _)| *owner == project.id)
+            .filter(|((_, worktree), _)| Some(*worktree) != primary)
+            .map(|((_, worktree), summary)| (*worktree, *summary))
+            .collect();
         let mut summary = AttentionSummary::default();
+        if speaking.is_empty() {
+            return summary;
+        }
         for worktree in &project.worktrees {
-            if Some(worktree.id) != primary {
-                summary.add(self.worktree_attention(project.id, worktree.id));
+            if let Ok(at) = speaking.binary_search_by_key(&worktree.id, |(id, _)| *id) {
+                summary.add(speaking[at].1);
             }
         }
         summary
@@ -5031,6 +5009,8 @@ pub enum SidebarAction {
     },
     OpenFirstSearchResult,
     FocusFirstSearchResult,
+    /// Shows a project's own page.
+    OpenProjectPage(ProjectId),
     /// Gives a project's grip the keyboard, where its row is now.
     FocusProjectGrip(ProjectId),
     ScrollProjects(f32),
