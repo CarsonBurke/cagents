@@ -1635,8 +1635,6 @@ impl RemoteActor {
     pub(crate) fn opens_frames_for_helper(&self) -> bool {
         self.0.frames.get().is_some()
     }
-    /// Whether the helper was built before cagents recognized the prompts
-    /// it sends, so what it shows still has them as the person's.
     /// Whether this is a Muse conversation of a helper from before allowing
     /// everything turned Muse's sandbox off. Its `bypassPermissions` is
     /// [`SANDBOXED_ALLOW_ALL`](crate::agent::muse::SANDBOXED_ALLOW_ALL), unless
@@ -1647,6 +1645,8 @@ impl RemoteActor {
             && self.state().sandbox_lifted.is_none()
             && !crate::agent::muse::disables_sandbox(&launch.recipe.arguments)
     }
+    /// Whether the helper was built before cagents recognized the prompts
+    /// it sends, so what it shows still has them as the person's.
     pub(super) fn shows_internal_prompts_as_users(&self) -> bool {
         !has_frame_capability(
             &self.0.identity.record,

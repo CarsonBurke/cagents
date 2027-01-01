@@ -1,5 +1,6 @@
 //! Reads for the person looking at the chat: the transcript, which its owner
 //! encodes and the daemon relays as bytes, and the changed files panel.
+use super::commands::name_sandboxed_modes;
 use super::*;
 use crate::agent_execution::mailbox::ReceiptLookup;
 use crate::chat::own_window::{Ask, Scope};
@@ -64,6 +65,24 @@ fn presented(response: &mut ServerResponse) -> Option<&mut Snapshot> {
     }
 }
 
+/// `response` with its modes named as [`name_sandboxed_modes`] does.
+fn with_sandboxed_modes(response: PreparedResponse) -> PreparedResponse {
+    let mut response = match response {
+        PreparedResponse::Decoded(response) => response,
+        PreparedResponse::EncodedChat { chat_id, bytes } => match postcard::from_bytes(&bytes) {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(%error, "a retained Muse transcript read did not decode; its modes stay as they came");
+                return PreparedResponse::EncodedChat { chat_id, bytes };
+            }
+        },
+    };
+    if let Some(metadata) = presented(&mut response) {
+        name_sandboxed_modes(metadata);
+    }
+    response.into()
+}
+
 /// A helper told what changed though it was asked for the conversation itself.
 const ONLY_CHANGES: &str =
     "Another version of cagents runs this chat and didn\u{2019}t give all of it";
@@ -126,6 +145,9 @@ impl RemoteActor {
         let read = self
             .read_recognized_by(after, deadline, read)
             .map(|(scope, mut response)| {
+                if self.predates_full_access() {
+                    response = with_sandboxed_modes(response);
+                }
                 // Older helpers report idle retirement in resident metadata
                 // but omit it from their JSON presentation.
                 if let PreparedResponse::Decoded(response) = &mut response

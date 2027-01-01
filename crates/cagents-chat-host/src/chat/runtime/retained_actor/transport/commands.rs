@@ -2,6 +2,24 @@ use super::*;
 use crate::agent::muse::SANDBOXED_ALLOW_ALL;
 use serde_json::value::RawValue;
 
+/// Names what a helper for which [`RemoteActor::predates_full_access`] calls
+/// Allow all as what it is: Muse goes on in its sandbox there, and nobody chose
+/// otherwise. What the conversation is taken to have follows it to its next
+/// process, a terminal or another account.
+pub(super) fn name_sandboxed_modes(snapshot: &mut Snapshot) {
+    let modes = [
+        &mut snapshot.permission_mode,
+        &mut snapshot.next_permission_mode,
+        &mut snapshot.refused_permission_mode,
+    ];
+    let offered = snapshot.capabilities.permission_modes.iter_mut();
+    for mode in modes.into_iter().flatten().chain(offered) {
+        if mode == chat::ANTIGRAVITY_BYPASS {
+            *mode = SANDBOXED_ALLOW_ALL.to_owned();
+        }
+    }
+}
+
 /// Why an idle provider isn't known to have retired.
 pub struct RetirementUnconfirmed {
     pub(super) error: String,
@@ -161,7 +179,7 @@ impl RemoteActor {
             && mode == SANDBOXED_ALLOW_ALL
             && self.predates_full_access()
         {
-            // As its helper names it; see [`Self::received`].
+            // As its helper names it; see [`name_sandboxed_modes`].
             *mode = chat::ANTIGRAVITY_BYPASS.to_owned();
         }
         let shown = match &command {
@@ -1585,21 +1603,8 @@ impl RemoteActor {
         if self.shows_internal_prompts_as_users() {
             crate::agent_execution::mailbox::recognize_internal_prompts(snapshot);
         }
-        if snapshot.permission_mode.is_some() && self.predates_full_access() {
-            // Muse goes on in its sandbox there, and nobody chose otherwise.
-            // What the conversation is taken to have follows it to its next
-            // process, a terminal or another account.
-            let modes = [
-                &mut snapshot.permission_mode,
-                &mut snapshot.next_permission_mode,
-                &mut snapshot.refused_permission_mode,
-            ];
-            let offered = snapshot.capabilities.permission_modes.iter_mut();
-            for mode in modes.into_iter().flatten().chain(offered) {
-                if mode == chat::ANTIGRAVITY_BYPASS {
-                    *mode = SANDBOXED_ALLOW_ALL.to_owned();
-                }
-            }
+        if self.predates_full_access() {
+            name_sandboxed_modes(snapshot);
         }
     }
     /// The newest generation this daemon has seen, in the published state or

@@ -146,10 +146,14 @@ impl Acp {
             .muse_server
             .as_ref()
             .is_some_and(|server| server.crosses(&mode));
-        // One it isn't in already is no choice: cagents offers the sandbox
-        // with the modes that ask.
+        // Nobody is offered the sandbox with a mode that doesn't ask, but a
+        // conversation that had it brings it to its next process.
         if !self.config.offers_mode(&own)
-            || mode == SANDBOXED_ALLOW_ALL && !self.permission_modes().contains(&mode)
+            || mode == SANDBOXED_ALLOW_ALL
+                && self
+                    .muse_server
+                    .as_ref()
+                    .is_none_or(|server| server.sandbox_off)
         {
             return Err(setting::not_offered(PROFILE.label, setting::MODE, &mode));
         }

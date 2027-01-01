@@ -6567,7 +6567,18 @@ fn a_muse_that_allows_everything_in_its_sandbox_is_shown_so() {
     take_muse_mode(&mut acp, &only_write(&step).clone());
     assert!(acp.restart_to.is_none());
     assert_eq!(mode_choices(&acp), ["auto", BYPASS]);
-    let error = acp
+    // A conversation that had it still brings it from its last process, without
+    // another server.
+    let (arguments, mut moved) = open_muse(&["--approval-mode", "on-request"]);
+    assert!(!arguments.contains(&"--disable-sandbox".to_owned()));
+    let step = choose_mode(&mut moved, SANDBOXED_ALLOW_ALL);
+    assert_eq!(only_write(&step)["params"]["value"], "allowAll");
+    let step = take_muse_mode(&mut moved, &only_write(&step).clone());
+    assert!(shows_mode(&step, SANDBOXED_ALLOW_ALL), "{:?}", step.events);
+    assert!(moved.restart_to.is_none());
+    // A server without a sandbox has none to keep it in.
+    let (_, mut lifted) = open_muse(&["--approval-mode", BYPASS]);
+    let error = lifted
         .command(Command::SetPermissionMode {
             mode: SANDBOXED_ALLOW_ALL.into(),
         })
