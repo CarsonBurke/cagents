@@ -69,11 +69,19 @@ glyphs this window's layers draw, so it makes this window prepare in full on
 its next frame, unless that draws no text (see the next section). Meshes are
 projected onto the multisampled targets every window shares, so once another
 has grown them, a window that is about to draw its meshes prepares in full too.
-A finished background raster upload (> 2 MiB) increments the renderer's upload
-count, so a retained present that previously skipped the uploading image
+Single-tile RGBA images between 2 MiB and 16 MiB (at most 2048×2048,
+matching `atlas::MAX_SIZE` and `TiledImage` tiles) upload synchronously into a
+dedicated, right-sized texture via `queue.write_texture` so switching images
+never flashes a blank frame waiting on the background worker,
+`Renderer.staging_belt` never retains oversized chunks, and `trim()` frees the
+texture immediately instead of growing the shared atlas. A finished background
+raster upload (> 16 MiB or wider/taller than 2048) increments the renderer's
+upload count, so a retained present that previously skipped the uploading image
 prepares again and draws it (#3518).
 
-`layer_revision` in `crates/iced-contracts` covers the revision, and
+`layer_revision` in `crates/iced-contracts` covers the revision,
+`single_tile_raster_renders_on_first_frame_without_flash` covers the
+synchronous dedicated-texture path, and
 `large_raster_upload_notifies_and_renders_on_retained_present` in
 `vendor/iced-wgpu` covers the background upload path:
 
