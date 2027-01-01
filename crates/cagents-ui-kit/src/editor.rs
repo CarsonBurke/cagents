@@ -729,10 +729,7 @@ fn is_image_prefix(relative_path: &Path, prefix: &[u8]) -> bool {
 /// read-only bytes with the reason. The caller has held them to the limit
 /// chosen by [`file_size_limit`].
 pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileContent {
-    if relative_path
-        .extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
-    {
+    if is_svg(relative_path) {
         return decode_svg(&bytes)
             .unwrap_or_else(|reason| FileContent::ReadOnly(ReadOnlyReason::Image(reason)));
     }
@@ -795,6 +792,30 @@ pub(crate) fn classify_contents(relative_path: &Path, bytes: Vec<u8>) -> FileCon
         }
     }
     FileContent::ReadOnly(reason)
+}
+
+fn is_svg(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+}
+
+/// [`classify_contents`], but a file whose name says it is an image is the
+/// text it is written in, such as an SVG's, where `as_text` asks for that.
+pub(crate) fn classify_contents_or_text(
+    relative_path: &Path,
+    bytes: Vec<u8>,
+    as_text: impl FnOnce() -> bool,
+) -> FileContent {
+    let named_as_image =
+        is_svg(relative_path) || image::ImageFormat::from_path(relative_path).is_ok();
+    let editable = bytes.len() as u64 <= MAX_EDITABLE_FILE_BYTES && !bytes.contains(&0);
+    if !editable || !named_as_image || !as_text() {
+        return classify_contents(relative_path, bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => editable_text(relative_path, text),
+        Err(error) => classify_contents(relative_path, error.into_bytes()),
+    }
 }
 
 /// Whether `format`'s signature, as `image::guess_format` matches it, is too

@@ -1155,28 +1155,31 @@ pub(super) fn file_menu<'a, M: Clone + 'static>(
             ))),
         )]);
     }
-    if runtime.can_open_external() {
-        groups.push(
-            runtime
-                .external_editors
-                .iter()
-                .map(|editor| {
-                    command(
-                        if Path::new(&editor.icon).is_absolute() {
-                            widget::icon::from_path(PathBuf::from(&editor.icon))
-                        } else {
-                            widget::icon::from_name(editor.icon.clone()).handle()
-                        },
-                        format!("Open in {}", editor.name),
-                        RepositoryAction::OpenExternal {
-                            card,
-                            editor_id: editor.id.clone(),
-                        },
-                    )
-                })
-                .collect(),
-        );
+    let mut external = Vec::new();
+    if runtime.can_open_in_system_app() {
+        external.push(command(
+            Icon::PopOut.handle(),
+            "Open in this computer's app".to_owned(),
+            RepositoryAction::OpenInSystemApp { card },
+        ));
     }
+    if runtime.can_open_external() {
+        external.extend(runtime.external_editors.iter().map(|editor| {
+            command(
+                if Path::new(&editor.icon).is_absolute() {
+                    widget::icon::from_path(PathBuf::from(&editor.icon))
+                } else {
+                    widget::icon::from_name(editor.icon.clone()).handle()
+                },
+                format!("Open in {}", editor.name),
+                RepositoryAction::OpenExternal {
+                    card,
+                    editor_id: editor.id.clone(),
+                },
+            )
+        }));
+    }
+    groups.push(external);
     groups.push(
         language_choice(card, runtime)
             .map(|choice| {
@@ -1998,7 +2001,9 @@ pub(super) fn editor_surface<'a>(
             ),
         )
         .into(),
-        DocumentState::ReadOnly { path, reason } => read_only_state(path, reason),
+        DocumentState::ReadOnly { path, reason } => {
+            read_only_state(card, path, reason, runtime.can_open_in_system_app())
+        }
         DocumentState::Editable(document) => editable_document_view(card, runtime, document, tab),
         DocumentState::Image {
             image,
@@ -6498,10 +6503,12 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
         // document as for a text buffer, so the sentence names what was
         // actually applied rather than claiming the editable one for both.
         ReadOnlyReason::Oversize { bytes, limit, kind } => format!(
-            "{} is {bytes} bytes; {} are limited to {limit} bytes.",
+            "{} is {}, over the {} MiB limit for {}.",
             path.display(),
+            crate::image_surface::format_byte_size(*bytes),
+            limit / (1024 * 1024),
             match kind {
-                OversizeKind::Editable => "editable files",
+                OversizeKind::Editable => "editing",
                 OversizeKind::Image => "images",
                 OversizeKind::Document => "documents",
             }
@@ -6510,24 +6517,37 @@ pub(super) fn read_only_detail(path: &Path, reason: &ReadOnlyReason) -> String {
     }
 }
 
-fn read_only_state(path: &Path, reason: &ReadOnlyReason) -> Element<'static, RepositoryAction> {
+fn read_only_state(
+    card: CardId,
+    path: &Path,
+    reason: &ReadOnlyReason,
+    can_open_in_system_app: bool,
+) -> Element<'static, RepositoryAction> {
+    let title = match reason {
+        ReadOnlyReason::Image(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Image,
+            ..
+        } => "Image preview unavailable",
+        ReadOnlyReason::Document(_)
+        | ReadOnlyReason::Oversize {
+            kind: OversizeKind::Document,
+            ..
+        } => "Document preview unavailable",
+        _ => "Read-only file",
+    };
     let detail = read_only_detail(path, reason);
-    information_state(
-        match reason {
-            ReadOnlyReason::Image(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Image,
-                ..
-            } => "Image preview unavailable",
-            ReadOnlyReason::Document(_)
-            | ReadOnlyReason::Oversize {
-                kind: OversizeKind::Document,
-                ..
-            } => "Document preview unavailable",
-            _ => "Read-only file",
-        },
-        &detail,
-    )
+    if can_open_in_system_app {
+        return crate::ui_controls::placeholder(title)
+            .icon(Icon::Info)
+            .detail(detail)
+            .action(
+                crate::ui_controls::button::secondary("Open in this computer's app")
+                    .on_press(RepositoryAction::OpenInSystemApp { card }),
+            )
+            .into();
+    }
+    information_state(title, &detail)
 }
 
 /// The card while its file list is still on its way: one spinner, and no

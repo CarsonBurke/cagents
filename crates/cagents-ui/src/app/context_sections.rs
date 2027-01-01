@@ -15,9 +15,9 @@
 //! Which sections are expanded is the window's, so every pane's inspector
 //! folds the same way.
 //!
-//! The sections stack in a floating card, each at its content's height, so a
-//! pane with little to show has a short card. Past the height the pane gives
-//! it, the card scrolls as one beneath its toolbar. Nothing is pinned below
+//! The sections stack in a column of the pane, each at its content's height.
+//! Past the height the pane gives it, the column scrolls as one beneath its
+//! toolbar. Nothing is pinned below
 //! the sections: what a section offers, such as the commit box, scrolls with
 //! it, so it never sits under another section. Sections are set apart by
 //! space rather than rules, as Projects' are.
@@ -1095,8 +1095,8 @@ impl Cagents {
             .collect()
     }
 
-    /// `card`'s inspector card: its sections at their content's height,
-    /// which scroll as one past the height the card is given, and move
+    /// What `card`'s inspector holds: its sections at their content's height,
+    /// which scroll as one past the height the pane has, and move
     /// where the reader drags them, beneath one header that stays at the
     /// top and ends with `toggle`. That is Environment's, naming where the
     /// pane works, or, where the workspace section comes first and shows the
@@ -3265,9 +3265,9 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn inspector_ground_matches_floating_primary_layer() {
+    fn inspector_ground_is_the_pane_it_is_part_of() {
         let theme = cosmic::Theme::dark();
-        let expected: iced::Color = theme.cosmic().primary(false).base.into();
+        let expected: iced::Color = theme.cosmic().bg_color().into();
         assert_eq!(super::pane_inspector::inspector_ground(&theme), expected);
     }
 

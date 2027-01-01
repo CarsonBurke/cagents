@@ -141,8 +141,7 @@ impl Cagents {
         if self.chrome_ui.workspace_preview.is_some()
             && (matches!(&message, Message::Sidebar(action) if workspace_destination(action).is_some())
                 || self.window_exit.update_prepared
-                || self.workspace_inputs_blocked()
-                || self.chat_ui.image_dialog.is_some())
+                || self.workspace_inputs_blocked())
         {
             self.cancel_workspace_preview();
         }
@@ -921,6 +920,27 @@ impl Cagents {
                         editor_id,
                     )
                 })
+            }
+            Message::Repository(RepositoryAction::OpenInSystemApp { card }) => {
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                let (close_overflow, path) = match self.cards.get_mut(&card) {
+                    Some(CardRuntime::Repository(runtime)) if runtime.can_open_in_system_app() => {
+                        let close_overflow = repository_task(
+                            runtime.update(RepositoryAction::OpenInSystemApp { card }),
+                        );
+                        let path = runtime
+                            .selected_path()
+                            .map(|path| runtime.descriptor.worktree.join(path));
+                        (close_overflow, path)
+                    }
+                    _ => (Task::none(), None),
+                };
+                let open = path.map_or_else(Task::none, |path| {
+                    self.open_device_file_in_system(path, Some(card))
+                });
+                Task::batch([close_overflow, open])
             }
             Message::Repository(RepositoryAction::StageSelected { card, stage }) => {
                 if self.modal_is_open() {
@@ -1794,8 +1814,6 @@ impl Cagents {
                     crate::automation_ui::draft_editor_focus_id()
                 } else if self.commands.pane.draft_close_blocker().is_some() {
                     crate::command_ui::name_id()
-                } else if self.device_ui.open && self.device_ui.dirty() {
-                    device_ui::file_editor_id()
                 } else {
                     return Task::batch([kept, self.focus_after_dialog()]);
                 };
@@ -1919,23 +1937,6 @@ impl Cagents {
                 }
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
-            }
-            Message::ReturnToDeviceBeforeClose => {
-                if self.dialogs.transient_work_close.is_none() || !self.device_ui.dirty() {
-                    return Task::none();
-                }
-                self.window_exit.reopen_on_exit = false;
-                self.dialogs.transient_work_close = None;
-                if let Some(action) = self.automation_ui.keep_draft_action() {
-                    self.automation_ui.update(action);
-                }
-                self.device_ui.open = true;
-                Task::batch([
-                    self.keep_unsent_changes(LeavingBy::Close),
-                    self.update_device(device_ui::Action::BackToFile),
-                    iced::widget::operation::focus(device_ui::file_editor_id())
-                        .map(cosmic::Action::App),
-                ])
             }
             // A tab whose chat still has something going is only put away.
             Message::CloseCard(id) => self

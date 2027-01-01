@@ -403,6 +403,7 @@ mod tests {
                 terminal: false,
                 state: RowState::Idle,
                 owner: RowOwner::Person,
+                rest: None,
             },
             yours,
         }

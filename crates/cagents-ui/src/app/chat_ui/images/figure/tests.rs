@@ -1313,7 +1313,7 @@ fn open_from(app: &mut Cagents, target: Target, key: &str, url: &str) {
 
 /// The files the open viewer steps through, and the place of the one shown.
 fn stepped(app: &Cagents, target: Target) -> (Vec<String>, usize) {
-    let gallery = app.image_viewer(ViewerHost::Pane(target)).unwrap();
+    let gallery = app.image_viewer(target).unwrap();
     let names = gallery.entries.iter().map(|entry| {
         let (_, name) = entry.path.rsplit_once('/').unwrap();
         name.to_owned()
@@ -1343,11 +1343,7 @@ fn a_picture_opens_with_the_others_of_its_own_answer() {
     ]);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.visible.store(true, Ordering::Relaxed);
-    let pixels = |app: &Cagents| match app
-        .image_viewer(ViewerHost::Pane(target))
-        .unwrap()
-        .selected_image(ViewerHost::Pane(target))
-    {
+    let pixels = |app: &Cagents| match app.image_viewer(target).unwrap().selected_image(target) {
         Some(ImageRef::Viewer(_, image)) => Some(image),
         _ => None,
     };
@@ -1383,13 +1379,20 @@ fn a_picture_opens_with_the_others_of_its_own_answer() {
         stepped(&app, target),
         (vec!["z.png".to_owned(), "a.png".to_owned()], 2)
     );
-    let host = ViewerHost::Pane(target);
-    assert!(app.image_viewer(host).unwrap().entries[0].shown().is_none());
+    assert!(
+        app.image_viewer(target).unwrap().entries[0]
+            .shown()
+            .is_none()
+    );
     // The other one shows at once, with the pixels the transcript draws.
-    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    drop(app.handle_chat_action(Action::ImageNext(target, false)));
     assert_eq!(stepped(&app, target).1, 1);
     assert_eq!(pixels(&app), Some(before.id()));
-    assert!(app.image_viewer(host).unwrap().entries[1].shown().is_none());
+    assert!(
+        app.image_viewer(target).unwrap().entries[1]
+            .shown()
+            .is_none()
+    );
 
     // The same picture in the next answer opens that answer's: without the
     // web one, the missing one and one only named, and once though it is
@@ -1480,13 +1483,12 @@ fn a_picture_stepped_to_while_memory_is_full_takes_that_of_the_transcripts() {
     assert!(redrawn_with(&app, target, &["/a.png"]).is_empty());
 
     open_from(&mut app, target, "shots", "/a.png");
-    let host = ViewerHost::Pane(target);
-    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    drop(app.handle_chat_action(Action::ImageNext(target, false)));
     assert_eq!(stepped(&app, target).1, 4);
     let deferred = |app: &mut Cagents, bytes| {
-        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        let (serial, id) = app.image_viewer(target).unwrap().awaiting();
         let loaded = Loaded::Deferred(Pressure::on_pixels(bytes)).into();
-        drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, loaded)));
+        drop(app.handle_chat_action(Action::ViewerLoaded(target, serial, id, loaded)));
     };
     // Each holds 40 bytes, so two make room for 41.
     deferred(&mut app, 41);
@@ -1667,15 +1669,14 @@ fn a_waiting_picture_is_read_though_a_larger_one_waited_first() {
 #[test]
 fn a_picture_stepped_to_is_read_though_a_covered_one_waited_first() {
     let (mut app, target, budget, mut large) = a_large_picture_waiting();
-    let host = ViewerHost::Pane(target);
     open_from(&mut app, target, "shots", "/a.png");
-    drop(app.handle_chat_action(Action::ImageNext(host, false)));
+    drop(app.handle_chat_action(Action::ImageNext(target, false)));
     let Loaded::Deferred(pressure) = bounded_handle(png(10, 1), &budget) else {
         panic!("only 20 bytes are free");
     };
-    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, id) = app.image_viewer(target).unwrap().awaiting();
     let deferred = Loaded::Deferred(pressure).into();
-    drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, deferred)));
+    drop(app.handle_chat_action(Action::ViewerLoaded(target, serial, id, deferred)));
     assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/b.png"]);
 
     let Some(still_short) = heard(&mut large) else {
@@ -1697,16 +1698,15 @@ fn a_covered_picture_read_late_makes_room_for_the_viewers() {
     let (figures, late) = figure_at(&app, target, "/next.png");
     let attempt = figures.begin_for_test(late);
     let outcome = read_within(&budget, "/next.png", 5);
-    let host = ViewerHost::Pane(target);
     open_from(&mut app, target, "shots", "/a.png");
-    drop(app.handle_chat_action(Action::ImageNext(host, true)));
-    drop(app.handle_chat_action(Action::ImageNext(host, true)));
+    drop(app.handle_chat_action(Action::ImageNext(target, true)));
+    drop(app.handle_chat_action(Action::ImageNext(target, true)));
     let Loaded::Deferred(pressure) = bounded_handle(png(24, 1), &budget) else {
         panic!("nothing is free");
     };
-    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, id) = app.image_viewer(target).unwrap().awaiting();
     let deferred = Loaded::Deferred(pressure).into();
-    drop(app.handle_chat_action(Action::ViewerLoaded(host, serial, id, deferred)));
+    drop(app.handle_chat_action(Action::ViewerLoaded(target, serial, id, deferred)));
     assert!(held(&app, target, &["/a.png", "/b.png"]).is_empty());
     assert_eq!(budget.available_pixels(), 80);
 
@@ -1800,7 +1800,7 @@ fn a_waiting_picture_gets_the_memory_of_one_stepped_off_in_another_pane() {
     let (mut app, target, _, budget, mut wait) = waits_on_another_pane(20);
     open_from(&mut app, target, "shots", "/a.png");
     assert_eq!(held(&app, target, &["/a.png", "/b.png"]), ["/a.png"]);
-    drop(app.handle_chat_action(Action::ImageNext(ViewerHost::Pane(target), true)));
+    drop(app.handle_chat_action(Action::ImageNext(target, true)));
     assert!(held(&app, target, &["/a.png", "/b.png"]).is_empty());
     assert_eq!(budget.available_pixels(), 100);
     assert!(matches!(heard(&mut wait), Some(Action::LoadFigure(..))));
@@ -1824,10 +1824,9 @@ fn pictures_that_join_an_answer_join_its_open_viewer() {
     answered(&mut app, target, "/gone.png", missing);
     answered(&mut app, target, "/shown.png", of_ten_pixels("/shown.png"));
     open_from(&mut app, target, "live:0", "/shown.png");
-    let host = ViewerHost::Pane(target);
-    drop(app.handle_chat_action(Action::ImageZoom(host, true)));
+    drop(app.handle_chat_action(Action::ImageZoom(target, true)));
     let as_shown = |app: &Cagents| {
-        let gallery = app.image_viewer(host).unwrap();
+        let gallery = app.image_viewer(target).unwrap();
         (gallery.shown_pixels(), gallery.zoom_scale(), gallery.reset)
     };
     let before = as_shown(&app);

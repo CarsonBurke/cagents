@@ -174,6 +174,7 @@ pub(super) fn read(
     worktree: &Path,
     path: &Path,
     tone: PdfTone,
+    as_text: impl Fn(&Path) -> bool,
 ) -> Result<(LoadedFile, Option<FileRevision>), FileIoError> {
     crate::editor::validate_repo_path(path)?;
     for _ in 0..READ_ATTEMPTS {
@@ -240,7 +241,9 @@ pub(super) fn read(
                 Ok(())
             })? {
                 true => Whole::Read(LoadedFile {
-                    content: crate::editor::classify_contents(&source, contents),
+                    content: crate::editor::classify_contents_or_text(&source, contents, || {
+                        as_text(&source)
+                    }),
                     source: source.clone(),
                 }),
                 false => Whole::Changed,

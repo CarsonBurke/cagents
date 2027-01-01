@@ -140,6 +140,10 @@ pub enum SettingsField {
     DictationModel,
     DictationSends,
     PanesSideBySide,
+    PaneGap,
+    PaneCornerRadius,
+    PaneOutlineWidth,
+    PaneHighlightActive,
     ShowStatusBar,
     AccountUsageDisplay,
     ShowResetCountdown,
@@ -466,6 +470,10 @@ impl SettingsField {
             Self::ComposerStatusBar(item) => item.label(),
             Self::ResetComposerStatusBar => "What shows under the message box",
             Self::PanesSideBySide => "Most panes side by side",
+            Self::PaneGap => "Space between panes",
+            Self::PaneCornerRadius => "Pane corner radius",
+            Self::PaneOutlineWidth => "Pane outline",
+            Self::PaneHighlightActive => "Highlight the active pane",
             Self::ChatEnterSends => "Enter sends the message",
             Self::DictationModel => "Speech model",
             Self::DictationSends => "Send when dictation stops",
@@ -539,6 +547,10 @@ impl SettingsField {
             | Self::ShowWorktreeChangesIcons
             | Self::DefaultColumnFraction
             | Self::PanesSideBySide
+            | Self::PaneGap
+            | Self::PaneCornerRadius
+            | Self::PaneOutlineWidth
+            | Self::PaneHighlightActive
             | Self::FocusFollowsMouse => SettingsCategory::Appearance,
             Self::TerminalLineHeight
             | Self::TerminalPadding
@@ -894,6 +906,10 @@ pub struct SettingsDraft {
     pub(crate) dictation_model: String,
     pub(crate) dictation_sends: bool,
     pub(crate) panes_side_by_side: String,
+    pub(crate) pane_gap: String,
+    pub(crate) pane_corner_radius: String,
+    pub(crate) pane_outline_width: String,
+    pub(crate) pane_highlight_active: bool,
     pub(crate) show_status_bar: bool,
     pub(crate) account_usage_display: settings::AccountUsageDisplay,
     pub(crate) show_reset_countdown: bool,
@@ -946,6 +962,9 @@ impl SettingsDraft {
             SettingsField::DefaultColumnFraction => &typed.default_column_fraction,
             SettingsField::ChatContentFraction => &typed.chat_content_fraction,
             SettingsField::PanesSideBySide => &typed.panes_side_by_side,
+            SettingsField::PaneGap => &typed.pane_gap,
+            SettingsField::PaneCornerRadius => &typed.pane_corner_radius,
+            SettingsField::PaneOutlineWidth => &typed.pane_outline_width,
             SettingsField::InspectorWidth => &typed.inspector_width,
             field => {
                 let Some(chords) = field
@@ -1083,6 +1102,10 @@ impl SettingsDraft {
             dictation_model: settings.dictation_model.clone().unwrap_or_default(),
             dictation_sends: settings.dictation_sends,
             panes_side_by_side: settings.panes_side_by_side.to_string(),
+            pane_gap: settings.pane_gap.to_string(),
+            pane_corner_radius: settings.pane_corner_radius.to_string(),
+            pane_outline_width: settings.pane_outline_width.to_string(),
+            pane_highlight_active: settings.pane_highlight_active,
             show_status_bar: settings.show_status_bar,
             account_usage_display: settings.account_usage_display,
             show_reset_countdown: settings.show_reset_countdown,
@@ -1195,6 +1218,10 @@ impl SettingsDraft {
             SettingsField::DictationModel => self.dictation_model = value,
             SettingsField::DictationSends => self.dictation_sends = value == "true",
             SettingsField::PanesSideBySide => self.panes_side_by_side = value,
+            SettingsField::PaneGap => self.pane_gap = value,
+            SettingsField::PaneCornerRadius => self.pane_corner_radius = value,
+            SettingsField::PaneOutlineWidth => self.pane_outline_width = value,
+            SettingsField::PaneHighlightActive => self.pane_highlight_active = value == "true",
             SettingsField::ShowStatusBar => self.show_status_bar = value == "true",
             SettingsField::AccountUsageDisplay => {
                 if let Some(display) = settings::AccountUsageDisplay::from_key(&value) {
@@ -1676,12 +1703,20 @@ pub fn settings_update(
             Ok(())
         }
         // The stepper writes a decimal; anything but a whole count is refused.
-        SettingsField::PanesSideBySide => value
-            .parse::<f32>()
-            .ok()
-            .filter(|count| count.fract() == 0.0 && *count >= 0.0)
-            .map(|count| next.panes_side_by_side = count as u32)
-            .ok_or_else(|| format!("{} must be a whole number.", field.label())),
+        SettingsField::PanesSideBySide => {
+            whole_number(field, value).map(|count| next.panes_side_by_side = count)
+        }
+        SettingsField::PaneGap => whole_pixels(field, value).map(|gap| next.pane_gap = gap),
+        SettingsField::PaneCornerRadius => {
+            whole_pixels(field, value).map(|radius| next.pane_corner_radius = radius)
+        }
+        SettingsField::PaneOutlineWidth => {
+            whole_pixels(field, value).map(|width| next.pane_outline_width = width)
+        }
+        SettingsField::PaneHighlightActive => value
+            .parse::<bool>()
+            .map(|enabled| next.pane_highlight_active = enabled)
+            .map_err(|_| "Choose whether the active pane stands out.".to_owned()),
         SettingsField::ChatEnterSends => value
             .parse::<bool>()
             .map(|enabled| next.chat_enter_sends = enabled)
@@ -2146,6 +2181,9 @@ pub fn refusal(field: SettingsField, attempted: &AppSettings) -> Option<String> 
             settings::PANES_SIDE_BY_SIDE.start(),
             settings::PANES_SIDE_BY_SIDE.end()
         ),
+        SettingsField::PaneGap => pixel_range(label, settings::PANE_GAP),
+        SettingsField::PaneCornerRadius => pixel_range(label, settings::PANE_CORNER_RADIUS),
+        SettingsField::PaneOutlineWidth => pixel_range(label, settings::PANE_OUTLINE_WIDTH),
         SettingsField::WorkStaleAfterDays => {
             format!("{label} must be 1–{} days.", work::MAX_STALE_AFTER_DAYS)
         }
@@ -2470,6 +2508,24 @@ impl ShortcutDraft {
             (Command::FocusPane9, self.focus_pane_9.as_str()),
         ]
     }
+}
+
+/// The whole number a stepper wrote as a decimal.
+fn whole_number(field: SettingsField, value: &str) -> Result<u32, String> {
+    value
+        .parse::<f32>()
+        .ok()
+        .filter(|number| number.fract() == 0.0 && *number >= 0.0)
+        .map(|number| number as u32)
+        .ok_or_else(|| format!("{} must be a whole number.", field.label()))
+}
+
+fn whole_pixels(field: SettingsField, value: &str) -> Result<u16, String> {
+    whole_number(field, value).map(|pixels| u16::try_from(pixels).unwrap_or(u16::MAX))
+}
+
+fn pixel_range(label: &str, range: std::ops::RangeInclusive<u16>) -> String {
+    format!("{label} must be {}–{} px.", range.start(), range.end())
 }
 
 #[cfg(test)]

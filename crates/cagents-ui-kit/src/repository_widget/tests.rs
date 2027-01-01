@@ -4092,7 +4092,7 @@ fn failed_or_noneditable_reload_keeps_unsaved_text_selection_and_history() {
             }
             "binary" => "binary data",
             "invalid utf8" => "not valid UTF-8",
-            "oversize" => "editable files are limited",
+            "oversize" => "over the 8 MiB limit for editing",
             _ => unreachable!(),
         };
         let cause = problem.cause().unwrap_or_default();
@@ -18921,9 +18921,9 @@ fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
             kind: OversizeKind::Image,
         },
     );
-    assert!(
-        detail.contains("images are limited to"),
-        "unexpected oversize image detail: {detail}"
+    assert_eq!(
+        detail,
+        "huge.png is 64.0 MiB, over the 64 MiB limit for images."
     );
 }
 
@@ -19717,5 +19717,309 @@ fn a_diffs_file_says_when_its_comparison_is_read_again() {
         open_on_hover(true),
         (true, 1),
         "refreshing slot opens its tooltip"
+    );
+}
+
+/// Remote read-only files that aren't folders or blocked symlinks offer
+/// "Open in this computer's app" directly on their placeholder and in the
+/// file menu; local panes, folders (`NotRegularFile`) and symlinks keep
+/// their existing placeholders.
+#[test]
+fn remote_read_only_panes_and_file_menu_offer_open_in_system_app() {
+    fn click_button(
+        mut element: Element<'_, RepositoryAction>,
+        label: &str,
+    ) -> Vec<RepositoryAction> {
+        use cosmic::iced::advanced::widget::Tree;
+        use cosmic::iced::advanced::{Layout, Shell, clipboard, layout};
+        use cosmic::iced::{Event, Point, Rectangle, Size, mouse};
+        use iced_accessibility::accesskit::Role;
+
+        let renderer = headless_renderer();
+        let viewport = Rectangle::with_size(Size::new(1200.0, 800.0));
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let bounds = nodes
+            .root()
+            .iter()
+            .chain(nodes.children())
+            .find(|entry| {
+                entry.node().role() == Role::Button && entry.node().label() == Some(label)
+            })
+            .and_then(|entry| entry.node().bounds())
+            .unwrap_or_else(|| panic!("missing button {label:?}"));
+        let point = Point::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
+        let mut messages = Vec::new();
+        for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: point }),
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        ] {
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Available(point),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &viewport,
+            );
+        }
+        messages
+    }
+
+    fn menu_labels(card: CardId, runtime: &RepositoryRuntime) -> Vec<String> {
+        let rows = super::view::file_menu(card, runtime, None, true, &std::convert::identity);
+        element_labels(widget::column::with_children(rows).into())
+    }
+
+    let open_read_only = |remote: bool, name: &str, reason: ReadOnlyReason| {
+        let card = CardId::new();
+        let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, name);
+        runtime.directory_only = true;
+        if remote {
+            runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+        }
+        drop(runtime.update(RepositoryAction::FileLoaded {
+            identity,
+            result: Ok(LoadedFile {
+                source: name.into(),
+                content: FileContent::ReadOnly(reason),
+            }),
+        }));
+        (card, runtime)
+    };
+
+    let openable_reasons = [
+        ("blob.bin", ReadOnlyReason::Binary),
+        ("latin1.txt", ReadOnlyReason::InvalidUtf8),
+        (
+            "huge.log",
+            ReadOnlyReason::Oversize {
+                bytes: 16 * 1024 * 1024,
+                limit: 8 * 1024 * 1024,
+                kind: OversizeKind::Editable,
+            },
+        ),
+    ];
+
+    for (name, reason) in openable_reasons.clone() {
+        let (card, runtime) = open_read_only(true, name, reason);
+        let labels = element_labels(view(card, &runtime));
+        assert!(
+            labels
+                .iter()
+                .any(|label| label == "Open in this computer's app"),
+            "remote {name}: {labels:?}"
+        );
+        let emitted = click_button(view(card, &runtime), "Open in this computer's app");
+        assert!(
+            emitted
+                .iter()
+                .any(|action| matches!(action, RepositoryAction::OpenInSystemApp { card: c } if *c == card)),
+            "remote {name} click should emit OpenInSystemApp: {emitted:?}"
+        );
+    }
+
+    // Local ReadOnly panes keep existing behavior (no system-app copy button).
+    for (name, reason) in openable_reasons {
+        let (card, runtime) = open_read_only(false, name, reason);
+        let labels = element_labels(view(card, &runtime));
+        assert!(
+            !labels
+                .iter()
+                .any(|label| label == "Open in this computer's app"),
+            "local {name} should not offer device copy button: {labels:?}"
+        );
+    }
+
+    // Remote NotRegularFile keeps "Open in Device files" (not system app) in
+    // both the placeholder and the file menu.
+    let (card, not_regular) = open_read_only(true, "subdir", ReadOnlyReason::NotRegularFile);
+    let labels = element_labels(view(card, &not_regular));
+    assert!(
+        labels.iter().any(|label| label == "Open in Device files"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "{labels:?}"
+    );
+    assert!(
+        !menu_labels(card, &not_regular)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "NotRegularFile must omit Open in this computer's app from file_menu"
+    );
+
+    // Remote Symlink keeps read-only placeholder without system-app button or
+    // file menu entry.
+    let (card, symlink) = open_read_only(
+        true,
+        "escape.txt",
+        ReadOnlyReason::Symlink {
+            target: PathBuf::from("/etc/hosts"),
+            refusal: LinkRefusal::LeavesWorktree,
+        },
+    );
+    let labels = element_labels(view(card, &symlink));
+    assert!(
+        !labels
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "{labels:?}"
+    );
+    assert!(
+        !menu_labels(card, &symlink)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Symlink must omit Open in this computer's app from file_menu"
+    );
+
+    // Remote Loading and Failed panes omit "Open in this computer's app".
+    let card = CardId::new();
+    let (mut loading_or_failed, identity) = RepositoryRuntime::selection_fixture(card, "gone.txt");
+    loading_or_failed.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    assert!(
+        !menu_labels(card, &loading_or_failed)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Loading pane must omit Open in this computer's app"
+    );
+    drop(loading_or_failed.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Err(FileIoError::Device("offline".into())),
+    }));
+    assert!(
+        !menu_labels(card, &loading_or_failed)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "Failed pane must omit Open in this computer's app"
+    );
+
+    // Remote Image and Pdf panes offer "Open in this computer's app" in file_menu.
+    let card = CardId::new();
+    let (mut image_pane, identity) = RepositoryRuntime::selection_fixture(card, "chart.png");
+    image_pane.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    drop(image_pane.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "chart.png".into(),
+            content: FileContent::Image {
+                width: 2,
+                height: 1,
+                file_bytes: 70,
+                has_transparency: false,
+                tiles: vec![crate::editor::ImageTile {
+                    x: 0,
+                    y: 0,
+                    width: 2,
+                    height: 1,
+                    rgba: vec![255u8; 8].into(),
+                }],
+            },
+        }),
+    }));
+    assert!(
+        menu_labels(card, &image_pane)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "remote Image pane should offer Open in this computer's app"
+    );
+
+    let card = CardId::new();
+    let (mut pdf_pane, identity) = RepositoryRuntime::selection_fixture(card, "report.pdf");
+    pdf_pane.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    drop(pdf_pane.update(RepositoryAction::FileLoaded {
+        identity,
+        result: Ok(LoadedFile {
+            source: "report.pdf".into(),
+            content: FileContent::Pdf {
+                pages: 2,
+                page: rendered_document_page(0, 2).page,
+                copy: None,
+            },
+        }),
+    }));
+    assert!(
+        menu_labels(card, &pdf_pane)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "remote Pdf pane should offer Open in this computer's app"
+    );
+
+    // File menu includes "Open in this computer's app" only for remote panes
+    // with a selected file that are not currently saving, and firing it
+    // closes the toolbar overflow popover.
+    let card = CardId::new();
+    let (_directory, mut runtime, identity) = save_fixture(card, "notes.txt", "hello\n");
+    assert!(
+        !menu_labels(card, &runtime)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "local pane should not list remote system-app menu item"
+    );
+
+    runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    let remote_menu = menu_labels(card, &runtime);
+    assert!(
+        remote_menu
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "{remote_menu:?}"
+    );
+    let rows = super::view::file_menu(card, &runtime, None, true, &std::convert::identity);
+    let emitted = click_button(
+        widget::column::with_children(rows).into(),
+        "Open in this computer's app",
+    );
+    assert!(
+        emitted.iter().any(
+            |action| matches!(action, RepositoryAction::OpenInSystemApp { card: c } if *c == card)
+        ),
+        "{emitted:?}"
+    );
+
+    runtime.toolbar_overflow_open = true;
+    drop(runtime.update(RepositoryAction::OpenInSystemApp { card }));
+    assert!(
+        !runtime.toolbar_overflow_open,
+        "selecting OpenInSystemApp closes the overflow popover"
+    );
+
+    // While saving, the menu item is omitted.
+    let DocumentState::Editable(document) = &mut runtime.document else {
+        unreachable!()
+    };
+    document.active_save = Some(SaveTicket {
+        id: 1,
+        identity,
+        revision: 1,
+        history_revision: u64::MAX,
+        basis: None,
+        snapshot_source: text_editor::Content::<cosmic::Renderer>::with_text("hello\n")
+            .text_snapshot(),
+        snapshot: "hello\n".into(),
+    });
+    assert!(runtime.is_saving());
+    assert!(
+        !menu_labels(card, &runtime)
+            .iter()
+            .any(|label| label == "Open in this computer's app"),
+        "saving pane must not offer Open in this computer's app"
     );
 }

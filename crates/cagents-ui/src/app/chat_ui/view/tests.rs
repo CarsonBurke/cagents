@@ -23206,3 +23206,103 @@ fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
         "Remove default label should align with the caption: {label:?}"
     );
 }
+
+/// A queued message says it waits for the question above it, and a turn that
+/// waits for one cagents can't show says so, with Stop.
+#[test]
+fn antigravity_says_what_a_queued_message_waits_for() {
+    use iced::advanced::{Layout, mouse};
+
+    const ABOVE: &str = "Waiting for your answer above";
+    const UNSHOWN: &str =
+        "Antigravity is waiting for an answer cagents can't show. Stop it, then send your message.";
+    let mut runtime = Runtime::draft(
+        Target {
+            card: CardId::new(),
+            generation: 0,
+        },
+        chat::Session {
+            id: crate::model::TerminalId::new(),
+            launch: chat::Launch {
+                provider: Provider::Antigravity,
+                recipe: crate::model::LaunchRecipe::shell(PathBuf::from("/unused")).unwrap(),
+                session_id: None,
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+        },
+        Snapshot::default(),
+        true,
+        crate::settings::SyntaxTheme::default(),
+    );
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = true;
+    snapshot.waiting = true;
+    snapshot.capabilities.queue = true;
+    snapshot.queued_messages = vec![chat::QueuedMessage::new(
+        "q1".into(),
+        "Check the tests next.".into(),
+    )];
+    snapshot.requests.push(chat::Request {
+        kind: chat::RequestKind::Question,
+        id: "req-1".into(),
+        title: "Choose an option".into(),
+        description: String::new(),
+        fields: vec![],
+        actions: vec![],
+        subject: None,
+    });
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(600.0, 800.0);
+    let shown = |runtime: &Runtime| {
+        let (_, names) = queue_shown(runtime, 900.0);
+        let notice = runtime.unshown_answer_notice(false);
+        let notice = notice.map_or_else(Vec::new, |mut notice| texts(&mut notice, size));
+        (names, notice)
+    };
+    let (queue, notice) = shown(&runtime);
+    assert!(
+        queue.iter().any(|name| name.starts_with(ABOVE)),
+        "{queue:?}"
+    );
+    assert!(notice.is_empty(), "{notice:?}");
+
+    Arc::make_mut(&mut runtime.snapshot).requests.clear();
+    let (queue, notice) = shown(&runtime);
+    assert!(
+        !queue.iter().any(|name| name.starts_with(ABOVE)),
+        "{queue:?}"
+    );
+    assert!(notice.iter().any(|text| text == UNSHOWN), "{notice:?}");
+    let mut notice = runtime.unshown_answer_notice(false).unwrap();
+    let (mut tree, node) = laid_out(&mut notice, &renderer, size);
+    let accessible =
+        notice
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let stop = button_bounds(&accessible, "Stop Antigravity").unwrap();
+    let mut messages = vec![];
+    click(
+        &mut notice,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(stop)),
+        &iced::Rectangle::with_size(size),
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::Interrupt(target))] if *target == runtime.target
+        ),
+        "{messages:?}"
+    );
+    drop(notice);
+
+    Arc::make_mut(&mut runtime.snapshot).waiting = false;
+    assert!(runtime.unshown_answer_notice(false).is_none());
+}

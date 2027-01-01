@@ -904,9 +904,8 @@ fn an_attached_image_closes_back_to_what_a_key_opened_it_from() {
         let keyboard = Some(images::ViewerFocus::Image { ringed: true });
         drop(app.handle_chat_ui(Action::ImageKeyboard(target, keyboard)));
         press("the image", Named::Escape);
-        let pane = images::ViewerHost::Pane(target);
-        assert!(app.image_viewer(pane).is_some());
-        let task = app.handle_chat_ui(Action::CloseImage(pane));
+        assert!(app.image_viewer(target).is_some());
+        let task = app.handle_chat_ui(Action::CloseImage(target));
         assert!(task_focuses(task, &iced::widget::Id::new("the chip")).0);
     });
 }
@@ -917,7 +916,6 @@ fn find_supersedes_a_preview_even_if_the_same_attachment_is_opened_again() {
     chat::attachment_assets::with_test_image(|image| {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
-        let pane = images::ViewerHost::Pane(target);
         let deliver = |app: &mut Cagents, request| {
             let loaded = images::attachment_preview(&image);
             assert!(matches!(loaded, images::Loaded::Ready(_)));
@@ -931,14 +929,14 @@ fn find_supersedes_a_preview_even_if_the_same_attachment_is_opened_again() {
         drop(find);
         deliver(&mut app, initial);
         assert!(app.chat_runtime_mut(target).unwrap().find.is_some());
-        assert!(app.image_viewer(pane).is_none());
+        assert!(app.image_viewer(target).is_none());
 
         let old = request_preview(&mut app, target, 0);
         let current = request_preview(&mut app, target, 0);
         deliver(&mut app, old);
-        assert!(app.image_viewer(pane).is_none());
+        assert!(app.image_viewer(target).is_none());
         deliver(&mut app, current);
-        assert!(app.image_viewer(pane).is_some());
+        assert!(app.image_viewer(target).is_some());
     });
 }
 
@@ -948,7 +946,6 @@ fn an_old_image_preview_cannot_return_after_the_draft_changes() {
     chat::attachment_assets::with_test_image(|image| {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let target = draft_with_images(&mut app, "See ", std::slice::from_ref(&image));
-        let pane = images::ViewerHost::Pane(target);
 
         let reject = |app: &mut Cagents, request| {
             let loaded = images::attachment_preview(&image);
@@ -956,7 +953,7 @@ fn an_old_image_preview_cannot_return_after_the_draft_changes() {
             drop(app.update(Message::ChatUi(Action::AttachmentOpened(
                 target, request, loaded,
             ))));
-            assert!(app.image_viewer(pane).is_none());
+            assert!(app.image_viewer(target).is_none());
         };
 
         let before_removal = request_preview(&mut app, target, 0);
@@ -1036,15 +1033,14 @@ fn a_draft_image_still_loading_stays_closed_once_another_image_opens() {
         // closed before the tile's image has loaded.
         let request = request_preview(&mut app, target, 0);
         drop(app.update(Message::ChatUi(Action::OpenImage(target, "image".into()))));
-        let pane = images::ViewerHost::Pane(target);
-        assert!(app.image_viewer(pane).is_some());
-        drop(app.update(Message::ChatUi(Action::CloseImage(pane))));
+        assert!(app.image_viewer(target).is_some());
+        drop(app.update(Message::ChatUi(Action::CloseImage(target))));
         let loaded = images::attachment_preview(&image);
         assert!(matches!(loaded, images::Loaded::Ready(_)));
         drop(app.update(Message::ChatUi(Action::AttachmentOpened(
             target, request, loaded,
         ))));
-        assert!(app.image_viewer(pane).is_none());
+        assert!(app.image_viewer(target).is_none());
     });
 }
 
@@ -1055,7 +1051,6 @@ fn closing_a_viewer_cancels_the_next_attachment_preview() {
         let second = chat::attachment_assets::test_image("second.png");
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let target = draft_with_images(&mut app, "See ", &[first.clone(), second.clone()]);
-        let pane = images::ViewerHost::Pane(target);
 
         let request = request_preview(&mut app, target, 0);
         drop(app.update(Message::ChatUi(Action::AttachmentOpened(
@@ -1063,15 +1058,15 @@ fn closing_a_viewer_cancels_the_next_attachment_preview() {
             request,
             images::attachment_preview(&first),
         ))));
-        assert!(app.image_viewer(pane).is_some());
+        assert!(app.image_viewer(target).is_some());
         let request = request_preview(&mut app, target, 1);
-        drop(app.update(Message::ChatUi(Action::CloseImage(pane))));
+        drop(app.update(Message::ChatUi(Action::CloseImage(target))));
         drop(app.update(Message::ChatUi(Action::AttachmentOpened(
             target,
             request,
             images::attachment_preview(&second),
         ))));
-        assert!(app.image_viewer(pane).is_none());
+        assert!(app.image_viewer(target).is_none());
     });
 }
 
@@ -1127,9 +1122,8 @@ fn a_tile_opens_in_its_own_pane_beside_another_panes_image() {
             drop(app.update(Message::ChatUi(Action::AttachmentOpened(
                 target, request, loaded,
             ))));
-            assert!(app.image_viewer(images::ViewerHost::Pane(target)).is_some());
+            assert!(app.image_viewer(target).is_some());
         }
-        assert!(app.image_viewer(images::ViewerHost::Dialog).is_none());
         assert!(!app.modal_is_open());
     });
 }

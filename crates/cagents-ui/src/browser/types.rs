@@ -1,3 +1,4 @@
+use super::PageCorners;
 use std::{
     ops::Range,
     path::PathBuf,
@@ -68,7 +69,7 @@ impl Default for PhysicalViewport {
 /// rectangle rather than as visibility so that a partially scrolled-out card is
 /// cropped instead of unmapped, and so the browser keeps laying the page out at
 /// the full widget size while the card is panned.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfacePlacement {
     /// Logical position of the presented region inside the parent surface.
     pub logical_x: i32,
@@ -86,6 +87,8 @@ pub struct SurfacePlacement {
     /// logical pixels of the parent surface: where it would be unscrolled,
     /// less `logical_x`.
     pub scrolled_by: i32,
+    /// Those of the presented region, if its pane rounds any.
+    pub corners: Option<PageCorners>,
 }
 
 impl SurfacePlacement {
@@ -107,6 +110,7 @@ impl SurfacePlacement {
             source_width: buffer.width,
             source_height: buffer.height,
             scrolled_by: 0,
+            corners: None,
         }
     }
 }

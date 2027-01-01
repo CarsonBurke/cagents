@@ -264,7 +264,7 @@ fn relays(
 ) -> bool {
     use crate::{
         automations::prompts::remote,
-        device_trust::{Relay, Sessions},
+        device_trust::{Relay, Sessions, SessionsV2},
     };
     match capability {
         Some(Relay::CAPABILITY) => true,
@@ -276,6 +276,9 @@ fn relays(
         }
         Some(Sessions::CAPABILITY) => {
             matches!(frame.decode_payload(), Ok(Sessions::Watch(_)))
+        }
+        Some(SessionsV2::CAPABILITY) => {
+            matches!(frame.decode_payload(), Ok(SessionsV2(Sessions::Watch(_))))
         }
         _ => false,
     }
@@ -318,6 +321,9 @@ fn dispatch(
         }
         Some(crate::device_trust::Sessions::CAPABILITY) => {
             device::sessions(host, client_id, frame, proof)
+        }
+        Some(crate::device_trust::SessionsV2::CAPABILITY) => {
+            device::sessions_v2(host, client_id, frame, proof)
         }
         Some(UpdateInterruptionImpact::CAPABILITY) => {
             device::update_interruption(host, client_id, frame, proof)

@@ -347,26 +347,23 @@ pub fn docked_primary_layer<'a, Message: 'static>(
         .class(docked_primary(window_rounded))
 }
 
-/// A card that floats on the window beside the content it belongs to, such
-/// as a pane's inspector: COSMIC's Primary layer with the radius and shadow
-/// of an [`elevated`] surface, and no edge, since the fill and the shadow
-/// already set it apart from the window it floats on.
-///
-/// Its content is drawn on the Primary layer, as [`docked_primary_layer`]'s
-/// is, so a hover or a selection inside it is mixed from the card's fill.
-pub fn floating_primary_layer<'a, Message: 'static>(
+/// A bar of the window's own frame: `content` on [`chrome`], and on the
+/// Primary layer so what it holds is mixed from that fill. `corners` picks,
+/// from the window's radius, which of them are the window's.
+pub fn chrome_layer<'a, Message: 'static>(
     content: impl Into<cosmic::Element<'a, Message>>,
+    corners: impl Fn(f32) -> iced::border::Radius + 'static,
 ) -> cosmic::widget::LayerContainer<'a, Message, cosmic::Renderer> {
     cosmic::widget::layer_container(content)
         .layer(cosmic::cosmic_theme::Layer::Primary)
-        .class(cosmic::theme::Container::custom(|theme| {
+        .class(cosmic::theme::Container::custom(move |theme| {
             widget::container::Style {
+                background: Some(iced::Background::Color(chrome(theme))),
                 border: iced::Border {
-                    radius: RADIUS_M.into(),
+                    radius: corners(window_corner_radius(theme)),
                     ..iced::Border::default()
                 },
-                shadow: elevation_shadow(theme),
-                ..cosmic::theme::Container::primary(theme.cosmic(), theme.transparent)
+                ..cosmic::theme::Container::primary(theme.cosmic(), false)
             }
         }))
 }
@@ -412,10 +409,10 @@ pub fn horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
     crate::separator::horizontal()
 }
 
-/// A [`horizontal_rule`] in the window's tone, continuing the window's rule
-/// across a pane on another layer.
-pub fn window_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
-    crate::separator::window_horizontal()
+/// The line between the window's chrome and the panes; see [`chrome_rule`].
+/// It always takes its thickness, so chrome is as tall in every theme.
+pub fn chrome_horizontal_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {
+    crate::separator::chrome_horizontal()
 }
 
 pub fn vertical_rule<'a, Message: 'a>() -> cosmic::Element<'a, Message> {

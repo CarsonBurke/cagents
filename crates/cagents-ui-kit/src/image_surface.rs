@@ -494,11 +494,15 @@ fn draw_checkerboard(
     }
 }
 
-/// Formats a byte count cleanly for compact UI metadata (e.g. `428 KiB`, `1.4 MiB`).
+/// Formats a byte count cleanly for compact UI metadata (e.g. `428 KiB`, `1.4 MiB`,
+/// `2.0 GiB`).
 pub fn format_byte_size(bytes: u64) -> String {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
-    if bytes >= 1024 * 1024 {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    if bytes >= 1024 * 1024 * 1024 {
+        format!("{:.1} GiB", bytes as f64 / GIB)
+    } else if bytes >= 1024 * 1024 {
         format!("{:.1} MiB", bytes as f64 / MIB)
     } else if bytes >= 1024 {
         format!("{:.0} KiB", bytes as f64 / KIB)
