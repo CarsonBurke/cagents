@@ -2323,7 +2323,7 @@ fn a_waiting_message_is_anothers_only_when_all_of_it_is_known_to_be() {
 #[test]
 fn local_times_are_the_ones_the_computers_clock_shows() {
     // Two years of every hour and a half, so each change of the clocks and a
-    // leap day are among them, and times before a zone's first rules.
+    // leap day are among them, and a few times long past.
     let days = (1_790_000_000..1_853_000_000).step_by(5_400);
     for at in days.chain([0, -1, 951_782_400]) {
         let seconds: libc::time_t = at;
