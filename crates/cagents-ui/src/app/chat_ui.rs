@@ -283,7 +283,7 @@ pub(super) use text_copy::copy_saying;
 pub(super) use unanswered::{AfterSignIn, send_again_id};
 mod update_held;
 mod update_recovery;
-mod view;
+pub(in crate::app) mod view;
 pub(in crate::app) use view::{LastRun, ModelCatalogs, resolve_model_label};
 pub(in crate::app) mod waiting_work;
 mod warm;

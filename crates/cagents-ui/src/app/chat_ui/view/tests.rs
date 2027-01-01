@@ -10362,8 +10362,9 @@ fn inspector_chat_fixture(width: f32) -> (Cagents, CardId) {
 
 /// A chat whose open inspector has something in every section: pull requests
 /// with long titles and checks, running and finished subagents, and a
-/// worktree with staged, unstaged, new and conflicted files.
-fn busy_inspector() -> (Cagents, CardId) {
+/// worktree with staged, unstaged, new and conflicted files, beside a plan,
+/// commands left running, a wakeup and a mentioned pull request.
+pub(in crate::app) fn busy_inspector() -> (Cagents, CardId) {
     use crate::work::{
         Checks, ConversationPullRequest, DiffStat, PullRequest, PullRequestState, Relation,
     };
@@ -10391,7 +10392,29 @@ fn busy_inspector() -> (Cagents, CardId) {
         background: true,
         items: Vec::new(),
     };
-    Arc::make_mut(&mut runtime.snapshot).subagents = vec![
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.plan = vec![
+        plan_step("Reproduce the lost retry", chat::PlanState::Done),
+        plan_step(
+            "Hold the queue's order across a restart, in the daemon and the window alike",
+            chat::PlanState::Active,
+        ),
+        plan_step("Run the focused tests", chat::PlanState::Pending),
+    ];
+    snapshot.plan_turn = Some(snapshot.turn_generation);
+    snapshot.left_running =
+        crate::agent::background::Tasks::new([crate::agent::background::Task::new(
+            None,
+            "npm run dev -- --host --port 4000",
+            true,
+        )]);
+    snapshot.schedule.wakeup = Some(chat::Wakeup {
+        at: chat::now_ms().unwrap() + 10 * 60_000,
+        reason: "watching the checks".into(),
+        prompt: String::new(),
+        missed: false,
+    });
+    snapshot.subagents = vec![
         subagent(
             "scout",
             "Check the retry change against main",
@@ -10413,6 +10436,7 @@ fn busy_inspector() -> (Cagents, CardId) {
     ];
     runtime.child_ordinals.observe(&runtime.snapshot.subagents);
 
+    app.settings.show_mentioned_pull_requests = true;
     app.open_pane_inspector_now(card);
     drop(app.rebind_source_control());
     app.sync_pull_request_inspector();
@@ -10474,6 +10498,12 @@ fn busy_inspector() -> (Cagents, CardId) {
                     "Say why a job was dropped",
                     PullRequestState::Merged,
                     Relation::Created,
+                ),
+                row(
+                    3871,
+                    "Count a retry once",
+                    PullRequestState::Closed,
+                    Relation::Mentioned,
                 ),
             ],
         )),
