@@ -966,16 +966,6 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize, usize) {
     (bounded(output), diffs, left_out, unread)
 }
 
-/// The text a content block shows, for the kinds that carry any.
-pub(super) fn block_text(block: &Value) -> Option<&str> {
-    match block["type"].as_str()? {
-        "text" => block["text"].as_str(),
-        "resource" => block["resource"]["text"].as_str(),
-        "resource_link" => block["uri"].as_str(),
-        _ => None,
-    }
-}
-
 /// The address of the image in a content block, unless the transcript can't
 /// hold it.
 pub(super) fn block_image(block: &Value) -> Option<String> {
@@ -1010,6 +1000,16 @@ pub(super) fn images(update: &Value) -> Vec<(String, ItemContent)> {
             )
         })
         .collect()
+}
+
+/// The text a content block shows, for the kinds that carry any.
+pub(super) fn block_text(block: &Value) -> Option<&str> {
+    match block["type"].as_str()? {
+        "text" => block["text"].as_str(),
+        "resource" => block["resource"]["text"].as_str(),
+        "resource_link" => block["uri"].as_str(),
+        _ => None,
+    }
 }
 
 fn diff(block: &Value) -> Option<FileChange> {
