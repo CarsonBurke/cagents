@@ -2004,7 +2004,6 @@ impl SpanBuffer {
             end: self.text.len(),
             link,
             attributes: Attributes {
-                strikethrough: false,
                 code: false,
                 ..attributes
             },
