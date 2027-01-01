@@ -555,10 +555,6 @@ impl WindowGeometry {
                 ..controls
             })
     }
-
-    pub(super) fn content_width(&self, ui_scale: f32) -> f32 {
-        (self.width - self.edge_inset(ui_scale)).max(0.0)
-    }
 }
 
 impl Cagents {
@@ -2326,7 +2322,6 @@ mod exit_state_tests {
         assert!(!geom.fill.any());
         assert!(geom.right_edge_tiled);
         assert_eq!(geom.edge_inset(1.0), 0.0);
-        assert_eq!(geom.content_width(1.0), geom.width);
     }
 
     #[test]

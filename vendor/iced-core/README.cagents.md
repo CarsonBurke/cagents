@@ -307,3 +307,7 @@ word in logical text order (mapping to `cosmic_text::Motion::PreviousWord` /
 `NextWord`), unlike `WordLeft` / `WordRight` which mirror visually on RTL lines.
 Word deletion chords use these so Ctrl+Backspace / Option+Backspace always delete
 backward in logical text order.
+
+`mouse::Interaction::Scroller` is new: the pointer is over the scroller of a
+scrollbar, or drags it. `iced_winit`'s resize border leaves such a press to the
+application; see its `README.cagents.md`. Remove it with that change.

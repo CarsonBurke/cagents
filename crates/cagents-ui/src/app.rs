@@ -2072,7 +2072,7 @@ impl Application for Cagents {
             sidebar::effective_width(app.projects_sidebar_mode(), app.settings.sidebar_width);
         let _ = app
             .workspace
-            .resize_viewport((app.content_width() - sidebar_width).max(0.0));
+            .resize_viewport((app.window_geometry.width - sidebar_width).max(0.0));
         // The disposable window exercises normal construction and rendering.
         // Login-shell discovery, providers and workspace attachments start
         // only in the real workspace.
@@ -2508,7 +2508,6 @@ impl Application for Cagents {
         let workspace: Element<'_, Message> = widget::container(workspace)
             .class(cosmic::theme::Container::custom(move |theme| {
                 widget::container::Style {
-                    // A pane alone reaches the window's edge, past the inset.
                     background: strip_shown.then(|| {
                         iced::Background::Color(if tiling.is_some() {
                             design::chrome(theme)
