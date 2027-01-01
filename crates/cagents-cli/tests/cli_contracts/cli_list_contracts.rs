@@ -1757,7 +1757,7 @@ fn session_listings_report_compact_rows_and_selected_fields() {
 /// tell of any and for one that says there are none.
 #[test]
 fn session_listings_without_linked_devices_name_no_device() {
-    // One listing, one project: `--all` differs only in what it asks for.
+    // One listing, one project: `--all` differs only in its scope.
     for extra in [&[][..], &["--all"]] {
         // Without `--all` the daemon says it widened to every project.
         let scope = if extra.is_empty() {
@@ -1779,17 +1779,17 @@ fn session_listings_without_linked_devices_name_no_device() {
             .join("\n"),
             "{extra:?}"
         );
-        // Only `--all` asks which sessions run elsewhere.
-        let asks = !extra.is_empty();
+        // Both ask what runs elsewhere: `--all` to list it, a plain `ls` to
+        // say how much.
         assert_eq!(
             output_with_no_device_linked(false, extra),
-            (human, asks),
+            (human, true),
             "{extra:?}"
         );
         let json = output_with(Listing::Sessions, true, true, extra);
         assert_eq!(
             output_with_no_device_linked(true, extra),
-            (json.clone(), asks),
+            (json.clone(), true),
             "{extra:?}"
         );
         assert_eq!(
