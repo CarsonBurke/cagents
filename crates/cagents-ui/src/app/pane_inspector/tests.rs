@@ -3167,10 +3167,9 @@ fn terminal_and_fileless_repository_keep_floating_toggle_without_resting_clearan
     assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
 }
 
-/// Where the pane's view lays out the text `wanted`, if it shows it.
+/// Where `element` lays out the text `wanted`, if it shows it.
 fn shown_text(
-    app: &Cagents,
-    card: CardId,
+    mut element: Element<'_, Message>,
     size: iced::Size,
     wanted: &str,
 ) -> Option<iced::Rectangle> {
@@ -3190,7 +3189,6 @@ fn shown_text(
     }
 
     let renderer = super::super::tests::headless_renderer();
-    let mut element = app.card_view(card, true, false);
     let mut tree = Tree::new(&element);
     let node = element.as_widget_mut().layout(
         &mut tree,
@@ -3237,7 +3235,18 @@ fn an_empty_editor_says_so_beside_the_inspector_that_covers_it() {
         app.sync_pane_inspectors();
         drop(app.set_pane_inspector_open(card, false));
         app.settle_pane_inspectors();
-        let text = |app: &Cagents| shown_text(app, card, size, "No file selected");
+        let text = |app: &Cagents| {
+            // An inspector over the pane keeps operations from all beneath
+            // it, so what it lies over is laid out by itself.
+            let over = app.pane_inspector_layout(card) == Some(InspectorLayout::Overlay);
+            let element = match app.cards.get(&card) {
+                Some(CardRuntime::Repository(runtime)) if over => {
+                    app.repository_body(card, runtime)
+                }
+                _ => app.card_view(card, true, false),
+            };
+            shown_text(element, size, "No file selected")
+        };
         let middle = text(&app).expect("the pane is empty").center_x();
         assert!((middle - width / 2.0).abs() <= 1.0, "{width}: {middle}");
 
