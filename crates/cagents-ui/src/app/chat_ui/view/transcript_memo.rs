@@ -983,13 +983,28 @@ impl Runtime {
         // rather than pinning a persistent copy icon inside the answer's footer.
         let closing_caption = if unknown_outcome.is_none() {
             closing_caption_raw.map(|(caption, full, again)| {
-                let copy_hash = self.closing_answer().map(|id| {
+                // The row's Copy names the answer and its source exactly.
+                let copy_hash = self.closing_answer().and_then(|id| {
+                    let item = self
+                        .snapshot
+                        .items
+                        .iter()
+                        .rev()
+                        .find(|item| item.id == id)?;
+                    let source = self.message_copy_source(item);
                     let mut hasher = crate::fingerprint::hasher();
-                    id.hash(&mut hasher);
+                    (
+                        id,
+                        self.row_owners.identity(item),
+                        source.map(|source| {
+                            (source.cache, source.token, source.revision, source.bytes)
+                        }),
+                    )
+                        .hash(&mut hasher);
                     if let Some(feedback) = &self.copy_feedback {
                         (&feedback.key, feedback.refusal.as_deref()).hash(&mut hasher);
                     }
-                    hasher.finish()
+                    Some(hasher.finish())
                 });
                 (self.closing_outcome(), caption, full, again, copy_hash)
             })
@@ -1187,12 +1202,14 @@ impl Runtime {
                 } else {
                     label
                 };
+                let mut hasher = crate::fingerprint::hasher();
+                // The row's accessible name, where it shows other words.
+                effective_label.hash(&mut hasher);
                 let (shown_glyph, shown_label) =
                     self.closing_line(glyph, effective_label, has_failure, None)?;
                 let shown_label = self
                     .closing_tasks(shown_label, tasks.clone(), !has_failure)
                     .words;
-                let mut hasher = crate::fingerprint::hasher();
                 tasks.hash(&mut hasher);
                 self.snapshot.left_running.more.hash(&mut hasher);
                 helpers.hash(&mut hasher);
@@ -4143,10 +4160,31 @@ mod tests {
             ),
             "settled transcript should end with ClosingCaption"
         );
+
+        // Its Copy names the answer, so an answer rewritten under the same
+        // words of the caption draws the row again.
+        let mut rewritten = chat::Snapshot::clone(&handle.snapshot());
+        *rewritten.items.last_mut().unwrap() = Arc::new(text_item(
+            "a-3",
+            chat::Role::Assistant,
+            "Another answer.",
+            42_000,
+        ));
+        rewritten.generation += 1;
+        handle.publish_delta_snapshot_for_test(rewritten);
+        runtime.refresh();
+        let _ = super::super::tests::view_with(&runtime, &shortcuts, 720.0);
+        let built_rewritten = runtime.main_transcript_descriptors(
+            720.0,
+            settings,
+            true,
+            Unloaded::default(),
+            false,
+            None,
+        );
         assert_ne!(
             built_idle.descriptors.last().unwrap().revision,
-            0,
-            "ClosingCaption must carry a content-derived non-zero revision"
+            built_rewritten.descriptors.last().unwrap().revision,
         );
     }
 }

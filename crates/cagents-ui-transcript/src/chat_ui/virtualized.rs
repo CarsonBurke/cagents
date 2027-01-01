@@ -722,6 +722,28 @@ pub fn lines<'a, Message: 'static>(
     })
 }
 
+/// What a column no viewport has reached yet takes its own to be: its part of
+/// the enclosing column's, or else the end of the transcript.
+fn unobserved_viewport(axis: Axis) -> Viewport {
+    match (axis, ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)) {
+        (Axis::Vertical, Some((top, height))) => Viewport {
+            top,
+            height,
+            bottom: false,
+        },
+        (Axis::Vertical, None) => Viewport {
+            top: 0.0,
+            height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
+            bottom: true,
+        },
+        (Axis::Horizontal, _) => Viewport {
+            top: 0.0,
+            height: 800.0,
+            bottom: false,
+        },
+    }
+}
+
 #[derive(Clone)]
 struct Lines {
     ranges: LineRanges,
@@ -1646,31 +1668,10 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             let mut element_scratch: HashMap<u64, Element<'static, Message>> = HashMap::new();
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state.observed.or(self.window.get()).unwrap_or_else(|| {
-                    if self.axis == Axis::Vertical {
-                        if let Some((parent_top, parent_height)) =
-                            ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)
-                        {
-                            Viewport {
-                                top: parent_top,
-                                height: parent_height,
-                                bottom: false,
-                            }
-                        } else {
-                            Viewport {
-                                top: 0.0,
-                                height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
-                                bottom: true,
-                            }
-                        }
-                    } else {
-                        Viewport {
-                            top: 0.0,
-                            height: 800.0,
-                            bottom: false,
-                        }
-                    }
-                });
+                let viewport = state
+                    .observed
+                    .or(self.window.get())
+                    .unwrap_or_else(|| unobserved_viewport(self.axis));
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
@@ -1906,31 +1907,10 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         } else {
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state.observed.or(self.window.get()).unwrap_or_else(|| {
-                    if self.axis == Axis::Vertical {
-                        if let Some((parent_top, parent_height)) =
-                            ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)
-                        {
-                            Viewport {
-                                top: parent_top,
-                                height: parent_height,
-                                bottom: false,
-                            }
-                        } else {
-                            Viewport {
-                                top: 0.0,
-                                height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
-                                bottom: true,
-                            }
-                        }
-                    } else {
-                        Viewport {
-                            top: 0.0,
-                            height: 800.0,
-                            bottom: false,
-                        }
-                    }
-                });
+                let viewport = state
+                    .observed
+                    .or(self.window.get())
+                    .unwrap_or_else(|| unobserved_viewport(self.axis));
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
@@ -2689,15 +2669,26 @@ pub fn anchor_points(
 pub struct UpdateViewport {
     translation: Vector,
     clip: Option<Rectangle>,
-    pending: Option<(Rectangle, Vector)>,
+    pending: Option<(Rectangle, Vector, (bool, bool))>,
     pub changed: bool,
-    pub has_horizontal: bool,
+    /// The outermost scrollable's size and how far its content was moved.
+    pub outer: Option<(Size, Vector)>,
+    /// The axes along which a scrollable inside the outermost one, around
+    /// what is visited now, can move.
+    within: (bool, bool),
+    /// Whether a column lies in an inner scrollable that can move its rows
+    /// while the outermost one stands still.
+    pub moves_within: bool,
 }
 impl Operation for UpdateViewport {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
         let previous = self.translation;
         let clip = self.clip;
-        if let Some((bounds, translation)) = self.pending.take() {
+        let within = self.within;
+        if let Some((bounds, translation, moves)) = self.pending.take() {
+            if clip.is_some() {
+                self.within = (within.0 || moves.0, within.1 || moves.1);
+            }
             let bounds = Rectangle {
                 x: bounds.x - self.translation.x,
                 y: bounds.y - self.translation.y,
@@ -2714,16 +2705,21 @@ impl Operation for UpdateViewport {
         visit(self);
         self.translation = previous;
         self.clip = clip;
+        self.within = within;
     }
     fn scrollable(
         &mut self,
         _: Option<&Id>,
         bounds: Rectangle,
-        _: Rectangle,
+        content: Rectangle,
         translation: Vector,
         _: &mut dyn operation::Scrollable,
     ) {
-        self.pending = Some((bounds, translation));
+        if self.clip.is_none() && self.outer.is_none() {
+            self.outer = Some((bounds.size(), translation));
+        }
+        let moves = (content.width > bounds.width, content.height > bounds.height);
+        self.pending = Some((bounds, translation, moves));
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
         if let Some(skip) = state.downcast_mut::<SkipsFocusable>() {
@@ -2735,9 +2731,10 @@ impl Operation for UpdateViewport {
             return;
         }
         if let (Some(state), Some(viewport)) = (state.downcast_mut::<State>(), self.clip) {
-            if state.axis == Axis::Horizontal {
-                self.has_horizontal = true;
-            }
+            self.moves_within |= match state.axis {
+                Axis::Vertical => self.within.1,
+                Axis::Horizontal => self.within.0,
+            };
             let (top, height) = match state.axis {
                 Axis::Vertical => (
                     (viewport.y + self.translation.y - bounds.y).max(0.0),

@@ -1267,16 +1267,11 @@ fn build_text(
     flow: Option<flow_layout::Handle>,
     display_room: Option<std::rc::Rc<std::cell::Cell<f32>>>,
 ) -> Element<'static, Message> {
-    let plain: Arc<str> = if spans.len() == 1 {
-        Arc::from(spans[0].text.as_ref())
-    } else {
-        let total: usize = spans.iter().map(|span| span.text.len()).sum();
-        let mut text = String::with_capacity(total);
-        for span in spans.iter() {
-            text.push_str(span.text.as_ref());
-        }
-        Arc::from(text)
-    };
+    let plain: Arc<str> = spans
+        .iter()
+        .map(|span| span.text.as_ref())
+        .collect::<String>()
+        .into();
     let highlights = if find.is_some() {
         super::find_navigation::inline_highlights(target, &plain)
     } else {

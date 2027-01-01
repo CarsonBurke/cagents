@@ -116,8 +116,18 @@ struct ReaderState {
     says_loading: bool,
     a11y_id: Id,
     ticks: std::cell::RefCell<ticks::Drawn>,
-    has_horizontal: bool,
-    last_viewport_size: Option<Size>,
+    /// The viewport the mounted rows were last chosen for, while they still
+    /// cover it: its size, and how far the transcript was moved in it.
+    covered: Option<(Size, Vector)>,
+    /// Whether a row holds a virtualized column that scrolls by itself.
+    moves_within: bool,
+}
+
+impl ReaderState {
+    fn saw(&mut self, viewport: &virtualized::UpdateViewport) {
+        self.covered = viewport.outer.filter(|_| !viewport.changed);
+        self.moves_within = viewport.moves_within;
+    }
 }
 
 /// How long a conversation being prepared stays blank before it says so. It
@@ -2823,9 +2833,10 @@ impl Operation for ReadTop {
 ///
 /// `.0` is the current logical top, `.1` is the active wheel-animation target
 /// top (equal to `.0` when idle), and `.2` is whether a wheel animation is
-/// currently active.
+/// currently active. `.3` is the viewport's size and how far its content was
+/// moved, as [`virtualized::UpdateViewport::outer`] has them.
 #[derive(Default)]
-struct ReadAnchorTop(Option<f32>, Option<f32>, bool);
+struct ReadAnchorTop(Option<f32>, Option<f32>, bool, Option<(Size, Vector)>);
 
 impl Operation for ReadAnchorTop {
     fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
@@ -2850,6 +2861,7 @@ impl Operation for ReadAnchorTop {
                 .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
         );
         self.2 = state.is_wheel_animating();
+        self.3 = Some((bounds.size(), translation));
     }
 }
 
@@ -3008,8 +3020,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             says_loading: false,
             a11y_id: Id::unique(),
             ticks: Default::default(),
-            has_horizontal: false,
-            last_viewport_size: None,
+            covered: None,
+            moves_within: false,
         })
     }
 
@@ -3058,6 +3070,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
             state.steady = None;
+            state.covered = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
             // exact selected source is prepared; never retain its old widgets
@@ -3290,8 +3303,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut viewport,
                 );
-                state.has_horizontal = viewport.has_horizontal;
-                state.last_viewport_size = Some(node.size());
+                state.saw(&viewport);
                 if !viewport.changed {
                     break;
                 }
@@ -3372,8 +3384,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 renderer,
                 &mut virtual_viewport,
             );
-            state.has_horizontal = virtual_viewport.has_horizontal;
-            state.last_viewport_size = Some(node.size());
+            state.saw(&virtual_viewport);
             drop(viewport_part);
             if !virtual_viewport.changed {
                 if estimated {
@@ -3696,32 +3707,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             );
         }
         if !(revealing && self.restoration_pending) {
-            let (has_horizontal, last_viewport_size) = {
-                let state = tree.state.downcast_ref::<ReaderState>();
-                (state.has_horizontal, state.last_viewport_size)
-            };
-            let outer_moved = self.target.is_none()
-                || revealing
-                || before.0 != after.0
-                || before.2
-                || after.2
-                || last_viewport_size != Some(layout.bounds().size());
-            let inner_could_scroll = has_horizontal
-                && matches!(
-                    event,
-                    Event::Mouse(
-                        mouse::Event::WheelScrolled { .. }
-                            | mouse::Event::CursorMoved { .. }
-                            | mouse::Event::ButtonPressed(_)
-                            | mouse::Event::ButtonReleased(_)
-                    ) | Event::Touch(_)
-                        | Event::Keyboard(_)
-                        | Event::Window(
-                            iced::window::Event::RedrawRequested(_)
-                                | iced::window::Event::Resized(_)
-                        )
-                );
-            if outer_moved || inner_could_scroll {
+            let state = tree.state.downcast_ref::<ReaderState>();
+            // Rows are chosen anew only once something moved them in the
+            // viewport; most events, such as a passing pointer, don't.
+            if after.3.is_none() || state.covered != after.3 || state.moves_within {
                 let mut virtual_viewport = virtualized::UpdateViewport::default();
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
@@ -3729,9 +3718,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut virtual_viewport,
                 );
-                let state = tree.state.downcast_mut::<ReaderState>();
-                state.has_horizontal = virtual_viewport.has_horizontal;
-                state.last_viewport_size = Some(layout.bounds().size());
+                tree.state
+                    .downcast_mut::<ReaderState>()
+                    .saw(&virtual_viewport);
                 if virtual_viewport.changed {
                     shell.invalidate_layout();
                 }
