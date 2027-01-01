@@ -841,6 +841,11 @@ pub enum Message {
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),
+    PullRequestBranchRefsLoaded {
+        generation: u64,
+        refs: Option<Box<crate::repository::WorktreeRefs>>,
+    },
+    PickPullRequestBranch(PullRequestBranchField, String),
     PullRequestTitleChanged(String),
     PullRequestBodyChanged(iced::widget::text_editor::Action),
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),

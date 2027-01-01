@@ -67,7 +67,6 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<(), String> {
 /// the older daemon doesn't know is forgotten, so it is offered again after
 /// an upgrade.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
-    let key = builtin::MERGED_WORKTREES;
     let merged = |column: &str, path: &str| {
         format!(
             "json_valid({column}) AND json_type({column}, '{path}.pull_request_merged') = 'object'"
@@ -94,24 +93,24 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
              WHERE {};
          UPDATE automations SET summary = json_remove(summary, '$.event')
              WHERE json_valid(summary)
-               AND json_type(summary, '$.event.pull_request_merged') IS NOT NULL;
-         UPDATE automations SET builtin = NULL WHERE builtin = '{key}';
-         UPDATE automations SET summary = json_remove(summary, '$.builtin')
-             WHERE json_valid(summary) AND json_extract(summary, '$.builtin.key') = '{key}';
-         DELETE FROM automation_builtins_added WHERE key = '{key}';",
+               AND json_type(summary, '$.event.pull_request_merged') IS NOT NULL;",
         merged("record", "$.definition"),
     );
     for (table, column, path) in super::automations::DEFINITIONS {
         batch.push_str(&format!(
             "UPDATE {table} SET {column} = json_remove(json_set({column}, '{path}.schedule',
                  json('{never}')), '{path}.pull_request_merged')
-                 WHERE {};
-             UPDATE {table} SET {column} = json_remove({column}, '{path}.builtin')
-                 WHERE json_valid({column})
-                   AND json_extract({column}, '{path}.builtin.key') = '{key}';",
+                 WHERE {};",
             merged(column, path),
             never = super::automations::NEVER,
         ));
+    }
+    // A release that adds the check again leaves one to look for.
+    for key in [
+        builtin::MERGED_WORKTREES,
+        &builtin::retirement(builtin::MERGED_WORKTREES),
+    ] {
+        batch.push_str(&super::automations::forget_builtin(key));
     }
     tx.execute_batch(&batch).map_err(|error| error.to_string())
 }

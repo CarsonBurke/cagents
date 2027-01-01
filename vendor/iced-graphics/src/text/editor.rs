@@ -298,7 +298,11 @@ impl editor::Editor for Editor {
     }
 
     fn copy(&self) -> Option<String> {
-        self.internal().editor.copy_selection()
+        // cagents: a word or line selection on an empty line holds nothing.
+        self.internal()
+            .editor
+            .copy_selection()
+            .filter(|text| !text.is_empty())
     }
 
     fn selection(&self) -> editor::Selection {

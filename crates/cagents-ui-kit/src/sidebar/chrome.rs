@@ -452,6 +452,9 @@ pub(super) struct FilteredProject<'a> {
     pub(super) drawn_followed_card: Option<CardId>,
     /// Where the project's name gives way when it does not fit.
     pub(super) name_edge: crate::ui_controls::FadeEdge,
+    /// Whether the list has another project to move this one past, in an
+    /// order that is the projects' own.
+    pub(super) movable: bool,
 }
 
 /// Stable O(N) partition placing non-grouped members before grouped ones.
@@ -903,6 +906,7 @@ pub(super) fn filtered_projects<'a>(
                             nav,
                             drawn_followed_card,
                             name_edge: Default::default(),
+                            movable: false,
                         },
                     ));
             }
@@ -1023,6 +1027,7 @@ pub(super) fn filtered_projects<'a>(
                     nav,
                     drawn_followed_card,
                     name_edge: Default::default(),
+                    movable: false,
                 },
             ))
         })

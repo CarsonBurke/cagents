@@ -629,6 +629,8 @@ fn open(question: Question) -> Opened {
             key,
             stash: crate::repository::Stash {
                 oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+                parent: None,
+                untracked: None,
                 branch: None,
                 message: "notes.md".into(),
                 unix_seconds: 0,
