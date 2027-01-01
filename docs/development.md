@@ -4626,7 +4626,10 @@ scripts/rehearse-update --root $root cleanup
 ```
 
 `--help` lists the commands. `stop` ends everything and keeps the files; `cleanup`
-removes them too, so copy what you need first.
+removes them too, so copy what you need first. Both, `desktop stop` and `status` name
+each installed program that crashed since `init`, a window too, in a line that begins
+with `crashed:`. They ask `coredumpctl`, and say nothing on a host without it.
+`scripts/prove-update` passes on what `desktop stop` names, and fails nothing for it.
 
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and

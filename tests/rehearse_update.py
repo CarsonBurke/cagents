@@ -464,6 +464,38 @@ else:sys.exit(2)
         self.assertEqual((self.root / "logs/upgrade-argv").read_text(), "daemon upgrade --version 2.0.0 --yes\n")
         self.assertFalse((prefix / "versions/2.0.0").exists(), "the harness installs nothing itself")
 
+    @unittest.skipIf(sys.platform == "darwin", "a Mac records no core dumps with systemd")
+    def test_a_program_that_crashed_is_named(self):
+        self.assertEqual(self.call("init").returncode, 0)
+        began = int((self.root / "began").stat().st_mtime)
+        self.assertEqual(self.call("init").returncode, 0)
+        self.assertEqual(int((self.root / "began").stat().st_mtime), began, "a second init forgets no crash")
+        tools = self.root / "tools"
+        tools.mkdir()
+        installed = f"{self.root}/home/.local/share/cagents-install/versions/0.2.26/bin/cagents-ui"
+        dumps = [{"time": 1798828528000000, "pid": 41, "sig": 11, "corefile": "present", "exe": installed},
+                 {"time": 1798828529000000, "pid": 42, "sig": 6, "exe": installed + " (deleted)"},
+                 {"time": 1798828530000000, "pid": 43, "sig": 11, "exe": f"{self.root}2" + installed},
+                 {"time": 1798828531000000, "pid": 44, "sig": 11, "exe": None}]
+        env = {**os.environ, "PATH": f"{tools}:{os.environ['PATH']}", "TZ": "UTC"}
+        for name, body in (("systemctl", "exit 0"),
+                           ("coredumpctl", f"printf '%s\\n' \"$*\" >{tools}/asked; cat {tools}/dumps")):
+            (tools / name).write_text(f"#!/bin/sh\n{body}\n")
+            (tools / name).chmod(0o755)
+        for command in (("status",), ("desktop", "stop")):
+            with self.subTest(command=command):
+                (tools / "dumps").write_text(json.dumps(dumps))
+                result = self.call(*command, env=env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([line for line in result.stdout.splitlines() if "crash" in line], [
+                    "crashed: cagents-ui of 0.2.26 ended with SIGSEGV at 18:35:28; see `coredumpctl info 41`",
+                    "crashed: cagents-ui of 0.2.26 ended with SIGABRT at 18:35:29; see `coredumpctl info 42`"])
+                self.assertIn(f"--since @{began} ", (tools / "asked").read_text())
+                (tools / "dumps").write_text("No coredumps found.\n")
+                result = self.call(*command, env=env)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertNotIn("crashed", result.stdout)
+
     def test_desktop_waiting_for_lock_exits_on_stop_without_starting_compositor(self):
         self.assertEqual(self.call("init").returncode, 0)
         desktop = self.root / "desktop"
