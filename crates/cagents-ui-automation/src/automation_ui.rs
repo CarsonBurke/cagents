@@ -5543,7 +5543,7 @@ impl State {
                         Some(diagnostic) if firing.waits_for().is_some() => {
                             format!("Run requested. {diagnostic}")
                         }
-                        _ => format!("Run requested: {}", firing.state_label()),
+                        _ => format!("Run requested: {}", cagents_ui_kit::bot::run_label(&firing)),
                     });
                     if let Some(current) = self
                         .history

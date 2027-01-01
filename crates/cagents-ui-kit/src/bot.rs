@@ -2,9 +2,13 @@
 //! what it says at its end, what it offers to do, and what finds it.
 
 use crate::{
-    automations::{AWAITING_SIGN_IN, FiringState, LifecycleCause, Summary, When},
+    automations::{
+        AWAITING_RETRY, AWAITING_SIGN_IN, AWAITING_USAGE, Firing, FiringState, LifecycleCause,
+        Summary, When,
+    },
     interaction,
     moment::Calendar,
+    sidebar::{AttentionState, AttentionSummary},
     ui_controls::{Icon, field},
 };
 use cosmic::{Element, widget};
@@ -185,31 +189,17 @@ impl Offers {
     }
 }
 
-/// What a row says at its end, where it isn't cut off. A bot that is on and
-/// needs nobody is the rule and says nothing.
+/// What holds a bot up for the person, which its row ends in. One that is on
+/// and needs nobody is the rule and has none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum End {
-    /// Its run asks something and waits for the answer, which one started by
-    /// hand does under a paused bot as well.
-    WaitsForInput,
-    /// Its last run failed.
-    Failed,
-    /// It goes on by itself once there is usage, a free slot, its model or a
-    /// connection.
-    WaitsItsTurn,
+    /// A chat of its waits for the person, marked and told as in the chat's own
+    /// row. One started by hand does under a paused bot as well.
+    Asks(AttentionState),
     /// cagents turned it off, and says why.
     Paused,
     /// It is off because nobody turned it on, or a person turned it off.
     Off,
-}
-
-/// How `row` reads while it is off.
-fn off(row: &Summary) -> End {
-    if row.paused_because.is_some() {
-        End::Paused
-    } else {
-        End::Off
-    }
 }
 
 impl End {
@@ -218,23 +208,131 @@ impl End {
         match self {
             Self::Paused => Some("Paused"),
             Self::Off => Some("Off"),
-            _ => None,
+            Self::Asks(_) => None,
+        }
+    }
+}
+
+/// How `row` reads while it is off.
+fn off(row: &Summary) -> Option<End> {
+    if row.enabled {
+        None
+    } else if row.paused_because.is_some() {
+        Some(End::Paused)
+    } else {
+        Some(End::Off)
+    }
+}
+
+/// What a bot does while it asks nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doing {
+    /// A run of it is under way, or a chat of its is at work.
+    Working,
+    /// Its chat does nothing itself while what it left running goes on.
+    Background,
+    /// It goes on by itself once there is usage.
+    AwaitingUsage,
+    /// Its run goes on by itself once there is a free slot, its model or a
+    /// connection, or its chat is done with other work.
+    Held,
+}
+
+impl Doing {
+    /// The state of a chat that does the same, which it is marked and told as.
+    pub fn state(self) -> Option<AttentionState> {
+        match self {
+            Self::Working => Some(AttentionState::Working),
+            Self::Background => Some(AttentionState::Background),
+            Self::AwaitingUsage => Some(AttentionState::UsageWait),
+            Self::Held => None,
+        }
+    }
+}
+
+/// How a bot stands, by its newest run and the chats in its place together.
+/// Each mark and word for it comes from here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Standing {
+    pub end: Option<End>,
+    pub doing: Option<Doing>,
+    /// What its chats left running, where that is known.
+    running: Option<String>,
+}
+
+impl Standing {
+    /// How `row` stands while the chats in its place have `chats` to say and
+    /// left `running` what that names.
+    ///
+    /// A chat may ask something, or leave something running, after the run that
+    /// began it ended. What goes on comes before a run that waits for it.
+    pub fn of(row: &Summary, chats: AttentionSummary, running: Option<String>) -> Self {
+        let waits = row.waiting.as_deref();
+        let asks = if chats.waits_on_user() {
+            chats.state()
+        } else {
+            (waits.is_none() && row.last_state == Some(FiringState::Waiting))
+                .then_some(AttentionState::Waiting)
+        };
+        let doing = if asks.is_some() {
+            None
+        } else if chats.working != 0 || row.active_firing.is_some() && waits.is_none() {
+            Some(Doing::Working)
+        } else if chats.background != 0 {
+            Some(Doing::Background)
+        } else if waits == Some(AWAITING_USAGE) || waits.is_none() && chats.usage_wait != 0 {
+            Some(Doing::AwaitingUsage)
+        } else {
+            // What only the person can give is its warning.
+            (waits.is_some() && waits_for_person(row).is_none()).then_some(Doing::Held)
+        };
+        Self {
+            end: asks.map(End::Asks).or_else(|| off(row)),
+            doing,
+            running,
         }
     }
 
-    pub fn of(row: &Summary) -> Option<Self> {
-        // One held back before it started says what for in its row's tip.
-        let last = row.last_state.filter(|_| row.waiting.is_none());
-        match last {
-            Some(FiringState::Waiting) => Some(Self::WaitsForInput),
-            _ if !row.enabled => Some(off(row)),
-            _ if row.waiting.is_some() && waits_for_person(row).is_none() => {
-                Some(Self::WaitsItsTurn)
-            }
-            Some(FiringState::Failed) => Some(Self::Failed),
-            _ => None,
+    /// What says how `row` stands, in the order it matters: what it asks or
+    /// does, what it left running, and the run that waits meanwhile.
+    fn words(&self, row: &Summary) -> Vec<String> {
+        let state = match self.end {
+            Some(End::Asks(state)) => Some(state),
+            _ => self.doing.and_then(Doing::state),
+        };
+        let Some(state) = state else {
+            return last_label(row).map(str::to_owned).into_iter().collect();
+        };
+        let label = state.look().label.to_owned();
+        let goes_on = matches!(state, AttentionState::Working | AttentionState::Background);
+        let mut words = match self.running.clone().filter(|_| goes_on) {
+            // It names what the label only says there is.
+            Some(running) if state == AttentionState::Background => vec![running],
+            running => std::iter::once(label).chain(running).collect(),
+        };
+        if state != AttentionState::UsageWait {
+            words.extend(run_due(row));
         }
+        words
     }
+}
+
+/// What a run of `row` waits for while its chat is at something else. A wait
+/// for the person is told as the bot's warning.
+fn run_due(row: &Summary) -> Option<String> {
+    let waits = row
+        .waiting
+        .as_deref()
+        .filter(|_| waits_for_person(row).is_none())?;
+    Some(if waits != AWAITING_RETRY {
+        let mut rest = waits.chars();
+        let first = rest.next()?;
+        format!("Another run is {}{}", first.to_lowercase(), rest.as_str())
+    } else if row.reuse_agent.is_some() {
+        "Another run starts after that".to_owned()
+    } else {
+        "Another run hasn't started yet".to_owned()
+    })
 }
 
 /// What `row` waits for that only the person can give. The rest it waits for
@@ -249,9 +347,25 @@ pub fn waits_for_person(row: &Summary) -> Option<&str> {
 pub fn last_label(row: &Summary) -> Option<&str> {
     match (&row.waiting, row.last_state) {
         (Some(waiting), _) => Some(waiting),
-        (None, Some(state)) => Some(state.label()),
+        (None, Some(state)) => Some(state_label(state)),
         (None, None) => None,
     }
+}
+
+/// How a run in `state` reads. One that waits for the person reads as its chat
+/// does.
+pub fn state_label(state: FiringState) -> &'static str {
+    match state {
+        FiringState::Waiting => AttentionState::Waiting.look().label,
+        state => state.label(),
+    }
+}
+
+/// How `firing` reads: one that waits says what for.
+pub fn run_label(firing: &Firing) -> &'static str {
+    firing
+        .waits_for()
+        .unwrap_or_else(|| state_label(firing.state))
 }
 
 /// Which project a bot belongs to. One that only events in every project start
@@ -268,19 +382,20 @@ pub fn place(row: &Summary) -> Cow<'_, str> {
 }
 
 /// What tells `row` apart from another of its name, and how it stands: where,
-/// whether it is paused, how its last run went, and when it runs next or what
-/// starts it. Of several triggers it names the first and counts the rest,
+/// whether it is paused, what it does or how its last run went, and when it
+/// runs next or what starts it. Of several triggers it names the first and counts the rest,
 /// which [`trigger_words`] has for a search.
-pub fn facts(row: &Summary, calendar: &Calendar) -> String {
+pub fn facts(row: &Summary, standing: &Standing, calendar: &Calendar) -> String {
     let started_by_hand = !row.enabled && row.waiting.is_some();
     let others = row.trigger_count.saturating_sub(1);
-    [
+    let stands = [
         Some(place(row).into_owned()),
-        (!row.enabled)
-            .then(|| off(row).off_label())
-            .flatten()
-            .map(str::to_owned),
-        last_label(row).map(str::to_owned),
+        off(row).and_then(End::off_label).map(str::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(standing.words(row));
+    let starts = [
         // An event says what starts it; a schedule, when. Pausing ends the run
         // that waits then, so one waiting under a paused bot was started by
         // hand since, and goes on.
@@ -299,11 +414,11 @@ pub fn facts(row: &Summary, calendar: &Calendar) -> String {
             1 => Some("+1 trigger".to_owned()),
             _ => Some(format!("+{others} triggers")),
         },
-    ]
-    .into_iter()
-    .flatten()
-    .collect::<Vec<_>>()
-    .join(" · ")
+    ];
+    stands
+        .chain(starts.into_iter().flatten())
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// What a search finds `row` by of each of its triggers.
@@ -326,13 +441,17 @@ pub fn trigger_words(row: &Summary) -> String {
         .join(" · ")
 }
 
-/// The states a search finds `row` by.
-pub fn states(row: &Summary) -> Vec<String> {
+/// The states a search finds `row` by, which has what its `facts` say as well.
+pub fn states(row: &Summary, standing: &Standing) -> Vec<String> {
+    let asks = matches!(standing.end, Some(End::Asks(_)));
     [
         // Either word finds it.
         (!row.enabled).then_some("Paused"),
         (!row.enabled).then_some("Off"),
-        row.waiting.is_some().then_some("Waiting"),
+        (asks || row.waiting.is_some()).then_some("Waiting"),
+        // However its chat names what it waits for.
+        asks.then_some("Input"),
+        (standing.doing == Some(Doing::Working)).then_some("Running"),
         last_label(row),
     ]
     .into_iter()
@@ -397,5 +516,234 @@ mod tests {
         for missed in ["weekly", "triage weekly", "aused"] {
             assert!(!finds(missed), "{missed}");
         }
+    }
+
+    /// A bot at `~/project` that is on, keeps one chat and last finished.
+    fn summary() -> Summary {
+        serde_json::from_value(serde_json::json!({
+            "id": uuid::Uuid::from_u128(1),
+            "revision": 1,
+            "name": "Release watch",
+            "provider": "Claude",
+            "directory": "/srv/project",
+            "enabled": true,
+            "next": null,
+            "active_firing": null,
+            "last_state": "succeeded",
+            "blocked": null,
+            "trigger_label": "Every hour",
+            "trigger_count": 1,
+            "reuse_agent": uuid::Uuid::from_u128(2),
+        }))
+        .unwrap()
+    }
+
+    /// `row` with a run that hasn't started, for the reason `waiting` gives.
+    fn queued(waiting: &str) -> Summary {
+        Summary {
+            active_firing: Some(uuid::Uuid::from_u128(3)),
+            last_state: Some(FiringState::Accepted),
+            waiting: Some(waiting.into()),
+            ..summary()
+        }
+    }
+
+    fn says(row: &Summary, standing: &Standing) -> String {
+        let facts = facts(row, standing, &Calendar::now());
+        let facts = facts.strip_prefix("/srv/project · ").unwrap();
+        facts.strip_suffix(" · Every hour").unwrap_or(facts).into()
+    }
+
+    const WAIT: &str = "Still running: Wait for 200 machines";
+
+    /// What goes on is told before the run that waits for it, which its tip
+    /// has too.
+    #[test]
+    fn a_queued_run_hides_nothing_its_bot_does() {
+        let working = AttentionSummary {
+            working: 1,
+            ..AttentionSummary::default()
+        };
+        let background = AttentionSummary {
+            background: 1,
+            left_running: 1,
+            ..AttentionSummary::default()
+        };
+        let busy = queued(AWAITING_RETRY);
+        let fresh = Summary {
+            reuse_agent: None,
+            ..busy.clone()
+        };
+        let usage = queued(AWAITING_USAGE);
+        for (row, chats, running, doing, said) in [
+            (
+                &busy,
+                working,
+                None,
+                Doing::Working,
+                "Working · Another run starts after that".to_owned(),
+            ),
+            (
+                &busy,
+                background,
+                Some(WAIT),
+                Doing::Background,
+                format!("{WAIT} · Another run starts after that"),
+            ),
+            (
+                &usage,
+                background,
+                None,
+                Doing::Background,
+                "Running something in the background · Another run is waiting for usage".into(),
+            ),
+            (
+                &fresh,
+                background,
+                Some(WAIT),
+                Doing::Background,
+                format!("{WAIT} · Another run hasn't started yet"),
+            ),
+            (
+                &summary(),
+                background,
+                Some(WAIT),
+                Doing::Background,
+                WAIT.into(),
+            ),
+        ] {
+            let standing = Standing::of(row, chats, running.map(str::to_owned));
+            assert_eq!((standing.end, standing.doing), (None, Some(doing)));
+            assert_eq!(says(row, &standing), said);
+        }
+    }
+
+    /// Each reason a run is held by is told in its own words.
+    #[test]
+    fn a_held_run_says_what_for() {
+        use crate::automations::{AWAITING_AGENT_SLOT, AWAITING_CAPACITY, AWAITING_CONNECTION};
+        for (waiting, doing) in [
+            (AWAITING_USAGE, Some(Doing::AwaitingUsage)),
+            (AWAITING_AGENT_SLOT, Some(Doing::Held)),
+            (AWAITING_CAPACITY, Some(Doing::Held)),
+            (AWAITING_CONNECTION, Some(Doing::Held)),
+            (AWAITING_RETRY, Some(Doing::Held)),
+            // Only the person can give it, so the bot is marked with a warning.
+            (AWAITING_SIGN_IN, None),
+        ] {
+            let row = queued(waiting);
+            let standing = Standing::of(&row, AttentionSummary::default(), None);
+            assert_eq!((standing.end, standing.doing), (None, doing), "{waiting}");
+            assert_eq!(says(&row, &standing), waiting);
+            let states = states(&row, &standing);
+            let states = || states.iter().map(String::as_str);
+            assert!(Query::new("waiting").finds([], states()), "{waiting}");
+        }
+    }
+
+    /// What a chat asks is told as the chat's own row tells it, whatever else
+    /// goes on and whether or not the bot is on. What searches found such a bot
+    /// by before still does.
+    #[test]
+    fn a_bot_that_asks_says_what_as_its_chat_does() {
+        let asks = |chats: AttentionSummary| AttentionSummary {
+            waiting: 1,
+            background: 1,
+            ..chats
+        };
+        let none = AttentionSummary::default();
+        let question = AttentionSummary {
+            question: 1,
+            ..none
+        };
+        let approval = AttentionSummary {
+            approval: 1,
+            ..none
+        };
+        let off = Summary {
+            enabled: false,
+            ..summary()
+        };
+        for (row, chats, state, said) in [
+            (
+                summary(),
+                asks(question),
+                AttentionState::Question,
+                "Waiting for your answer",
+            ),
+            (
+                queued(AWAITING_RETRY),
+                asks(approval),
+                AttentionState::Approval,
+                "Waiting for your permission · Another run starts after that",
+            ),
+            (
+                off,
+                asks(question),
+                AttentionState::Question,
+                "Off · Waiting for your answer",
+            ),
+            (
+                Summary {
+                    active_firing: Some(uuid::Uuid::from_u128(3)),
+                    last_state: Some(FiringState::Waiting),
+                    ..summary()
+                },
+                none,
+                AttentionState::Waiting,
+                "Waiting for your input",
+            ),
+        ] {
+            let standing = Standing::of(&row, chats, Some(WAIT.into()));
+            assert_eq!(standing.end, Some(End::Asks(state)));
+            assert_eq!(standing.doing, None);
+            assert_eq!(says(&row, &standing), said);
+            let (facts, states) = (says(&row, &standing), states(&row, &standing));
+            assert!(
+                Query::new("waiting for input").finds([&*facts], states.iter().map(String::as_str))
+            );
+        }
+    }
+
+    #[test]
+    fn a_bot_that_is_off_still_says_what_a_run_by_hand_does() {
+        let off = |row: Summary| Summary {
+            enabled: false,
+            ..row
+        };
+        let stands = |row: &Summary| {
+            let standing = Standing::of(row, AttentionSummary::default(), None);
+            let said = says(row, &standing);
+            (standing.end, standing.doing, said)
+        };
+        let mut row = off(summary());
+        assert_eq!(
+            stands(&row),
+            (Some(End::Off), None, "Off · Finished".into())
+        );
+        row.paused_because = Some("Its project was closed.".into());
+        assert_eq!(stands(&row).0, Some(End::Paused));
+        assert_eq!(
+            stands(&off(queued(AWAITING_USAGE))),
+            (
+                Some(End::Off),
+                Some(Doing::AwaitingUsage),
+                "Off · Waiting for usage · Started by hand".into()
+            )
+        );
+        let under_way = Summary {
+            active_firing: Some(uuid::Uuid::from_u128(3)),
+            last_state: Some(FiringState::Running),
+            ..off(summary())
+        };
+        assert_eq!(
+            stands(&under_way),
+            (Some(End::Off), Some(Doing::Working), "Off · Working".into())
+        );
+        let failed = Summary {
+            last_state: Some(FiringState::Failed),
+            ..summary()
+        };
+        assert_eq!(stands(&failed), (None, None, "Failed".into()));
     }
 }

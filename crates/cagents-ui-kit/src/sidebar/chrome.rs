@@ -687,8 +687,8 @@ pub(super) fn compact_rail_shows_bot(nav: &NavigationListState, bot: &SidebarBot
         || rail_holds(
             nav,
             SelectionRow::Bot(bot.id),
-            bots::bot_rail_badges(bot) != rail::Badges::default(),
-            bot.end == Some(crate::bot::End::WaitsForInput),
+            bots::worth_a_glance(bot),
+            bot.asks(),
         )
 }
 

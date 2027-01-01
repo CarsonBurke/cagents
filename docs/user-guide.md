@@ -1868,6 +1868,11 @@ other devices as you. The switch in the inspector beside a bot's chat does the s
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
+A bot's row ends in [the marks a chat's does](#see-which-agents-are-working-or-waiting),
+for what it is doing now. A grey clock is a run that starts by itself later, as once an
+agent slot is free. Point at the row to read what it waits for, and what its chat is
+still running.
+
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
 `cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.

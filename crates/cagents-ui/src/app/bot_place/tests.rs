@@ -872,7 +872,7 @@ fn a_chat_the_person_opens_in_a_bots_place_is_the_bots_and_can_start_after_a_res
     assert_eq!(app.card_bot_place(chat), Some(bot.id));
     assert!(app.bot_place_holds_panes(bot.id));
     app.sidebar_state.set_approval_requests([chat].into());
-    assert_eq!(app.bot_news().get(&bot.id).unwrap().state(), {
+    assert_eq!(app.bot_news().get(&bot.id).unwrap().chats.state(), {
         Some(crate::sidebar::AttentionState::Approval)
     });
 
@@ -905,6 +905,10 @@ fn a_bots_row_says_what_the_chats_in_its_place_do() {
             unread,
             ..AttentionSummary::default()
         };
+        let news = super::News {
+            chats: news,
+            running: None,
+        };
         app.bot_places.news.insert(bot.id, news);
         app.sync_sidebar_bots();
         let row = &app.sidebar_model.bots[0];
@@ -912,7 +916,13 @@ fn a_bots_row_says_what_the_chats_in_its_place_do() {
     };
     assert_eq!(row(0, 0), (Some(End::Off), false));
     assert_eq!(row(0, 1), (Some(End::Off), true));
-    assert_eq!(row(1, 0), (Some(End::WaitsForInput), false));
+    assert_eq!(
+        row(1, 0),
+        (
+            Some(End::Asks(crate::sidebar::AttentionState::Waiting)),
+            false
+        )
+    );
 }
 
 /// Clicks the notification of a run whose chat is in `session`.

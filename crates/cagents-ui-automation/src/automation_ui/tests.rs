@@ -794,7 +794,8 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
     // Only a run started by hand can wait while the automation is paused.
     state.rows[0].enabled = false;
     let row = &state.rows[0];
-    let facts = cagents_ui_kit::bot::facts(row, &Calendar::now());
+    let standing = cagents_ui_kit::bot::Standing::of(row, Default::default(), None);
+    let facts = cagents_ui_kit::bot::facts(row, &standing, &Calendar::now());
     assert!(
         facts.contains("Waiting for usage · Started by hand"),
         "{facts}"
@@ -812,12 +813,19 @@ fn a_run_waiting_for_its_account_reads_as_waiting() {
 /// finds each of them.
 #[test]
 fn a_row_counts_its_other_triggers_and_is_found_by_each() {
-    use cagents_ui_kit::bot::{Query, facts, trigger_words};
+    use cagents_ui_kit::bot::{Query, Standing, facts, trigger_words};
     let mut bot = automation();
     bot.definition.when = When::PullRequestMerged {
         scope: PromptScope::Everywhere,
     };
-    let said = |bot: &Automation| facts(&bot.summary(None), &Calendar::now());
+    let said = |bot: &Automation| {
+        let row = bot.summary(None);
+        facts(
+            &row,
+            &Standing::of(&row, Default::default(), None),
+            &Calendar::now(),
+        )
+    };
     assert!(said(&bot).ends_with("When a pull request merges"));
     bot.definition.bot.extra_triggers = vec![When::PermissionPrompt {
         scope: PromptScope::Everywhere,
