@@ -806,16 +806,13 @@ impl State {
         let list = listbox::listbox(rows, options_id, "Matches");
         let list = ROWS.report_scroll(
             crate::interaction::overflow_fade_y(
-                widget::scrollable(
-                    widget::container(list)
-                        .padding(design::with_vertical_rail(iced::Padding::ZERO)),
-                )
-                .id(list_id)
-                .direction(iced::widget::scrollable::Direction::Vertical(
-                    design::scrollbar(),
-                ))
-                .width(Length::Fill)
-                .height(height),
+                widget::scrollable(list)
+                    .id(list_id)
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .width(Length::Fill)
+                    .height(height),
                 design::base,
             ),
             &self.scroll,
@@ -836,17 +833,7 @@ impl State {
 
     fn file_row<'a>(&'a self, file: &'a File, enabled: bool) -> Element<'a, Action> {
         let folded = self.folded.contains(&file.path);
-        let content = widget::row::with_children(vec![
-            widget::icon(
-                if folded {
-                    Icon::ChevronRight
-                } else {
-                    Icon::ChevronDown
-                }
-                .handle(),
-            )
-            .size(design::COMPACT_ICON_SIZE)
-            .into(),
+        let words = widget::row::with_children(vec![
             design::body(file.name.as_str())
                 .wrapping(Wrapping::None)
                 .into(),
@@ -864,6 +851,19 @@ impl State {
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center);
+        let chevron = if folded {
+            Icon::ChevronRight
+        } else {
+            Icon::ChevronDown
+        };
+        let content = ui_controls::leading(
+            Some(
+                widget::icon(chevron.handle())
+                    .size(design::COMPACT_ICON_SIZE)
+                    .into(),
+            ),
+            words,
+        );
         let matches = if file.count == 1 { "match" } else { "matches" };
         widget::button::custom(
             widget::container(content)

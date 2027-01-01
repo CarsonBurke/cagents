@@ -31,10 +31,10 @@ build custom ones where they don't.
   not by the square it is pressed in. The pane keeps the room at its edge, once,
   and nothing in it adds its own.
 - Build a row, or a line between rows, from `ui_controls` (`list_row`, `leading`,
-  `on_label_column`) and never from a padding that looks right: `design::list`
-  holds the columns, and the `space` sizes say how big a gap is, not where a thing
-  stands. A surface whose parts come from several modules has a test that lays them
-  out and compares where they start.
+  `file_line`, `among_rows`, `on_label_column`) and never from a padding that looks
+  right: `design::list` holds the columns, and the `space` sizes say how big a gap
+  is, not where a thing stands. A surface whose parts come from several modules has
+  a test that lays them out and compares where they start.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.

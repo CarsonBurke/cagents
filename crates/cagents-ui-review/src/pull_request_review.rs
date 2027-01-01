@@ -28,7 +28,7 @@ use url::Url;
 #[cfg(any(test, feature = "test-support"))]
 use crate::repository::RepositoryService;
 use crate::{
-    design::{self, ROW_ICON_SIZE, space},
+    design::{self, ROW_ICON_SIZE, list, space},
     github::{
         FileViewedState, GitHubRepoKey, GitHubReviewApi, PullRequest, PullRequestFiles,
         PullRequestKey, PullRequestPage, ReviewContext, ReviewMutationOutcome,
@@ -47,7 +47,7 @@ use crate::{
         CheckStatus, FileListMode, WorktreePullRequestState, is_folded, pinning_row_style,
         sidebar_button_style, toggle_folded,
     },
-    ui_controls::{CheckState, Holds, Icon, field, icon_button},
+    ui_controls::{CheckState, Holds, Icon, among_rows, field, file_line, icon_button, leading},
 };
 
 type ActionTask = iced::Task<Action>;
@@ -137,12 +137,6 @@ mod triage;
 mod viewed;
 pub use triage::{Answering, Triage};
 pub use viewed::ShownPart;
-
-/// Indent per tree level, matching the sidebar's file tree.
-const TREE_INDENT: u16 = 12;
-
-/// The slot an icon sits in, matching the sidebar's rows.
-const ROW_ICON_WIDTH: f32 = 20.0;
 
 /// How often an open review, and the browser's lists, are read while on
 /// screen in the focused window, through the host's shared GitHub pacing.
@@ -3917,7 +3911,8 @@ impl State {
         ])
         .spacing(space::S)
         .align_y(Alignment::Center)
-        .padding(Padding::from([0.0, space::M]))
+        // The glyphs of its first and last buttons stand on the lines beneath.
+        .padding(Padding::from([0.0, list::GUTTER + list::BUTTON_INSET]))
         .height(design::HEADER_CONTENT_HEIGHT)
         .width(Length::Fill)
         .into()
@@ -3939,7 +3934,7 @@ impl State {
         } else {
             widget::Space::new().into()
         })
-        .center(Length::Fixed(ROW_ICON_WIDTH))
+        .center(Length::Fixed(f32::from(ROW_ICON_SIZE)))
         .into()
     }
 
@@ -3977,7 +3972,7 @@ impl State {
     pub fn summary<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
         let Some(target) = &self.target else {
             return widget::container(design::caption("Loading pull request"))
-                .padding(space::M)
+                .padding(Padding::from([space::M, list::icon_x()]))
                 .width(Length::Fill)
                 .into();
         };
@@ -4030,7 +4025,7 @@ impl State {
         }
         widget::column::with_children(rows)
             .spacing(space::XS)
-            .padding(Padding::from([space::M, space::M]))
+            .padding(Padding::from([space::M, list::icon_x()]))
             .width(Length::Fill)
             .into()
     }
@@ -4226,7 +4221,7 @@ impl State {
             ])
             .align_y(Alignment::Center)
             .spacing(space::S)
-            .padding(Padding::from([space::XS, space::M])),
+            .padding(Padding::from([space::XS, list::icon_x()])),
         )
         .width(Length::Fill)
         .into()
@@ -4287,7 +4282,11 @@ impl State {
             controls,
         ])
         .align_y(Alignment::Center)
-        .padding([0.0, space::M]);
+        .padding(
+            Padding::ZERO
+                .left(list::icon_x())
+                .right(list::GUTTER + list::BUTTON_INSET),
+        );
         let count = |sync: ViewedSync| self.files.iter().filter(|file| file.sync == sync).count();
         let unknown = count(ViewedSync::Unknown);
         // Keep the scrollable in a stable child slot when pagination finishes
@@ -4333,7 +4332,10 @@ impl State {
         }
         widget::column::with_capacity(5)
             .push(toolbar)
-            .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
+            .push(
+                widget::container(widget::column::with_children(status))
+                    .padding([0.0, list::icon_x()]),
+            )
             .push(list)
             .push_maybe(self.left_draft_notice(modal_open, room))
             .width(Length::Fill)
@@ -4486,7 +4488,7 @@ impl State {
                     depth: 0,
                     directory: false,
                     element: widget::container(design::caption(message))
-                        .padding(Padding::from([space::S, space::M]))
+                        .padding(Padding::from([space::S, list::INSET]))
                         .into(),
                 });
             }
@@ -4629,17 +4631,9 @@ impl State {
         } else {
             name.into()
         };
-        let content = widget::row::with_children(vec![
-            widget::Space::new()
-                .width(Length::Fixed(f32::from(
-                    u16::try_from(row.depth)
-                        .unwrap_or(u16::MAX)
-                        .saturating_mul(TREE_INDENT),
-                )))
-                .into(),
-            widget::container(crate::file_icon::icon(row.path.as_path()))
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
+        let content = file_line(
+            row.depth,
+            crate::file_icon::icon(row.path.as_path()),
             widget::row::with_children(vec![
                 crate::ui_controls::yielding_to(
                     name,
@@ -4650,11 +4644,8 @@ impl State {
                 viewed,
             ])
             .spacing(space::S)
-            .align_y(Alignment::Center)
-            .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
+            .align_y(Alignment::Center),
+        )
         .height(Length::Fill);
         // Whatever the row has room to show.
         let changed = |lines: Option<u64>, how: &str| {
@@ -4675,7 +4666,7 @@ impl State {
             .class(sidebar_button_style(selected))
             .name(says.join(", "))
             .selected(selected)
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .width(Length::Fill)
             .on_press_maybe((!modal_open).then(|| Action::SelectFile(row.path.clone())))
@@ -4694,23 +4685,11 @@ impl State {
         let state = markable.then(|| CheckState::of(tally.viewed, total));
         let all_viewed = state == Some(CheckState::Checked);
         let collapsed = is_folded(&self.collapsed_directories, &row.path, &row.innermost);
-        let content = widget::row::with_children(vec![
-            widget::Space::new()
-                .width(Length::Fixed(f32::from(
-                    u16::try_from(row.depth)
-                        .unwrap_or(u16::MAX)
-                        .saturating_mul(TREE_INDENT),
-                )))
-                .into(),
-            widget::container(crate::file_icon::folder(!collapsed))
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
-            crate::ui_controls::file_label(&*row.label)
-                .width(Length::Fill)
-                .into(),
-        ])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
+        let content = file_line(
+            row.depth,
+            crate::file_icon::folder(!collapsed),
+            crate::ui_controls::file_label(&*row.label).width(Length::Fill),
+        )
         .height(Length::Fill);
         let mark = self.row_mark(row);
         let folder = button::custom(row_content(content, mark))
@@ -4721,7 +4700,7 @@ impl State {
                 row.innermost.display()
             ))
             .on_press_maybe((!modal_open).then(|| Action::ToggleDirectory(row.path.clone())))
-            .padding([0.0, space::XS])
+            .padding([0.0, list::INSET])
             .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
             .width(Length::Fill);
         let viewed_mark = viewed_control(
@@ -4746,7 +4725,7 @@ impl State {
         ])
         .align_y(Alignment::Center)
         // The end a file's row keeps, so their marks share one column.
-        .padding(Padding::ZERO.right(space::XS))
+        .padding(Padding::ZERO.right(list::INSET))
         .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
         .into()
     }
@@ -5033,7 +5012,7 @@ impl State {
                 );
             }
             return widget::container(widget::column::with_children(children).spacing(space::S))
-                .padding(space::M)
+                .padding(Padding::from([space::M, list::icon_x()]))
                 .into();
         };
         if self.shows_issues() {
@@ -5051,7 +5030,7 @@ impl State {
         let mut has_matching_rows = false;
         let mut rows: Vec<Element<'a, Action>> = match &self.list {
             ListState::Idle | ListState::Loading if search.is_none() => {
-                vec![design::caption("Loading pull requests…").into()]
+                vec![among_rows(design::caption("Loading pull requests…")).into()]
             }
             ListState::Failed(message) if search.is_none() => vec![
                 widget::container(
@@ -5074,7 +5053,7 @@ impl State {
                     }))
                     .spacing(space::S),
                 )
-                .padding(Padding::from([space::S, space::M]))
+                .padding(Padding::from([space::S, list::INSET]))
                 .into(),
             ],
             _ => {
@@ -5165,7 +5144,7 @@ impl State {
             rows.clear();
             rows.push(
                 widget::container(design::caption(message))
-                    .padding(Padding::from([space::S, space::M]))
+                    .padding(Padding::from([space::S, list::INSET]))
                     .into(),
             );
         }
@@ -5320,7 +5299,7 @@ impl State {
                     crate::ui_controls::button::secondary("Load more pull requests")
                         .on_press_maybe((!modal_open && !loading).then_some(Action::LoadMore)),
                 )
-                .padding([0.0, space::M, space::S, space::M]),
+                .padding(list::edge_padding(0.0, space::S).left(list::icon_x())),
             );
         }
         column.height(Length::Fill).width(Length::Fill).into()
@@ -5353,7 +5332,7 @@ impl State {
                 )
                 .spacing(space::XS),
         )
-        .padding(Padding::from([space::XS, space::M]))
+        .padding(Padding::from([space::XS, list::icon_x()]))
         .into()
     }
 }
@@ -5369,7 +5348,7 @@ fn opens_number<'a>(number: u64, press: Option<Action>) -> Element<'a, Action> {
     widget::container(
         crate::ui_controls::button::secondary(format!("Open #{number}")).on_press_maybe(press),
     )
-    .padding([0.0, space::M])
+    .padding([0.0, list::GUTTER])
     .into()
 }
 
@@ -5713,21 +5692,16 @@ impl<'a> BrowserRow<'a> {
         for (range, class) in tints {
             caption = caption.tint(range, class);
         }
-        let content = widget::row::with_children(vec![
-            widget::container(glyph)
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .into(),
+        let content = leading(
+            Some(glyph),
             widget::column::with_children(vec![
                 crate::ui_controls::fade_text(title)
                     .width(Length::Fill)
                     .into(),
                 caption.into(),
             ])
-            .width(Length::Fill)
-            .into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center);
+            .width(Length::Fill),
+        );
         // Rows are positional: a refresh that inserts or removes a pull request
         // above a held row must not move its press or focus to another number.
         crate::ui_controls::owned(
@@ -5741,7 +5715,7 @@ impl<'a> BrowserRow<'a> {
                     })
                     .selected(selected)
                     .current(selected)
-                    .padding([space::XS, space::S])
+                    .padding([space::XS, list::INSET])
                     .width(Length::Fill)
                     .on_press_maybe(on_press),
                 tip,
