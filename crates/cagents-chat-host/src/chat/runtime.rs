@@ -1135,7 +1135,7 @@ impl RecordObserver {
 /// What a running provider process was launched to allow.
 #[derive(Clone, Default)]
 pub(super) struct ProviderPolicy {
-    pub(super) delegation_restrictions: Vec<crate::agent_execution::permission::Restriction>,
+    pub(super) confinement: crate::agent_execution::permission::Confinement,
     pub(super) antigravity_startup:
         Option<super::protocol::acp::antigravity::StartupPermissionPolicy>,
     codex_idle: Option<super::protocol::codex::IdleResumePolicy>,
@@ -1146,7 +1146,10 @@ impl ProviderPolicy {
     fn of(adapter: &dyn Adapter, spec: &ProcessSpec) -> Self {
         let metadata = adapter.provider_metadata();
         Self {
-            delegation_restrictions: adapter.delegation_restrictions(spec),
+            confinement: crate::agent_execution::permission::Confinement {
+                restrictions: adapter.delegation_restrictions(spec),
+                sandbox_lifted: adapter.lifts_sandbox(spec),
+            },
             antigravity_startup: metadata.antigravity_startup_policy(),
             codex_idle: metadata.codex_idle_policy(),
         }

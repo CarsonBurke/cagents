@@ -530,6 +530,9 @@ impl Server {
             .as_ref()
             .map(|loss| loss.reason.clone())
             .or(actor_failure);
+        // Read after the mode, which a restart changes only once the new
+        // process's policy is in place.
+        let confinement = self.actor.confinement();
         Ok(Resident {
             provider_process,
             generation,
@@ -590,9 +593,8 @@ impl Server {
             branches_before: true,
             takes_once: true,
             ended_turn,
-            // Read after the mode, which a restart changes only once the new
-            // process's policy is in place.
-            delegation_restrictions: Some(self.actor.delegation_restrictions()),
+            delegation_restrictions: Some(confinement.restrictions),
+            sandbox_lifted: confinement.sandbox_lifted,
             record_changes: self.actor.record_changes(),
             preserves_tool_rules: self.actor.preserves_tool_rules(),
             work_hold: Some(work_hold),

@@ -686,6 +686,17 @@ fn what_an_earlier_helper_does_not_say_is_read_from_the_settings() {
     assert_eq!(untold_restrictions(&source, &resident), sandbox);
     choose(&account.join("settings.json"), false);
     assert_eq!(untold_restrictions(&source, &resident), []);
+    // One from before a helper said its process has no sandbox says nothing of
+    // that, which leaves the sandbox on, and a later one is understood.
+    assert!(
+        !serde_json::to_string(&resident)
+            .unwrap()
+            .contains("sandbox_lifted")
+    );
+    resident.sandbox_lifted = true;
+    let told = serde_json::to_string(&resident).unwrap();
+    assert!(told.contains(r#""sandbox_lifted":true"#));
+    resident.sandbox_lifted = false;
     // Nothing tells it of a provider that isn't Claude.
     source.launch.provider = Provider::Antigravity;
     let unread = [Restriction::UnreadableSettings];

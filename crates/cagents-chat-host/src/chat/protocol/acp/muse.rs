@@ -9,12 +9,18 @@
 //!   A `muse` that is a wrapper adding root options therefore cannot serve
 //!   ACP, so the launcher it wraps, `muse-upstream`, is run when present.
 //! - Approval is chosen per session, through the session's mode, so
-//!   `--approval-mode` becomes the matching mode. The sandbox is fixed for
-//!   the server's lifetime and keeps its own options.
+//!   `--approval-mode` becomes the matching mode.
+//! - The sandbox is fixed for the server's lifetime. It is on unless the
+//!   launch turns it off or names cagents' `bypassPermissions`, where nothing
+//!   holds the agent back. A change of mode into or out of that starts the
+//!   server again on the same conversation (checked against 1.5.5: a session
+//!   begun in the sandbox loads in a server without it, and takes `allowAll`).
 //! - Contributor mode, which lets Meta use the conversation for product
 //!   improvement, is always off.
-use super::{Profile, Settings, Startup, auth_required};
-use crate::agent::muse::{SESSION_MODES, approval_meaning};
+use super::{Acp, BYPASS, Profile, Setting, Settings, Startup, Step, auth_required, setting};
+use crate::agent::muse::{
+    DISABLE_SANDBOX, SANDBOXED_ALLOW_ALL, SESSION_MODES, approval_meaning, disables_sandbox,
+};
 use crate::chat::Launch;
 
 pub static PROFILE: Profile = Profile {
@@ -74,6 +80,96 @@ const SERVER_SWITCHES: [&str; 5] = [
     "--disable-request-user-input",
 ];
 
+/// How a conversation's server was started, which a change of mode may have to
+/// change.
+pub(super) struct Server {
+    /// What it was started from, to start it again.
+    launch: Launch,
+    /// Whether it runs without Muse's sandbox.
+    pub sandbox_off: bool,
+    /// The launch itself turned the sandbox off in a mode that otherwise has
+    /// one, so it stays off in every mode.
+    always_off: bool,
+}
+
+impl Server {
+    pub fn of(launch: &Launch, startup: &Startup) -> Self {
+        let sandbox_off = disables_sandbox(&startup.arguments);
+        let allows_all = startup.settings.mode.as_deref() == Some(PROFILE.own_mode(BYPASS));
+        Self {
+            launch: launch.clone(),
+            sandbox_off,
+            always_off: sandbox_off && !allows_all,
+        }
+    }
+
+    /// The options of its command line that go with its permission mode.
+    pub fn permission_arguments(&self) -> Vec<String> {
+        if self.sandbox_off && !self.always_off {
+            vec![DISABLE_SANDBOX.to_owned()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Whether `mode` takes a server with the other choice of sandbox.
+    fn crosses(&self, mode: &str) -> bool {
+        (self.always_off || mode == BYPASS) != self.sandbox_off
+    }
+
+    /// What starts the conversation `session` again in `mode`.
+    pub fn restart(&self, session: String, mode: &str) -> Result<(Launch, Startup), String> {
+        let mut launch = self.launch.clone();
+        launch.session_id = Some(session);
+        if !crate::chat::apply_native_permission_mode(&mut launch.recipe, launch.provider, mode) {
+            return Err(setting::not_offered(PROFILE.label, setting::MODE, mode));
+        }
+        let startup = (PROFILE.launch)(&launch)?;
+        Ok((launch, startup))
+    }
+}
+
+impl Acp {
+    /// Changes the mode of a Muse conversation. Where that also changes
+    /// whether it has a sandbox, its server is started again once it is idle:
+    /// until then it goes on as it was, except that leaving the mode that
+    /// allows everything has it ask at once.
+    pub(super) fn choose_muse_mode(&mut self, mode: String) -> Result<Step, String> {
+        let allow_all = PROFILE.own_mode(BYPASS);
+        let own = if mode == SANDBOXED_ALLOW_ALL {
+            allow_all
+        } else {
+            PROFILE.own_mode(&mode)
+        }
+        .to_owned();
+        let crosses = self
+            .muse_server
+            .as_ref()
+            .is_some_and(|server| server.crosses(&mode));
+        // One it isn't in already is no choice: cagents offers the sandbox
+        // with the modes that ask.
+        if !self.config.offers_mode(&own)
+            || mode == SANDBOXED_ALLOW_ALL && !self.permission_modes().contains(&mode)
+        {
+            return Err(setting::not_offered(PROFILE.label, setting::MODE, &mode));
+        }
+        let mut step = Step::default();
+        let waited = self.restart_to.take().is_some();
+        self.chosen_mode = Some(mode.clone());
+        if crosses {
+            self.restart_to = Some(mode);
+        }
+        if !crosses || own != allow_all {
+            self.settings.push_back(Setting::Mode(own));
+            self.advance_settings(&mut step);
+        }
+        if waited || crosses && self.restart_waits() {
+            step.events.push(self.standing_status());
+        }
+        Ok(step)
+    }
+}
+
 fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut arguments: Vec<String> = PROFILE
         .acp_args
@@ -83,6 +179,9 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
     let mut settings = Settings::default();
     // An explicit `--approval-mode` outranks a switch that implies one.
     let mut implied_mode = None;
+    // cagents' own name for allowing everything, rather than Muse's `never`,
+    // which leaves the sandbox as the rest of the command line has it.
+    let mut full_access = false;
     let mut given = launch.recipe.arguments.iter();
     let mut positional = 0usize;
     while let Some(argument) = given.next() {
@@ -104,6 +203,7 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             "--reasoning-effort" | "--effort" => settings.reasoning = Some(value()?),
             "--approval-mode" => {
                 let approval = value()?;
+                full_access = approval != "never" && approval_meaning(&approval) == Some(BYPASS);
                 if approval == crate::agent::muse::READ_ONLY {
                     settings.mode = Some(PROFILE.own_mode("dontAsk").to_owned());
                     for switch in ["--disable-write", "--disable-shell"] {
@@ -118,7 +218,11 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
             "--disable-approval" => implied_mode = Some(PROFILE.own_mode("bypassPermissions")),
             "--yolo" => {
                 implied_mode = Some(PROFILE.own_mode("bypassPermissions"));
-                arguments.extend(["--disable-sandbox".into(), "--trust-workspace".into()]);
+                for switch in [DISABLE_SANDBOX, "--trust-workspace"] {
+                    if !arguments.iter().any(|arg| arg == switch) {
+                        arguments.push(switch.into());
+                    }
+                }
             }
             "--contributor-mode" => {
                 if value()? != "off" {
@@ -175,6 +279,9 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
                     .into());
             }
         }
+    }
+    if full_access && !disables_sandbox(&arguments) {
+        arguments.push(DISABLE_SANDBOX.into());
     }
     if settings.mode.is_none() {
         settings.mode = implied_mode.map(str::to_owned);
@@ -337,6 +444,43 @@ mod tests {
         );
         let explicit = startup(&["--disable-approval", "--approval-mode", "untrusted"]).unwrap();
         assert_eq!(explicit.settings.mode.as_deref(), Some("promptUnmatched"));
+    }
+
+    #[test]
+    fn full_access_turns_the_sandbox_off_and_muses_own_never_does_not() {
+        let full = crate::chat::ANTIGRAVITY_BYPASS;
+        for (arguments, mode, off) in [
+            (&["--approval-mode", full][..], "allowAll", 1),
+            (&["--approval-mode=allowAll"], "allowAll", 1),
+            (
+                &["--disable-sandbox", "--approval-mode", full],
+                "allowAll",
+                1,
+            ),
+            (&["--yolo", "--disable-sandbox"], "allowAll", 1),
+            (&["--approval-mode", "never"], "allowAll", 0),
+            (&["--disable-approval"], "allowAll", 0),
+            (&["--approval-mode", "on-request"], "onRequest", 0),
+            // The last one counts.
+            (
+                &["--approval-mode", full, "--approval-mode", "never"],
+                "allowAll",
+                0,
+            ),
+        ] {
+            let startup = startup(arguments).unwrap();
+            assert_eq!(
+                startup.settings.mode.as_deref(),
+                Some(mode),
+                "{arguments:?}"
+            );
+            let switches = startup
+                .arguments
+                .iter()
+                .filter(|argument| *argument == DISABLE_SANDBOX)
+                .count();
+            assert_eq!(switches, off, "{arguments:?}");
+        }
     }
 
     #[test]

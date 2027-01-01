@@ -45,6 +45,8 @@ pub struct Script {
     pub worked_at_exit: Option<bool>,
     /// What its provider process was started to keep to beyond its mode.
     pub delegation_restrictions: Vec<Restriction>,
+    /// It runs without the sandbox its provider otherwise keeps.
+    pub sandbox_lifted: bool,
     /// The helper is of a version that says nothing of them.
     pub predates_restrictions: bool,
     /// The conversation it gives a reader; none while there is nothing new.
@@ -340,6 +342,7 @@ fn answer(template: &Resident, script: &mut Script, request: Invocation) -> Resu
             }
             resident.delegation_restrictions =
                 (!script.predates_restrictions).then(|| script.delegation_restrictions.clone());
+            resident.sandbox_lifted = script.sandbox_lifted;
             if script.predates_takes_once {
                 resident.takes_once = false;
             }

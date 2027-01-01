@@ -1808,15 +1808,25 @@ impl RemoteActor {
     /// What the helper says restricts the agents its conversation starts, or
     /// what was found of it when this daemon attached to one that predates the
     /// answer.
-    pub(in crate::chat::runtime) fn delegation_restrictions(&self) -> Vec<Restriction> {
+    pub(in crate::chat::runtime) fn confinement(&self) -> Confinement {
         // Asked for, as the mode they go with is: the published state may
         // still be of the process that ran in the mode before.
         let published = self.state();
-        let restrictions = match self.read_state(published.waiting_state_cursor()) {
-            Ok(Some(state)) => state.delegation_restrictions,
-            Ok(None) | Err(_) => published.delegation_restrictions.clone(),
+        let (restrictions, sandbox_lifted) = match self.read_state(published.waiting_state_cursor())
+        {
+            Ok(Some(state)) => (state.delegation_restrictions, state.sandbox_lifted),
+            // Not known to be lifted still, where the process may have been
+            // replaced since.
+            Err(_) => (published.delegation_restrictions.clone(), false),
+            Ok(None) => (
+                published.delegation_restrictions.clone(),
+                published.sandbox_lifted,
+            ),
         };
-        restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone())
+        Confinement {
+            restrictions: restrictions.unwrap_or_else(|| self.0.untold_restrictions.clone()),
+            sandbox_lifted,
+        }
     }
     pub(in crate::chat::runtime) fn supports_provider_retirement(&self) -> bool {
         let retires = self.0.identity.record.build.as_ref().is_some_and(|build| {

@@ -16192,6 +16192,57 @@ fn an_acp_agent_s_launch_names_its_mode_in_its_own_words() {
     );
 }
 
+/// Muse's own `never` keeps its sandbox, so an agent given full access by
+/// either name is launched in the mode that has none.
+#[test]
+fn a_muse_agent_s_full_access_launches_it_without_its_sandbox() {
+    use crate::agent::Provider;
+    use crate::agent_execution::{Spec, Surface, Target};
+    let bypass = crate::chat::ANTIGRAVITY_BYPASS;
+    for (named, launched) in [
+        (bypass, bypass),
+        ("never", bypass),
+        ("auto", "on-request"),
+        ("manual", "untrusted"),
+        ("dontAsk", "dontAsk"),
+    ] {
+        let spec = Spec {
+            provider: Provider::Muse,
+            account: None,
+            target: Target {
+                repository: "/work".into(),
+                directory: "/work".into(),
+                placement: None,
+            },
+            surface: Surface::Chat,
+            model: None,
+            permission_mode: Some(named.into()),
+            reasoning_effort: None,
+        };
+        let options = launch_options(&spec);
+        assert_eq!(options, ["--approval-mode", launched], "{named}");
+        let launch = crate::chat::Launch {
+            provider: Provider::Muse,
+            recipe: crate::model::LaunchRecipe {
+                program: "/nonexistent/muse".into(),
+                arguments: options,
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        };
+        let (process, _) = crate::chat::protocol::create_for_start(&launch).unwrap();
+        assert_eq!(
+            crate::agent::muse::disables_sandbox(&process.arguments),
+            launched == bypass,
+            "{named}: {:?}",
+            process.arguments
+        );
+    }
+}
+
 /// Antigravity bypasses through its launch switch, which the launch places
 /// in place of a mode value (#7753).
 #[test]

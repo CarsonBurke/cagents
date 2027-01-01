@@ -14,7 +14,7 @@ use crate::{
     agent::{ActivityState, background::Background},
     agent_execution::{
         mailbox::{Recognizer, RetainedRecognition, Seal},
-        permission::{Ceiling, Restriction},
+        permission::{Ceiling, Confinement, Restriction},
     },
     chat::{
         self, Command, Snapshot,
@@ -486,13 +486,18 @@ pub struct Resident {
     /// What the running provider process was started to keep to beyond its
     /// mode, which the agents this conversation starts keep to as well. A
     /// helper that predates it reports none of it; see
-    /// [`RemoteActor::delegation_restrictions`].
+    /// [`RemoteActor::confinement`].
     #[serde(
         default,
         deserialize_with = "reading::restrictions",
         skip_serializing_if = "Option::is_none"
     )]
     pub delegation_restrictions: Option<Vec<Restriction>>,
+    /// Whether that process runs without the sandbox its provider otherwise
+    /// keeps, as Muse's does where it allows everything. A helper that
+    /// predates it reports false, so the sandbox counts as on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_lifted: bool,
     /// How often the conversation's record changed for a follower that had
     /// read it. A helper that predates it reports none, and serves none.
     #[serde(default)]
@@ -1242,6 +1247,7 @@ impl RemoteActor {
             takes_once: true,
             ended_turn: None,
             delegation_restrictions: Some(Vec::new()),
+            sandbox_lifted: false,
             record_changes: 0,
             preserves_tool_rules: false,
             work_hold: None,

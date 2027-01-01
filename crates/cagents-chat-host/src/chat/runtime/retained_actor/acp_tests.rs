@@ -226,7 +226,7 @@ fn a_helper_writes_and_keeps_the_settings_its_antigravity_process_was_started_wi
         settings_in(&first)["permissions"]["deny"],
         json!(["command(example)"])
     );
-    let restrictions = || owner.0.delegation_restrictions();
+    let restrictions = || owner.0.confinement().restrictions;
     assert_eq!(restrictions(), [Restriction::StrictReview]);
     assert!(owner.0.supports_provider_retirement());
     // The agent keeps a conversation once something was said in it.
@@ -355,7 +355,7 @@ fn a_parked_conversation_goes_on_under_the_settings_it_had() {
     let snapshot = successor.0.snapshot(None).unwrap();
     assert_eq!(snapshot.permission_mode.as_deref(), Some("plan"));
     assert_eq!(
-        successor.0.delegation_restrictions(),
+        successor.0.confinement().restrictions,
         [Restriction::StrictReview]
     );
     assert_eq!(
@@ -444,7 +444,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
     fs::write(&account, restricted.to_string()).unwrap();
     switch(&owner, chat::ANTIGRAVITY_BYPASS);
     let rules = [Restriction::Sandbox, Restriction::PermissionRules];
-    assert_eq!(owner.0.delegation_restrictions(), rules);
+    assert_eq!(owner.0.confinement().restrictions, rules);
 
     // It keeps them however often it is parked.
     for _ in 0..2 {
@@ -502,7 +502,7 @@ fn a_parked_conversation_that_bypasses_permissions_keeps_its_rules() {
             owner.0.snapshot(None).unwrap().permission_mode.as_deref(),
             Some(chat::ANTIGRAVITY_BYPASS)
         );
-        assert_eq!(owner.0.delegation_restrictions(), rules);
+        assert_eq!(owner.0.confinement().restrictions, rules);
         source = next;
         owner.ask("Go on");
     }

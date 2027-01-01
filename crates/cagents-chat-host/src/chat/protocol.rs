@@ -1179,6 +1179,12 @@ pub trait Adapter: Send {
         Vec::new()
     }
 
+    /// Whether `process`, about to start, runs without the sandbox that its
+    /// provider otherwise keeps in every mode.
+    fn lifts_sandbox(&self, _process: &ProcessSpec) -> bool {
+        false
+    }
+
     /// Writes out what the provider's process reads for as long as it runs,
     /// such as Antigravity's private settings, which hold what it must ask
     /// for, and names it in that process's `arguments`. The files last as

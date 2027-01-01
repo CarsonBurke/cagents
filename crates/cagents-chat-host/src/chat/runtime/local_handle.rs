@@ -1951,15 +1951,13 @@ impl LocalHandle {
             .permission_mode
             .clone()
     }
-    /// See [`Handle::delegation_restrictions`](super::Handle::delegation_restrictions).
-    pub(super) fn delegation_restrictions(
-        &self,
-    ) -> Vec<crate::agent_execution::permission::Restriction> {
+    /// See [`Handle::confinement`](super::Handle::confinement).
+    pub(super) fn confinement(&self) -> crate::agent_execution::permission::Confinement {
         self.0
             .provider_policy
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .delegation_restrictions
+            .confinement
             .clone()
     }
     /// The mode in force, and the one that counts from the next turn.

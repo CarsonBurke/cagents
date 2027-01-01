@@ -412,6 +412,81 @@ fn an_antigravity_lead_in_a_helper_gives_its_children_no_more_than_its_helper_sa
     assert!(close(&host, &person, lead.agent.id).unwrap().closed);
 }
 
+/// A Muse agent's full access has no sandbox, which only the process that runs
+/// can say: one of a release before this keeps it in the same mode.
+#[test]
+fn a_muse_lead_has_full_access_only_where_its_process_has_no_sandbox() {
+    if isolated("host::agent_execution::tests::acp_mode::a_muse_lead_has_full_access_only_where_its_process_has_no_sandbox").is_some() {
+        return;
+    }
+    use crate::agent_execution::permission::{Restriction, Tier};
+
+    let (host, request, path) = fixture();
+    let root = path.parent().unwrap();
+    install_fixture_scripts(root);
+    install_fixture_provider(root, "muse", "muse");
+    let in_mode = |id: &str, mode: &str| {
+        let mut request = request.clone();
+        let Destination::New(spec) = &mut request.destination else {
+            unreachable!()
+        };
+        spec.provider = Provider::Muse;
+        spec.permission_mode = Some(mode.into());
+        request.idempotency_key = id.to_owned();
+        request
+    };
+    let bypass = chat::ANTIGRAVITY_BYPASS;
+    let person = Authority::default();
+    let lead = submit(&host, &person, in_mode("lead", bypass)).unwrap();
+    assert_eq!(settled(&host, lead.run.id).state, State::Succeeded);
+    let authority = agent_authority(&host, lead.agent.id);
+    let ceiling = || caller_ceiling(&host, &authority).unwrap().unwrap();
+    assert_eq!(ceiling().tier(), Tier::Full);
+    assert_eq!(ceiling().sandbox(), None);
+
+    let (record, _) = status(&host, &person, lead.agent.id).unwrap();
+    let Some(HostedSession::Chat(session)) = record.session else {
+        panic!("the fixture made no conversation");
+    };
+    let local = live_chat(&host, &session).unwrap();
+    assert_eq!(local.permission_mode().as_deref(), Some(bypass));
+    let (retained, helper) = crate::chat::runtime::Handle::fixture_scripted(
+        &session,
+        Err("the fixture has no account".into()),
+    );
+    helper.script.lock().unwrap().snapshot = local.snapshot(None);
+    let keep_by = |handle: &crate::chat::runtime::Handle| {
+        let mut state = host.lock().unwrap();
+        let record = state.chats.get_mut(&session.id).unwrap();
+        record.set_handle_for_test(handle.clone());
+    };
+    keep_by(&retained);
+    // An earlier release's helper: nothing restricts it, and no word of the
+    // sandbox that it has.
+    assert_eq!(ceiling().tier(), Tier::AutoEdit);
+    assert_eq!(
+        ceiling().sandbox().as_deref(),
+        Some("inside Muse's sandbox")
+    );
+    for refused in [bypass, "never"] {
+        let failure = submit(&host, &authority, in_mode("open-child", refused)).unwrap_err();
+        assert!(
+            String::from(failure).contains("inside a sandbox"),
+            "{refused}"
+        );
+    }
+    helper.script.lock().unwrap().sandbox_lifted = true;
+    assert_eq!(ceiling().tier(), Tier::Full);
+    let mut script = helper.script.lock().unwrap();
+    script.sandbox_lifted = false;
+    script.delegation_restrictions = vec![Restriction::Sandbox];
+    drop(script);
+    assert_eq!(ceiling().tier(), Tier::AutoEdit);
+
+    keep_by(&local);
+    assert!(close(&host, &person, lead.agent.id).unwrap().closed);
+}
+
 #[test]
 fn a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child() {
     if isolated("host::agent_execution::tests::acp_mode::a_sandboxed_antigravity_lead_passes_sandbox_to_its_antigravity_child").is_some() {

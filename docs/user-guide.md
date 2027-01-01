@@ -3349,7 +3349,12 @@ A chat offers what its agent supports:
   another mode.
 - **Muse**: its models, reasoning effort, permissions, approvals, `/compact`,
   stop, and images where it accepts them. Messages sent while it works wait for
-  the next turn. Contributor mode is always off and contributor models are not
+  the next turn. Muse runs commands in its own sandbox, except in **Allow all**,
+  which turns the sandbox off and never asks. Choosing **Allow all** restarts Muse
+  on the same chat once any running turn ends. Leaving it has Muse ask at once,
+  and restarts it with the sandbox back on when the turn ends. A chat that came
+  from a Muse terminal started with `--approval-mode never` shows **Allow all in
+  sandbox** and keeps the sandbox until you choose another mode. Contributor mode is always off and contributor models are not
   offered.
 
 Usage and cost are what the agent reports.

@@ -75,9 +75,9 @@ export const PROVIDERS = {
     name: "Muse",
     models: [["Default model", "The model Muse is set to use"]],
     modes: [
-      ["Ask before unmatched", "Ask for approval when no permission rule covers the action"],
-      ["Ask on request", "Ask for approval only when the action requires it"],
-      ["Allow all", "Run every action without asking for approval"],
+      ["Ask before unmatched", "Stay in Muse's sandbox; ask when no permission rule covers an action"],
+      ["Ask on request", "Stay in Muse's sandbox; ask only when an action needs more"],
+      ["Allow all", "Run every action without asking, with Muse's sandbox off"],
     ],
   },
   omp: {

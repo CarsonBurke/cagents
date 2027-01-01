@@ -2017,9 +2017,15 @@ impl Handle {
     /// change with later account settings edits or provider mode events, only
     /// when the provider restarts in a new permission mode.
     pub fn delegation_restrictions(&self) -> Vec<crate::agent_execution::permission::Restriction> {
+        self.confinement().restrictions
+    }
+
+    /// [`Self::delegation_restrictions`], and whether the process runs without
+    /// its provider's usual sandbox, both of the same process.
+    pub fn confinement(&self) -> crate::agent_execution::permission::Confinement {
         match &self.0 {
-            Owner::Local(local) => local.delegation_restrictions(),
-            Owner::Remote(remote) => remote.delegation_restrictions(),
+            Owner::Local(local) => local.confinement(),
+            Owner::Remote(remote) => remote.confinement(),
         }
     }
     /// What the leading pending request asks, in a line, read in place rather
