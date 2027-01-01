@@ -32,6 +32,8 @@ pub struct Setting<'a, Message> {
     keywords: String,
     choices: &'a [String],
     line: Line,
+    /// What the keyboard goes on from: see [`Setting::hands_keyboard_to`].
+    keeps_keyboard: Option<widget::Id>,
 }
 
 /// How a setting's row lies in its card.
@@ -83,6 +85,14 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
     /// (hidden while an [`Self::error`] is shown).
     pub fn warning(mut self, warning: Option<&'a str>) -> Self {
         self.warning = warning;
+        self
+    }
+
+    /// Gives the keyboard to `control`, which the setting holds, when the
+    /// setting's control that has it goes, even as the change that takes it
+    /// moves the rest beside the name or beneath it.
+    pub fn hands_keyboard_to(mut self, control: widget::Id) -> Self {
+        self.keeps_keyboard = Some(control);
         self
     }
 
@@ -198,7 +208,17 @@ impl<'a, Message: Clone + 'a> Setting<'a, Message> {
             children.push(gap(rhythm::LABEL_TO_CONTROL));
             children.push(design::description(warning).into());
         }
-        crate::interaction::focus_group(widget::column::with_children(children).width(Length::Fill))
+        let row = crate::interaction::focus_group(
+            widget::column::with_children(children).width(Length::Fill),
+        );
+        match self.keeps_keyboard {
+            Some(control) => crate::interaction::region_focus_fallback(
+                row,
+                crate::interaction::Watch::Leaving,
+                control,
+            ),
+            None => row,
+        }
     }
 }
 
@@ -307,6 +327,7 @@ pub fn field<'a, Message: Clone + 'a>(
         switch: false,
         choices: &[],
         line: Line::Ordinary,
+        keeps_keyboard: None,
     }
 }
 

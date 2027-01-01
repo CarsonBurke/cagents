@@ -33,6 +33,8 @@ struct Window {
     changes: usize,
     /// Those that everything is to take in as well.
     included: Vec<usize>,
+    /// Whether the last change waits for its answer.
+    waiting: bool,
     cache: Option<Cache>,
     renderer: cosmic::Renderer,
 }
@@ -71,6 +73,7 @@ impl Window {
             size: WINDOW,
             changes: 0,
             included: Vec::new(),
+            waiting: false,
             cache: Some(Cache::new()),
             renderer: headless_renderer(),
         }
@@ -86,7 +89,8 @@ impl Window {
         let mut control = multi_select("devices", "Devices", self.options.clone(), &self.chosen)
             .every("Every device", Some(Icon::Grid))
             .placeholder("No devices")
-            .search("Find a device");
+            .search("Find a device")
+            .waiting(self.waiting);
         if self.footer {
             control = control.footer(FOOTER);
         }
@@ -517,6 +521,44 @@ fn typing_leaves_what_matches_and_enter_chooses_it() {
     assert_eq!(window.said(), NO_MATCHES);
     window.key(key::Named::Enter);
     assert_eq!(window.chosen, these([11]));
+}
+
+/// A change that another computer saves takes a moment. The list, the search
+/// and the keyboard are where they were once it did.
+#[test]
+fn an_open_list_stays_while_a_change_waits_and_takes_no_other() {
+    for count in [3, 12] {
+        let mut window = Window::new(devices(count), these([]));
+        window.open();
+        window.key(key::Named::ArrowDown);
+        window.key(key::Named::Enter);
+        assert_eq!(window.chosen, these([0]));
+        let said = window.said().to_owned();
+
+        window.waiting = true;
+        window.key(key::Named::ArrowDown);
+        window.key(key::Named::Enter);
+        let row = window.get("devices.option.1").bounds().center();
+        window.click(row);
+        assert!(window.state.is_open());
+        assert_eq!(window.chosen, these([0]), "one change at a time");
+        assert_eq!(window.said(), said);
+
+        window.waiting = false;
+        window.key(key::Named::Enter);
+        assert_eq!(window.chosen, these([0, 1]), "{count} options");
+
+        // One closed meanwhile keeps the keyboard, and opens once it can.
+        window.waiting = true;
+        window.key(key::Named::Escape);
+        assert!(!window.state.is_open());
+        assert!(window.focused("devices.value"));
+        window.key(key::Named::Enter);
+        assert!(!window.state.is_open());
+        window.waiting = false;
+        window.key(key::Named::Enter);
+        assert!(window.state.is_open());
+    }
 }
 
 /// A few letters of "Every device" and Enter would choose the lot.

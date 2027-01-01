@@ -43,6 +43,7 @@ struct OfMany<'a> {
     icon: Option<Icon>,
     note: Option<Cow<'a, str>>,
     matching: Option<Range<usize>>,
+    waits: bool,
 }
 
 /// Whether one of several options is chosen.
@@ -121,6 +122,7 @@ impl<'a, Message> OptionRow<'a, Message> {
             icon,
             note: None,
             matching: None,
+            waits: false,
         });
         self
     }
@@ -139,6 +141,15 @@ impl<'a, Message> OptionRow<'a, Message> {
     pub fn matching(mut self, range: Option<Range<usize>>) -> Self {
         if let Some(row) = &mut self.of_many {
             row.matching = range;
+        }
+        self
+    }
+
+    /// Mutes the name of a row [`Self::of_many`] that can't be picked until the
+    /// last change has its answer.
+    pub fn waits(mut self, waits: bool) -> Self {
+        if let Some(row) = &mut self.of_many {
+            row.waits = waits;
         }
         self
     }
@@ -309,7 +320,13 @@ impl<'a, Message: Clone + 'a> From<OptionRow<'a, Message>> for Element<'a, Messa
         let title_widget: Element<'a, Message> = if let Some(row) = of_many {
             let matching: Vec<_> = row.matching.into_iter().collect();
             trailing_apart(
-                fade_text(title.clone()).highlight(&matching, cosmic::theme::Text::Default),
+                fade_text(title.clone())
+                    .class(if row.waits {
+                        cosmic::theme::Text::Custom(design::muted_text)
+                    } else {
+                        cosmic::theme::Text::Default
+                    })
+                    .highlight(&matching, cosmic::theme::Text::Default),
                 row.note
                     .map(|note| {
                         Element::from(
