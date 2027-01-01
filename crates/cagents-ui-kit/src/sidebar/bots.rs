@@ -190,13 +190,24 @@ pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
     rail::Badges { news, activity }
 }
 
-/// How much `news` asks of the person beside other news.
+/// How much `news` asks of the person beside other news. An agent's states
+/// keep their order. A problem with the row itself yields only to an agent
+/// that waits, and what goes on by itself yields to any news.
 fn urgency(news: rail::News) -> u8 {
     match news {
-        rail::News::Agent(state) if state.waits_on_user() => 3,
-        rail::News::Warning => 2,
-        rail::News::Agent(_) => 1,
-        rail::News::Unread | rail::News::Count(_) => 0,
+        rail::News::Agent(state) => match state {
+            AttentionState::Approval
+            | AttentionState::Plan
+            | AttentionState::Question
+            | AttentionState::Waiting => 5,
+            AttentionState::Failed | AttentionState::Limited => 3,
+            AttentionState::Unconfirmed => 2,
+            AttentionState::Unread => 1,
+            AttentionState::Working | AttentionState::UsageWait | AttentionState::Background => 0,
+        },
+        rail::News::Warning => 4,
+        rail::News::Unread => 1,
+        rail::News::Count(_) => 0,
     }
 }
 

@@ -3514,11 +3514,7 @@ pub(super) fn project_view<'a>(
     // Folded, the header speaks for every row under it, so its unread mark
     // stands for their work; open, the rows show their own.
     let unfinished_mark = unfinished_status(unfinished, header_attention);
-    let mut own = rail::Badges::folded(header_attention);
-    if unfinished_mark.is_some() {
-        own.news = Some(rail::News::Agent(AttentionState::Unconfirmed));
-    }
-    let bots_news = bots::folded_news(folded_bots, own);
+    let bots_news = bots::folded_news(folded_bots, header_marks(unfinished, header_attention));
     let indicator = if let Some(news) = bots_news {
         Some(crate::interaction::tooltip(
             in_slot(bots::news_mark(news)),
@@ -4722,6 +4718,18 @@ fn in_slot<Message: 'static>(mark: Element<'static, Message>) -> Element<'static
     widget::container(mark)
         .center_x(Length::Fixed(ROW_STATUS_WIDTH))
         .into()
+}
+
+/// What a project's header is marked for, its bots aside.
+pub(super) fn header_marks(
+    unfinished: Option<&Unfinished>,
+    attention: AttentionSummary,
+) -> rail::Badges {
+    let mut marks = rail::Badges::folded(attention);
+    if Unfinished::shows(unfinished, attention) {
+        marks.news = Some(rail::News::Agent(AttentionState::Unconfirmed));
+    }
+    marks
 }
 
 /// The mark of a row whose stopped chats left something that neither a

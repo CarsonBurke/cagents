@@ -141,11 +141,46 @@ fn a_folded_project_shows_the_most_pressing_mark() {
     assert_eq!(bots::folded_news(&[&told], chats(None)), Some(News::Unread));
     assert_eq!(bots::folded_news(&[&told], cut_off), None);
     assert_eq!(bots::folded_news(&all, cut_off), Some(waiting));
+    // What a chat left unfinished or running hides no bot that failed, and
+    // what goes on by itself hides no news at all.
+    let failed = SidebarBot {
+        warning: Some(BotWarning {
+            reason: "The last run failed".into(),
+            failed: true,
+        }),
+        ..SidebarBot::default()
+    };
+    let failure = News::Agent(AttentionState::Failed);
+    assert_eq!(bots::folded_news(&[&failed], cut_off), Some(failure));
+    for state in [AttentionState::Background, AttentionState::UsageWait] {
+        let goes_on = chats(Some(News::Agent(state)));
+        assert_eq!(bots::folded_news(&[&failed], goes_on), Some(failure));
+        assert_eq!(bots::folded_news(&[&told], goes_on), Some(News::Unread));
+    }
     assert_eq!(bots::folded_news(&[], chats(None)), None);
     assert_eq!(
         bots::folded_need(&all).as_deref(),
         Some("2 bots need a look")
     );
+}
+
+/// A chat cut off is marked by the header though no count says so, and a bot
+/// with news must not take that mark's place.
+#[test]
+fn a_folded_projects_cut_off_chat_keeps_its_mark_beside_a_bots_news() {
+    let left = left_words("start refused", None);
+    let nothing = AttentionSummary::default();
+    let marks = project_list::header_marks(left.as_ref(), nothing);
+    assert_eq!(
+        marks.news,
+        Some(rail::News::Agent(AttentionState::Unconfirmed))
+    );
+    assert_eq!(project_list::header_marks(None, nothing).news, None);
+    let told = SidebarBot {
+        unread: true,
+        ..SidebarBot::default()
+    };
+    assert_eq!(bots::folded_news(&[&told], marks), None);
 }
 
 #[test]
