@@ -522,6 +522,14 @@ impl Cagents {
         rows
     }
 
+    /// What goes to each place the switcher would list.
+    pub(super) fn workspace_actions(&self) -> HashMap<WorkspaceDestination, SidebarAction> {
+        self.build_workspace_switcher_rows()
+            .into_iter()
+            .map(|row| (row.destination, row.action))
+            .collect()
+    }
+
     /// How to go to `current` where that leads to its project's page: to a
     /// folder, or to a repository's main checkout that shows it.
     fn page_activation(&self, current: Current<'_>) -> Option<Activation> {

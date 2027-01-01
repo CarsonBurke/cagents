@@ -72,6 +72,7 @@ mod ingress;
 mod inspector_place;
 mod inspector_toolbar;
 mod phone_ui;
+mod place_trail;
 use crate::editor_assistance::{
     self, OpenDocument, RoutedEvent, RuntimeEventOutcome, RuntimeEventPolicy,
 };
@@ -756,6 +757,7 @@ pub struct Cagents {
     keyboard_layout: Option<iced::core::keyboard::Layout>,
     tab_history: crate::tab_history::TabHistory<CardId>,
     workspace_history: crate::tab_history::TabHistory<WorkspaceDestination>,
+    place_trail: place_trail::PlaceTrail,
     workspace_cycle_modifiers: keyboard::Modifiers,
     keyboard_modifiers: keyboard::Modifiers,
     /// A utility pane the user asked for while its only pane was mid-close;
@@ -1982,6 +1984,7 @@ impl Application for Cagents {
             keyboard_layout: None,
             tab_history: crate::tab_history::TabHistory::default(),
             workspace_history,
+            place_trail: Default::default(),
             workspace_cycle_modifiers: keyboard::Modifiers::empty(),
             keyboard_modifiers: keyboard::Modifiers::empty(),
             reopen_utility: None,
