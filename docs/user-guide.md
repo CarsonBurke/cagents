@@ -3410,7 +3410,9 @@ A chat offers what its agent supports:
 - **Antigravity**: its models, thinking levels and modes, approvals, stop, and
   images where it accepts them. Choosing **Always proceed**, or leaving it for a
   mode that asks, restarts Antigravity on the same chat once any running turn
-  ends, and the chat keeps that choice when it is reopened. Antigravity may still
+  ends, and the chat keeps that choice when it is reopened. Until it restarts, the
+  control beside the message box says **Next turn**, and the chat asks, or doesn't,
+  as before. Antigravity may still
   ask, for a subagent's edits and, on accounts an organization manages, for `.env`
   files and what is in `.git` and `.vscode`. While a turn runs, cagents allows
   those for you, one at a time, where they are the project's own files and your

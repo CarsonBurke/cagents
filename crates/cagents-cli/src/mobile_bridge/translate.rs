@@ -758,7 +758,7 @@ fn mode_until_turn_ends(
 ) -> Option<(&str, Cow<'static, str>)> {
     let next = snapshot.next_permission_mode.as_deref()?;
     let now = snapshot.permission_mode.as_deref();
-    let runs = snapshot.busy || snapshot.waiting_on_subagent_access();
+    let runs = snapshot.busy || snapshot.work_keeps_earlier_mode(provider);
     if !runs || now == Some(next) {
         return None;
     }

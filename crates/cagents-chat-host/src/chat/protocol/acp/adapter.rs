@@ -756,6 +756,19 @@ impl Adapter for Acp {
             })
     }
 
+    fn settle_mode_at_exit(&mut self) -> Vec<Event> {
+        let Some(next) = self.mode_ahead() else {
+            return Vec::new();
+        };
+        // One that asks was saved as it was chosen, so the conversation reopens
+        // in it. Always proceed isn't until a process runs so.
+        (next != BYPASS)
+            .then(|| Event::PermissionMode(Some(next.to_owned())))
+            .into_iter()
+            .chain([Event::NextPermissionMode(None)])
+            .collect()
+    }
+
     fn outcome_pending(&self) -> bool {
         self.turn
             .as_ref()
@@ -900,7 +913,26 @@ impl Adapter for Acp {
     }
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
-        let mut step = self.dispatch_command(command)?;
+        let waited = self.restart_to.clone();
+        let mut step = match self.dispatch_command(command) {
+            // A mode the agent doesn't offer withdraws the one that waited all
+            // the same, which a refusal alone wouldn't say.
+            Err(message) if self.restart_to != waited => Step {
+                events: vec![
+                    self.standing_status(),
+                    Event::Error {
+                        message,
+                        fatal: false,
+                    },
+                ],
+                ..Step::default()
+            },
+            dispatched => dispatched?,
+        };
+        if self.restart_to != waited {
+            step.events
+                .push(Event::NextPermissionMode(self.restart_to.clone()));
+        }
         self.publish_awaiting(&mut step);
         self.annotate_restart(&mut step);
         Ok(step)

@@ -592,10 +592,13 @@ impl Actor {
                     // The process stays in its mode; what was queued behind
                     // the turn the change waited on goes now.
                     Err(message) => self.provider_step(Step {
-                        events: vec![Event::Error {
-                            message,
-                            fatal: false,
-                        }],
+                        events: vec![
+                            Event::NextPermissionMode(None),
+                            Event::Error {
+                                message,
+                                fatal: false,
+                            },
+                        ],
                         ..Step::default()
                     })?,
                 }
