@@ -1981,7 +1981,7 @@ impl Cagents {
                 outcome,
             } => self.terminal_released(card, terminal, outcome),
             Message::TerminalReleaseDue(due) => self.terminal_release_due(due),
-            Message::CloseChatAgain(card, held) => self.close_chat_again(card, held),
+            Message::CloseChatAgain(card, tries) => self.close_chat_again(card, tries),
             action @ (Message::SaveAndCloseRepository(id) | Message::OverwriteAndCloseRepository(id)) => {
                 if self.dialogs.dirty_repository_close.as_ref().is_none_or(|close| close.card != id) {
                     return Task::none();

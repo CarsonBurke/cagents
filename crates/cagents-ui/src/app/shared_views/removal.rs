@@ -147,11 +147,14 @@ impl Cagents {
     /// again counts every chat as shared until the registry says otherwise,
     /// and it never says so of one kept here alone, as those in a bot's place
     /// are, or of one a bot took out of its channel while the person was in it.
+    /// One that left a view may be on its way to another, which then lists it.
     fn chat_in_no_view(&self, card: CardId) -> bool {
         self.card_state(card)
             .is_some_and(|state| matches!(state.kind, CardKind::Chat(_)))
             && !self.registry_may_list(card)
-            && (self.durable.local_only_cards.contains(&card) || !self.shared_views_unanswered())
+            && !self.pane_transfer_pending(card)
+            && (self.durable.local_only_cards.contains(&card)
+                || (!self.awaits_new_placement(card) && !self.shared_views_unanswered()))
     }
 
     /// The removal of `before`, which the registry holds in `scope`, as

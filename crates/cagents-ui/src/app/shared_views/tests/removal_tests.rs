@@ -1489,9 +1489,13 @@ fn settled_here(app: &mut Cagents, pane: &Pane) {
     }
 }
 
+fn held_up(app: &Cagents, card: CardId) -> usize {
+    app.terminal_close_state.held_chats[&card].tries
+}
+
 fn close_again(app: &mut Cagents, card: CardId) {
-    let held = app.terminal_close_state.held_chats[&card];
-    drop(app.update(Message::CloseChatAgain(card, held)));
+    let tries = held_up(app, card);
+    drop(app.update(Message::CloseChatAgain(card, tries)));
 }
 
 /// What closing a chat takes out of its view can differ from it for a moment.
@@ -1510,7 +1514,12 @@ fn a_chat_its_views_hold_up_closes_by_itself_once_they_agree() {
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(notices(&app).is_empty(), "{:?}", notices(&app));
 
-        let first = app.terminal_close_state.held_chats[&card];
+        assert!(
+            !app.close_control_enabled(card),
+            "its tab says it is closing"
+        );
+
+        let first = held_up(&app, card);
         close_again(&mut app, card);
         assert!(app.card_state(card).unwrap().existence.is_open());
         assert!(notices(&app).is_empty(), "{:?}", notices(&app));
@@ -1547,7 +1556,7 @@ fn a_chat_its_views_keep_holding_up_says_why_it_stays() {
     let notices = notices(&app);
     assert_eq!(notices.len(), 1, "{notices:?}");
     assert!(
-        notices[0].contains("keeps changing in another window"),
+        notices[0].contains("couldn't catch up with the latest changes"),
         "{notices:?}"
     );
 
@@ -1565,11 +1574,17 @@ fn a_held_up_close_keeps_a_pane_that_moved_on_to_another_conversation() {
     let card = pane.id;
     changed_elsewhere(&mut app, &pane);
     drop(app.request_chat_close(card));
-    settled_here(&mut app, &pane);
-    let CardKind::Chat(session) = &mut app.card_state_mut(card).unwrap().kind else {
-        panic!("the pane is a chat")
-    };
-    session.id = TerminalId::new();
+    // Another window cleared it: the pane goes on under the same chat.
+    let listed = app
+        .workspace_model
+        .views
+        .iter()
+        .flat_map(|view| &view.panes)
+        .find(|listed| listed.id == card)
+        .unwrap()
+        .kind
+        .clone();
+    app.card_state_mut(card).unwrap().kind = listed;
     close_again(&mut app, card);
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(app.terminal_close_state.held_chats.is_empty());
@@ -1578,6 +1593,89 @@ fn a_held_up_close_keeps_a_pane_that_moved_on_to_another_conversation() {
         notices.len() == 1 && notices[0].contains("moved on to another conversation"),
         "{notices:?}"
     );
+}
+
+/// A chat another window moved leaves one view before the other is known to
+/// list it. Closed in between, it goes from the view it moved to as well.
+#[test]
+fn a_chat_closed_on_its_way_between_views_leaves_the_one_it_moved_to() {
+    let (mut app, source, destination, pane) = retained_chat_move_fixture();
+    let (tx, _rx) = test_model_channel();
+    app.workspace_model_tx = tx;
+    let card = pane.id;
+    let (from, to) = (Scope::Channel(source), Scope::Channel(destination));
+    let left = app
+        .workspace_model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == from)
+        .unwrap();
+    left.panes.retain(|listed| listed.id != card);
+    left.retired.push(card);
+    left.revision += 1;
+    let revision = left.revision;
+    app.shared_views.view_sequences.insert(from, revision);
+
+    drop(app.begin_chat_close(card));
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(held_up(&app, card), 1);
+
+    match app
+        .workspace_model
+        .views
+        .iter_mut()
+        .find(|view| view.scope == to)
+    {
+        Some(view) => view.panes.push(pane),
+        None => app.workspace_model.views.push(View {
+            scope: to.clone(),
+            revision: 1,
+            panes: vec![pane],
+            retired: Vec::new(),
+            chat_pane_successions: Vec::new(),
+        }),
+    }
+    drop(app.reconcile_shared_views());
+    close_again(&mut app, card);
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert!(
+        app.shared_views
+            .pending
+            .iter()
+            .any(|(_, scope, change)| *scope == to && change.pane_id() == card),
+        "the view it moved to lets it go"
+    );
+}
+
+/// A held-up close neither asks its question over what the person opened since
+/// nor closes anything while an update is about to take the window. It waits
+/// its turn, and no one is told to close it again.
+#[test]
+fn a_held_up_close_waits_for_an_update_and_for_the_queue() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    changed_elsewhere(&mut app, &pane);
+    drop(app.request_chat_close(card));
+    settled_here(&mut app, &pane);
+    app.window_exit.update_prepared = true;
+    close_again(&mut app, card);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(app.terminal_close_state.held_chats.is_empty());
+    assert!(app.close_waiting_its_turn(card));
+
+    // Its turn comes while its views differ again.
+    changed_elsewhere(&mut app, &pane);
+    app.window_exit.update_prepared = false;
+    drop(app.next_queued_card_close());
+    assert_eq!(held_up(&app, card), 1);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+    settled_here(&mut app, &pane);
+    close_again(&mut app, card);
+    if app.dialogs.chat_close_confirm.is_some() {
+        drop(app.confirm_chat_close());
+    }
+    assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 
 /// A chat closed in a worktree's view never comes back there, so its refused

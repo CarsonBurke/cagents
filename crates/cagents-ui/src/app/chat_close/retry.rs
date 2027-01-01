@@ -19,22 +19,32 @@ const WAITS: [Duration; 5] = [
 ];
 
 /// A chat's close that waits to be made again.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HeldClose {
+#[derive(Debug, Clone)]
+pub(in crate::app) struct HeldClose {
     /// The conversation the person closed. The pane may hold another by then,
     /// which they haven't.
-    session: TerminalId,
+    conversation: chat::Session,
     /// Whether the question its close asks, if any, was answered.
     answered: bool,
-    /// How often it has been held up.
-    tries: usize,
+    /// How often it has been held up, which tells its timers apart.
+    pub(in crate::app) tries: usize,
+}
+
+/// Whether a pane that held `closed` as the person closed it, and holds
+/// `current` now, still holds the same conversation.
+fn still_holds(closed: &chat::Session, current: &chat::Session) -> bool {
+    if closed.is_unstarted() && current.is_unstarted() {
+        closed.id == current.id
+    } else {
+        chat_ui::returned_pane_source_matches(closed, current)
+    }
 }
 
 impl Cagents {
-    fn closing_conversation(&self, card: CardId) -> Option<TerminalId> {
+    fn closing_conversation(&self, card: CardId) -> Option<&chat::Session> {
         let state = self.card_state(card)?;
         match &state.kind {
-            CardKind::Chat(session) if state.existence.is_open() => Some(session.id),
+            CardKind::Chat(session) if state.existence.is_open() => Some(session),
             _ => None,
         }
     }
@@ -52,81 +62,103 @@ impl Cagents {
         card: CardId,
         answered: bool,
     ) -> Task<Message> {
+        let earlier = self.terminal_close_state.held_chats.remove(&card);
         // A fenced pane waits for nothing this window can settle.
-        let session = self
+        let conversation = self
             .closing_conversation(card)
-            .filter(|_| !self.shared_views.quarantined.contains(&card));
-        let Some(session) = session else {
-            self.forget_held_chat_close(card);
+            .filter(|_| !self.shared_views.quarantined.contains(&card))
+            .cloned();
+        let Some(conversation) = conversation else {
             return Task::none();
         };
-        let held = self
-            .terminal_close_state
-            .held_chats
-            .entry(card)
-            .or_insert(HeldClose {
-                session,
+        let mut held = earlier
+            .filter(|held| still_holds(&held.conversation, &conversation))
+            .unwrap_or(HeldClose {
+                conversation,
                 answered,
                 tries: 0,
             });
-        held.answered |= answered;
         let Some(wait) = WAITS.get(held.tries).copied() else {
-            self.forget_held_chat_close(card);
             self.report_held_chat_close(card);
             return Task::none();
         };
+        held.answered |= answered;
         held.tries += 1;
-        let held = *held;
-        tracing::debug!(%card, tries = held.tries, "a chat's close waits for its views");
+        let tries = held.tries;
+        tracing::debug!(%card, tries, "a chat's close waits for its views");
+        self.terminal_close_state.held_chats.insert(card, held);
         // What was captured may be what no longer holds. Nothing is said yet.
         self.shared_views.removals.remove(&card);
         self.resolve_notice(NoticeKey::CloseKept(card));
         cosmic::task::future(async move {
             tokio::time::sleep(wait).await;
-            Message::CloseChatAgain(card, held)
+            Message::CloseChatAgain(card, tries)
         })
     }
 
-    /// Makes the close `held` again, unless another took its place.
-    pub(in crate::app) fn close_chat_again(
-        &mut self,
-        card: CardId,
-        held: HeldClose,
-    ) -> Task<Message> {
-        if self.terminal_close_state.held_chats.get(&card) != Some(&held) {
+    /// Makes `card`'s close again after it was held up for the `tries`th time,
+    /// unless another close took its place.
+    pub(in crate::app) fn close_chat_again(&mut self, card: CardId, tries: usize) -> Task<Message> {
+        let Some(held) = self
+            .terminal_close_state
+            .held_chats
+            .get(&card)
+            .filter(|held| held.tries == tries)
+        else {
             return Task::none();
-        }
-        if self.pane_close_owned(card) {
+        };
+        let answered = held.answered;
+        let same = self
+            .closing_conversation(card)
+            .map(|current| still_holds(&held.conversation, current));
+        let same = match same {
+            Some(same) if !self.pane_close_owned(card) => same,
+            _ => {
+                self.forget_held_chat_close(card);
+                return Task::none();
+            }
+        };
+        if !same {
             self.forget_held_chat_close(card);
+            let message = format!(
+                "{} moved on to another conversation as you closed it, so it was kept open. Close it again if you don't need that one either.",
+                self.notice_pane_subject(card)
+            );
+            self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
             return Task::none();
         }
-        match self.closing_conversation(card) {
-            Some(session) if session == held.session => {}
-            Some(_) => {
-                self.forget_held_chat_close(card);
-                let message = format!(
-                    "{} moved on to another conversation as you closed it, so it was kept open. Close it again if you don't need that one either.",
-                    self.notice_pane_subject(card)
-                );
-                self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
-                return Task::none();
-            }
-            None => {
-                self.forget_held_chat_close(card);
-                return Task::none();
-            }
+        // The person has gone on to something else, or an update is about to
+        // take the window. It closes, and asks what it has to, after that.
+        if self.close_queue_held() {
+            self.forget_held_chat_close(card);
+            self.queue_card_close(card, false);
+            return Task::none();
         }
-        if held.answered {
+        let task = if answered {
             self.begin_chat_close(card)
         } else {
             self.continue_chat_close(card)
+        };
+        // Not held up again, it went ahead or waits for something else.
+        if self
+            .terminal_close_state
+            .held_chats
+            .get(&card)
+            .is_some_and(|held| held.tries == tries)
+        {
+            self.forget_held_chat_close(card);
         }
+        task
     }
 
     /// Says why `card` is still open and what to do about it.
     fn report_held_chat_close(&mut self, card: CardId) {
-        let subject = self.notice_pane_subject(card);
-        if self.shared_views_unanswered() {
+        let listed = self
+            .workspace_model
+            .views
+            .iter()
+            .any(|view| view.panes.iter().any(|pane| pane.id == card));
+        if !listed && self.shared_views_unanswered() {
             let message = format!(
                 "Cagents is still finding out whether other windows show {}, so it was kept open. Close it again once Cagents has finished connecting.",
                 self.notice_pane_name(card)
@@ -140,11 +172,14 @@ impl Cagents {
         }
         let message = if self.registry_may_list(card) {
             format!(
-                "{subject} is still being shared with your other windows, so it was kept open. Close it again in a moment."
+                "{} is still being shared with your other windows, so it was kept open. Close it again in a moment.",
+                self.notice_pane_subject(card)
             )
         } else {
             format!(
-                "{subject} keeps changing in another window, so it was kept open. Close it there, or restart this window and close it again."
+                "This window couldn't catch up with the latest changes to {}, so it was kept open. Close it again, or restart cagents if that doesn't help.",
+                self.notice_pane_name(card)
+                    .unwrap_or_else(|| "this chat".to_owned())
             )
         };
         self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));

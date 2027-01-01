@@ -460,8 +460,9 @@ pub enum Message {
     },
     /// The timer for releasing closed panes' terminals again fired.
     TerminalReleaseDue(Instant),
-    /// A chat's close that its shared views held up is due to be made again.
-    CloseChatAgain(CardId, chat_close::HeldClose),
+    /// A chat's close that its shared views held up is due to be made again,
+    /// after the count of times it was.
+    CloseChatAgain(CardId, usize),
     SaveAndCloseRepository(CardId),
     OverwriteAndCloseRepository(CardId),
     DiscardAndCloseRepository(CardId),

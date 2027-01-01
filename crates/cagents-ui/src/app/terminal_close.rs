@@ -764,7 +764,7 @@ impl Cagents {
     /// Whether the next queued pane has to wait: for a close under way, or for
     /// whatever would drop the message that starts it. The update tail tries
     /// again once none of them hold.
-    fn close_queue_held(&self) -> bool {
+    pub(super) fn close_queue_held(&self) -> bool {
         self.closes_under_way().next().is_some()
             || self.window_exit.update_prepared
             || self.modal_is_open()
@@ -850,7 +850,11 @@ impl Cagents {
             }
             // Started, it holds the queue until it settles. Otherwise it was
             // turned away, and nothing else would tell the reader.
-            if !self.close_queue_held() && open(self) && !self.pane_close_owned(card) {
+            if !self.close_queue_held()
+                && open(self)
+                && !self.pane_close_owned(card)
+                && !self.terminal_close_state.held_chats.contains_key(&card)
+            {
                 kept.push(card);
             }
         }
@@ -891,6 +895,7 @@ impl Cagents {
             })
             || self.terminal_close_state.completed_release == Some(card)
             || self.terminal_close_state.queued.contains(card)
+            || self.terminal_close_state.held_chats.contains_key(&card)
     }
 
     /// Whether a pane's Close control takes a press. One waiting its turn

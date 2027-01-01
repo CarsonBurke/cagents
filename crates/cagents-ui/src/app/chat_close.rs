@@ -16,7 +16,7 @@ use super::*;
 use crate::{agent::Provider, chat};
 
 mod retry;
-pub use retry::HeldClose;
+pub(super) use retry::HeldClose;
 
 const CANCEL: &str = "dialog.chat-close.cancel";
 const CONFIRM: &str = "dialog.chat-close.confirm";
