@@ -519,13 +519,16 @@ impl RemoteActor {
             Ok(()) => match answer.recv_timeout(READ_WAIT) {
                 Ok(answer) => answer.map_err(ReadFailure::from),
                 Err(_) => Err(ReadFailure {
-                    message: "The saved messages are still being read".into(),
+                    message: STILL_READING.into(),
                     transient: true,
                 }),
             },
         })
     }
 }
+
+/// Why a question about the saved conversation has no answer yet.
+const STILL_READING: &str = "The saved messages are still being read";
 
 /// What was saved when it was opened.
 enum Reading {
