@@ -533,6 +533,50 @@ fn an_approval_only_codex_command_uses_the_stricter_default_sandbox() {
     );
 }
 
+/// Under Codex's `on-failure` only the person ever answers, and its own
+/// reviewer can under `on-request`, which allows as much.
+#[cfg(feature = "host")]
+#[test]
+fn a_codex_command_keeps_the_person_answering_for_either_agent() {
+    let codex = |mode| Ceiling::confirmed(Provider::Codex, Some(mode));
+    let on_failure = codex("on-failure/workspace-write");
+    let on_request = codex("on-request/workspace-write");
+    for (requester, creator) in [(&on_failure, &on_request), (&on_request, &on_failure)] {
+        let child = |mode| requester.child_within_both(creator, Provider::Codex, mode);
+        for mode in [None, Some("on-request"), Some("on-request/workspace-write")] {
+            assert_eq!(
+                child(mode).as_deref(),
+                Ok("on-failure/workspace-write"),
+                "{mode:?}"
+            );
+        }
+        // Nothing but that policy changes.
+        assert_eq!(
+            child(Some("on-request/read-only")).as_deref(),
+            Ok("on-failure/read-only")
+        );
+        assert_eq!(
+            child(Some("untrusted")).as_deref(),
+            Ok("untrusted/workspace-write")
+        );
+        assert!(child(Some("never")).is_err());
+    }
+    // Also where the mode is neither agent's own.
+    for (requester, creator) in [
+        (&on_failure, &codex("on-request/read-only")),
+        (&codex("on-request/read-only"), &on_failure),
+    ] {
+        assert_eq!(
+            requester
+                .child_within_both(creator, Provider::Codex, None)
+                .as_deref(),
+            Ok("on-failure/read-only")
+        );
+    }
+    let asks = on_request.child_within_both(&on_request, Provider::Codex, None);
+    assert_eq!(asks.as_deref(), Ok("on-request/workspace-write"));
+}
+
 #[test]
 fn an_omitted_mode_is_inherited_from_the_same_provider() {
     for (provider, mode, inherited) in [
@@ -2554,17 +2598,18 @@ fn a_child_of_a_conversation_launched_with_on_failure_gets_that_too() {
             "on-request/workspace-write"
         );
     }
-    // It admits what `on-request` does.
+    // It admits what `on-request` does, and has the person answer there too.
     let ceiling =
         Ceiling::conversation(Provider::Codex, Some("workspaceWrite"), &recipe(&launched));
     for (mode, admitted) in [
-        ("on-request/workspace-write", true),
-        ("untrusted/read-only", true),
-        ("never/workspace-write", false),
-        ("on-request/danger-full-access", false),
+        ("on-request", Some("on-failure/workspace-write")),
+        ("on-request/read-only", Some("on-failure/read-only")),
+        ("untrusted/read-only", Some("untrusted/read-only")),
+        ("never/workspace-write", None),
+        ("on-request/danger-full-access", None),
     ] {
         let given = ceiling.child(Provider::Codex, Some(mode));
-        assert_eq!(given.is_ok(), admitted, "{mode}");
+        assert_eq!(given.ok().as_deref(), admitted, "{mode}");
     }
 }
 

@@ -1150,7 +1150,8 @@ impl Ceiling {
     /// nothing asks. A Codex request without a sandbox takes this session's
     /// sandbox when it is a Codex session too, and otherwise the strictest
     /// pinned mode's no looser than accepting edits: a policy named alone asks
-    /// for that policy, not for leaving the sandbox.
+    /// for that policy, not for leaving the sandbox. A Codex session with
+    /// `on-failure` gives that for `on-request` too ([`Self::keeps_person`]).
     pub fn child(&self, provider: Provider, requested: Option<&str>) -> Result<String, String> {
         self.child_of("This agent", provider, requested)
     }
@@ -1193,7 +1194,7 @@ impl Ceiling {
             Provider::Codex => {
                 let (approval, sandbox) = codex(requested).ok_or_else(unrankable)?;
                 let sandbox = sandbox.unwrap_or_else(|| self.codex_child_sandbox());
-                Mode::Codex(approval, sandbox)
+                self.keeps_person(Mode::Codex(approval, sandbox))
             }
             _ => Mode::parse(provider, requested).ok_or_else(unrankable)?,
         };
@@ -1394,6 +1395,20 @@ impl Ceiling {
         Ok(())
     }
 
+    /// `mode` for a child, with `on-failure` in the place of Codex's
+    /// `on-request` where this session has that itself. Both allow as much, but
+    /// Codex's own reviewer can answer under `on-request`, as the account's
+    /// configuration says, and only the person ever does under `on-failure`.
+    fn keeps_person(&self, mode: Mode) -> Mode {
+        match (self.mode, mode) {
+            (
+                Some(Mode::Codex(Approval::OnFailure, _)),
+                Mode::Codex(Approval::OnRequest, sandbox),
+            ) => Mode::Codex(Approval::OnFailure, sandbox),
+            _ => mode,
+        }
+    }
+
     fn codex_child_sandbox(&self) -> Sandbox {
         match self.mode {
             Some(Mode::Codex(_, sandbox)) => sandbox,
@@ -1405,7 +1420,9 @@ impl Ceiling {
     /// Bind a launch to both the requesting agent and the original creator of
     /// a saved command. An approval-only Codex request uses the stricter of
     /// their default sandboxes. For an omitted mode, try either agent's default
-    /// before looking for the most permissive mode both admit.
+    /// before looking for the most permissive mode both admit. Where only the
+    /// person answers for either, so it is for the child
+    /// ([`Self::keeps_person`]).
     #[cfg(feature = "host")]
     pub fn child_within_both(
         &self,
@@ -1426,7 +1443,11 @@ impl Ceiling {
             };
             let ranked = Mode::parse(provider, &mode).expect("a validated child mode is rankable");
             if creator.admits(provider, ranked) {
-                return Ok(mode);
+                return Ok(if provider == Provider::Codex {
+                    creator.keeps_person(ranked).name()
+                } else {
+                    mode
+                });
             }
             return Err(format!(
                 "{}. This command cannot use {} mode {mode} within its creator's permission ceiling.",
@@ -1434,20 +1455,21 @@ impl Ceiling {
                 provider.label(),
             ));
         }
+        let name = |mode| self.keeps_person(creator.keeps_person(mode)).name();
         let candidate = self.omitted(provider)?;
         if creator.admits(provider, candidate) {
-            return Ok(candidate.name());
+            return Ok(name(candidate));
         }
         if let Ok(candidate) = creator.omitted(provider)
             && self.admits(provider, candidate)
         {
-            return Ok(candidate.name());
+            return Ok(name(candidate));
         }
         Mode::strictest(provider)
             .into_iter()
             .rev()
             .find(|mode| self.admits(provider, *mode) && creator.admits(provider, *mode))
-            .map(Mode::name)
+            .map(name)
             .ok_or_else(|| {
                 format!(
                     "{}. {} has no mode within both agents' permission ceilings.",
