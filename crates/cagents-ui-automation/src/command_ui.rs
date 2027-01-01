@@ -1611,11 +1611,13 @@ impl State {
                 "Waiting for approval",
                 pressed_card(self.proposals.iter().map(|proposal| {
                     let detail = match proposal.change {
-                        Change::Create => "An agent asked to save this command".to_owned(),
+                        Change::Create => "New command".to_owned(),
                         Change::Edit { command, .. } => {
                             match self.rows.iter().find(|row| row.id == command) {
-                                Some(row) => format!("An agent asked to change {}", row.name),
-                                None => "An agent asked to change a command".to_owned(),
+                                Some(row) if row.name != proposal.name => {
+                                    format!("Changes {}", row.name)
+                                }
+                                _ => "Changes a saved command".to_owned(),
                             }
                         }
                     };

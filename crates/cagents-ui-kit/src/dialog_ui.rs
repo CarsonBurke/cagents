@@ -36,6 +36,26 @@ fn scroller<'a, M: 'a>(
         .width(Length::Fill)
 }
 
+/// The side padding of a dialog whose body scrolls. The scrollbar's rail lies
+/// inside the trailing padding, so the content ends as far from that edge as
+/// from the leading one, in line with the actions beneath it.
+const SIDES: Padding = Padding {
+    top: 0.0,
+    bottom: 0.0,
+    left: space::L,
+    right: space::L - design::SCROLLBAR_GUTTER,
+};
+
+/// What stands still above or below a dialog's scrolled body, held off the
+/// trailing edge as the body's content is.
+fn beside_rail<'a, M: 'a>(content: impl Into<Element<'a, M>>, padding: Padding) -> Element<'a, M> {
+    widget::container(content)
+        .padding(design::with_vertical_rail(padding))
+        .width(Length::Fill)
+        .class(cosmic::theme::Container::custom(|_| Default::default()))
+        .into()
+}
+
 /// A dialog's scrolled content, held off the scrollbar's rail by `padding`.
 /// It keeps the dialog's text color: cosmic's default container would set
 /// the window background's instead, dimming everything inside.
@@ -74,8 +94,8 @@ pub fn scrolled_region<'a, M: 'a>(
 /// The viewport runs to the dialog's border, so content leaves through the
 /// dialog's edge and fades into it, rather than being cut off a padding's
 /// width short of it: the vertical padding scrolls with the content. The
-/// sides keep theirs, which holds the fade and the scrollbar's thumb clear
-/// of the rounded corners.
+/// sides keep theirs, which holds the fade clear of the rounded corners, and
+/// the scrollbar's rail lies in the trailing one (see [`SIDES`]).
 pub fn scrolling_surface<'a, M: 'a>(
     content: impl Into<Element<'a, M>>,
     max_width: f32,
@@ -100,8 +120,7 @@ pub fn scrolling_surface<'a, M: 'a>(
         .padding(Padding {
             top: design::BORDER_WIDTH,
             bottom: design::BORDER_WIDTH,
-            left: space::L,
-            right: space::L,
+            ..SIDES
         })
         .width(Length::Fill)
         .height(height)
@@ -160,7 +179,7 @@ fn surface_with_actions<'a, M: 'a>(
     let top = space::L - design::BORDER_WIDTH;
     let body = scrolling_with_actions(
         content,
-        actions,
+        beside_rail(actions, Padding::ZERO),
         Padding {
             top: if head.is_some() { space::M } else { top },
             bottom: space::M,
@@ -170,13 +189,13 @@ fn surface_with_actions<'a, M: 'a>(
     );
     let surface = widget::container(match head {
         Some(head) => widget::column::with_children(vec![
-            widget::container(head)
-                .padding(Padding {
+            beside_rail(
+                head,
+                Padding {
                     top,
                     ..Padding::ZERO
-                })
-                .width(Length::Fill)
-                .into(),
+                },
+            ),
             body,
         ])
         .into(),
@@ -186,8 +205,7 @@ fn surface_with_actions<'a, M: 'a>(
     .padding(Padding {
         top: design::BORDER_WIDTH,
         bottom: space::L,
-        left: space::L,
-        right: space::L,
+        ..SIDES
     })
     .width(Length::Fill)
     .max_width(max_width)
@@ -356,6 +374,47 @@ mod tests {
             },
         },
     };
+
+    /// The scrollbar's rail takes nothing from the content, which would end
+    /// short of the actions and nearer one side of the dialog than the other.
+    #[test]
+    fn what_scrolls_lines_up_with_what_stands_still() {
+        const WIDTH: f32 = 400.0;
+        let wide = |name: &'static str| -> Element<'static, ()> {
+            crate::ui_controls::button::secondary(name)
+                .on_press(())
+                .width(Length::Fill)
+                .into()
+        };
+        let sides = |dialog: Element<'static, ()>, names: &[&str]| {
+            let controls = crate::ui_controls::accessibility_probe::control_bounds(dialog, WIDTH);
+            for name in names {
+                let (_, bounds) = controls
+                    .iter()
+                    .find(|(shown, _)| shown == name)
+                    .unwrap_or_else(|| panic!("{name} in {controls:?}"));
+                assert_eq!(
+                    (bounds.x, bounds.x + bounds.width),
+                    (space::L, WIDTH - space::L),
+                    "{name}"
+                );
+            }
+        };
+        sides(
+            headed_scrolling_surface_with_actions(
+                wide("Head"),
+                wide("Body"),
+                wide("Answer"),
+                WIDTH,
+                MAX_HEIGHT,
+            ),
+            &["Head", "Body", "Answer"],
+        );
+        sides(
+            scrolling_surface(wide("Body"), WIDTH, MAX_HEIGHT, Length::Shrink),
+            &["Body"],
+        );
+    }
 
     /// A checkbox lies against the side of a dialog, and of a list in it, where
     /// a view that scrolls cuts off whatever reaches outside.

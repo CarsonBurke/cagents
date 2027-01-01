@@ -48,6 +48,20 @@ impl CommandReview {
             );
         }
         let mut review = Self::setup(definition, former, accounts, models);
+        // An agent asks for it, so what it may do is said in full.
+        let setups = if review.choices.is_empty() {
+            vec![&mut review.setup]
+        } else {
+            review.choices.iter_mut().map(|(_, facts)| facts).collect()
+        };
+        for (variant, facts) in definition.variants.iter().zip(setups) {
+            if let Some(permissions) = facts.last_mut() {
+                permissions.explain(permission_allows(
+                    variant.provider,
+                    variant.permission_mode.as_deref(),
+                ));
+            }
+        }
         review.setup.splice(0..0, named);
         let facts = review
             .setup
@@ -182,7 +196,7 @@ fn place(index: usize) -> String {
 }
 
 /// One agent a command can run on: who that is on a line, apart from what a
-/// change gives it, then what it may do.
+/// change gives it, then last what it may do.
 fn variant_facts(variant: &Variant, former: Option<&Variant>, models: &Models) -> Vec<Fact> {
     let model = |variant: &Variant| {
         variant.model.as_deref().map_or_else(
@@ -283,6 +297,15 @@ mod tests {
         }
     }
 
+    fn full_access() -> String {
+        let (provider, mode) = (Provider::Codex, Some("full-access"));
+        format!(
+            "Permissions: {} ({})",
+            permission_label(provider, mode),
+            permission_allows(provider, mode)
+        )
+    }
+
     fn lines(definition: &Definition, former: Option<&Definition>) -> String {
         let titled = &former.unwrap_or(definition).name;
         CommandReview::new(titled, definition, former, &[], &Models::default())
@@ -318,10 +341,7 @@ mod tests {
                 "How it runs: In the background",
                 "Accounts: Work Codex, another Claude Code account",
                 "Agent: Codex · offline · Extra high effort",
-                &format!(
-                    "Permissions: {}",
-                    permission_label(Provider::Codex, Some("full-access"))
-                ),
+                &full_access(),
             ]
         );
     }
@@ -333,8 +353,8 @@ mod tests {
         assert_eq!(
             lines(&former, Some(&former)),
             format!(
-                "Agent: Codex · offline · Extra high effort\nPermissions: {}",
-                permission_label(Provider::Codex, Some("full-access"))
+                "Agent: Codex · offline · Extra high effort\n{}",
+                full_access()
             ),
             "only who runs it and what they may do"
         );
@@ -408,7 +428,7 @@ mod tests {
         };
         let said = lines(&with(Provider::Muse), Some(&with(Provider::Claude)));
         assert!(
-            said.ends_with("Permissions: Auto → Ask on request"),
+            said.contains("Permissions: Auto → Ask on request ("),
             "{said}"
         );
     }

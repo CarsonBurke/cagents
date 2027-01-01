@@ -148,16 +148,15 @@ fn row<'a, Message: Clone + 'static>(
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     let (icon, name) = KINDS[kind];
-    let muted = |text| {
-        crate::design::body(text)
-            .wrapping(Wrapping::WordOrGlyph)
-            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-    };
     let named = leading(
         Some(passive_icon(icon, crate::design::LEADING_ICON_SIZE)),
         crate::design::heading(name).width(Length::Fill),
     );
-    let apart = (!apart.is_empty()).then(|| muted(apart).into());
+    let apart = (!apart.is_empty()).then(|| {
+        crate::design::body(apart)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
+    });
     let mut lines = widget::column::with_capacity(3)
         .spacing(crate::design::rhythm::LABEL_TO_DESCRIPTION)
         .width(Length::Fill)

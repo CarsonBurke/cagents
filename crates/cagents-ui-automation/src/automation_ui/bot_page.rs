@@ -75,9 +75,15 @@ impl Fact {
         self
     }
 
-    /// Says `detail` beneath its name.
+    /// Says `detail` beneath its name, after how it changed where that is
+    /// there.
     pub(crate) fn explain(&mut self, detail: impl Into<String>) {
-        self.detail = detail.into();
+        let detail = detail.into();
+        self.detail = if self.detail.is_empty() {
+            detail
+        } else {
+            format!("{}. {detail}", self.detail)
+        };
     }
 
     /// Writes out what doesn't show in its lines, and returns whether anything
