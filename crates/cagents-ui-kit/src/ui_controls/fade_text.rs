@@ -919,6 +919,10 @@ fn last_line(
     lines: usize,
     cut: bool,
 ) -> Option<LastLine> {
+    // With no line or character limit there is no fade to measure.
+    if lines == usize::MAX && !cut {
+        return None;
+    }
     let mut runs = buffer.layout_runs();
     let shown: Vec<_> = runs.by_ref().take(lines).collect();
     let bottom = shown.last()?;

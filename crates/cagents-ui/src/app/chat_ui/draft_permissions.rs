@@ -457,6 +457,12 @@ pub(super) const PERMISSION_BLOCKER: &str =
 /// The same where the change waits for the turn that runs.
 pub(super) const PERMISSION_TURN_BLOCKER: &str =
     "Wait for this turn to end, so the new permissions apply, then switch again.";
+pub(super) const PERMISSION_SUBAGENT_BLOCKER: &str =
+    "Wait for the subagent to finish, then switch again.";
+pub(super) const PERMISSION_GRANT_BLOCKER: &str =
+    "Wait for the work with extra access to finish, then switch again.";
+pub(super) const PERMISSION_BOTH_BLOCKER: &str =
+    "Wait for this turn and the subagent to finish, then switch again.";
 
 /// The words a chat whose first message is still waiting to be sent refuses
 /// to be left with.

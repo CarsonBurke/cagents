@@ -2233,6 +2233,8 @@ fn worktree(id: u128, branch: &str, dirty: bool) -> SidebarWorktree {
         Some(&StatusSnapshot {
             untracked_omitted: false,
             untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
             head: crate::repository::HeadState::Unknown,
             tracking: TrackingState::NoUpstream,
             dirty: DirtyState {
@@ -8024,6 +8026,12 @@ impl cosmic::iced::advanced::widget::Operation for MarkedControls {
         bounds: cosmic::iced::Rectangle,
         state: &mut dyn std::any::Any,
     ) {
+        if let Some(lookup) = state.downcast_mut::<crate::interaction::RowLookup>() {
+            if let Some(target) = self.target {
+                lookup.wanted.push(target);
+            }
+            return;
+        }
         if let (Some(mark), Some((view, offset))) = (
             state.downcast_ref::<crate::interaction::RowMark>(),
             self.view,
@@ -19936,19 +19944,19 @@ fn ignored_files_and_folders_are_muted_without_affecting_change_review() {
 }
 
 #[test]
-fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
+fn change_list_reaches_every_file_without_paging_and_bulk_commands_cover_the_entire_group() {
     let paths: Vec<_> = (0..501)
         .map(|index| repo_path(&format!("file-{index:04}.rs")))
         .collect();
     let tree = file_rows(&paths);
-    let mut visited = Vec::new();
-    for page in 0..3 {
-        let (rows, total) = change_row_page(&tree, None, true, page);
-        assert_eq!(total, 501);
-        assert!(rows.len() <= MAX_VISIBLE_CHANGE_ROWS);
-        visited.extend(rows.into_iter().map(|row| row.path.clone()));
-    }
-    assert_eq!(visited, paths);
+    let (rows, total) = visible_change_rows(&tree, None, true);
+    assert_eq!(total, 501);
+    assert_eq!(
+        rows.into_iter()
+            .map(|row| row.path.clone())
+            .collect::<Vec<_>>(),
+        paths
+    );
     let mut source = source_control();
     let group = ChangeGroup::new(
         source.key.worktree_id,
@@ -19979,6 +19987,136 @@ fn change_pages_reach_every_file_and_bulk_commands_cover_the_entire_group() {
     };
     assert_eq!(selection.len(), 501);
     assert_eq!(selection.last().unwrap().path, paths[500]);
+
+    // Virtualized rendering mounts only the visible viewport slice and shows
+    // no pager controls even when a group holds far more than 200 changes.
+    let renderer = headless_renderer();
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    let body = git_inspector_panel(&model, &state, false).body;
+    let names = accessible_names(&renderer, body);
+    assert!(
+        !names
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
+        "virtualized changes must not show a pager: {names:?}"
+    );
+    let file_buttons = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("file-"))
+        .count();
+    assert!(
+        file_buttons > 10 && file_buttons < 120,
+        "expected only visible + overscan change rows built, got {file_buttons}"
+    );
+}
+
+#[test]
+fn large_40k_change_group_virtualizes_and_focuses_last_file() {
+    use cosmic::iced::{
+        advanced::widget::operation::Outcome,
+        futures::{FutureExt, StreamExt},
+    };
+
+    let count = 40_000usize;
+    let prefix = "some/deeply/nested/directory/structure/for/a/realistic/monorepo/package";
+    let mut source = source_control();
+    let changes: Vec<ChangeRow> = (0..count)
+        .map(|index| {
+            let path = repo_path(&format!("{prefix}/module_file_number_{index}.ts"));
+            ChangeRow::new(
+                source.key.worktree_id,
+                &changed(path, ChangeArea::Unstaged, ChangeKind::Modified, None),
+            )
+        })
+        .collect();
+    source.groups = vec![ChangeGroup::new(
+        source.key.worktree_id,
+        ChangeArea::Unstaged,
+        changes,
+    )];
+    let mut model = panel_model();
+    model.source_control = Some(source);
+    let mut state = panel_state(&model);
+    state.worktree_view.changes_tab = ChangesTab::Changes;
+    state.apply(&SidebarAction::SetChangeListMode {
+        key: main_key(),
+        mode: FileListMode::Tree,
+    });
+
+    let renderer = headless_renderer();
+    let panel = Id::new("inspector-40k");
+    let mut element: Element<'_, SidebarAction> =
+        widget::scrollable(git_inspector_panel(&model, &state, false).body)
+            .id(panel.clone())
+            .height(300.0)
+            .into();
+    let mut tree = Tree::new(&element);
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, Size::new(380.0, 300.0)),
+    );
+    // The scrollable content carries the full 40k-row height while mounting
+    // only a screenful of widgets.
+    let content_height = node.children()[0].size().height;
+    assert!(
+        content_height > count as f32 * PANEL_ROW_HEIGHT,
+        "content height must span all 40k rows: {content_height}"
+    );
+    let names = accessible_names(&renderer, git_inspector_panel(&model, &state, false).body);
+    let mounted_files = names
+        .iter()
+        .filter(|name| name.starts_with("M ") && name.contains("module_file_number_"))
+        .count();
+    assert!(
+        mounted_files > 10 && mounted_files < 120,
+        "40k-change group must only mount visible + overscan rows, got {mounted_files}"
+    );
+
+    // Jumping to file #39,999 locates the unmounted row through RowLookup and
+    // scrolls it into view.
+    let last_path = repo_path(&format!("{prefix}/module_file_number_{}.ts", count - 1));
+    let task: cosmic::iced::Task<()> = focus_review_row(
+        panel.clone(),
+        &main_key(),
+        &ReviewScope::Changes(ChangeArea::Unstaged),
+        &last_path,
+    );
+    let mut actions = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let Some(Some(cosmic::iced::runtime::Action::Widget(mut walk))) = actions.next().now_or_never()
+    else {
+        panic!("focus_review_row must emit a widget operation");
+    };
+    loop {
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, walk.as_mut());
+        match walk.finish() {
+            Outcome::Chain(next) => walk = next,
+            _ => break,
+        }
+    }
+    let mut found = MarkedControls::default();
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+    let focused = found
+        .focused
+        .map(|index| found.controls[index])
+        .expect("unmounted row 39,999 must become focused");
+    assert_eq!(focused.mark.kind, crate::interaction::RowKind::Item);
+    assert_eq!(
+        focused.mark,
+        change_row_mark(
+            &main_key(),
+            PanelSection::Unstaged,
+            crate::interaction::RowKind::Item,
+            &last_path,
+        )
+    );
 }
 
 #[test]
@@ -23183,6 +23321,52 @@ fn too_many_untracked_files_are_said_and_never_called_clean() {
     }
 }
 
+#[test]
+fn capped_untracked_files_show_first_entries_and_omitted_count() {
+    let mut snapshot = snapshot();
+    snapshot
+        .status
+        .entries
+        .retain(|entry| entry.area == ChangeArea::Untracked);
+    snapshot.status.untracked_omitted = false;
+    snapshot.status.untracked_overflow = true;
+    snapshot.status.untracked_overflow_count = 30_000;
+    snapshot.status.untracked_overflow_at_least = false;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(
+        !source.commits_all(),
+        "Commit all must not silently leave overflowed untracked files behind"
+    );
+    assert!(source.commit_all_selection().is_empty());
+    assert!(
+        source.omits_untracked(),
+        "capped untracked overflow omits unlisted untracked files"
+    );
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000 more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001"), "{texts:?}");
+
+    snapshot.status.untracked_overflow_at_least = true;
+    let (model, state) = operation_panel(&snapshot);
+    let source = model.source_control.as_ref().expect("source control model");
+    assert!(!source.commits_all());
+    assert!(source.omits_untracked());
+    let texts = panel_texts(&model, &state);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Showing first 1 untracked files (30000+ more).")),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "30001+"), "{texts:?}");
+}
+
 /// Someone who wrote a message to amend one commit must see that another came
 /// after it, and can't put the message on that one by pressing the button.
 #[test]
@@ -23897,6 +24081,35 @@ fn a_channel_describes_the_members_its_badge_counts() {
         row("main", 0, shells).tooltip_for_test(),
         "main\n2 Terminals"
     );
+
+    // Chats that go on without a tab, beside nothing, a chat and an agent.
+    let nobody = ChannelMembers::default();
+    for (chats, members, tooltip, name) in [
+        (
+            0,
+            nobody,
+            "main · 1 chat without a tab",
+            "Open channel main, 1 chat without a tab",
+        ),
+        (
+            1,
+            nobody,
+            "main · 1 chat · 1 chat without a tab",
+            "Open channel main, 1 chat, 1 chat without a tab",
+        ),
+        (
+            1,
+            agent,
+            "main\nClaude Code, idle; 1 chat without a tab",
+            "Open channel main, Claude Code, idle; 1 chat without a tab",
+        ),
+    ] {
+        let channel = row("main", chats, members).with_chats_without_a_tab(1);
+        assert_eq!(channel.tooltip_for_test(), tooltip);
+        assert_eq!(channel.accessible_name_for_test(), name);
+    }
+    // A file or browser tab alone is no chat to count.
+    assert_eq!(row("main", 0, nobody).tooltip_for_test(), "main");
     assert_eq!(
         row("main", 1, agent).tooltip_for_test(),
         "main\nClaude Code, idle"

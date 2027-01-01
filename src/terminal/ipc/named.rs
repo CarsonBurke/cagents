@@ -1384,6 +1384,25 @@ impl Operation for SessionListingV2 {
     }
 }
 
+/// Reads the part of a session's conversation that `wanted` asks for, where
+/// the baseline `Transcript` reads a page of all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindInTranscript {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub wanted: crate::agent_execution::transcript::search::Wanted,
+}
+
+impl Operation for FindInTranscript {
+    const CAPABILITY: Capability = Capability::FindInTranscript;
+    type Reply =
+        Recorded<crate::agent_execution::transcript::search::Found, { super::BACKGROUND_WORK }>;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Carries a linked computer's sessions' mail: see
 /// [`crate::device_trust::Relay`].
 impl Operation for crate::device_trust::Relay {
@@ -1802,7 +1821,39 @@ pub struct ChatOpenHistory {
 #[derive(Serialize, Deserialize)]
 pub struct ChatOpenHistoryReply {
     pub session: crate::chat::Session,
+    #[serde(with = "v1_history_snapshot")]
     pub snapshot: crate::chat::Snapshot,
+}
+
+/// Saved readers have no live grants. Both ends of this named operation
+/// expect the snapshot through `fork_made`, even on a newer connection.
+/// Preserve an explicitly older layout when replaying historical frames.
+mod v1_history_snapshot {
+    use crate::terminal_ipc as ipc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const PROTOCOL: u16 = ipc::GRANTED_ACCESS - 1;
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if ipc::encoding_before(PROTOCOL) {
+            value.serialize(serializer)
+        } else {
+            ipc::encoding_for(PROTOCOL, || value.serialize(serializer))
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if ipc::decoding_before(PROTOCOL) {
+            T::deserialize(deserializer)
+        } else {
+            ipc::decoding_from(PROTOCOL, || T::deserialize(deserializer))
+        }
+    }
 }
 
 impl Operation for ChatOpenHistory {
@@ -6169,6 +6220,56 @@ mod tests {
     }
 
     #[test]
+    fn find_in_transcript_frames_match_the_recording() {
+        use crate::agent_execution::transcript::{
+            Content, Entry, Page, Text,
+            search::{Bound, Found, Mark, Pattern, Sender, Wanted},
+        };
+        let request = FindInTranscript {
+            authority: Default::default(),
+            wanted: Wanted {
+                session: "1a2b".into(),
+                before: Some("5199ced19c".into()),
+                since: Some(Bound::At(1_798_600_000_000)),
+                until: Some(Bound::Entry("0a1b2c3d4e".into())),
+                from: Some(Sender::Session("reviewer".into())),
+                find: Some(Pattern {
+                    text: "cache".into(),
+                    regex: true,
+                }),
+                context: 2,
+                first: true,
+                limit: 20,
+                bytes: 24_576,
+                tools: true,
+                full: true,
+            },
+        };
+        let reply = Recorded(Found {
+            page: Page {
+                session: member_with_background(None),
+                entries: vec![Entry {
+                    id: "msg_1:0".into(),
+                    at: Some(1_798_600_001_000),
+                    content: Content::User(Text {
+                        text: "…drop the cache".into(),
+                        omitted: 40,
+                    }),
+                }],
+                earlier: Some("msg_0:0".into()),
+            },
+            marks: vec![Mark {
+                matched: true,
+                apart: false,
+            }],
+            later: Some("msg_1:0".into()),
+            out_of_time: true,
+            reached: Some(1_798_600_000_500),
+        });
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
     fn session_listing_frames_match_the_recording() {
         use crate::agent_execution::{
             Authority,
@@ -6448,12 +6549,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn saved_history_named_frames_match_the_recording() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
-        ))
-        .unwrap();
+    fn saved_history_session() -> (HostSessionProof, crate::chat::Session) {
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -6478,6 +6574,16 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         };
+        (proof, session)
+    }
+
+    #[test]
+    fn saved_history_named_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
+        ))
+        .unwrap();
+        let (proof, session) = saved_history_session();
         let mut attached = session.clone();
         attached.proof = Some(proof.clone());
         let snapshot = crate::chat::Snapshot {
@@ -6500,8 +6606,7 @@ mod tests {
             },
         )
         .unwrap();
-        // A named frame carries the layout of the protocol both ends speak;
-        // this one was recorded at 284, so its reply is encoded as then.
+        // Replay this historical frame in its original 284 layout.
         let response = super::super::peer_encoding::encoding_for(284, || {
             NamedEnvelope::new(
                 284,
@@ -6535,6 +6640,49 @@ mod tests {
                 assert_eq!(decoded.session, attached);
                 assert_eq!(decoded.snapshot, snapshot);
             }
+        }
+    }
+
+    #[test]
+    fn saved_history_named_reply_reads_both_ways_across_335() {
+        use crate::chat::permission_mode::{GrantHolder, GrantedAccess};
+        use crate::chat::{Session, Snapshot};
+        use crate::terminal_ipc::{decoding_from, encoding_for};
+
+        let (proof, mut session) = saved_history_session();
+        session.proof = Some(proof.clone());
+        let snapshot = Snapshot {
+            next_permission_mode: Some("readOnly".into()),
+            ..Default::default()
+        };
+        let reply = ChatOpenHistoryReply {
+            session: session.clone(),
+            snapshot: Snapshot {
+                granted_access: Some(GrantedAccess {
+                    holder: GrantHolder::Subagents,
+                    turn_mode: None,
+                    workspace_edits: false,
+                }),
+                ..snapshot.clone()
+            },
+        };
+        let feature = ChatOpenHistory::CAPABILITY;
+        for protocol in [332, 334] {
+            // Earlier builds wrote the two fields directly, without a
+            // version adapter. Read each payload with the other reader.
+            let old = encoding_for(protocol, || {
+                NamedEnvelope::new(protocol, 41, proof.clone(), feature, (&session, &snapshot))
+            })
+            .unwrap();
+            let current = NamedEnvelope::new(protocol, 41, proof.clone(), feature, &reply).unwrap();
+            let decoded: ChatOpenHistoryReply = old.decode_payload().unwrap();
+            assert_eq!(decoded.session, session);
+            assert_eq!(decoded.snapshot, snapshot);
+            let (old_session, old_snapshot): (Session, Snapshot) =
+                decoding_from(protocol, || current.decode_payload()).unwrap();
+            assert_eq!(old_session, session);
+            assert_eq!(old_snapshot, snapshot);
+            assert_eq!(current.payload, old.payload);
         }
     }
 

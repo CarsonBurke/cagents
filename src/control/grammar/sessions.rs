@@ -3,9 +3,9 @@ use super::{FIELDS_HELP, PathBuf};
 #[derive(Debug, Clone, clap::Args)]
 pub struct SessionsArgs {
     /// List every open project, the chats and terminals on linked devices
-    /// that agents here may use, and the agents of automations that answer
-    /// permission prompts, which other listings leave out. With --channel,
-    /// list that channel, those agents included.
+    /// that agents here may use (also included by --attention), and the agents
+    /// of automations that answer permission prompts, which plain listings
+    /// leave out. With --channel, list that channel, those agents included.
     #[arg(long, conflicts_with = "project")]
     pub all: bool,
     /// List only the open project with this name, or containing this path.
@@ -31,6 +31,8 @@ pub struct SessionsArgs {
     pub provider: Option<crate::agent::Provider>,
     /// Show only what is live and needs attention (pending approval or question,
     /// failed, rate-limited, or running an agent that is waiting or failed).
+    /// Includes linked devices that agents here may use unless narrowed with
+    /// --project, --channel, --tree, --rollup, or --device.
     #[arg(long)]
     pub attention: bool,
     /// Re-run the listing every N seconds and refresh when it changes

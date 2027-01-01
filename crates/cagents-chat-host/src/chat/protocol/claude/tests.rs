@@ -22247,6 +22247,240 @@ fn the_context_budget_follows_claude_codes_auto_compaction_window() {
         .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":asked,"error":"Unsupported"}}))
         .unwrap();
     assert!(refused.events.is_empty(), "{:?}", refused.events);
+    // Rejecting `detail: "summary"` falls back once without `detail`, still
+    // automatic and silent if that fails too.
+    assert_eq!(refused.writes.len(), 1);
+    let fallback = &refused.writes[0];
+    assert_eq!(fallback["request"]["subtype"], "get_context_usage");
+    assert_eq!(fallback["request"].get("detail"), None);
+    assert_eq!(fallback["request"].get("_cagents_automatic"), None);
+    assert!(adapter.expendable_write(fallback));
+    let fallback_id = fallback["request_id"].as_str().unwrap().to_owned();
+    let refused_fallback = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":fallback_id,"error":"Unsupported"}}))
+        .unwrap();
+    assert!(
+        refused_fallback.events.is_empty(),
+        "{:?}",
+        refused_fallback.events
+    );
+    assert!(
+        refused_fallback.writes.is_empty(),
+        "{:?}",
+        refused_fallback.writes
+    );
+    assert!(adapter.context_usage_retry_at.is_some());
+}
+
+#[test]
+fn automatic_context_usage_retries_without_detail_and_backs_off_boundedly() {
+    let init = || {
+        let mut adapter = Claude::default();
+        let initialize = adapter.initialize().unwrap();
+        let request = initialize.writes[0]["request_id"].as_str().unwrap();
+        adapter
+            .receive(reply(request, json!({"models":[]})))
+            .unwrap();
+        adapter
+    };
+
+    // Older CLI rejects `detail: "summary"` but accepts `get_context_usage` without it.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    let fallback = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":first_id,"error":"unknown field detail"}}))
+        .unwrap();
+    assert!(fallback.events.is_empty());
+    assert_eq!(fallback.writes.len(), 1);
+    let fallback_req = &fallback.writes[0];
+    assert_eq!(fallback_req["request"]["subtype"], "get_context_usage");
+    assert_eq!(fallback_req["request"].get("detail"), None);
+    assert!(adapter.expendable_write(fallback_req));
+    let fallback_id = fallback_req["request_id"].as_str().unwrap().to_owned();
+    let ok = adapter
+        .receive(reply(
+            &fallback_id,
+            json!({"totalTokens":42000,"maxTokens":1000000,"autoCompactThreshold":967000,"isAutoCompactEnabled":true}),
+        ))
+        .unwrap();
+    let usage = ok
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage.context_tokens, 42_000);
+    assert_eq!(usage.context_budget(), 967_000);
+    assert_eq!(adapter.context_usage_retry_at, None);
+    assert_eq!(adapter.context_usage_retries, 0);
+
+    // A stale mark while `detail: "summary"` is in flight suppresses its fallback retry.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    adapter.mark_context_usage_stale();
+    let stale_err = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":first_id,"error":"unknown field detail"}}))
+        .unwrap();
+    assert!(stale_err.writes.is_empty());
+    assert!(stale_err.events.is_empty());
+    assert_eq!(adapter.context_usage_retry_at, None);
+
+    // Turning busy while `detail: "summary"` is in flight defers fallback instead of firing mid-turn.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    adapter.activity.start_turn();
+    let busy_err = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":first_id,"error":"busy"}}))
+        .unwrap();
+    assert!(busy_err.writes.is_empty());
+    assert!(busy_err.events.is_empty());
+    assert_eq!(adapter.context_usage_retries, 1);
+    assert!(adapter.context_usage_retry_at.is_some());
+
+    // A budget populated while `detail: "summary"` is in flight suppresses fallback and clears retries.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    adapter.usage.context_limit = 200_000;
+    let filled_err = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":first_id,"error":"ignored"}}))
+        .unwrap();
+    assert!(filled_err.writes.is_empty());
+    assert!(filled_err.events.is_empty());
+    assert_eq!(adapter.context_usage_retry_at, None);
+    assert_eq!(adapter.context_usage_retries, 0);
+
+    // A control queue at MAX_PENDING schedules a retry instead of aborting the session.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    for i in 0..MAX_PENDING {
+        adapter
+            .controls
+            .insert(format!("filler-{i}"), json!({"subtype":"get_settings"}));
+    }
+    let full_err = adapter
+        .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":first_id,"error":"unknown field detail"}}))
+        .unwrap();
+    assert!(full_err.writes.is_empty());
+    assert!(full_err.events.is_empty());
+    assert_eq!(adapter.context_usage_retries, 1);
+    assert!(adapter.context_usage_retry_at.is_some());
+
+    // A success reply lacking positive `maxTokens` schedules bounded retries, then recovers.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    assert_eq!(first.writes[0]["request"]["detail"], "summary");
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    let empty = adapter
+        .receive(reply(&first_id, json!({"totalTokens":1234,"maxTokens":0})))
+        .unwrap();
+    assert!(!empty.events.is_empty());
+    assert_eq!(adapter.usage.context_budget(), 0);
+    assert_eq!(adapter.context_usage_retries, 1);
+    assert!(adapter.metadata_wake().is_some());
+
+    // Simulate due retry time passing -> refresh_metadata re-arms refresh_visible_context without `detail`.
+    adapter.context_usage_retry_at = Some(Instant::now() - Duration::from_millis(1));
+    assert!(adapter.refresh_metadata().is_none());
+    let second = adapter.refresh_visible_context(&|| true).unwrap();
+    assert_eq!(second.writes[0]["request"].get("detail"), None);
+    let second_id = second.writes[0]["request_id"].as_str().unwrap().to_owned();
+    let recovered = adapter
+        .receive(reply(
+            &second_id,
+            json!({"totalTokens":1234,"maxTokens":200000,"isAutoCompactEnabled":false}),
+        ))
+        .unwrap();
+    let usage = recovered
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Usage(usage) => Some(usage),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(usage.context_budget(), 200_000);
+    assert_eq!(adapter.context_usage_retry_at, None);
+    assert_eq!(adapter.context_usage_retries, 0);
+
+    // A turn `result` that supplies a context window clears any pending retry timer.
+    let mut adapter = init();
+    let first = adapter.refresh_visible_context(&|| true).unwrap();
+    let first_id = first.writes[0]["request_id"].as_str().unwrap().to_owned();
+    adapter
+        .receive(reply(&first_id, json!({"totalTokens":10,"maxTokens":0})))
+        .unwrap();
+    assert!(adapter.context_usage_retry_at.is_some());
+    adapter
+        .receive(json!({
+            "type":"result","subtype":"success","is_error":false,
+            "modelUsage":{"claude-opus-5-6":{"contextWindow":1000000}}
+        }))
+        .unwrap();
+    assert_eq!(adapter.usage.context_budget(), 1_000_000);
+    assert_eq!(adapter.context_usage_retry_at, None);
+    assert_eq!(adapter.context_usage_retries, 0);
+
+    // Repeated errors exhaust CONTEXT_USAGE_RETRY_DELAYS without probing `detail` again or looping.
+    let mut adapter = init();
+    for attempt in 0..=CONTEXT_USAGE_RETRY_DELAYS.len() {
+        let req = adapter.refresh_visible_context(&|| true).unwrap();
+        if attempt == 0 {
+            assert_eq!(req.writes[0]["request"]["detail"], "summary");
+        } else {
+            assert_eq!(req.writes[0]["request"].get("detail"), None);
+        }
+        let req_id = req.writes[0]["request_id"].as_str().unwrap().to_owned();
+        let step = adapter
+            .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":req_id,"error":"Unsupported"}}))
+            .unwrap();
+        assert!(step.events.is_empty());
+        let final_step = if attempt == 0 {
+            assert_eq!(step.writes.len(), 1);
+            let fb_id = step.writes[0]["request_id"].as_str().unwrap().to_owned();
+            adapter
+                .receive(json!({"type":"control_response","response":{"subtype":"error","request_id":fb_id,"error":"Unsupported"}}))
+                .unwrap()
+        } else {
+            assert!(step.writes.is_empty());
+            step
+        };
+        assert!(final_step.events.is_empty());
+        assert!(final_step.writes.is_empty());
+        if attempt < CONTEXT_USAGE_RETRY_DELAYS.len() {
+            assert!(adapter.context_usage_retry_at.is_some());
+            adapter.context_usage_retry_at = Some(Instant::now() - Duration::from_millis(1));
+            let _ = adapter.refresh_metadata();
+        } else {
+            assert_eq!(adapter.context_usage_retry_at, None);
+            assert!(adapter.refresh_visible_context(&|| true).is_none());
+        }
+    }
+
+    // Repeated empty `maxTokens` replies exhaust CONTEXT_USAGE_RETRY_DELAYS without looping.
+    let mut adapter = init();
+    for attempt in 0..=CONTEXT_USAGE_RETRY_DELAYS.len() {
+        let req = adapter.refresh_visible_context(&|| true).unwrap();
+        let req_id = req.writes[0]["request_id"].as_str().unwrap().to_owned();
+        let step = adapter
+            .receive(reply(&req_id, json!({"totalTokens":10,"maxTokens":0})))
+            .unwrap();
+        assert!(!step.events.is_empty());
+        if attempt < CONTEXT_USAGE_RETRY_DELAYS.len() {
+            assert!(adapter.context_usage_retry_at.is_some());
+            adapter.context_usage_retry_at = Some(Instant::now() - Duration::from_millis(1));
+            let _ = adapter.refresh_metadata();
+        } else {
+            assert_eq!(adapter.context_usage_retry_at, None);
+            assert!(adapter.refresh_visible_context(&|| true).is_none());
+        }
+    }
 }
 
 /// Signatures the server wrote on Claude Code 2.1.325 with Opus 5.5: one on a

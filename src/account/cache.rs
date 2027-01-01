@@ -1587,6 +1587,9 @@ impl Cache {
     }
 
     /// Replaces the file with `document`, whole. The caller holds the lock.
+    /// Like the sibling history, workload, and forecast files in the same
+    /// cache directory, this cache is reconstructible from live provider
+    /// queries and does not need `fsync` on every write.
     fn write(&self, document: &Document) -> io::Result<()> {
         let bytes = serde_json::to_vec(document).map_err(io::Error::other)?;
         if bytes.len() as u64 > MAX_BYTES {
@@ -1595,7 +1598,7 @@ impl Cache {
                 "the account usage update is too large; the existing cache was preserved",
             ));
         }
-        crate::secure_file::replace_private_file(&self.path(), &bytes)?;
+        crate::secure_file::replace_private_file_unsynced(&self.path(), &bytes)?;
         Ok(())
     }
 

@@ -942,6 +942,8 @@ data class ConversationState(
     @SerialName("fast_mode") val fastMode: FastMode? = null,
     /** How a settled conversation's last turn ended; absent while it works. Sent under [Feature.StepTitles]. */
     val finished: TurnEnd? = null,
+    /** Newest work in the last exchange, in Unix milliseconds, when at rest with no observed finish. Absent on older computers. */
+    @SerialName("last_active") val lastActive: Long? = null,
 )
 
 /** What closes a settled transcript, as the desktop's "Finished 5 min ago": [at] is Unix milliseconds. */
@@ -1015,7 +1017,20 @@ data class QueuedMessage(
     val files: List<String> = emptyList(),
     /** Already with the agent, which reads it at its next step: it can't be removed. */
     @SerialName("with_agent") val withAgent: Boolean = false,
+    /** Absent on older computers. Independent of whether the agent already has the message. */
+    val timing: QueueTiming? = null,
 )
+
+@Serializable(with = QueueTiming.Serializer::class)
+enum class QueueTiming(override val wire: String) : WireEnum {
+    NextStep("next_step"),
+    NextTurn("next_turn"),
+    AfterCompaction("after_compaction"),
+    Held("held"),
+    Unknown("");
+
+    object Serializer : WireEnumSerializer<QueueTiming>("QueueTiming", entries, Unknown)
+}
 
 @Serializable
 data class PlanStep(val text: String = "", val status: PlanStatus = PlanStatus.Unknown)

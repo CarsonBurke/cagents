@@ -6578,6 +6578,97 @@ fn exited_recovery_queue_respects_explicit_none_and_unconfirmed_receipt() {
 }
 
 #[test]
+fn a_paused_chat_closed_again_to_be_resumed_keeps_its_readers_place() {
+    const CHILD: &str = "CAGENTS_CLOSED_AGAIN_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let test = thread::current().name().unwrap().to_owned();
+        let output = ChildCommand::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, "1")
+            .env("XDG_RUNTIME_DIR", root.path())
+            .env("XDG_DATA_HOME", root.path().join("data"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("XDG_CACHE_HOME", root.path().join("cache"))
+            .env("HOME", root.path().join("home"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let mut child = ChildCommand::new("/bin/cat")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let dead_root = Process::read(child.id() as i32).unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let mut actor = RemoteActor::fixture_at(root.path().join("ended.sock"));
+    let remote = Arc::get_mut(&mut actor.0).unwrap();
+    remote.identity.record.root = dead_root;
+    remote.source.id = remote.identity.record.terminal;
+    remote.source.proof = Some(remote.proof.clone());
+    remote.source.native_continuity =
+        chat::NativeContinuity::RetainedClaudeActor { protocol: PROTOCOL };
+    crate::secure_file::prepare_private_directory(&registry::directory(Kind::Native).unwrap())
+        .unwrap();
+    let window = |before: u64, has_later: bool| Snapshot {
+        exited: true,
+        provider_parked: true,
+        has_earlier: before > 0,
+        has_later,
+        history: chat::HistoryExtent {
+            before,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    final_snapshot::save(
+        true,
+        &actor.0.identity,
+        &actor.0.proof,
+        &actor.0.source,
+        &[],
+        None,
+        Err("fixture"),
+        None,
+        &window(500, false),
+        None,
+        None,
+        true,
+        None,
+        None,
+        #[cfg(target_os = "macos")]
+        true,
+    )
+    .unwrap();
+
+    actor.close().unwrap();
+    let ended = actor.snapshot(None).unwrap();
+    assert_eq!(ended.history.before, 500);
+    // The reader goes on into what the provider saved.
+    let read = Snapshot {
+        generation: ended.generation + 1,
+        ..window(20, true)
+    };
+    *actor.0.final_snapshot.lock().unwrap() = Some(Arc::new(read));
+
+    actor.close().unwrap();
+    let kept = actor.snapshot(None).unwrap();
+    assert_eq!(kept.history.before, 20);
+    assert_eq!(kept.generation, ended.generation + 1);
+    assert!(actor.state().provider_parked);
+}
+
+#[test]
 fn side_answer_eviction_starts_only_on_state_delivery_not_inspect_attach_or_close() {
     const CHILD: &str = "CAGENTS_SIDE_ANSWER_CLOCK_TEST";
     if std::env::var_os(CHILD).is_none() {

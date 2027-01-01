@@ -246,13 +246,13 @@ impl Cagents {
     }
 
     /// Whether `channel`'s row shows `card` in its icon and number: they are
-    /// those of the tabs the channel shows or, with none, of the chats that
+    /// those of the tabs the channel shows or, with none, of the chat that
     /// opening it brings back.
     pub(super) fn row_counts(&self, channel: &ProjectChannel, card: CardId) -> bool {
         if self.closes_out_of_sight(card) {
             return false;
         }
-        !self.put_away.holds(card) || !self.channel_shows_a_tab(channel)
+        !self.put_away.holds(card) || self.neediest_in_emptied(channel) == Some(card)
     }
 
     /// Whether `channel` has an open pane with a tab.
@@ -330,6 +330,10 @@ impl Cagents {
             .channels
             .iter()
             .find(|candidate| candidate.id == channel)?;
+        self.neediest_in_emptied(channel)
+    }
+
+    fn neediest_in_emptied(&self, channel: &ProjectChannel) -> Option<CardId> {
         if self.channel_shows_a_tab(channel) {
             return None;
         }

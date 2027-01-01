@@ -9,7 +9,7 @@
 //! or on another page is left alone, and one that has left the list, or that
 //! became another kind of change, such as a deletion, is no longer picked.
 
-use super::worktree_panel::{change_row_page, focus_change_row, takes_group_command};
+use super::worktree_panel::{focus_change_row, takes_group_command, visible_change_rows};
 use super::*;
 
 /// What a click or a key on a changed file's row does to the files picked.
@@ -92,7 +92,7 @@ fn side(area: ChangeArea) -> &'static [ChangeArea] {
 
 impl SidebarState {
     /// The rows the list shows in `area`, in its order: none of a folded
-    /// section or folder, and only those of the page it is on.
+    /// section or folder.
     fn listed_changes<'a>(
         &self,
         source: &'a SourceControlModel,
@@ -105,21 +105,36 @@ impl SidebarState {
             return Vec::new();
         };
         let scope = ChangeTreeScope::Area(area);
-        change_row_page(
+        visible_change_rows(
             &group.tree,
             self.worktree_view.collapsed_change_directories.get(&scope),
             self.change_list_mode() == FileListMode::Flat,
-            self.worktree_view
-                .change_pages
-                .get(&scope)
-                .copied()
-                .unwrap_or(0),
         )
         .0
         .into_iter()
         .filter(|file| !file.directory)
         .filter_map(|file| Some((area, group.visible_path(&file.path)?)))
         .collect()
+    }
+
+    /// Whether `path` in `area` is hidden inside a folded change folder.
+    fn path_is_folded(&self, area: ChangeArea, path: &RepoPath) -> bool {
+        if self.change_list_mode() == FileListMode::Flat {
+            return false;
+        }
+        let Some(collapsed) = self
+            .worktree_view
+            .collapsed_change_directories
+            .get(&ChangeTreeScope::Area(area))
+            .filter(|paths| !paths.is_empty())
+        else {
+            return false;
+        };
+        path.as_path()
+            .ancestors()
+            .skip(1)
+            .filter_map(|ancestor| RepoPath::parse(ancestor).ok())
+            .any(|folder| collapsed.contains(&folder))
     }
 
     fn change_selection_in(&self, key: &ActiveWorktreeKey) -> Option<&ChangeSelection> {
@@ -172,19 +187,42 @@ impl SidebarState {
     }
 
     pub(super) fn count_picked_changes(&self, source: &SourceControlModel) -> PickedChanges {
-        let picked = self.picked_changes(source);
-        let count = |command: ChangeGroupCommand| {
-            picked
-                .iter()
-                .filter(|(area, row)| {
-                    command.applies_to(*area) && takes_group_command(source, *area, command, row)
-                })
-                .count()
+        let Some(selection) = self.change_selection_in(&source.key) else {
+            return PickedChanges::default();
         };
-        PickedChanges {
-            index: count(ChangeGroupCommand::Stage) + count(ChangeGroupCommand::Unstage),
-            discard: count(ChangeGroupCommand::Discard),
+        let mut counts = PickedChanges::default();
+        for (&area, files) in &selection.files {
+            if !self.section_expanded(PanelSection::for_area(area)) {
+                continue;
+            }
+            let Some(group) = source.group(area) else {
+                continue;
+            };
+            for (path, kind) in files {
+                if self.path_is_folded(area, path) {
+                    continue;
+                }
+                let Some(row) = group.visible_path(path) else {
+                    continue;
+                };
+                if row.entry.kind != *kind {
+                    continue;
+                }
+                if (ChangeGroupCommand::Stage.applies_to(area)
+                    && takes_group_command(source, area, ChangeGroupCommand::Stage, row))
+                    || (ChangeGroupCommand::Unstage.applies_to(area)
+                        && takes_group_command(source, area, ChangeGroupCommand::Unstage, row))
+                {
+                    counts.index += 1;
+                }
+                if ChangeGroupCommand::Discard.applies_to(area)
+                    && takes_group_command(source, area, ChangeGroupCommand::Discard, row)
+                {
+                    counts.discard += 1;
+                }
+            }
         }
+        counts
     }
 
     /// What is picked once `gesture` is made on the file at `path`. `None`

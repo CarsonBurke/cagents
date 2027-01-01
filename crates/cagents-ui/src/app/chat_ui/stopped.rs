@@ -207,6 +207,10 @@ impl Cagents {
     }
 }
 
+/// Said of a chat this window asked to join and was refused.
+pub(super) const JOIN_REFUSED: &str =
+    "This window couldn't join the chat. It may still be running.";
+
 impl Runtime {
     /// Whether the provider stopped by itself and its daemon can start it
     /// again in this chat.
@@ -301,13 +305,16 @@ impl Runtime {
         if self.reconnects_quietly() {
             return true;
         }
-        if fresh_available || self.agent_may_still_run() {
+        // Why it couldn't be joined has to be read, also by who sends.
+        if fresh_available || self.agent_may_still_run() || self.join_was_refused() {
             return false;
         }
         if self.disconnected {
             self.reconnects_on_send()
                 && self.connect != saved_view::Connect::Failed
                 && !self.lost_at_work()
+                // It is asked for again because it may be running.
+                && !(self.never_attached() && self.rejoin.is_refused())
         } else {
             (self.resumes_on_send() && !self.resume_failed) || self.resumes_saved_on_send()
         }
@@ -583,7 +590,10 @@ impl Runtime {
                 ),
                 Some(("Start cagents", Press::Reconnect, enabled)),
             ),
-            reattach::Rejoin::Quiet | reattach::Rejoin::Lingering | reattach::Rejoin::Left => (
+            reattach::Rejoin::Quiet
+            | reattach::Rejoin::Lingering
+            | reattach::Rejoin::Settled
+            | reattach::Rejoin::Left => (
                 // One this window never reached lost nothing here.
                 if self.handle().is_some() {
                     format!("Lost the connection to this chat. {provider} may still be working.")
@@ -739,10 +749,7 @@ impl Runtime {
     /// [`Self::sends_by_reconnecting`], whatever is under way at the moment.
     fn reconnects_on_send(&self) -> bool {
         self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
-            )
+            && (self.rejoin.is_for_the_reader() || self.rejoin == reattach::Rejoin::Quiet)
             && !self.terminal_handoff_stopped
             && missing_folder(&self.snapshot).is_none()
             && self.session.launch.session_id.is_some()
@@ -816,11 +823,7 @@ impl Runtime {
     /// Its pane speaks for the reason, or a message answers it, so the
     /// transcript doesn't repeat it.
     pub(super) fn connection_offer_stands(&self) -> bool {
-        self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering
-            )
+        self.only_misses_its_connection() && self.rejoin.is_for_the_reader()
     }
 
     /// Whether this chat has lost its connection, and nothing else stands
@@ -833,6 +836,12 @@ impl Runtime {
             && !self.capacity_refused()
             && !self.missing_cli_failed()
             && self.auth_error().is_none()
+    }
+
+    /// Whether the daemon wouldn't let this window join the chat, which it
+    /// gives its own reason for under Details.
+    fn join_was_refused(&self) -> bool {
+        self.start_blocked == Some(blocked_recovery::Reopen::NotAttached)
     }
 
     /// Whether that line says instead that the attempt the reader asked for
@@ -953,7 +962,7 @@ impl Runtime {
         if self.agent_may_still_run() {
             return self.still_running_card(shown(stopped));
         }
-        if self.disconnected && self.shows_failed_connection() {
+        if self.disconnected && (self.shows_failed_connection() || self.join_was_refused()) {
             return self.connection_failed_card(shown(stopped));
         }
         self.stopped_notice(shown(stopped))
@@ -971,6 +980,9 @@ impl Runtime {
     /// The card for a chat its reader asked to connect, and that didn't.
     fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
         let mut said = self.connection_cause();
+        if said.is_empty() && self.join_was_refused() {
+            said = JOIN_REFUSED.to_owned();
+        }
         if self.composer_has_draft() {
             if !said.is_empty() {
                 said.push(' ');

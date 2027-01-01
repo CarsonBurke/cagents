@@ -471,6 +471,8 @@ impl Cagents {
                             | palette_ui::Action::KeyboardLeft
                             | palette_ui::Action::Record(_)
                             | palette_ui::Action::FilterKey
+                            | palette_ui::Action::CancelKeys
+                            | palette_ui::Action::LeaveKeys(_)
                             | palette_ui::Action::Query(_)
                             | palette_ui::Action::QueryEntered
                             | palette_ui::Action::Scrolled { .. }

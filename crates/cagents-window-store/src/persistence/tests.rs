@@ -2403,6 +2403,7 @@ fn unsent_feedback_and_command_text_survive_a_restart() {
         }],
         chat: None,
         chat_picture: Some("b".repeat(64)),
+        page_chats: BTreeMap::new(),
     };
     workspace.unsent_text = unsent.clone();
     let mut lane = SaveLane::default();

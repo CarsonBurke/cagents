@@ -116,6 +116,10 @@ const STRANDED_AGENT_GRACE: Duration = Duration::from_secs(120);
 const BACKGROUND_REPORT_GRACE: Duration = Duration::from_secs(2);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
+/// Delays between bounded retries of an automatic `get_context_usage` request
+/// when Claude returns a transient error or omits a positive `maxTokens`.
+const CONTEXT_USAGE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_secs(10), Duration::from_secs(30)];
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
@@ -185,6 +189,20 @@ pub(super) fn create_history_pages(
     ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     create_inner(launch, None, true, Reading::Pages(ending))
+}
+
+pub(super) fn saved_transcript(
+    launch: &Launch,
+) -> Result<super::SavedTranscript, super::SetupError> {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    let (config, cwd) = History::locate(launch, id)?;
+    match History::transcript(&config, &cwd, id) {
+        Ok((path, _)) => Ok(super::SavedTranscript::At(path)),
+        Err(HistoryUnavailable::Missing(_)) => Ok(super::SavedTranscript::Missing),
+        Err(HistoryUnavailable::Unconfirmed(error) | HistoryUnavailable::Unreadable(error)) => {
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn transcript_length(launch: &Launch) -> u64 {
@@ -2165,6 +2183,8 @@ struct Claude {
     context_model: Option<String>,
     context_result_window: Option<u64>,
     context_usage_stale: bool,
+    context_usage_retry_at: Option<Instant>,
+    context_usage_retries: u8,
     history: Option<History>,
     history_rest: history_rest::HistoryRest,
     /// What the transcript says of a conversation whose saved history could
@@ -4374,7 +4394,7 @@ impl Claude {
                     .is_none_or(str::is_empty)
                 {
                     self.compaction_summary_due = true;
-                    self.context_usage_stale = true;
+                    self.mark_context_usage_stale();
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"

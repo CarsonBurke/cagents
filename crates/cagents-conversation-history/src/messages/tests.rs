@@ -630,6 +630,142 @@ fn a_store_with_garbled_text_is_damaged() {
     assert!(matches!(searched, Err(Trouble::Damaged(_))));
 }
 
+#[test]
+fn fts5_trigram_search_matches_full_scan_and_handles_fallbacks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let chats: [&[Value]; 4] = [
+        &[
+            asks("Check the \"quoted\" secret-plan for marmalade"),
+            answers("Rounding invoice totals with a 2-letter io hint"),
+        ],
+        &[
+            asks("Another invoice\n  rounding check"),
+            answers("Unrelated filler text"),
+        ],
+        &[
+            asks("Contains préalable accented word"),
+            answers("Also uppercase PRÉALABLE later"),
+        ],
+        &[asks("Completely unrelated conversation")],
+    ];
+    for (number, records) in chats.iter().enumerate() {
+        let path = folder.join(format!("{}.jsonl", id(number)));
+        std::fs::write(path, lines(records)).unwrap();
+    }
+    read(&store, &[claude], STRETCH);
+
+    let deadline = Instant::now() + Duration::from_secs(600);
+    for query in [
+        "marmalade",
+        "RMALA",
+        "secret-plan",
+        "\"quoted\"",
+        "invoice rounding",
+        "io",
+        "a invoice",
+        "PRÉALABLE",
+        "préalable",
+        "nonexistent",
+    ] {
+        let parsed = Query::new(query);
+        let (indexed, indexed_whole) = store::search(&store, &parsed, deadline).unwrap();
+        let (scanned, scanned_whole) = store::search_full_scan(&store, &parsed, deadline).unwrap();
+        assert_eq!(indexed_whole, scanned_whole, "query={query:?}");
+        assert_eq!(indexed, scanned, "query={query:?}");
+    }
+}
+
+#[test]
+#[ignore = "measurement benchmark for FTS5 trigram vs full-table scan across 2,000 conversations"]
+fn measure_fts5_vs_full_scan_two_thousand_conversations() {
+    const CONVERSATIONS: usize = 2_000;
+    let root = tempfile::tempdir_in("/var/tmp").unwrap();
+    let store = root.path().join("messages.sqlite3");
+    let (claude, folder) = account(&root.path().join("claude"), Provider::Claude);
+    let words = [
+        "invoice",
+        "rounding",
+        "window",
+        "opens",
+        "store",
+        "reads",
+        "branch",
+        "again",
+        "tests",
+        "conversation",
+        "worktree",
+        "daemon",
+        "terminal",
+        "session",
+        "snapshot",
+        "protocol",
+    ];
+    let said = |seed: usize, length: usize| -> String {
+        (0..length)
+            .map(|word| words[(seed * 31 + word * word * 7 + word) % words.len()])
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    for number in 0..CONVERSATIONS {
+        let turns = 4 + number % 6;
+        let mut text = String::new();
+        for turn in 0..turns {
+            text += &lines(&[
+                asks(&said(number + turn, 40)),
+                answers(&said(number * 3 + turn, 120)),
+            ]);
+        }
+        if number % 500 == 17 {
+            text += &lines(&[asks("the rare_needle_token nobody else mentions")]);
+        }
+        if number % 200 == 5 {
+            text += &lines(&[answers("authentication middleware retry backoff")]);
+        }
+        std::fs::write(folder.join(format!("{}.jsonl", id(number))), text).unwrap();
+    }
+    let began = Instant::now();
+    assert_eq!(read(&store, &[claude], STRETCH), CONVERSATIONS);
+    let index_ms = began.elapsed().as_secs_f64() * 1000.0;
+    let size_mb = std::fs::metadata(&store).unwrap().len() as f64 / (1024.0 * 1024.0);
+    let deadline = Instant::now() + Duration::from_secs(600);
+    eprintln!("indexed {CONVERSATIONS} conversations in {index_ms:.1}ms (store={size_mb:.1} MiB)");
+    for query in [
+        "rare_needle_token",
+        "authentication backoff",
+        "zebra_absent",
+        "invoice rounding",
+        "io",
+    ] {
+        let parsed = Query::new(query);
+        let mut full_times = Vec::new();
+        let mut fts_times = Vec::new();
+        let mut full_hits = 0;
+        let mut fts_hits = 0;
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let (full, _) = store::search_full_scan(&store, &parsed, deadline).unwrap();
+            full_times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            full_hits = full.len();
+
+            let t1 = Instant::now();
+            let (fts, _) = store::search(&store, &parsed, deadline).unwrap();
+            fts_times.push(t1.elapsed().as_secs_f64() * 1000.0);
+            fts_hits = fts.len();
+            assert_eq!(fts, full, "parity mismatch for {query:?}");
+        }
+        full_times.sort_by(f64::total_cmp);
+        fts_times.sort_by(f64::total_cmp);
+        let full_med = full_times[2];
+        let fts_med = fts_times[2];
+        eprintln!(
+            "query={query:?}: hits={fts_hits} (parity={full_hits}) | full_scan={full_med:.2}ms | fts5={fts_med:.2}ms ({:.1}x)",
+            full_med / fts_med
+        );
+    }
+}
+
 /// What a long history costs to read and to search. Run it alone, optimized:
 /// `--ignored --exact --nocapture`.
 #[test]

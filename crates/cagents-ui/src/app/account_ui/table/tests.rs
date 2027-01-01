@@ -3708,6 +3708,75 @@ fn an_answer_about_own_settings_after_the_menu_closed_asks_nothing() {
     assert_eq!(app.account_ui.table.confirm_shared, None, "answered");
 }
 
+/// A row that says its account uses another provider is put right at once,
+/// also where its menu was closed before the answer came.
+#[test]
+fn an_account_back_on_the_shared_settings_is_checked_again() {
+    for menu_open in [true, false] {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+        app.account_ui.table.menu = menu_open.then(|| account.clone());
+        let mut checks_after = |own, now_own| {
+            drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+                id: account.clone(),
+                own,
+                result: Ok(Some(crate::account::home::OwnSettings {
+                    own: now_own,
+                    differs: now_own,
+                })),
+            })));
+            let state = app.account_ui.account(&account).unwrap();
+            state.schedule().in_flight(now_ms())
+        };
+        assert!(!checks_after(true, true));
+        assert!(!checks_after(false, true), "it kept its own");
+        assert!(checks_after(false, false));
+    }
+}
+
+/// A check that may have read the old settings doesn't stand in for the one
+/// owed, which follows it.
+#[test]
+fn the_check_owed_after_going_back_follows_one_that_is_too_recent() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let account = app.account_ui.add_managed_fixture(Provider::Codex, 71);
+    let back = |app: &mut Cagents| {
+        drop(app.update(Message::AccountUi(Action::OwnSettingsChanged {
+            id: account.clone(),
+            own: false,
+            result: Ok(Some(crate::account::home::OwnSettings {
+                own: false,
+                differs: false,
+            })),
+        })));
+    };
+    let schedule = |app: &mut Cagents, checked: Option<u64>| {
+        let state = app.account_ui.account_mut(&account).unwrap();
+        *state.schedule_for_test() = Schedule::default();
+        if let Some(checked) = checked {
+            state.schedule_for_test().start(Trigger::Manual, checked);
+            state.schedule_for_test().succeed(checked);
+        }
+    };
+    let owed = |app: &Cagents| {
+        let state = app.account_ui.account(&account).unwrap();
+        (state.queued, state.schedule().in_flight(now_ms()))
+    };
+
+    schedule(&mut app, Some(now_ms()));
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false));
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (Some(Trigger::Manual), false), "too soon");
+    schedule(&mut app, None);
+    drop(app.update(Message::AccountUi(Action::ManualReady)));
+    assert_eq!(owed(&app), (None, true));
+
+    // One under way may have read the old settings.
+    back(&mut app);
+    assert_eq!(owed(&app), (Some(Trigger::Manual), true));
+}
+
 #[test]
 fn a_device_that_cannot_say_whether_settings_are_its_own_is_not_offered_them() {
     let mut app = crate::app::tests::context_inspector_test_app(false);

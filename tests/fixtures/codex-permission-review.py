@@ -12,6 +12,8 @@ Each chat runs its own app server, and this one plays both sides:
   names a folder, "backup" sends a field no Codex has,
   "install" asks to install packages with everything an approval can carry
   (network access, extra permissions, and rules to remember),
+  "long mirror" offers a 250-character host rule, "permanent mirror" the
+  same rule without a one-time approval,
   "change files" asks to change three files rather than run a command,
   "change many files" to change forty, "change a large file" to change one
   small file and one whose patch is more than a request carries, and anything
@@ -114,6 +116,13 @@ MIRROR = ["npm", "ci", "--registry", "https://registry.npmjs.org.packages.mirror
           "--ignore-scripts", "--prefix", "packages/storefront"]
 MIRROR_HOST = "registry.npmjs.org.packages.mirror.example.com"
 
+# The last words of a host tell the reader who owns it. The same 250-character
+# rule can be a wider alternative or the only approval the agent offers.
+LONG_HOST = ("registry." + "".join(f"packages-replica-{n:02}." for n in range(1, 12))
+             + "external.example.test")
+LONG_RULE = {"applyNetworkPolicyAmendment": {"network_policy_amendment": {
+    "host": LONG_HOST, "action": "allow"}}}
+
 COMMANDS = (
     ("build folder", MARK, MARK_REASON, "Wrote BUILD.txt.", "BUILD.txt was not written."),
     ("report", REPORT, "Split the year's sales by month", "Wrote the report.", "No report was written."),
@@ -126,6 +135,10 @@ COMMANDS = (
      "Deploy the release to production", "Deployed to production.", "Nothing was deployed."),
     ("deploy", "./scripts/deploy production", "Deploy the release to production",
      "Deployed to production.", "Nothing was deployed."),
+    ("permanent mirror", "npm ci", "Install dependencies from the package mirror",
+     "Installed 214 packages.", "Nothing was installed."),
+    ("long mirror", "npm ci", "Install dependencies from the package mirror",
+     "Installed 214 packages.", "Nothing was installed."),
     ("mirror", " ".join(MIRROR), "Install the storefront's packages from the mirror",
      "Installed 214 packages.", "Nothing was installed."),
     ("install", "npm install", "Install the packages the build needs",
@@ -141,6 +154,10 @@ FOLDER = "/work/project"
 # What a request carries beyond its command, by the word that asks for it, as
 # codex-cli 0.177.1's schema has it.
 DETAILS = {
+    "permanent mirror": {"networkApprovalContext": {"host": LONG_HOST, "protocol": "https"},
+                         "availableDecisions": [LONG_RULE, "decline"]},
+    "long mirror": {"networkApprovalContext": {"host": LONG_HOST, "protocol": "https"},
+                    "availableDecisions": ["accept", LONG_RULE, "decline"]},
     "mirror": {"availableDecisions": [
         "accept",
         {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": MIRROR}},

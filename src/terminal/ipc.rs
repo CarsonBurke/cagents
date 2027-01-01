@@ -651,8 +651,9 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 333 was withdrawn. Its removal plan had an incompatible layout.
 /// Version 334 distinguishes a chat whose owner cannot be checked until
 /// the next boot from one whose process may end in this boot.
-/// Version 335 appends `Provider::OpenCode`; see `OPENCODE`.
-pub const PROTOCOL_VERSION: u16 = 335;
+/// Version 335 tells which work still has additional access in a Codex chat.
+/// Version 336 appends `Provider::OpenCode`; see `OPENCODE`.
+pub const PROTOCOL_VERSION: u16 = 336;
 /// The first protocol of the range served in full, apart from withdrawn
 /// numbers (see [`speaks_protocol`]).
 ///
@@ -750,19 +751,20 @@ pub use peer_encoding::{
     AUTOMATION_STEWARD, AUTOMATION_TRIGGERS, BACKGROUND_WORK, BROWSER_AGENTS, CHANNEL_CHECKOUT,
     CHECK_READS, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
     CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
-    FILE_OPENS, HISTORY_EXTENTS, IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS, KEPT_SCHEDULES,
-    MERGED_WORKTREE_NOTICES, NEXT_PERMISSION_MODE, NOT_RESUMED_NOTICES, OPENCODE, OWNED_SCHEDULES,
-    PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS, PLAN_TURN,
-    PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS, QUEUE_WITH_AGENT,
-    READER_STEERS, READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES, RETURNED_DRAFTS,
-    SAVED_CONVERSATIONS, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS, STEWARD_QUEUE,
-    TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST, TERMINAL_PRUNED_ROWS,
-    TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP, USAGE_COMPACT_LIMIT, WAIT_KINDS,
-    WAITING_TOOL_STATUS, WORK_DESCRIPTIONS, WORKTREE_HEAD_COMPARISON, WithoutTrailing,
-    before_acp_reasoning_observations, before_agent_names, before_background_work,
-    before_browser_agents, before_check_reads, before_choices_only, before_compaction_status,
-    before_conversation_issues, before_conversation_pull_request_files, before_conversation_taking,
-    before_file_opens, before_history_extents, before_image_refusal, before_image_steers,
+    FILE_OPENS, GRANTED_ACCESS, HISTORY_EXTENTS, IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS,
+    KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NEXT_PERMISSION_MODE, NOT_RESUMED_NOTICES, OPENCODE,
+    OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
+    PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
+    QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES,
+    RETURNED_DRAFTS, SAVED_CONVERSATIONS, SCHEDULES, SEND_QUEUED_NOW, SIDE_QUESTIONS,
+    STEWARD_QUEUE, TERMINAL_CLIPBOARD_WRITES, TERMINAL_HOOKS, TERMINAL_MINIMUM_CONTRAST,
+    TERMINAL_PRUNED_ROWS, TERMINAL_SCHEDULED_RUNS, UNCONFIRMED_TERMINAL_CLEANUP,
+    USAGE_COMPACT_LIMIT, WAIT_KINDS, WAITING_TOOL_STATUS, WORK_DESCRIPTIONS,
+    WORKTREE_HEAD_COMPARISON, WithoutTrailing, before_acp_reasoning_observations,
+    before_agent_names, before_background_work, before_browser_agents, before_check_reads,
+    before_choices_only, before_compaction_status, before_conversation_issues,
+    before_conversation_pull_request_files, before_conversation_taking, before_file_opens,
+    before_granted_access, before_history_extents, before_image_refusal, before_image_steers,
     before_kept_schedules, before_next_permission_mode, before_owned_schedules, before_plan_turn,
     before_project_order, before_provider_parking, before_pruned_rows, before_pull_request_reads,
     before_queue_holds, before_reader_stop_attribution, before_request_subjects,

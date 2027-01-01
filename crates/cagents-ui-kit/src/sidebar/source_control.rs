@@ -150,6 +150,8 @@ impl SourceControlModel {
             staged_count: 0,
             operation: None,
             untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
             upstream_replaced: 0,
             upstream_others: None,
             files: Vec::new(),
@@ -273,6 +275,8 @@ impl SourceControlModel {
             staged_count,
             operation: snapshot.operation.clone(),
             untracked_overflow: snapshot.status.untracked_overflow,
+            untracked_overflow_count: snapshot.status.untracked_overflow_count,
+            untracked_overflow_at_least: snapshot.status.untracked_overflow_at_least,
             upstream_replaced: snapshot.upstream_replaced,
             upstream_others: snapshot.upstream_others.clone(),
             files,
@@ -794,13 +798,14 @@ impl SourceControlModel {
             && self.settled_clicks.is_empty()
             && self.conflict_count() == 0
             && !self.totals.untracked_omitted
+            && !self.untracked_overflow
             && self.commit_all_rows().next().is_some()
     }
 
     /// Whether untracked files were left out of the last read, because their
     /// section is folded or there are too many to list.
     pub fn omits_untracked(&self) -> bool {
-        self.totals.untracked_omitted
+        self.totals.untracked_omitted || self.untracked_overflow
     }
 
     fn uncommitted_rows(&self) -> impl Iterator<Item = &ChangeRow> {

@@ -72,6 +72,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         DeviceAnswerers,
         DevicePrompts,
         EndCodexForChat,
+        FindInTranscript,
         HostedChat,
         RestartHostedChat,
         InterruptAgent,

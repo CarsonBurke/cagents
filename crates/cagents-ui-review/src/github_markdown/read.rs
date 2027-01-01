@@ -6,7 +6,7 @@ use super::{Pictures, Table, links};
 use crate::{
     code_fence,
     github::GitHubRepoKey,
-    table_layout::{Face, Measure},
+    table_layout::{self, Face, Measure},
 };
 use cosmic::widget::markdown::{self, Bullet, Column, Item, Row, Run, Text};
 use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
@@ -425,14 +425,17 @@ fn measure(text: &Text) -> Measure {
         .runs()
         .map(|run| {
             plain.push_str(&run.text);
-            let face = Face {
-                code: run.code,
-                strong: run.strong,
+            let run = match &run.drawn {
+                Some(drawn) => table_layout::Run::formula(drawn.advance),
+                None => table_layout::Run::Text(Face {
+                    code: run.code,
+                    strong: run.strong,
+                }),
             };
-            (plain.len(), face)
+            (plain.len(), run)
         })
         .collect();
-    Measure::of_runs(&plain, runs)
+    Measure::of_spans(&plain, runs)
 }
 
 /// `text` with the links GitHub adds to it, and none a browser can't follow.
@@ -440,8 +443,9 @@ fn linked(text: &Text, repository: Option<&GitHubRepoKey>) -> Text {
     let mut linked = Vec::new();
     for mut run in joined(text) {
         run.link = run.link.filter(|url| links::is_followed(url));
-        if let Some(url) = &run.link {
-            if run.text == *url
+        if run.link.is_some() || run.drawn.is_some() {
+            if let Some(url) = &run.link
+                && run.text == *url
                 && let Some(label) = links::label(url, repository)
             {
                 run.text = label;
@@ -488,7 +492,9 @@ fn joined(text: &Text) -> Vec<Run> {
     for run in text.runs() {
         match joined.last_mut() {
             Some(last)
-                if last.link == run.link
+                if last.drawn.is_none()
+                    && run.drawn.is_none()
+                    && last.link == run.link
                     && last.strong == run.strong
                     && last.emphasis == run.emphasis
                     && last.strikethrough == run.strikethrough

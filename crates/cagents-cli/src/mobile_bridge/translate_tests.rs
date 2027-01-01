@@ -1470,6 +1470,52 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
         items: Vec::new(),
     }];
     assert_eq!(catalog(&given, provider).permission_modes, modes);
+    // A reported grant can precede the child list. A change of its holder
+    // alone also changes the explanation shown by the phone.
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    given.subagents.clear();
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Subagents,
+        turn_mode: None,
+        workspace_edits: false,
+    });
+    let changed = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        changed.permission_modes[1].description,
+        "A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = true;
+    given.permission_mode = Some("yolo".into());
+    given.granted_access.as_mut().unwrap().turn_mode = Some("yolo".into());
+    let both = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        both.permission_modes[0].description,
+        "This turn keeps YOLO. A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = false;
+    given.permission_mode = None;
+    given.granted_access = None;
+    let cleared = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(cleared.permission_modes, usual);
+    given.busy = true;
+    given
+        .capabilities
+        .permission_modes
+        .push("workspaceWrite".into());
+    given.next_permission_mode = Some("workspaceWrite".into());
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Turn,
+        turn_mode: Some("readOnly".into()),
+        workspace_edits: true,
+    });
+    assert!(
+        catalog(&given, provider)
+            .permission_modes
+            .iter()
+            .any(|mode| mode
+                .description
+                .contains("Files in this chat’s folder can change now."))
+    );
     mirror.update("s", &held, false).unwrap();
 
     // What a turn that asks is asked about goes by YOLO at once.
@@ -1816,6 +1862,105 @@ fn a_file_change_previews_its_first_changed_lines() {
             .get("preview")
             .is_none()
     );
+}
+
+#[test]
+fn a_reopened_chat_shows_only_the_time_of_its_last_exchange() {
+    let mut answer = text("answer", "All clear");
+    let at = 1_700_000_000_000;
+    answer.at = Some(at);
+    let mut saved = snapshot(vec![answer]);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    let first = mirror.update("s", &saved, true).unwrap().state;
+    assert_eq!(first.finished, None);
+    assert_eq!(first.last_active, Some(at));
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(json["last_active"], at);
+    assert!(json.get("finished").is_none());
+
+    let mut parked = saved.clone();
+    parked.exited = true;
+    parked.ready = false;
+    assert_eq!(conversation_state(&parked).last_active, None);
+    parked.session_id = Some("thread-1".into());
+    assert_eq!(conversation_state(&parked).last_active, None);
+    let mut read_only = parked.clone();
+    read_only.read_only_reason = Some("Saved history".into());
+    assert_eq!(conversation_state(&read_only).last_active, Some(at));
+    parked.provider_parked = true;
+    assert_eq!(conversation_state(&parked).last_active, Some(at));
+    parked.busy = true;
+    assert_eq!(conversation_state(&parked).last_active, None);
+
+    let mut failed_mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    failed_mirror.resume_failure = Some("The agent couldn't start.".into());
+    let mut parked_failed = saved.clone();
+    parked_failed.exited = true;
+    parked_failed.ready = false;
+    parked_failed.provider_parked = true;
+    assert_eq!(
+        failed_mirror
+            .update("s", &parked_failed, true)
+            .unwrap()
+            .state
+            .last_active,
+        None
+    );
+
+    for change in [
+        (|s| s.busy = true) as fn(&mut chat::Snapshot),
+        |s| s.waiting = true,
+        |s| s.ready = false,
+        |s| s.history_loading = true,
+        |s| s.has_later = true,
+        |s| s.error = Some("Login required".into()),
+        |s| s.send_now = Some(chat::SendNow::Delivering),
+        |s| s.finished_at = Some(1_700_000_100_000),
+        |s| {
+            s.requests.push(chat::Request {
+                kind: chat::RequestKind::Question,
+                id: "confirm".into(),
+                title: "Keep these?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            })
+        },
+        |s| {
+            s.queued_messages.push(chat::QueuedMessage {
+                id: "next".into(),
+                text: "Run the tests too".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: Vec::new(),
+            })
+        },
+    ] {
+        let mut changed = saved.clone();
+        change(&mut changed);
+        let state = conversation_state(&changed);
+        assert_eq!(state.last_active, None);
+        assert!(
+            serde_json::to_value(state)
+                .unwrap()
+                .get("last_active")
+                .is_none()
+        );
+    }
+
+    // A state-only change must clear the old line on a connected phone.
+    saved.generation += 1;
+    saved.history_loading = true;
+    let loading = mirror.update("s", &saved, false).unwrap();
+    assert!(loading.items.is_empty());
+    assert_eq!(loading.state.last_active, None);
+    saved.generation += 1;
+    saved.history_loading = false;
+    saved.finished_at = Some(at + 1);
+    let finished = mirror.update("s", &saved, false).unwrap().state;
+    assert_eq!(finished.last_active, None);
+    assert_eq!(finished.finished.unwrap().at, at + 1);
 }
 
 /// A settled conversation says how its last turn ended, as the desktop's

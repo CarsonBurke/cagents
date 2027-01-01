@@ -544,6 +544,18 @@ fn a_failed_search_can_be_tried_again() {
 }
 
 #[test]
+fn what_is_no_longer_saved_is_told_from_a_search_that_failed() {
+    let now = Instant::now();
+    let mut whole = typed(&[97]);
+    let ask = whole.ask(EPOCH, 1, None, now).unwrap();
+    whole.answer(EPOCH, EPOCH, ask, Some(Err(HISTORY_NOT_SAVED.into())), now);
+    assert_eq!(whole.missing(now), Some(Missing::Gone));
+    // Nothing is left out of a conversation that is all loaded.
+    show(&mut whole, 0..100, 100, &[97]);
+    assert_eq!(whole.missing(now), None);
+}
+
+#[test]
 fn an_answer_to_an_older_query_is_dropped() {
     let now = Instant::now();
     let mut whole = typed(&[]);

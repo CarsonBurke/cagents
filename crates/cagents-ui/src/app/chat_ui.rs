@@ -164,6 +164,8 @@ mod closed_draft;
 mod codex_takeover;
 mod commands;
 pub(in crate::app) mod composer_box;
+pub(in crate::app) mod page_box;
+pub(in crate::app) mod selection_box;
 use commands::ChosenModel;
 mod completion;
 mod composer_history;
@@ -292,15 +294,6 @@ pub(super) fn invalidate_copy_intent() {
 
 pub(super) fn prune_pasted_images() {
     clipboard_image::prune_cache();
-}
-
-/// [`Action::MathRendered`] each time the rasterizer has made formulas.
-fn math_rendered() -> impl iced::futures::Stream<Item = Message> + Send {
-    iced::futures::stream::unfold(math::rendered(), |mut receiver| async move {
-        receiver.changed().await.ok()?;
-        receiver.borrow_and_update();
-        Some((action(Action::MathRendered), receiver))
-    })
 }
 
 /// [`Action::EditPreviewsRead`] each time a large patch has been read for
@@ -1786,30 +1779,11 @@ impl State {
             .chain(&self.retiring)
             .chain(&self.rebinding)
             .map(|target| target.card)
-            .chain(self.phases.iter().filter_map(|(card, phase)| {
-                if phase.can_be_left() {
-                    return None;
-                }
-                let holds = match phase {
-                    Phase::Starting(attempt) => {
-                        !matches!(
-                            attempt.intent,
-                            chat::Intent::Restore
-                                | chat::Intent::RestoreExisting
-                                | chat::Intent::OpenHistory
-                        ) || attempt.recovery.is_some()
-                            || attempt.shared_attachment.is_some()
-                            || attempt.upgrade_committed
-                            || attempt.upgrade_unsaved
-                            || attempt.resume_committed
-                    }
-                    Phase::SavingDraft { .. }
-                    | Phase::SavingHistoryResume(_)
-                    | Phase::Returning { .. }
-                    | Phase::Closing { .. } => true,
-                };
-                holds.then_some(*card)
-            }))
+            .chain(
+                self.phases
+                    .iter()
+                    .filter_map(|(card, phase)| (!phase.can_be_left()).then_some(*card)),
+            )
     }
     /// Whether a closed chat's conversation is still being stopped. Its pane
     /// is gone, so this holds nothing the reader is looking at; only work that
@@ -3711,29 +3685,6 @@ struct LastActive {
     full: String,
 }
 
-impl LastActive {
-    /// The newest time in the last exchange of `items`. A provider may not
-    /// say when each message came, but an earlier exchange's time would pass
-    /// for this one's.
-    fn of(items: &[Arc<chat::Item>]) -> Option<u64> {
-        for item in items.iter().rev() {
-            // What cagents says of the conversation is no part of its work, and
-            // a step seen running here stopped as its provider went, which may
-            // be long after its last work. One read from history has no start.
-            if item.role == chat::Role::System
-                || (item.started_at.is_some()
-                    && item.content.status() == Some(chat::ToolStatus::Stopped))
-            {
-                continue;
-            }
-            if item.at.is_some() || item.role == chat::Role::User {
-                return item.at;
-            }
-        }
-        None
-    }
-}
-
 fn is_stale_pagination_edge_error(page: Option<view::Page>, error: &str) -> bool {
     let trimmed = error.trim();
     match page {
@@ -5255,6 +5206,8 @@ pub(super) struct Runtime {
     /// new-chat box, rather than where the text names them. The text then
     /// names none.
     pictures_above: bool,
+    /// What the page whose box this draft is offers in it.
+    page_commands: &'static [page_box::Command],
     /// Occurrences of inline image tokens in the current draft.
     reference_counts: Option<draft_images::ReferenceCounts>,
     /// Undo and redo for the composer's text, and with it the images its

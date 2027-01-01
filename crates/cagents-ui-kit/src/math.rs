@@ -1,5 +1,5 @@
-//! LaTeX math in chat: formulas typeset by RaTeX, a Rust port of KaTeX, and
-//! drawn in KaTeX's fonts.
+//! LaTeX math in chats and Markdown previews: formulas typeset by RaTeX, a
+//! Rust port of KaTeX, and drawn in KaTeX's fonts.
 //!
 //! The parser typesets a formula when it reads one, which is on the
 //! preparation worker for a transcript's messages. Typesetting turns the TeX
@@ -10,7 +10,7 @@
 //! Formulas are cached by their source, so a paragraph parsed again as an
 //! answer streams in does not typeset its formulas again.
 //!
-//! Pixels are made later, off the UI thread too. Drawing asks [`draw`] for a
+//! Pixels are made later, off the UI thread too. Drawing asks [`draw_all`] for a
 //! formula at the size, pixel density and color it is shown at; a raster
 //! already made is drawn at once, and one that is not is queued for the
 //! rasterizer thread, which wakes the application through [`rendered`] when
@@ -21,7 +21,7 @@
 //!
 //! A formula RaTeX cannot parse, or one needing a glyph KaTeX's fonts do not
 //! have, is not typeset: the parser shows its source as code instead, so
-//! nothing an agent wrote is lost.
+//! nothing that was written is lost.
 
 use cosmic::iced::advanced::image::{self as image_renderer, Image};
 use cosmic::iced::{Color, Rectangle, Size};
@@ -29,9 +29,17 @@ use ratex_font::FontId;
 use ratex_types::display_item::{DisplayItem, DisplayList};
 use ratex_types::path_command::PathCommand;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::Instant;
+
+mod block;
+mod laid_out;
+mod written;
+
+pub use block::{Room, block, centered, measured};
+pub use laid_out::{draw_all, whole};
+pub use written::{Delimiters, lines, on_one_line};
 
 /// A formula's em as a multiple of the text's around it.
 ///
@@ -442,27 +450,14 @@ pub fn ink(span: Option<Color>, text: Color) -> Color {
     }
 }
 
-/// Device pixels per logical pixel in the window transcripts are drawn in.
-static PIXEL_SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000); // 1.0
-
-/// Records the window's device pixels per logical pixel, which rasters are
-/// made at so that they are drawn one texel to a pixel.
-pub fn set_pixel_scale(scale: f32) {
-    if scale.is_finite() && scale > 0.0 {
-        PIXEL_SCALE.store(scale.to_bits(), Ordering::Relaxed);
-    }
-}
-
-fn pixel_scale() -> f32 {
-    f32::from_bits(PIXEL_SCALE.load(Ordering::Relaxed))
-}
-
 /// Draws `formula` with its left edge at `left` and its baseline at
 /// `baseline`, its em `text_size * SCALE` logical pixels, scaled down to fit
-/// `room` when it is wider, in `color` where the TeX sets none.
+/// `room` when it is wider, in `color` where the TeX sets none. Its raster is
+/// made for `scale` device pixels to a logical one, so that it is drawn one
+/// texel to a pixel.
 ///
 /// Draws nothing until the formula has a raster at any size or color.
-pub fn draw(
+fn draw(
     renderer: &mut cosmic::Renderer,
     formula: &Arc<Formula>,
     left: f32,
@@ -471,6 +466,7 @@ pub fn draw(
     text_size: f32,
     color: Color,
     clip: Rectangle,
+    scale: f32,
 ) {
     let natural = text_size * SCALE;
     let fit = formula.fit_scale(room, text_size);
@@ -487,7 +483,6 @@ pub fn draw(
     if extent.intersection(&clip).is_none() {
         return;
     }
-    let scale = pixel_scale();
     let wanted = Key {
         formula: formula.id,
         quarter_ppem: ((em * scale * 4.0).round() as u32).max(1),
@@ -525,6 +520,16 @@ pub fn frame(now: Instant) {
 /// may now show.
 pub fn rendered() -> tokio::sync::watch::Receiver<u64> {
     RASTERS.wake.subscribe()
+}
+
+/// An item each time the rasterizer has made rasters, for the application to
+/// draw again.
+pub fn updates() -> impl cosmic::iced::futures::Stream<Item = ()> + Send + 'static {
+    cosmic::iced::futures::stream::unfold(rendered(), |mut receiver| async move {
+        receiver.changed().await.ok()?;
+        receiver.borrow_and_update();
+        Some(((), receiver))
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

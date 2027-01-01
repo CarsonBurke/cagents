@@ -100,6 +100,17 @@ impl Place {
     pub fn hosted(&self) -> bool {
         self.state.hosted
     }
+
+    /// The conversation ID this transcript belongs to, once read.
+    pub fn conversation(&self) -> Option<&str> {
+        self.state.conversation.as_deref()
+    }
+
+    /// Whether this transcript belongs to a subagent/helper rather than a
+    /// top-level conversation.
+    pub fn is_helper(&self) -> bool {
+        self.state.parent.is_some()
+    }
 }
 
 /// Reads `path` on from `place`, stopping at the first record past `budget`

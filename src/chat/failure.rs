@@ -1888,13 +1888,18 @@ pub const HISTORY_NOT_KEPT: &str =
 pub const HISTORY_NOT_KEPT_PAUSED: &str =
     "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
 
-/// Whether a reader was refused with `reason` only because no agent is there
-/// to read those messages: they were not kept as it stopped, or it died and
-/// its helper serves nothing more. Asking again can't help until one runs.
+/// Said when a reader goes to messages of a chat that has ended, and what its
+/// provider saved of it is gone. No agent can bring them back either.
+pub const HISTORY_NOT_SAVED: &str = "These messages are no longer saved.";
+
+/// Whether a reader was refused with `reason` only because nothing there can
+/// read those messages: they were not kept as the agent stopped, it died and
+/// its helper serves nothing more, or what its provider saved is gone. Asking
+/// again can't help, at least until an agent runs.
 pub fn history_not_kept(reason: &str) -> bool {
     matches!(
         reason,
-        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | delivery::CLOSING_INPUT
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | HISTORY_NOT_SAVED | delivery::CLOSING_INPUT
     )
 }
 

@@ -18,8 +18,10 @@ use iced_accessibility::accesskit::{Node, NodeId, Role, Toggled, TreeId};
 use std::time::{Duration, Instant};
 
 const ROW: f32 = 48.0;
-/// The middle of a row's first line.
-const LINE: f32 = 17.0;
+/// The middle of a row's first line, where its glyph is, and of its second,
+/// where the tile is.
+const LINE: f32 = 14.0;
+const TILE_LINE: f32 = 34.0;
 const WINDOW: Size = Size::new(320.0, 240.0);
 /// How many rows fill the window.
 const SHOWN: usize = 5;
@@ -45,6 +47,8 @@ struct Rows {
     hover: bool,
     /// Whether the marks are Tab stops.
     stops: bool,
+    /// Whether every row shows its tile.
+    selecting: bool,
 }
 
 fn stop(index: usize) -> Id {
@@ -79,8 +83,9 @@ impl Rows {
             CheckState::Unchecked
         };
         let over = Region::new();
-        let mut mark = row_mark(glyph, state, format!("Select {index}"))
-            .line_center(LINE)
+        let mut mark = row_mark(state, format!("Select {index}"))
+            .beneath(glyph, LINE, TILE_LINE)
+            .shown(self.selecting)
             .on_press_maybe(self.ready.then_some(Heard::Press(index)))
             .sweep(sweep, Heard::Reach(index));
         if self.hover {
@@ -121,6 +126,7 @@ impl Window {
                 ready: true,
                 hover: true,
                 stops: false,
+                selecting: false,
             },
             cache: None,
             renderer: headless_renderer(),
@@ -194,9 +200,9 @@ impl Window {
         .0
     }
 
-    /// Whether the row `index` places from the window's top draws its glyph,
-    /// rather than a tile.
-    fn shows_glyph(&mut self, index: usize) -> bool {
+    /// Whether the row `index` places from the window's top draws a tile. Its
+    /// glyph is there whether or not it does.
+    fn shows_tile(&mut self, index: usize) -> bool {
         self.frame();
         let (width, height) = (WINDOW.width as u32, WINDOW.height as u32);
         let pixels = self.with(|ui, renderer, pointer| {
@@ -208,10 +214,15 @@ impl Window {
             );
             renderer.screenshot(Size::new(width, height), 1.0, Color::BLACK)
         });
-        // Up and to the left of the middle, where no check or dash passes.
-        let (x, y) = (15 - 5, (index as f32 * ROW + LINE) as usize - 5);
-        let at = (y * width as usize + x) * 4;
-        pixels[at..at + 3] == GLYPH_SHADE
+        let pixel = |x: usize, line: f32| {
+            let y = (index as f32 * ROW + line) as usize;
+            let at = (y * width as usize + x) * 4;
+            <[u8; 3]>::try_from(&pixels[at..at + 3]).unwrap()
+        };
+        assert_eq!(pixel(15, LINE), GLYPH_SHADE, "what the row is stays");
+        // Up and to the left of the middle, where no check or dash passes,
+        // against the row beside it.
+        pixel(15 - 5, TILE_LINE - 5.0) != pixel(3, TILE_LINE - 5.0)
     }
 
     /// The rows' marks as assistive technology meets them, from the top.
@@ -233,56 +244,59 @@ impl Window {
 }
 
 #[test]
-fn a_row_shows_its_glyph_until_it_is_pointed_at_checked_or_has_the_keyboard() {
+fn a_row_shows_its_tile_while_it_is_pointed_at_checked_or_has_the_keyboard() {
     let mut window = Window::new(SHOWN);
-    assert!(window.shows_glyph(0) && window.shows_glyph(1));
+    assert!(!window.shows_tile(0) && !window.shows_tile(1));
     window.point(200.0, 60.0);
-    assert!(window.shows_glyph(0));
-    assert!(!window.shows_glyph(1), "the pointer is on the second row");
+    assert!(!window.shows_tile(0));
+    assert!(window.shows_tile(1), "the pointer is on the second row");
     window.rows.first = CheckState::Checked;
-    assert!(!window.shows_glyph(0));
+    assert!(window.shows_tile(0));
     window.point(200.0, 400.0);
-    assert!(!window.shows_glyph(0), "checked, wherever the pointer is");
-    assert!(window.shows_glyph(1));
+    assert!(window.shows_tile(0), "checked, wherever the pointer is");
+    assert!(!window.shows_tile(1));
 
     window.rows.stops = true;
     window.with(|ui, renderer, _| {
         ui.operate(renderer, &mut focusable::focus::<()>(stop(2)));
     });
-    assert!(!window.shows_glyph(2), "the keyboard is on the third");
-    assert!(window.shows_glyph(1));
+    assert!(window.shows_tile(2), "the keyboard is on the third");
+    assert!(!window.shows_tile(1));
+
+    window.rows.selecting = true;
+    assert!((0..SHOWN).all(|row| window.shows_tile(row)));
 }
 
 #[test]
-fn a_group_keeps_its_picture_until_its_mark_is_pointed_at_or_some_of_it_is_checked() {
+fn a_mark_without_a_region_shows_its_tile_when_pointed_at_or_partly_checked() {
     let mut window = Window::new(SHOWN);
     window.rows.hover = false;
     window.point(200.0, 10.0);
     assert!(
-        window.shows_glyph(0),
+        !window.shows_tile(0),
         "the pointer is elsewhere on its header"
     );
     window.point(10.0, 10.0);
-    assert!(!window.shows_glyph(0));
+    assert!(window.shows_tile(0));
     window.rows.first = CheckState::Mixed;
     window.point(200.0, 400.0);
-    assert!(!window.shows_glyph(0), "a dash, wherever the pointer is");
+    assert!(window.shows_tile(0), "a dash, wherever the pointer is");
     assert_eq!(window.announced()[0].toggled(), Some(Toggled::Mixed));
 }
 
 #[test]
-fn the_glyph_and_the_tile_share_one_place_whatever_the_state() {
+fn the_glyph_and_the_tile_keep_their_places_whatever_the_state() {
     let renderer = headless_renderer();
-    for (side, line) in [(16.0, Some(LINE)), (22.0, None)] {
+    for two_lines in [true, false] {
         for state in [
             CheckState::Unchecked,
             CheckState::Mixed,
             CheckState::Checked,
         ] {
-            let glyph = widget::Space::new().width(side).height(side);
-            let mut mark = row_mark(glyph, state, "Select").on_press(Heard::Press(0));
-            if let Some(line) = line {
-                mark = mark.line_center(line);
+            let mut mark = row_mark(state, "Select").on_press(Heard::Press(0));
+            if two_lines {
+                let glyph = widget::Space::new().width(16).height(16);
+                mark = mark.beneath(glyph, LINE, TILE_LINE);
             }
             let mut mark = Element::from(mark);
             let mut tree = Tree::new(mark.as_widget());
@@ -292,9 +306,11 @@ fn the_glyph_and_the_tile_share_one_place_whatever_the_state() {
                 &layout::Limits::new(Size::ZERO, Size::new(300.0, ROW)),
             );
             assert_eq!(node.size(), Size::new(30.0, ROW), "it fills its row");
-            let center = Point::new(15.0, line.unwrap_or(ROW / 2.0));
-            assert_eq!(node.children()[GLYPH].bounds().center(), center);
-            assert_eq!(node.children()[TILE].bounds().center(), center);
+            let [glyph, tile] = [GLYPH, TILE].map(|part| node.children()[part].bounds());
+            let line = if two_lines { TILE_LINE } else { ROW / 2.0 };
+            assert_eq!(tile.center(), Point::new(15.0, line));
+            assert!(!two_lines || glyph.center() == Point::new(15.0, LINE));
+            assert!(!two_lines || glyph.y + glyph.height < tile.y, "apart");
         }
     }
 }
@@ -314,11 +330,11 @@ fn a_press_anywhere_on_the_leading_edge_is_the_marks_and_not_the_rows() {
     // One that can't be pressed leaves the press to its row.
     window.rows.ready = false;
     window.point(10.0, 20.0);
-    assert!(window.shows_glyph(0));
+    assert!(!window.shows_tile(0));
     assert_eq!(window.press(), []);
     assert_eq!(window.release(), [Heard::Open(0)]);
     window.rows.first = CheckState::Checked;
-    assert!(!window.shows_glyph(0), "it still says that it is checked");
+    assert!(window.shows_tile(0), "it still says that it is checked");
 }
 
 #[test]
@@ -330,9 +346,9 @@ fn a_tap_presses_as_it_lifts() {
     let lifted = || Event::Touch(touch::Event::FingerLifted { id, position });
     let lost = || Event::Touch(touch::Event::FingerLost { id, position });
     assert_eq!(window.send(pressed()).0, []);
-    assert!(!window.shows_glyph(0));
+    assert!(window.shows_tile(0));
     assert_eq!(window.send(lifted()).0, [Heard::Press(0)]);
-    assert!(window.shows_glyph(0), "a lifted finger hovers nothing");
+    assert!(!window.shows_tile(0), "a lifted finger hovers nothing");
     window.send(pressed());
     window.send(lost());
     assert_eq!(window.send(lifted()).0, []);

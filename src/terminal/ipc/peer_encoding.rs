@@ -49,7 +49,7 @@ pub const ANTIGRAVITY_AND_MUSE: u16 = 191;
 /// The first protocol whose `Provider` names OpenCode. A client before it has
 /// no encoding for `Provider::OpenCode`, so messages naming it are refused or
 /// withheld for older peers.
-pub const OPENCODE: u16 = 335;
+pub const OPENCODE: u16 = 336;
 
 /// The first protocol whose account usage readings carry reset inventories and
 /// reported plan details. An earlier client is sent the reading without them.
@@ -184,6 +184,14 @@ pub const NEXT_PERMISSION_MODE: u16 = 332;
 
 pub fn before_next_permission_mode<T>(_: &T) -> bool {
     encoding_before(NEXT_PERMISSION_MODE)
+}
+
+/// A client before this cannot distinguish a parent turn's grant from one
+/// held by its subagent. It still receives the next mode.
+pub const GRANTED_ACCESS: u16 = 335;
+
+pub fn before_granted_access<T>(_: &T) -> bool {
+    encoding_before(GRANTED_ACCESS)
 }
 
 /// The first protocol whose snapshots distinguish an unreported ACP model's
@@ -407,11 +415,24 @@ pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
 pub struct WithoutTrailing<D> {
     inner: D,
     omitted: usize,
+    keep_names: bool,
 }
 
 impl<D> WithoutTrailing<D> {
     pub(crate) fn new(inner: D, omitted: usize) -> Self {
-        Self { inner, omitted }
+        Self {
+            inner,
+            omitted,
+            keep_names: false,
+        }
+    }
+
+    /// Some named capabilities recorded the original struct with field
+    /// names. Keep that shape for the tracer. Postcard reads the same fields
+    /// either way, but earlier capabilities recorded a positional tuple.
+    pub(crate) fn keeping_names(mut self) -> Self {
+        self.keep_names = true;
+        self
     }
 }
 
@@ -420,12 +441,16 @@ impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutTrail
 
     fn deserialize_struct<V: serde::de::Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.inner
-            .deserialize_tuple(fields.len().saturating_sub(self.omitted), visitor)
+        let len = fields.len().saturating_sub(self.omitted);
+        if self.keep_names {
+            self.inner.deserialize_struct(name, &fields[..len], visitor)
+        } else {
+            self.inner.deserialize_tuple(len, visitor)
+        }
     }
 
     fn deserialize_any<V: serde::de::Visitor<'de>>(
@@ -879,6 +904,11 @@ mod tests {
             plan_turn: Some(4),
             returned_draft: Some("Then the tests".into()),
             next_permission_mode: Some("readOnly".into()),
+            granted_access: Some(crate::chat::permission_mode::GrantedAccess {
+                holder: crate::chat::permission_mode::GrantHolder::Both,
+                turn_mode: Some("readOnly".into()),
+                workspace_edits: false,
+            }),
             refused_permission_mode: Some("plan".into()),
             left_to_do: Some("{}".into()),
             fork_made: Some(crate::chat::ForkMade {
@@ -937,6 +967,8 @@ mod tests {
             RETURNED_DRAFTS,
             NEXT_PERMISSION_MODE - 1,
             NEXT_PERMISSION_MODE,
+            GRANTED_ACCESS - 1,
+            GRANTED_ACCESS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -968,6 +1000,9 @@ mod tests {
             }
             if protocol < RETURNED_DRAFTS {
                 expected.returned_draft = None;
+            }
+            if protocol < GRANTED_ACCESS {
+                expected.granted_access = None;
             }
             if protocol < NEXT_PERMISSION_MODE {
                 expected.next_permission_mode = None;
@@ -1005,6 +1040,7 @@ mod tests {
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
         json.as_object_mut().unwrap().remove("returned_draft");
+        json.as_object_mut().unwrap().remove("granted_access");
         json.as_object_mut().unwrap().remove("next_permission_mode");
         json.as_object_mut()
             .unwrap()
@@ -1015,6 +1051,7 @@ mod tests {
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
         assert_eq!(legacy.returned_draft, None);
+        assert_eq!(legacy.granted_access, None);
         assert_eq!(legacy.next_permission_mode, None);
         assert_eq!(legacy.refused_permission_mode, None);
         assert_eq!(legacy.left_to_do, None);

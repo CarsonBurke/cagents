@@ -1628,7 +1628,11 @@ pub(crate) const RETIRED_SOURCES: &[(u16, &str)] = &[
     (333, "withdrawn in #11301 before any release"),
     (
         334,
-        "the intermediate protocol from #12295 has no release qualified for live update",
+        "the intermediate protocol for untraceable chat owners has no release qualified for live update",
+    ),
+    (
+        335,
+        "the intermediate protocol from #12360 has no release qualified for live update",
     ),
 ];
 

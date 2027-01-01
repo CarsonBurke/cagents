@@ -616,6 +616,8 @@ pub type Launched = Vec<(Option<LineTarget>, Result<Opened, String>)>;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Formulas in a preview have been rasterized, which drawing it again shows.
+    FormulasDrawn,
     Checkout(checkout::Action),
     Choose(bool),
     Chosen(u64, Result<Option<PathBuf>, String>),

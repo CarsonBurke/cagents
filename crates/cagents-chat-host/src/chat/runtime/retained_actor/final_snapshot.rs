@@ -113,6 +113,9 @@ impl Newest {
             history: snapshot.history,
         }
     }
+    pub(super) fn history_mut(&mut self) -> &mut chat::HistoryExtent {
+        &mut self.history
+    }
     /// `last`, the final snapshot, with these messages for its window.
     pub(super) fn shown_in(&self, last: &Snapshot) -> Snapshot {
         Snapshot {

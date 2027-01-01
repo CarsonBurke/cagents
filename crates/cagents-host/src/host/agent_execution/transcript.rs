@@ -15,7 +15,10 @@ use crate::{
             Delegation, Entry as DirectoryEntry, Member, Owner, Relation, Scope,
             Surface as DirectorySurface,
         },
-        transcript::{Builder, Entry, MAX_LIMIT, NO_SESSION, Page, Query, matches_cursor},
+        transcript::{
+            Builder, Entry, MAX_LIMIT, NO_SESSION, Page, Query, matches_cursor,
+            search::{self, Finder, Found, MAX_CONTEXT, Outcome, Wanted},
+        },
     },
     chat::{
         self, Item, ItemContent, Launch, Phase, Role,
@@ -68,29 +71,123 @@ impl<'a> CodexTurn<'a> {
 const MAX_PAGES: usize = 4_096;
 
 pub(super) fn read(host: &SharedHost, authority: &Authority, query: Query) -> Result<Page, String> {
-    let refused = match read_current(host, authority, &query) {
+    if query.limit == 0 || query.limit > MAX_LIMIT {
+        return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
+    }
+    let conversation = locate(host, authority, &query.session)?;
+    let (modified, (entries, earlier)) =
+        conversation
+            .source
+            .page(host.rollouts(), &query, |item| conversation.recognize(item))?;
+    Ok(Page {
+        session: conversation.read(modified),
+        entries,
+        earlier,
+    })
+}
+
+/// A session's conversation, found but not read yet.
+pub(in crate::host) struct Located {
+    session: Member,
+    source: Source,
+    recognizer: Option<Arc<crate::agent_execution::mailbox::Recognizer>>,
+}
+
+impl Located {
+    /// `item` as it is told, if that is not as the provider saved it.
+    fn recognize(&self, item: &Item) -> Option<Item> {
+        chat::internal_prompt(item)
+            .map(|content| Item {
+                content,
+                ..item.clone()
+            })
+            .or_else(|| {
+                self.recognizer
+                    .as_ref()
+                    .and_then(|seal| seal.recognized(item))
+            })
+    }
+
+    /// The session, once its conversation was read as last `modified` then.
+    fn read(mut self, modified: Option<u64>) -> Member {
+        self.session.active_at = modified;
+        self.source.head(&mut self.session);
+        self.session
+    }
+
+    /// Reads the part of it that `wanted` asks for.
+    pub(in crate::host) fn find(self, host: &SharedHost, wanted: &Wanted) -> Result<Found, String> {
+        if wanted.limit == 0 || wanted.limit > MAX_LIMIT {
+            return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
+        }
+        if wanted.context > MAX_CONTEXT {
+            return Err(format!(
+                "A match shows at most {MAX_CONTEXT} messages on each side"
+            ));
+        }
+        let pattern = wanted.find.as_ref().map(compiled).transpose()?;
+        let (modified, found) =
+            self.source
+                .find(host.rollouts(), wanted, pattern.as_ref(), |item| {
+                    self.recognize(item)
+                })?;
+        Ok(Found {
+            page: Page {
+                session: self.read(modified),
+                entries: found.entries,
+                earlier: found.earlier,
+            },
+            marks: found.marks,
+            later: found.later,
+            out_of_time: found.out_of_time,
+            reached: found.reached,
+        })
+    }
+}
+
+fn compiled(pattern: &search::Pattern) -> Result<regex::Regex, String> {
+    if pattern.text.is_empty() {
+        return Err("Give the text to look for".into());
+    }
+    let expression = if pattern.regex {
+        pattern.text.clone()
+    } else {
+        regex::escape(&pattern.text)
+    };
+    regex::RegexBuilder::new(&expression)
+        .case_insensitive(true)
+        .multi_line(true)
+        .build()
+        .map_err(|error| format!("Cannot search for {:?}: {error}", pattern.text))
+}
+
+/// Finds the conversation of the session named `handle`, or of the one that
+/// took its place.
+pub(in crate::host) fn locate(
+    host: &SharedHost,
+    authority: &Authority,
+    handle: &str,
+) -> Result<Located, String> {
+    let refused = match locate_current(host, authority, handle) {
         Err(refused) if refused.starts_with(NO_SESSION) => refused,
-        read => return read,
+        located => return located,
     };
     let registry = super::registry(host)?;
-    for id in super::resume::successors(&registry, &query.session)? {
-        let query = Query {
-            session: id.to_string(),
-            ..query.clone()
-        };
-        match read_current(host, authority, &query) {
+    for id in super::resume::successors(&registry, handle)? {
+        match locate_current(host, authority, &id.to_string()) {
             Err(refused) if refused.starts_with(NO_SESSION) => {}
-            read => return read,
+            located => return located,
         }
     }
     Err(refused)
 }
 
-/// Reads a session listed now.
-fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Result<Page, String> {
-    if query.limit == 0 || query.limit > MAX_LIMIT {
-        return Err(format!("A page holds between 1 and {MAX_LIMIT} messages"));
-    }
+/// Finds the conversation of a session listed now.
+fn locate_current(
+    host: &SharedHost,
+    authority: &Authority,
+    handle: &str,
+) -> Result<Located, String> {
     let mut listing = directory::list(
         host,
         authority,
@@ -98,7 +195,7 @@ fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Resu
         true,
         true,
     )?;
-    let durable_consoles = add_saved_consoles(host, authority, &mut listing, &query.session)?;
+    let durable_consoles = add_saved_consoles(host, authority, &mut listing, handle)?;
     add_exited_terminals(host, &mut listing)?;
     // A conversation is also named by its provider's own ID, as the
     // provider's files and resume commands show it.
@@ -125,14 +222,14 @@ fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Resu
     let origin = super::checked_caller(host, authority)
         .ok()
         .map(|(origin, _)| origin);
-    let named = named_agents(host, &query.session)?;
-    let mut session = resolve(
+    let named = named_agents(host, handle)?;
+    let session = resolve(
         &listing,
         &conversations,
         &durable_consoles,
         &named,
         origin.as_ref(),
-        &query.session,
+        handle,
     )?;
     let id = session.session.id;
     let saved = listing.saved.get(&id);
@@ -145,22 +242,10 @@ fn read_current(host: &SharedHost, authority: &Authority, query: &Query) -> Resu
         },
         None => source(host, id, true, saved)?,
     };
-    let recognizer = super::mailbox::recognizer(host, session.session.id);
-    let rollouts = host.rollouts();
-    let (modified, (entries, earlier)) = source.page(rollouts, query, |item| {
-        crate::chat::internal_prompt(item)
-            .map(|content| crate::chat::Item {
-                content,
-                ..item.clone()
-            })
-            .or_else(|| recognizer.as_ref().and_then(|seal| seal.recognized(item)))
-    })?;
-    session.active_at = modified;
-    source.head(&mut session);
-    Ok(Page {
+    Ok(Located {
+        recognizer: super::mailbox::recognizer(host, id),
         session,
-        entries,
-        earlier,
+        source,
     })
 }
 
@@ -374,21 +459,77 @@ fn hinted_conversation(hint: &str) -> Option<(Provider, String)> {
 
 type Entries = (Vec<Entry>, Option<String>);
 
+/// What takes items offered newest first until it needs no more.
+trait Reader {
+    /// The entry it skips to, until it is reached.
+    fn seeks(&self) -> Option<&str>;
+    /// Returns false once it needs no older item.
+    fn push(&mut self, item: &Item) -> bool;
+    /// Returns false if the page of history just offered was the last needed.
+    fn end_page(&mut self) -> bool;
+}
+
+struct Paged<'a> {
+    builder: Builder,
+    before: Option<&'a str>,
+}
+
+impl Reader for Paged<'_> {
+    fn seeks(&self) -> Option<&str> {
+        self.before.filter(|_| !self.builder.found_cursor())
+    }
+
+    fn push(&mut self, item: &Item) -> bool {
+        self.builder.push(item)
+    }
+
+    fn end_page(&mut self) -> bool {
+        true
+    }
+}
+
+impl Reader for Finder<'_> {
+    fn seeks(&self) -> Option<&str> {
+        Finder::seeks(self)
+    }
+
+    fn push(&mut self, item: &Item) -> bool {
+        Finder::push(self, item)
+    }
+
+    fn end_page(&mut self) -> bool {
+        Finder::end_page(self)
+    }
+}
+
 fn page(
     history: &mut dyn History,
     query: &Query,
     recognize: impl Fn(&Item) -> Option<Item>,
 ) -> Result<Entries, String> {
-    let mut builder = Builder::new(query);
+    let mut reader = Paged {
+        builder: Builder::new(query),
+        before: query.before.as_deref(),
+    };
+    let exhausted = offer(history, &mut reader, recognize)?;
+    reader.builder.finish(exhausted)
+}
+
+/// Offers the history to `reader`, newest first, for as long as it needs
+/// more. Returns whether that was all of it.
+fn offer(
+    history: &mut dyn History,
+    reader: &mut impl Reader,
+    recognize: impl Fn(&Item) -> Option<Item>,
+) -> Result<bool, String> {
     let mut seen = HashSet::new();
     let mut pages = 0;
-    let mut exhausted = false;
     // What the item after this one says of a turn stopped before it.
     let mut stopped_by = None;
-    'pages: loop {
-        let skipped = match query.before.as_deref() {
-            Some(before) if !builder.found_cursor() => history.skip_before(before, &mut seen)?,
-            _ => None,
+    loop {
+        let skipped = match reader.seeks() {
+            Some(before) => history.skip_before(before, &mut seen)?,
+            None => None,
         };
         let earlier = if let Some(earlier) = skipped {
             earlier
@@ -399,7 +540,7 @@ fn page(
                 history.earlier()?
             };
             for item in items.iter().rev() {
-                if builder.found_cursor() {
+                if reader.seeks().is_none() {
                     history.account_for_skipped(&item.id, &mut seen)?;
                 }
                 // The newest occurrence of each provider ID wins.
@@ -418,25 +559,27 @@ fn page(
                 } else if item.role != crate::chat::Role::System {
                     stopped_by = crate::chat::stop_explained_by(item);
                 }
-                if !builder.push(recognized.as_ref().unwrap_or(item)) {
-                    break 'pages;
+                if !reader.push(recognized.as_ref().unwrap_or(item)) {
+                    return Ok(false);
                 }
             }
             earlier
         };
         pages += 1;
         if !earlier {
-            exhausted = true;
-            break;
+            return Ok(true);
+        }
+        if !reader.end_page() {
+            return Ok(false);
         }
         if pages == MAX_PAGES {
-            break;
+            return if reader.seeks().is_some() {
+                Err("The cursor is too far back to reach in one read".into())
+            } else {
+                Ok(false)
+            };
         }
     }
-    if !exhausted && !builder.found_cursor() {
-        return Err("The cursor is too far back to reach in one read".into());
-    }
-    builder.finish(exhausted)
 }
 
 fn named_agents(host: &SharedHost, handle: &str) -> Result<Vec<Agent>, String> {
@@ -1208,6 +1351,7 @@ impl Source {
                 .and_then(|mut history| read(&mut history));
             match ending {
                 Ok(found) => return Ok(found),
+                Err(error) if error == search::FIRST_TOO_LONG => return Err(error),
                 Err(error) => tracing::debug!(bytes, %error, "Reading more of a transcript"),
             }
         }
@@ -1248,11 +1392,10 @@ impl Source {
         }
     }
 
-    fn acp_page(
+    fn read_acp<T>(
         &self,
-        query: &Query,
-        recognize: impl Fn(&Item) -> Option<Item>,
-    ) -> Result<(Option<u64>, Entries), String> {
+        read: impl Fn(&mut dyn History) -> Result<T, String>,
+    ) -> Result<(Option<u64>, T), String> {
         // Antigravity can rewrite its log during compaction. Retry a read
         // if that writer changed the file we were reading. Muse appends,
         // so it can advance past our opening length without a retry.
@@ -1272,9 +1415,9 @@ impl Source {
                 }
             };
             let mut history = json_lines::Log::new(file, &metadata, decoder)?;
-            let entries = page(&mut history, query, &recognize);
+            let found = read(&mut history);
             if self.launch.provider == Provider::Muse || history.has_revision(&metadata) {
-                return Ok((modified_unix_ms(&metadata), entries?));
+                return Ok((modified_unix_ms(&metadata), found?));
             }
         }
         Err("Antigravity's saved transcript changed during the read. Try again.".into())
@@ -1286,19 +1429,54 @@ impl Source {
         query: &Query,
         recognize: impl Fn(&Item) -> Option<Item>,
     ) -> Result<(Option<u64>, Entries), String> {
+        self.read(rollouts, query.before.is_some(), |history| {
+            page(history, query, &recognize)
+        })
+    }
+
+    /// Reads what `wanted` asks for; `pattern` is what it looks for.
+    fn find(
+        &self,
+        rollouts: &Rollouts,
+        wanted: &Wanted,
+        pattern: Option<&regex::Regex>,
+        recognize: impl Fn(&Item) -> Option<Item>,
+    ) -> Result<(Option<u64>, Outcome), String> {
+        let find =
+            pattern.map(|pattern| move |text: &str| pattern.find(text).map(|found| found.range()));
+        let find = find.as_ref().map(|find| find as search::Find<'_>);
+        let seeks = Finder::new(wanted, None, search::PATIENCE)
+            .seeks()
+            .is_some();
+        let deadline = std::time::Instant::now() + search::PATIENCE;
+        self.read(rollouts, seeks, |history| {
+            let mut finder = Finder::new(wanted, find, search::PATIENCE).with_deadline(deadline);
+            let exhausted = offer(history, &mut finder, &recognize)?;
+            finder.finish(exhausted)
+        })
+    }
+
+    /// Has `read` read the saved history, again where it changed meanwhile.
+    /// `seeks` is whether it looks for an entry by its ID. Also returns when
+    /// the history was last saved, in Unix milliseconds.
+    fn read<T>(
+        &self,
+        rollouts: &Rollouts,
+        seeks: bool,
+        read: impl Fn(&mut dyn History) -> Result<T, String>,
+    ) -> Result<(Option<u64>, T), String> {
         if self.launch.provider == Provider::Claude {
             let at = self.modified();
-            let entries = self.read_claude(|history| page(history, query, &recognize))?;
-            return Ok((at, entries));
+            return Ok((at, self.read_claude(|history| read(history))?));
         }
         if matches!(self.launch.provider, Provider::Antigravity | Provider::Muse) {
-            return self.acp_page(query, recognize);
+            return self.read_acp(read);
         }
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified_unix_ms(rollout.metadata());
-        match rollouts.open(rollout, query.before.is_some()) {
+        match rollouts.open(rollout, seeks) {
             Ok(mut history) => {
-                let result = page(&mut *history, query, &recognize);
+                let result = read(&mut *history);
                 if history.still_current() {
                     return Ok((at, result?));
                 }
@@ -1312,8 +1490,7 @@ impl Source {
         // single forward read of a freshly opened revision.
         let rollout = Rollout::open(&self.path()?)?;
         let at = modified_unix_ms(rollout.metadata());
-        let entries = page(&mut Whole(Arc::new(rollout.read().0)), query, recognize)?;
-        Ok((at, entries))
+        Ok((at, read(&mut Whole(Arc::new(rollout.read().0)))?))
     }
 }
 
@@ -1577,7 +1754,7 @@ struct Codex {
     revision: FileRevision,
     index: Arc<Index>,
     remaining: usize,
-    cursor_hints: Option<CursorHints>,
+    cursor_hints: Option<(String, CursorHints)>,
     // Batches skipped on a candidate index alone still need to be
     // consulted if an older item could share one of their IDs.
     skipped: Vec<(usize, Arc<IdHints>)>,
@@ -1673,9 +1850,14 @@ impl History for Codex {
             seen.extend(ids.iter().cloned());
         } else {
             drop(visited);
-            let cursor = *self
-                .cursor_hints
-                .get_or_insert_with(|| CursorHints::new(before));
+            let cursor = match &self.cursor_hints {
+                Some((cached, hints)) if cached == before => *hints,
+                _ => {
+                    let hints = CursorHints::new(before);
+                    self.cursor_hints = Some((before.to_owned(), hints));
+                    hints
+                }
+            };
             let batch = self
                 .index
                 .hints
@@ -3580,19 +3762,13 @@ mod tests {
         );
     }
 
-    /// The newest page of a long Claude conversation, read from its end, then
-    /// as a window opens it, which also looks for its title in the whole file,
-    /// and then from an index of the whole file.
-    #[cfg(target_os = "linux")]
-    #[test]
-    #[ignore = "opt-in transcript measurement"]
-    fn measure_claude_page() {
-        use std::{io::Write as _, time::Instant};
+    /// A Claude conversation of `bytes`, whose messages begin with their
+    /// number, come a minute apart and take turns between the person and the
+    /// agent.
+    fn long_claude(root: &std::path::Path, bytes: u64) -> Source {
+        use std::io::Write as _;
 
-        let megabytes = std::env::var("CAGENTS_TRANSCRIPT_MEGABYTES").unwrap();
-        let bytes = megabytes.parse::<u64>().unwrap() * 1024 * 1024;
-        let root = tempfile::tempdir_in("/var/tmp").unwrap();
-        let cwd = root.path().canonicalize().unwrap();
+        let cwd = root.canonicalize().unwrap();
         let (mut source, _) = codex_source(&cwd);
         source.launch.provider = Provider::Claude;
         let id = source.launch.session_id.clone().unwrap();
@@ -3619,8 +3795,10 @@ mod tests {
                 serde_json::json!({"role":"assistant","id":format!("m{count}"),
                     "content":[{"type":"text","text":text}]})
             };
+            let at = jiff::Timestamp::from_second(count as i64 * 60).unwrap();
             let record = serde_json::json!({"type":message["role"],"uuid":uuid,
-                "parentUuid":parent,"sessionId":id,"message":message});
+                "parentUuid":parent,"sessionId":id,"timestamp":at.to_string(),
+                "message":message});
             let line = format!("{record}\n");
             file.write_all(line.as_bytes()).unwrap();
             written += line.len() as u64;
@@ -3628,6 +3806,129 @@ mod tests {
             count += 1;
         }
         file.into_inner().unwrap().sync_all().unwrap();
+        source
+    }
+
+    /// Longer than the ends of it that are tried first, it is still searched
+    /// to its start.
+    #[test]
+    fn a_long_claude_conversation_is_searched_to_its_start() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = long_claude(root.path(), 18 * 1024 * 1024);
+        let rollouts = Rollouts::default();
+        let mut wanted = Wanted {
+            find: Some(search::Pattern {
+                text: "^[01] word".into(),
+                regex: true,
+            }),
+            limit: 20,
+            bytes: crate::agent_execution::transcript::MAX_PAGE_BYTES,
+            ..Wanted::default()
+        };
+        let find = |wanted: &Wanted| {
+            let pattern = wanted.find.as_ref().map(|find| compiled(find).unwrap());
+            let found = source.find(&rollouts, wanted, pattern.as_ref(), |_| None);
+            found.unwrap().1
+        };
+        let texts = |found: &Outcome| -> Vec<String> {
+            let texts = found.entries.iter().map(|entry| match &entry.content {
+                Content::User(text) | Content::Assistant { text, .. } => &text.text,
+                other => panic!("a message, not {other:?}"),
+            });
+            texts
+                .map(|text| text.split(' ').next().unwrap().to_owned())
+                .collect()
+        };
+        let found = find(&wanted);
+        assert_eq!(texts(&found), ["0", "1"]);
+        assert_eq!(found.earlier, None);
+        wanted.find = None;
+        wanted.first = true;
+        wanted.limit = 3;
+        let found = find(&wanted);
+        assert_eq!(texts(&found), ["0", "1", "2"]);
+        let next_cursor = found.later.expect("newer messages remain");
+        assert_ne!(next_cursor, found.entries[2].id);
+        wanted.since = Some(search::Bound::Entry(next_cursor));
+        let next = find(&wanted);
+        assert_eq!(texts(&next), ["3", "4", "5"]);
+    }
+
+    /// Parts of a long Claude conversation: how long each takes, and how much
+    /// it returns.
+    #[test]
+    #[ignore = "opt-in transcript measurement"]
+    fn measure_finding() {
+        let megabytes = std::env::var("CAGENTS_TRANSCRIPT_MEGABYTES").unwrap();
+        let bytes = megabytes.parse::<u64>().unwrap() * 1024 * 1024;
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = long_claude(root.path(), bytes);
+        let measure = |name: &str, wanted: Wanted| {
+            let pattern = wanted.find.as_ref().map(|find| compiled(find).unwrap());
+            let start = std::time::Instant::now();
+            let found = source.find(&Rollouts::default(), &wanted, pattern.as_ref(), |_| None);
+            let took = start.elapsed();
+            let found = found.unwrap().1;
+            println!(
+                "{name}: {took:?}, {} entries, {} bytes, out of time {}, more {}",
+                found.entries.len(),
+                serde_json::to_vec(&found.entries).unwrap().len(),
+                found.out_of_time,
+                found.earlier.is_some() || found.later.is_some(),
+            );
+            found
+        };
+        let part = |limit| Wanted {
+            limit,
+            bytes: search::WINDOW_BYTES,
+            ..Wanted::default()
+        };
+        let matching = |text: &str| Wanted {
+            find: Some(search::Pattern {
+                text: text.into(),
+                regex: false,
+            }),
+            ..part(search::DEFAULT_MATCHES)
+        };
+        let newest = measure("the last message", part(1)).entries[0].at.unwrap();
+        measure(
+            "the person's last message",
+            Wanted {
+                from: Some(search::Sender::Person),
+                ..part(1)
+            },
+        );
+        measure(
+            "the last 30 minutes",
+            Wanted {
+                since: Some(search::Bound::At(newest - 30 * 60 * 1000)),
+                ..part(MAX_LIMIT)
+            },
+        );
+        measure("the newest matches", matching("99 word"));
+        measure("text that is nowhere", matching("nowhere"));
+        measure(
+            "its first messages",
+            Wanted {
+                first: true,
+                ..part(3)
+            },
+        );
+    }
+
+    /// The newest page of a long Claude conversation, read from its end, then
+    /// as a window opens it, which also looks for its title in the whole file,
+    /// and then from an index of the whole file.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "opt-in transcript measurement"]
+    fn measure_claude_page() {
+        use std::time::Instant;
+
+        let megabytes = std::env::var("CAGENTS_TRANSCRIPT_MEGABYTES").unwrap();
+        let bytes = megabytes.parse::<u64>().unwrap() * 1024 * 1024;
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let source = long_claude(root.path(), bytes);
         let mut query = query(None);
         query.limit = 20;
         let measure = |name: &str, read: &dyn Fn() -> Entries| {
@@ -3809,5 +4110,37 @@ mod tests {
         assert!(chat_reads_ok);
         exited.expect("add_exited_terminals must succeed without HostMutex");
         worker.join().unwrap();
+    }
+
+    /// Seeking `--before <B> --until <U>` across multiple Codex rollout batches
+    /// rebuilds `CursorHints` when the sought cursor switches from `<B>` to `<U>`.
+    #[test]
+    fn codex_find_rebuilds_cursor_hints_for_before_and_older_until() {
+        let root = tempfile::tempdir().unwrap();
+        let (source, path) = codex_source(root.path());
+        let pad = "x".repeat(4096);
+        let mut saved = String::new();
+        // 200 turns * ~4 KiB > 800 KiB spans at least four 256 KiB Codex batches.
+        for i in 0..200 {
+            saved.push_str(TURN);
+            saved.push_str(&saved_message(
+                &format!("msg-{i:03}"),
+                &format!("body-{i:03} {pad}"),
+            ));
+        }
+        std::fs::write(&path, saved).unwrap();
+        let rollouts = Rollouts::default();
+        let wanted = Wanted {
+            before: Some("msg-100".into()),
+            until: Some(search::Bound::Entry("msg-020".into())),
+            limit: 2,
+            bytes: search::WINDOW_BYTES,
+            ..Wanted::default()
+        };
+        let (_, outcome) = source
+            .find(&rollouts, &wanted, None, |_| None)
+            .expect("multi-batch --before + older --until must locate until");
+        let ids: Vec<_> = outcome.entries.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, ["msg-019", "msg-020"]);
     }
 }

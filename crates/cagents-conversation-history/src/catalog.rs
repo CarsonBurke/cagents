@@ -35,6 +35,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const ENTRY_LIMIT: usize = 262_144;
 /// Transcripts remembered across openings of the picker.
 const CACHE_LIMIT: usize = 131_072;
+/// Looks up cached titles for specific transcript paths from one SQLite
+/// catalog store without loading the full catalog.
+#[cfg(feature = "host")]
+pub(crate) fn lookup_titles(store_path: &Path, paths: &[&Path]) -> HashMap<PathBuf, String> {
+    sqlite_store::lookup_titles(store_path, paths)
+}
+
 /// The maximum bytes in the reconstructible catalog on disk.
 const STORE_LIMIT: u64 = 256 << 20;
 /// Changes when what a saved catalog holds changes meaning, so an older one
