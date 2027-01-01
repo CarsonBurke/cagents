@@ -563,7 +563,7 @@ impl Cagents {
                         SidebarAction::OpenBot(bot.id),
                     ),
                 };
-                (bot.pinned || visited.contains(&destination)).then(|| {
+                (bot.pinned || bot.project.is_some() || visited.contains(&destination)).then(|| {
                     let project = channel
                         .and_then(|id| self.durable.channels.iter().find(|row| row.id == id))
                         .and_then(|channel| self.sidebar_model.project(channel.project_id));
