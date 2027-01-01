@@ -2777,10 +2777,10 @@ path, or account. Use the arrow keys, or **Page Up** and **Page Down** for a pag
 at a time, and Enter, or click a chat to open it. **Home** and **End** work as in
 the [command palette](#command-palette).
 
-The list has the chats you closed and those your Claude, Codex, OMP, Antigravity
-and Muse accounts have on this computer, also from outside cagents. A chat goes on
-with its own account and folder; one that is already open takes you to its pane. A
-chat whose
+The list has the chats you closed and those your Claude, Codex, OMP, Antigravity,
+Muse and OpenCode accounts have on this computer, also from outside cagents. A
+chat goes on with its own account and folder; one that is already open takes you
+to its pane. A chat whose
 agent has ended in a terminal pane continues in chat in that pane's place, as
 **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
@@ -3357,8 +3357,11 @@ A chat offers what its agent supports:
   `/compact`, `/init`, `/review`, stop, and images where it accepts them.
   **Build** edits files and runs commands, and asks only where your OpenCode
   permissions say to ask. By default they allow almost everything. **Plan**
-  explores and plans without editing your files. Primary agents you defined in
-  OpenCode are listed as modes too. cagents adds no mode that skips approvals.
+  explores and plans without its editing tools, but can still run commands.
+  Primary agents you defined in OpenCode are listed as modes too. cagents adds no
+  mode that skips approvals. Since either mode can act without asking, another
+  provider's agent can start an OpenCode agent only if nothing asks in its own
+  mode.
   Messages sent while it works wait for the next turn. Sign in with
   `opencode auth login`.
 

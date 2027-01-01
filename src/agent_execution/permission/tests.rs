@@ -25,11 +25,8 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
                         matches!(
                             (level, provider),
                             (PortablePermission::ReadOnly, Provider::Omp)
-                                | (
-                                    PortablePermission::Edit,
-                                    Provider::Muse | Provider::OpenCode
-                                )
-                                | (PortablePermission::Full, Provider::OpenCode)
+                                | (PortablePermission::Edit, Provider::Muse)
+                                | (_, Provider::OpenCode)
                         ),
                         "unexpected refusal for {provider:?} {name}: {message}"
                     );
@@ -2880,6 +2877,103 @@ fn omp_write_gives_edits_and_takes_a_lead_where_nothing_asks() {
             .child(Provider::Omp, Some("write"))
             .is_ok()
     );
+}
+
+/// OpenCode runs commands without asking in every mode it has, so only a
+/// session where nothing asks starts one, or an OpenCode agent in a mode no
+/// looser than its own.
+#[test]
+fn only_a_lead_where_nothing_asks_starts_opencode() {
+    for (provider, mode) in [
+        (Provider::Claude, "plan"),
+        (Provider::Claude, "dontAsk"),
+        (Provider::Claude, "default"),
+        (Provider::Claude, "acceptEdits"),
+        (Provider::Claude, "auto"),
+        (Provider::Codex, "untrusted/read-only"),
+        (Provider::Codex, "never/workspace-write"),
+        (Provider::Antigravity, "default"),
+        (Provider::Muse, "manual"),
+        (Provider::Omp, "always-ask"),
+        (Provider::Omp, "write"),
+    ] {
+        let lead = Ceiling::confirmed(provider, Some(mode));
+        for requested in [None, Some("plan"), Some("default"), Some("build")] {
+            assert!(
+                lead.child(Provider::OpenCode, requested).is_err(),
+                "{provider:?} {mode} {requested:?}"
+            );
+        }
+    }
+    assert!(
+        Ceiling::unknown()
+            .child(Provider::OpenCode, Some("plan"))
+            .is_err()
+    );
+    assert_eq!(
+        Ceiling::confirmed(Provider::Claude, Some("default")).child(Provider::OpenCode, None),
+        Err("This agent runs in default mode, and OpenCode has no mode that strict, so it can't start one.".into())
+    );
+    let free = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    assert_eq!(
+        free.child(Provider::OpenCode, None).as_deref(),
+        Ok("default")
+    );
+    assert!(free.child(Provider::OpenCode, Some("plan")).is_ok());
+
+    // Its own children compare exactly, and it gives no other provider's
+    // agent more than asking: its settings may make it ask.
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    let plan = Ceiling::confirmed(Provider::OpenCode, Some("plan"));
+    assert_eq!(
+        build.child(Provider::OpenCode, None).as_deref(),
+        Ok("default")
+    );
+    assert!(build.child(Provider::OpenCode, Some("plan")).is_ok());
+    assert_eq!(plan.child(Provider::OpenCode, None).as_deref(), Ok("plan"));
+    assert!(plan.child(Provider::OpenCode, Some("default")).is_err());
+    assert_eq!(
+        build.child(Provider::Claude, None).as_deref(),
+        Ok("default")
+    );
+    assert!(build.child(Provider::Claude, Some("acceptEdits")).is_err());
+    assert_eq!(plan.child(Provider::Claude, None).as_deref(), Ok("plan"));
+    assert_eq!(asks(Provider::OpenCode, "default"), None);
+}
+
+/// Nor does a terminal running OpenCode get round that.
+#[cfg(feature = "host")]
+#[test]
+fn an_opencode_terminal_needs_a_lead_where_nothing_asks() {
+    let terminal = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "opencode".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let claude = Ceiling::confirmed(Provider::Claude, Some("default"));
+    let free = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    for (arguments, from_build) in [
+        (&["--agent", "build"][..], true),
+        (&["--agent", "plan"], true),
+        // Its settings choose the agent.
+        (&[], false),
+        // One of the person's own.
+        (&["--agent", "reviewer"], false),
+        // Approves what the mode would ask about.
+        (&["--agent", "build", "--auto"], false),
+    ] {
+        let terminal = terminal(arguments);
+        assert!(claude.terminal_child(&terminal).is_err(), "{arguments:?}");
+        assert_eq!(free.terminal_child(&terminal), Ok(()), "{arguments:?}");
+        assert_eq!(
+            build.terminal_child(&terminal).is_ok(),
+            from_build,
+            "{arguments:?}"
+        );
+    }
 }
 
 #[test]
