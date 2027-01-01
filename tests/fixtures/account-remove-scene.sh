@@ -60,10 +60,7 @@ ask() { # opens Accounts and asks to remove the account
     "$ne" drive wait 'Add account' --timeout 15 >/dev/null
     sleep 2
     step accounts
-    local row
-    row=$(locate 'text.startswith("second.account") and x > 250' "$width - 45, y + h / 2")
-    [ -n "$row" ] || { echo 'Could not find the account.' >&2; return 1; }
-    "$ne" drive click "$row" >/dev/null
+    "$ne" drive click "Actions for $name" >/dev/null
     "$ne" drive wait 'Remove account' --timeout 10 >/dev/null
     "$ne" drive click 'Remove account' >/dev/null
     "$ne" drive wait 'You can restore' --timeout 5 >/dev/null 2>&1 || :
