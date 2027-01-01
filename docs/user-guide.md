@@ -3706,9 +3706,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   failure stays until you deal with it.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
-- **Show projects needing attention** also lists agents at work, folded under
-  **Working** at the end of the list until you open it. One that finished isn't
-  listed there, whatever it left running.
+- **Show projects needing attention** also lists agents at work, by project,
+  folded under **Working** at the end of the list until you open it. One that
+  finished isn't listed there, whatever it left running.
 - Looking at a pane reads only that pane, not every chat in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**
