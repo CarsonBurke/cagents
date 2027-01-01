@@ -828,6 +828,10 @@ impl Ceiling {
         confirmed: Option<&str>,
         recipe: &crate::model::LaunchRecipe,
     ) -> Self {
+        // What an agent the person defined in OpenCode may do, its settings
+        // say, and every mode OpenCode has lets a child of its own run
+        // commands unasked, so neither counts in the other's place.
+        let other_agent = provider == Provider::OpenCode && confirmed.is_some();
         let options = launched_options(provider, &recipe.arguments);
         let muse_sandboxed = muse_sandbox(provider, options.as_deref());
         let confirmed = Self {
@@ -860,7 +864,7 @@ impl Ceiling {
                 unproven_origin: false,
                 keeps_sandbox: KeepsSandbox::No,
             };
-            if launched.mode.is_some() && launched.tier() <= Tier::Ask {
+            if !other_agent && launched.mode.is_some() && launched.tier() <= Tier::Ask {
                 launched
             } else {
                 confirmed
@@ -982,6 +986,20 @@ impl Ceiling {
         };
         if looser.provider_sandbox && stricter.provider == looser.provider {
             stricter.provider_sandbox = true;
+        }
+        // It starts its own provider's agents in its own mode, which can
+        // allow more than its tier says, and so more than the other could
+        // give them ([`Mode::reach`]). Then only its tier counts, as Claude's
+        // mode of that tier, which goes to a linked device as well.
+        if let (Some(provider), Some(mode)) = (stricter.provider, stricter.mode)
+            && looser.provider != Some(provider)
+            && mode.reach(provider) > mode.tier().max(looser.tier())
+        {
+            stricter.provider = Some(Provider::Claude);
+            stricter.mode = Mode::strictest(Provider::Claude)
+                .into_iter()
+                .rev()
+                .find(|claude| claude.tier() <= mode.tier());
         }
         if stricter.sandbox().is_none()
             && let Some(sandbox) = looser.sandbox()
@@ -1316,8 +1334,13 @@ impl Ceiling {
                 || "a mode cagents can't confirm".to_owned(),
                 |mode| format!("{} mode", mode.name()),
             );
+            let instead = if self.omitted(provider).is_ok() {
+                "Start it in a mode within this agent's own, or ask"
+            } else {
+                "Ask"
+            };
             return Err(format!(
-                "{}, {so} it can't start a terminal running {} in {mode}. Start it in a mode within this agent's own, or ask the person to start the terminal.",
+                "{}, {so} it can't start a terminal running {} in {mode}. {instead} the person to start the terminal.",
                 self.describe("This agent"),
                 provider.label(),
             ));
@@ -1807,6 +1830,11 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
+            // OpenCode's settings may start it in any agent when its command
+            // line names none.
+            if provider == Provider::OpenCode && named.is_none() {
+                return None;
+            }
             // Only the options cagents launches Muse with make it read-only.
             if provider == Provider::Muse && named == Some(crate::agent::muse::READ_ONLY) {
                 return None;
@@ -1909,13 +1937,8 @@ fn names_unranked_permissions(
             configures(names_permission) || named(&["--permission-profile"]).is_some()
         }
         // `--auto` approves what the mode would ask about, and its settings
-        // may start it in any agent when its command line names none. They
-        // also say what an agent the person defined may do.
-        Provider::OpenCode => {
-            mode.is_none()
-                || named(&["--agent"]).is_none()
-                || options.iter().any(|(flag, _)| *flag == "--auto")
-        }
+        // say what any other agent it starts in may do.
+        Provider::OpenCode => mode.is_none() || options.iter().any(|(flag, _)| *flag == "--auto"),
         _ => false,
     }
 }

@@ -896,7 +896,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 assert!(
                     Mode::strictest(provider)
                         .iter()
-                        .all(|mode| mode.reach() > lead.tier()),
+                        .all(|mode| mode.reach(provider) > lead.tier()),
                     "{lead:?} starting {provider:?}"
                 );
                 continue;
@@ -914,11 +914,11 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             if lead.provider != Some(provider) {
                 let highest = Mode::strictest(provider)
                     .iter()
-                    .map(|mode| mode.reach())
+                    .map(|mode| mode.reach(provider))
                     .filter(|reach| *reach <= lead.tier())
                     .max();
                 assert_eq!(
-                    Some(mode.reach()),
+                    Some(mode.reach(provider)),
                     highest,
                     "{lead:?} starting {provider:?}"
                 );
@@ -2953,6 +2953,10 @@ fn an_opencode_terminal_needs_a_lead_where_nothing_asks() {
         unset_environment: Default::default(),
     };
     let claude = Ceiling::confirmed(Provider::Claude, Some("default"));
+    assert_eq!(
+        claude.terminal_child(&terminal(&["--agent", "plan"])),
+        Err("This agent runs in default mode, so it can't start a terminal running OpenCode in plan mode. Ask the person to start the terminal.".into())
+    );
     let free = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
     let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
     for (arguments, from_build) in [
@@ -2973,6 +2977,82 @@ fn an_opencode_terminal_needs_a_lead_where_nothing_asks() {
             from_build,
             "{arguments:?}"
         );
+    }
+}
+
+/// An OpenCode session in an agent cagents doesn't know may be held to less
+/// than Build is, so it starts no OpenCode agent of its own.
+#[cfg(feature = "host")]
+#[test]
+fn an_opencode_session_in_an_unknown_agent_starts_no_opencode() {
+    let launched = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "opencode".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    for arguments in [&[][..], &["--agent", "build"], &["--agent", "plan"]] {
+        let recipe = launched(arguments);
+        for ceiling in [
+            Ceiling::conversation(Provider::OpenCode, Some("reviewer"), &recipe),
+            Ceiling::ended_conversation(Provider::OpenCode, "reviewer", &recipe),
+        ] {
+            assert_eq!(ceiling.tier(), Tier::Ask, "{arguments:?}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    ceiling.child(Provider::OpenCode, requested).is_err(),
+                    "{arguments:?} {requested:?}"
+                );
+            }
+        }
+    }
+    // One that confirmed its mode goes by that.
+    assert_eq!(
+        Ceiling::conversation(Provider::OpenCode, Some("default"), &launched(&[]))
+            .child(Provider::OpenCode, None)
+            .as_deref(),
+        Ok("default")
+    );
+    // A terminal goes by its command line, and its settings choose the agent
+    // when that names none.
+    assert!(
+        Ceiling::launched(&launched(&[]))
+            .child(Provider::OpenCode, None)
+            .is_err()
+    );
+    assert_eq!(
+        Ceiling::launched(&launched(&["--agent", "plan"]))
+            .child(Provider::OpenCode, None)
+            .as_deref(),
+        Ok("plan")
+    );
+}
+
+/// An OpenCode terminal stays within the agent that started it, also once
+/// that runs in a stricter mode than it did.
+#[test]
+fn an_opencode_session_under_another_agent_gives_no_more_than_that_one_does() {
+    let lead = |mode| Ceiling::confirmed(Provider::Claude, Some(mode));
+    for (mode, tier, claude) in [
+        ("default", Tier::Ask, "default"),
+        ("plan", Tier::ReadOnly, "plan"),
+    ] {
+        let own = Ceiling::confirmed(Provider::OpenCode, Some(mode));
+        for strict in ["default", "acceptEdits", "auto"] {
+            let held = own.clone().within(lead(strict));
+            assert_eq!(held.tier(), tier, "{mode} {strict}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    held.child(Provider::OpenCode, requested).is_err(),
+                    "{mode} {strict} {requested:?}"
+                );
+            }
+            assert_eq!(held.child(Provider::Claude, None).as_deref(), Ok(claude));
+            assert_eq!(Ceiling::from_stated(&held.stated()), Ok(held));
+        }
+        // Where nothing asks the lead, it keeps its own mode.
+        assert_eq!(own.clone().within(lead("bypassPermissions")), own);
     }
 }
 
