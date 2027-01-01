@@ -164,11 +164,7 @@ impl Runtime {
     /// what to wait for.
     pub(super) fn offers_edit(&self, item: &chat::Item) -> bool {
         self.edits_messages()
-            && item.reader_message()
-            && matches!(item.content, ItemContent::Text { .. })
-            // One that joined a turn already at work has no point before it
-            // to go back to.
-            && !item.steered()
+            && begins_a_copy(item)
             && self
                 .snapshot
                 .items
@@ -248,8 +244,9 @@ impl Runtime {
             .enumerate()
             .rev()
             .filter(move |(index, item)| {
-                // Any part of a message stands for all of it.
-                self.offers_edit(item)
+                // Any part of a message stands for all of it. As
+                // [`Self::offers_edit`] has it, without finding each again.
+                begins_a_copy(item)
                     && !items[..*index]
                         .iter()
                         .rev()
@@ -306,6 +303,13 @@ impl Runtime {
             });
         Some((items[first].id.clone(), prompt, began))
     }
+}
+
+/// Whether `item` has words of the reader's that a chat could be copied up to.
+/// A message that joined a turn already at work has no point before it to go
+/// back to.
+fn begins_a_copy(item: &chat::Item) -> bool {
+    item.reader_message() && matches!(item.content, ItemContent::Text { .. }) && !item.steered()
 }
 
 /// Has the new chat `fresh` start in the permission `mode`, and says whether it
