@@ -79,6 +79,14 @@ impl TriggerRow {
         }
     }
 
+    /// Writes out the padding in what tells it apart too, for a person who
+    /// decides on it.
+    pub(super) fn write_out(&mut self) {
+        if let Some(apart) = crate::hidden_text::reveal_line(&self.apart) {
+            self.apart = apart;
+        }
+    }
+
     /// Adds a line beneath it.
     pub(super) fn note(&mut self, said: &str) {
         if !self.notes.is_empty() {
@@ -99,7 +107,7 @@ impl TriggerRow {
     }
 
     /// Its row, ending in `controls`.
-    fn with<'a, Message: Clone + 'static>(
+    pub(super) fn with<'a, Message: Clone + 'static>(
         self,
         controls: Vec<Element<'a, Message>>,
     ) -> Setting<'a, Message> {
@@ -148,16 +156,15 @@ fn row<'a, Message: Clone + 'static>(
     controls: Vec<Element<'a, Message>>,
 ) -> Setting<'a, Message> {
     let (icon, name) = KINDS[kind];
-    let muted = |text| {
-        crate::design::body(text)
-            .wrapping(Wrapping::WordOrGlyph)
-            .class(cosmic::theme::Text::Custom(crate::design::muted_text))
-    };
     let named = leading(
         Some(passive_icon(icon, crate::design::LEADING_ICON_SIZE)),
         crate::design::heading(name).width(Length::Fill),
     );
-    let apart = (!apart.is_empty()).then(|| muted(apart).into());
+    let apart = (!apart.is_empty()).then(|| {
+        crate::design::body(apart)
+            .wrapping(Wrapping::WordOrGlyph)
+            .into()
+    });
     let mut lines = widget::column::with_capacity(3)
         .spacing(crate::design::rhythm::LABEL_TO_DESCRIPTION)
         .width(Length::Fill)
@@ -168,13 +175,7 @@ fn row<'a, Message: Clone + 'static>(
                 .spacing(space::XS),
         );
     if let Some(command) = command {
-        // It can go on without a place to break, and nothing of it may run past
-        // the edge.
-        let command = crate::design::body(command)
-            .wrapping(Wrapping::WordOrGlyph)
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill);
-        lines = lines.push(on_label_column(command));
+        lines = lines.push(on_label_column(super::bot_page::command_text(command)));
     }
     if !notes.is_empty() {
         lines = lines.push(on_label_column(crate::design::description(notes)));
@@ -256,7 +257,7 @@ pub struct Glance {
 }
 
 /// What `when` starts a bot by, as a line of its own.
-fn starts(when: &When, calendar: &Calendar) -> String {
+pub(super) fn starts(when: &When, calendar: &Calendar) -> String {
     if when.schedule().is_some() {
         return crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned();
     }

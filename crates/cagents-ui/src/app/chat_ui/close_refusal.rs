@@ -372,7 +372,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
         iced::Padding::ZERO.bottom(space::S),
         design::raised,
     ))
-    .padding(space::M)
+    .padding(crate::app::dialog_ui::around_scrolling(space::M))
     .width(Length::Fill)
     .max_width(super::layout::READING_COLUMN)
     .max_height(CEILING)

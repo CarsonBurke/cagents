@@ -637,7 +637,7 @@ pub(super) fn workspace_key(row: SelectionRow) -> Option<String> {
         SelectionRow::Worktree(_, id) => Some(format!("worktree:{id}")),
         SelectionRow::Channel(id) => Some(format!("channel:{id}")),
         SelectionRow::Project(id) => Some(format!("folder:{id}")),
-        SelectionRow::Card(_) => None,
+        SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
     }
 }
 
@@ -710,7 +710,7 @@ impl RecentKey {
                 SelectionRow::Worktree(_, id) => Some(Self::Worktree(id)),
                 SelectionRow::Channel(id) => Some(Self::Channel(id)),
                 SelectionRow::Project(id) => Some(Self::Folder(id)),
-                SelectionRow::Card(_) => None,
+                SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
             },
             Message::ResumeConversation(resume_ui::Action::Open) => Some(Self::ResumeConversation),
             Message::Sidebar(SidebarAction::NextFailed) => Some(Self::NextFailed),

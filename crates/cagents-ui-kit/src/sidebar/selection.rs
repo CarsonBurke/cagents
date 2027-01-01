@@ -20,19 +20,22 @@ pub enum Row {
     /// reach the pane, not a navigation entity: nothing deletes, reorders or
     /// groups it, so it never joins an explicit selection.
     Card(CardId),
+    /// A bot under the project it works in. As a pane's, its row is a way to
+    /// reach it.
+    Bot(uuid::Uuid),
 }
 
 impl Row {
     /// Whether the row can join an explicit multi-selection.
     pub fn selectable(self) -> bool {
-        !matches!(self, Row::Card(_))
+        !matches!(self, Row::Card(_) | Row::Bot(_))
     }
 
     /// Projects leave cagents and stay on disk, so they are removed; the other
     /// kinds are deleted.
     pub fn deletion_verb(self) -> &'static str {
         match self {
-            Row::Project(_) => "Remove",
+            Row::Project(_) | Row::Bot(_) => "Remove",
             Row::Worktree(..) | Row::Channel(_) => "Delete",
             Row::Card(_) => "Close",
         }
@@ -48,6 +51,8 @@ impl Row {
             (Row::Channel(_), false) => "channels",
             (Row::Card(_), true) => "pane",
             (Row::Card(_), false) => "panes",
+            (Row::Bot(_), true) => "bot",
+            (Row::Bot(_), false) => "bots",
         }
     }
 

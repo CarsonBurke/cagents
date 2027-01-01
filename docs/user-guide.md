@@ -1727,16 +1727,18 @@ and **Show it here** moves it as it is.
 
 ## Scheduled automations
 
-cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
-all there, with **Run history** and **Commands** below them. A bot is a place of
-its own, as a channel is. Choose it to go there: it opens with its latest chat, or
-its page if it has none, and the chat's
-inspector leads to the page too. What you open there stays with the bot, and the
-channel you came from is as you left it. Choose the bot again to go to its latest
-chat.
+cagents calls an automation a bot. A bot that works in one project is listed in
+that project in the sidebar, above its channels, and a folded project shows when
+one of its bots needs you. The **Bots** section lists the others. Choose **Bots**
+to list them all there, with **Run history** and **Commands** below them. A bot is
+a place of its own, as a channel is. Choose it to go there: it opens with its
+latest chat, or its page if it has none, and the chat's inspector leads to the
+page too. What you open there stays with the bot, and the channel you came from is
+as you left it. Choose the bot again to go to its latest chat.
 
-To make one, choose **+** above the list, say what the agent should do, when, and
-in which project or worktree, then choose **Save and turn on**, or **Save** to leave it off. With
+To make one, right-click its project and choose **New bot**, or choose **+** above
+the **Bots** list. Say what the agent should do, when, and in which project or
+worktree, then choose **Save and turn on**, or **Save** to leave it off. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1811,7 +1813,8 @@ added turned off; read what each would run before you turn it on, above all if s
 else wrote the file. [Share automations as a
 file](#share-automations-as-a-file) says how projects and saved commands are matched.
 
-Right-click a bot in the sidebar for the same actions, and to pin it. **Turn on**
+Right-click a bot in the sidebar for the same actions. One in the **Bots** section
+can be pinned there too. **Turn on**
 and **Run now** there, and **Off** or **Paused** at the end of its row, start it at once if
 it does what it did when you last saved it or turned it on. If an agent, the command
 line or another device changed that since, its page opens for you to read and turn it
@@ -2146,12 +2149,11 @@ it says otherwise, the automation works in the folder the agent asked from.
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
 chat isn't open, the request has its own row under its project. You get one
-notification, unless you turned those off. **Review request** opens **Approve
-bot?** with the prompt, what starts it, directory, channel, account, model,
-permissions and any command it runs first. It also says when runs won't show in
-the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
-is told which you chose.
+notification, unless you turned those off. **Review request** shows the bot much as its
+page will: what starts it, its project, where its runs open, agent, account, model
+and permissions, any command it runs first, and its instructions. Hidden characters
+are written out, such as `\u{200b}`. **Turn on** adds the bot,
+which then runs whenever one of its triggers starts it; **Decline** adds nothing. The agent is told which you chose.
 
 You can also answer from a terminal:
 
