@@ -2755,11 +2755,15 @@ async fn a_commit_moves_the_chosen_committed_comparison_along() {
     settle(&mut runtime, task).await;
     assert_eq!(runtime.diff_basis, second, "not taken for Last commit");
 
-    // So is one opened from History in the buffer's place.
-    let opened = DiffBasis::CommitToParent {
-        oid: five,
-        parent: Some(base),
-    };
+    // So is one opened from History in the buffer's place, even the commit that
+    // Last commit means as it is opened.
+    let task = runtime.update(RepositoryAction::SelectCommittedBasis {
+        card,
+        choice: CommittedChoice::LastCommit,
+    });
+    settle(&mut runtime, task).await;
+    let opened = runtime.diff_basis.clone();
+    assert!(matches!(&opened, DiffBasis::CommitToParent { oid, .. } if *oid == five));
     let task = runtime.update(RepositoryAction::OpenCommittedFile {
         card,
         path: crate::repository::RepoPath::parse("notes.md").unwrap(),

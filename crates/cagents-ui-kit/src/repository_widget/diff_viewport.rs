@@ -548,6 +548,9 @@ impl RepositoryRuntime {
         self.source_surface = SourceSurface::Diff;
         self.diff_basis = basis.clone();
         self.committed_selection = Some((basis.clone(), old_path.clone()));
+        // Opened by name, it stays where it is as `HEAD` goes on, even if Last
+        // commit meant this one.
+        self.last_commit = None;
         self.followed = None;
         self.departed = None;
         if !follows {
