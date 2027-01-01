@@ -4,6 +4,7 @@ use crate::automation_ui::{Effect, test_support::automation};
 use crate::automations::{FiringState, Response, Summary};
 use crate::model::{ProjectChannel, WorkspaceDestination};
 use crate::sidebar::SelectionRow;
+use repository_widget::Travel;
 
 fn bot(name: &str) -> Summary {
     let mut row = automation().summary(None);
@@ -411,6 +412,13 @@ fn a_bots_own_channel_is_its_place_and_no_ordinary_channel() {
     assert!(app.durable.local_only_cards.contains(&own));
     assert_eq!(marked(&app), [bot.id]);
 
+    // That was no step: the mouse's back button leaves the bot, and its
+    // forward button returns to the channel.
+    drop(app.update(Message::Travel(Travel::Back)));
+    assert_eq!(app.durable.active_channel, Some(channel));
+    drop(app.update(Message::Travel(Travel::Forward)));
+    assert_eq!(app.durable.active_channel, Some(runs));
+
     // A channel the person chose for its runs stays theirs.
     bot.own_channel = false;
     list(&mut app, &[bot]);
@@ -739,7 +747,7 @@ fn a_bot_that_is_gone_is_left_and_not_asked_for() {
 #[test]
 fn a_bot_whose_runs_are_in_a_chosen_channel_goes_straight_there() {
     let root = tempfile::tempdir().unwrap();
-    let (mut app, _, _) = on_a_channel(root.path());
+    let (mut app, release, _) = on_a_channel(root.path());
     let pane = terminal(&root.path().join("alpha"));
     let there = pane.id;
     let chosen = add_channel(&mut app, "Nightly", vec![pane]);
@@ -756,6 +764,15 @@ fn a_bot_whose_runs_are_in_a_chosen_channel_goes_straight_there() {
     press(&mut app, bot.id);
     assert_eq!(app.durable.active_channel, Some(chosen));
     assert_eq!(shown(&app), [there]);
+
+    // Its own place is still one they were at, and the one before it too.
+    drop(app.update(Message::Travel(Travel::Back)));
+    assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot.id)));
+    drop(app.update(Message::Travel(Travel::Back)));
+    assert_eq!(app.durable.active_channel, Some(release));
+    drop(app.update(Message::Travel(Travel::Forward)));
+    drop(app.update(Message::Travel(Travel::Forward)));
+    assert_eq!(app.durable.active_channel, Some(chosen));
 }
 
 /// Tells the window that a scheduled run of `bot` was skipped.

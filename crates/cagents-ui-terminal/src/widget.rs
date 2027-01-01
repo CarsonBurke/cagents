@@ -3346,6 +3346,12 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = map_iced_modifiers(*modifiers);
             }
+            // Left for the window, which goes back and forward through its
+            // places, as a press anywhere else in it does. Shift gives them
+            // to the program.
+            Event::Mouse(mouse::Event::ButtonPressed(
+                IcedMouseButton::Back | IcedMouseButton::Forward,
+            )) if !state.modifiers.shift => {}
             Event::Mouse(mouse::Event::ButtonPressed(button)) if cursor.is_over(bounds) => {
                 if !self.model_focused
                     && !state.focus_requested

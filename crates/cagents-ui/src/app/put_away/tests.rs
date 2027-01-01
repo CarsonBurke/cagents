@@ -770,3 +770,20 @@ fn a_row_without_tabs_counts_only_the_chat_pressing_it_brings_back() {
     let row = &app.sidebar_model.projects[0].channels[0];
     assert_eq!((row.members.len(), row.chats, row.without_a_tab), (1, 1, 1));
 }
+
+/// The mouse's back button finds a channel as its row does: with every tab
+/// there closed, the chat still at work comes back.
+#[test]
+fn going_back_to_a_channel_brings_back_its_only_chat() {
+    let mut app = context_inspector_test_app(false);
+    let working = working_chat(&mut app, "working");
+    let beside = live_chat(&mut app, Some("beside"));
+    let [tokens, orders] = in_channels(&mut app, &[working], &[beside]);
+    press_row(&mut app, tokens);
+    drop(app.update(Message::CloseCard(working)));
+    press_row(&mut app, orders);
+    assert!(app.is_put_away(working));
+    drop(app.update(Message::Travel(repository_widget::Travel::Back)));
+    assert_eq!(app.durable.active_channel, Some(tokens));
+    assert!(has_tab(&app, working));
+}

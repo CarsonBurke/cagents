@@ -20322,6 +20322,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         keyboard_layout: None,
         tab_history: crate::tab_history::TabHistory::default(),
         workspace_history: crate::tab_history::TabHistory::default(),
+        place_trail: Default::default(),
         workspace_cycle_modifiers: keyboard::Modifiers::empty(),
         keyboard_modifiers: keyboard::Modifiers::empty(),
         reopen_utility: None,
