@@ -28,7 +28,6 @@ own_icons! {
     "edit-symbolic" => "extra/scalable/actions",
     "go-next-symbolic" => "freedesktop/scalable/actions",
     "go-previous-symbolic" => "freedesktop/scalable/actions",
-    "go-up-symbolic" => "freedesktop/scalable/actions",
     "image-red-eye-symbolic" => "extra/scalable/actions",
     "list-add-symbolic" => "freedesktop/scalable/actions",
     "list-remove-symbolic" => "freedesktop/scalable/actions",

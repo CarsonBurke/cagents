@@ -2448,7 +2448,10 @@ fn the_widgets_icons_need_no_icon_theme() {
             let path = entry.unwrap().path();
             if path.is_dir() {
                 names(&path, found);
-            } else if path.extension().is_some_and(|extension| extension == "rs") {
+            } else if path.extension().is_some_and(|extension| extension == "rs")
+                // The list of what is embedded, which draws nothing.
+                && !path.ends_with("icon/bundle.rs")
+            {
                 let source = std::fs::read_to_string(&path).unwrap();
                 found.extend(
                     source
