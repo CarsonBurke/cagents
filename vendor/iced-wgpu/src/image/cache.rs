@@ -225,6 +225,7 @@ impl Cache {
     pub fn upload_raster(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         encoder: &mut wgpu::CommandEncoder,
         belt: &mut wgpu::util::StagingBelt,
         handle: &core::image::Handle,
@@ -255,6 +256,8 @@ impl Cache {
         let image = memory.host()?;
 
         const MAX_SYNC_SIZE: usize = 2 * 1024 * 1024;
+        const MAX_SYNC_TILE_SIZE: usize =
+            (atlas::MAX_SIZE as usize) * (atlas::MAX_SIZE as usize) * 4;
 
         // TODO: Concurrent Wasm support
         if image.len() < MAX_SYNC_SIZE || cfg!(target_arch = "wasm32") {
@@ -275,6 +278,42 @@ impl Cache {
 
             if let Memory::Device { entry, .. } = memory {
                 return Some((entry, self.atlas.bind_group()));
+            }
+        }
+
+        // Single-tile RGBA images up to `atlas::MAX_SIZE` (2048x2048 = 16 MiB)
+        // — including screenshots and every `TiledImage` tile — upload
+        // synchronously into a dedicated, right-sized texture via
+        // `queue.write_texture` so switching images never flashes a blank
+        // frame waiting on the background worker, `Renderer.staging_belt`
+        // never retains oversized chunks, and `trim()` drops the texture
+        // immediately instead of growing the shared atlas.
+        if image.len() <= MAX_SYNC_TILE_SIZE
+            && image.width() <= atlas::MAX_SIZE
+            && image.height() <= atlas::MAX_SIZE
+            && !self.raster.pending.contains_key(&handle.id())
+        {
+            let (entry, bind_group) = self.atlas.upload_dedicated(
+                device,
+                queue,
+                image.width(),
+                image.height(),
+                &image,
+            );
+
+            *memory = Memory::Device {
+                entry,
+                bind_group: Some(bind_group),
+                allocation: None,
+            };
+
+            if let Memory::Device {
+                entry,
+                bind_group: Some(bind_group),
+                ..
+            } = memory
+            {
+                return Some((entry, bind_group));
             }
         }
 
@@ -730,6 +769,46 @@ mod tests {
     }
 
     #[test]
+    fn single_tile_raster_renders_on_first_frame_without_flash() {
+        let _gpu = crate::gpu_test();
+        let Some((mut renderer, _redraws)) = renderer_with_signal() else {
+            eprintln!("skipped: no wgpu adapter to render with");
+            return;
+        };
+
+        // Cover both non-square (1600x1200 = 7.68 MiB, 2048x1080 = 8.44 MiB)
+        // and exact single-tile (2048x2048 = 16 MiB) boundaries: each is above
+        // MAX_SYNC_SIZE (2 MiB) and must paint on frame 1 without flashing.
+        for (width, height) in [(1600u32, 1200u32), (2048, 1080), (2048, 2048)] {
+            let pixel = [0xdc, 0x28, 0xb4, 0xff];
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for _ in 0..(width * height) {
+                rgba.extend_from_slice(&pixel);
+            }
+            let handle = image::Handle::from_rgba(width, height, rgba);
+
+            let size = 64u32;
+            let viewport =
+                Viewport::with_physical_size(Size::new(size, size), 1.0);
+            let bounds = Rectangle::with_size(Size::new(size as f32, size as f32));
+
+            renderer.reset(bounds);
+            renderer.draw_image(image::Image::new(handle), bounds, bounds);
+
+            let first = renderer.screenshot(&viewport, Color::BLACK);
+            let center = (((size / 2) * size + (size / 2)) * 4) as usize;
+            let actual = &first[center..center + 4];
+            assert!(
+                actual[0] > 180
+                    && actual[1] < 80
+                    && actual[2] > 140
+                    && actual[3] == 255,
+                "expected {width}x{height} single-tile image on first frame, got {actual:?}"
+            );
+        }
+    }
+
+    #[test]
     fn large_raster_upload_notifies_and_renders_on_retained_present() {
         let _gpu = crate::gpu_test();
         let Some((mut renderer, redraws)) = renderer_with_signal() else {
@@ -737,10 +816,11 @@ mod tests {
             return;
         };
 
-        // 1600x1200 RGBA = 7.68 MiB, well above MAX_SYNC_SIZE (2 MiB), so the
-        // first frame offloads the GPU upload to the background worker.
-        let width = 1600u32;
-        let height = 1200u32;
+        // 2400x2000 RGBA = 19.2 MiB, above MAX_SYNC_TILE_SIZE (16 MiB) and
+        // atlas::MAX_SIZE (2048), so the first frame offloads the GPU upload
+        // to the background worker.
+        let width = 2400u32;
+        let height = 2000u32;
         let pixel = [0xdc, 0x28, 0xb4, 0xff];
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for _ in 0..(width * height) {
