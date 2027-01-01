@@ -1009,8 +1009,13 @@ is uncertain, inspect the account list before retrying.
 ## Archiving a managed account
 
 In the app, open the account's menu in the Accounts pane and choose **Remove
-account**. It counts the saved chats and asks whether to copy them to another
-account of the same provider. The account then appears under **Archived**, where
+account**. Its chats stay listed and readable. Writing in one continues it on
+another account of the same provider: cagents copies that chat there when you
+send, using the account a new chat in that folder would start on. Without
+another account, the chats can be read until you add one. An open chat that is
+idle can stay open. A chat that is working and a terminal keep the account from
+being removed; the question names them and can close them.
+The account then appears under **Archived**, where
 **Restore** lists it again and **Sign out** finishes a sign-out that was
 interrupted. From a terminal:
 
@@ -1052,8 +1057,7 @@ Once any copies are in place, the daemon hides the source from routing before
 asking the provider to sign out. If sign-out fails or gets interrupted, repeat
 the archive command to finish it. The source home stays on disk throughout.
 
-Resume moved chats on the target account. An existing saved
-chat can use its account recovery action to pick that account. For a
+Resume moved chats on the target account. For a
 thread that Codex had archived, run `codex unarchive THREAD-ID` on the owning
 device with `CODEX_HOME` set to the target account's home, then resume it.
 

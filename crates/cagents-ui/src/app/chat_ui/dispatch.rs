@@ -1612,6 +1612,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if let Some(moving) = self.go_on_after_removal(target) {
+                    return moving;
+                }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
@@ -1682,6 +1685,9 @@ impl Cagents {
                     || self.antigravity_account_recovery_required(target.card)
                 {
                     return Task::none();
+                }
+                if let Some(moving) = self.go_on_after_removal(target) {
+                    return moving;
                 }
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();

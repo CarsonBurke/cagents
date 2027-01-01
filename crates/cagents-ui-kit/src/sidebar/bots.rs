@@ -739,7 +739,6 @@ pub(super) fn section(
                     widget::scrollable(rows)
                         .id(stable_id("bots.pinned.scroll"))
                         .direction(sidebar_scroll_direction())
-                        .class(cosmic::style::iced::Scrollable::Minimal)
                         .width(Length::Fill),
                 )
                 .max_height(220.0)
@@ -1268,7 +1267,6 @@ pub(super) fn bot_mode_list(
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill)
         .into();
@@ -1487,7 +1485,6 @@ pub(super) fn bot_mode_list(
         )
         .id(stable_id("bots.scroll"))
         .direction(sidebar_scroll_direction())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill),
         pane_fill,

@@ -171,6 +171,92 @@ fn only_rollout<'a>(
     Ok(found)
 }
 
+fn require_absent(path: &Path, message: &str) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(_) => Err(refused(message)),
+    }
+}
+
+/// The compressed rollout of thread `id` in a removed `source` home, together
+/// with its destination in `target` (either the same `.zst` path, or the plain
+/// sibling if `target` already materialized it). Returns `Ok(None)` when
+/// `source` has no compressed rollout for `id`, letting [`lineage`] handle
+/// plain rollouts and missing files.
+pub(super) fn compressed_removed(
+    source: &Path,
+    target: &Path,
+    id: &str,
+) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    let id = Uuid::parse_str(id).map_err(io::Error::other)?;
+    let files = codex_rollout_files(source)?;
+    let mut found = None;
+    for file in kept(&files, id) {
+        if codex::identity(file).is_some_and(|(_, revision)| revision) {
+            return Ok(None);
+        }
+        if found.replace(file).is_some() {
+            return Ok(None);
+        }
+    }
+    let Some(file) = found else {
+        return Ok(None);
+    };
+    let plain = codex::plain_sibling(file);
+    if plain == *file || !file.starts_with("sessions") {
+        return Ok(None);
+    }
+    // `codex_rollout_files` skips non-regular entries, so reject a symlinked
+    // or non-regular plain sibling that Codex would prefer over the `.zst`.
+    require_absent(
+        &source.join(&plain),
+        "This chat has an unreadable rollout file",
+    )?;
+    let source_path = source.join(file);
+    if codex::metadata(&source_path, id)?.history_base.is_some() {
+        return Err(refused("This chat was compressed by Codex"));
+    }
+    let source_index = codex::index(source).map_err(refused)?;
+    codex::check_pointer(source_index.as_ref(), source, id, file).map_err(refused)?;
+
+    let others = codex_rollout_files(target)?;
+    let mut target_relative = None;
+    for other in kept(&others, id) {
+        if codex::identity(other).is_some_and(|(_, revision)| revision) {
+            return Err(refused(
+                "This chat went back to an earlier message in Codex, which keeps that in more than one file",
+            ));
+        }
+        if other != file && other != plain.as_path() {
+            return Err(refused(
+                "This chat is in a different file on the other account",
+            ));
+        }
+        if target_relative.replace(other).is_some() {
+            return Err(refused("This chat has more than one history in Codex"));
+        }
+    }
+    let chosen = target_relative.unwrap_or(file);
+    if chosen == file {
+        require_absent(
+            &target.join(&plain),
+            "This chat has an unreadable rollout file on the other account",
+        )?;
+    }
+    match target.canonicalize() {
+        Ok(canonical_target) => {
+            let target_index = codex::index(&canonical_target).map_err(refused)?;
+            codex::check_pointer(target_index.as_ref(), &canonical_target, id, chosen)
+                .map_err(refused)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let destination = target.join(chosen);
+    Ok(Some((source_path, destination)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{stage, stays};
@@ -645,6 +731,137 @@ mod tests {
         assert!(matches!(
             stage(&source, &replacement),
             Err(error) if error.contains("rollout is missing; the conversation stays")
+        ));
+    }
+
+    /// Someone who archived an account with its chats moved can have gone on in
+    /// one before they open its old entry, which then leads to what is there.
+    #[test]
+    fn a_removed_accounts_chat_that_went_on_elsewhere_stays_as_it_is_there() {
+        use super::super::{diverged_removed, stage_removed, stays_removed};
+
+        let branch = Branch::new();
+        let homes = &branch.homes;
+        let (source, replacement) = (homes.session("original"), homes.session("alternate"));
+        let open = || stage_removed(&source, &replacement)?.commit_after_close();
+        open().unwrap();
+        let kept = homes.home("alternate").join(named(homes.id));
+        let original = fs::read(homes.home("original").join(named(homes.id))).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), original);
+
+        let went_on = [&original[..], b"{\"type\":\"response_item\"}\n"].concat();
+        fs::write(&kept, &went_on).unwrap();
+        assert!(!diverged_removed(&source, &replacement));
+        open().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), went_on);
+        // An account still in use can have written what it has here last.
+        assert!(stage(&source, &replacement).is_err());
+
+        // Only the beginning of it there is completed.
+        let (beginning, _) = original.split_at(original.len() - 5);
+        fs::write(&kept, beginning).unwrap();
+        open().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), original);
+
+        fs::write(&kept, "something else\n").unwrap();
+        assert!(matches!(open(), Err(error) if error.contains("divergent")));
+        assert!(diverged_removed(&source, &replacement));
+        assert_eq!(stays_removed(&source, &replacement), None);
+        assert_eq!(fs::read(&kept).unwrap(), b"something else\n");
+    }
+
+    #[test]
+    fn removed_account_compressed_rollout_stages_verifies_and_guards_symlinks_and_index() {
+        use super::super::{diverged_removed, stage_removed, stays_removed};
+
+        let homes = Homes::new();
+        let plain_rel = named(homes.id);
+        let zst_rel = format!("{plain_rel}.zst");
+        let original = homes.home("original");
+        let alternate = homes.home("alternate");
+        let plain_bytes = fs::read(original.join(&plain_rel)).unwrap();
+        let zst_bytes = zstd::stream::encode_all(plain_bytes.as_slice(), 3).unwrap();
+        fs::remove_file(original.join(&plain_rel)).unwrap();
+        fs::write(original.join(&zst_rel), &zst_bytes).unwrap();
+        let (source, replacement) = (homes.session("original"), homes.session("alternate"));
+
+        // Live stage still refuses compressed rollouts, while stage_removed copies them.
+        assert!(stage(&source, &replacement).is_err());
+        assert!(stays(&source, &replacement).is_some());
+        assert_eq!(stays_removed(&source, &replacement), None);
+        stage_removed(&source, &replacement)
+            .unwrap()
+            .commit_after_close()
+            .unwrap();
+        assert_eq!(fs::read(alternate.join(&zst_rel)).unwrap(), zst_bytes);
+
+        // Identical `.zst` already on target succeeds cleanly.
+        stage_removed(&source, &replacement)
+            .unwrap()
+            .commit_after_close()
+            .unwrap();
+
+        // Divergent `.zst` on target is refused.
+        let mut altered = plain_bytes.clone();
+        altered.extend_from_slice(b"{\"type\":\"response_item\"}\n");
+        let altered_zst = zstd::stream::encode_all(altered.as_slice(), 3).unwrap();
+        fs::write(alternate.join(&zst_rel), &altered_zst).unwrap();
+        assert!(stage_removed(&source, &replacement).is_err());
+        assert!(diverged_removed(&source, &replacement));
+        fs::remove_file(alternate.join(&zst_rel)).unwrap();
+
+        // Materialized plain `.jsonl` (extended continuation) on target verifies without overwriting.
+        fs::write(alternate.join(&plain_rel), &altered).unwrap();
+        stage_removed(&source, &replacement)
+            .unwrap()
+            .commit_after_close()
+            .unwrap();
+        assert_eq!(fs::read(alternate.join(&plain_rel)).unwrap(), altered);
+        assert!(!diverged_removed(&source, &replacement));
+        assert!(!alternate.join(&zst_rel).exists());
+
+        // Divergent materialized plain `.jsonl` on target is refused.
+        fs::write(alternate.join(&plain_rel), b"divergent\n").unwrap();
+        assert!(stage_removed(&source, &replacement).is_err());
+        assert!(diverged_removed(&source, &replacement));
+        fs::remove_file(alternate.join(&plain_rel)).unwrap();
+
+        // A symlinked plain sibling on target (or source) is refused instead of ignored.
+        let outside = homes.directory.path().join("outside.jsonl");
+        fs::write(&outside, &plain_bytes).unwrap();
+        std::os::unix::fs::symlink(&outside, alternate.join(&plain_rel)).unwrap();
+        assert!(stays_removed(&source, &replacement).is_some());
+        assert!(matches!(
+            stage_removed(&source, &replacement),
+            Err(error) if error.contains("unreadable rollout file")
+        ));
+        fs::remove_file(alternate.join(&plain_rel)).unwrap();
+        std::os::unix::fs::symlink(&outside, original.join(&plain_rel)).unwrap();
+        assert!(matches!(
+            stage_removed(&source, &replacement),
+            Err(error) if error.contains("unreadable rollout file")
+        ));
+        fs::remove_file(original.join(&plain_rel)).unwrap();
+
+        // Conflicting SQLite thread index pointer on source is refused.
+        let db = rusqlite::Connection::open(original.join("state_5.sqlite")).unwrap();
+        db.execute(
+            "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, archived INTEGER NOT NULL, archived_at INTEGER)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads VALUES (?1, ?2, 1, 1)",
+            rusqlite::params![
+                homes.id.to_string(),
+                original.join(&plain_rel).to_str().unwrap()
+            ],
+        )
+        .unwrap();
+        drop(db);
+        assert!(matches!(
+            stage_removed(&source, &replacement),
+            Err(error) if error.contains("Codex index selects different history")
         ));
     }
 }

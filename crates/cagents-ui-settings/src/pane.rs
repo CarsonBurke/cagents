@@ -2494,7 +2494,6 @@ fn settings_layout<'a>(
         .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
             design::scrollbar(),
         ))
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill);
         // Around the scrolling, so that the arrows scroll to the row they reach.
@@ -2678,7 +2677,6 @@ fn settings_layout<'a>(
         design::scrollbar(),
     ))
     .id(settings_widgets::content_id())
-    .class(cosmic::style::iced::Scrollable::Minimal)
     .width(Length::Fill)
     .height(Length::Fill);
     // The title and save state stay put while the page scrolls under them,

@@ -3524,10 +3524,8 @@ fn context_item(id: String, body: String) -> Item {
 /// Where compaction restarted the model's context, with the summary that
 /// replaced the turns before it available on demand.
 fn compaction_item(id: String, body: String) -> Item {
-    notice_item(id, COMPACTED, body)
+    notice_item(id, crate::chat::COMPACTED_NOTICE, body)
 }
-
-const COMPACTED: &str = "Context compacted";
 
 /// The status while Claude Code compacts the conversation, by itself or
 /// for `/compact`.

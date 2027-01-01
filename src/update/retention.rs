@@ -416,7 +416,16 @@ mod tests {
         fs::DirBuilder::new().mode(0o700).create(&replaced).unwrap();
 
         let root = Root::open(state).unwrap();
-        let collected = collect(&root, None, SystemTime::now());
+        // A program another test starts right now holds a copy of a dropped
+        // lease until it runs, and its stage is kept for so long.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let collected = loop {
+            let collected = collect(&root, None, SystemTime::now());
+            if collected.is_err() || !abandoned.exists() || std::time::Instant::now() > deadline {
+                break collected;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
         let kept_active = active.is_dir();
         drop(extractor.stdin.take());
         assert!(extractor.wait().unwrap().success());

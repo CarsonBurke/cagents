@@ -37,7 +37,7 @@ use super::{
 };
 use crate::{
     account::{
-        Account, AccountId, Identity,
+        Account, AccountId, Identity, handoff,
         registry::Choosable,
         routing::{CapacityScore, Hold, Reach, Selected},
     },
@@ -1914,6 +1914,7 @@ fn carry(
                 | After::Waits
                 | After::Slot
                 | After::Holds
+                | After::WentOn
         )
     {
         // Nothing else has what they did once the move has ended, and another
@@ -2531,7 +2532,12 @@ impl<'a> Attempt<'a> {
                     .filter(|entry| {
                         !failed.contains(&entry.id())
                             && self
-                                .closed_to(source, std::slice::from_ref(entry), &found_closed)
+                                .closed_to(
+                                    source,
+                                    std::slice::from_ref(entry),
+                                    &found_closed,
+                                    false,
+                                )
                                 .is_empty()
                     })
                     .zip(on);
@@ -2544,8 +2550,8 @@ impl<'a> Attempt<'a> {
                 .filter(|_| !stays)
                 .map(|current| accounts.others(provider, &current.id(), &reach))
                 .unwrap_or_default();
-            let closed: &Vec<_> =
-                closed.get_or_insert_with(|| self.closed_to(source, &others, &found_closed));
+            let closed: &Vec<_> = closed
+                .get_or_insert_with(|| self.closed_to(source, &others, &found_closed, removed));
             others.retain(|other| !closed.contains(&other.id()));
             // One under an account cagents doesn't know has nothing to move
             // away from, and one that lost its connection nowhere to go.
@@ -2760,12 +2766,14 @@ impl<'a> Attempt<'a> {
 
     /// Those of `others` that the conversation's saved history can't go to,
     /// with those `found` so by moving it. Moving it to one is refused each
-    /// time, so it waits as if they weren't there.
+    /// time, so it waits as if they weren't there. `removed` says that the
+    /// account it has was.
     fn closed_to(
         &self,
         source: &chat::Session,
         others: &[Account],
         found: &BTreeSet<AccountId>,
+        removed: bool,
     ) -> Vec<AccountId> {
         others
             .iter()
@@ -2773,7 +2781,7 @@ impl<'a> Attempt<'a> {
                 if found.contains(&other.id()) {
                     return true;
                 }
-                let reason = history_stays(source, other);
+                let reason = history_stays(source, other, removed);
                 if let Some(reason) = &reason {
                     tracing::info!(chat = %self.chat, %reason, "a limited conversation can't go on under another account");
                 }
@@ -3009,10 +3017,15 @@ impl<'a> Attempt<'a> {
                 let account = choice.account.id();
                 // One whose history still can't be read after so many attempts
                 // may never be. The others, or its own account, are left.
-                if history_refused(source, &choice.account)
+                let removed = original.is_none();
+                // Nor may this go on by itself where someone else did.
+                let went_on =
+                    || removed && !self.begin.pressed && went_on_under(source, &choice.account);
+                if history_refused(source, &choice.account, removed)
+                    || went_on()
                     || picked.is_none()
                         && self.is_last_attempt()
-                        && !can_stage(source, &choice.account)
+                        && !can_stage(source, &choice.account, removed)
                 {
                     tracing::info!(%chat, "a limited conversation's history can't go to another account");
                     return Outcome {
@@ -3322,6 +3335,7 @@ impl<'a> Attempt<'a> {
     ) -> Result<chat::Session, Box<Outcome>> {
         let chat = self.chat;
         self.still_stopped(&source.launch)?;
+        self.still_stopped_elsewhere(source, &replacement)?;
         // Someone can have chosen less for it outside cagents while it waited.
         if narrowed_meanwhile(self.host, source, kept) {
             return Err(Outcome::after(After::Look).into());
@@ -4120,7 +4134,7 @@ fn room_elsewhere(host: &SharedHost, agent: &Agent) -> Result<bool, String> {
         session,
         &current.id(),
         (model.as_deref(), effort.as_deref()),
-        |other| history_stays(session, other).is_some(),
+        |other| history_stays(session, other, false).is_some(),
     )
 }
 
@@ -4385,7 +4399,7 @@ fn carry_picked(
                 Err("This chat is paused and couldn't be opened again. Resume it, then try again.".into())
             }
             // Someone went on with it, or it was put away.
-            After::Over => Ok(withdrawn),
+            After::Over | After::WentOn => Ok(withdrawn),
             // Only an automation's run waits for a slot, and this is none. Nor
             // does what the person chose give way to what they lined up.
             After::Look | After::Refused | After::Stays | After::Slot | After::Holds => {
@@ -4449,7 +4463,7 @@ fn picked(
         return Err(WORKS_AGAIN.into());
     }
     stays_for(host, chat, &handle, left)?;
-    if let Some(reason) = history_stays(&session, &other) {
+    if let Some(reason) = history_stays(&session, &other, false) {
         return Err(format!("{reason}."));
     }
     let refused = refused_before_it_began(failure.as_deref());
@@ -4508,31 +4522,55 @@ fn unsaved(session: &chat::Session, handle: &runtime::Handle, refused: bool) -> 
 }
 
 /// Why the saved history of `source` can't go on under `account`, where trying
-/// again wouldn't change that.
-fn history_stays(source: &chat::Session, account: &Account) -> Option<String> {
+/// again wouldn't change that. `removed` says that the account it has was.
+fn history_stays(source: &chat::Session, account: &Account, removed: bool) -> Option<String> {
     let mut replacement = source.account_successor();
     account.bind_launch(&mut replacement.launch.recipe).ok()?;
-    crate::account::handoff::stays(source, &replacement)
+    if removed {
+        handoff::stays_removed(source, &replacement)
+    } else {
+        handoff::stays(source, &replacement)
+    }
 }
 
 /// Whether a move of `source` to `account` that was just refused always will
 /// be, for what either account has of its history.
-fn history_refused(source: &chat::Session, account: &Account) -> bool {
+fn history_refused(source: &chat::Session, account: &Account, removed: bool) -> bool {
     let mut replacement = source.account_successor();
     account
         .bind_launch(&mut replacement.launch.recipe)
         .is_ok_and(|()| {
-            crate::account::handoff::stays(source, &replacement).is_some()
-                || crate::account::handoff::diverged(source, &replacement)
+            if removed {
+                handoff::stays_removed(source, &replacement).is_some()
+                    || handoff::diverged_removed(source, &replacement)
+            } else {
+                handoff::stays(source, &replacement).is_some()
+                    || handoff::diverged(source, &replacement)
+            }
         })
 }
 
-/// Whether the history of `source` can be made ready for `account` now.
-fn can_stage(source: &chat::Session, account: &Account) -> bool {
+/// Whether the conversation of `source`, whose account was removed, went on
+/// under `account` from a copy it has.
+fn went_on_under(source: &chat::Session, account: &Account) -> bool {
     let mut replacement = source.account_successor();
     account
         .bind_launch(&mut replacement.launch.recipe)
-        .is_ok_and(|()| crate::account::handoff::stage(source, &replacement).is_ok())
+        .is_ok_and(|()| handoff::went_on_elsewhere(source, &replacement))
+}
+
+/// Whether the history of `source` can be made ready for `account` now.
+fn can_stage(source: &chat::Session, account: &Account, removed: bool) -> bool {
+    let mut replacement = source.account_successor();
+    account
+        .bind_launch(&mut replacement.launch.recipe)
+        .is_ok_and(|()| {
+            if removed {
+                handoff::stage_removed(source, &replacement).is_ok()
+            } else {
+                handoff::stage(source, &replacement).is_ok()
+            }
+        })
 }
 
 /// Refuses the person's move of `chat` where it would end or lose work, and

@@ -171,6 +171,17 @@ fn answer<T>(mut question: impl FnMut() -> Result<T, ReadFailure>) -> T {
     panic!("it is still being read");
 }
 
+/// The first page of a copy of `source`, asked for as [`answer`] does.
+fn copied(chat: &Ended, source: &TextCopySource) -> Result<chat::TextCopyPage, String> {
+    for _ in 0..5 {
+        match chat.actor.text_copy(source, 0) {
+            Err(message) if message == STILL_READING => {}
+            answer => return answer,
+        }
+    }
+    panic!("it is still being read");
+}
+
 /// The items `shown` has, by ID.
 fn ids(shown: &Snapshot) -> Vec<String> {
     let mut ids: Vec<_> = shown
@@ -407,7 +418,7 @@ fn messages_that_were_counted_otherwise_are_copied_found_and_read_from() {
         assert!(written.len() > 5);
         for (at, _, text) in &written {
             let source = window.text_copy_sources.conversation[*at].clone().unwrap();
-            assert_eq!(chat.actor.text_copy(&source, 0).unwrap().text, *text);
+            assert_eq!(copied(&chat, &source).unwrap().text, *text);
         }
     }
 
@@ -593,7 +604,7 @@ fn a_message_is_copied_whole_after_its_reader_ended() {
     let chat = saved.ended(last, Some(end));
     let copies = |shown: &Snapshot, at: usize| {
         let source = shown.text_copy_sources.conversation[at].clone().unwrap();
-        let page = chat.actor.text_copy(&source, 0).unwrap();
+        let page = copied(&chat, &source).unwrap();
         assert_eq!(page.source, source);
         page.text
     };
@@ -793,9 +804,9 @@ fn a_refused_message_is_not_copied_as_the_next_one() {
     end.items.insert(last, Arc::new(refused));
     let mut noticed = end.clone();
     let chat = saved.ended(end, None);
-    assert_eq!(chat.actor.text_copy(&next, 0).unwrap().text, "Go up");
+    assert_eq!(copied(&chat, &next).unwrap().text, "Go up");
     assert_eq!(
-        chat.actor.text_copy(&source, 0).unwrap_err(),
+        copied(&chat, &source).unwrap_err(),
         chat::TEXT_COPY_UNAVAILABLE
     );
     // Neither is one that is shown as a notice.
@@ -807,7 +818,7 @@ fn a_refused_message_is_not_copied_as_the_next_one() {
     assert!(chat::recognize_internal_prompt(refused));
     noticed.text_copy_sources.conversation[last] = None;
     let chat = saved.ended(noticed, None);
-    assert_eq!(chat.actor.text_copy(&next, 0).unwrap().text, "Go up");
+    assert_eq!(copied(&chat, &next).unwrap().text, "Go up");
 }
 
 /// Its last message was refused, and counted otherwise than in the file. What

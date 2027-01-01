@@ -1128,7 +1128,7 @@ impl Cagents {
         let content = if file_toolbar_open && let Some(slot) = slot_corner.as_ref() {
             let fade = crate::ui_controls::Fade::new();
             let right_offset = if self.pane_inspector_layout(id).is_none() {
-                self.card_trailing_gap(id) + pane_inspector::CARD_PADDING
+                pane_inspector::CORNER_INSET
             } else {
                 space::S
             };
@@ -1171,7 +1171,9 @@ impl Cagents {
                 self.browser_host_load(id),
                 card_focused,
                 self.browser_unavailable_reason(),
-                surface,
+                widget::container(surface)
+                    .padding(Padding::ZERO.right(self.browser_trailing_inset(id)))
+                    .into(),
             )
         } else {
             surface
@@ -1191,7 +1193,7 @@ impl Cagents {
                 self.modal_is_open(),
                 Padding::ZERO
                     .top(pane_inspector::TOGGLE_INSET)
-                    .right(self.card_trailing_gap(id) + pane_inspector::CARD_PADDING),
+                    .right(pane_inspector::CORNER_INSET),
                 pane_inspector::CORNER_TRIGGER_BAND,
                 false,
                 false,

@@ -1220,7 +1220,6 @@ impl State {
                         .width(Length::Fill),
                 )
                 .id(self.issue_list_id())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill),
                 design::base,
@@ -1472,7 +1471,6 @@ impl State {
                         .padding(design::with_vertical_rail(Padding::ZERO)),
                 )
                 .id(open.scroll.clone())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill),
                 design::base,

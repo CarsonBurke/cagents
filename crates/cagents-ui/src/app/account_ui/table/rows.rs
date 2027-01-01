@@ -1718,163 +1718,125 @@ pub(in crate::app) fn forget_item_id(account: &AccountId) -> widget::Id {
     widget::Id::new(format!("account-forget/{account}/ask"))
 }
 
-/// What removing an account does to the cards open on it.
-pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Message> {
-    match cards {
-        0 => iced::widget::Space::new().into(),
-        count => design::caption(if linked {
-            format!(
-                "{count} open {} this home. It can't be removed while in use.",
-                if count == 1 { "pane uses" } else { "panes use" }
-            )
-        } else {
-            let (panes, them) = if count == 1 {
-                ("pane uses", "it")
-            } else {
-                ("panes use", "them")
-            };
-            format!("{count} open {panes} this account. Close {them} first.")
-        })
-        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-        .into(),
-    }
+/// The most open panes the question names at once. The next one shows as one
+/// of them closes.
+const NAMED_PANES: usize = 4;
+
+/// A line of the question that has to be read whole.
+fn asked_line<'a>(text: impl Into<Cow<'a, str>> + 'a) -> Element<'a, Message> {
+    design::caption(text)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .into()
 }
 
-/// Says which new chats use the account being removed or forgotten, and what
-/// they will use instead.
-fn default_warning<'a>(
-    state: &'a State,
-    account: &'a AccountState,
-    project: Option<(&'a str, &'a Path)>,
-) -> Option<Element<'a, Message>> {
-    let provider = account.account.provider;
-    let is_default =
-        !state.registry.automatic(provider) && state.registry.is_default(&account.account);
-    let current_project = project
-        .filter(|(_, repo)| state.registry.is_project_default(repo, &account.account))
-        .map(|(name, _)| name);
-    let total_projects = state.registry.project_default_count(&account.account);
-    let other_projects = total_projects.saturating_sub(usize::from(current_project.is_some()));
-    if !is_default && total_projects == 0 {
-        return None;
-    }
-    let scope = (current_project.is_some() || other_projects > 0).then(|| {
-        match (current_project, other_projects) {
-            (Some(name), 0) => name.to_owned(),
-            (Some(name), 1) => format!("{name} and 1 other project"),
-            (Some(name), count) => format!("{name} and {count} other projects"),
-            (None, 1) => "1 project".to_owned(),
-            (None, count) => format!("{count} projects"),
-        }
-    });
-    let warning = if is_default {
-        let remaining: Vec<&AccountState> = state
-            .of(provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
-            .collect();
-        let next = match remaining.as_slice() {
-            [only] => format!(" They will use {} instead.", state.referred_name(only)),
-            [] => String::new(),
-            _ => " They will go back to Auto, which picks one of your other accounts.".to_owned(),
-        };
-        let also = scope
-            .map(|scope| format!(", and {scope} is set to it"))
-            .unwrap_or_default();
-        format!(
-            "New {} chats use this account{also}.{next}",
-            provider.label()
-        )
+/// The panes that keep an account from being removed, each going to its pane
+/// and with a button that closes it.
+fn panes_in_the_way<'a>(app: &'a Cagents, cards: &[CardId]) -> Element<'a, Message> {
+    let mut rows = vec![asked_line(if cards.len() == 1 {
+        "Close this first:"
     } else {
-        let scope = scope?;
-        format!(
-            "New chats in {scope} use this account. They will start where those of your other projects do instead."
-        )
-    };
-    Some(
-        design::caption(warning)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-    )
-}
-
-/// Where the saved chats of a managed account being removed go.
-fn saved_chats<'a>(state: &'a State, account: &'a AccountState) -> Element<'a, Message> {
-    let caption = |text: String| -> Element<'a, Message> {
-        design::caption(text)
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into()
-    };
-    let count = match &state.table.confirm_chats {
-        SavedChats::Counting => return caption("Counting its saved chats…".into()),
-        SavedChats::Unavailable(reason) => {
-            let reason = reason.trim().trim_end_matches('.');
-            let message = if reason.is_empty() {
-                "Its saved chats couldn't be counted. They stay with it.".to_owned()
-            } else {
-                format!("Its saved chats couldn't be counted: {reason}. They stay with it.")
-            };
-            return caption(message);
-        }
-        SavedChats::Counted(0) => return caption("It has no saved chats.".into()),
-        SavedChats::Counted(count) => *count,
-    };
-    let chats = if count == 1 {
-        "1 saved chat".to_owned()
-    } else {
-        format!("{count} saved chats")
-    };
-    let choices = state.copy_targets(account);
-    let chosen = state.table.confirm_copy_to.as_ref();
-    if choices.is_empty() && chosen.is_none() {
-        return caption(format!(
-            "Its {chats} {} with it, and can't go on until you restore it.",
-            if count == 1 { "stays" } else { "stay" }
-        ));
-    }
-    let choice = |label: String, target: Option<AccountId>| -> Element<'a, Message> {
-        let press = Message::AccountUi(Action::RemoveCopyTo(target.clone()));
-        let mark = if chosen == target.as_ref() {
-            crate::ui_controls::Choice::Chosen
-        } else {
-            crate::ui_controls::Choice::Off
-        };
+        "Close these first:"
+    })];
+    rows.extend(cards.iter().take(NAMED_PANES).map(|card| {
+        let title = app
+            .card_state(*card)
+            .map(|state| app.repository_chrome(state).trim().to_owned())
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| "Unnamed pane".to_owned());
         widget::row::with_children(vec![
-            crate::ui_controls::choice_radio(mark, label.clone(), Some(press.clone())),
-            widget::mouse_area(
-                widget::container(crate::ui_controls::fade_text(label)).width(Length::Fill),
+            widget::container(
+                crate::ui_controls::button::quiet(title.clone())
+                    .icon(app.card_icon(*card))
+                    .lines(3)
+                    .outdent()
+                    .name(format!("Go to {title}"))
+                    .on_press(Message::AccountUi(Action::RemovalPane(*card))),
             )
-            .on_press(press)
+            .width(Length::Fill)
             .into(),
+            crate::ui_controls::button::secondary("Close")
+                .compact()
+                .name(format!("Close {title}"))
+                .on_press(Message::EndCard(*card))
+                .into(),
         ])
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .into()
-    };
-    let mut rows = vec![
-        caption(format!(
-            "It has {chats}. To go on with them, copy them to another account."
-        )),
-        choice("Leave them with it".into(), None),
-    ];
-    rows.extend(choices.iter().map(|target| {
-        choice(
-            format!("Copy to {}", state.referred_name(target)),
-            Some(target.id.clone()),
-        )
     }));
-    if let Some(target) = choices.iter().find(|target| Some(&target.id) == chosen) {
-        rows.push(caption(format!(
-            "Close the chats and terminals that use {} first, plain shells too.",
-            state.referred_name(target)
-        )));
-    } else if chosen.is_some() {
-        rows.push(caption(
-            "The account you chose is gone. Choose again.".into(),
-        ));
+    if let Some(more) = cards
+        .len()
+        .checked_sub(NAMED_PANES)
+        .filter(|more| *more > 0)
+    {
+        rows.push(asked_line(format!("And {more} more.")));
     }
     widget::column::with_children(rows)
         .spacing(space::XXS)
         .into()
+}
+
+/// The question whether to remove `account`, or to forget it where its files
+/// aren't cagents' to sign out.
+fn removal_question<'a>(app: &'a Cagents, account: &'a AccountState) -> Element<'a, Message> {
+    let state = &app.account_ui;
+    let action = |action| Message::AccountUi(action);
+    let id = &account.id;
+    let forget = account.account.can_forget();
+    let name = state.plain_name(account);
+    let in_the_way = app.cards_in_the_way(id);
+    let provider = account.account.provider;
+    let verb = if forget { "Forget" } else { "Remove" };
+    let mut rows = vec![
+        design::body(format!("{verb} {name}?"))
+            .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+            .into(),
+        asked_line(if forget {
+            "Its login and files stay where they are."
+        } else {
+            "You can restore it later by signing in again."
+        }),
+    ];
+    if provider == Provider::Antigravity {
+        // They are tied to the account's own folder.
+        rows.push(asked_line(
+            "Until you add it again, its chats can only be read.",
+        ));
+    } else if !state.has_other_account(account) {
+        rows.push(asked_line(format!(
+            "Its chats can be read, and go on once you add another {} account.",
+            provider.label()
+        )));
+    }
+    if !in_the_way.is_empty() {
+        rows.push(panes_in_the_way(app, &in_the_way));
+    }
+    rows.push(
+        widget::row::with_children(vec![
+            iced::widget::Space::new().width(Length::Fill).into(),
+            crate::ui_controls::button::secondary("Cancel")
+                .id(forget_cancel_id(id))
+                .on_press(action(Action::RemoveCancel))
+                .into(),
+            crate::ui_controls::button::destructive(verb)
+                .id(forget_confirm_id(id))
+                .name(format!("{verb} {name}"))
+                .on_press_maybe(
+                    in_the_way
+                        .is_empty()
+                        .then(|| action(Action::RemoveConfirm(id.clone()))),
+                )
+                .into(),
+        ])
+        .spacing(space::S)
+        .into(),
+    );
+    crate::app::dialog_ui::inline_question(
+        crate::app::dialog_ui::Question::ForgetHome,
+        widget::column::with_children(rows)
+            .spacing(space::S)
+            .padding(space::S),
+    )
 }
 
 /// The answers of the question whether to delete `account`'s own settings.
@@ -1901,76 +1863,7 @@ pub(super) fn menu<'a>(
     let action = |action| Message::AccountUi(action);
     let id = &account.id;
     let content: Element<'a, Message> = if state.table.confirm_remove.as_ref() == Some(id) {
-        let forget = account.account.can_forget();
-        // The account chosen for the chats may have gone meanwhile. Leaving
-        // them instead is for the person to choose.
-        let settled = state.table.confirm_copy_to.as_ref().is_none_or(|chosen| {
-            state
-                .copy_targets(account)
-                .iter()
-                .any(|target| target.id == *chosen)
-        });
-        let mut rows = vec![
-            design::body(if forget {
-                format!("Forget {}?", state.display_name(account))
-            } else {
-                format!("Remove {}?", state.display_name(account))
-            })
-            .into(),
-            design::caption(if forget {
-                format!(
-                    "This only removes the {} from cagents. Its login, sessions and files stay where they are.",
-                    forget_noun(&account.account)
-                )
-            } else {
-                format!(
-                    "It is signed out and moves to Archived. Its files stay on {} computer, where you can restore it and sign in again.",
-                    if crate::device::is_remote() { "that" } else { "this" }
-                )
-            })
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into(),
-        ];
-        if let Some(warning) = default_warning(
-            state,
-            account,
-            project.map(|(_, name, repository)| (name, repository)),
-        ) {
-            rows.push(warning);
-        }
-        if !forget {
-            rows.push(saved_chats(state, account));
-        }
-        rows.push(in_use_warning(state.table.confirm_in_use, forget));
-        rows.push(
-            widget::row::with_children(vec![
-                iced::widget::Space::new().width(Length::Fill).into(),
-                crate::ui_controls::button::secondary("Cancel")
-                    .id(forget_cancel_id(id))
-                    .on_press(action(Action::RemoveCancel))
-                    .into(),
-                crate::ui_controls::button::destructive(if forget {
-                    forget_label(&account.account)
-                } else {
-                    "Remove account"
-                })
-                .id(forget_confirm_id(id))
-                .on_press_maybe(
-                    (forget || (settled && state.table.confirm_chats != SavedChats::Counting))
-                        .then(|| action(Action::RemoveConfirm(id.clone()))),
-                )
-                .into(),
-            ])
-            .spacing(space::S)
-            .into(),
-        );
-        let question = widget::column::with_children(rows)
-            .spacing(space::S)
-            .padding(space::S);
-        crate::app::dialog_ui::inline_question(
-            crate::app::dialog_ui::Question::ForgetHome,
-            question,
-        )
+        removal_question(app, account)
     } else if state.table.confirm_shared.as_ref() == Some(id) {
         crate::app::dialog_ui::inline_question(
             crate::app::dialog_ui::Question::DeleteOwnSettings,
@@ -2197,16 +2090,8 @@ pub(in crate::app) fn own_settings_key(account: &Account) -> Option<uuid::Uuid> 
         .filter(|_| account.provider == Provider::Codex && !account.is_linked())
 }
 
-/// What forgetting `account` removes from cagents: a linked home, or, for an
-/// account cagents made, the account.
-pub(super) fn forget_noun(account: &Account) -> &'static str {
-    if account.is_linked() {
-        "home"
-    } else {
-        "account"
-    }
-}
-
+/// What the menu calls forgetting `account`: a linked home, or, for one
+/// cagents made, the account.
 pub(super) fn forget_label(account: &Account) -> &'static str {
     if account.is_linked() {
         "Forget home"

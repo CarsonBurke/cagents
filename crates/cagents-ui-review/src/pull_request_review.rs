@@ -4499,7 +4499,6 @@ impl State {
                     .width(Length::Fill),
             )
             .id(self.file_scroll_id.clone())
-            .class(cosmic::style::iced::Scrollable::Minimal)
             .width(Length::Fill)
             .height(Length::Fill),
             (self.pages.offset, self.pages.height),
@@ -5184,7 +5183,6 @@ impl State {
                         .width(Length::Fill),
                 )
                 .id(self.browser_scroll_id.clone())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill),
                 design::base,

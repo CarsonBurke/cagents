@@ -41,6 +41,7 @@ mod read_only;
 pub mod readable;
 mod request_answer;
 mod request_summary;
+pub mod run_again;
 pub mod running_commands;
 pub mod schedule;
 pub mod sent;
@@ -3583,6 +3584,22 @@ impl DeliveryKind {
     }
 }
 
+/// The summary of the notice that marks where a provider put a summary in the
+/// place of all that the conversation held before.
+pub const COMPACTED_NOTICE: &str = "Context compacted";
+
+/// Whether `content` is the marker of [`COMPACTED_NOTICE`].
+pub fn is_compacted_notice(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Delivery {
+            kind: DeliveryKind::Notice,
+            summary,
+            ..
+        } if summary.trim() == COMPACTED_NOTICE
+    )
+}
+
 /// The summary of the notice that marks where the person stopped a turn.
 /// It says who stopped it, so it neither repeats the stopped step's own
 /// "Stopped" just above it nor reads as the agent giving up.
@@ -4006,7 +4023,9 @@ fn internal_notice(text: &str) -> Option<(&str, &str)> {
 fn prompt_end(text: &str) -> Option<usize> {
     let opening = text.trim_start();
     let line = opening.find('\n').unwrap_or(opening.len());
-    let (length, _) = leading_prompt(opening, line)?;
+    let length = leading_prompt(opening, line)
+        .map(|(length, _)| length)
+        .or_else(|| run_again::opening(opening))?;
     Some(text.len() - opening.len() + length)
 }
 
