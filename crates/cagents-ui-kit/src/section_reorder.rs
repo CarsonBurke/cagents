@@ -106,6 +106,36 @@ where
     marked(content.into(), Mark::Grip(key))
 }
 
+/// The [`grip`] at `point` beneath `content`, for a list that runs its own
+/// drag.
+pub(crate) fn grip_at<K: Copy + Send + 'static, Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+    point: Point,
+) -> Option<K> {
+    let mut find = Find::new(Some(point));
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut find);
+    find.under
+}
+
+/// The [`grip`] beneath `content` that has the keyboard.
+pub(crate) fn focused_grip<K: Copy + Send + 'static, Message>(
+    content: &mut Element<'_, Message>,
+    tree: &mut Tree,
+    layout: Layout<'_>,
+    renderer: &Renderer,
+) -> Option<K> {
+    let mut find = Find::new(None);
+    content
+        .as_widget_mut()
+        .operate(tree, layout, renderer, &mut find);
+    find.focused_grip()
+}
+
 fn marked<'a, K, Message: 'a>(content: Element<'a, Message>, mark: Mark<K>) -> Element<'a, Message>
 where
     K: Copy + PartialEq + Send + 'static,

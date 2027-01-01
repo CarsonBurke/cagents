@@ -114,10 +114,32 @@ impl Cagents {
             dialog.put_back(unsent.clone());
         }
         self.dialogs.pull_request_generation = self.dialogs.pull_request_generation.wrapping_add(1);
+        let generation = self.dialogs.pull_request_generation;
+        self.dialogs.pull_request_refs = None;
+        self.dialogs.pull_request_branch_field = None;
+        let repository = dialog.worktree.clone().or_else(|| {
+            self.sidebar_model
+                .project(dialog.project_id)
+                .map(|project| project.repository.clone())
+        });
         self.dialogs.pull_request = Some(dialog);
         let focus =
             iced::widget::operation::focus(pull_request_dialog_focus_id()).map(cosmic::Action::App);
-        Task::batch([focus, self.read_pull_request_branch()])
+        let load_refs = repository.map_or_else(Task::none, |repository| {
+            cosmic::task::future(async move {
+                let refs = tokio::task::spawn_blocking(move || {
+                    let cancel = CancellationToken::default();
+                    cagents_ui_kit::worktree_creation::load_branches(&repository, &cancel)
+                        .ok()
+                        .map(Box::new)
+                })
+                .await
+                .ok()
+                .flatten();
+                Message::PullRequestBranchRefsLoaded { generation, refs }
+            })
+        });
+        Task::batch([focus, self.read_pull_request_branch(), load_refs])
     }
 
     /// The person changed the open dialog: a Create waiting for the last
@@ -188,6 +210,8 @@ impl Cagents {
                 .retain(|unsent| !dialog.is_as_sent(unsent));
             if !self.pull_request_dictating() && open.is_some_and(|open| dialog.is_as_sent(&open)) {
                 self.dialogs.pull_request = None;
+                self.dialogs.pull_request_refs = None;
+                self.dialogs.pull_request_branch_field = None;
                 self.pull_request_dictation_forget();
                 if !self.pull_request_restore_covered() {
                     closed = self.focus_after_dialog();

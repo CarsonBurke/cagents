@@ -3492,6 +3492,13 @@ pub const GRAPHICAL_SESSION_VARIABLES: &[&str] = &[
     "HYPRLAND_INSTANCE_SIGNATURE",
 ];
 
+/// Login-scoped runtime session variables that belong to the current desktop or
+/// login session rather than a conversation's saved account or configuration.
+pub fn is_session_runtime_variable(name: &str) -> bool {
+    GRAPHICAL_SESSION_VARIABLES.contains(&name)
+        || matches!(name, "DBUS_SESSION_BUS_ADDRESS" | "SSH_AGENT_PID")
+}
+
 /// Set by the systemd user unit `cagents daemon boot enable` installs, on the
 /// `cagents daemon start` it runs, and passed on to the daemon that starts.
 ///

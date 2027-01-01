@@ -944,21 +944,15 @@ pub enum Confirmation {
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
     CloseActiveTerminal,
-    /// Deleting a channel, which closes its conversations and terminals.
-    DeleteChannel,
     /// Removing a project from cagents; its files stay.
     RemoveProject,
-    /// Deleting several channels, or removing several projects, at once.
-    DeleteSidebarSelection,
 }
 
 impl Confirmation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 3] = [
         Self::StopWorkingChat,
         Self::CloseActiveTerminal,
-        Self::DeleteChannel,
         Self::RemoveProject,
-        Self::DeleteSidebarSelection,
     ];
 
     /// The question's stable name: its key under `[confirmations]`, and in
@@ -969,9 +963,7 @@ impl Confirmation {
         match self {
             Self::StopWorkingChat => "stop_working_chat",
             Self::CloseActiveTerminal => "close_active_terminal",
-            Self::DeleteChannel => "delete_channel",
             Self::RemoveProject => "remove_project",
-            Self::DeleteSidebarSelection => "delete_sidebar_selection",
         }
     }
 }

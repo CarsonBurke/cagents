@@ -488,6 +488,11 @@ const UNTOLD_PAYER: &str = "cagents can't tell who pays for that, so it starts w
 
 /// A [`Problem`] in the room of an account's figures.
 pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
+    let tone: fn(&cosmic::Theme) -> iced::Color = match problem.icon {
+        Icon::Warning => design::warning_color,
+        Icon::Error => design::destructive_color,
+        _ => design::muted_color,
+    };
     let glyph: Element<'a, Message> = if problem.busy {
         crate::ui_controls::activity_spinner(
             f32::from(design::COMPACT_ICON_SIZE + 2),
@@ -496,9 +501,9 @@ pub(super) fn problem_cell<'a>(problem: Problem) -> Element<'a, Message> {
     } else {
         widget::icon(problem.icon.handle())
             .size(design::COMPACT_ICON_SIZE + 2)
-            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(move |theme| {
                 iced::widget::svg::Style {
-                    color: Some(design::muted_color(theme)),
+                    color: Some(tone(theme)),
                 }
             })))
             .into()
@@ -1720,7 +1725,7 @@ pub(super) fn in_use_warning<'a>(cards: usize, linked: bool) -> Element<'a, Mess
         count => design::caption(if linked {
             format!(
                 "{count} open {} this home. It can't be removed while in use.",
-                if count == 1 { "card uses" } else { "cards use" }
+                if count == 1 { "pane uses" } else { "panes use" }
             )
         } else {
             let (panes, them) = if count == 1 {
@@ -2059,7 +2064,7 @@ pub(super) fn menu<'a>(
         }
         manage.push(
             crate::ui_controls::popover_item(
-                Icon::Changes,
+                Icon::Edit,
                 "Rename",
                 "",
                 action(Action::Rename(id.clone())),
@@ -2143,7 +2148,7 @@ pub(super) fn menu<'a>(
             }
             leave.push(
                 crate::ui_controls::popover_item(
-                    Icon::Minus,
+                    Icon::Delete,
                     if account.account.can_forget() {
                         forget_label(&account.account).to_owned()
                     } else {
@@ -2240,20 +2245,37 @@ const LOGIN_CODE_ACTIONS_WIDTH: f32 = 192.0;
 /// page `by_browser` can go on with a code, on whichever computer has one.
 pub(super) fn login_row<'a>(login: &'a Login, by_browser: bool) -> Element<'a, Message> {
     let phase = login_caption(login);
-    let glyph: Element<'a, Message> = if matches!(
-        login.phase,
-        LoginPhase::Unfinished
-            | LoginPhase::Unconfirmed
-            | LoginPhase::SaveFailed
-            | LoginPhase::CallbackBlocked
-            | LoginPhase::CodeStarted
-            | LoginPhase::DiscardFailed
-    ) {
-        widget::icon(Icon::Warning.handle())
+    let glyph: Element<'a, Message> = match login.phase {
+        LoginPhase::CodeStarted => widget::icon(Icon::Terminal.handle())
             .size(design::ROW_ICON_SIZE)
-            .into()
-    } else {
-        crate::ui_controls::activity_spinner(f32::from(design::ROW_ICON_SIZE), design::accent_color)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                iced::widget::svg::Style {
+                    color: Some(design::muted_icon_color(theme)),
+                }
+            })))
+            .into(),
+        LoginPhase::SaveFailed | LoginPhase::DiscardFailed => widget::icon(Icon::Error.handle())
+            .size(design::ROW_ICON_SIZE)
+            .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                iced::widget::svg::Style {
+                    color: Some(design::destructive_color(theme)),
+                }
+            })))
+            .into(),
+        LoginPhase::Unfinished | LoginPhase::Unconfirmed | LoginPhase::CallbackBlocked => {
+            widget::icon(Icon::Warning.handle())
+                .size(design::ROW_ICON_SIZE)
+                .class(cosmic::theme::Svg::Custom(std::rc::Rc::new(|theme| {
+                    iced::widget::svg::Style {
+                        color: Some(design::warning_color(theme)),
+                    }
+                })))
+                .into()
+        }
+        _ => crate::ui_controls::activity_spinner(
+            f32::from(design::ROW_ICON_SIZE),
+            design::accent_color,
+        ),
     };
     // The sign-in goes on, or stops, with the keyboard in its terminal or a
     // menu. One that couldn't be discarded has a notice, which says so.

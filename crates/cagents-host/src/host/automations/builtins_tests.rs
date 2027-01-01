@@ -315,7 +315,7 @@ fn the_reviewer_moves_to_an_open_project_when_its_own_closes() {
         .unwrap();
     let moves = service::move_stranded(&host).unwrap();
     assert!(moves.failed.is_empty());
-    // The Merged worktree check, watching every project too, moves with it.
+    // The PR merger, taking the queue for every project too, moves with it.
     let moved = moves.moved;
     assert_eq!(moved.len(), 2);
     let moved = moved
@@ -812,4 +812,184 @@ fn a_reviewer_conversation_an_update_handed_over_is_recorded_as_closed_on_purpos
     let mut later = serving.clone();
     later.host_incarnation = "later".into();
     assert!(!lineage.proves_retired(&source, &later));
+}
+
+/// The built-in `key` of `host`, if it has one that isn't removed.
+fn built_in(host: &SharedHost, key: &str) -> Option<crate::automations::Automation> {
+    let registry = agent_execution::registry(host).unwrap();
+    let registry = registry.lock().unwrap();
+    let id = registry.builtin_automation(key).unwrap()?;
+    Some(registry.automation(id).unwrap())
+}
+
+/// Adds the Merged worktree check to `host` as a release that offered it did,
+/// changed by `change`.
+fn add_check(
+    host: &SharedHost,
+    change: impl FnOnce(&mut crate::automations::Definition),
+) -> crate::automations::Automation {
+    let registry = agent_execution::registry(host).unwrap();
+    let project = registry.lock().unwrap().projects().unwrap().remove(0);
+    let target = service::project_target(project.repository);
+    let mut check = builtin::default(builtin::MERGED_WORKTREES, target).unwrap();
+    change(&mut check);
+    let (check, identity) = service::prepare_builtin(host, check, None).unwrap();
+    registry
+        .lock()
+        .unwrap()
+        .add_builtin(uuid::Uuid::new_v4(), check, identity, Default::default(), 1)
+        .unwrap()
+}
+
+#[test]
+fn a_new_install_has_the_pr_merger_off_and_no_merged_worktree_check() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::a_new_install_has_the_pr_merger_off_and_no_merged_worktree_check",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
+    let merger = built_in(&host, builtin::PR_MERGER).unwrap();
+    assert!(!merger.enabled);
+    assert!(builtin::untouched(&merger.definition));
+    let registry = agent_execution::registry(&host).unwrap();
+    // A release that has the check adds it only where it never was.
+    assert!(
+        registry
+            .lock()
+            .unwrap()
+            .builtin_added(builtin::MERGED_WORKTREES)
+            .unwrap()
+    );
+
+    // Once on, it takes the queue.
+    let on = registry
+        .lock()
+        .unwrap()
+        .set_event_automation_enabled(merger.id, merger.revision, true, true, 2)
+        .unwrap();
+    assert!(on.enabled);
+    let stewards = registry.lock().unwrap().stewards().unwrap();
+    assert_eq!(stewards.len(), 1);
+    assert_eq!(stewards[0].id, merger.id);
+    assert!(stewards[0].has_room);
+
+    // One removed stays removed.
+    service::remove(&host, merger.id, on.revision).unwrap();
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::PR_MERGER), None);
+}
+
+#[test]
+fn an_unused_merged_worktree_check_is_removed_once() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::an_unused_merged_worktree_check_is_removed_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, _) = fixture();
+    let check = add_check(&host, |_| {});
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
+    let registry = agent_execution::registry(&host).unwrap();
+    assert!(registry.lock().unwrap().automation(check.id).is_err());
+
+    // One the person adds after that, as a window from before still can, stays.
+    let mut definition = check.definition;
+    definition.settle_triggers(None);
+    let again = service::create(&host, definition).unwrap();
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), Some(again));
+}
+
+#[test]
+fn a_merged_worktree_check_someone_made_their_own_stays() {
+    use crate::host::agent_execution::tests::{fixture, isolated};
+    if isolated(
+        "host::automations::builtins::tests::a_merged_worktree_check_someone_made_their_own_stays",
+    )
+    .is_some()
+    {
+        return;
+    }
+    let (host, _, path) = fixture();
+    let database = Connection::open(crate::secure_file::sqlite_path(&path)).unwrap();
+    let stays = || {
+        let before = built_in(&host, builtin::MERGED_WORKTREES).unwrap();
+        // Also at a later start.
+        for _ in 0..2 {
+            assert!(seed_from(&host, None));
+            let after = built_in(&host, builtin::MERGED_WORKTREES);
+            assert_eq!(after.as_ref(), Some(&before));
+        }
+        before
+    };
+    let turned = |check: &crate::automations::Automation, on: bool| {
+        let registry = agent_execution::registry(&host).unwrap();
+        let mut registry = registry.lock().unwrap();
+        registry
+            .set_event_automation_enabled(check.id, check.revision, on, on, 2)
+            .unwrap()
+    };
+    // Makes `host` one that was not updated yet again.
+    let start_over = |check: crate::automations::Automation| {
+        service::remove(&host, check.id, check.revision).unwrap();
+        let forgotten = database
+            .execute(
+                "DELETE FROM automation_builtins_added WHERE key = ?1",
+                [builtin::retirement(builtin::MERGED_WORKTREES)],
+            )
+            .unwrap();
+        assert_eq!(forgotten, 1);
+    };
+
+    add_check(&host, |check| check.prompt.push_str(" Be brief."));
+    start_over(stays());
+
+    add_check(&host, |check| check.bot.pinned = true);
+    start_over(stays());
+
+    turned(&add_check(&host, |_| {}), true);
+    let check = stays();
+    assert!(check.enabled);
+    // Turned off after the update, it stays too.
+    turned(&check, false);
+    start_over(stays());
+
+    // Off and as it came, but it told of a merge once. That run may be gone
+    // from its history by now.
+    let check = add_check(&host, |_| {});
+    database
+        .execute(
+            "INSERT INTO automation_merge_starts(automation, occurrence) VALUES (?1, 'app#7')",
+            [check.id.to_string()],
+        )
+        .unwrap();
+    start_over(stays());
+
+    // On until cagents turned it off, as when its project closed.
+    let on = turned(&add_check(&host, |_| {}), true);
+    database
+        .execute(
+            "UPDATE automations SET enabled = 0, next_due_ms = NULL,
+                 record = json_set(record, '$.enabled', json('false'), '$.next', NULL)
+             WHERE id = ?1",
+            [on.id.to_string()],
+        )
+        .unwrap();
+    start_over(stays());
+
+    // The person tried it without a merge, and turned it off again.
+    let on = turned(&add_check(&host, |_| {}), true);
+    turned(&on, false);
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
 }
