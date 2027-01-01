@@ -503,9 +503,9 @@ impl Cagents {
     pub(in crate::app::chat_ui) fn go_again(
         &mut self,
         target: Target,
-        meanwhile: Option<IdleResumeAction>,
+        mut meanwhile: Option<IdleResumeAction>,
     ) -> Task<Message> {
-        let sorted = self.sort_out_put_off(target);
+        let sorted = self.sort_out_put_off(target, &mut meanwhile);
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return sorted;
         };
@@ -537,8 +537,14 @@ impl Cagents {
     }
 
     /// Lets go of what doesn't go again. Where that is a message that is
-    /// [`Verdict::Lost`], none written after it goes by itself.
-    fn sort_out_put_off(&mut self, target: Target) -> Task<Message> {
+    /// [`Verdict::Lost`], none written after it goes by itself. Nor does any
+    /// behind one that is [`Verdict::Unfit`], what waits in `meanwhile` for
+    /// the chat's return included.
+    fn sort_out_put_off(
+        &mut self,
+        target: Target,
+        meanwhile: &mut Option<IdleResumeAction>,
+    ) -> Task<Message> {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return Task::none();
         };
@@ -594,8 +600,16 @@ impl Cagents {
             self.persist();
         }
         if unfit && let Some(runtime) = self.chat_runtime_mut(target) {
-            // What was written since was to be answered with edits allowed.
-            let unsent = runtime.take_back_waiting();
+            // What was written since was to be answered with edits allowed,
+            // also where it waited for the chat to come back.
+            let mut unsent = runtime.take_back_waiting();
+            let held = runtime.followups.len();
+            runtime.take_back_lined_up(Vec::new());
+            unsent |= runtime.followups.len() < held;
+            unsent |= meanwhile
+                .take_if(|pending| matches!(pending, IdleResumeAction::Submit { .. }))
+                .is_some();
+            runtime.prepare_local_prompt();
             runtime.note_attempt(if unsent {
                 format!("{EDITS_NO_LONGER_FIT} Your message wasn't sent.")
             } else {

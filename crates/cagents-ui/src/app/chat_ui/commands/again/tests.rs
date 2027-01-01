@@ -202,7 +202,10 @@ impl Chat {
     /// `change`.
     fn is_back(&mut self, change: impl FnOnce(&mut Snapshot)) {
         self.turn = self.turn.next();
-        make_attempt(&mut self.app, self.card);
+        // A message sent meanwhile has asked for it already.
+        if attempt(&self.app, self.card).is_none() {
+            make_attempt(&mut self.app, self.card);
+        }
         self.connects(change);
     }
 
@@ -835,20 +838,28 @@ fn allow_edits_goes_again_only_where_it_still_fits() {
         // The other window allowed them too.
         (EDITING_MODE, false, false),
     ] {
-        for (fate, written) in CAUGHT
-            .into_iter()
-            .flat_map(|fate| [(fate, false), (fate, true)])
-        {
-            let case = format!("{mode}, {fate:?}, written: {written}");
+        for (fate, written, away) in CAUGHT.into_iter().flat_map(|fate| {
+            [
+                (fate, false, false),
+                (fate, true, false),
+                // Sent while the chat was away.
+                (fate, true, true),
+            ]
+        }) {
+            let case = format!("{mode}, {fate:?}, written: {written}, away: {away}");
             let mut chat = Chat::open();
             chat.publish(|snapshot| snapshot.permission_mode = Some("readOnly".into()));
             chat.give(edits.clone());
             let runtime = chat_runtime_mut(&mut chat.app, chat.card);
             runtime.commands.pressed_as_edits(runtime.next_command);
-            if written {
+            if written && !away {
                 chat.say("Fix it");
             }
             chat.service_goes(fate, true);
+            if away {
+                chat.say("Fix it");
+                assert!(chat.runtime().holds_until_connected(), "{case}");
+            }
             chat.is_back(|snapshot| snapshot.permission_mode = Some(mode.into()));
 
             assert_eq!(chat.goes(&edits), goes, "{case}: {:?}", chat.going());
@@ -860,6 +871,7 @@ fn allow_edits_goes_again_only_where_it_still_fits() {
                 continue;
             }
             assert!(runtime.commands.is_idle(), "{case}");
+            assert!(runtime.followups.is_empty(), "{case}");
             assert_eq!(runtime.chosen_permission_mode(), Some(mode), "{case}");
             let (left, note) = if written {
                 (
