@@ -25,7 +25,7 @@ project=$fixture/home/project
 key=66666666-7777-4888-8999-aaaaaaaaaaaa
 managed=$fixture/data/cagents-development/accounts/codex/$key
 require_fixture_home CODEX_HOME "$managed"
-name=second.account.with.a.long.address@work.invalid
+name=second.account@work.invalid
 
 notes=${CAGENTS_EVIDENCE_NOTES:-$CAGENTS_EVIDENCE_TASK/scene-${SIDE:-side}-account-remove}
 require_fixture_home CAGENTS_EVIDENCE_NOTES "$notes"
