@@ -202,7 +202,17 @@ fn every_operation_keeps_the_shape_it_was_recorded_with() {
         let recorded: Shapes = serde_json::from_str(&recorded)
             .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
         // Compares shapes; what a type is called here never reaches the wire.
-        let changed = decoding_lifecycle_differences(&recorded, &traced, &[], &[], &[]);
+        // Appended `Provider` variants in `WITHHELD_VARIANTS` are withheld by
+        // `NamedEnvelope::new` for peers whose protocol predates them, so
+        // operations recorded before a new provider keep their exact wire shape
+        // for older peers while carrying the new provider for current peers.
+        let withheld_providers: Vec<(&'static str, &'static str)> = WITHHELD_VARIANTS
+            .iter()
+            .filter(|(container, _, _)| *container == "cagents::agent::Provider")
+            .map(|(container, variant, _)| (*container, *variant))
+            .collect();
+        let changed =
+            decoding_lifecycle_differences(&recorded, &traced, &withheld_providers, &[], &[]);
         if changed.is_empty() {
             continue;
         }

@@ -223,6 +223,7 @@ pub(super) fn provider_id(provider: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Antigravity => "antigravity",
         Provider::Muse => "muse",
+        Provider::OpenCode => "opencode",
     }
 }
 

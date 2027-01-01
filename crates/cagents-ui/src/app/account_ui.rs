@@ -3275,7 +3275,11 @@ fn unread_usage(account: &AccountState, now: Millis) -> String {
 fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
     let key = match provider {
         Provider::Claude => account::claude::stable_window_key(&window.key),
-        Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => &window.key,
+        Provider::Codex
+        | Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode => &window.key,
     };
     format!("window:{key}")
 }

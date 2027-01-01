@@ -166,6 +166,7 @@ pub(in crate::host) fn apply_recorded_model_settings(
         Provider::Omp => matches!(flag, "--model" | "--thinking"),
         provider if provider.is_acp() => {
             flag == "--model"
+                || (provider == Provider::OpenCode && flag == "-m")
                 || flag == canonical_effort
                 || matches!(flag, "--reasoning-effort" | "--effort" | "--thinking")
         }

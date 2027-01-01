@@ -652,7 +652,8 @@ pub const WORKSPACE_SEQUENCE_PROTOCOL: u16 = 279;
 /// Version 334 distinguishes a chat whose owner cannot be checked until
 /// the next boot from one whose process may end in this boot.
 /// Version 335 tells which work still has additional access in a Codex chat.
-pub const PROTOCOL_VERSION: u16 = 335;
+/// Version 336 appends `Provider::OpenCode`; see `OPENCODE`.
+pub const PROTOCOL_VERSION: u16 = 336;
 /// The first protocol of the range served in full, apart from withdrawn
 /// numbers (see [`speaks_protocol`]).
 ///
@@ -751,7 +752,7 @@ pub use peer_encoding::{
     CHECK_READS, CHOICES_ONLY, COMPACTION_STATUS, CONVERSATION_ISSUES,
     CONVERSATION_PULL_REQUEST_FILES, CONVERSATION_TAKING, DRAFT_MODEL_IN_LAUNCH, ENDED_TOOL_STATUS,
     FILE_OPENS, GRANTED_ACCESS, HISTORY_EXTENTS, IMAGE_REFUSAL, IMAGE_STEERS, INTERNAL_CHANNELS,
-    KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NEXT_PERMISSION_MODE, NOT_RESUMED_NOTICES,
+    KEPT_SCHEDULES, MERGED_WORKTREE_NOTICES, NEXT_PERMISSION_MODE, NOT_RESUMED_NOTICES, OPENCODE,
     OWNED_SCHEDULES, PATCH_LINE_ORIGIN, PATCH_TOO_LARGE, PLAN_AND_RESET_READINGS, PLAN_REQUESTS,
     PLAN_TURN, PLAN_WAITS, PROJECT_ORDER, PROVIDER_PARKING, PULL_REQUEST_READS, QUEUE_HOLDS,
     QUEUE_WITH_AGENT, READER_STEERS, READER_STOP_ATTRIBUTION, REQUEST_SUBJECTS, RESUMED_PANE_MOVES,
@@ -772,6 +773,7 @@ pub use peer_encoding::{
     before_work_descriptions, before_worktree_head_comparison, decoding_before, decoding_from,
     encoding_before, encoding_for,
 };
+pub(crate) use peer_encoding::{encoding_layout, peer_before, with_peer_protocol};
 
 fn terminal_minimum_contrast_wire<'de, D: serde::Deserializer<'de>>(
     deserializer: D,

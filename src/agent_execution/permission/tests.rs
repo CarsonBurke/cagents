@@ -25,7 +25,11 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
                         matches!(
                             (level, provider),
                             (PortablePermission::ReadOnly, Provider::Omp)
-                                | (PortablePermission::Edit, Provider::Muse)
+                                | (
+                                    PortablePermission::Edit,
+                                    Provider::Muse | Provider::OpenCode
+                                )
+                                | (PortablePermission::Full, Provider::OpenCode)
                         ),
                         "unexpected refusal for {provider:?} {name}: {message}"
                     );
@@ -176,6 +180,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         Provider::Codex,
         Provider::Antigravity,
         Provider::Muse,
+        Provider::OpenCode,
     ];
     let mut ceilings = vec![Ceiling::unknown()];
     for provider in providers {

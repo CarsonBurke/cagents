@@ -101,6 +101,9 @@ pub async fn list(
             command.env("MUSE_NO_AUTO_UPDATE", "1");
             data = muse_data(&command);
         }
+        if provider == Provider::OpenCode {
+            command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
+        }
         command.args(arguments);
         let mut session = Session::spawn(command).await.map_err(Asked::Failed)?;
         let listed = ask(&mut session).await;
