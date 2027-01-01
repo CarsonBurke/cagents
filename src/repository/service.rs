@@ -1235,7 +1235,11 @@ impl<E: ProcessExecutor> RepositoryService<E> {
                 cancellation,
             )
         };
-        let files = if options.untracked_files && !status.untracked_overflow {
+        // Changes shows only so many untracked files, but the list of files
+        // holds every one Git could list.
+        let unlistable = status.untracked_overflow
+            && (status.untracked_omitted || status.untracked_overflow_at_least);
+        let files = if options.untracked_files && !unlistable {
             match self.run_checked(&self.working_files_command(worktree), cancellation) {
                 Err(failure) if failure.kind == ProcessFailureKind::OutputLimit => tracked_files(),
                 read => read,
