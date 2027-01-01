@@ -2419,7 +2419,7 @@ impl Cagents {
             .unwrap_or(own)
     }
 
-    fn resume_pane_user_title(&self, card: CardId) -> Option<String> {
+    pub(super) fn resume_pane_user_title(&self, card: CardId) -> Option<String> {
         self.chrome_ui.user_titles.get(&card).cloned().or_else(|| {
             self.workspace_model
                 .views
@@ -3767,7 +3767,7 @@ impl Cagents {
     /// Whether what the closed chat `entry` kept has to be settled before it
     /// opens: an agent not known to have stopped may still send what waited,
     /// and a stopped one's queue may have gone back in another window.
-    fn unsent_unsettled(&self, entry: &SavedConversation) -> bool {
+    pub(super) fn unsent_unsettled(&self, entry: &SavedConversation) -> bool {
         self.recoverable_queued_draft(entry).is_some() || self.has_background_close(&entry.session)
     }
 

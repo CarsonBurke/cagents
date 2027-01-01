@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 mod checkout;
 pub(in crate::app) use checkout::NewPanePlace;
 pub(in crate::app) mod missing_checkout;
+mod undo;
 
 /// Closes the live sessions behind `sessions` on the daemon at `endpoint`, the
 /// device they run on, by the identities the
@@ -937,6 +938,9 @@ pub struct State {
     closing: HashMap<ChannelId, ChannelCloseAttempt>,
     /// Deletions that failed, with why, until retried or declined.
     failed: HashMap<ChannelId, String>,
+    /// What Undo would bring back of each channel being deleted here, and then
+    /// of each whose notice offers it.
+    undo: HashMap<ChannelId, undo::DeletedChannel>,
     /// Registry-removed channels still waiting for a local editor or move.
     deferred_project_deletions: HashSet<ChannelId>,
     /// Channels this window has deleted.
@@ -954,7 +958,8 @@ pub struct State {
     pub(super) deleted_cards: HashSet<CardId>,
     /// Channels this window closed the last card of, as they were then, so a
     /// card reopened from one can bring it back after it retires. Explicit
-    /// deletion forgets the channel; only automatic retirement is undone.
+    /// deletion forgets the channel, which only Undo then brings back; see
+    /// [`undo`].
     emptied: Vec<EmptiedChannel>,
     /// The channel each retired one was revived as. A retired identity is
     /// never reused, so a revival is a new channel, and every other card
@@ -1792,7 +1797,7 @@ impl Cagents {
                 if !self.channel_ui.failed.contains_key(&id) {
                     return Task::none();
                 }
-                self.delete_channel(id)
+                self.delete_channel_with_undo(id)
             }
             Action::DismissFailed(id) => {
                 if !self.channel_ui.was_deleted(id) && self.channel_ui.failed.remove(&id).is_some()
@@ -2045,8 +2050,8 @@ impl Cagents {
                 ClosedCardHome::Channel(id)
             });
         }
-        // A channel gone any other way, deleted by the user in any window,
-        // is gone for good, and its cards reopen in their worktree.
+        // A channel gone any other way, deleted by the user in any window, is
+        // gone unless they undo that, and its cards reopen in their worktree.
         Some(
             if self
                 .channel_ui
@@ -2419,18 +2424,10 @@ impl Cagents {
         let emptied = self.channel_ui.emptied[index].clone();
         // A worktree removed since the channel emptied can no longer hold it,
         // so the channel comes back in the main checkout instead.
-        let checkout = emptied.checkout.clone().filter(|checkout| {
-            self.sidebar_model
-                .project(emptied.project_id)
-                .and_then(|project| {
-                    super::worktree_ui::listed_worktree(
-                        project,
-                        &self.known_worktree_roots,
-                        checkout,
-                    )
-                })
-                .is_some()
-        });
+        let checkout = emptied
+            .checkout
+            .clone()
+            .filter(|checkout| self.checkout_is_listed(emptied.project_id, checkout));
         let revived = self.create_channel(
             emptied.project_id,
             emptied.title.clone(),
@@ -2441,6 +2438,13 @@ impl Cagents {
         self.channel_ui.revived.insert(id, revived);
         self.remember_channel_name(revived, emptied.title, emptied.title_source);
         Some(revived)
+    }
+
+    fn checkout_is_listed(&self, project: ProjectId, checkout: &Path) -> bool {
+        self.sidebar_model.project(project).is_some_and(|project| {
+            super::worktree_ui::listed_worktree(project, &self.known_worktree_roots, checkout)
+                .is_some()
+        })
     }
 
     /// A manual name survives its conversation leaving, so only an automatic
@@ -3035,7 +3039,7 @@ impl Cagents {
         };
         let consent = self.channel_deletion_consent(channel);
         if consent.conversations == 0 && consent.unsaved.is_empty() && !always_confirm {
-            return self.delete_channel(id);
+            return self.delete_channel_with_undo(id);
         }
         self.open_channel_deletion_dialog(id, consent, false)
     }
@@ -3165,7 +3169,7 @@ impl Cagents {
             return self.open_channel_deletion_dialog(id, current, true);
         }
         if current.unsaved.is_empty() {
-            return self.delete_channel(id);
+            return self.delete_channel_with_undo(id);
         }
         // Each unsaved editor is offered Save first, as closing it alone
         // would; the deletion continues once every one is resolved.
@@ -3902,6 +3906,7 @@ impl Cagents {
     /// Ends the deletion of channel `id`, which stays, and tells of the panes
     /// that are now only in this window. Whether the person asked for it here.
     fn give_up_channel_deletion(&mut self, id: ChannelId) -> bool {
+        self.channel_ui.undo.remove(&id);
         let Some(deletion) = self.channel_ui.deleting.remove(&id) else {
             return false;
         };
@@ -4331,6 +4336,7 @@ impl Cagents {
             }
         }
         self.report_kept_chat_work(&kept);
+        self.offer_channel_undo(id, removal);
         if retained_scope.is_some() {
             self.status = Some(TransientNotice::warning(
                 Raised::Background,
@@ -4511,11 +4517,13 @@ impl Cagents {
         let dialog = self.channel_ui.dialog.as_ref()?;
         let mut rows: Vec<Element<'_, Message>> = vec![
             design::title(format!("Delete \u{201c}{}\u{201d}?", dialog.title)).into(),
-            super::notice_body(closing_note(
-                1,
-                dialog.consent.chats(),
-                dialog.consent.terminals(),
-            )),
+            super::notice_body(
+                if dialog.consent.chats() > 0 && self.deletion_can_be_undone(dialog.channel) {
+                    undoable_closing_note(dialog.consent.chats())
+                } else {
+                    closing_note(1, dialog.consent.chats(), dialog.consent.terminals())
+                },
+            ),
         ];
         let working = dialog.consent.working_agents(&self.sidebar_state);
         rows.extend(self.stopped_cards(&working).map(super::notice_warning));
@@ -5197,6 +5205,20 @@ pub(super) fn closing_note(channels: usize, chats: usize, terminals: usize) -> S
             some(terminals, "terminal")
         ),
     }
+}
+
+/// [`closing_note`] for one channel whose deletion can be undone, which then
+/// holds `chats` chats and no terminal.
+fn undoable_closing_note(chats: usize) -> String {
+    let (closed, again) = if chats == 1 {
+        ("a chat".to_owned(), "chat")
+    } else {
+        (format!("{chats} chats"), "chats")
+    };
+    format!(
+        "This stops and closes {closed}. Undo brings the channel back for a few seconds afterwards. \
+         You can also open the {again} again {REOPENING_CHATS}."
+    )
 }
 
 /// What the delete confirmation says about unsaved editors, naming each.

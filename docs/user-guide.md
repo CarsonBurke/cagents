@@ -189,9 +189,14 @@ What the project forbids still holds where the agent has a way to be told, and c
   you are doing, with the picture on the clipboard already in it. **Enter**
   starts the chat in the sidebar and puts you back where you were; **Escape**
   closes it and keeps what you wrote.
-- Deleting a channel in the app stops and closes its chats and terminals. You can
-  open the chats again from **Resume chat**, but the channel and its terminals
-  can't be brought back. `cagents channel close` does the same, but leaves
+- Deleting a channel in the app stops and closes its chats and terminals. For a
+  few seconds afterwards, **Undo** in the status bar brings the channel back with
+  its name, panes and chats. It isn't offered when that would leave something
+  out: when a chat was at work, when the channel held a terminal, a browser page
+  or a bot's or another agent's work, or when you deleted several at once. Then,
+  and later, you can open the chats again from **Resume chat**, but the channel
+  and its terminals can't be brought back.
+  `cagents channel close` does the same, without an **Undo**, and leaves
   an automation's unfinished run going. When a chat isn't idle, or a terminal is
   open there, it names them and does nothing until you add `--yes`. If something
   can't be stopped, it keeps the channel. `cagents project close` does this for

@@ -513,7 +513,11 @@ impl Cagents {
     }
 
     /// Lists `card` among the panes Reopen closed pane brings back.
-    fn log_closed_pane(&mut self, card: CardState, destination: Option<WorkspaceDestination>) {
+    pub(super) fn log_closed_pane(
+        &mut self,
+        card: CardState,
+        destination: Option<WorkspaceDestination>,
+    ) {
         self.put_away.note_closed(card.id);
         if card.kind == CardKind::Settings {
             self.note_closed_page(card.id);
