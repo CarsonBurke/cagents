@@ -979,6 +979,13 @@ impl Cagents {
             );
             if stayed {
                 self.save_kept_page(card);
+                // A tab is named after its site, which couldn't change either.
+                if let Some(CardKind::Browser(session)) =
+                    self.card_state(card).map(|state| &state.kind)
+                {
+                    let site = session.site().to_owned();
+                    self.apply_reported_title(card, site);
+                }
                 sent = true;
             }
         }

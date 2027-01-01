@@ -10528,6 +10528,8 @@ fn a_page_that_went_somewhere_while_writes_were_held_takes_its_tab_along() {
             )
         });
         assert_eq!(sent, !another_went_on);
+        let named = &app.card_state(pane.id).unwrap().title;
+        assert_eq!(named == "example.com", !another_went_on, "{named}");
         // Either way the page itself stays.
         assert_eq!(app.browser_session(pane.id).unwrap().current_url, next);
     }
