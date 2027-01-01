@@ -198,7 +198,9 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
 
 /// A command as it runs, to read or to copy and look into. It can go on without
 /// a place to break, and nothing of it may run past the edge.
-pub(super) fn command_text<'a, Message: 'static>(command: Cow<'a, str>) -> Element<'a, Message> {
+pub(super) fn command_text<'a, Message: Clone + 'static>(
+    command: Cow<'a, str>,
+) -> Element<'a, Message> {
     widget::selectable_text(command)
         .size(crate::design::text_body())
         .font(cosmic::iced::Font::MONOSPACE)
