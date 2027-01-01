@@ -389,7 +389,7 @@ fn a_request_to_change_a_bot_shows_what_differs() {
     change.saved = off.definition.clone();
     let human = proposal_human(&off, "You", "Auto", &[], &view(false, 120));
     assert!(human.contains("Turns it off: yes"), "{human}");
-    assert!(human.contains("--revision 1  turns it off"), "{human}");
+    assert!(human.contains("--revision 2` turns it off"), "{human}");
     assert!(!human.contains("Turns it on"), "{human}");
     // What it may do is said even where that stays as it was.
     asked.changes.as_mut().unwrap().saved.agent = asked.definition.agent.clone();

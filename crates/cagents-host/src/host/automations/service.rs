@@ -2876,7 +2876,9 @@ mod tests {
         };
         let beyond: [&dyn Fn(&mut Definition); 3] = [
             &|bot| bot.agent.permission_mode = Some("bypassPermissions".into()),
-            &|bot| bot.add_trigger(command.clone()).unwrap(),
+            &|bot| {
+                bot.add_trigger(command.clone()).unwrap();
+            },
             &|bot| {
                 bot.when = When::PermissionPrompt {
                     scope: crate::automations::PromptScope::Project,

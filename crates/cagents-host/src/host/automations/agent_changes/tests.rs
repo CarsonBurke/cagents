@@ -69,7 +69,9 @@ fn an_agent_changes_a_bot_that_may_do_no_more_than_itself() {
         |bot| bot.agent.model = Some("haiku".into()),
         |bot| bot.agent.reasoning_effort = Some("low".into()),
         |bot| bot.session_mode = SessionMode::Reuse,
-        |bot| bot.add_trigger(When::External { label: None }).unwrap(),
+        |bot| {
+            bot.add_trigger(When::External { label: None }).unwrap();
+        },
     ];
     for mode in ["default", "acceptEdits", "auto", "bypassPermissions"] {
         for change in changes {
@@ -132,7 +134,9 @@ fn a_mode_that_cant_be_compared_is_the_persons_to_approve() {
 fn a_command_needs_an_agent_that_runs_them_without_asking() {
     let changes: [fn(&mut Definition); 3] = [
         |bot| bot.when = command(),
-        |bot| bot.add_trigger(command()).unwrap(),
+        |bot| {
+            bot.add_trigger(command()).unwrap();
+        },
         |bot| {
             bot.precheck = Some(Precheck {
                 command: "true".into(),
