@@ -273,13 +273,50 @@ pub(super) fn send_once(
     frame: &NamedEnvelope,
     proof: &HostSessionProof,
 ) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
-    use crate::agent_execution::mailbox::Handed;
-    use crate::host::agent_execution::mailbox;
-    let SendOnce {
+    let handed = leave_once(host, client_id, stream, payload::<SendOnce>(frame)?, false)?
+        .map_err(agent_acceptance_refusal)?;
+    reply::<SendOnce>(frame, proof, Recorded(handed), Vec::new())
+}
+
+/// [`send_once`], but where the message would wake a session at a cost worth
+/// asking its sender about, which it answers with instead.
+pub(super) fn send_asking(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{agent_execution::AcceptanceError, terminal_ipc::named::SendAskingReply};
+    let SendAsking(request) = payload::<SendAsking>(frame)?;
+    let answer = match leave_once(host, client_id, stream, request, true)? {
+        Ok(handed) => SendAskingReply::Handed(Box::new(Recorded(handed))),
+        Err(AcceptanceError::WakesCold { session, cost }) => {
+            SendAskingReply::Asks { session, cost }
+        }
+        Err(error) => return Err(agent_acceptance_refusal(error)),
+    };
+    reply::<SendAsking>(frame, proof, answer, Vec::new())
+}
+
+/// Leaves a message once. `asks` is whether its sender is asked first where
+/// it would wake a cold session.
+fn leave_once(
+    host: &SharedHost,
+    client_id: ClientId,
+    stream: &UnixStream,
+    SendOnce {
         mut authority,
         id,
         outgoing,
-    } = payload::<SendOnce>(frame)?;
+    }: SendOnce,
+    asks: bool,
+) -> Result<
+    Result<crate::agent_execution::mailbox::Handed, crate::agent_execution::AcceptanceError>,
+    ProtocolError,
+> {
+    use crate::agent_execution::mailbox::Handed;
+    use crate::host::agent_execution::mailbox;
     // Messages of cagents' own have IDs made from what they tell, which a
     // sender could otherwise take first to keep one from being left.
     if id.as_uuid().get_version_num() != 4 {
@@ -307,8 +344,8 @@ pub(super) fn send_once(
     )?;
     let back = mailbox::device_reply(host, &authority, &outgoing, Some(id))
         .map_err(agent_acceptance_refusal)?;
-    let handed = match back {
-        Some(reply) => Handed {
+    Ok(match back {
+        Some(reply) => Ok(Handed {
             delivery: own_admission::carry_to_device(
                 host,
                 &gate,
@@ -318,12 +355,10 @@ pub(super) fn send_once(
             )
             .map_err(WireFailure::reply)?,
             agent: None,
-        },
-        None => {
-            mailbox::hand_once(host, &authority, id, outgoing).map_err(agent_acceptance_refusal)?
-        }
-    };
-    reply::<SendOnce>(frame, proof, Recorded(handed), Vec::new())
+        }),
+        None if asks => mailbox::hand_asking(host, &authority, id, outgoing),
+        None => mailbox::hand_once(host, &authority, id, outgoing),
+    })
 }
 
 pub(super) fn lost(

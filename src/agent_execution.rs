@@ -237,6 +237,13 @@ pub enum AcceptanceError {
     /// Nothing was accepted; the same request succeeds once a slot frees.
     #[error("{0}")]
     LimitReached(concurrency::LimitReached),
+    /// Nothing was accepted: the sender asked to be told first of a message
+    /// that would wake `session` at this cost.
+    #[error("Waking session {session} makes it read its whole context again")]
+    WakesCold {
+        session: TerminalId,
+        cost: directory::WakeCost,
+    },
 }
 
 /// The refusal's own sentence, for a caller that reports only text.

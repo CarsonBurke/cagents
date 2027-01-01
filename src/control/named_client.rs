@@ -554,6 +554,32 @@ impl ControlClient {
         Ok(handed.map(|handed| handed.0))
     }
 
+    /// [`Self::send_once`] that leaves nothing, and says why, where the
+    /// message would wake a session at a cost worth asking about; see
+    /// [`crate::terminal_ipc::named::SendAsking`]. A daemon that predates it
+    /// asks nothing.
+    pub fn send_asking(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::terminal_ipc::named::SendAskingReply>, ControlError> {
+        use crate::terminal_ipc::named::{Recorded, SendAsking, SendAskingReply, SendOnce};
+        if !self.supports(SendAsking::CAPABILITY) {
+            let handed = self.send_once(authority, id, outgoing)?;
+            return Ok(handed.map(|handed| SendAskingReply::Handed(Box::new(Recorded(handed)))));
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            SendAsking(SendOnce {
+                authority,
+                id,
+                outgoing,
+            }),
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )
+    }
+
     /// Interrupts an agent the caller owns; see
     /// [`crate::terminal_ipc::named::InterruptAgent`]. `Ok(None)` from a
     /// daemon that predates it, which a caller asks through `Control` instead.
