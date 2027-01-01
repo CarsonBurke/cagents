@@ -222,6 +222,26 @@ fn display_math_in_brackets_leaves_its_neighbours_their_lines() {
     assert_eq!(lines.as_ref(), [1..=1, 2..=4, 5..=5, 6..=6, 7..=7]);
 }
 
+/// Indented code showed as an empty box, and its text ran into the next
+/// paragraph or was lost.
+#[test]
+fn indented_code_is_a_code_block() {
+    let source = "Run:\n\n    cargo test\n\n    cargo fmt\n\nThen:\n\n> Or:\n>\n>     make\n\n- Or:\n\n      just\n";
+    let expected = [
+        "Run:",
+        "{cargo test\n\ncargo fmt\n}",
+        "Then:",
+        "Or:",
+        "{make\n}",
+        "Or:",
+        "{just\n}",
+    ];
+    assert_eq!(parsed(source), expected);
+    let (items, lines) = parse_with_lines(source);
+    assert_eq!(shown(&items), expected);
+    assert_eq!(lines.as_ref(), [1..=1, 3..=5, 7..=7, 9..=11, 13..=15]);
+}
+
 /// The parser says what is code: its text is the file's, wherever it is
 /// nested and however it is indented.
 #[test]
@@ -241,10 +261,11 @@ fn code_in_lists_and_quotes_stays_as_written() {
     ] {
         for items in [parse(source), parse_with_lines(source).0] {
             let texts = shown(&items);
-            // The parser runs indented code into the paragraph after it.
-            let text = texts.concat();
             assert!(
-                text.contains(expected) && !text.contains('$'),
+                texts
+                    .iter()
+                    .any(|text| text.starts_with(&format!("{{{expected}")))
+                    && !texts.concat().contains('$'),
                 "{source:?} read as {texts:?}"
             );
         }

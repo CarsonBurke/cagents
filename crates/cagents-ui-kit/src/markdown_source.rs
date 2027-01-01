@@ -2,15 +2,13 @@
 //! document's [math](rewrite_math) alone.
 //!
 //! The local Markdown parser preserves the pinned document semantics, and
-//! three document-oriented choices would lose text from an agent's answer:
+//! two document-oriented choices would lose text from an agent's answer:
 //!
 //! - a `---` or `+++` line with text straight after it opens a front-matter
 //!   block, and everything up to the next such line is discarded - which is
 //!   every section of an answer that separates its sections with `---`;
 //! - whatever reads as an HTML tag is dropped, so `Option<String>` written
-//!   outside backticks arrives as `Option`, and `<details>` not at all;
-//! - an indented code block comes out as an empty box, with its lines run into
-//!   the paragraph that follows.
+//!   outside backticks arrives as `Option`, and `<details>` not at all.
 //!
 //! Source normalization keeps these product choices separate from CommonMark
 //! parsing: a separator is given a fourth
