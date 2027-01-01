@@ -298,6 +298,27 @@ pub fn chromium_holder(profile: &Path) -> io::Result<Option<PinnedProcess>> {
     }
 }
 
+/// The computer name Chromium's own lock on `profile` gives, if that isn't this
+/// computer's: it was renamed while a browser ran, or the profile is on a disk
+/// that another one uses too. Chromium doesn't take such a lock over, whether or
+/// not its holder is still there.
+pub fn held_under_other_name(profile: &Path) -> Option<String> {
+    let target = std::fs::read_link(profile.join("SingletonLock")).ok()?;
+    other_name(
+        target.as_os_str(),
+        rustix::system::uname().nodename().to_bytes(),
+    )
+}
+
+/// The name in a lock's `target`, `HOST-PID`, unless it is this `host`.
+fn other_name(target: &OsStr, host: &[u8]) -> Option<String> {
+    let target = target.as_bytes();
+    let (name, pid) = target.split_at(target.iter().rposition(|byte| *byte == b'-')?);
+    let numbered = pid.len() > 1 && pid[1..].iter().all(u8::is_ascii_digit);
+    (numbered && !name.is_empty() && name != host)
+        .then(|| String::from_utf8_lossy(name).into_owned())
+}
+
 /// The process a lock's `target`, `HOST-PID`, names on this `host`.
 fn holder_pid(target: &OsStr, host: &[u8]) -> Option<u32> {
     let pid = target.as_bytes().strip_prefix(host)?.strip_prefix(b"-")?;
@@ -472,5 +493,26 @@ mod tests {
         assert_eq!(pid("other-4321"), None);
         assert_eq!(pid("desk-top-"), None);
         assert_eq!(pid("desk-top-1"), None);
+    }
+
+    #[test]
+    fn chromiums_lock_may_name_another_computer() {
+        let name = |target: &str| other_name(OsStr::new(target), b"desk-top");
+        assert_eq!(name("old-name-4321").as_deref(), Some("old-name"));
+        assert_eq!(name("desk-4321").as_deref(), Some("desk"));
+        assert_eq!(name("desk-top-4321"), None);
+        assert_eq!(name("desk-top"), None);
+        assert_eq!(name("old-"), None);
+        assert_eq!(name("-4321"), None);
+
+        let profile = tempfile::tempdir().unwrap();
+        assert_eq!(held_under_other_name(profile.path()), None);
+        // No computer has this name.
+        std::os::unix::fs::symlink("no such name-4321", profile.path().join("SingletonLock"))
+            .unwrap();
+        assert_eq!(
+            held_under_other_name(profile.path()).as_deref(),
+            Some("no such name")
+        );
     }
 }

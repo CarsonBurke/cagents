@@ -48,6 +48,8 @@ use url::Url;
 
 use crate::model::BrowserId;
 
+use host::NoBrowser;
+
 use super::{
     AgentPane, BackendSelection, BrowserBackend, BrowserError, BrowserEvent, BrowserLifecycle,
     BrowserRestoreState, ContextMenuCommand, DelegateRequest, DelegateRequestId, DocumentArrival,
@@ -816,7 +818,7 @@ impl Client {
                 if let Some(host) = &mut self.host {
                     host.send(Request::Close { pane });
                 }
-                self.cards[index].fault(format!("Browser initialization failed: {error}"));
+                self.cards[index].fault(error.reason());
                 return;
             }
         };
@@ -884,24 +886,25 @@ impl Client {
     /// the presenter if this is the first.
     fn open(&mut self, index: usize) {
         if let Err(error) = self.try_open(index) {
-            self.cards[index].unreached(could_not_start(&error));
+            self.cards[index].unreached(error.reason());
         }
     }
 
     /// A surface for card `index`'s browser, starting the host if need be.
-    fn surface(&mut self, index: usize) -> Result<surface::PaneSurface, String> {
+    fn surface(&mut self, index: usize) -> Result<surface::PaneSurface, NoBrowser> {
         let shared = self.start_host(index)?;
         let presenter = self.presenter.as_ref().ok_or("no presenter")?;
         let card = &self.cards[index];
-        presenter.surface(
+        let surface = presenter.surface(
             shared,
             card.placement,
             card.mailbox.position().clone(),
             card.visible,
-        )
+        )?;
+        Ok(surface)
     }
 
-    fn try_open(&mut self, index: usize) -> Result<(), String> {
+    fn try_open(&mut self, index: usize) -> Result<(), NoBrowser> {
         let surface = self.surface(index)?;
         self.panes += 1;
         let pane = PaneId(self.panes);
@@ -913,7 +916,13 @@ impl Client {
             Ok(address) => address,
             Err(error) => {
                 card.history.close(&mut card.restore);
-                return Err(error);
+                return Err(
+                    if card.restore.url.as_str().len() > wire::MAX_ATTACHED_URL {
+                        NoBrowser::Plain(error)
+                    } else {
+                        NoBrowser::Unexpected(error)
+                    },
+                );
             }
         };
         host.send_with(
@@ -968,7 +977,7 @@ impl Client {
 
     /// Reaches the host and starts the presenter, in card `index`'s window, unless
     /// they run, and returns that window's connection.
-    fn start_host(&mut self, index: usize) -> Result<SharedWayland, String> {
+    fn start_host(&mut self, index: usize) -> Result<SharedWayland, NoBrowser> {
         let shared = self.cards[index]
             .factory
             .as_ref()
@@ -1935,9 +1944,16 @@ impl Client {
         }
         // Every tab may be hibernated: the import starts the host itself.
         if let Err(error) = self.start_host(index) {
-            let _ = result.send(Err(format!(
-                "The in-app browser couldn't start, so nothing was imported: {error}"
-            )));
+            let _ = result.send(Err(match error {
+                NoBrowser::Plain(why) => {
+                    format!("The in-app browser couldn't start, so nothing was imported: {why}.")
+                }
+                NoBrowser::Unexpected(error) => {
+                    tracing::error!(error, "the browser couldn't start for an import");
+                    "The in-app browser couldn't start, so nothing was imported. Retry in a moment."
+                        .to_owned()
+                }
+            }));
             return;
         }
         if self.waits() {
@@ -2113,7 +2129,7 @@ impl Client {
                 self.host = Some(host);
                 self.set_waiting(false);
             }
-            Err(error) => self.host_gone(could_not_start(&error)),
+            Err(error) => self.host_gone(error.reason()),
         }
     }
 
@@ -2356,7 +2372,7 @@ impl Client {
                 message,
             } if self.host.as_ref().is_some_and(|host| !host.ready) => {
                 // Its last word before exiting.
-                self.host_gone(could_not_start(message));
+                self.host_gone(NoBrowser::said_by_host(message.clone()).reason());
                 return;
             }
             Event::Failed {
@@ -4073,6 +4089,23 @@ mod tests {
 
     #[test]
     fn a_host_that_closed_before_a_request_still_says_why_it_did_not_start() {
+        for (message, said) in [
+            (
+                wire::STILL_CLOSING,
+                "The browser couldn't start: the one that ran before is still closing. Retry in a moment.",
+            ),
+            // For the log.
+            (
+                "use the profile /home/me/browser-cef: Permission denied (os error 13)",
+                "The browser couldn't start. Retry, or open the page in your system browser.",
+            ),
+        ] {
+            assert_eq!(reason_after(message).as_deref(), Some(said));
+        }
+    }
+
+    /// What a page says once its host gave up with `message`.
+    fn reason_after(message: &str) -> Option<String> {
         let (mut client, _teardown) = test_client_with_card(PaneId(1), true);
         let (mut host, peer) = host::Host::fixture();
         host.ready = false;
@@ -4082,7 +4115,7 @@ mod tests {
         peer.send(
             &Event::Failed {
                 pane: None,
-                message: "the profile is in use".into(),
+                message: message.into(),
             },
             &[],
         )
@@ -4094,17 +4127,12 @@ mod tests {
 
         client.read_host();
         assert!(client.host.is_none());
-        let reason =
-            std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(|event| {
-                match event {
-                    BrowserEvent::Unreached { reason } => Some(reason),
-                    _ => None,
-                }
-            });
-        assert_eq!(
-            reason.as_deref(),
-            Some("The browser couldn't start: the profile is in use.")
-        );
+        std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).find_map(
+            |event| match event {
+                BrowserEvent::Unreached { reason } => Some(reason),
+                _ => None,
+            },
+        )
     }
 
     /// A window of another version has the browser, however this one learns it:

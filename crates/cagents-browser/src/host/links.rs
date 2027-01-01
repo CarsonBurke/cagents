@@ -20,7 +20,7 @@ use std::{
 use cagents_browser::{
     agent::Profile,
     clients::{ClientId, Clients, Left},
-    protocol::{Event, HUNG, PaneId, PdfFetchState, Request},
+    protocol::{Event, HUNG, NOT_SHARED, PaneId, PdfFetchState, Request},
     rendezvous::{self, Door},
     transport::Channel,
 };
@@ -133,10 +133,7 @@ fn welcome(channel: Channel, read: fn(ClientId, &Channel)) {
                 eprintln!("cagents-browser: could not serve a window: {error}");
             }
         }
-        Ok(false) => refuse(
-            &channel,
-            "a window opened from a cagents chat or terminal can't share it with your other windows",
-        ),
+        Ok(false) => refuse(&channel, NOT_SHARED),
         // Its socket closing has a window start over.
         Err(error) => eprintln!("cagents-browser: could not tell who connected: {error}"),
     }

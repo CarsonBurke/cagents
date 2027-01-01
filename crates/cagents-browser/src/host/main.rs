@@ -255,9 +255,7 @@ fn take_profile(profile: &Path) -> Result<Option<Door>, String> {
     match Claim::take(profile, PATIENCE).map_err(unusable)? {
         Claimed::Ours(claim) => claim.listen().map(Some).map_err(unusable),
         Claimed::Shared => Ok(None),
-        Claimed::Held => {
-            Err("the one that ran before is still closing. Retry in a moment".to_owned())
-        }
+        Claimed::Held => Err(wire::STILL_CLOSING.to_owned()),
     }
 }
 
