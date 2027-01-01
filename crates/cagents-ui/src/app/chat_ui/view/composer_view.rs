@@ -1572,8 +1572,12 @@ impl Runtime {
             (None, None) if !self.is_draft() => tip.note(MOVES_WHEN_OUT),
             _ => tip,
         };
-        let tip = match accounts.held {
-            Some(HeldBy::Conversation) if !self.is_draft() => tip.note(STAYS_WHEN_OUT),
+        // A move to an account the reader picked keeps the chat there.
+        let tip = match (accounts.leaves, accounts.held) {
+            (Some(_), Some(HeldBy::Conversation)) => {
+                tip.note("The chat then stays on this account, even when it runs out.")
+            }
+            (None, Some(HeldBy::Conversation)) if !self.is_draft() => tip.note(STAYS_WHEN_OUT),
             _ => tip,
         };
         let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);

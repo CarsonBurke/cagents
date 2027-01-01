@@ -1998,6 +1998,39 @@ fn a_codex_conversation_that_can_not_move_waits_for_its_own_account() {
     assert_eq!(chat.wait().unwrap().waits_for, waits.waits_for);
 }
 
+/// Nothing writes to the history of a removed account any more. So one the other
+/// account went on with, or that Codex compressed, keeps nothing from it.
+#[test]
+fn a_removed_accounts_history_goes_where_one_in_use_would_stay() {
+    if isolated("host::agent_execution::continuation::tests::a_removed_accounts_history_goes_where_one_in_use_would_stay").is_some() {
+        return;
+    }
+    let (chat, rollout) = Limited::stopped_codex();
+    let (source, Accounts { default, other, .. }) = (&chat.chat, &chat.accounts);
+    let own = std::fs::read(&rollout).unwrap();
+    let home = |account: &Account| account.resolved_home().unwrap();
+    let there = home(other).join(rollout.strip_prefix(home(default)).unwrap());
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    for (kept, goes) in [
+        ([&own[..], b"{}\n"].concat(), true),
+        (b"another conversation\n".to_vec(), false),
+    ] {
+        std::fs::write(&there, kept).unwrap();
+        assert!(history_refused(source, other, false));
+        assert!(!can_stage(source, other, false));
+        assert_eq!(history_refused(source, other, true), !goes);
+        assert_eq!(can_stage(source, other, true), goes);
+    }
+    std::fs::remove_file(there).unwrap();
+
+    let compressed = zstd::stream::encode_all(&own[..], 3).unwrap();
+    std::fs::write(rollout.with_extension("jsonl.zst"), compressed).unwrap();
+    std::fs::remove_file(rollout).unwrap();
+    assert!(history_stays(source, other, false).is_some());
+    assert_eq!(history_stays(source, other, true), None);
+    assert!(can_stage(source, other, true));
+}
+
 /// Only the move itself compares what both accounts have of a conversation.
 /// Where that differs, it isn't tried again.
 #[test]
@@ -3238,9 +3271,23 @@ fn a_chat_whose_account_was_removed_goes_on_from_what_the_other_account_has() {
     std::fs::create_dir_all(there.parent().unwrap()).unwrap();
     let went_on = format!("{own}{{\"type\":\"later\"}}\n");
     std::fs::write(&there, &went_on).unwrap();
+    // One of its subagents went on there too, and another was left out.
+    let subagent = |account, name: &str| {
+        let directory = chat.history(account).with_extension("").join("subagents");
+        std::fs::create_dir_all(&directory).unwrap();
+        directory.join(name)
+    };
+    let (default, other) = (&chat.accounts.default, &chat.accounts.other);
+    for name in ["agent-a1.jsonl", "agent-b2.jsonl"] {
+        std::fs::write(subagent(default, name), "asked\n").unwrap();
+    }
+    std::fs::write(subagent(other, "agent-a1.jsonl"), "asked\nlater\n").unwrap();
     continue_as_the_person(&chat, &begin);
     let kept = std::fs::read_to_string(there).unwrap();
     assert!(kept.starts_with(&went_on), "{kept}");
+    let moved = |name| std::fs::read_to_string(subagent(other, name)).unwrap();
+    assert_eq!(moved("agent-a1.jsonl"), "asked\nlater\n");
+    assert_eq!(moved("agent-b2.jsonl"), "asked\n");
 }
 
 fn continue_as_the_person(chat: &Limited, begin: &Begin) {
