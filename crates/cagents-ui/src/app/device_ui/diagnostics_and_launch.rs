@@ -212,30 +212,6 @@ impl State {
         self.entries = entries;
     }
 
-    pub(super) fn jump_to_fragment(&mut self, fragment: &str) {
-        let Some((line, column)) = crate::document_link::line_fragment(fragment) else {
-            self.notice = Some(format!(
-                "Opened file; this viewer cannot jump to heading #{fragment}"
-            ));
-            return;
-        };
-        let (line, column) = (line as usize, column as usize);
-        let line = line
-            .saturating_sub(1)
-            .min(self.content.line_count().saturating_sub(1));
-        // The native iced editor's cursor column is a UTF-8 byte index.
-        let column = self.content.line(line).map_or(0, |text| {
-            text.text
-                .char_indices()
-                .nth(column.saturating_sub(1))
-                .map_or(text.text.len(), |(byte, _)| byte)
-        });
-        self.content.move_to(text_editor::Cursor {
-            position: text_editor::Position { line, column },
-            selection: None,
-        });
-    }
-
     pub(in crate::app) fn set_devices(&mut self, devices: Vec<crate::device::Device>) {
         self.devices = std::iter::once("local".into())
             .chain(devices.iter().map(|device| device.name.clone()))
@@ -251,155 +227,8 @@ impl State {
         self.device_hosts.get(name).map(String::as_str)
     }
 
-    /// Whether the open file is Markdown, which can be previewed.
-    pub(super) fn markdown(&self) -> bool {
-        self.file
-            .as_deref()
-            .is_some_and(|file| crate::editor::language::markdown_by_name(file) == Some(true))
-    }
-
-    /// Renders the preview again from the text, which was replaced.
-    pub(super) fn refresh_preview(&mut self, theme: crate::settings::SyntaxTheme) {
-        if self.preview.is_some() {
-            self.preview = Some(Preview::of(&self.content.text(), theme));
-        }
-    }
-
-    /// Highlights the preview's fences in `theme` from now on.
-    pub(in crate::app) fn set_syntax_theme(&mut self, theme: crate::settings::SyntaxTheme) {
-        if let Some(preview) = &mut self.preview {
-            preview.fences.sync(theme, [&preview.items]);
-        }
-    }
-
-    pub(super) fn sync_content_dirty(&mut self) {
-        #[cfg(test)]
-        {
-            self.dirty_recomputes += 1;
-        }
-        self.content_dirty = !content_matches_str(&self.content, &self.original);
-        if !self.content_dirty {
-            self.edited_other = None;
-        }
-        self.content_revision += 1;
-    }
-
-    /// Puts what a window that is gone left unsaved over the file just
-    /// loaded.
-    pub(super) fn recover_unsaved(&mut self, left: unsaved::Recovered) {
-        let now = blake3::hash(self.original.as_bytes());
-        let base = left.base(Some(now));
-        self.edited_other = (base != now).then_some(base);
-        self.content = text_editor::Content::with_text(&left.text);
-        self.sync_content_dirty();
-        self.unsaved_copy = UnsavedCopy::recovered(left);
-    }
-
-    /// Has the copy of the open file's unsaved text follow it, and removes it
-    /// once there is none.
-    pub(super) fn schedule_unsaved_copy(&mut self) -> Option<Task<Message>> {
-        if !self.dirty() {
-            self.unsaved_copy.clear();
-            return None;
-        }
-        if self.copy_due || self.copied_revision == self.content_revision {
-            return None;
-        }
-        self.copy_due = true;
-        Some(cosmic::task::future(async {
-            tokio::time::sleep(COPY_DELAY).await;
-            Message::Device(Action::KeepUnsaved)
-        }))
-    }
-
-    pub(super) fn keep_unsaved(&mut self) -> Task<Message> {
-        self.copy_due = false;
-        self.unsaved_copy()
-            .and_then(UnsavedCopy::write_soon)
-            .map_or_else(Task::none, |writes| iced::Task::future(writes).discard())
-    }
-
-    /// Whatever of the open file's unsaved text isn't in its copy yet, for a
-    /// process about to be replaced. None without unsaved text.
-    pub(in crate::app) fn unwritten_edits(&mut self) -> Option<unsaved::Unwritten> {
-        self.unsaved_copy().map(UnsavedCopy::unwritten)
-    }
-
-    /// The copy of the open file's unsaved text, which has been given all of
-    /// it.
-    fn unsaved_copy(&mut self) -> Option<&UnsavedCopy> {
-        if !self.dirty() {
-            return None;
-        }
-        let file = self.file.as_ref()?;
-        self.copied_revision = self.content_revision;
-        self.unsaved_copy.take(
-            device_place(self.directory.join(file)),
-            self.edited_other
-                .unwrap_or_else(|| blake3::hash(self.original.as_bytes())),
-            self.content_revision,
-            || unsaved::Edits {
-                text: self.content.text().into(),
-                saving: match &self.pending {
-                    Some(Operation::Write { content, .. }) => {
-                        Some(blake3::hash(content.as_bytes()))
-                    }
-                    // One whose answer was lost may still have landed.
-                    _ => self
-                        .unconfirmed_save
-                        .as_ref()
-                        .and_then(|save| save.submissions.last().copied()),
-                }
-                .map(unsaved::Saving::Version),
-            },
-        );
-        Some(&self.unsaved_copy)
-    }
-
-    pub(super) fn load_file_content(&mut self, text: String) {
-        self.content = text_editor::Content::with_text(&text);
-        self.original = text;
-        self.content_dirty = false;
-        self.edited_other = None;
-    }
-
-    pub(super) fn clear_file_content(&mut self) {
-        self.original.clear();
-        self.content = text_editor::Content::new();
-        self.content_dirty = false;
-        self.edited_other = None;
-    }
-
-    pub(super) fn discard_content_changes(&mut self) {
-        self.content = text_editor::Content::with_text(&self.original);
-        self.content_dirty = false;
-        self.edited_other = None;
-    }
-
-    /// The device holds `original` now, saved from here: what is in the
-    /// editor is an edit of that.
-    pub(super) fn set_original(&mut self, original: String) {
-        self.original = original;
-        self.edited_other = None;
-        self.sync_content_dirty();
-    }
-
-    #[cfg(test)]
-    pub(super) fn replace_content_text(&mut self, text: &str) {
-        self.content = text_editor::Content::with_text(text);
-        self.sync_content_dirty();
-    }
-
-    pub(in crate::app) fn dirty(&self) -> bool {
-        self.file.is_some() && (self.unconfirmed_save.is_some() || self.content_dirty)
-    }
     pub(in crate::app) fn busy(&self) -> bool {
         self.busy
-    }
-
-    /// Whether the open file's text is on its way to the device.
-    pub(in crate::app) fn saving(&self) -> bool {
-        self.busy && matches!(self.pending, Some(Operation::Write { .. }))
     }
 
     pub(super) fn can_browse(&self) -> bool {
@@ -435,13 +264,12 @@ impl State {
         self.worktree_source.is_some()
     }
 
-    /// A read can be abandoned; a write or Git change must be seen through.
+    /// A read can be abandoned; a Git change must be seen through.
     pub(in crate::app) fn can_close(&self) -> bool {
         !self.busy
-            || self.image.is_some()
             || matches!(
                 self.pending,
-                Some(Operation::List { .. } | Operation::Read { .. } | Operation::Discover { .. })
+                Some(Operation::List { .. } | Operation::Discover { .. })
             )
     }
 }

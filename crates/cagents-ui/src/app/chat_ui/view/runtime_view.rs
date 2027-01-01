@@ -4164,7 +4164,7 @@ impl Runtime {
                         && matches!(completion_key(&press), Some(CompletionKey::Dismiss))
                     {
                         return Some(text_editor::Binding::Custom(action(Action::CloseImage(
-                            images::ViewerHost::Pane(target),
+                            target,
                         ))));
                     }
                     // A side question's card is above the draft too, and

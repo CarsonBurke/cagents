@@ -6,7 +6,7 @@ use super::super::tests::{chat_runtime, draft_chat, live_chat, task_focuses};
 use super::*;
 use crate::app::chat_ui::test_support::{laid_out, texts};
 use crate::app::dialog_ui::tests::{key_control, key_press};
-use images::{External, Gallery, ViewerFocus, ViewerHost, viewer_focus};
+use images::{External, Gallery, ViewerFocus, viewer_focus};
 use keyboard::key::Named;
 
 /// Shows `count` more decoded images in `runtime`'s transcript, after any it
@@ -85,9 +85,8 @@ fn viewing(app: &mut Cagents) -> (CardId, Target, Vec<(String, iced::advanced::i
 }
 
 fn shown(app: &Cagents, target: Target) -> Option<images::ImageRef> {
-    let host = ViewerHost::Pane(target);
-    app.image_viewer(host)
-        .and_then(|gallery| gallery.selected_image(host))
+    app.image_viewer(target)
+        .and_then(|gallery| gallery.selected_image(target))
 }
 
 fn press(
@@ -128,19 +127,17 @@ fn an_open_image_blocks_nothing_outside_its_own_transcript() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let other = draft_chat(&mut app);
     let (card, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "the viewer reuses the transcript's pixels"
     );
     assert!(!app.modal_is_open() && !app.workspace_inputs_blocked());
     assert!(!app.pane_content_inputs_blocked(card));
     assert!(app.dialog().is_none(), "nothing covers the window");
     // Its controls are the pane's, so a dialog over the pane holds them too.
-    assert!(Action::ImageNext(host, true).is_from_reader());
-    assert!(Action::CloseImage(host).is_from_reader());
-    assert!(!Action::CloseImage(ViewerHost::Dialog).is_from_reader());
+    assert!(Action::ImageNext(target, true).is_from_reader());
+    assert!(Action::CloseImage(target).is_from_reader());
 
     // Another pane takes the keyboard as usual, and its keys are its own.
     drop(app.workspace.focus(other));
@@ -161,7 +158,7 @@ fn an_open_image_blocks_nothing_outside_its_own_transcript() {
     named(&mut app, Named::Escape, false);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "keys in another pane leave this viewer alone"
     );
 }
@@ -170,8 +167,7 @@ fn an_open_image_blocks_nothing_outside_its_own_transcript() {
 fn keys_go_to_the_composer_or_the_viewer_by_where_the_keyboard_is() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
-    let at = |index: usize| Some(images::ImageRef::Viewer(host, images[index].1));
+    let at = |index: usize| Some(images::ImageRef::Viewer(target, images[index].1));
 
     // Typing with no text field holding the keyboard, as when the viewer
     // has it, starts the draft; nothing is swallowed.
@@ -232,7 +228,7 @@ fn escape_in_the_composer_closes_the_image_before_interrupting() {
         assert!(
             matches!(
                 messages.as_slice(),
-                [Message::ChatUi(Action::CloseImage(ViewerHost::Pane(found)))] if *found == target
+                [Message::ChatUi(Action::CloseImage(found))] if *found == target
             ),
             "busy {busy}: {messages:?}"
         );
@@ -291,7 +287,6 @@ fn an_escape_that_closed_an_image_stops_nothing_pressed_again() {
 fn sending_and_new_activity_leave_the_viewer_open() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     named(&mut app, Named::ArrowRight, false);
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.replace_draft(text_editor::Content::with_text(
@@ -302,7 +297,7 @@ fn sending_and_new_activity_leave_the_viewer_open() {
     assert!(runtime.commands.in_flight().is_some(), "the message went");
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
 
     // The conversation moving on, a reply and all, doesn't close it either.
@@ -327,7 +322,7 @@ fn sending_and_new_activity_leave_the_viewer_open() {
     super::super::show_chat_snapshot_for_test(&mut app, card, snapshot);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
 
     // An image in the reply is another gallery's: the shown image stays, and
@@ -337,13 +332,13 @@ fn sending_and_new_activity_leave_the_viewer_open() {
     images::sync(runtime);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
     named(&mut app, Named::ArrowRight, false);
-    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (1, 2));
     assert_ne!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, arrived))
+        Some(images::ImageRef::Viewer(target, arrived))
     );
 }
 
@@ -413,7 +408,6 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat(&mut app, Some("session"));
     let target = chat_runtime(&app, card).target;
-    let host = ViewerHost::Pane(target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot).busy = false;
     runtime.visible.store(true, Ordering::Relaxed);
@@ -422,7 +416,7 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
         target,
         images[0].0.clone().into(),
     ))));
-    let external = |app: &Cagents| app.image_viewer(host).unwrap().external();
+    let external = |app: &Cagents| app.image_viewer(target).unwrap().external();
     let Some(External::Stored { reference, .. }) = external(&app) else {
         panic!("a stored image opens in another app");
     };
@@ -462,12 +456,12 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
         .image_whole = true;
     show_images_stored(runtime, 1, true);
     images::sync(runtime);
-    assert_eq!(app.image_viewer(host).unwrap().position(), (2, 3));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (2, 3));
     // Back on it, a read starts again, and Open waits for what it finds.
     named(&mut app, Named::ArrowLeft, false);
-    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 3));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (1, 3));
     assert_eq!(external(&app), None);
-    let (serial, reading) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, reading) = app.image_viewer(target).unwrap().awaiting();
     assert!(
         serial != 0 && reading == images[0].0,
         "its stored copy is read again despite the whole preview"
@@ -492,7 +486,6 @@ fn a_stored_image_that_could_not_be_opened_stays_withheld() {
 fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     let (id, _) = show_images(runtime, 1).pop().unwrap();
     let item = runtime.snapshot.items.last().unwrap().clone();
@@ -502,7 +495,7 @@ fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
     cached.image_item = Some(item.clone());
     images::sync(runtime);
     let attempt = runtime.cache[&id].image_attempt;
-    let position = |app: &Cagents| app.image_viewer(host).unwrap().position();
+    let position = |app: &Cagents| app.image_viewer(target).unwrap().position();
     assert_eq!(position(&app), (1, 3), "it joins while still decoding");
     assert_eq!(
         step(&mut app, target, 2),
@@ -521,13 +514,13 @@ fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
     )));
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, decoded)),
+        Some(images::ImageRef::Viewer(target, decoded)),
         "its pixels show once decoded"
     );
     assert_eq!(position(&app), (3, 3), "in the same place");
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, images[0].1))
+        Some(images::ImageRef::Viewer(target, images[0].1))
     );
 }
 
@@ -540,7 +533,6 @@ fn an_image_decoded_after_its_snapshot_joins_the_viewer() {
 fn the_viewer_keeps_its_image_and_borrows_the_rest() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     let (_, arrived) = show_images(runtime, 1).pop().unwrap();
     Arc::make_mut(&mut runtime.snapshot)
@@ -550,23 +542,23 @@ fn the_viewer_keeps_its_image_and_borrows_the_rest() {
     images::sync(runtime);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "the paged-out image stays shown"
     );
     assert_eq!(
-        app.image_viewer(host).unwrap().position(),
+        app.image_viewer(target).unwrap().position(),
         (1, 3),
         "in its place"
     );
     assert_eq!(
         step(&mut app, target, 2),
-        Some(images::ImageRef::Viewer(host, arrived)),
+        Some(images::ImageRef::Viewer(target, arrived)),
         "and newer images still join after it"
     );
 
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, images[1].1)),
+        Some(images::ImageRef::Viewer(target, images[1].1)),
         "the paged-out image left as the viewer moved off it"
     );
     step(&mut app, target, 1);
@@ -576,14 +568,14 @@ fn the_viewer_keeps_its_image_and_borrows_the_rest() {
     images::sync(runtime);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, arrived))
+        Some(images::ImageRef::Viewer(target, arrived))
     );
     assert_eq!(
         step(&mut app, target, 1),
         None,
         "the image the transcript let go has no pixels in the viewer"
     );
-    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (1, 2));
 }
 
 /// When a visible transcript sheds its previews, the viewer keeps the
@@ -604,19 +596,18 @@ fn the_viewer_lets_go_of_the_pixels_the_transcript_sheds() {
     for (shed, place) in shed {
         let mut app = crate::app::tests::context_inspector_test_app(false);
         let (_, target, images) = viewing(&mut app);
-        let host = ViewerHost::Pane(target);
         shed(app.chat_runtime_mut(target).unwrap());
-        let gallery = app.image_viewer(host).unwrap();
+        let gallery = app.image_viewer(target).unwrap();
         assert_eq!(
-            gallery.selected_image(host),
-            Some(images::ImageRef::Viewer(host, images[0].1))
+            gallery.selected_image(target),
+            Some(images::ImageRef::Viewer(target, images[0].1))
         );
         let stepped = step(&mut app, target, 1);
-        assert_eq!(app.image_viewer(host).unwrap().position(), place);
+        assert_eq!(app.image_viewer(target).unwrap().position(), place);
         // The image the viewer didn't show has no pixels in it: stepping
         // to it shows none until it is read again, and stepping round a
         // gallery of one keeps the one shown.
-        let expected = (place.1 == 1).then(|| images::ImageRef::Viewer(host, images[0].1));
+        let expected = (place.1 == 1).then(|| images::ImageRef::Viewer(target, images[0].1));
         assert_eq!(stepped, expected);
     }
 }
@@ -625,16 +616,15 @@ fn the_viewer_lets_go_of_the_pixels_the_transcript_sheds() {
 fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, gallery_images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, gallery_images[1].1))
+        Some(images::ImageRef::Viewer(target, gallery_images[1].1))
     );
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.visible.store(false, Ordering::Relaxed);
     images::sync(runtime);
     assert_eq!(shown(&app, target), None);
-    let gallery = app.image_viewer(host).unwrap();
+    let gallery = app.image_viewer(target).unwrap();
     assert_eq!(gallery.position(), (2, 2));
     let (resume, item) = gallery.awaiting();
     assert_eq!(item, gallery_images[1].0);
@@ -645,13 +635,13 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     let read = app.handle_chat_ui(Action::ResumeImageViewer(target, resume));
     assert!(iced::runtime::task::into_stream(read).is_some());
     assert_eq!(shown(&app, target), None);
-    let (serial, shown_item) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, shown_item) = app.image_viewer(target).unwrap().awaiting();
     assert_ne!(serial, resume);
     assert_eq!(shown_item, item);
 
     drop(
         app.handle_chat_ui(Action::ViewerLoaded(
-            host,
+            target,
             resume,
             item.clone(),
             images::Loaded::Ready(iced::widget::image::Handle::from_rgba(
@@ -667,16 +657,16 @@ fn a_hidden_pane_keeps_the_image_selection_and_reloads_its_pixels_on_reveal() {
     let handle = iced::widget::image::Handle::from_rgba(1, 1, vec![32, 128, 0, 255]);
     let decoded = handle.id();
     drop(app.handle_chat_ui(Action::ViewerLoaded(
-        host,
+        target,
         serial,
         item,
         images::Loaded::Ready(handle).into(),
     )));
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, decoded))
+        Some(images::ImageRef::Viewer(target, decoded))
     );
-    assert_eq!(app.image_viewer(host).unwrap().position(), (2, 2));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (2, 2));
 }
 
 /// A whole picture the reader opened outranks the previews transcripts read
@@ -691,11 +681,10 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
     runtime.visible.store(true, Ordering::Relaxed);
     let (elsewhere, _) = show_images(runtime, 1).pop().unwrap();
     let (_, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
-    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, id) = app.image_viewer(target).unwrap().awaiting();
     // One 1x1 preview's pixels.
     drop(app.update(Message::ChatUi(Action::ViewerLoaded(
-        host,
+        target,
         serial,
         id,
         images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
@@ -710,7 +699,7 @@ fn a_whole_picture_waiting_for_memory_displaces_other_panes_previews_first() {
     }
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "the preview shows while the whole picture waits"
     );
 }
@@ -728,11 +717,10 @@ fn a_whole_picture_takes_the_room_of_previews_out_of_view_first() {
     // The older one, which would go first by age, is the one on screen.
     runtime.scroll_memory.save_window(None, &[&elsewhere[0].0]);
     let (card, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
-    let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+    let (serial, id) = app.image_viewer(target).unwrap().awaiting();
     // Two 1x1 previews' pixels.
     drop(app.update(Message::ChatUi(Action::ViewerLoaded(
-        host,
+        target,
         serial,
         id,
         images::Loaded::Deferred(images::Pressure::on_pixels(8)).into(),
@@ -754,11 +742,10 @@ fn a_whole_picture_takes_the_room_of_previews_out_of_view_first() {
 fn a_whole_picture_that_never_gets_its_memory_says_so() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, _) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let deferred = |app: &mut Cagents| {
-        let (serial, id) = app.image_viewer(host).unwrap().awaiting();
+        let (serial, id) = app.image_viewer(target).unwrap().awaiting();
         drop(app.update(Message::ChatUi(Action::ViewerLoaded(
-            host,
+            target,
             serial,
             id,
             images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
@@ -787,7 +774,7 @@ fn a_whole_picture_that_never_gets_its_memory_says_so() {
         caption(&app)
     );
     assert_eq!(
-        app.image_viewer(host).unwrap().awaiting().0,
+        app.image_viewer(target).unwrap().awaiting().0,
         last,
         "and no read goes on"
     );
@@ -800,11 +787,10 @@ fn a_whole_picture_that_never_gets_its_memory_says_so() {
 fn a_picture_stepped_to_waits_for_memory_a_while_of_its_own() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, _) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
-    let awaiting = |app: &Cagents| app.image_viewer(host).unwrap().awaiting();
+    let awaiting = |app: &Cagents| app.image_viewer(target).unwrap().awaiting();
     let deferred = |app: &mut Cagents, (serial, id): (u64, String)| {
         drop(app.update(Message::ChatUi(Action::ViewerLoaded(
-            host,
+            target,
             serial,
             id,
             images::Loaded::Deferred(images::Pressure::on_pixels(4)).into(),
@@ -816,7 +802,7 @@ fn a_picture_stepped_to_waits_for_memory_a_while_of_its_own() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     runtime.image_viewer.as_mut().unwrap().wait_no_longer();
 
-    drop(app.update(Message::ChatUi(Action::ImageNext(host, true))));
+    drop(app.update(Message::ChatUi(Action::ImageNext(target, true))));
     let stepped_to = awaiting(&app);
     deferred(&mut app, left);
     assert_eq!(awaiting(&app), stepped_to);
@@ -838,26 +824,25 @@ fn a_picture_stepped_to_waits_for_memory_a_while_of_its_own() {
 fn stepping_off_an_evicted_image_lets_its_pixels_go() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     // The oldest image, the one shown, is the first to go.
     let runtime = app.chat_runtime_mut(target).unwrap();
     assert_eq!(images::make_room([&mut *runtime], 1), 0);
     assert!(runtime.cache[&images[0].0].image.is_none());
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "the viewer keeps the image it shows"
     );
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
     assert_eq!(
         step(&mut app, target, 1),
         None,
         "the evicted image's pixels left as the viewer moved off it"
     );
-    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (1, 2));
 }
 
 #[test]
@@ -1001,45 +986,6 @@ fn switching_to_a_subagent_closes_the_viewer_of_its_parent() {
     assert!(shown(&app, target).is_none());
 }
 
-/// A device's file, which no conversation shows, still opens as a dialog over
-/// the window, and that dialog answers Escape itself.
-#[test]
-fn a_device_file_opens_as_a_dialog_that_escape_closes() {
-    use iced::advanced::layout::Layout;
-    use iced::advanced::{Shell, clipboard, mouse};
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    app.chat_ui.image_dialog = Some(Gallery::file(
-        "/fixture/photo.png".into(),
-        None,
-        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
-    ));
-    assert!(app.modal_is_open() && app.dialog().is_some());
-    let renderer = crate::app::tests::headless_renderer();
-    let window = iced::Size::new(900.0, 700.0);
-    let viewport = iced::Rectangle::with_size(window);
-    let mut element = app.chat_ui.image_dialog.as_ref().unwrap().dialog_view();
-    let (mut tree, node) = laid_out(&mut element, &renderer, window);
-    let mut messages = Vec::new();
-    let mut shell = Shell::new(&mut messages);
-    element.as_widget_mut().update(
-        &mut tree,
-        &iced::Event::Keyboard(key_press(Named::Escape)),
-        Layout::new(&node),
-        mouse::Cursor::Unavailable,
-        &renderer,
-        &mut clipboard::Null,
-        &mut shell,
-        &viewport,
-    );
-    drop(element);
-    assert!(
-        matches!(messages.as_slice(), [Message::EscapeDialog]),
-        "{messages:?}"
-    );
-    drop(app.update(messages.remove(0)));
-    assert!(app.chat_ui.image_dialog.is_none() && !app.modal_is_open());
-}
-
 /// With the pane's inspector closed, its toggle floats over the pane's
 /// top-right corner; the viewer's toolbar ends before it, as the transcript
 /// does, so Close is never under the toggle.
@@ -1047,11 +993,10 @@ fn a_device_file_opens_as_a_dialog_that_escape_closes() {
 fn the_toolbar_clears_the_inspector_toggle() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, _) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     // Zoomed in on a small picture, the readout is at its widest.
-    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
-    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(10_000)))));
-    let gallery = app.image_viewer(host).unwrap();
+    drop(app.update(Message::ChatUi(Action::ImageZoom(target, true))));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(target, Some(10_000)))));
+    let gallery = app.image_viewer(target).unwrap();
     assert_eq!(gallery.zoom_label(), "10000%");
     let renderer = crate::app::tests::headless_renderer();
     let clearance = 50.0_f32;
@@ -1090,7 +1035,6 @@ fn the_toolbar_clears_the_inspector_toggle() {
 fn a_picture_of_another_gallery_stays_out_of_the_viewer() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let runtime = app.chat_runtime_mut(target).unwrap();
     Arc::make_mut(&mut runtime.snapshot)
         .items
@@ -1109,11 +1053,11 @@ fn a_picture_of_another_gallery_stays_out_of_the_viewer() {
     images::sync(runtime);
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
     assert_eq!(
         step(&mut app, target, 1),
-        Some(images::ImageRef::Viewer(host, images[0].1)),
+        Some(images::ImageRef::Viewer(target, images[0].1)),
         "the next picture after the gallery's last is its first again"
     );
 }
@@ -1251,21 +1195,20 @@ fn the_toolbar_names_its_icons_and_explains_what_it_cannot_do() {
 fn the_zoom_controls_step_report_and_fit() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (_, target, _) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let view = |app: &Cagents| {
-        let gallery = app.image_viewer(host).unwrap();
+        let gallery = app.image_viewer(target).unwrap();
         (gallery.zoom_scale(), gallery.zoom_label())
     };
     assert_eq!(view(&app), (1.0, "Fit".to_owned()));
-    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(40)))));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(target, Some(40)))));
     assert_eq!(view(&app), (1.0, "Fit".to_owned()), "fitted says so");
-    drop(app.update(Message::ChatUi(Action::ImageZoom(host, true))));
+    drop(app.update(Message::ChatUi(Action::ImageZoom(target, true))));
     // The canvas reports the new size as it draws it.
-    drop(app.update(Message::ChatUi(Action::ImageZoomed(host, Some(50)))));
+    drop(app.update(Message::ChatUi(Action::ImageZoomed(target, Some(50)))));
     assert_eq!(view(&app), (1.25, "50%".to_owned()));
     // Zooming out stops at the viewer's least zoom.
     for _ in 0..40 {
-        drop(app.update(Message::ChatUi(Action::ImageZoom(host, false))));
+        drop(app.update(Message::ChatUi(Action::ImageZoom(target, false))));
     }
     assert!((view(&app).0 - 0.1).abs() < 1e-6, "{:?}", view(&app));
     // Ctrl+0, or Cmd+0 on macOS, fits the picture again, wherever the
@@ -1547,7 +1490,6 @@ impl<'a> Window<'a> {
 fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target, images) = viewing(&mut app);
-    let host = ViewerHost::Pane(target);
     let composer = card_control_id(card, "chat-composer");
     let first = shown(&app, target);
     let mut window = Window::new(app.chat_view(card));
@@ -1599,7 +1541,7 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
         assert!(
             matches!(
                 messages.as_slice(),
-                [Message::ChatUi(Action::ImageZoom(zoomed, true))] if *zoomed == host
+                [Message::ChatUi(Action::ImageZoom(zoomed, true))] if *zoomed == target
             ),
             "{messages:?}"
         );
@@ -1629,7 +1571,7 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
     named(&mut app, Named::ArrowRight, false);
     assert_eq!(
         shown(&app, target),
-        Some(images::ImageRef::Viewer(host, images[1].1))
+        Some(images::ImageRef::Viewer(target, images[1].1))
     );
     assert_ne!(shown(&app, target), first);
     press(
@@ -1639,7 +1581,7 @@ fn tab_walks_the_pane_viewer_toolbar_and_its_keys_still_route() {
         Some("="),
         false,
     );
-    assert_eq!(app.image_viewer(host).unwrap().zoom_scale(), 1.25);
+    assert_eq!(app.image_viewer(target).unwrap().zoom_scale(), 1.25);
     let escape = app.update(crate::app::tests::KeyPress::named(Named::Escape).message(false));
     assert!(shown(&app, target).is_none(), "Escape closes the viewer");
     assert!(
@@ -1770,21 +1712,6 @@ fn the_image_keeps_its_node_from_view_to_view() {
     assert_eq!(node(&window), first, "showing the next image");
 }
 
-/// A dialog is all there is to use while it is open, so its hint says that
-/// Escape closes it.
-#[test]
-fn the_dialogs_hint_says_that_escape_closes_it() {
-    let gallery = Gallery::file(
-        "/fixture/photo.png".into(),
-        None,
-        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
-    );
-    let drawn = texts(&mut gallery.dialog_view(), iced::Size::new(900.0, 700.0));
-    for hint in ["copy", "close"] {
-        assert!(drawn.iter().any(|text| text == hint), "{hint}: {drawn:?}");
-    }
-}
-
 /// Nothing in the viewer moves as the keyboard comes and goes, at any width.
 #[test]
 fn the_viewer_keeps_its_place_as_the_keyboard_moves() {
@@ -1856,9 +1783,7 @@ fn a_key_closes_the_image_back_to_what_a_key_opened_it_from() {
         if let Some(event) = then {
             window.send(&event);
         }
-        let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
-            target,
-        ))));
+        let task = app.update(Message::ChatUi(Action::CloseImage(target)));
         assert!(shown(&app, target).is_none());
         (task, card_control_id(card, "chat-composer"))
     };
@@ -1894,45 +1819,6 @@ fn space_on_the_viewer_itself_is_left_for_typing() {
     );
 }
 
-/// The device file's viewer dialog keeps Tab among its own commands, in the
-/// order they are drawn, and a focused one answers Space.
-#[test]
-fn tab_walks_the_dialog_viewer_toolbar() {
-    let gallery = Gallery::file(
-        "/fixture/photo.png".into(),
-        None,
-        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
-    );
-    let mut window = Window::new(gallery.dialog_view());
-    let toolbar = window.toolbar();
-    for name in ["Copy image", "Zoom in", "Close image"] {
-        assert!(toolbar.iter().any(|drawn| drawn == name), "{toolbar:?}");
-    }
-    // The modal dialog is all COSMIC's Tab traverses, so it wraps within it.
-    for name in toolbar.iter().chain(toolbar.first()) {
-        window.tab(false);
-        assert_eq!(window.focused_name().as_ref(), Some(name));
-    }
-    window.tab(true);
-    assert_eq!(window.focused_name().as_ref(), toolbar.last());
-    while window.focused_name().as_deref() != Some("Zoom in") {
-        window.tab(true);
-    }
-    let (messages, captured) = window.key(crate::app::dialog_ui::tests::space());
-    assert!(captured);
-    assert!(
-        matches!(
-            messages.as_slice(),
-            [Message::ChatUi(Action::ImageZoom(ViewerHost::Dialog, true))]
-        ),
-        "{messages:?}"
-    );
-    assert!(
-        window.passes(key_press(Named::ArrowRight)),
-        "the arrows stay the viewer's"
-    );
-}
-
 /// The viewer of a reply's lone picture, before any other joins it.
 fn viewing_one(app: &mut Cagents) -> (CardId, Target) {
     let card = live_chat(app, Some("session"));
@@ -1951,7 +1837,6 @@ fn viewing_one(app: &mut Cagents) -> (CardId, Target) {
 fn a_focused_command_keeps_focus_as_the_gallery_grows() {
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let (card, target) = viewing_one(&mut app);
-    let host = ViewerHost::Pane(target);
     let mut window = Window::new(app.chat_view(card));
     assert!(!window.toolbar().iter().any(|name| name == "Next image"));
     window.focus(viewer_focus(card));
@@ -1961,7 +1846,7 @@ fn a_focused_command_keeps_focus_as_the_gallery_grows() {
     let runtime = app.chat_runtime_mut(target).unwrap();
     show_images(runtime, 1);
     images::sync(runtime);
-    assert_eq!(app.image_viewer(host).unwrap().position(), (1, 2));
+    assert_eq!(app.image_viewer(target).unwrap().position(), (1, 2));
     let mut window = Window::with_tree(app.chat_view(card), tree);
     assert!(window.toolbar().iter().any(|name| name == "Next image"));
     assert_eq!(window.focused_name().as_deref(), Some("Zoom in"));
@@ -2036,7 +1921,7 @@ fn enter_held_on_close_leaves_the_draft_unsent() {
     for message in messages {
         drop(app.update(message));
     }
-    assert!(app.image_viewer(ViewerHost::Pane(target)).is_none());
+    assert!(app.image_viewer(target).is_none());
 
     // Closing gives the composer the keyboard while Enter is still down.
     let mut window = Window::with_tree(app.chat_view(card), tree);
@@ -2080,9 +1965,7 @@ fn a_key_that_closes_an_image_twice_sends_no_draft() {
             Some(ViewerFocus::Command),
         )));
         if clicked {
-            window.update(Message::ChatUi(Action::CloseImage(ViewerHost::Pane(
-                target,
-            ))));
+            window.update(Message::ChatUi(Action::CloseImage(target)));
         } else {
             let next = || iced::widget::operation::focus_next().map(cosmic::Action::App);
             let (messages, heard) = (0..16)
@@ -2099,7 +1982,7 @@ fn a_key_that_closes_an_image_twice_sends_no_draft() {
                 window.update(message);
             }
         }
-        assert!(window.app.image_viewer(ViewerHost::Pane(target)).is_none());
+        assert!(window.app.image_viewer(target).is_none());
         assert_eq!(window.focused(), Some(composer));
         let rests = chat_runtime(window.app, card).composer_keys_rest();
         assert_eq!(rests, !clicked);
@@ -2130,28 +2013,6 @@ fn a_held_tab_moves_on_past_the_composer() {
     let (messages, captured) = window.key(tab);
     assert!(!captured && messages.is_empty(), "{messages:?}");
     assert_ne!(window.focused().and_then(|(id, _)| id), Some(composer));
-}
-
-/// A device image opened from a link, with no Files list behind it, closes
-/// back to the pane that holds the keyboard (#7284).
-#[test]
-fn closing_a_linked_device_image_returns_to_the_pane() {
-    let mut app = crate::app::tests::context_inspector_test_app(false);
-    let card = live_chat(&mut app, Some("session"));
-    assert!(app.card_holds_keyboard(card));
-    app.chat_ui.image_dialog = Some(Gallery::file(
-        "/fixture/photo.png".into(),
-        None,
-        iced::widget::image::Handle::from_rgba(1, 1, vec![0, 0, 0, 255]),
-    ));
-    let task = app.update(Message::ChatUi(Action::CloseImage(ViewerHost::Dialog)));
-    assert!(app.chat_ui.image_dialog.is_none());
-    let pane = app.card_keyboard_focus(card);
-    let control = widget::text_input("", "").id(pane.clone());
-    assert_eq!(
-        crate::app::tests::focused_element(control.into(), task),
-        Some(pane)
-    );
 }
 
 /// A request can wait under an open image. Its Escape is the image's while
