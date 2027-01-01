@@ -5876,6 +5876,8 @@ impl Cagents {
             rerouted: current
                 .filter(|_| held.is_none())
                 .and_then(|current| self.starts_new_work(provider)?.rerouted(&current.id)),
+            movable: false,
+            leaves: None,
         })
     }
 

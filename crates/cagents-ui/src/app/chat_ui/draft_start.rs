@@ -2103,7 +2103,15 @@ impl Cagents {
         if let Some(looks_again) = self.queue_waits_for_start(target, chat, &latest) {
             return looks_again;
         }
-        if self.queue_leaves_spent_account(target)
+        self.leave_removed_choice(target);
+        let picked = self
+            .chat_runtime(target)
+            .is_some_and(|runtime| runtime.next_account.is_some());
+        if let Some(leaving) = self.take_provider_queue_along(target) {
+            return leaving;
+        }
+        if !picked
+            && self.queue_leaves_spent_account(target)
             && !self.chat_submit_blocked(&Action::Submit(target, PromptMode::Send))
         {
             return self.submit_queue(target);
@@ -2117,9 +2125,10 @@ impl Cagents {
         // Stopped somewhere else, the turn leaves them to the reader.
         runtime.observe_stopped_followups(&latest);
         runtime.observe_access_failure(&latest);
+        // What its own account lacks doesn't hold a chat that leaves it.
         // The daemon says when the limit is gone. The look back covers a
         // turn it never judges, and a reset that passes without word of it.
-        if runtime.followups_wait_for_usage(&latest) {
+        if !picked && runtime.followups_wait_for_usage(&latest) {
             const LOOK_AGAIN: Duration = Duration::from_secs(6);
             const RESET_LOOK_AGAIN: Duration = Duration::from_secs(60);
             if std::mem::replace(&mut runtime.usage_rechecking, true) {
@@ -2137,7 +2146,7 @@ impl Cagents {
         }
         // A sign-in refusal or missing allowance would only fail these again
         // until access returns or the reader chooses Send now.
-        if runtime.followups_wait_for_access(&latest).is_some() {
+        if !picked && runtime.followups_wait_for_access(&latest).is_some() {
             return Task::none();
         }
         // Nobody asked its provider, parked while idle, for anything since
@@ -2155,6 +2164,12 @@ impl Cagents {
         } else if latest.ready && !latest.exited {
             runtime.woken_for_followups = false;
         }
+        if let Some(moving) = self.send_queue_on_next_account(target, starting) {
+            return moving;
+        }
+        let Some(runtime) = self.chat_card_runtime_mut(target) else {
+            return Task::none();
+        };
         // Held follow-ups wait until a message just sent has shown, which
         // is when the turn it starts can be seen.
         if latest.ready
@@ -3665,7 +3680,8 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_asked = Some(runtime.parent_scroll().content())
+                    runtime.earlier_asked = Some(runtime.parent_scroll().content());
+                    runtime.earlier_page_asked();
                 }
                 view::Page::Newer | view::Page::Latest => {
                     runtime.later_asked = Some(runtime.parent_scroll().content())
