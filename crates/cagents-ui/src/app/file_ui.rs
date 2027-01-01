@@ -1059,28 +1059,33 @@ impl Cagents {
         ])
     }
 
-    pub(super) fn preview_local_file(&mut self, card: CardId) -> Task<Message> {
+    pub(super) fn open_page_in_browser(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
         let Some(path) = runtime.selected_path() else {
             return Task::none();
         };
-        // The preview loads the page from this computer's disk.
-        if runtime.files_on_device() {
-            return Task::none();
-        }
         if runtime.blocks_navigation() {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Save the file before previewing it",
+                "Save the file before opening it in the browser",
             ));
             return Task::none();
         }
-        let Ok(url) = Url::from_file_path(runtime.descriptor.worktree.join(path)) else {
+        let page = runtime.descriptor.worktree.join(path);
+        // The integrated browser reads this computer's disk, so a device's
+        // page is copied here for the system's browser.
+        if runtime.files_on_device() {
+            if self.refuse_card_elsewhere(card) {
+                return Task::none();
+            }
+            return self.open_device_file_in_system(page, Some(card));
+        }
+        let Ok(url) = Url::from_file_path(page) else {
             return Task::none();
         };
-        // Preview is explicit; bypass the normal file-link route back to source.
+        // The press is explicit; bypass the normal file-link route back to source.
         self.add_browser(url)
     }
 }

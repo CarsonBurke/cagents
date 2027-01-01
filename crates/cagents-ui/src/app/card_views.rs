@@ -1052,20 +1052,17 @@ impl Cagents {
         let closing_terminal =
             self.terminal_close_state.closed_cards.contains(&id) || self.terminal_close_pending(id);
         if let Some(CardRuntime::Repository(runtime)) = self.cards.get(&id) {
-            // A device's page can't be loaded from this computer's disk.
-            let html = !runtime.files_on_device()
-                && runtime
-                    .selected_path()
-                    .and_then(Path::extension)
-                    .and_then(|extension| extension.to_str())
-                    .is_some_and(|extension| {
-                        extension.eq_ignore_ascii_case("html")
-                            || extension.eq_ignore_ascii_case("htm")
-                    });
-            let preview = html.then(|| {
-                crate::ui_controls::icon_button(Icon::Browser, "Preview HTML")
+            let page = runtime
+                .selected_path()
+                .and_then(Path::extension)
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| {
+                    extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
+                });
+            let in_browser = page.then(|| {
+                crate::ui_controls::icon_button(Icon::Browser, "Open in browser")
                     .on_press_maybe(
-                        (!self.modal_is_open()).then_some(Message::PreviewLocalFile(id)),
+                        (!self.modal_is_open()).then_some(Message::OpenPageInBrowser(id)),
                     )
                     .into()
             });
@@ -1074,7 +1071,7 @@ impl Cagents {
             let trailing: Vec<Element<'a, Message>> = self
                 .caret_readout(runtime)
                 .into_iter()
-                .chain(preview)
+                .chain(in_browser)
                 .chain(toolbar_toggle())
                 .collect();
             let trailing = (!trailing.is_empty()).then(|| {
@@ -1103,7 +1100,7 @@ impl Cagents {
         }
         // For an open file in Repository, mount workspace slot actions on the
         // editor/diff body below `file_chrome` so hovering the toolbar never
-        // covers Save, More file actions, Preview HTML, or the inspector toggle.
+        // covers Save, More file actions, Open in browser, or the inspector toggle.
         let file_toolbar_open = matches!(
             self.cards.get(&id),
             Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
