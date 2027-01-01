@@ -8,7 +8,7 @@
       "Click a project in the sidebar to rename it, edit its agent instructions or change whether you trust it. Its bots are listed in it too.",
       "Move a started Claude or Codex chat to another account from under the message box, where your accounts now show side by side.",
       "Turn on the new PR merger bot, and it gets each pull request you mark ready to merge, and merges it if you chose that.",
-      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments."
+      "Panes side by side are now tiles with a gap and rounded corners, and the inspector is part of its pane. Change their look in Settings, under Appearance."
     ],
     "fixed": [
       "After an update or a restart, a chat whose agent is still working no longer looks stopped until you write.",
