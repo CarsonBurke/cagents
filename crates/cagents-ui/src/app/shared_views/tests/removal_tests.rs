@@ -1741,6 +1741,63 @@ fn a_close_captured_for_one_conversation_never_takes_the_next() {
     }
 }
 
+/// Has the chat of `pane` not begun yet, here and in the registry, and returns
+/// what it holds once it has.
+fn not_begun(app: &mut Cagents, pane: &mut Pane) -> CardKind {
+    let begun = pane.kind.clone();
+    let CardKind::Chat(session) = &mut pane.kind else {
+        panic!("the pane is a chat")
+    };
+    session.proof = None;
+    session.launch.session_id = None;
+    session.native_continuity = crate::chat::NativeContinuity::ReconnectOnly;
+    assert!(session.is_unstarted());
+    app.card_state_mut(pane.id).unwrap().kind = pane.kind.clone();
+    settled_here(app, pane);
+    begun
+}
+
+/// A first message sent before the person closed its chat may start it while
+/// they read the question. What they closed is still that chat.
+#[test]
+fn a_chat_that_starts_while_its_close_is_asked_about_still_closes() {
+    let (mut app, _, _, mut pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    let begun = not_begun(&mut app, &mut pane);
+    app.reset_shared_removal_for_new_close(card);
+    assert!(app.prepare_shared_removal(card));
+    app.card_state_mut(card).unwrap().kind = begun.clone();
+
+    drop(app.begin_chat_close(card));
+    assert_eq!(held_up(&app, card), 1);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    pane.kind = begun;
+    settled_here(&mut app, &pane);
+    close_again(&mut app, card);
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+}
+
+/// A chat closed with nothing in it isn't that any more once it has had its
+/// first message, which its close may not stop.
+#[test]
+fn a_held_up_close_keeps_an_empty_chat_that_was_used_since() {
+    let (mut app, _, _, mut pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    let begun = not_begun(&mut app, &mut pane);
+    changed_elsewhere(&mut app, &pane);
+    drop(app.request_chat_close(card));
+    assert_eq!(held_up(&app, card), 1);
+    app.card_state_mut(card).unwrap().kind = begun;
+    close_again(&mut app, card);
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert!(app.terminal_close_state.held_chats.is_empty());
+    let notices = notices(&app);
+    assert!(
+        notices.len() == 1 && notices[0].contains("went on to something new"),
+        "{notices:?}"
+    );
+}
+
 /// Close others, or another press, adds nothing to a close that is held.
 #[test]
 fn a_held_up_close_is_not_made_twice() {

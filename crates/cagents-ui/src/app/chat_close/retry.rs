@@ -24,21 +24,32 @@ pub(in crate::app) struct HeldClose {
     /// The conversation the person closed. The pane may hold another by then,
     /// which they haven't.
     conversation: chat::Session,
+    /// Whether its first message was on its way as they did, so that it has
+    /// started since is no news.
+    starting: bool,
     /// Whether the question its close asks, if any, was answered.
     answered: bool,
     /// How often it has been held up, which tells its timers apart.
     pub(in crate::app) tries: usize,
 }
 
-/// Whether a pane that held `closed` as the person closed it, and holds
-/// `current` now, still holds that conversation as they knew it. One that had
-/// nothing in it then, and has had its first message since, isn't what they
-/// closed any more.
-fn still_holds(closed: &chat::Session, current: &chat::Session) -> bool {
-    match (closed.is_unstarted(), current.is_unstarted()) {
-        (true, true) => closed.id == current.id,
-        (false, false) => chat_ui::returned_pane_source_matches(closed, current),
-        _ => false,
+/// Whether a pane that held `closed` and holds `current` now still holds the
+/// same conversation, started meanwhile or not.
+fn same_conversation(closed: &chat::Session, current: &chat::Session) -> bool {
+    if closed.is_unstarted() {
+        closed.id == current.id
+    } else {
+        chat_ui::returned_pane_source_matches(closed, current)
+    }
+}
+
+impl HeldClose {
+    /// Whether a pane that holds `current` still holds what the person closed.
+    /// A chat that had nothing in it then, and has had its first message
+    /// since, isn't that any more.
+    fn is_of(&self, current: &chat::Session) -> bool {
+        same_conversation(&self.conversation, current)
+            && (self.starting || self.conversation.is_unstarted() == current.is_unstarted())
     }
 }
 
@@ -74,6 +85,8 @@ impl Cagents {
         let earlier = self.terminal_close_state.held_chats.remove(&card);
         // What was captured may be what no longer holds. It also tells which
         // conversation the person closed, where the pane holds another by now.
+        // One whose first message was sent meanwhile is asked about again,
+        // unless that is what they were asked.
         let captured = self
             .shared_views
             .removals
@@ -87,15 +100,21 @@ impl Cagents {
         let Some(current) = current else {
             return Task::none();
         };
-        let mut held = earlier.unwrap_or_else(|| HeldClose {
-            conversation: captured.unwrap_or_else(|| current.clone()),
-            answered,
-            tries: 0,
-        });
-        if !still_holds(&held.conversation, &current) {
+        let same = match (&earlier, &captured) {
+            (Some(held), _) => held.is_of(&current),
+            (None, Some(captured)) => same_conversation(captured, &current),
+            (None, None) => true,
+        };
+        if !same {
             self.report_chat_went_on(card);
             return Task::none();
         }
+        let mut held = earlier.unwrap_or_else(|| HeldClose {
+            starting: self.chat_first_message_on_its_way(card).is_some(),
+            conversation: current,
+            answered,
+            tries: 0,
+        });
         let Some(wait) = WAITS.get(held.tries).copied() else {
             self.report_held_chat_close(card);
             return Task::none();
@@ -117,7 +136,7 @@ impl Cagents {
             .held_chats
             .get(&card)
             .zip(self.closing_conversation(card))
-            .is_some_and(|(held, current)| still_holds(&held.conversation, current))
+            .is_some_and(|(held, current)| held.is_of(current))
     }
 
     /// Makes `card`'s close again after it was held up for the `tries`th time,
@@ -134,7 +153,7 @@ impl Cagents {
         let answered = held.answered;
         let same = self
             .closing_conversation(card)
-            .map(|current| still_holds(&held.conversation, current));
+            .map(|current| held.is_of(current));
         let same = match same {
             Some(same) if !self.pane_close_owned(card) => same,
             _ => {
@@ -149,11 +168,14 @@ impl Cagents {
         }
         // The person has gone on to something else, or an update is about to
         // take the window. What they answered before that may no longer be so.
-        // Closes of other panes it waits for in the queue, like any other.
-        if self.window_exit.update_prepared
-            || self.other_modal_is_open()
-            || self.chrome_ui.is_open()
-        {
+        // Closes of other panes it waits for in the queue, like any other. The
+        // update review waits for this one, so only a question waits for it.
+        let covered = if answered || self.chat_close_would_ask(card).is_none() {
+            self.other_modal_is_open()
+        } else {
+            self.modal_is_open()
+        };
+        if covered || self.window_exit.update_prepared || self.chrome_ui.is_open() {
             if let Some(held) = self.terminal_close_state.held_chats.get_mut(&card) {
                 held.answered = false;
             }

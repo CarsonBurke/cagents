@@ -764,7 +764,7 @@ impl Cagents {
     /// Whether the next queued pane has to wait: for a close under way, or for
     /// whatever would drop the message that starts it. The update tail tries
     /// again once none of them hold.
-    pub(super) fn close_queue_held(&self) -> bool {
+    fn close_queue_held(&self) -> bool {
         self.closes_under_way().next().is_some()
             || self.window_exit.update_prepared
             || self.modal_is_open()
