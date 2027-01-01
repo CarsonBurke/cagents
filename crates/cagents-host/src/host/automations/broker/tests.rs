@@ -2111,6 +2111,7 @@ fn a_chat_is_sent_its_instructions_once() {
             .to_owned()
     };
     let frames = || std::fs::read_to_string(fixture.root.join("user-frames")).unwrap();
+    const REPLY: &str = r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Done"}]}}"#;
     // The fixture's provider keeps no conversation.
     let agent = std::cell::Cell::new(None);
     let save = |extra: &str| {
@@ -2128,7 +2129,11 @@ fn a_chat_is_sent_its_instructions_once() {
         std::fs::create_dir_all(&history).unwrap();
         let mut parent = None::<String>;
         let mut saved = String::new();
-        for line in frames().lines().chain((!extra.is_empty()).then_some(extra)) {
+        for line in frames()
+            .lines()
+            .flat_map(|sent| [sent, REPLY])
+            .chain((!extra.is_empty()).then_some(extra))
+        {
             let uuid = Uuid::new_v4().to_string();
             let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
             record["uuid"] = uuid.clone().into();

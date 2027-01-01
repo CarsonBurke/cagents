@@ -359,14 +359,18 @@ mod tests {
         let mut decoder = Decoder::new(SESSION);
         let candidate = json!({"kind": "context_compaction_candidate", "status": "ready"});
         assert!(decode(&mut decoder, 20, candidate).is_empty());
-        let installed = json!({
-            "kind": "context_compaction_installed",
-            "timing": "pre_turn",
-            "trigger": "soft_threshold_async",
-        });
-        let compacted = item(&mut decoder, 21, installed);
-        assert!(crate::chat::is_compacted_notice(&compacted.content));
-        assert_eq!(compacted.role, Role::System);
+        for kind in [
+            "context_compaction_installed",
+            "context_compaction_fallback",
+        ] {
+            let compacted = item(
+                &mut decoder,
+                21,
+                json!({"kind": kind, "timing": "pre_turn"}),
+            );
+            assert!(crate::chat::is_compacted_notice(&compacted.content));
+            assert_eq!(compacted.role, Role::System);
+        }
     }
 
     #[test]
