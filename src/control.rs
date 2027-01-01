@@ -4139,6 +4139,7 @@ impl ControlClient {
         deadline: Instant,
     ) -> Result<Option<crate::device_trust::RelayNews>, ControlError> {
         use crate::device_trust::{Sessions, SessionsReply, SessionsV2};
+        use crate::terminal::ipc::named::Operation as _;
         let request = Sessions::Watch(request);
         let reply = if self.supports(SessionsV2::CAPABILITY) {
             self.request_named_until(SessionsV2(request), deadline)?
