@@ -1211,11 +1211,11 @@ impl ShapeSpan {
         let mut start_word = 0;
         for (end_lb, _) in unicode_linebreak::linebreaks(span) {
             let at = span_range.start + end_lb;
-            if end_lb < span.len()
-                && boxes
-                    .iter()
-                    .any(|(range, _)| range.start < at && at < range.end)
-            {
+            // The boxes are in order and apart, so only the last to start before
+            // the break can hold it.
+            let started = boxes.partition_point(|(range, _)| range.start < at);
+            let last_box = started.checked_sub(1).map(|index| &boxes[index].0);
+            if end_lb < span.len() && last_box.is_some_and(|range| at < range.end) {
                 continue;
             }
             // Check if this break opportunity splits a likely ligature (e.g. "|>" or "!=")
@@ -1225,15 +1225,9 @@ impl ShapeSpan {
 
             let mut start_lb = end_lb;
             // Whitespace ending a box is part of the box's word.
-            let blank_from = boxes
-                .iter()
-                .filter(|(range, _)| {
-                    range.start < span_range.start + end_lb
-                        && range.end > span_range.start + start_word
-                })
-                .map(|(range, _)| range.end.saturating_sub(span_range.start))
-                .max()
-                .unwrap_or(0)
+            let blank_from = last_box
+                .filter(|range| range.end > span_range.start + start_word)
+                .map_or(0, |range| range.end.saturating_sub(span_range.start))
                 .clamp(start_word, end_lb);
             for (i, c) in span[blank_from..end_lb].char_indices().rev() {
                 let i = i + blank_from - start_word;
