@@ -1105,13 +1105,15 @@ impl Cagents {
             .as_ref()
             .filter(|(generation, _)| *generation == self.dialogs.pull_request_generation)?;
         let names = refs.pull_request_branches_like(typed, 4);
+        let (prefix, names) = match field {
+            PullRequestBranchField::Head => {
+                ("head", self.dialogs.pull_request.as_ref()?.heads(names))
+            }
+            PullRequestBranchField::Base => ("base", names),
+        };
         if names.is_empty() {
             return None;
         }
-        let prefix = match field {
-            PullRequestBranchField::Head => "head",
-            PullRequestBranchField::Base => "base",
-        };
         let rows = names.into_iter().enumerate().map(|(index, name)| {
             crate::ui_controls::list_row(Some(crate::ui_controls::Icon::Branch), name.clone())
                 .id(widget::Id::from(format!(
