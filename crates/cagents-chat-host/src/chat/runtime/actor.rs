@@ -4380,25 +4380,14 @@ mod trim_tests {
             presentation_bytes(&mut state)
         );
 
-        let full_started = std::time::Instant::now();
-        let mut full_sum = 0usize;
-        for step in 0..200 {
+        // A change beside the catalogs is counted through the cached lengths.
+        for step in 0..3 {
             state.detail = format!("Working step {step}");
-            full_sum = full_sum.wrapping_add(presentation_bytes(&mut state));
+            assert_eq!(
+                presentation_bytes_cached(&mut state, &mut cache),
+                presentation_bytes(&mut state)
+            );
         }
-        let full_elapsed = full_started.elapsed();
-
-        let cached_started = std::time::Instant::now();
-        let mut cached_sum = 0usize;
-        for step in 0..200 {
-            state.detail = format!("Working step {step}");
-            cached_sum = cached_sum.wrapping_add(presentation_bytes_cached(&mut state, &mut cache));
-        }
-        let cached_elapsed = cached_started.elapsed();
-        assert_eq!(cached_sum, full_sum);
-        eprintln!(
-            "presentation_bytes x200 (24 models, 60 commands, 80 skills): full={full_elapsed:?} cached={cached_elapsed:?}"
-        );
 
         // Mutating each catalog and invalidating its slot stays bit-exact.
         state.models.truncate(3);
