@@ -1270,7 +1270,7 @@ fn source_control_panel<'a>(
                 crate::interaction::overflow_fade_y(
                     widget::scrollable(
                         widget::container(body)
-                            .padding(design::with_vertical_rail(Padding::from([0.0, space::S])))
+                            .padding(design::list::scroll_padding(0.0))
                             .width(Length::Fill),
                     )
                     .direction(sidebar_scroll_direction())
@@ -2223,10 +2223,7 @@ impl<'a> FilesParts<'a> {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(self.list)
-                        .padding(design::with_vertical_rail(Padding::from([
-                            space::XS,
-                            space::S,
-                        ])))
+                        .padding(design::list::scroll_padding(space::XS))
                         .width(Length::Fill),
                 )
                 .id(files_scroll_id(key))

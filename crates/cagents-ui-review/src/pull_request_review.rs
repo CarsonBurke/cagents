@@ -4492,10 +4492,7 @@ impl State {
         let list = crate::interaction::report_scroll_when(
             widget::scrollable(
                 widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
-                    .padding(design::with_vertical_rail(Padding::from([
-                        space::XS,
-                        space::S,
-                    ])))
+                    .padding(design::list::scroll_padding(space::XS))
                     .width(Length::Fill),
             )
             .id(self.file_scroll_id.clone())
@@ -5176,10 +5173,7 @@ impl State {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(widget::column::with_children(rows))
-                        .padding(design::with_vertical_rail(Padding::from([
-                            space::XS,
-                            space::S,
-                        ])))
+                        .padding(design::list::scroll_padding(space::XS))
                         .width(Length::Fill),
                 )
                 .id(self.browser_scroll_id.clone())

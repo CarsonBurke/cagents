@@ -576,9 +576,10 @@ impl<'a> View<'a> {
         crate::interaction::reveal_focus(crate::interaction::overflow_fade_y(
             crate::interaction::track_scroll_y_changes(
                 ui_controls::keep_in_place(
-                    widget::scrollable(widget::container(list).padding(
-                        design::with_vertical_rail(Padding::from([0.0, space::S]).bottom(space::L)),
-                    ))
+                    widget::scrollable(
+                        widget::container(list)
+                            .padding(design::list::scroll_padding(0.0).bottom(space::L)),
+                    )
                     .id(widget::Id::new(LIST_ID))
                     .direction(iced::widget::scrollable::Direction::Vertical(
                         design::scrollbar(),
