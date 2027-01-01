@@ -2333,6 +2333,9 @@ impl Cagents {
             },
             // Arriving at settings means looking for one, so the keyboard
             // lands in its search field.
+            Some(CardRuntime::Settings) if self.project_page.project().is_some() => {
+                cagents_ui_settings::project_page::focus()
+            }
             Some(CardRuntime::Settings) => crate::settings_widgets::search_id(),
             Some(CardRuntime::Accounts) => self
                 .account_ui

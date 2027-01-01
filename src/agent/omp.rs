@@ -65,6 +65,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--append-system-prompt",
         "--system-prompt",
     ],
+    new_conversation_options: &[],
     switches: &[
         "--no-lsp",
         "--no-tools",

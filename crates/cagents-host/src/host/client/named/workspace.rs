@@ -1,7 +1,10 @@
 //! Projects and the arrangement of the workspace.
 
 use super::*;
-use crate::workspace_model::metadata;
+use crate::{
+    host::agent_execution::terminals::{Guardrail, admit_person_only},
+    workspace_model::metadata,
+};
 
 pub(super) fn arrange(
     host: &SharedHost,
@@ -90,6 +93,34 @@ pub(super) fn reopen_project(
         )
     })?;
     reply::<ReopenObservedProject>(frame, proof, opened, Vec::new())
+}
+
+pub(super) fn rename_project(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    let request = payload::<RenameProject>(frame)?;
+    // Before the baseline, which admits an agent with Full approvals.
+    admit_person_only(host, client_id, Guardrail::ProjectNames)?;
+    let gate = control_gate(host);
+    let _shared = gate.shared();
+    // Admitted as opening the project under that name is.
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::ApplyWorkspaceEdit {
+            edit: crate::workspace_model::ModelEdit::OpenProject {
+                repository: request.repository.clone(),
+                name: request.name.clone(),
+                kind: Default::default(),
+            },
+        },
+    )?;
+    let renamed = crate::host::workspace::rename_project(host, client_id, request)?;
+    crate::daemon::wake();
+    reply::<RenameProject>(frame, proof, renamed, Vec::new())
 }
 
 pub(super) fn checkout_channel(

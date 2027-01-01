@@ -1366,3 +1366,98 @@ fn a_press_elsewhere_takes_the_keyboard_from_a_row_out_of_view() {
         assert_eq!(messages, [], "shared: {shared}");
     }
 }
+
+#[test]
+fn hysteresis_retains_boundary_rows_on_small_scroll_and_evicts_past_band() {
+    let renderer = crate::tests::headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
+    let built = Rc::new(Cell::new(0usize));
+    let window = Window::default();
+    let descriptors: Rc<Vec<Descriptor>> = Rc::new(
+        (0..100u64)
+            .map(|index| Descriptor {
+                key: index + 1,
+                revision: 1,
+                estimate: 100.0,
+                aliases: Rc::from([]),
+                anchor: false,
+                logical: None,
+                descendants: LogicalRanges::default(),
+                space: false,
+            })
+            .collect(),
+    );
+    let stamp = DescriptorStamp {
+        shape: next_revision(),
+        revision: next_revision(),
+        transition: None,
+    };
+    let make = || -> Element<'static, Message> {
+        let built = Rc::clone(&built);
+        observed_retained_shared_column(
+            Rc::clone(&descriptors),
+            stamp,
+            window.clone(),
+            move |_index, revision| {
+                let built = Rc::clone(&built);
+                BuiltRow::Retained {
+                    fingerprint: revision,
+                    build: Box::new(move || {
+                        built.set(built.get() + 1);
+                        widget::Space::new().width(100.0).height(100.0).into()
+                    }),
+                }
+            },
+            || {},
+            None,
+            |_| {},
+        )
+    };
+
+    // Start at top=1000, height=400 -> required range covers [400, 2000] (rows 3..=20).
+    window.set(Some(Viewport {
+        top: 1_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let mut tree = Tree::new(&col);
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_start = tree.state.downcast_ref::<State>().realized.clone();
+
+    // Scroll up by 120px: mounts newly entering row(s) at the top.
+    window.set(Some(Viewport {
+        top: 880.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_up = tree.state.downcast_ref::<State>().realized.clone();
+    assert!(range_up.start < range_start.start);
+    let builds_after_up = built.get();
+
+    // Scroll back down by 120px: rows just mounted stay inside EVICT_HYSTERESIS,
+    // so nothing is evicted and no row is rebuilt.
+    window.set(Some(Viewport {
+        top: 1_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_back = tree.state.downcast_ref::<State>().realized.clone();
+    assert_eq!(range_back, range_up);
+    assert_eq!(built.get(), builds_after_up);
+
+    // Scrolling far past OVERSCAN + EVICT_HYSTERESIS still evicts old rows cleanly.
+    window.set(Some(Viewport {
+        top: 5_000.0,
+        height: 400.0,
+        bottom: false,
+    }));
+    let mut col = make();
+    let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let range_far = tree.state.downcast_ref::<State>().realized.clone();
+    assert!(range_far.start > range_up.end);
+}

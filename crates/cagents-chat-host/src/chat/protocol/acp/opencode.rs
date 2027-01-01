@@ -5,9 +5,11 @@
 //! with the server flags it accepts (`--print-logs`, `--log-level`, `--pure`)
 //! and applies the launch's model, reasoning effort, and agent/mode as ACP
 //! session settings.
-use super::{Profile, Settings, Startup, auth_required};
+use super::{
+    Profile, Startup, auth_required,
+    session_launch::{self, Options},
+};
 use crate::agent::Provider;
-use crate::agent::opencode::approval_meaning;
 use crate::chat::Launch;
 
 pub static PROFILE: Profile = Profile {
@@ -35,86 +37,17 @@ pub static PROFILE: Profile = Profile {
     logs: None,
 };
 
-/// `opencode acp` options that apply to the server process itself.
-const SERVER_VALUES: [&str; 1] = ["--log-level"];
-const SERVER_SWITCHES: [&str; 2] = ["--print-logs", "--pure"];
+const OPTIONS: Options = Options {
+    server_values: &["--log-level"],
+    server_switches: &["--print-logs", "--pure"],
+    terminal_values: &[],
+    terminal_switches: &[],
+    // `--agent` names the person's own primary agents too.
+    custom_modes: true,
+};
 
 fn launch(launch: &Launch) -> Result<Startup, String> {
-    let mut arguments: Vec<String> = PROFILE
-        .acp_args
-        .iter()
-        .map(|&argument| argument.to_owned())
-        .collect();
-    let mut settings = Settings::default();
-    let mut given = launch.recipe.arguments.iter();
-    while let Some(argument) = given.next() {
-        let (name, inline) = match argument.split_once('=') {
-            Some((name, value)) if name.starts_with('-') => (name, Some(value)),
-            _ => (argument.as_str(), None),
-        };
-        let mut value = || -> Result<String, String> {
-            match inline {
-                Some(value) => Ok(value.to_owned()),
-                None => given
-                    .next()
-                    .cloned()
-                    .ok_or_else(|| format!("OpenCode's {name} option is missing its value.")),
-            }
-        };
-        match name {
-            "-m" | "--model" => settings.model = Some(value()?),
-            "--variant" => settings.reasoning = Some(value()?),
-            "--agent" => settings.mode = Some(mode(&value()?)),
-            _ if Provider::OpenCode.is_identity_option(name) => {
-                let named = value()?;
-                if launch.session_id.as_deref() != Some(named.as_str()) {
-                    return Err(format!(
-                        "OpenCode's native chat cannot resume conversation {named}: it is not the conversation this chat holds."
-                    ));
-                }
-            }
-            "-c" | "--continue" => {
-                return Err(
-                    "OpenCode's native chat resumes a conversation by its ID, not as the most recent one."
-                        .into(),
-                );
-            }
-            _ if SERVER_VALUES.contains(&name) => {
-                let value = value()?;
-                arguments.extend([name.to_owned(), value]);
-            }
-            _ if SERVER_SWITCHES.contains(&name) && inline.is_none() => {
-                arguments.push(name.to_owned());
-            }
-            _ if name.starts_with('-') => {
-                return Err(format!(
-                    "A native OpenCode chat can't use the launch option {name}. Run OpenCode in a terminal to use it."
-                ));
-            }
-            _ => {
-                return Err(
-                    "A native OpenCode chat can't start from a positional argument on OpenCode's \
-                     command line. Start the chat, then send the prompt."
-                        .into(),
-                );
-            }
-        }
-    }
-    Ok(Startup {
-        bypass: false,
-        program: PROFILE.resolve_program(&launch.recipe),
-        arguments,
-        settings,
-    })
-}
-
-/// Maps cagents canonical names (`default`/`manual` -> `build`, `plan` -> `plan`)
-/// and passes custom OpenCode primary agent names through unchanged.
-fn mode(agent: &str) -> String {
-    match approval_meaning(agent) {
-        Some(meaning) => PROFILE.own_mode(meaning).to_owned(),
-        None => agent.to_owned(),
-    }
+    session_launch::read(&PROFILE, &OPTIONS, launch)
 }
 
 #[cfg(test)]
@@ -147,15 +80,17 @@ mod tests {
         meanings.sort_unstable();
         accepted.sort_unstable();
         assert_eq!(meanings, accepted);
-        for name in Provider::OpenCode.permission_modes() {
-            assert_eq!(mode(name), PROFILE.own_mode(name));
-        }
         let terminal = Provider::OpenCode.acp().unwrap();
-        for alias in Provider::OpenCode.permission_mode_aliases() {
+        for name in Provider::OpenCode
+            .permission_modes()
+            .iter()
+            .chain(Provider::OpenCode.permission_mode_aliases())
+        {
+            let startup = launch(&launch_of("opencode", &["--agent", name], None)).unwrap();
             assert_eq!(
-                mode(alias),
-                PROFILE.own_mode(terminal.mode_meaning(alias)),
-                "{alias}"
+                startup.settings.mode.as_deref(),
+                Some(PROFILE.own_mode(terminal.mode_meaning(name))),
+                "{name}"
             );
         }
     }

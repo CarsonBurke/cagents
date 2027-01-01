@@ -112,14 +112,14 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::PublishBranchChanged { key, .. }
         | A::LoadMoreHistory { key, .. } => Reach::Project(key.project_id),
         // Opening a project or worktree row reads its checkout here. A
-        // heading that folds or retries instead dispatches that action,
-        // which answers for itself.
+        // heading that reads its folder again dispatches that action, which
+        // answers for itself.
         A::ActivateRow(activation) | A::ActivatePaletteWorkspace(activation) => {
             match activation.row() {
                 SelectionRow::Channel(_) | SelectionRow::Card(_) | SelectionRow::Bot(_) => {
                     Reach::Window
                 }
-                _ if !activation.opens_workspace() => Reach::Window,
+                _ if !activation.navigates() => Reach::Window,
                 row => Reach::Row(row),
             }
         }
@@ -160,6 +160,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::OpenWorktree { project_id, .. }
         | A::NewWorktree { project_id, .. }
         | A::BrowsePullRequests { project_id }
+        | A::OpenProjectPage(project_id)
         | A::RefreshProject { project_id, .. }
         | A::CreatePullRequest { project_id, .. } => Reach::Project(*project_id),
         A::RenameChannel(channel)
@@ -585,59 +586,25 @@ mod tests {
         ] {
             assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
         }
-        // With a channel under it, its heading folds on a click or Enter, as
-        // any project's does.
-        for project in &mut app.sidebar_model.projects {
-            project
-                .channels
-                .push(cagents_ui_kit::sidebar::SidebarChannel::new(
-                    crate::model::ChannelId::new(),
-                    "Fix the build".into(),
-                    false,
-                    None,
-                    true,
-                    1,
-                    true,
-                    1,
-                ));
-        }
-        let heading = |app: &Cagents| {
-            let project = app.sidebar_model.project(there).unwrap();
-            cagents_ui_kit::sidebar::navigation::Activation::project_heading(
-                project,
-                app.sidebar_state.listed_under(project),
-            )
-            .unwrap()
-        };
-        let fold = heading(&app);
-        assert!(!fold.opens_workspace());
+        // Its page reads its files here, and keys only move to its heading.
+        let page = cagents_ui_kit::sidebar::navigation::Activation::project_heading(
+            app.sidebar_model.project(there).unwrap(),
+        )
+        .unwrap();
         for action in [
-            SidebarAction::ActivateRow(fold.clone()),
-            SidebarAction::ActivatePaletteWorkspace(fold),
-            SidebarAction::NavigateRow {
-                row: SelectionRow::Project(there),
-                key: cosmic::iced::keyboard::key::Named::Enter,
-            },
+            SidebarAction::ActivateRow(page.clone()),
+            SidebarAction::ActivatePaletteWorkspace(page),
+            SidebarAction::OpenProjectPage(there),
         ] {
-            assert!(!app.refuse_sidebar_elsewhere(&action), "{action:?}");
+            assert!(app.refuse_sidebar_elsewhere(&action), "{action:?}");
+            assert!(refused(&app));
+            quiet(&mut app);
         }
-        let expanded = app.sidebar_state.project_expanded(there);
-        drop(app.update(Message::Sidebar(SidebarAction::ActivateRow(heading(&app)))));
-        assert_eq!(app.sidebar_state.project_expanded(there), !expanded);
-        assert!(!refused(&app));
-        // A folder's heading opens it, which reads it here.
-        let folder = app
-            .sidebar_model
-            .projects
-            .iter_mut()
-            .find(|project| project.id == there)
-            .unwrap();
-        folder.kind = crate::model::ProjectKind::Folder;
-        folder.channels.clear();
-        let open = heading(&app);
-        assert!(open.opens_workspace());
-        assert!(app.refuse_sidebar_elsewhere(&SidebarAction::ActivateRow(open)));
-        quiet(&mut app);
+        assert!(!app.refuse_sidebar_elsewhere(&SidebarAction::NavigateRow {
+            row: SelectionRow::Project(there),
+            key: cosmic::iced::keyboard::key::Named::Enter,
+        }));
+        assert!(!app.refuse_sidebar_elsewhere(&SidebarAction::OpenProjectPage(here)));
         // Reordering may move neither it nor anything to before it.
         for action in [
             SidebarAction::ReorderProject {

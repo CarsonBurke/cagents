@@ -933,6 +933,7 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    ProjectPage(project_page::Action),
     DeviceProjectTrust(device_project_trust::Action),
     DeviceWorktreeCleanup(device_worktree_cleanup::Action),
     /// Retains the typed draft until its per-field debounce expires.

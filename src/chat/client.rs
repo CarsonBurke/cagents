@@ -2406,6 +2406,7 @@ impl ClientHandle {
                             | crate::agent::Provider::Antigravity
                             | crate::agent::Provider::Muse
                             | crate::agent::Provider::OpenCode
+                            | crate::agent::Provider::Vibe
                     ) || (!direct_acp_resume && session.launch.session_id.is_none())
                         || session.proof.is_none()
                         || (session.terminal.is_some()

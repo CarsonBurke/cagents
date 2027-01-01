@@ -184,6 +184,7 @@ impl Cagents {
             existence: Existence::Open,
             kind: CardKind::PullRequests(view.clone()),
         };
+        let source = self.placement_anchor();
         let (index, durable_index) = self.pane_insertion_indices();
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card);
@@ -198,6 +199,7 @@ impl Cagents {
         }
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
         self.register_channel_card(card_id);
+        self.retain_beside_local(card_id, source);
         let mut pane = self.pull_request_pane(&view);
         pane.review.name_lists_after_pane(card_name(card_id));
         self.cards

@@ -96,12 +96,12 @@ impl PortablePermission {
             (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
             (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
             (Self::ReadOnly, Provider::Muse) => Ok(crate::agent::muse::READ_ONLY),
-            (Self::ReadOnly, Provider::Omp | Provider::OpenCode) => Err(format!(
+            (Self::ReadOnly, Provider::Omp | Provider::OpenCode | Provider::Vibe) => Err(format!(
                 "{} has no read-only permission mode; choose {}",
                 provider.label(),
                 provider.permission_mode_choices()
             )),
-            (Self::Ask, Provider::Claude | Provider::Antigravity) => Ok("default"),
+            (Self::Ask, Provider::Claude | Provider::Antigravity | Provider::Vibe) => Ok("default"),
             (Self::Ask, Provider::OpenCode) => Err(format!(
                 "{} has no permission mode that always asks; choose {}",
                 provider.label(),
@@ -110,7 +110,9 @@ impl PortablePermission {
             (Self::Ask, Provider::Codex) => Ok("untrusted/workspace-write"),
             (Self::Ask, Provider::Muse) => Ok("manual"),
             (Self::Ask, Provider::Omp) => Ok("always-ask"),
-            (Self::Edit, Provider::Claude | Provider::Antigravity) => Ok("acceptEdits"),
+            (Self::Edit, Provider::Claude | Provider::Antigravity | Provider::Vibe) => {
+                Ok("acceptEdits")
+            }
             (Self::Edit, Provider::Codex) => Ok("on-request/workspace-write"),
             (Self::Edit, Provider::Omp) => Ok("write"),
             (Self::Edit, Provider::Muse | Provider::OpenCode) => Err(format!(
@@ -118,9 +120,10 @@ impl PortablePermission {
                 provider.label(),
                 provider.permission_mode_choices()
             )),
-            (Self::Full, Provider::Claude | Provider::Antigravity | Provider::Muse) => {
-                Ok("bypassPermissions")
-            }
+            (
+                Self::Full,
+                Provider::Claude | Provider::Antigravity | Provider::Muse | Provider::Vibe,
+            ) => Ok("bypassPermissions"),
             (Self::Full, Provider::Codex) => Ok("never/danger-full-access"),
             (Self::Full, Provider::Omp) => Ok("yolo"),
             (Self::Full, Provider::OpenCode) => Err(format!(
@@ -493,11 +496,14 @@ impl Mode {
                 Self::Omp(Omp::Write),
                 Self::Omp(Omp::Yolo),
             ],
-            // Only the modes the agent has, the strictest of each tier.
+            // Only the modes every session of the agent has, the strictest of
+            // each tier.
             provider if provider.is_acp() => {
+                let unassured = provider.acp().map_or(&[][..], |acp| acp.unassured_modes);
                 let mut modes: Vec<_> = provider
                     .permission_modes()
                     .iter()
+                    .filter(|mode| !unassured.contains(mode))
                     .filter_map(|mode| match Self::parse(provider, mode) {
                         Some(Self::Acp(Claude::DontAsk, _)) => None,
                         Some(Self::Acp(mode, meaning)) => Some((mode, meaning)),
@@ -1057,7 +1063,13 @@ impl Ceiling {
             }
             (_, Some(_))
             | (
-                Some(Provider::Claude | Provider::Omp | Provider::Muse | Provider::OpenCode),
+                Some(
+                    Provider::Claude
+                    | Provider::Omp
+                    | Provider::Muse
+                    | Provider::OpenCode
+                    | Provider::Vibe,
+                ),
                 None,
             ) => None,
             (Some(provider), None) => Some(format!(
@@ -1299,6 +1311,13 @@ impl Ceiling {
             ClaudeSettings::Configured,
             Settings::Current,
         );
+        if provider == Provider::Vibe && crate::chat::vibe_configured_bypass(recipe) {
+            return Err(format!(
+                "{}, {so} it can't start a {label} terminal: {label}'s own settings (bypass_tool_permissions) may let one run everything without asking. Ask the person to start the terminal.",
+                self.describe("This agent"),
+                label = provider.label(),
+            ));
+        }
         let mode = match provider {
             Provider::Antigravity => antigravity_terminal_mode(recipe, arguments, mode)?,
             // Either approves everything, whatever `--approval-mode` says.
@@ -1357,9 +1376,18 @@ impl Ceiling {
             ClaudeSettings::Configured,
             Settings::Unread,
         );
-        if from_settings.get() {
+        let naming = if from_settings.get() {
+            Some("--permission-mode default".to_owned())
+        } else {
+            // An ACP agent without a mode of its own to fall back on.
+            provider
+                .acp()
+                .filter(|acp| acp.default_mode.is_none() && acp.named_mode(&options).is_none())
+                .map(|acp| format!("{} {}", acp.mode_option, acp.own_mode("default")))
+        };
+        if let Some(naming) = naming {
             return Err(format!(
-                "Name the mode {} starts in, as with --permission-mode default: the settings that would choose it can change after the terminal starts.",
+                "Name the mode {} starts in, as with {naming}: the settings that would choose it can change after the terminal starts.",
                 provider.label(),
             ));
         }
@@ -1829,7 +1857,7 @@ fn launched_mode(
                 _ => {}
             }
             let acp = provider.acp()?;
-            let named = last(&[acp.mode_option]).flatten();
+            let named = acp.named_mode(options);
             // OpenCode's settings may start it in any agent when its command
             // line names none.
             if provider == Provider::OpenCode && named.is_none() {
@@ -1839,7 +1867,7 @@ fn launched_mode(
             if provider == Provider::Muse && named == Some(crate::agent::muse::READ_ONLY) {
                 return None;
             }
-            let meaning = acp.mode_meaning(named.unwrap_or(acp.default_mode));
+            let meaning = acp.mode_meaning(named.or(acp.default_mode)?);
             // Its bypass is the switch above, never a value of its mode
             // option.
             if provider == Provider::Antigravity && meaning == BYPASS {
@@ -1939,6 +1967,11 @@ fn names_unranked_permissions(
         // `--auto` approves what the mode would ask about, and its settings
         // say what any other agent it starts in may do.
         Provider::OpenCode => mode.is_none() || options.iter().any(|(flag, _)| *flag == "--auto"),
+        // Each trusts a folder without asking, whose hooks and tool
+        // permissions then hold, or lets Vibe work in one more.
+        Provider::Vibe => options
+            .iter()
+            .any(|(flag, _)| matches!(*flag, "--trust" | "--worktree" | "--add-dir")),
         _ => false,
     }
 }
@@ -2029,6 +2062,20 @@ fn terminal_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&st
         },
         Provider::OpenCode => match flag {
             "--version" | "-v" | "--help" | "-h" => Some(Switch),
+            _ => None,
+        },
+        Provider::Vibe => match flag {
+            "--max-price"
+            | "--max-tokens"
+            | "--max-turns"
+            | "--output"
+            | "--output-dir"
+            | "--prompt-file"
+            | "--system-prompt-file"
+            | "--time-limit" => Some(Value),
+            // The optional value of `-p` and `--worktree` reads as a prompt.
+            "-p" | "--prompt" | "--worktree" | "--check-upgrade" | "--setup" | "--version"
+            | "-v" | "--help" | "-h" => Some(Switch),
             _ => None,
         },
     })?;

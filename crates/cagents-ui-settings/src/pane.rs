@@ -28,6 +28,7 @@ use super::{
 mod device_trust;
 mod font_picker;
 mod keyboard_page;
+pub mod project_page;
 mod worktree_cleanup;
 
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
@@ -63,6 +64,8 @@ pub enum Action {
         project: String,
         trusted: bool,
     },
+    /// What the page of a project was asked.
+    Project(project_page::Command),
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
     /// Asks the window's device again about automatic finished-worktree deletion.
@@ -734,7 +737,7 @@ fn trusted_projects_setting<'a>(
     let unanswered_rows = (!unanswered.is_empty()).then(|| {
         let rows = unanswered
             .iter()
-            .map(|answer| project_answer(answer, enabled));
+            .map(|answer| project_answer(answer, &answer.name, enabled));
         interaction::region_focus_fallback(
             widget::column::with_children(rows)
                 .spacing(space::S)
@@ -763,19 +766,20 @@ fn trusted_projects_setting<'a>(
     Some(if stacked { setting.stacked() } else { setting })
 }
 
-/// The switch of a project the settings list.
+/// The switch of a project that the person answered for.
 fn project_switch(project: &str) -> widget::Id {
     widget::Id::new(format!("settings.trust.{project}"))
 }
 
 /// A project's switch, or both answers where the person gave none: a switch
-/// would show it as off, while Claude Code runs what it doesn't hold back.
-fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
+/// would show it as off, while Claude Code runs what it doesn't hold back. It
+/// goes by `label`.
+fn project_answer<'a>(answer: &ProjectAnswer, label: &str, enabled: bool) -> Element<'a, Action> {
     let project = answer.project.clone();
     let Some(trusted) = answer.trusted else {
-        let choose = |label: &'static str, trusted| -> Element<'a, Action> {
-            ui_controls::button::secondary(label)
-                .name(format!("{label} {}", answer.name))
+        let choose = |verb: &'static str, trusted| -> Element<'a, Action> {
+            ui_controls::button::secondary(verb)
+                .name(format!("{verb} {}", answer.name))
                 .on_press_maybe(enabled.then(|| Action::TrustProject {
                     project: project.clone(),
                     trusted,
@@ -786,7 +790,7 @@ fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
         };
         return ui_controls::labeled_controls(
             widget::column::with_children(vec![
-                design::body(answer.name.clone()).into(),
+                design::body(label.to_owned()).into(),
                 design::caption(
                     "Not answered. Claude Code still runs its hooks and most MCP servers.",
                 )
@@ -801,7 +805,7 @@ fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
     };
     let toggle = ui_controls::field::toggle(trusted)
         .id(project_switch(&answer.project))
-        .label(answer.name.clone())
+        .label(label.to_owned())
         .spacing(space::M)
         .width(Length::Fill)
         .on_toggle_maybe(enabled.then_some(move |trusted| Action::TrustProject {
@@ -912,6 +916,14 @@ fn usage_choices(
     })
 }
 
+/// How a menu of accounts lists one.
+fn account_label(choice: &DefaultChoice) -> String {
+    match &choice.standing {
+        Some(standing) => format!("{} · {standing}", choice.label),
+        None => choice.label.clone(),
+    }
+}
+
 /// One provider's default-account choice: the accounts it has, each marked
 /// when it is the one new conversations start on.
 fn default_account_choice<'a>(
@@ -933,10 +945,7 @@ fn default_account_choice<'a>(
             .map_or(0, |index| index + 1),
     );
     let labels = std::iter::once("Auto".to_owned())
-        .chain(choices.iter().map(|choice| match &choice.standing {
-            Some(standing) => format!("{} · {standing}", choice.label),
-            None => choice.label.clone(),
-        }))
+        .chain(choices.iter().map(account_label))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
@@ -955,6 +964,7 @@ fn default_account_choice<'a>(
         Provider::Codex => "chatgpt openai",
         Provider::Claude => "anthropic",
         Provider::OpenCode => "opencode sst anomaly",
+        Provider::Vibe => "mistral vibe",
         _ => "",
     })
 }
@@ -3962,7 +3972,7 @@ mod keyboard_table_tests {
                 trusted,
                 off_with: None,
             };
-            let mut element = project_answer(&answer, true);
+            let mut element = project_answer(&answer, &answer.name, true);
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,

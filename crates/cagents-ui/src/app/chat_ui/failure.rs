@@ -522,7 +522,11 @@ fn provider_item_text(provider: Provider, item: &chat::Item) -> Option<&str> {
         } if match provider {
             Provider::Claude => matches!(name.as_str(), "Agent" | "Task"),
             Provider::Codex => matches!(name.as_str(), "spawnAgent" | "spawn_agent"),
-            Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => false,
+            Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode
+            | Provider::Vibe => false,
         } && Failure::parse(provider, output).is_some() =>
         {
             Some(output)

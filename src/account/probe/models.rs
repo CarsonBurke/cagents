@@ -149,7 +149,9 @@ async fn list(
         }
         Provider::Antigravity => acp::list_antigravity(account, program, search_path).await,
         Provider::Muse => muse::installed_catalog().await,
-        Provider::OpenCode => opencode::list_opencode(account, program, search_path).await,
+        Provider::OpenCode | Provider::Vibe => {
+            acp_account::list(account, program, search_path).await
+        }
         Provider::Omp => omp(account, program, search_path).await,
     }
 }

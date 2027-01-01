@@ -293,6 +293,20 @@ OPENCODE_LEVELS = {
         ("high", "High"),
     ],
 }
+# Mistral Vibe 3.2.10 lists `smart-approve` too, only where it is rolled out.
+VIBE_MODES = [
+    ("ask", "Ask", "Requires approval for tool executions"),
+    ("accept-edits", "Accept Edits", "Auto-approves file edits only"),
+    ("auto-approve", "Auto Approve", "Auto-approves all tool executions"),
+]
+VIBE_MODELS = [
+    ("devstral-2", "Fixture Devstral 2"),
+    ("mistral-large-latest", "Fixture Mistral Large"),
+]
+VIBE_LEVELS = {
+    "devstral-2": [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High")],
+    "mistral-large-latest": [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")],
+}
 # The agent's own commands, then the skills it can be asked for, which ACP
 # lists alike: Antigravity lists its commands first, Muse 1.4.24 marks those
 # taking an argument with an input hint. Antigravity's are 1.6.4's.
@@ -320,6 +334,17 @@ OWN_COMMANDS = {
         {"name": "init", "description": "Initialize project instructions"},
         {"name": "review", "description": "Review current changes"},
         {"name": "compact", "description": "Compact conversation history"},
+    ],
+    # Those of `vibe-acp` 3.2.10 that work in any session.
+    "vibe": [
+        {"name": "help", "description": "Show available commands and keyboard shortcuts"},
+        {"name": "compact",
+         "description": "Compact conversation history by summarizing. Optionally pass instructions to guide the summary",
+         "input": {"hint": "Optional instructions to guide the compaction summary"}},
+        {"name": "reload",
+         "description": "Reload configuration, agent instructions, and skills from disk"},
+        {"name": "log", "description": "Show path to current session log directory"},
+        {"name": "usage", "description": "Show Vibe plan usage and when it resets"},
     ],
 }
 SHARED_SKILLS = [
@@ -414,6 +439,52 @@ SHAPES = {
         "prompt_usage": None,
         "picks_names": False,
     },
+    "vibe": {
+        "program_prefixes": ("vibe",),
+        "agent_name": "@mistralai/mistral-vibe",
+        "agent_title": "Mistral Vibe",
+        "default_version": "3.2.10",
+        "auth_methods": [
+            {
+                "id": "vibe-setup",
+                "name": "Run Mistral Vibe setup",
+                "description": "Run `vibe --setup` in the terminal",
+                "type": "terminal",
+                "args": ["--setup"],
+            }
+        ],
+        "signed_out_message": "Authentication required: run `vibe --setup` to sign in to Mistral Vibe",
+        "modes": VIBE_MODES,
+        "default_mode": "accept-edits",
+        "models": VIBE_MODELS,
+        "default_model": "devstral-2",
+        "default_level": "medium",
+        "reasoning_option_id": "thinking",
+        "reasoning_option_name": "Thinking",
+        "all_levels": None,
+        "model_levels": VIBE_LEVELS,
+        "combined_models": False,
+        "resets_level_on_model_change": False,
+        "steers": False,
+        "auto_approve_modes": {"auto-approve"},
+        "own_commands": OWN_COMMANDS["vibe"],
+        "session_meta": None,
+        "session_capabilities": {
+            "close": {},
+            "delete": {},
+            "list": {},
+            "fork": {},
+            "resume": {},
+            "title": {},
+        },
+        "usage": {
+            "used": 1800,
+            "size": 256000,
+            "cost": {"amount": 0.0042, "currency": "USD"},
+        },
+        "prompt_usage": None,
+        "picks_names": False,
+    },
 }
 
 
@@ -441,6 +512,8 @@ if SHAPE == "agy":
             del ARGS[index:index + (1 if separator else 2)]
             break
 STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
+if SHAPE == "vibe" and not STATE and os.environ.get("VIBE_HOME"):
+    STATE = os.path.join(os.environ["VIBE_HOME"], "fixture")
 # Sign-in and switches are shared by this account's ACP and usage processes.
 MARKS = STATE
 APP_DATA = "antigravity-cli"
@@ -1043,8 +1116,11 @@ class Agent:
                 "session_capabilities", {"list": {}, "resume": {}, "close": {}}
             ),
         }
+        agent_info = {"name": PROFILE["agent_name"], "version": version()}
+        if "agent_title" in PROFILE:
+            agent_info["title"] = PROFILE["agent_title"]
         reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
-                   "agentInfo": {"name": PROFILE["agent_name"], "version": version()},
+                   "agentInfo": agent_info,
                    "authMethods": PROFILE["auth_methods"]})
 
     def on_session_new(self, id, params):
@@ -1127,6 +1203,23 @@ class Agent:
         session = self.sessions.pop(params.get("sessionId"), None)
         if session is not None:
             session.release_presence()
+        reply(id, {})
+
+    def on_session_delete(self, id, params):
+        sid = params.get("sessionId")
+        session = self.sessions.pop(sid, None)
+        if session is not None:
+            session.release_presence()
+        if sid:
+            index = self.index()
+            if sid in index:
+                index.pop(sid, None)
+                with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
+                    json.dump(index, saved)
+                    keep(saved)
+            session_file = Path(STATE) / "sessions" / f"{sid}.jsonl"
+            if session_file.exists():
+                unlink_fixture_file("FAKE_ACP_STATE", session_file)
         reply(id, {})
 
     def on_session_set_config_option(self, id, params):
@@ -2262,6 +2355,26 @@ def command_line(arguments):
                 print("0 credentials")
             else:
                 print("1 credentials")
+            return 0
+        return None
+    if SHAPE == "vibe":
+        if arguments in (["--version"], ["-v"]):
+            print(f"{os.path.basename(sys.argv[0])} {version()}")
+            return 0
+        marker = Path(STATE) / "signed-out"
+        if "--setup" in arguments:
+            require_fixture_home("FAKE_ACP_STATE", marker)
+            unlink_fixture_file("FAKE_ACP_STATE", marker)
+            vibe_home = Path(os.environ.get("VIBE_HOME") or (Path.home() / ".vibe"))
+            auth_marker = vibe_home / "auth_mechanism.json"
+            with open_fixture_write("HOME", auth_marker, "w") as saved:
+                json.dump({"mechanism": "fixture"}, saved)
+            print("Signed in to Mistral Vibe (fixture).")
+            return 0
+        if arguments[:1] == ["logout"]:
+            with open_fixture_write("FAKE_ACP_STATE", marker, "wb"):
+                pass
+            print("Logged out of Mistral Vibe.")
             return 0
         return None
     if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout"):

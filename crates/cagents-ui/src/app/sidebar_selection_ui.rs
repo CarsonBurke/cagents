@@ -436,7 +436,7 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn project_keyboard_activation_folds_or_retries_the_current_heading() {
+    fn enter_on_a_projects_heading_opens_its_page_or_reads_it_again() {
         let (mut app, project, _) = fixture();
         let enter = || {
             Message::Sidebar(SidebarAction::NavigateRow {
@@ -444,36 +444,36 @@ pub(in crate::app) mod tests {
                 key: keyboard::key::Named::Enter,
             })
         };
+        let expanded = app.sidebar_state.project_expanded(project);
         for kind in [ProjectKind::Folder, ProjectKind::Git] {
             app.sidebar_model.projects[0].kind = kind;
-            let expanded = app.sidebar_state.project_expanded(project);
             drop(app.update(enter()));
-            assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+            assert_eq!(app.project_page.project(), Some(project));
+            drop(app.open_utility_card(CardKind::Settings));
+            assert_eq!(app.project_page.project(), None);
         }
-        // Unreadable, it still folds the rows it lists.
+        // Unreadable, it still has a page, which says so.
         app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
-        let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
-        assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        assert_eq!(app.project_page.project(), Some(project));
+        drop(app.open_utility_card(CardKind::Settings));
         assert!(!app.sidebar_model.projects[0].reloading);
         // With no rows left, it reads the project again.
         let durable = Arc::make_mut(&mut app.durable);
         durable.channels.clear();
         durable.active_channel = None;
         app.refresh_sidebar_channels();
-        let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
-        assert_eq!(app.sidebar_state.project_expanded(project), expanded);
         assert!(app.sidebar_model.projects[0].reloading);
         drop(app.update(enter()));
+        assert_eq!(app.project_page.project(), None);
         assert_eq!(app.sidebar_state.project_expanded(project), expanded);
     }
 
-    /// Enter on a search that finds only an empty folder goes into the
-    /// folder, as a search finding a pane goes to the pane: with nothing
-    /// under its heading, there is nothing to fold.
+    /// Enter on a search that finds only a project goes to the project, as a
+    /// search finding a pane goes to the pane.
     #[test]
-    fn entering_a_search_that_finds_only_a_folder_opens_it() {
+    fn entering_a_search_that_finds_only_a_folder_opens_its_page() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let folder = ProjectId::new();
         app.sidebar_model.projects.push(
@@ -491,16 +491,13 @@ pub(in crate::app) mod tests {
             "fieldnotes".into(),
         ))));
         assert_eq!(app.visible_sidebar_rows(), [SelectionRow::Project(folder)]);
-        let expanded = app.sidebar_state.project_expanded(folder);
         drop(app.update(Message::Sidebar(SidebarAction::OpenFirstSearchResult)));
-        assert_eq!(app.sidebar_state.project_expanded(folder), expanded);
+        assert_eq!(app.project_page.project(), Some(folder));
         assert_eq!(
-            app.sidebar_state
-                .active_worktree()
-                .map(|key| key.canonical_path.clone()),
-            Some("/fieldnotes".into()),
-            "the folder's root is where the user now works"
+            app.active_workspace.as_deref(),
+            Some(Path::new("/fieldnotes"))
         );
+        assert!(app.durable.channels.is_empty(), "looking starts nothing");
     }
 
     /// Left and Right fold and unfold a project, which a search shows open
