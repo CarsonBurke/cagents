@@ -335,14 +335,11 @@ mod tests {
             Some(Placement::Channel(crate::model::ChannelId::new()));
         asked.channel_title = Some("Review queue".into());
         assert_eq!(opens_in(&asked).unwrap(), "Channel “Review queue”");
-        let worktree = |path: &str| {
-            Some(Placement::Worktree {
-                repository: "/fixture".into(),
-                path: path.into(),
-            })
-        };
         // A saved channel's title cannot relabel a worktree.
-        asked.definition.agent.target.placement = worktree("/fixture/feature branch");
+        asked.definition.agent.target.placement = Some(Placement::Worktree {
+            repository: "/fixture".into(),
+            path: "/fixture/feature branch".into(),
+        });
         assert_eq!(
             opens_in(&asked).unwrap(),
             "Worktree /fixture/feature branch"
