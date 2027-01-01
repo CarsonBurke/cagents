@@ -1680,16 +1680,27 @@ impl SidebarCard {
     /// How well the row matches a search: by its title, or by the checkout
     /// it runs in, as that checkout's own row would, or by its folder.
     fn search_rank(&self, project: Option<&SidebarProject>, query: &str) -> Option<usize> {
-        search_score(&self.folded_title, query)
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(project, query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        project: Option<&SidebarProject>,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        prepared
+            .score(&self.folded_title)
             .into_iter()
             .chain(
                 project
                     .and_then(|project| self.checkout_row(project))
-                    .and_then(|checkout| checkout.search_rank(query)),
+                    .and_then(|checkout| checkout.search_rank_prepared(query, prepared)),
             )
             .chain(
                 self.folder_path()
-                    .and_then(|path| search_score(&fold(&path), query)),
+                    .and_then(|path| prepared.score(&fold(&path))),
             )
             .min()
     }
@@ -2218,7 +2229,16 @@ impl SidebarProject {
     }
 
     fn search_rank(&self, query: &str) -> Option<usize> {
-        search_score(&self.chrome.folded_name, query).or_else(|| {
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        prepared.score(&self.chrome.folded_name).or_else(|| {
             query
                 .contains('/')
                 .then(|| self.chrome.folded_repository.find(query))
@@ -2604,6 +2624,7 @@ impl SidebarWorktree {
     }
 
     /// Whether a folded query finds this row.
+    #[cfg(test)]
     pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
@@ -2611,19 +2632,31 @@ impl SidebarWorktree {
     /// How well a folded query finds this row, lower first; `None` when it
     /// does not.
     pub fn search_rank(&self, query: &str) -> Option<usize> {
-        search_score(&self.chrome.folded_label, query)
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        let label = self.chrome.folded_label.as_ref();
+        prepared
+            .score(label)
             .into_iter()
             .chain(
                 self.chrome
                     .folded_branch
                     .as_deref()
-                    .and_then(|branch| search_score(branch, query)),
+                    .filter(|branch| *branch != label)
+                    .and_then(|branch| prepared.score(branch)),
             )
             .chain(
                 self.chrome
                     .folded_pr_title
                     .as_deref()
-                    .and_then(|title| search_score(title, query)),
+                    .and_then(|title| prepared.score(title)),
             )
             .min()
             .or_else(|| {
@@ -4322,28 +4355,29 @@ impl NavigationListState {
         project: &'a SidebarProject,
         compact: bool,
     ) -> Vec<&'a SidebarWorktree> {
+        let query = project_filter_query(self, compact);
+        if !query.is_empty() {
+            let prepared = crate::search_match::PreparedQuery::new(&query);
+            let whole = project.search_rank_prepared(&query, &prepared).is_some();
+            return self
+                .drawn_worktrees_ranked(project, &query, &prepared, whole)
+                .into_iter()
+                .map(|(worktree, _)| worktree)
+                .collect();
+        }
+        self.drawn_unfiltered_worktrees(project)
+    }
+
+    fn drawn_unfiltered_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> Vec<&'a SidebarWorktree> {
         use crate::settings::SidebarWorktrees;
-        // The Attention list names panes instead.
         if self.filter != SidebarFilter::All
             || !self.shows_checkouts(project.id)
             || project.stand_in().is_some()
+            || !self.project_expanded(project.id)
         {
-            return Vec::new();
-        }
-        let selected = self.selected_worktree(project);
-        let query = project_filter_query(self, compact);
-        if !query.is_empty() {
-            // What a search finds shows even in a folded project.
-            let whole = project.matches(&query);
-            return project
-                .worktrees
-                .iter()
-                .filter(|worktree| {
-                    whole || selected == Some(worktree.id) || worktree.matches(&query)
-                })
-                .collect();
-        }
-        if !self.project_expanded(project.id) {
             return Vec::new();
         }
         if self.worktree_display(project.id) == SidebarWorktrees::Expanded
@@ -4352,13 +4386,43 @@ impl NavigationListState {
             return project.worktrees.iter().collect();
         }
         let primary = project.primary_row();
-        let selected = selected
+        let selected = self
+            .selected_worktree(project)
             .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
             .filter(|selected| primary != Some(*selected));
         [primary, selected]
             .into_iter()
             .flatten()
             .map(|row| &project.worktrees[row])
+            .collect()
+    }
+
+    fn drawn_worktrees_ranked<'a>(
+        &self,
+        project: &'a SidebarProject,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+        project_matches: bool,
+    ) -> Vec<(&'a SidebarWorktree, usize)> {
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+        {
+            return Vec::new();
+        }
+        let selected = self.selected_worktree(project);
+        // What a search finds shows even in a folded project.
+        project
+            .worktrees
+            .iter()
+            .filter_map(|worktree| {
+                let rank = worktree.search_rank_prepared(query, prepared);
+                if project_matches || selected == Some(worktree.id) || rank.is_some() {
+                    Some((worktree, rank.unwrap_or(usize::MAX)))
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 

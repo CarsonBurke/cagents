@@ -1149,7 +1149,15 @@ impl Cagents {
                 }
                 handled!(flow)
             }
-            Message::Sidebar(action) => handled!(self.update_sidebar(action)),
+            Message::Sidebar(action) => {
+                let narrow = matches!(action, SidebarAction::SearchChanged(_))
+                    && !self.update_tail_may_close_or_commit();
+                let task = handled!(self.update_sidebar(action));
+                if narrow {
+                    projection = Projection::Unchanged;
+                }
+                task
+            }
             Message::InspectorSidebar(card, action) => {
                 let previous = self.inspector_action_card.replace(card);
                 let result = self.update_sidebar(action);
