@@ -848,7 +848,10 @@ impl Cagents {
             .durable
             .channels
             .iter()
-            .find(|channel| source.is_some_and(|source| channel.cards.contains(&source)))
+            .find(|channel| match source {
+                Some(source) => channel.cards.contains(&source),
+                None => !self.slots_shown() && self.durable.active_channel == Some(channel.id),
+            })
             .map(|channel| (channel.id, channel.project_id));
         let scope = if channel.is_some() {
             None
@@ -1006,7 +1009,9 @@ impl Cagents {
                 durable.card_scopes.insert(card, scope.clone());
                 self.worktree_owners.insert(card, scope);
             }
-            if let Some((owner, _)) = channel
+            if source.is_none() {
+                self.register_channel_card(card);
+            } else if let Some((owner, _)) = channel
                 && let Some(channel) = Arc::make_mut(&mut self.durable)
                     .channels
                     .iter_mut()

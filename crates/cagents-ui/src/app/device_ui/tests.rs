@@ -6768,6 +6768,54 @@ fn clicking_listed_file_closes_dialog_and_opens_repository_pane() {
     );
 }
 
+/// A channel with no panes has nothing to place the file beside. It is filed
+/// in that channel, or the window would go on showing the channel without it.
+#[test]
+fn a_listed_file_opens_in_the_shown_channel_when_it_has_no_panes() {
+    let mut app = listed_files();
+    let project_id = crate::model::ProjectId::new();
+    let [elsewhere, shown] = ["Planning", "Handover"].map(|title| {
+        let id = crate::model::ChannelId::new();
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .push(crate::model::ProjectChannel {
+                title_source: crate::model::ChannelTitleSource::Manual,
+                id,
+                project_id,
+                title: title.into(),
+                ordinal: 0,
+                shared: false,
+                cards: Vec::new(),
+                focused: None,
+                checkout: None,
+            });
+        id
+    });
+    Arc::make_mut(&mut app.durable).active_channel = Some(shown);
+    assert_eq!(app.workspace.focused(), None);
+
+    drop(app.update_device(Action::Read("notes.txt".into())));
+
+    let opened = app.workspace.focused().expect("the file's pane is shown");
+    let channel = |id| {
+        app.durable
+            .channels
+            .iter()
+            .find(|channel| channel.id == id)
+            .expect("the channel stays")
+    };
+    assert_eq!(channel(shown).cards, [opened]);
+    assert_eq!(channel(shown).focused, Some(opened));
+    assert!(channel(elsewhere).cards.is_empty());
+    let CardKind::Repository(view) = &app.card_state(opened).unwrap().kind else {
+        panic!("a file opens in an editor pane")
+    };
+    assert_eq!(
+        view.project, project_id,
+        "the pane is its channel's project's"
+    );
+}
+
 /// `RepositoryAction::OpenInSystemApp` copies the selected remote file with
 /// `asker = Some(card)`, ignores local and non-openable panes (`None`,
 /// `Loading`, `Failed`, `NotRegularFile`, `Symlink`), and refuses panes on
