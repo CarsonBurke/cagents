@@ -858,7 +858,9 @@ impl Runtime {
             specs.push(LogicalRowSpec {
                 key: 0,
                 revision: hash_value(says),
-                estimate: 32.0,
+                // As tall as it is drawn, so whoever reaches the top of the chat
+                // isn't moved by measuring it.
+                estimate: design::line_body() + 2.0 * step::GAP_S,
                 aliases: Rc::from([]),
                 rhythm: Some(Rhythm::Opening),
                 footer: 0.0,
