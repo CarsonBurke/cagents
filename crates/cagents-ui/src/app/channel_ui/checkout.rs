@@ -525,6 +525,7 @@ impl Cagents {
                 continue;
             };
             tracing::info!(?root, panes = cards.len(), %id, "moved a strip's panes into its channel");
+            self.release_strip_pages(&cards);
             if let Some(channel) = Arc::make_mut(&mut self.durable)
                 .channels
                 .iter_mut()
@@ -1650,6 +1651,18 @@ mod tests {
         pane
     }
 
+    /// The pull requests of the project in `folder`.
+    fn pull_requests_pane(folder: &Path) -> CardState {
+        let mut pane = strip_pane(folder);
+        pane.kind = CardKind::PullRequests(crate::model::PullRequestView {
+            repository: folder.to_path_buf(),
+            selected_number: None,
+            file_panel_width: None,
+            file_panel_collapsed: None,
+        });
+        pane
+    }
+
     impl Fixture {
         /// The window holds the daemon's model, so adoption may run.
         fn connect(&mut self) {
@@ -2647,6 +2660,29 @@ mod tests {
         }
     }
 
+    /// An editor the strip kept from the other windows is shared by the
+    /// channel it joins, unless one of them had closed it.
+    #[test]
+    fn an_editor_adopted_from_a_strip_is_shared_unless_it_was_closed() {
+        for closed in [false, true] {
+            let mut fixture = fixture();
+            let linked = fixture.linked.path().to_path_buf();
+            let pane = file_pane(&linked);
+            Arc::make_mut(&mut fixture.app.durable).cards = vec![pane.clone()].into();
+            let channel = fixture.channel(1, Some(&linked));
+            fixture.app.retain_local_pane(pane.id);
+            fixture.connect();
+            if closed {
+                fixture.app.shared_views.closed.insert(pane.id);
+            }
+
+            fixture.app.adopt_strip_cards();
+
+            assert_eq!(fixture.cards(channel), [pane.id]);
+            assert_eq!(kept_here(&fixture.app, pane.id), closed);
+        }
+    }
+
     /// The channel that goes when two were made for the same panes takes none
     /// of them with it: they show in the one that stayed, on screen.
     #[test]
@@ -2776,6 +2812,10 @@ mod tests {
 
     impl OnStrip {
         fn new() -> Self {
+            Self::holding(|linked| [strip_pane(linked), strip_pane(linked)])
+        }
+
+        fn holding(shown: impl FnOnce(&Path) -> [CardState; 2]) -> Self {
             use crate::workspace_model::views::{Pane, Scope, View};
             let mut fixture = fixture();
             let linked = fixture.linked.path().to_path_buf();
@@ -2796,7 +2836,7 @@ mod tests {
             assert!(fixture.app.install_workspace_model_snapshot(model));
             fixture.app.shared_views.initialize(scope, vec![listed]);
             fixture.app.channel_ui.strip_adoption_pending = false;
-            let shown = [strip_pane(&linked), strip_pane(&linked)];
+            let shown = shown(&linked);
             let (publisher, requests) = crate::app::workspace_model_sync::test_model_channel();
             fixture.app.workspace_model_tx = publisher;
             let mut on_strip = Self {
@@ -2811,14 +2851,15 @@ mod tests {
             on_strip
         }
 
-        /// Puts the two terminals in the strip and the window on them.
+        /// Puts the two panes in the strip and the window on them.
         fn show(&mut self) {
             let app = &mut self.fixture.app;
             let [first, second] = &self.shown;
             let durable = Arc::make_mut(&mut app.durable);
             durable.cards.insert(0, first.clone());
             durable.cards.push(second.clone());
-            // As a terminal started from a shell is: no view lists it.
+            // As a terminal started from a shell is, or an editor opened from
+            // a project's page: no view lists it.
             app.retain_local_pane(first.id);
             app.retain_local_pane(second.id);
             drop(app.select_worktree(self.linked.clone(), false));
@@ -2839,7 +2880,7 @@ mod tests {
             assert_eq!(app.workspace.focused(), Some(first.id));
         }
 
-        /// The window shows the channel with the two terminals in it.
+        /// The window shows the channel with the two panes in it.
         fn assert_moved(&self, case: &str) {
             let app = &self.fixture.app;
             assert_eq!(app.durable.active_channel, Some(self.channel), "{case}");
@@ -2899,6 +2940,46 @@ mod tests {
                 operation,
                 error: "the pane limit is reached".into(),
             }));
+        }
+
+        /// The daemon lists `new`, just opened in the channel.
+        fn accept(&mut self, new: CardId) {
+            use crate::app::workspace_model_sync::ModelUpdate;
+            use crate::workspace_model::views::{Pane, Scope};
+            let app = &mut self.fixture.app;
+            let mut model = app.workspace_model.clone();
+            model.sequence += 1;
+            let revision = model.sequence;
+            let view = model
+                .views
+                .iter_mut()
+                .find(|view| view.scope == Scope::Channel(self.channel))
+                .unwrap();
+            view.revision = revision;
+            view.panes
+                .push(Pane::from_card(app.card_state(new).unwrap(), None).unwrap());
+            drop(app.update(Message::WorkspaceModelObserved(Box::new(
+                ModelUpdate::Read(model),
+            ))));
+        }
+
+        /// The panes the daemon was asked to add to the channel since it was
+        /// last looked at.
+        fn asked_for(&mut self) -> Vec<CardId> {
+            use crate::workspace_model::{
+                ModelEdit,
+                views::{Change, Scope},
+            };
+            std::iter::from_fn(|| self.requests.try_recv_request().ok())
+                .filter_map(|request| match request.edit {
+                    ModelEdit::ChangeView {
+                        scope: Scope::Channel(id),
+                        change: Change::Insert { pane, .. },
+                        ..
+                    } if id == self.channel => Some(pane.id),
+                    _ => None,
+                })
+                .collect()
         }
 
         fn close(&mut self, id: CardId) {
@@ -3052,24 +3133,10 @@ mod tests {
     #[test]
     fn an_accepted_new_pane_ends_the_strips_move() {
         use crate::app::workspace_model_sync::ModelUpdate;
-        use crate::workspace_model::views::{Pane, Scope};
         let mut on_strip = OnStrip::new();
         let new = on_strip.open_terminal();
+        on_strip.accept(new);
         let app = &mut on_strip.fixture.app;
-        let mut model = app.workspace_model.clone();
-        model.sequence += 1;
-        let revision = model.sequence;
-        let view = model
-            .views
-            .iter_mut()
-            .find(|view| view.scope == Scope::Channel(on_strip.channel))
-            .unwrap();
-        view.revision = revision;
-        view.panes
-            .push(Pane::from_card(app.card_state(new).unwrap(), None).unwrap());
-        drop(app.update(Message::WorkspaceModelObserved(Box::new(
-            ModelUpdate::Read(model),
-        ))));
         drop(app.focus_workspace_card(on_strip.shown[0].id));
 
         drop(
@@ -3080,6 +3147,78 @@ mod tests {
         );
 
         on_strip.assert_moved("a later refusal");
+    }
+
+    fn kept_here(app: &Cagents, card: CardId) -> bool {
+        app.durable.local_only_cards.contains(&card)
+    }
+
+    /// A file and a pull request opened from a project's page were in this
+    /// window alone for want of a strip that takes them. Their channel's other
+    /// windows get them once the daemon has taken the pane they moved for.
+    #[test]
+    fn moved_file_and_pull_request_panes_are_shared_with_the_channel() {
+        let mut on_strip =
+            OnStrip::holding(|linked| [file_pane(linked), pull_requests_pane(linked)]);
+        let panes = on_strip.shown.each_ref().map(|pane| pane.id);
+        let new = on_strip.open_terminal();
+        assert_eq!(on_strip.asked_for(), [new], "the move can still be refused");
+        assert!(panes.iter().all(|&id| kept_here(&on_strip.fixture.app, id)));
+
+        on_strip.accept(new);
+
+        let asked = on_strip.asked_for();
+        assert_eq!(asked.len(), 2, "{asked:?}");
+        assert!(panes.iter().all(|id| asked.contains(id)));
+        let app = &on_strip.fixture.app;
+        assert!(!panes.iter().any(|&id| kept_here(app, id)));
+        assert!(
+            app.status
+                .as_ref()
+                .is_none_or(|notice| !notice.message.contains("open only in this window")),
+        );
+        on_strip.assert_moved("the daemon took the new pane");
+    }
+
+    /// An editor another window closed isn't put back in front of it, and a
+    /// terminal started from a shell stays this window's own.
+    #[test]
+    fn a_moved_editor_that_was_closed_elsewhere_is_not_shared_again() {
+        let mut on_strip = OnStrip::holding(|linked| [strip_pane(linked), file_pane(linked)]);
+        let [terminal, editor] = on_strip.shown.each_ref().map(|pane| pane.id);
+        on_strip.fixture.app.shared_views.closed.insert(editor);
+        let new = on_strip.open_terminal();
+
+        on_strip.accept(new);
+
+        assert_eq!(on_strip.asked_for(), [new]);
+        assert!(kept_here(&on_strip.fixture.app, terminal));
+    }
+
+    /// Back in the strip, which shares nothing new, an editor is in this
+    /// window alone as before. Where it stays in the channel after the new
+    /// pane was refused, the channel shares it.
+    #[test]
+    fn a_refused_move_shares_an_editor_only_where_it_stays() {
+        for stays in [false, true] {
+            let mut on_strip = OnStrip::holding(|linked| [file_pane(linked), strip_pane(linked)]);
+            let editor = on_strip.shown[0].id;
+            let new = on_strip.open_terminal();
+            if stays {
+                drop(on_strip.fixture.app.focus_workspace_card(on_strip.own));
+            }
+
+            on_strip.refuse(new);
+
+            if stays {
+                on_strip.assert_moved("the person is in another pane");
+                assert_eq!(on_strip.asked_for(), [editor]);
+            } else {
+                on_strip.assert_on_strip();
+                assert!(on_strip.asked_for().is_empty());
+            }
+            assert_eq!(kept_here(&on_strip.fixture.app, editor), !stays);
+        }
     }
 
     /// A pane opened later in the channel isn't the one the others moved for,
