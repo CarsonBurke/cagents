@@ -6,7 +6,13 @@
 #[allow(dead_code, reason = "each test uses part of the shared support")]
 mod support;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use cagents_browser::{
     agent::Profile,
@@ -237,6 +243,8 @@ fn agents_page(name: &str, shown: [bool; 2]) -> (Host, Host, String) {
     let two = one.beside();
     two.open_agents(url.clone(), agent(), page, shown[1]);
     assert!(is_elsewhere(&two));
+    // Which says what it waits for.
+    two.until(|event| titled(event, "load 1"));
     (one, two, url)
 }
 
@@ -251,6 +259,7 @@ fn an_agents_page_is_in_the_window_that_asks_for_it() {
 
     navigate(&one, format!("{url}#one"));
     one.until(|event| titled(event, "load 1 one"));
+    two.until(|event| titled(event, "load 1 one"));
     two.send(Request::Take { pane: PANE });
     assert!(is_elsewhere(&one));
     assert!(!is_elsewhere(&two));
@@ -336,6 +345,31 @@ fn an_agents_page_stays_when_its_window_lets_go() {
     three.leave();
     assert!(!is_elsewhere(&four));
     four.until(|event| titled(event, "load 2"));
+}
+
+/// It is over for the windows that wait for it too, which don't open it again.
+#[test]
+fn an_agents_page_that_closed_itself_is_over_where_it_is_awaited() {
+    let over = Arc::new(AtomicBool::new(false));
+    let served = over.clone();
+    let base = support::serve(move |path| match path {
+        "/over" => served.load(Ordering::Relaxed).to_string(),
+        _ => "<title>open</title><script>setInterval(async () => { \
+              if (await (await fetch('/over')).text() === 'true') close() }, 50)</script>"
+            .into(),
+    });
+    let url = format!("{base}page");
+    let page = BrowserId::new();
+    let one = Host::start("shared-host-page-closes");
+    one.open_agents(url.clone(), agent(), page, true);
+    one.until(|event| titled(event, "open"));
+    let two = one.beside();
+    two.open_agents(url, agent(), page, true);
+    assert!(is_elsewhere(&two));
+    over.store(true, Ordering::Relaxed);
+    let closed = |event: &Event| matches!(event, Event::Closed { pane: PANE }).then_some(());
+    one.until(closed);
+    two.until(closed);
 }
 
 /// The one that ends isn't handed on: a window that waits opens its own.

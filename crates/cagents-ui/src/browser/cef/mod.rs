@@ -498,6 +498,15 @@ impl Card {
         self.settle_waiting();
     }
 
+    /// Waits no more for a page in another window, without one of its own: its
+    /// history stays closed, not as if the page came.
+    fn page_elsewhere_closed(&mut self) {
+        if std::mem::take(&mut self.elsewhere) {
+            self.events.semantic(BrowserEvent::Elsewhere(false));
+            self.settle_waiting();
+        }
+    }
+
     /// A page that isn't here to load isn't loading.
     fn settle_waiting(&mut self) {
         let change = self.loading.set_waiting(self.waiting || self.elsewhere);
@@ -1012,11 +1021,7 @@ impl Client {
             if pane.is_some() {
                 card.set_connected(false);
                 card.set_waiting(false);
-                // Not as if its page came: its history stays closed.
-                if std::mem::take(&mut card.elsewhere) {
-                    card.events.semantic(BrowserEvent::Elsewhere(false));
-                    card.settle_waiting();
-                }
+                card.page_elsewhere_closed();
                 card.pdf_fetch_lost(downloads);
                 // A closed browser has no text field for an input method, and
                 // its pointer shape goes with it.
@@ -2688,6 +2693,7 @@ impl Client {
                 lost_downloads = Some((pane, DOWNLOAD_CLOSED_BY_PAGE));
                 card.history.close(&mut card.restore);
                 card.set_connected(false);
+                card.page_elsewhere_closed();
                 card.surface = None;
                 let change = card.loading.closed();
                 card.emit_loading(change);
@@ -4328,6 +4334,56 @@ mod tests {
             said.iter()
                 .any(|event| matches!(event, BrowserEvent::Elsewhere(false))),
             "{said:?}"
+        );
+    }
+
+    /// What the host says of a page in another window reaches the pane that waits
+    /// for it: its title, and that it closed itself, which closes the pane as it
+    /// does the one that had it.
+    #[test]
+    fn a_pane_hears_the_title_and_the_end_of_a_page_in_another_window() {
+        let pane = PaneId(1);
+        let (mut client, _teardown) = test_client_with_card(pane, true);
+        let said = |client: &Client| -> Vec<_> {
+            std::iter::from_fn(|| client.cards[0].events.try_recv().ok()).collect()
+        };
+        client.host_event(
+            Event::Elsewhere {
+                pane,
+                elsewhere: true,
+            },
+            Vec::new(),
+        );
+        client.host_event(
+            Event::Title {
+                pane,
+                title: Some("Inbox (3)".into()),
+            },
+            Vec::new(),
+        );
+        let events = said(&client);
+        assert!(
+            events.iter().any(|event| matches!(
+                event,
+                BrowserEvent::TitleChanged(Some(title)) if title == "Inbox (3)"
+            )),
+            "{events:?}"
+        );
+
+        client.host_event(Event::Closed { pane }, Vec::new());
+        let card = &client.cards[0];
+        assert!(!card.elsewhere && card.pane.is_none() && card.closed_by_page);
+        let events = said(&client);
+        let at = |sought: fn(&BrowserEvent) -> bool| events.iter().position(sought);
+        let here = at(|event| matches!(event, BrowserEvent::Elsewhere(false)));
+        let closed = at(|event| matches!(event, BrowserEvent::ClosedByContent));
+        assert!(here.is_some() && here < closed, "{events:?}");
+        assert!(
+            !events.iter().any(|event| matches!(
+                event,
+                BrowserEvent::LoadStateChanged(state) if state == "Started"
+            )),
+            "{events:?}"
         );
     }
 

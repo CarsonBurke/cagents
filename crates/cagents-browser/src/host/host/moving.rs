@@ -66,10 +66,11 @@ fn page(host: &Host, id: BrowserId) -> Option<(PaneId, &Pane)> {
 /// it is to open the page itself.
 pub(super) fn join(pane: PaneId, apart: Apart) -> Result<(), Apart> {
     let id = apart.id;
-    with_host(|host| match page(host, id) {
+    let title = with_host(|host| match page(host, id) {
         Some((_, state)) if apart.fits(state) => {
+            let title = state.title.clone();
             host.apart.insert(pane, apart);
-            Ok(())
+            Ok(title)
         }
         _ => Err(apart),
     })?;
@@ -80,6 +81,7 @@ pub(super) fn join(pane: PaneId, apart: Apart) -> Result<(), Apart> {
         },
         Vec::new(),
     );
+    send(Event::Title { pane, title }, Vec::new());
     settle(id);
     Ok(())
 }
@@ -207,6 +209,39 @@ pub(super) fn gone(id: BrowserId) {
     if let Some(pane) = waits {
         open_anew(pane);
     }
+}
+
+/// The agent's page `id` closed itself, or its agent closed it. It is over for
+/// the windows that wait for it too, unless one has a page of its own for it.
+pub(super) fn over(id: BrowserId) {
+    let waiting = with_host(|host| {
+        if host.quitting || page(host, id).is_some() {
+            return Vec::new();
+        }
+        waiting(host, id)
+    });
+    for pane in waiting {
+        drop_apart(pane);
+    }
+}
+
+/// The panes that wait for the agent's page `id`.
+fn waiting(host: &Host, id: BrowserId) -> Vec<PaneId> {
+    let waiting = host.apart.iter().filter(|(_, apart)| apart.id == id);
+    waiting.map(|(pane, _)| *pane).collect()
+}
+
+/// The panes to tell what is said of the page in `pane`: its own, and those that
+/// wait for it.
+pub(super) fn told(host: &Host, pane: PaneId) -> Vec<PaneId> {
+    let id = host.panes.get(&pane).and_then(|state| state.id);
+    let mut told = vec![pane];
+    if let Some(id) = id
+        && page(host, id).is_some_and(|(page, _)| page == pane)
+    {
+        told.extend(waiting(host, id));
+    }
+    told
 }
 
 /// Brings the page `pane` waits for to its window, or opens it there if no

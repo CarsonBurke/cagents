@@ -4972,11 +4972,8 @@ pub fn closed(pane: PaneId) {
         let (id, retired, pending_downloads) = match host.panes.remove(&pane) {
             Some(mut state) => {
                 let pending = std::mem::take(&mut state.pending_downloads);
-                // One that closed itself, or that its agent closed, is over
-                // for the windows that wait for it too.
-                let id = state
-                    .id
-                    .filter(|_| state.closing || state.stopped || state.retiring);
+                let asked = state.closing || state.stopped || state.retiring;
+                let id = state.id.map(|id| (id, asked));
                 (id, release_targets(host, &mut state), pending)
             }
             None => (None, None, Vec::new()),
@@ -5002,8 +4999,10 @@ pub fn closed(pane: PaneId) {
         send(Event::PoolRetired { pane, pool }, Vec::new());
     }
     send(Event::Closed { pane }, Vec::new());
-    if let Some(id) = id {
-        moving::gone(id);
+    match id {
+        Some((id, true)) => moving::gone(id),
+        Some((id, false)) => moving::over(id),
+        None => {}
     }
     if last {
         quit_message_loop();
@@ -6002,14 +6001,18 @@ pub fn loading(pane: PaneId, loading: bool) {
     send(Event::Loading { pane, loading }, Vec::new());
 }
 
-/// Reports the title `pane`'s page wrote.
+/// Reports the title `pane`'s page wrote, also to the windows that wait for it.
 pub fn titled(pane: PaneId, title: Option<String>) {
-    with_host(|host| {
+    let told = with_host(|host| {
         if let Some(state) = host.panes.get_mut(&pane) {
             state.title.clone_from(&title);
         }
+        moving::told(host, pane)
     });
-    send(Event::Title { pane, title }, Vec::new());
+    for pane in told {
+        let title = title.clone();
+        send(Event::Title { pane, title }, Vec::new());
+    }
 }
 
 /// The process that showed `pane`'s page ended, and the page with it.
