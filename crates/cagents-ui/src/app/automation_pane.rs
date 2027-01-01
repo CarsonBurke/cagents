@@ -276,6 +276,18 @@ impl Cagents {
         .map(cosmic::Action::App)
     }
 
+    /// [`Self::look_at_automation_pane`] for every pane in view, once the
+    /// window hears whose runs there are. One restored with the window came
+    /// into view before there was anyone to ask.
+    pub(super) fn look_at_automation_panes_in_view(&self) -> Task<Message> {
+        Task::batch(
+            self.workspace
+                .mounted_visibility()
+                .filter(|(_, visibility)| *visibility == VisibilityClass::Visible)
+                .map(|(card, _)| self.look_at_automation_pane(card)),
+        )
+    }
+
     /// Holds a pane still in view that its automation keeps.
     pub(super) fn automation_pane_seen(&mut self, card: CardId, registry: uuid::Uuid, kept: bool) {
         if kept
