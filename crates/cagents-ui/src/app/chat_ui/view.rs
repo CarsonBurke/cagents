@@ -1991,6 +1991,8 @@ enum QueueTiming {
     AfterStop,
     /// Held for the reader once the turn being stopped has.
     HeldByStop,
+    /// Goes in no sooner than a question or approval shown above is answered.
+    WaitingForAnswer,
     /// Held until the reader sends or removes it, as the conversation may
     /// already have it.
     Check,
@@ -2084,6 +2086,10 @@ impl QueueTiming {
                 Some(Icon::Pending),
                 "Sent once this chat's agent has connected",
             ),
+            Self::WaitingForAnswer => (
+                Some(Icon::AgentWaiting),
+                "Sent when this turn ends, after you answer",
+            ),
             Self::Held => (
                 Some(Icon::AgentWaiting),
                 "Waiting for you: send a message, or Send now",
@@ -2126,6 +2132,7 @@ impl QueueTiming {
             Self::AfterReader => "After your messages",
             Self::OnceRunning => "Once the agent runs again",
             Self::OnceConnected => "Once connected",
+            Self::WaitingForAnswer => "Waiting for your answer above",
             Self::Held | Self::Check => "Waiting for you",
             Self::AfterStop => "Goes after the stop",
             Self::HeldByStop => "Waits for you after the stop",
@@ -2157,6 +2164,7 @@ impl QueueTiming {
             | Self::AfterReader
             | Self::OnceRunning
             | Self::OnceConnected
+            | Self::WaitingForAnswer
             | Self::Held
             | Self::AfterStop
             | Self::HeldByStop

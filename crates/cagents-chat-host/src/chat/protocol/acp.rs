@@ -96,6 +96,10 @@ use super::session_core::{
 use super::session_core::{MAX_QUEUED, MAX_QUEUED_BYTES};
 /// Let the actor retire an unconfirmed start before its command wait expires.
 const FIRST_MODEL_SETTINGS_TIMEOUT: Duration = Duration::from_secs(8);
+/// How long the agent may say it waits for an answer, with nothing here to
+/// answer, before the reader is told. It still says so for a moment after a
+/// request was answered, by the reader or for them.
+const UNSHOWN_ANSWER_GRACE: Duration = Duration::from_secs(5);
 
 fn title_text(value: &Value) -> Option<&str> {
     let title = value.as_str()?;
@@ -613,6 +617,16 @@ struct Turn {
     /// The turn runs a slash command, such as `/compact`, rather than a
     /// conversation the agent can be told more in.
     command: bool,
+    /// The agent refused a steer because it waits for an answer, with nothing
+    /// here to answer, and has shown no work since.
+    unshown_answer: Option<UnshownAnswer>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnshownAnswer {
+    /// The reader hears of it then, unless the agent works before.
+    TellAt(Instant),
+    Told,
 }
 
 impl Turn {
@@ -920,8 +934,11 @@ struct Acp {
     /// or not yet: one begins with the turn and as the foreground tools it
     /// called finish, and ends as it reports its usage.
     generating: bool,
-    /// Single-flight courier steer tracking; see [`Adapter::take_courier_steer`].
-    courier: CourierSteerSlot<(), true>,
+    /// Single-flight courier steer tracking keyed by the turn's first prompt
+    /// request; see [`Adapter::take_courier_steer`].
+    courier: CourierSteerSlot<u64, true>,
+    /// [`Self::awaits_answer`] as the capabilities last gave it.
+    showed_awaiting: bool,
 }
 
 impl Acp {
@@ -990,6 +1007,7 @@ impl Acp {
             response_message: None,
             generating: false,
             courier: CourierSteerSlot::default(),
+            showed_awaiting: false,
         }
     }
 
@@ -1142,9 +1160,11 @@ impl Acp {
     fn capabilities(&self) -> Event {
         // A turn answering a correlated run takes no message into it, which
         // would change the reply the run's caller waits for: what is written
-        // meanwhile is queued for the next turn.
-        let steers =
-            self.profile.steers && !self.turn.as_ref().is_some_and(|turn| turn.run.is_active());
+        // meanwhile is queued for the next turn. So it is while the agent waits
+        // for an answer, as it then refuses every message.
+        let steers = self.profile.steers
+            && !self.turn.as_ref().is_some_and(|turn| turn.run.is_active())
+            && !self.awaits_answer();
         Event::Capabilities(Capabilities {
             steer: steers,
             // A message queued during a turn waits here for the next one.
@@ -1169,6 +1189,26 @@ impl Acp {
             skill_reach: self.profile.skill_reach,
             ..Capabilities::default()
         })
+    }
+
+    /// Whether the running turn waits for an answer, to a request shown here
+    /// or to one only the agent knows of. A request of a subagent that
+    /// outlived its turn holds up nothing.
+    fn awaits_answer(&self) -> bool {
+        self.permissions.values().any(|request| !request.background)
+            || self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| turn.unshown_answer.is_some())
+    }
+
+    /// Says anew whether the turn takes messages, once that changed with what
+    /// it waits for.
+    fn publish_awaiting(&mut self, step: &mut Step) {
+        let awaits = self.awaits_answer();
+        if self.profile.steers && std::mem::replace(&mut self.showed_awaiting, awaits) != awaits {
+            step.events.push(self.capabilities());
+        }
     }
 
     /// The modes the session offers, by what each means, in the profile's
@@ -2056,6 +2096,7 @@ impl Acp {
             goes_after_stop: false,
             run: RunSlot::default(),
             command: false,
+            unshown_answer: None,
         });
         step.events.extend(items.into_iter().map(Event::Item));
         TurnBoundary::Started.publish(&mut step.events);
@@ -2173,7 +2214,8 @@ impl Acp {
             .into_iter()
             .partition::<Vec<_>, _>(|steered| steered.courier);
         if !couriers.is_empty() {
-            self.courier.reject(courier(), None);
+            let refused_turn = self.turn.as_ref().map(|turn| turn.first_request);
+            self.courier.reject(courier(), refused_turn);
         }
         let unread: Vec<_> = unread
             .into_iter()
@@ -2191,8 +2233,20 @@ impl Acp {
         true
     }
 
-    /// The agent is at work again after waiting on its background commands.
+    /// The agent no longer waits for an answer that isn't shown here: it went
+    /// on, the turn is being stopped or ended, or it asks something now.
+    fn clear_unshown_answer(&mut self, events: &mut Vec<Event>) {
+        if let Some(turn) = &mut self.turn
+            && turn.unshown_answer.take() == Some(UnshownAnswer::Told)
+        {
+            events.push(Event::Waiting(false));
+        }
+    }
+
+    /// The agent is at work again after waiting on its background commands, or
+    /// for an answer.
     fn at_work(&mut self, events: &mut Vec<Event>) {
+        self.clear_unshown_answer(events);
         if let Some(turn) = self
             .turn
             .as_mut()
@@ -2457,6 +2511,8 @@ impl Acp {
                         | chat::failure::FailureKind::NoAllowance
                 )
             );
+        let waiting_answer =
+            refused_steer && !blocks_queue && outcome.is_err_and(waiting_for_answer_refusal);
         // The courier hears of a refusal of its own message, unless it says
         // what the reader must do.
         let courier = refused_steer
@@ -2468,7 +2524,7 @@ impl Acp {
                 .map(|steered| steered.courier)
                 .reduce(|all, courier| all && courier)
                 == Some(true);
-        if let Some(message) = notice.filter(|_| !courier) {
+        if let Some(message) = notice.filter(|_| !courier && !waiting_answer) {
             if !refused_steer {
                 self.segment = None;
                 step.events.push(Event::Item(
@@ -2482,7 +2538,8 @@ impl Acp {
         }
         // A refused steer never reached the agent, nor did one it hadn't read
         // when its account stopped it. It waits in the queue, held for the
-        // reader unless later work shows the agent takes more.
+        // reader unless later work shows the agent takes more; a temporary
+        // refusal while the turn waits on an answer leaves the queue unheld.
         let label = self.profile.label;
         let returned = (refused_steer || (failed_steer && blocks_queue))
             && self.unread_steered(
@@ -2494,7 +2551,7 @@ impl Acp {
         turn.requests.retain(|pending| *pending != request);
         // A steer refused while the turn is being stopped says nothing of what
         // the agent would take next.
-        if blocks_queue || (returned && !cancelling) {
+        if blocks_queue || (returned && !cancelling && !waiting_answer) {
             let reason = if sign_in_block {
                 QueueHold::SignIn
             } else {
@@ -2510,6 +2567,11 @@ impl Acp {
             }
         }
         let turn = self.turn.as_mut().expect("active prompt");
+        if waiting_answer && returned && !cancelling && self.permissions.is_empty() {
+            turn.unshown_answer.get_or_insert_with(|| {
+                UnshownAnswer::TellAt(Instant::now() + UNSHOWN_ANSWER_GRACE)
+            });
+        }
         // Antigravity may answer only one of several prompts after
         // session/cancel. The first exact cancellation confirms the Stop.
         if cancelling && outcome_kind == Kind::Cancelled {
@@ -2583,6 +2645,7 @@ impl Acp {
     }
 
     fn end_turn(&mut self, request: u64, kind: Kind, step: &mut Step) {
+        self.clear_unshown_answer(&mut step.events);
         let Some(turn) = self.turn.take() else {
             return;
         };
@@ -2742,6 +2805,14 @@ impl Acp {
             self.refresh_title(MAX_TURN_TITLE_LIST_PAGES, step);
         }
     }
+}
+
+/// Whether Antigravity refused a steer only because the running turn waits for
+/// an answer: it takes the message once that is given.
+fn waiting_for_answer_refusal(error: &Value) -> bool {
+    let message = rpc::error_message(error);
+    message.starts_with("Can't add this prompt to session ")
+        && message.contains("the running prompt is waiting for a permission or question answer")
 }
 
 /// What an agent lists in `available_commands_update`, its own commands

@@ -12919,3 +12919,178 @@ fn set_model_refreshes_dynamically_added_and_removed_effort_config_option() {
         Event::ActiveModel(Some(active)) if active.id == "opencode/basic" && active.reasoning.is_none()
     )));
 }
+
+/// Antigravity's own words for a message it can't take while its turn waits
+/// for an answer.
+fn awaiting_answer(steered: &Step, session: &str) -> Value {
+    refusal(
+        only_write(steered),
+        -32603,
+        &format!(
+            "Can't add this prompt to session {session}: the running prompt is waiting for a \
+             permission or question answer; answer it or send session/cancel, then send this \
+             prompt again"
+        ),
+    )
+}
+
+fn says(acp: &mut Acp, session: &str, text: &str) -> Step {
+    acp.receive(update(
+        session,
+        json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": text}}),
+    ))
+    .unwrap()
+}
+
+/// Nothing of a message the agent can't take yet reads as a failure.
+fn assert_no_failure(step: &Step) {
+    assert!(items(step).is_empty(), "{:?}", step.events);
+    assert!(
+        !step
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Error { .. })),
+        "{:?}",
+        step.events
+    );
+}
+
+/// A message that crosses a question on its way waits in the queue, as do
+/// those written while it is open, and each goes once, by itself, when the
+/// turn has ended.
+#[test]
+fn messages_wait_for_an_open_question_and_go_once() {
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Check the workspace.");
+    let crossed = steer(&mut acp, "First follow-up.");
+    let call = json!({"toolCallId": "call-1", "title": "Edit config.toml", "kind": "edit"});
+    let asked = acp.receive(asks(&session, "9", call)).unwrap();
+    assert_eq!(steering(&asked), Some((false, false)));
+    let request_id = asked
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request.id.clone()),
+            _ => None,
+        })
+        .unwrap();
+
+    let refused = acp.receive(awaiting_answer(&crossed, &session)).unwrap();
+    assert_no_failure(&refused);
+    let second = acp
+        .command(send("Second follow-up.", PromptMode::Steer))
+        .unwrap();
+    assert!(second.writes.is_empty());
+    assert!(acp.command(Command::SendQueuedNow).is_err());
+    assert!(!acp.courier_steers());
+    let waiting = ["First follow-up.", "Second follow-up."];
+    assert_eq!(queue_texts(&acp), waiting);
+
+    let answered = acp
+        .command(Command::Answer {
+            request_id,
+            action: "allow".into(),
+            answers: Default::default(),
+        })
+        .unwrap();
+    assert!(answered.events.contains(&Event::Waiting(false)));
+    assert_eq!(steering(&answered), Some((true, true)));
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    let next = stage_queued_turn(&mut acp);
+    assert_eq!(prompt_texts(&next.writes[0]), waiting);
+    assert!(queue_texts(&acp).is_empty());
+}
+
+/// With nothing here to answer, the reader is told only once the agent has
+/// shown no work for a while: it refuses messages for a moment after a
+/// request it was just answered, too.
+#[test]
+fn an_answer_that_cannot_be_shown_is_told_of_once_it_lasts() {
+    let blocked = || {
+        let mut acp = adapter(&[], None);
+        let session = ready(&mut acp);
+        let first = prompt(&mut acp, "Work on the task.");
+        let steered = steer(&mut acp, "Also check the docs.");
+        let refused = acp.receive(awaiting_answer(&steered, &session)).unwrap();
+        assert_no_failure(&refused);
+        assert!(!refused.events.contains(&Event::Waiting(true)));
+        assert_eq!(steering(&refused), Some((false, false)));
+        assert_eq!(queue_texts(&acp), ["Also check the docs."]);
+        (acp, session, first)
+    };
+    let told = |acp: &mut Acp| {
+        let due = acp.observation_deadline().unwrap();
+        assert!(acp.observe(due - Duration::from_millis(1)).is_none());
+        assert_eq!(acp.observe(due).unwrap().events, [Event::Waiting(true)]);
+        assert!(acp.observation_deadline().is_none());
+    };
+
+    // It goes on before then: nothing is said, and it takes messages again.
+    let (mut acp, session, _) = blocked();
+    let resumed = says(&mut acp, &session, "Going on.");
+    assert!(
+        !resumed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::Waiting(_)))
+    );
+    assert_eq!(steering(&resumed), Some((true, true)));
+    assert!(acp.observation_deadline().is_none());
+
+    // It goes on after.
+    let (mut acp, session, _) = blocked();
+    told(&mut acp);
+    let resumed = says(&mut acp, &session, "Going on.");
+    assert!(resumed.events.contains(&Event::Waiting(false)));
+    assert_eq!(steering(&resumed), Some((true, true)));
+
+    // The turn ends, and the message goes by itself.
+    let (mut acp, _, first) = blocked();
+    told(&mut acp);
+    let ended = acp
+        .receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    assert!(ended.events.contains(&Event::Waiting(false)));
+    let next = stage_queued_turn(&mut acp);
+    assert_eq!(prompt_texts(&next.writes[0]), ["Also check the docs."]);
+
+    // The reader stops it, and the message is theirs to send.
+    let (mut acp, _, first) = blocked();
+    told(&mut acp);
+    let stopped = acp.command(Command::Interrupt).unwrap();
+    assert!(stopped.events.contains(&Event::Waiting(false)));
+    acp.receive(reply(&first, json!({"stopReason": "cancelled"})))
+        .unwrap();
+    assert_eq!(queue_texts(&acp), ["Also check the docs."]);
+    let sent = acp.command(Command::SendQueuedNow).unwrap();
+    assert_eq!(prompt_texts(&sent.writes[0]), ["Also check the docs."]);
+}
+
+/// Another agent's message waits with its sender for the next turn, rather
+/// than be tried again and again in one that refuses it.
+#[test]
+fn a_courier_steer_refused_for_an_answer_waits_for_the_next_turn() {
+    use crate::chat::runtime::Rejection;
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    let first = prompt(&mut acp, "Run the suite.");
+    says(&mut acp, &session, "Running.");
+    let steered = courier_steer(&mut acp, "From the lead.");
+    let refused = acp.receive(awaiting_answer(&steered, &session)).unwrap();
+    assert_no_failure(&refused);
+    assert!(queue_texts(&acp).is_empty());
+    assert!(matches!(
+        acp.take_courier_steer(),
+        Some(Err(Rejection::Refused(_)))
+    ));
+    says(&mut acp, &session, " Still running.");
+    assert!(!acp.courier_steers());
+
+    acp.receive(reply(&first, json!({"stopReason": "end_turn"})))
+        .unwrap();
+    prompt(&mut acp, "Go on.");
+    says(&mut acp, &session, "Going on.");
+    assert!(acp.courier_steers());
+}

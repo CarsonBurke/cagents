@@ -53,8 +53,13 @@ impl Acp {
                     }
                     // Steered into a turn that answers a correlated run, it
                     // would change the reply the run's caller waits for; it
-                    // waits for the next turn instead.
-                    (Some(turn), PromptMode::Steer) if turn.run.is_active() => PromptMode::Queue,
+                    // waits for the next turn instead. So it does where the
+                    // turn waits for an answer and would refuse it.
+                    (Some(turn), PromptMode::Steer)
+                        if turn.run.is_active() || self.awaits_answer() =>
+                    {
+                        PromptMode::Queue
+                    }
                     (Some(_), mode) => mode,
                 };
                 if mode == PromptMode::Send {
@@ -155,6 +160,7 @@ impl Acp {
                     self.profile.cancel_stops_background,
                     &mut step,
                 );
+                self.clear_unshown_answer(&mut step.events);
                 step.events.push(self.activity.status(chat::TURN_STOPPING));
                 // A stop forgets what the agent has yet to read, so it waits
                 // like the rest, and the reader can take it back.
@@ -429,6 +435,11 @@ impl Acp {
                     }
                     Some(turn) if turn.run.is_active() => {
                         return Err(RUN_TURN_REFUSAL.into());
+                    }
+                    Some(_) if self.awaits_answer() => {
+                        return Err(format!(
+                            "{label} is waiting for an answer and takes no message until it has one."
+                        ));
                     }
                     Some(_) => {
                         if !self.queue.is_empty() {
@@ -748,7 +759,17 @@ impl Adapter for Acp {
     }
 
     fn observation_deadline(&self) -> Option<Instant> {
-        self.subagents.next_look()
+        let tell = self
+            .turn
+            .as_ref()
+            .and_then(|turn| match turn.unshown_answer {
+                Some(UnshownAnswer::TellAt(at)) => Some(at),
+                _ => None,
+            });
+        [self.subagents.next_look(), tell]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn observe(&mut self, now: Instant) -> Option<Step> {
@@ -758,6 +779,12 @@ impl Adapter for Acp {
             // waiting only on background commands.
             self.awaits_background(&mut events);
             self.publish_background(&mut events);
+        }
+        if let Some(turn) = &mut self.turn
+            && matches!(turn.unshown_answer, Some(UnshownAnswer::TellAt(at)) if at <= now)
+        {
+            turn.unshown_answer = Some(UnshownAnswer::Told);
+            events.push(Event::Waiting(true));
         }
         (!events.is_empty()).then(|| Step {
             events,
@@ -870,6 +897,7 @@ impl Adapter for Acp {
 
     fn command(&mut self, command: Command) -> Result<Step, String> {
         let mut step = self.dispatch_command(command)?;
+        self.publish_awaiting(&mut step);
         self.annotate_restart(&mut step);
         Ok(step)
     }
@@ -900,11 +928,12 @@ impl Adapter for Acp {
     fn courier_steers(&self) -> bool {
         self.profile.steers
             && self.activity.turn_started()
-            && self
-                .turn
-                .as_ref()
-                .is_some_and(|turn| turn.phase != TurnPhase::Cancelling && !turn.command)
-            && self.courier.can_steer(None::<&()>)
+            && !self.awaits_answer()
+            && self.turn.as_ref().is_some_and(|turn| {
+                turn.phase != TurnPhase::Cancelling
+                    && !turn.command
+                    && self.courier.can_steer(Some(&turn.first_request))
+            })
     }
 
     fn takes_courier_steers(&self) -> bool {
@@ -1011,6 +1040,7 @@ impl Adapter for Acp {
             run_execution::publish_scope(run, &mut step.events);
         }
         self.publish_background(&mut step.events);
+        self.publish_awaiting(&mut step);
         self.annotate_restart(&mut step);
         Ok(step)
     }

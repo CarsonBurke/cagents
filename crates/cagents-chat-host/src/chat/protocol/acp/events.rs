@@ -441,6 +441,7 @@ impl Acp {
             actions,
             subject: Some(Box::new(subject)),
         }));
+        self.clear_unshown_answer(&mut step.events);
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = &subagent {
             step.events
@@ -623,6 +624,7 @@ impl Acp {
             actions,
             subject: None,
         }));
+        self.clear_unshown_answer(&mut step.events);
         step.events.push(Event::Waiting(true));
         if let Some(subagent) = subagent {
             step.events
