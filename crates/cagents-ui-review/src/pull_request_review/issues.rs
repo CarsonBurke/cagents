@@ -34,6 +34,9 @@ struct Kept {
     /// What was last posted, handed on or cleared, so that another pane that
     /// still shows it lets go of that and of nothing else.
     settled: HashMap<String, String>,
+    /// The drafts the person lets go with the application, as they were then.
+    /// They stay drafts, since it may not go after all.
+    given_up: HashMap<String, String>,
     /// What GitHub is being asked to do, and what it answers.
     changing: HashMap<String, UnderWayElsewhere>,
 }
@@ -52,6 +55,20 @@ impl Kept {
     fn settle(&mut self, issue: &str) {
         if let Some(text) = self.drafts.remove(issue) {
             self.settled.insert(issue.to_owned(), text);
+        }
+    }
+
+    /// Why the application can't go yet. What was given up holds it only while
+    /// it isn't `closing`.
+    fn blocker(&self, closing: bool) -> Option<&'static str> {
+        let held =
+            |(issue, text): (&String, &String)| !closing || self.given_up.get(issue) != Some(text);
+        if !self.changing.is_empty() {
+            Some("An issue is still being changed on GitHub. Try again once it's done.")
+        } else if self.drafts.iter().any(held) {
+            Some(UNPOSTED)
+        } else {
+            None
         }
     }
 }
@@ -74,15 +91,12 @@ fn with_kept<T>(with: impl FnOnce(&mut Kept) -> T) -> T {
 /// Why the application can't go yet for what was written on issues or asked of
 /// them, whichever pane it was in: none of it is saved on this computer.
 pub fn restart_blocker() -> Option<&'static str> {
-    with_kept(|kept| {
-        if !kept.changing.is_empty() {
-            Some("An issue is still being changed on GitHub. Try again once it's done.")
-        } else if !kept.drafts.is_empty() {
-            Some(UNPOSTED)
-        } else {
-            None
-        }
-    })
+    with_kept(|kept| kept.blocker(false))
+}
+
+/// The same of a window that is closing, which [`give_up_unposted`] lets go.
+pub fn close_blocker() -> Option<&'static str> {
+    with_kept(|kept| kept.blocker(true))
 }
 
 const UNPOSTED: &str =
@@ -120,15 +134,15 @@ pub fn unposted(blocker: &str) -> Option<String> {
     }
 }
 
-/// Lets go of every comment that isn't posted, for an application that goes
-/// without them.
-pub fn discard_unposted() {
-    with_kept(|kept| {
-        let issues: Vec<String> = kept.drafts.keys().cloned().collect();
-        for issue in issues {
-            kept.settle(&issue);
-        }
-    });
+/// The person closes the window without the comments that aren't posted. Each
+/// is still there if it stays open, and one written on holds it again.
+pub fn give_up_unposted() {
+    with_kept(|kept| kept.given_up = kept.drafts.clone());
+}
+
+/// The window stays after all, so the next close asks about them again.
+pub fn keep_unposted() {
+    with_kept(|kept| kept.given_up.clear());
 }
 
 /// A change on its way to GitHub. Dropped, it is no longer, whatever became
@@ -1837,6 +1851,26 @@ mod tests {
         act(&mut state, Action::Open(8));
         act(&mut state, Action::Open(9));
         assert_eq!(written(&state), "");
+    }
+
+    /// A close can still be taken back after its question about the comments
+    /// was answered, as at the next question, so they are there until then.
+    #[test]
+    fn a_comment_given_up_for_a_close_is_there_if_the_window_stays() {
+        // Not the application's own, which every test shares.
+        let mut kept = Kept::default();
+        kept.drafts.insert("o/r/issues/9".into(), "On it.".into());
+        assert_eq!(kept.blocker(true), Some(UNPOSTED));
+        kept.given_up = kept.drafts.clone();
+        assert_eq!(kept.blocker(true), None, "asked once");
+        assert_eq!(kept.blocker(false), Some(UNPOSTED), "an update asks");
+        assert_eq!(kept.drafts["o/r/issues/9"], "On it.");
+        kept.drafts
+            .insert("o/r/issues/9".into(), "On it. Soon.".into());
+        assert_eq!(kept.blocker(true), Some(UNPOSTED), "written on since");
+        kept.given_up = kept.drafts.clone();
+        kept.given_up.clear();
+        assert_eq!(kept.blocker(true), Some(UNPOSTED), "the window stayed");
     }
 
     #[test]
