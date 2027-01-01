@@ -334,7 +334,7 @@ impl Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
-    Listed(Vec<Summary>),
+    Listed(#[serde(serialize_with = "crate::agent::for_older::known_entries")] Vec<Summary>),
     Automation(Box<Automation>),
     Firing(Box<Firing>),
     History(HistoryPage),
