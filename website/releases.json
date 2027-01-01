@@ -1,20 +1,20 @@
 [
   {
     "tag": "v0.2.27",
-    "date": "2026-12-31",
-    "headline": "Chats come back by themselves after an update, and you can chat with OpenCode.",
+    "date": "2027-01-01",
+    "headline": "Chat with OpenCode, and chats whose agent is still working no longer look stopped after an update.",
     "new": [
-      "Chat with OpenCode, beside Claude, Codex, Antigravity, Muse and Oh My Pi.",
-      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments.",
+      "Chat with OpenCode, once it is installed, beside Claude, Codex, Antigravity, Muse and Oh My Pi.",
+      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments. Steward is in its + menu.",
       "Formulas are drawn in Markdown files and pull request descriptions, as they are in chats.",
-      "Change a keyboard shortcut by pressing it in Settings → Keyboard, then the new keys.",
-      "Choose how long a merged worktree is kept before cagents deletes it, on linked computers too."
+      "In Settings → Keyboard, click a shortcut and press the new keys to change it.",
+      "The folder button in the inspector now lists the files in cagents; Show in file manager is in its ⋯ menu."
     ],
     "fixed": [
-      "After an update or a restart, chats connect again by themselves.",
-      "Scroll and search through every message of a paused Claude or Codex chat, without starting its agent.",
+      "After an update or a restart, a chat whose agent is still working no longer looks stopped until you write.",
+      "Scroll and search through every message of a paused Claude, Codex or Antigravity chat, without starting its agent.",
       "Folders with hundreds of files scroll in one list instead of pages of 400.",
-      "Queued messages you already took back into a draft are no longer added to it twice."
+      "Queued messages that came back to your draft are not added a second time after cagents restarts."
     ],
     "install": [
       "From 0.2.19 or older, this update also brings everything since and still closes cagents briefly."
