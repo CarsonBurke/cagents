@@ -1206,7 +1206,7 @@ impl Cagents {
     }
 
     /// Why nothing is listed, and where else to look.
-    fn resume_empty(&self) -> Element<'_, Message> {
+    pub(super) fn resume_empty(&self) -> Element<'_, Message> {
         let state = &self.resume_ui;
         // The nearest place, in the order Tab visits them, that has matches.
         let elsewhere = state.scope.as_ref().and_then(|scope| {
@@ -1220,34 +1220,25 @@ impl Cagents {
                         Reach::Everywhere => "other projects".to_owned(),
                         reach => scope.label(reach),
                     };
-                    (place, count, presses)
+                    (reach, place, count)
                 })
             })
         });
-        let mut lines = vec![self.resume_empty_reason()];
-        if let Some((place, count, presses)) = elsewhere {
-            lines.push(format!(
-                "{} in {place}. Press Tab{} to look there.",
-                match count {
-                    1 => "1 chat".to_owned(),
-                    count => format!("{count} chats"),
-                },
-                match presses {
-                    1 => "",
-                    2 => " twice",
-                    _ => " three times",
-                }
-            ));
+        let mut column =
+            widget::column::with_children(vec![design::body(self.resume_empty_reason()).into()]);
+        if let Some((reach, place, count)) = elsewhere {
+            let label = match (reach, count) {
+                (Reach::Unsent, 1) => "Show 1 unsent chat".to_owned(),
+                (Reach::Unsent, count) => format!("Show {count} unsent chats"),
+                (_, 1) => format!("Show 1 chat in {place}"),
+                (_, count) => format!("Show {count} chats in {place}"),
+            };
+            column = column.push(
+                crate::ui_controls::button::secondary(label)
+                    .on_press(Message::ResumeConversation(Action::Reach(reach))),
+            );
         }
-        let mut lines = lines.into_iter();
-        let mut column = widget::column::with_children(vec![
-            design::body(lines.next().unwrap_or_default()).into(),
-        ]);
-        for line in lines {
-            column = column
-                .push(design::caption(line).class(cosmic::theme::Text::Custom(design::muted_text)));
-        }
-        widget::container(column.spacing(space::XS).align_x(Alignment::Center))
+        widget::container(column.spacing(space::S).align_x(Alignment::Center))
             .padding(space::M)
             .center(Length::Fill)
             .into()

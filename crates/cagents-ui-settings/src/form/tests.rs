@@ -457,6 +457,9 @@ fn invalid_inputs_for(field: SettingsField) -> Vec<String> {
             ]
         }
         SettingsField::WorkStaleAfterDays => vec!["soon".into(), "0".into(), "999".into()],
+        SettingsField::DeleteFinishedWorktreesAfterHours => {
+            vec!["soon".into(), "0".into(), "2".into(), "721".into()]
+        }
         SettingsField::TerminalFontSize => {
             vec!["big".into(), "4".into(), "100".into(), "NaN".into()]
         }
@@ -598,6 +601,7 @@ fn every_settings_field_refusal_is_plain_language_without_toml_keys() {
         SettingsField::ManagedWorktreeDirectory,
         SettingsField::NotifyMergedWorktrees,
         SettingsField::DeleteFinishedWorktrees,
+        SettingsField::DeleteFinishedWorktreesAfterHours,
         SettingsField::WorktreeSort,
         SettingsField::SidebarWorktrees,
         SettingsField::DefaultWorktreePane,

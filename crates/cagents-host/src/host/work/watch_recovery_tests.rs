@@ -966,7 +966,7 @@ fn a_worktree_made_while_another_cannot_be_planned_is_polled() {
     complete_scan(&mut scanner, &handle);
 
     let mut shared = handle.shared();
-    shared.session_activity.insert(made.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(made.clone(), now_unix_ms());
     let tracked = &shared.projects[&repository];
     let local = tracked.local.as_ref().unwrap();
     assert!(local.plan_error.is_some());

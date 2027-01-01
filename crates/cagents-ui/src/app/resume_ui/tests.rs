@@ -7112,3 +7112,121 @@ fn kept_resume_persists_origin_instead_of_every_worktree_root() {
     assert_eq!(restored.origin.as_deref(), Some(root.as_path()));
     assert_eq!(restored.roots, app.resume_ui.scope.as_ref().unwrap().roots);
 }
+
+#[test]
+fn open_elsewhere_notice_uses_calm_muted_style() {
+    let app = crate::app::tests::context_inspector_test_app(false);
+    let mut row = Row::saved(
+        saved(Path::new("/tmp/fixture")),
+        "Fixture".into(),
+        "fixture".into(),
+    );
+    row.elsewhere = true;
+
+    let (text, style) = app
+        .resume_notice(&row, 1)
+        .expect("elsewhere row reports notice");
+    assert_eq!(text, "Open in another window. Continue it there.");
+    let theme = cosmic::Theme::dark();
+    assert_eq!(
+        style(&theme).color,
+        crate::design::muted_text(&theme).color,
+        "continue-elsewhere notice should match its muted badge instead of warning yellow"
+    );
+}
+
+#[test]
+fn resume_empty_offers_clickable_button_for_chats_in_other_reaches() {
+    use crate::app::chat_ui::test_support::{button_bounds, centre, click, laid_out};
+    use iced::advanced::{Layout, mouse};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let worktree = PathBuf::from("/tmp/project-worktree");
+    let project = PathBuf::from("/tmp/project");
+    app.resume_ui.scope = Some(Scope {
+        reach: Reach::Worktree,
+        project: "shop".into(),
+        roots: vec![project],
+        worktree: Some(WorktreeScope {
+            label: "feat-a".into(),
+            roots: vec![worktree],
+            nested: Vec::new(),
+        }),
+        ..Scope::default()
+    });
+    app.resume_ui.rows.push(Row::saved(
+        saved(Path::new("/tmp/other")),
+        "Other chat".into(),
+        "other".into(),
+    ));
+    app.resume_ui.counts = [0; Reach::ALL.len()];
+    app.resume_ui.counts[Reach::Everywhere.index()] = 3;
+
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(640.0, 320.0));
+    let mut empty = app.resume_empty();
+    let (mut tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let button = button_bounds(&accessible, "Show 3 chats in other projects")
+        .expect("empty state offers a clickable button for another reach");
+    let mut messages = vec![];
+    click(
+        &mut empty,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(button)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ResumeConversation(Action::Reach(
+                Reach::Everywhere
+            ))]
+        ),
+        "clicking the empty-state button switches directly to that reach: {messages:?}"
+    );
+    drop(empty);
+
+    // Reach::Unsent uses natural phrasing ("Show N unsent chat(s)") rather than "in Unsent".
+    let mut unsent_row = Row::saved(
+        saved(Path::new("/tmp/unsent")),
+        "Unsent chat".into(),
+        "unsent".into(),
+    );
+    let draft = crate::model::KeptChatDraft {
+        text: "Draft".into(),
+        ..Default::default()
+    };
+    unsent_row.unsent = unsent::Unsent::of(&[&draft], false, Vec::new()).map(Box::new);
+    app.resume_ui.rows.push(unsent_row);
+    app.resume_ui.counts = [0; Reach::ALL.len()];
+    app.resume_ui.counts[Reach::Unsent.index()] = 1;
+    let mut empty = app.resume_empty();
+    let (tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Show 1 unsent chat").is_some(),
+        "singular unsent reach phrasing"
+    );
+    drop(empty);
+    app.resume_ui.counts[Reach::Unsent.index()] = 2;
+    let mut empty = app.resume_empty();
+    let (tree, node) = laid_out(&mut empty, &renderer, viewport.size());
+    let accessible =
+        empty
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    assert!(
+        button_bounds(&accessible, "Show 2 unsent chats").is_some(),
+        "plural unsent reach phrasing"
+    );
+}

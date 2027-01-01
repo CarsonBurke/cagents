@@ -28,7 +28,7 @@ use overflow_fade::*;
 mod composer_popover;
 pub use composer_popover::composer_popover;
 mod pair;
-pub use pair::{footed, with_inspector};
+pub use pair::{footed, footed_reserving, with_inspector};
 mod hover_card;
 pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
@@ -74,6 +74,8 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod press_beyond;
+pub use press_beyond::press_beyond;
 mod second_press;
 pub use second_press::closes_whole;
 #[cfg(any(test, feature = "test-support"))]

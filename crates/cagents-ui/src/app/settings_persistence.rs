@@ -894,6 +894,8 @@ impl Cagents {
         }
         let blurred = was_focused && !focused;
         if blurred {
+            // The keys are for the pane that has the keyboard now.
+            self.palette.stop_listening();
             self.settings_ui.font_picker.close();
             self.flush_settings_drafts()
         } else {
@@ -1010,6 +1012,14 @@ impl Cagents {
     ) -> Task<Message> {
         if field == SettingsField::TrustProjectsInChats
             && let Some(change) = self.trust_projects_on_device(value == "true")
+        {
+            return change;
+        }
+        if matches!(
+            field,
+            SettingsField::DeleteFinishedWorktrees
+                | SettingsField::DeleteFinishedWorktreesAfterHours
+        ) && let Some(change) = self.worktree_cleanup_on_device(field, &value)
         {
             return change;
         }
@@ -1554,13 +1564,18 @@ impl Cagents {
         self.settings_persistence.kept_copy = kept;
         let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
-        // This computer's trusted projects aren't shown in a device's window,
-        // so nothing there may change them.
+        // This computer's trusted projects and finished-worktree deletion
+        // settings aren't shown in a device's window, so nothing there may
+        // change them.
         if self.settings_ui.device_trust.is_some() {
             self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
             self.settings
                 .project_trust
                 .clone_from(&previous.project_trust);
+            self.settings.delete_finished_worktrees = previous.delete_finished_worktrees;
+            self.settings.delete_finished_worktrees_after_hours =
+                previous.delete_finished_worktrees_after_hours;
+            self.settings.managed_worktree_directory = previous.managed_worktree_directory.clone();
         }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.

@@ -1297,7 +1297,10 @@ impl Cagents {
         self.dialogs.transient_work_close = None;
         Some(if self.awaited_close_failed(&awaited) {
             self.window_exit.reopen_on_exit = false;
-            self.focus_after_closing(ModalLayer::TransientWorkClose)
+            Task::batch([
+                self.keep_unsent_changes(LeavingBy::Close),
+                self.focus_after_closing(ModalLayer::TransientWorkClose),
+            ])
         } else {
             self.request_window_close(window)
         })
@@ -1493,7 +1496,7 @@ impl Cagents {
         {
             self.window_exit.window_close_save = None;
             self.window_exit.reopen_on_exit = false;
-            return Task::none();
+            return self.keep_unsent_changes(LeavingBy::Close);
         }
         match result {
             Ok(()) => {
@@ -1518,9 +1521,13 @@ impl Cagents {
         else {
             return Task::none();
         };
-        if self.dialogs.dirty_repository_close.is_some() {
+        if let Some(close) = &self.dialogs.dirty_repository_close {
             self.window_exit.reopen_on_exit = false;
-            return Task::none();
+            return if matches!(close.intent, DirtyCloseIntent::Application(_)) {
+                Task::none()
+            } else {
+                self.keep_unsent_changes(LeavingBy::Close)
+            };
         }
         if self.window_close_transient_blocker().is_some()
             || self.unsent_changes_at_close().is_some()
@@ -1988,7 +1995,10 @@ impl Cagents {
             DirtyCloseIntent::SelectedChannels => self.sidebar_selection_ui.resolving = None,
             DirtyCloseIntent::Application(_) => {
                 self.window_exit.reopen_on_exit = false;
-                self.keep_unsent_changes(LeavingBy::Close);
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::Close),
+                    self.focus_after_closing(ModalLayer::DirtyRepositoryClose),
+                ]);
             }
             DirtyCloseIntent::Card(_) | DirtyCloseIntent::ProjectPanes(_) => {}
         }

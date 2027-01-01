@@ -19,7 +19,12 @@ const ROOMY: f32 = 560.0;
 const ROOMY_COUNT_FLOOR: f32 = 152.0;
 
 impl Runtime {
-    pub(super) fn find_bar(&self, width: f32) -> Option<Element<'_, Message>> {
+    pub(super) fn find_bar(
+        &self,
+        width: f32,
+        transitioning: bool,
+        recovery_blocked: bool,
+    ) -> Option<Element<'_, Message>> {
         let query = self.find_input_text()?;
         let target = self.target;
         // Enter and Escape are answered by the field that holds the keyboard,
@@ -119,7 +124,7 @@ impl Runtime {
         let bar = widget::row::with_children(bar_cells)
             .align_y(Alignment::Center)
             .spacing(step::GAP_XS);
-        let Some((says, offers)) = self.find_note() else {
+        let Some((says, offers)) = self.find_note_with(transitioning, recovery_blocked) else {
             return Some(bar.into());
         };
         let mut note = vec![design::caption(says).width(Length::Fill).into()];
@@ -261,6 +266,17 @@ impl Runtime {
     pub(in crate::app::chat_ui) fn find_note(
         &self,
     ) -> Option<(String, Option<(&'static str, Action)>)> {
+        self.find_note_with(false, false)
+    }
+
+    /// [`Self::find_note`], accounting for pane transition and account/workspace
+    /// holds so inline recovery buttons stay 1:1 with the stopped card and
+    /// dispatch guards.
+    pub(in crate::app::chat_ui) fn find_note_with(
+        &self,
+        transitioning: bool,
+        recovery_blocked: bool,
+    ) -> Option<(String, Option<(&'static str, Action)>)> {
         if self.find.as_ref().is_none_or(|query| query.is_empty()) {
             return None;
         }
@@ -313,7 +329,7 @@ impl Runtime {
             ),
             Missing::NeedsResume => (
                 "Older messages load when the chat is resumed. They aren't searched.".to_owned(),
-                None,
+                self.find_recovery_action("Resume chat", transitioning, recovery_blocked),
             ),
             Missing::Older => (
                 "Only the loaded part is searched. This chat runs on an older version of cagents."
@@ -322,7 +338,7 @@ impl Runtime {
             ),
             Missing::Unconnected => (
                 "Only the loaded part is searched until this chat connects.".to_owned(),
-                None,
+                self.find_recovery_action("Connect", transitioning, recovery_blocked),
             ),
             Missing::Gone => (
                 "Only the loaded part is searched. Earlier messages are no longer saved."
@@ -356,6 +372,36 @@ impl Runtime {
             Some(source) => Action::CopyStep(self.target, row, CopyPart::Output, source),
             None => Action::Copy(self.target, row, CopyPart::Output),
         })
+    }
+
+    /// Inline recovery action for Find notes, derived directly from
+    /// [`Self::readiness`] so Find never offers a dead button while
+    /// transitioning, under account/workspace holds, missing a folder,
+    /// `AfterRestart`, unresumable, or `OutOfReach`.
+    fn find_recovery_action(
+        &self,
+        label: &'static str,
+        transitioning: bool,
+        recovery_blocked: bool,
+    ) -> Option<(&'static str, Action)> {
+        if recovery_blocked {
+            return None;
+        }
+        let target = self.target;
+        match self.readiness(transitioning, self.offers_fresh_conversation()) {
+            stopped::Readiness::Recovers(stopped::Press::ResumeSaved) => {
+                Some((label, Action::ResumeSaved(target)))
+            }
+            stopped::Readiness::Recovers(stopped::Press::Reconnect) => {
+                Some((label, Action::Reconnect(target)))
+            }
+            stopped::Readiness::Recovers(stopped::Press::Reopen) => {
+                Some((label, Action::ReopenStopped(target.card)))
+            }
+            stopped::Readiness::Recovers(_)
+            | stopped::Readiness::Takes
+            | stopped::Readiness::Cannot => None,
+        }
     }
 }
 
@@ -408,7 +454,9 @@ mod tests {
 
         let measure = |app: &Cagents| {
             let runtime = app.chat_runtime(target).unwrap();
-            let mut bar = runtime.find_bar(width).expect("find bar open");
+            let mut bar = runtime
+                .find_bar(width, false, false)
+                .expect("find bar open");
             let (mut tree, node) = laid_out(&mut bar, &renderer, size);
             let field = operated(
                 &mut bar,
@@ -502,6 +550,156 @@ mod tests {
         assert!(
             none_bounds.x - (none_field.x + none_field.width) >= min_gap,
             "No matches too close to input border"
+        );
+    }
+
+    #[test]
+    fn find_note_offers_resume_and_connect_actions() {
+        let items = [said("m1", chat::Role::User, "hello world")];
+        let (mut app, target, _handle) = mounted_chat(&items);
+        drop(app.open_find(target));
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.find = Some("hello".into());
+
+        // Missing::Unconnected -> offers Connect button dispatching Action::Reconnect.
+        runtime.connection = Connection::Connecting;
+        runtime.disconnected = true;
+        runtime.find_navigation.whole.begin();
+        let _ = runtime.find_navigation.whole.ask(
+            1,
+            runtime.snapshot.generation,
+            Some(find_navigation::whole::Loaded::Unconnected),
+            Instant::now(),
+        );
+        let (says, offers) = runtime
+            .find_note_with(false, false)
+            .expect("unconnected search reports a note");
+        assert!(says.contains("until this chat connects"), "{says}");
+        assert!(
+            matches!(offers, Some(("Connect", Action::Reconnect(found))) if found == target),
+            "unconnected find note offers Connect: {offers:?}"
+        );
+        // Transitioning, recovery-blocked, OutOfReach, and AfterRestart omit the button.
+        assert!(
+            runtime
+                .find_note_with(true, false)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "transitioning must not offer Connect"
+        );
+        assert!(
+            runtime
+                .find_note_with(false, true)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "account/workspace recovery hold must not offer Connect"
+        );
+        runtime.rejoin = reattach::Rejoin::OutOfReach;
+        assert!(
+            runtime
+                .find_note_with(false, false)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "OutOfReach must not offer Connect"
+        );
+        runtime.rejoin = reattach::Rejoin::Left;
+        runtime.start_blocked = Some(blocked_recovery::Reopen::AfterRestart);
+        assert!(
+            runtime
+                .find_note_with(false, false)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "AfterRestart must not offer Connect"
+        );
+        runtime.start_blocked = None;
+
+        // Missing::NeedsResume on a chat stopped for update -> Action::ReopenStopped.
+        let runtime = app.chat_runtime_mut(target).unwrap();
+        runtime.disconnected = false;
+        runtime.connection = Connection::Live(_handle.clone());
+        runtime.start_blocked = Some(blocked_recovery::Reopen::UpdateStopped);
+        runtime.find_navigation.whole.begin();
+        let ask = runtime
+            .find_navigation
+            .whole
+            .ask(2, runtime.snapshot.generation, None, Instant::now())
+            .expect("whole find asks daemon");
+        runtime.find_navigation.whole.answer(
+            2,
+            2,
+            ask,
+            Some(Ok(Some(crate::chat::find::Found {
+                matches: Vec::new(),
+                start: 0,
+                end: 0,
+                next: crate::chat::find::Place::default(),
+                known: None,
+                newest: None,
+                since: None,
+                done: true,
+                earlier: crate::chat::find::Earlier::NeedsResume,
+                words: false,
+            }))),
+            Instant::now(),
+        );
+        let (says, offers) = runtime
+            .find_note_with(false, false)
+            .expect("needs-resume search reports a note");
+        assert!(says.contains("when the chat is resumed"), "{says}");
+        assert!(
+            matches!(offers, Some(("Resume chat", Action::ReopenStopped(card))) if card == target.card),
+            "update-stopped needs-resume find note offers Resume chat via ReopenStopped: {offers:?}"
+        );
+        runtime.start_blocked = None;
+
+        // Missing::NeedsResume on a connected saved-history reader -> Action::ResumeSaved.
+        let mut saved_session = runtime.session.clone();
+        saved_session.native_continuity = chat::NativeContinuity::ReconnectOnly;
+        saved_session.terminal = None;
+        saved_session.launch.session_id = Some("saved-1".into());
+        saved_session.proof = Some(crate::model::HostSessionProof {
+            host_session_id: crate::model::HostSessionId::new("find-saved"),
+            boot_id: crate::model::BootId::new("find-boot"),
+            host_incarnation: crate::model::HostIncarnation::new("find-host"),
+        });
+        let saved_snapshot = Snapshot {
+            exited: true,
+            session_id: Some("saved-1".into()),
+            native_continuity: chat::NativeContinuity::ReconnectOnly,
+            read_only_reason: Some(chat::ReadOnlyReason::NOT_STARTED.into()),
+            ..Snapshot::default()
+        };
+        let saved_handle = Arc::new(ClientHandle::fixture(
+            saved_session.clone(),
+            saved_snapshot.clone(),
+        ));
+        runtime.session = saved_session;
+        runtime.snapshot = Arc::new(saved_snapshot);
+        runtime.connection = Connection::Live(saved_handle);
+        assert!(runtime.has_connected_saved_history(&runtime.snapshot));
+        let (_, offers) = runtime
+            .find_note_with(false, false)
+            .expect("saved-history needs-resume search reports a note");
+        assert!(
+            matches!(offers, Some(("Resume chat", Action::ResumeSaved(found))) if found == target),
+            "saved-history needs-resume find note offers Resume chat via ResumeSaved: {offers:?}"
+        );
+        assert!(
+            runtime
+                .find_note_with(true, false)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "transitioning saved-history chat must not offer Resume chat"
+        );
+        // Missing folder blocks resume via readiness().
+        Arc::make_mut(&mut runtime.snapshot).read_only_reason =
+            Some(chat::ReadOnlyReason::FolderMissing("/gone".into()).into());
+        assert!(
+            runtime
+                .find_note_with(false, false)
+                .and_then(|(_, o)| o)
+                .is_none(),
+            "missing folder must not offer Resume chat"
         );
     }
 }

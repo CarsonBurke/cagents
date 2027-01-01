@@ -525,16 +525,26 @@ impl Runtime {
     }
 
     pub(in crate::app) fn needs_history_space_watch(&self) -> bool {
-        self.history_space.requested.is_some() && self.history_space.watched.is_none()
+        self.history_space.watched.is_none()
+            && self
+                .history_space
+                .requested
+                .as_ref()
+                .is_some_and(|requested| self.parent_scroll().shows_space(requested.edge.page))
     }
 
     /// Even where the rows are too few to load another page automatically,
-    /// the page a reader asked for must arrive or offer a retry.
+    /// the page a reader asked for must arrive or offer a retry while its
+    /// empty space is on screen.
     fn space_to_watch(&self) -> Option<Edge> {
-        if let Some(requested) = &self.history_space.requested {
+        if let Some(requested) = &self.history_space.requested
+            && self.shows_parent_history()
+            && self.parent_scroll().shows_space(requested.edge.page)
+        {
             // The answer can arrive before the next layout. A short window
-            // need never report a space to fill, so start the wait now.
-            return self.shows_parent_history().then_some(requested.edge);
+            // need never report a space to fill, so start the wait while
+            // the requested page's empty space is visible.
+            return Some(requested.edge);
         }
         self.space_to_fill().map(|(_, edge)| edge)
     }

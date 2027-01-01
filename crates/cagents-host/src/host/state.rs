@@ -1250,6 +1250,7 @@ pub(crate) struct HostLock {
     worktree_removals: super::worktree_removal::Reservations,
     worktree_restores: super::worktree_removal::Restores,
     unattended_removals: std::sync::Mutex<crate::process::CancellationToken>,
+    finished_worktrees_wake: std::sync::Mutex<Option<Arc<super::wake::Wake>>>,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1339,6 +1340,7 @@ impl HostLock {
             worktree_removals,
             worktree_restores,
             unattended_removals: Default::default(),
+            finished_worktrees_wake: Default::default(),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1526,6 +1528,30 @@ impl HostLock {
         self.unattended_removals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Registers or clears the wake handle of the finished-worktrees service.
+    pub(in crate::host) fn set_finished_worktrees_wake(
+        &self,
+        wake: Option<Arc<super::wake::Wake>>,
+    ) {
+        *self
+            .finished_worktrees_wake
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = wake;
+    }
+
+    /// Wakes the finished-worktrees service out of its idle wait when the
+    /// setting changes. Startup settle and per-item disk rest are unaffected.
+    pub(in crate::host) fn wake_finished_worktrees(&self) {
+        if let Some(wake) = self
+            .finished_worktrees_wake
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            wake.notify();
+        }
     }
 
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {

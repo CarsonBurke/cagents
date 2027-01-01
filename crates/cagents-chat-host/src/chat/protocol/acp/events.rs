@@ -374,18 +374,14 @@ impl Acp {
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
-        let actions = options
+        let mut actions: Vec<_> = options
             .iter()
             .map(|(option, name, kind)| Choice {
                 id: option.clone(),
                 label: option_label(name, kind)
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        if name.is_empty() {
-                            option.clone()
-                        } else {
-                            name.clone()
-                        }
+                        option_line(if name.trim().is_empty() { option } else { name })
                     }),
                 description: match kind.as_str() {
                     "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
@@ -405,6 +401,7 @@ impl Acp {
                 },
             })
             .collect();
+        distinguish_options(&options, &mut actions);
         let calls = self.subagents.calls(&call_id).unwrap_or(&self.calls);
         // A subagent's request says which subagent asks: the agent's own
         // says only what it asks to do.
@@ -1340,12 +1337,13 @@ fn unknown_fields(params: &Value) -> String {
     }
 }
 
+const OPTION_KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
+
 /// The option of `kind` that answers this request and nothing more, out of
 /// each option's ID, name and kind. An agent may offer several of a kind,
 /// apart only by their names: then it is the one plainly named, since the
 /// others may cover more. One named as another kind of answer is none.
 fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String> {
-    const KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
     let mut of_kind = options.iter().filter(|(_, _, of)| of == kind);
     let named = |(_, name, _): &&(String, String, String)| option_label(name, kind).is_some();
     let one = match of_kind.clone().find(named) {
@@ -1353,11 +1351,69 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
         None => of_kind.next().filter(|_| of_kind.next().is_none())?,
     };
     let (id, name, _) = one;
-    let otherwise = !name.trim().is_empty()
-        && KINDS
+    // Joining lines may reveal a contrary name, but must never promote
+    // an option over another of the same kind.
+    let name = option_line(name);
+    let otherwise = !name.is_empty()
+        && OPTION_KINDS
             .iter()
-            .any(|other| *other != kind && option_label(name, other).is_some());
+            .any(|other| *other != kind && option_label(&name, other).is_some());
     (!otherwise).then(|| id.clone())
+}
+
+/// Let the card wrap an agent's label to the space it has. Keep spaces
+/// inside a line, which can be part of a quoted command. The original name
+/// and ID still decide whether two offers are the same and which is plain.
+fn option_line(name: &str) -> String {
+    name.split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Joining lines or naming a plain answer can leave two buttons saying the
+/// same thing. Say what each does, keeping any scope the agent named. The
+/// original options still decide which ID is offered and which one leads.
+fn distinguish_options(options: &[(String, String, String)], actions: &mut [Choice]) {
+    let names: Vec<_> = actions
+        .iter()
+        .map(|choice| option_words(&choice.label))
+        .collect();
+    for (index, (_, _, kind)) in options.iter().enumerate() {
+        let (earlier, rest) = actions.split_at_mut(index);
+        let label = &mut rest[0].label;
+        if names
+            .iter()
+            .filter(|name| **name == names[index])
+            .nth(1)
+            .is_some()
+            && let Some(does) = option_label("", kind)
+        {
+            *label = if OPTION_KINDS
+                .iter()
+                .any(|kind| option_label(label, kind).is_some())
+            {
+                does.into()
+            } else {
+                format!("{does} · {label}")
+            };
+        }
+        // Two IDs of the same kind can still carry the same name.
+        if earlier.iter().any(|choice| choice.label == *label) {
+            let original = std::mem::take(label);
+            for number in 2.. {
+                *label = format!("{original} ({number})");
+                if earlier.iter().all(|choice| choice.label != *label) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn option_words(name: &str) -> String {
+    name.trim().trim_end_matches(['.', '!']).to_lowercase()
 }
 
 /// What an option is called when its own name says no more than its kind
@@ -1365,7 +1421,7 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
 /// Decline or No; it reads the same whoever asks. A name that says more,
 /// such as what a lasting answer covers, is the agent's to keep.
 fn option_label(name: &str, kind: &str) -> Option<&'static str> {
-    let name = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let name = option_words(name);
     let (label, bare): (_, &[&str]) = match kind {
         "allow_once" => (
             "Allow once",
@@ -1439,6 +1495,14 @@ mod option_tests {
         assert_eq!(option_label("Allow", "unknown"), None);
     }
 
+    #[test]
+    fn the_end_of_an_agents_option_stays_on_its_label() {
+        assert_eq!(
+            option_line("Always\r\n  allow\n\n “git  status”\u{2028}except\u{2029}here"),
+            "Always allow “git  status” except here"
+        );
+    }
+
     /// The narrowest yes is what the card leads with, so it is never one
     /// whose name says no, or says that it lasts.
     #[test]
@@ -1452,13 +1516,16 @@ mod option_tests {
         };
         assert_eq!(of(&[("a", "Allow", "allow_once")]).as_deref(), Some("a"));
         assert_eq!(of(&[("a", "Run it", "allow_once")]).as_deref(), Some("a"));
-        for contrary in ["Reject", "Always allow", "Never"] {
+        for contrary in ["Reject", "Always allow", "Never", "Always\nallow"] {
             assert_eq!(of(&[("a", contrary, "allow_once")]), None, "{contrary}");
         }
+        let no = [("refuse".into(), "Allow\nonce".into(), "reject_once".into())];
+        assert_eq!(narrowest(&no, "reject_once"), None);
         // Of several, the plainly named one; of several others, none.
         let wide = ("wide", "Yes, and allow all edits", "allow_once");
         let plain = ("plain", "Yes", "allow_once");
         assert_eq!(of(&[wide, plain]).as_deref(), Some("plain"));
+        assert_eq!(of(&[wide, ("b", "Allow\nonce", "allow_once")]), None);
         assert_eq!(of(&[wide, ("b", "Yes, in /tmp", "allow_once")]), None);
     }
 }

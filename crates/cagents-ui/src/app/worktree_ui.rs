@@ -1448,6 +1448,7 @@ fn scope_descriptor(
         kept_chat_drafts: HashMap::new(),
         unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
+        drafted_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
@@ -2938,6 +2939,7 @@ impl Cagents {
             || (self.sidebar_model.data_state == crate::sidebar::SidebarDataState::Ready
                 && !self.sidebar_model.awaiting_device);
         projects_known
+            && self.listed_checkout_holding(directory).is_none()
             && self.worktree_paths.none_holds(directory, |path| {
                 self.channel_ui.retired_worktree_projects.contains_key(path)
             })

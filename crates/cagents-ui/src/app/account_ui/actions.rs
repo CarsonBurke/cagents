@@ -1026,7 +1026,7 @@ impl Cagents {
             Provider::Claude | Provider::Codex | Provider::Antigravity => {
                 self.chat_account(provider, recipe)
             }
-            Provider::Muse => {
+            Provider::Muse | Provider::OpenCode => {
                 let id = Account::system(provider).id();
                 self.account_ui.account(&id).is_some().then_some(id)
             }

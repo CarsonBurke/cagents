@@ -466,12 +466,15 @@ impl Cagents {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
-                    offered_again = previous.exited
+                    let detached = runtime.lost_attachment();
+                    offered_again = (previous.exited || detached)
                         && runtime.session.id == session.id
                         && runtime.session.owned_codex_listener.is_some();
                     let mut asked_back = Vec::new();
-                    let ended =
-                        previous.exited || runtime.resume_failed || resumed_source.is_some();
+                    let ended = previous.exited
+                        || detached
+                        || runtime.resume_failed
+                        || resumed_source.is_some();
                     // One daemon goes on from another under the same proof, by
                     // its turn. Only a provider in a process of its own lives
                     // on, and one started in its place counts its turns anew.
@@ -486,9 +489,10 @@ impl Cagents {
                         };
                     // What went over the lost connection goes again, where the
                     // chat can tell what it has.
-                    let goes_again = runtime.reconnects_quietly()
-                        || runtime.commands.has_put_off()
-                        || runtime.commands.awaits_chat();
+                    let goes_again = !detached
+                        && (runtime.reconnects_quietly()
+                            || runtime.commands.has_put_off()
+                            || runtime.commands.awaits_chat());
                     if ended || other_daemon {
                         runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {

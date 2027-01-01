@@ -57,6 +57,7 @@ pub mod project_trust;
 #[cfg(feature = "ui")]
 pub mod shared_read;
 pub mod stored_image;
+pub mod worktree_cleanup;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
@@ -3587,6 +3588,51 @@ pub fn request_named<R: crate::terminal_ipc::named::Operation>(
             ..
         }) => Err(Unanswered::Refused(message)),
         Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
+/// Asks a specific saved device's running daemon for a named operation without
+/// starting a stopped daemon. `cancel` closes the connection.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn request_named_endpoint<R: crate::terminal_ipc::named::Operation>(
+    endpoint: crate::device::DeviceEndpoint,
+    device_name: &str,
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let describe = |error| read_failure_from(Some(device_name), || None, error).to_string();
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    let (mut client, _hang_up) = crate::control::ControlClient::connect_unless(&socket, cancel)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    let authority = crate::agent_execution::Authority::from_environment();
+    client
+        .authenticate(authority)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            Some(device_name),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(describe(error))),
     }
 }
 

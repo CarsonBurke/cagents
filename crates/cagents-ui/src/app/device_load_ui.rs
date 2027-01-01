@@ -458,7 +458,7 @@ impl Cagents {
         .with_key(NoticeKey::DiskNearlyFull);
         if self.offers_finished_worktrees() {
             notice.with_details(
-                "With Delete finished worktrees on, in the Projects settings, cagents deletes each worktree a day after its pull request merged, if it holds no unsaved work.",
+                "With Delete finished worktrees on, in the Projects settings, cagents deletes each worktree after its pull request merged, if it holds no unsaved work.",
             )
         } else {
             notice

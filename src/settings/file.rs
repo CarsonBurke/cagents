@@ -20,6 +20,13 @@ const WINDOW_SETTINGS: [&str; 7] = [
 /// The settings that say which projects chats trust.
 const TRUST_SETTINGS: [&str; 2] = ["trust_projects_in_chats", "project_trust"];
 
+/// The settings that govern automatic deletion of finished worktrees.
+const WORKTREE_CLEANUP_SETTINGS: [&str; 3] = [
+    "delete_finished_worktrees",
+    "delete_finished_worktrees_after_hours",
+    "managed_worktree_directory",
+];
+
 /// What reading the settings file again found.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FileRead {
@@ -61,6 +68,13 @@ impl FileProblem {
     /// Whether it is unknown which projects chats trust.
     pub fn hides_trust(&self) -> bool {
         TRUST_SETTINGS.iter().any(|name| self.hides(name))
+    }
+
+    /// Whether it is unknown how automatic finished-worktree deletion is set.
+    pub fn hides_worktree_cleanup(&self) -> bool {
+        WORKTREE_CLEANUP_SETTINGS
+            .iter()
+            .any(|name| self.hides(name))
     }
 }
 
@@ -383,11 +397,43 @@ pub fn reset(
     let mut settings = settings.clone();
     if keeps_trust {
         let off = replaced.as_deref().map(turned_off).unwrap_or_default();
-        keep_trust(file_read(path, Ok(replaced)), off, &mut settings);
+        let read = file_read(path, Ok(replaced));
+        keep_worktree_cleanup(&read, &mut settings);
+        keep_trust(read, off, &mut settings);
     }
-    // A value there that can't be used would leave every project untrusted.
-    save_replacing(path, &settings, &TRUST_SETTINGS, &|_: &[Segment]| false)?;
+    // Values there that can't be used would leave projects untrusted or
+    // automatic deletion unreadable.
+    save_replacing(
+        path,
+        &settings,
+        &[
+            "trust_projects_in_chats",
+            "project_trust",
+            "delete_finished_worktrees",
+            "delete_finished_worktrees_after_hours",
+            "managed_worktree_directory",
+        ],
+        &|_: &[Segment]| false,
+    )?;
     Ok(copy)
+}
+
+/// Gives `settings` what the file read says of automatic finished-worktree
+/// deletion. When unreadable, fails closed (`false`) so a reset from a device
+/// window never turns automatic deletion on here unexpectedly.
+#[cfg(feature = "ui")]
+fn keep_worktree_cleanup(read: &FileRead, settings: &mut AppSettings) {
+    if read
+        .problem
+        .as_ref()
+        .is_some_and(FileProblem::hides_worktree_cleanup)
+    {
+        settings.delete_finished_worktrees = false;
+    } else if let Some(file) = &read.settings {
+        settings.delete_finished_worktrees = file.delete_finished_worktrees;
+        settings.delete_finished_worktrees_after_hours = file.delete_finished_worktrees_after_hours;
+        settings.managed_worktree_directory = file.managed_worktree_directory.clone();
+    }
 }
 
 /// Gives `settings` what the file read says of trusted projects. Where that
@@ -831,6 +877,40 @@ mod tests {
                 };
                 assert_eq!(load(&path).unwrap(), expected, "{written}");
             }
+        }
+
+        #[test]
+        fn a_reset_keeps_worktree_cleanup_when_keeping_device_settings_and_replaces_bad_values() {
+            let (_directory, path) = settings_file();
+            fs::write(
+                &path,
+                "schema_version = 3\nui_scale = 1.25\ndelete_finished_worktrees = true\n\
+                 delete_finished_worktrees_after_hours = 72\nmanaged_worktree_directory = \"../wt\"\n",
+            )
+            .unwrap();
+            super::super::reset(&path, &AppSettings::default(), None, true).unwrap();
+            let kept = load(&path).unwrap();
+            assert_eq!(kept.ui_scale, AppSettings::default().ui_scale);
+            assert!(kept.delete_finished_worktrees);
+            assert_eq!(kept.delete_finished_worktrees_after_hours, 72);
+            assert_eq!(kept.managed_worktree_directory, "../wt");
+
+            // Invalid managed_worktree_directory fails closed and is replaced on reset.
+            fs::write(
+                &path,
+                "schema_version = 3\ndelete_finished_worktrees = true\n\
+                 managed_worktree_directory = \"\"\n",
+            )
+            .unwrap();
+            super::super::reset(&path, &AppSettings::default(), None, true).unwrap();
+            let repaired = read_file(&path);
+            assert!(repaired.problem.is_none(), "{repaired:?}");
+            let saved = repaired.settings.unwrap();
+            assert!(!saved.delete_finished_worktrees);
+            assert_eq!(
+                saved.managed_worktree_directory,
+                AppSettings::default().managed_worktree_directory
+            );
         }
 
         #[test]

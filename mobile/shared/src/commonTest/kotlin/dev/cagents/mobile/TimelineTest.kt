@@ -23,9 +23,13 @@ import dev.cagents.mobile.protocol.FileChange
 import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
 import dev.cagents.mobile.protocol.NEWER_ITEMS
+import dev.cagents.mobile.protocol.PendingRequest
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PlanStep
+import dev.cagents.mobile.protocol.QueuedMessage
+import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.Role
+import dev.cagents.mobile.protocol.SendNow
 import dev.cagents.mobile.protocol.StepTally
 import dev.cagents.mobile.protocol.StepTitle
 import dev.cagents.mobile.protocol.Subagent
@@ -185,6 +189,36 @@ class TimelineTest {
         assertEquals(TimelineRow.Ended(TurnOutcome.Failed, 5_000), rows[2])
         // While it works, it hasn't ended.
         assertTrue(conversationTimeline(rows(user("Go")), state.copy(busy = true)).none { it is TimelineRow.Ended })
+    }
+
+    @Test
+    fun aReopenedChatAtRestSaysWhenItWasLastActiveAndHidesItWhileActive() {
+        val at = 1_700_000_000_000L
+        val settled = ConversationState(activity = Activity.Idle, ready = true, lastActive = at)
+        val shown = conversationTimeline(rows(user("Go"), said("Done.")), settled)
+        assertEquals(TimelineRow.LastActive(at), shown.last())
+        assertTrue(shown.none { it is TimelineRow.Ended })
+
+        val request = PendingRequest("r1", RequestKind.Question, "Continue?", "")
+        val queued = QueuedMessage("q1", "Next")
+        for (state in listOf(
+            settled.copy(busy = true),
+            settled.copy(requests = listOf(request)),
+            settled.copy(queued = listOf(queued)),
+            settled.copy(sendNow = SendNow.Requested),
+            settled.copy(hasLater = true),
+            settled.copy(loadingEarlier = true),
+            settled.copy(error = "Login required"),
+            settled.copy(finished = TurnEnd(TurnOutcome.Finished, at + 1)),
+        )) {
+            assertTrue(
+                conversationTimeline(rows(user("Go"), said("Done.")), state).none { it is TimelineRow.LastActive },
+                "$state",
+            )
+        }
+        assertTrue(
+            conversationTimeline(rows(user("Go"), said("Done.")), settled, sending = true).none { it is TimelineRow.LastActive },
+        )
     }
 
     @Test

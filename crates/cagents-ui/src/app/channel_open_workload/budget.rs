@@ -66,7 +66,7 @@ const BUDGETS: &[Budget] = &[
     Budget::of("an agent in another channel changes", 20.8, 16.9),
     Budget::of("the pointer moves down a sidebar row", 8.8, 4.9),
     Budget::of("scroll a long chat up and down again", 24.3, 9.0),
-    Budget::of("type a letter in the sidebar's search", 37.1, 34.2),
+    Budget::of("type a letter in the sidebar's search", 17.5, 17.0),
     Budget::of("a chat starts and stops beside scheduled ones", 48.3, 15.6),
     Budget::of("open the resume picker on 2,000 chats", 117.0, 15.0),
     Budget::of("type a key in the resume picker", 20.0, 6.8),
