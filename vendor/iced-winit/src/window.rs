@@ -8,6 +8,7 @@ pub use crate::core::window::{
 };
 
 use crate::conversion;
+use crate::drag_resize::yields_to_scroller;
 use crate::core::alignment;
 use crate::core::input_method;
 use crate::core::mouse;
@@ -621,12 +622,13 @@ where
     pub fn update_mouse(&mut self, interaction: mouse::Interaction) {
         if self.on_resize_border {
             // The border's cursor shows until the pointer leaves it, or
-            // comes onto a scroller, whose press the border lets through;
-            // the widgets' is shown then.
+            // comes onto a scroller, whose press its edges let through; the
+            // widgets' is shown then.
             let held = interaction == mouse::Interaction::Scroller;
             if held != (self.mouse_interaction == mouse::Interaction::Scroller)
             {
-                let cursor = if held {
+                let cursor = if held && yields_to_scroller(self.resize_cursor)
+                {
                     CursorIcon::Default
                 } else {
                     self.resize_cursor
@@ -661,7 +663,9 @@ where
         if let Some(cursor) = on {
             self.resize_cursor = cursor;
             // Still over the scroller it was over, along the border.
-            if self.mouse_interaction == mouse::Interaction::Scroller {
+            if self.mouse_interaction == mouse::Interaction::Scroller
+                && yields_to_scroller(cursor)
+            {
                 self.raw.set_cursor(CursorIcon::Default.into());
             }
         }

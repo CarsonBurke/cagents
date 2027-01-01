@@ -3673,7 +3673,7 @@ where
         };
         // The rails lie in the padding around the text.
         if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
-            return if self.scroll_geometry(layout.bounds()).over_thumb(point) {
+            return if !is_disabled && self.scroll_geometry(layout.bounds()).over_thumb(point) {
                 mouse::Interaction::Scroller
             } else {
                 mouse::Interaction::default()

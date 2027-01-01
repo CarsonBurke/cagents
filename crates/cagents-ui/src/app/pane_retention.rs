@@ -523,10 +523,15 @@ impl Cagents {
     /// strip ends in its gap, and a gap narrower than the window's resize
     /// border leaves the last pane's own resize handle outside that border. A
     /// pane alone reaches the window's edge, its scrollbar against it: the
-    /// border leaves a scroller its press.
+    /// border leaves a scroller its press. Only above the window's own rounded
+    /// corner, with no status bar to hold it, does the pane end short.
     pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
         let inset = self.trailing_edge_inset();
-        tiling.map_or(Padding::ZERO, |tiling| {
+        let alone = || {
+            let rounded = !self.settings.show_status_bar && !self.window_corners_sharp();
+            Padding::ZERO.bottom(if rounded { inset } else { 0.0 })
+        };
+        tiling.map_or_else(alone, |tiling| {
             let gap = tiling.gap();
             Padding {
                 right: (inset - gap).max(0.0),

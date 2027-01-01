@@ -1018,8 +1018,8 @@ pub(super) fn launch_recipe(working_directory: impl Into<PathBuf>) -> LaunchReci
 
 #[test]
 fn first_pane_width_uses_current_empty_window_and_preserves_measured_panes() {
-    // The third case is the exact threshold. Each pane carries its own inspector, so an open one takes nothing
-    // from the window's width.
+    // The third case is the exact threshold. Each pane carries its own
+    // inspector, so an open one takes nothing from the window's width.
     for (window, seed, with_project, expected, measured) in [
         (1280.0, 1340.0, false, 1.0, 1020.0),
         (1600.0, 600.0, false, 0.5, 1340.0),
@@ -22632,6 +22632,15 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
         app.settings.show_status_bar = false;
         let bare = app.strip_padding(app.pane_tiling()).bottom;
         assert_eq!(bare, f32::from(gap), "the window's bare edge");
+        for sharp in [false, true] {
+            app.core.window.sharp_corners = sharp;
+            let bottom = app.strip_padding(None).bottom;
+            assert_eq!(
+                bottom > 0.0,
+                !app.window_corners_sharp() && app.trailing_edge_inset() > 0.0,
+                "a pane alone ends above a rounded corner only"
+            );
+        }
         app.settings.show_status_bar = true;
     }
 }

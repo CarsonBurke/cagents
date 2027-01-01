@@ -116,16 +116,12 @@ impl Tracker {
                 Step::Cross(direction)
             }
             winit::event::WindowEvent::PointerButton {
-                button: winit::event::ButtonSource::Mouse(_),
-                ..
-            } if over_scroller => Step::Pass,
-            winit::event::WindowEvent::PointerButton {
                 state: winit::event::ElementState::Pressed,
                 button:
-                    winit::event::ButtonSource::Mouse(
+                    button @ (winit::event::ButtonSource::Mouse(
                         winit::event::MouseButton::Left,
                     )
-                    | winit::event::ButtonSource::Touch { .. },
+                    | winit::event::ButtonSource::Touch { .. }),
                 primary: true,
                 position,
                 ..
@@ -133,7 +129,18 @@ impl Tracker {
                 // The press is located by its own position, not the last
                 // motion: the window state can change under a still
                 // pointer.
+                let mouse =
+                    matches!(button, winit::event::ButtonSource::Mouse(_));
                 match direction_at(*position) {
+                    Some(direction)
+                        if mouse
+                            && over_scroller
+                            && yields_to_scroller(
+                                resize_direction_cursor_icon(Some(direction)),
+                            ) =>
+                    {
+                        Step::Pass
+                    }
                     Some(direction) => Step::Resize(direction),
                     None => Step::Pass,
                 }
@@ -282,6 +289,19 @@ fn resize_direction_cursor_icon(
         },
         None => CursorIcon::Default,
     }
+}
+
+/// Whether the part of the border with this cursor leaves a scroller its
+/// press: an edge does, which goes on beside the scroller, and a corner does
+/// not, as the window resizes both ways only from there.
+pub(crate) fn yields_to_scroller(cursor: CursorIcon) -> bool {
+    matches!(
+        cursor,
+        CursorIcon::EResize
+            | CursorIcon::NResize
+            | CursorIcon::SResize
+            | CursorIcon::WResize
+    )
 }
 
 /// Identifies resize direction based on cursor position, window dimensions
@@ -460,23 +480,29 @@ mod tests {
         );
     }
 
-    /// A mouse press on a scroller under the border is the scroller's, while
-    /// one beside it on the same edge resizes, as a touch does.
+    /// A mouse press on a scroller under an edge is the scroller's, while one
+    /// beside it on the same edge resizes, as a touch does. The corner
+    /// resizes even over a scroller that ends there.
     #[test]
     fn a_scroller_under_the_border_keeps_its_press() {
         use winit::event::{ButtonSource, MouseButton};
 
-        let step = |over_scroller, button| {
+        let step_at = |y, over_scroller, button| {
             Tracker::default().step(
-                &pressed(1915.0, 600.0, button),
+                &pressed(1915.0, y, button),
                 over_scroller,
                 |position| {
                     cursor_resize_direction(SIZE, position, BORDER, Edges::ALL)
                 },
             )
         };
+        let step = |over_scroller, button| step_at(600.0, over_scroller, button);
         let left = ButtonSource::Mouse(MouseButton::Left);
         assert_eq!(step(true, left.clone()), Step::Pass);
+        assert_eq!(
+            step_at(f64::from(SIZE.height) - 3.0, true, left.clone()),
+            Step::Resize(ResizeDirection::SouthEast)
+        );
         assert_eq!(step(false, left), Step::Resize(ResizeDirection::East));
         let touch = ButtonSource::Touch {
             finger_id: finger(),
