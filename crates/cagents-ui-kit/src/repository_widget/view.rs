@@ -2207,6 +2207,12 @@ fn image_context_menu(card: CardId) -> Vec<widget::menu::Tree<RepositoryAction>>
     widget::menu::items(&key_binds, vec![Item::Button("Copy image", None, command)])
 }
 
+/// The space around an image that scrolls. It scrolls with the image, and its
+/// trailing and bottom sides hold the scrollbars' rails, so the bars lie at the
+/// pane's edges.
+const SHEET_MARGIN: f32 = space::M;
+const _: () = assert!(SHEET_MARGIN >= crate::design::SCROLLBAR_GUTTER);
+
 fn image_surface_view(
     image: crate::image_surface::TiledImage,
     zoom: crate::editor::ImageZoom,
@@ -2220,40 +2226,26 @@ fn image_surface_view(
             .into(),
         crate::editor::ImageZoom::FitWidth => {
             let sheet = widget::container(surface)
-                .padding(crate::design::with_vertical_rail(iced::Padding::from(
-                    crate::design::BORDER_WIDTH,
-                )))
+                .padding(SHEET_MARGIN)
                 .width(Length::Fill);
-            widget::container(
-                widget::scrollable(sheet)
-                    .direction(iced::widget::scrollable::Direction::Vertical(
-                        crate::design::scrollbar(),
-                    ))
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(space::M)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            widget::scrollable(sheet)
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    crate::design::scrollbar(),
+                ))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         }
         crate::editor::ImageZoom::Scaled(_) => {
-            let sheet = widget::container(surface).padding(crate::design::with_both_rails(
-                iced::Padding::from(crate::design::BORDER_WIDTH),
-            ));
-            widget::container(
-                widget::scrollable(sheet)
-                    .direction(iced::widget::scrollable::Direction::Both {
-                        vertical: crate::design::scrollbar(),
-                        horizontal: crate::design::scrollbar(),
-                    })
-                    .width(Length::Fill)
-                    .height(Length::Fill),
-            )
-            .padding(space::M)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+            let sheet = widget::container(surface).padding(SHEET_MARGIN);
+            widget::scrollable(sheet)
+                .direction(iced::widget::scrollable::Direction::Both {
+                    vertical: crate::design::scrollbar(),
+                    horizontal: crate::design::scrollbar(),
+                })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         }
     }
 }
@@ -3384,7 +3376,10 @@ pub(super) fn editable_document_view<'a>(
                             widget::scrollable(
                                 widget::column::with_children(rows)
                                     .push_maybe(copy)
-                                    .spacing(space::M),
+                                    .spacing(space::M)
+                                    .padding(crate::design::with_vertical_rail(
+                                        iced::Padding::ZERO,
+                                    )),
                             )
                             .height(Length::Shrink),
                         ),

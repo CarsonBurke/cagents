@@ -25,6 +25,7 @@ use cosmic::{
             widget::{Id, Operation, Tree, operation::Focusable, tree},
         },
         alignment, keyboard, touch,
+        widget::scrollable,
     },
 };
 use iced_accessibility::{
@@ -48,6 +49,9 @@ pub(super) const TRIGGER_PAD_RIGHT: f32 = space::S;
 pub(super) const TRIGGER_CHEVRON_SIZE: f32 = design::COMPACT_ICON_SIZE as f32;
 pub(super) const TRIGGER_CHEVRON_GAP: f32 = space::S;
 pub(super) const MENU_GAP: f32 = space::XS;
+/// What the rows of a menu that scrolls leave the scrollbar's rail, which lies
+/// along the menu's border and has the menu's own inset besides.
+const RAIL_ROOM: f32 = design::BORDER_WIDTH + design::SCROLLBAR_GUTTER - design::POPOVER_INSET;
 const MENU_MAX_HEIGHT: f32 = 280.0;
 const MENU_ROW_HEIGHT: f32 = design::DENSE_ROW_HEIGHT;
 const MENU_ROW_GAP: f32 = design::POPOVER_ROW_GAP;
@@ -225,6 +229,8 @@ pub(crate) struct State {
     focus_visible: bool,
     highlighted: Option<usize>,
     scroll_y: f32,
+    /// How far down the scrollbar's thumb a drag of it holds.
+    thumb_grab: Option<f32>,
     scroll_to_highlighted: bool,
     source: Vec<String>,
     selected: Option<usize>,
@@ -302,6 +308,7 @@ impl Default for State {
             focus_visible: false,
             highlighted: None,
             scroll_y: 0.0,
+            thumb_grab: None,
             scroll_to_highlighted: false,
             source: Vec::new(),
             selected: None,
@@ -326,6 +333,7 @@ impl State {
         self.is_open = false;
         self.highlighted = None;
         self.scroll_y = 0.0;
+        self.thumb_grab = None;
         self.scroll_to_highlighted = false;
     }
 
@@ -336,6 +344,7 @@ impl State {
         self.is_open = true;
         self.highlighted = selected.filter(|&i| i < len).or(Some(0));
         self.scroll_y = 0.0;
+        self.thumb_grab = None;
         self.scroll_to_highlighted = true;
     }
 
@@ -833,7 +842,7 @@ where
             count as f32 * MENU_ROW_HEIGHT + (count - 1) as f32 * MENU_ROW_GAP
         };
         let scrollbar_reserve = if content_height > MENU_MAX_HEIGHT - design::POPOVER_INSET * 2.0 {
-            design::SCROLLBAR_GUTTER
+            RAIL_ROOM
         } else {
             0.0
         };
@@ -998,10 +1007,43 @@ impl<S: AsRef<str>, Message> MenuOverlay<'_, S, Message> {
 
     fn row_width(&self, inner: Rectangle) -> f32 {
         if self.is_scrollable(inner.height) {
-            (inner.width - design::SCROLLBAR_GUTTER).max(0.0)
+            (inner.width - RAIL_ROOM).max(0.0)
         } else {
             inner.width
         }
+    }
+
+    /// The scrollbar's rail and its thumb, in a menu that scrolls.
+    fn scrollbar(&self, bounds: Rectangle) -> Option<(Rectangle, Rectangle)> {
+        let inner = inner_rect(bounds);
+        if !self.is_scrollable(inner.height) {
+            return None;
+        }
+        let rail = Rectangle {
+            x: bounds.x + bounds.width - design::BORDER_WIDTH - design::SCROLLBAR_GUTTER,
+            width: design::SCROLLBAR_GUTTER,
+            ..inner
+        };
+        let content = self.content_height();
+        let height = scrollable::scroller_length(rail.height, inner.height / content);
+        let progress = (self.state.scroll_y / (content - inner.height)).clamp(0.0, 1.0);
+        let thumb = Rectangle {
+            x: rail.x + design::SCROLLBAR_MARGIN,
+            y: rail.y + progress * (rail.height - height),
+            width: design::SCROLLBAR_THUMB_WIDTH,
+            height,
+        };
+        Some((rail, thumb))
+    }
+
+    /// Scrolls to where a drag holding the thumb `grab` down it has `pointer`.
+    fn drag_thumb(&mut self, bounds: Rectangle, pointer: f32, grab: f32) {
+        let Some((rail, thumb)) = self.scrollbar(bounds) else {
+            return;
+        };
+        let travel = rail.height - thumb.height;
+        let progress = ((pointer - grab - rail.y) / travel).clamp(0.0, 1.0);
+        self.state.scroll_y = progress * (self.content_height() - rail.height);
     }
 
     fn row_at(&self, bounds: Rectangle, position: Point) -> Option<usize> {
@@ -1095,7 +1137,20 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
         let inner = inner_rect(bounds);
         let max_scroll = (self.content_height() - inner.height).max(0.0);
 
+        if let Some(grab) = self.state.thumb_grab
+            && let Event::Mouse(mouse::Event::CursorMoved { position })
+            | Event::Touch(touch::Event::FingerMoved { position, .. }) = event
+        {
+            self.drag_thumb(bounds, position.y, grab);
+            shell.request_redraw();
+            shell.capture_event();
+            return;
+        }
         match event {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => {
+                self.state.thumb_grab = None
+            }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(next) = cursor.position().and_then(|pos| self.row_at(bounds, pos))
                     && self.state.highlighted != Some(next)
@@ -1125,6 +1180,21 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     _ => cursor.position(),
                 };
                 if let Some(pos) = pos {
+                    if let Some((rail, thumb)) = self.scrollbar(bounds)
+                        && rail.contains(pos)
+                    {
+                        // Beside the thumb, it comes to the pointer.
+                        let grab = if (thumb.y..thumb.y + thumb.height).contains(&pos.y) {
+                            pos.y - thumb.y
+                        } else {
+                            thumb.height / 2.0
+                        };
+                        self.state.thumb_grab = Some(grab);
+                        self.drag_thumb(bounds, pos.y, grab);
+                        shell.request_redraw();
+                        shell.capture_event();
+                        return;
+                    }
                     if let Some(index) = self.row_at(bounds, pos) {
                         self.state.close();
                         shell.publish((self.on_select)(index));
@@ -1241,6 +1311,9 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
+        if self.state.thumb_grab.is_some() {
+            return mouse::Interaction::Scroller;
+        }
         if cursor
             .position()
             .and_then(|pos| self.row_at(bounds, pos))
@@ -1279,8 +1352,6 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
             design::floating_fill(theme),
         );
 
-        let content_height = self.content_height();
-        let scrollable = self.is_scrollable(inner.height);
         let row_width = self.row_width(inner);
         let high_contrast = theme.cosmic().is_high_contrast;
 
@@ -1395,35 +1466,10 @@ impl<S: AsRef<str>, Message: Clone> overlay::Overlay<Message, Theme, Renderer>
                     widths.get(index).copied().unwrap_or(0.0),
                 );
             }
-
-            if scrollable {
-                let thumb_w = 4.0;
-                let track_h = inner.height;
-                let visible_ratio = (track_h / content_height).clamp(0.0, 1.0);
-                let thumb_h = (track_h * visible_ratio).clamp(24.0, track_h);
-                let max_scroll = (content_height - track_h).max(1.0);
-                let progress = (self.state.scroll_y / max_scroll).clamp(0.0, 1.0);
-                let thumb_y = inner.y + progress * (track_h - thumb_h);
-                let thumb_x = inner.x + inner.width - thumb_w - 2.0;
-                renderer.fill_quad(
-                    renderer::Quad {
-                        bounds: Rectangle {
-                            x: thumb_x,
-                            y: thumb_y,
-                            width: thumb_w,
-                            height: thumb_h,
-                        },
-                        border: Border {
-                            radius: (thumb_w / 2.0).into(),
-                            ..Default::default()
-                        },
-                        shadow: Shadow::default(),
-                        snap: true,
-                    },
-                    design::ink_tint(theme, if theme.cosmic().is_dark { 0.24 } else { 0.22 }),
-                );
-            }
         });
+        if let Some((_, thumb)) = self.scrollbar(bounds) {
+            scrollable::draw_scroller(renderer, theme, thumb);
+        }
     }
 }
 
@@ -1780,6 +1826,70 @@ mod tests {
             &mut Shell::new(&mut messages),
         );
         assert_eq!(messages, vec![0]);
+    }
+
+    /// The thumb of a long menu is dragged as any scrollbar's is, and its rail
+    /// chooses nothing.
+    #[test]
+    fn a_long_menu_scrolls_by_its_thumb() {
+        let renderer = headless_renderer();
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 500.0));
+        let options: Vec<String> = (0..50).map(|i| format!("Option {i:02}")).collect();
+        let mut element: Element<'_, usize> = select(options, Some(0), |i| i).into();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        tree.state.downcast_mut::<State>().open(50, Some(0));
+        let mut messages = Vec::new();
+        let mut overlay = element
+            .as_widget_mut()
+            .overlay(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &viewport,
+                Vector::ZERO,
+            )
+            .expect("open");
+        let menu = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+        let bounds = menu.bounds();
+        let x = bounds.x + bounds.width
+            - design::BORDER_WIDTH
+            - design::SCROLLBAR_MARGIN
+            - design::SCROLLBAR_THUMB_WIDTH / 2.0;
+        let top = bounds.y + design::POPOVER_INSET + 4.0;
+        for (event, y) in [
+            (mouse::Event::ButtonPressed(mouse::Button::Left), top),
+            (
+                mouse::Event::CursorMoved {
+                    position: Point::new(x, top + 2_000.0),
+                },
+                top + 2_000.0,
+            ),
+            (
+                mouse::Event::ButtonReleased(mouse::Button::Left),
+                top + 2_000.0,
+            ),
+        ] {
+            overlay.as_overlay_mut().update(
+                &Event::Mouse(event),
+                Layout::new(&menu),
+                mouse::Cursor::Available(Point::new(x, y)),
+                &renderer,
+                &mut cosmic::iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+            );
+        }
+        drop(overlay);
+        let state = tree.state.downcast_ref::<State>();
+        let inner = bounds.height - design::POPOVER_INSET * 2.0;
+        let content = 50.0 * (MENU_ROW_HEIGHT + MENU_ROW_GAP) - MENU_ROW_GAP;
+        assert!((state.scroll_y - (content - inner)).abs() < 0.5);
+        assert!(state.is_open && state.thumb_grab.is_none());
+        assert!(messages.is_empty());
     }
 
     #[test]

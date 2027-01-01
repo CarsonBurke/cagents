@@ -1213,10 +1213,7 @@ impl State {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(widget::column::with_children(rows))
-                        .padding(design::with_vertical_rail(Padding::from([
-                            space::XS,
-                            space::S,
-                        ])))
+                        .padding(design::list::scroll_padding(space::XS))
                         .width(Length::Fill),
                 )
                 .id(self.issue_list_id())

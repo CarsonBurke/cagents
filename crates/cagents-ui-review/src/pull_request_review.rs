@@ -79,6 +79,8 @@ struct QuestionIds {
     review: widget::Id,
     /// That popover, where the keyboard goes with it.
     review_popup: widget::Id,
+    /// What scrolls in it.
+    review_scroll: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
     /// while the review popover may ask its own.
     offer_dismiss: widget::Id,
@@ -104,6 +106,7 @@ impl Default for QuestionIds {
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),
+            review_scroll: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             more: widget::Id::unique(),
@@ -4492,10 +4495,7 @@ impl State {
         let list = crate::interaction::report_scroll_when(
             widget::scrollable(
                 widget::container(crate::sticky_tree::rows(rows, design::DENSE_ROW_HEIGHT))
-                    .padding(design::with_vertical_rail(Padding::from([
-                        space::XS,
-                        space::S,
-                    ])))
+                    .padding(design::list::scroll_padding(space::XS))
                     .width(Length::Fill),
             )
             .id(self.file_scroll_id.clone())
@@ -5176,10 +5176,7 @@ impl State {
             crate::interaction::overflow_fade_y(
                 widget::scrollable(
                     widget::container(widget::column::with_children(rows))
-                        .padding(design::with_vertical_rail(Padding::from([
-                            space::XS,
-                            space::S,
-                        ])))
+                        .padding(design::list::scroll_padding(space::XS))
                         .width(Length::Fill),
                 )
                 .id(self.browser_scroll_id.clone())

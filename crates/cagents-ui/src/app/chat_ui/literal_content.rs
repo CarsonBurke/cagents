@@ -440,7 +440,7 @@ pub(super) fn notice_body(
         && find_navigation::tool_uncapped(runtime.target, identity, &notice.body.full.plain());
     if let Some(height) = limit.filter(|_| !uncapped) {
         widget::container(scroll::viewport(
-            widget::scrollable(body).height(Length::Shrink),
+            design::scrolled(body).height(Length::Shrink),
         ))
         .max_height(height)
         .into()
