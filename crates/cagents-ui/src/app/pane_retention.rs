@@ -517,21 +517,24 @@ impl Cagents {
         })
     }
 
-    /// The room around the strip of panes. Panes side by side lie on the
-    /// window's own chrome, a gap from its edges as from each other; each
-    /// slot of the strip ends in its gap. The strip keeps its scrollbars and
-    /// trailing controls out of the window's resize border, as the rightmost
-    /// surface.
+    /// The room around the strip of panes. Panes side by side are a gap from
+    /// each other and from the window's bare edges. The title bar, the sidebar
+    /// and the status bar leave room around what they hold, the same on either
+    /// side of it, so panes meet them without adding to it. Each slot of the
+    /// strip ends in its gap. The strip keeps its scrollbars and trailing
+    /// controls out of the window's resize border, as the rightmost surface.
     pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
         let inset = self.trailing_edge_inset();
         tiling.map_or(Padding::ZERO.right(inset), |tiling| {
             let gap = tiling.gap();
             Padding {
-                // The header leaves some room beneath its own controls.
-                top: (gap - TAB_CLEARANCE).max(0.0),
                 right: (inset - gap).max(0.0),
-                bottom: gap,
-                left: gap,
+                bottom: if self.settings.show_status_bar {
+                    0.0
+                } else {
+                    gap
+                },
+                ..Padding::ZERO
             }
         })
     }

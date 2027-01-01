@@ -22624,6 +22624,11 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
         app.settings.pane_gap = gap;
         let tiled = app.strip_padding(app.pane_tiling());
         let alone = app.strip_padding(None);
+        assert_eq!(
+            (tiled.left, tiled.top, tiled.bottom),
+            (0.0, 0.0, 0.0),
+            "the sidebar and both bars have room of their own"
+        );
         let window = 1_600.0;
         drop(
             app.workspace
@@ -22634,6 +22639,10 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
             window - alone.left - alone.right,
             "gap {gap}"
         );
+        app.settings.show_status_bar = false;
+        let bare = app.strip_padding(app.pane_tiling()).bottom;
+        assert_eq!(bare, f32::from(gap), "the window's bare edge");
+        app.settings.show_status_bar = true;
     }
 }
 
