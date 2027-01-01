@@ -2500,22 +2500,8 @@ impl Application for Cagents {
             )
         };
 
-        // Panes side by side lie on the window's own chrome, a gap from its
-        // edges as from each other; each slot of the strip ends in its gap.
-        // The strip keeps its scrollbars and trailing controls out of the
-        // window's resize border, as the rightmost surface.
-        let inset = self.trailing_edge_inset();
         let tiling = strip_shown.then(|| self.pane_tiling()).flatten();
-        let padding = tiling.map_or(Padding::ZERO.right(inset), |tiling| {
-            let gap = tiling.gap();
-            Padding {
-                // The header leaves some room beneath its own controls.
-                top: (gap - TAB_CLEARANCE).max(0.0),
-                right: (inset - gap).max(0.0),
-                bottom: gap,
-                left: gap,
-            }
-        });
+        let padding = self.strip_padding(tiling);
         // With no status bar beneath it, the ground ends in the window's corner.
         let window_corner = !self.settings.show_status_bar && !self.window_corners_sharp();
         let workspace: Element<'_, Message> = widget::container(workspace)

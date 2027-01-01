@@ -22614,6 +22614,28 @@ fn failed_terminal_hydration_frees_budget_for_an_immediate_sweep() {
     );
 }
 
+/// The title bar is as wide whatever the panes beneath it take, so what it
+/// measures by doesn't change as a second pane brings the strip its gaps.
+#[test]
+fn the_title_bar_has_the_same_width_over_tiled_panes() {
+    let (mut app, _) = four_terminals();
+    for gap in [0, 8, 32] {
+        app.settings.pane_gap = gap;
+        let tiled = app.strip_padding(app.pane_tiling());
+        let alone = app.strip_padding(None);
+        let window = 1_600.0;
+        drop(
+            app.workspace
+                .resize_viewport(window - tiled.left - tiled.right),
+        );
+        assert_eq!(
+            app.untiled_strip_width(),
+            window - alone.left - alone.right,
+            "gap {gap}"
+        );
+    }
+}
+
 /// Four terminal panes with the first focused, as the window restores them.
 pub(super) fn four_terminals() -> (Cagents, Vec<CardId>) {
     let mut app = context_inspector_test_app(false);

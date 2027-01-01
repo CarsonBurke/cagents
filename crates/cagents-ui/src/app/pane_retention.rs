@@ -517,6 +517,37 @@ impl Cagents {
         })
     }
 
+    /// The room around the strip of panes. Panes side by side lie on the
+    /// window's own chrome, a gap from its edges as from each other; each
+    /// slot of the strip ends in its gap. The strip keeps its scrollbars and
+    /// trailing controls out of the window's resize border, as the rightmost
+    /// surface.
+    pub(super) fn strip_padding(&self, tiling: Option<Tiling>) -> Padding {
+        let inset = self.trailing_edge_inset();
+        tiling.map_or(Padding::ZERO.right(inset), |tiling| {
+            let gap = tiling.gap();
+            Padding {
+                // The header leaves some room beneath its own controls.
+                top: (gap - TAB_CLEARANCE).max(0.0),
+                right: (inset - gap).max(0.0),
+                bottom: gap,
+                left: gap,
+            }
+        })
+    }
+
+    /// How wide the strip is with one pane in it, or 0 before it is laid out:
+    /// what the title bar above it measures by, so that its tools stay put as
+    /// a second pane brings its gaps.
+    pub(super) fn untiled_strip_width(&self) -> f32 {
+        let width = self.workspace.viewport_width();
+        if width <= 0.0 {
+            return width;
+        }
+        let padding = self.strip_padding(self.pane_tiling());
+        width + padding.left + padding.right - self.trailing_edge_inset()
+    }
+
     /// The pane's own corners, for a page whose surface lies above them.
     #[cfg(target_os = "linux")]
     pub(super) fn page_corner_style(&self, focused: bool) -> Option<crate::browser::CornerStyle> {

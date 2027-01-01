@@ -1056,6 +1056,8 @@ fn a_strip_resized_while_a_pane_opens_keeps_opening_it() {
     let opened = workspace.presentation_geometry().card(id).unwrap().width();
     assert!(opened < 400.0);
 
+    // The native scrollable reports the new width before the surface does.
+    workspace.native_layout_scroll(0.0, 792.0);
     workspace.resize_viewport(792.0);
     let resized = workspace.presentation_geometry().card(id).unwrap().width();
     assert!((resized - opened).abs() < 8.0, "{opened} then {resized}");

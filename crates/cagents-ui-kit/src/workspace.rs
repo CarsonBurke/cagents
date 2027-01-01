@@ -2109,23 +2109,7 @@ impl Workspace {
         if self.viewport_width == width {
             return ViewportUpdate::unchanged();
         }
-        // Opening a second pane gives the strip its gaps, and so another
-        // width, while the panes still move to where they were sent.
-        let moving = self.layout_transition.clone();
         self.reflow_viewport(width, None, false);
-        if width > 0.0
-            && let Some(mut transition) = moving
-        {
-            transition.geometry = self.geometry.clone();
-            Self::interpolate_layout(
-                &mut transition,
-                &self.geometry,
-                self.viewport_width,
-                self.config,
-            );
-            self.layout_transition = Some(transition);
-            self.visibility_bands = None;
-        }
         self.refresh_visibility(false)
     }
 
@@ -2308,8 +2292,24 @@ impl Workspace {
                     .map(|card| (card.id, (offset - card.start) / card.width()))
             })
             .flatten();
+        // Opening a second pane gives the strip its gaps, and so another
+        // width, while the panes still move to where they were sent.
+        let moving = self.layout_transition.clone();
         self.viewport_width = width;
         self.rebuild_geometry();
+        if width > 0.0
+            && let Some(mut transition) = moving
+        {
+            transition.geometry = self.geometry.clone();
+            Self::interpolate_layout(
+                &mut transition,
+                &self.geometry,
+                self.viewport_width,
+                self.config,
+            );
+            self.layout_transition = Some(transition);
+            self.visibility_bands = None;
+        }
         if let Some((id, fraction)) = anchor
             && let Some(card) = self.geometry.card(id)
         {
