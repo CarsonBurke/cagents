@@ -256,7 +256,7 @@ pub struct Glance {
 }
 
 /// What `when` starts a bot by, as a line of its own.
-fn starts(when: &When, calendar: &Calendar) -> String {
+pub(super) fn starts(when: &When, calendar: &Calendar) -> String {
     if when.schedule().is_some() {
         return crate::hidden_text::shown_line(&when_description(when, calendar)).into_owned();
     }

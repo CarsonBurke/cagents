@@ -547,7 +547,7 @@ const LIST_INSET: f32 = space::M - design::list::INSET;
 
 /// `content` under `title`, set apart as a [`group`]'s card is from its own.
 pub fn titled<'a, Message: 'a>(
-    title: &'a str,
+    title: impl Into<Cow<'a, str>> + 'a,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     widget::column::with_children([

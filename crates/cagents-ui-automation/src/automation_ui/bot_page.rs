@@ -8,13 +8,13 @@ use cosmic::iced::widget::text::Wrapping;
 
 /// Something to know of a bot: a row of its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Fact {
-    pub(super) name: &'static str,
+pub(crate) struct Fact {
+    pub(crate) name: &'static str,
     value: String,
     detail: String,
     shape: Shape,
     /// The agent whose icon the value stands beside.
-    provider: Option<Provider>,
+    pub(super) provider: Option<Provider>,
 }
 
 /// How the value of a [`Fact`] is set.
@@ -30,7 +30,7 @@ enum Shape {
 }
 
 impl Fact {
-    pub(super) fn new(
+    pub(crate) fn new(
         name: &'static str,
         value: impl Into<String>,
         detail: impl Into<String>,
@@ -44,7 +44,7 @@ impl Fact {
         }
     }
 
-    pub(super) fn written(mut self) -> Self {
+    pub(crate) fn written(mut self) -> Self {
         self.shape = Shape::Text;
         self
     }
@@ -55,14 +55,55 @@ impl Fact {
     }
 
     /// Puts the icon of `provider` before the value.
-    pub(super) fn by(mut self, provider: Provider) -> Self {
+    pub(crate) fn by(mut self, provider: Provider) -> Self {
         self.provider = Some(provider);
         self
+    }
+
+    /// Says `detail` beneath its name.
+    pub(crate) fn explain(&mut self, detail: impl Into<String>) {
+        self.detail = detail.into();
+    }
+
+    /// Writes out what doesn't show in its lines, and returns whether anything
+    /// didn't. A command is made with that written out.
+    pub(crate) fn write_out(&mut self) -> bool {
+        use crate::hidden_text::{reveal, reveal_line};
+        let value = match self.shape {
+            Shape::Line => reveal_line(&self.value),
+            Shape::Text => reveal(&self.value),
+            Shape::Command => None,
+        };
+        let detail = reveal_line(&self.detail);
+        let hid = value.is_some() || detail.is_some();
+        if let Some(value) = value {
+            self.value = value;
+        }
+        if let Some(detail) = detail {
+            self.detail = detail;
+        }
+        hid
+    }
+
+    /// All it says, as a line of text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn line(&self) -> String {
+        let Self {
+            name,
+            value,
+            detail,
+            ..
+        } = self;
+        if detail.is_empty() {
+            format!("{name}: {value}")
+        } else {
+            format!("{name}: {value} ({detail})")
+        }
     }
 }
 
 /// `facts` on a card, as Settings has its rows.
-fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
+pub(crate) fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
     let rows = facts.into_iter().map(fact_row).collect();
     crate::settings_widgets::group("", "", rows)
         .view("", "")
@@ -141,6 +182,66 @@ pub(super) fn permissions_fact(definition: &Definition) -> Fact {
     Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
 }
 
+/// Where the runs of `definition` work, in the project whose main checkout is
+/// `checkout`. Whose events start them is said of each trigger.
+pub(super) fn place_fact(definition: &Definition, checkout: &std::path::Path) -> Option<Fact> {
+    let target = &definition.agent.target;
+    let directory = crate::ui_controls::display_path(&target.directory);
+    let placed = !target.directory.as_os_str().is_empty();
+    let everywhere = definition.answers_everywhere();
+    // The folder of one without a project says nothing: it is its own.
+    if definition.bot.project_agnostic {
+        let project = if everywhere {
+            "Every project"
+        } else {
+            "No project"
+        };
+        return Some(Fact::new("Project", project, ""));
+    }
+    if everywhere {
+        return placed.then(|| Fact::new("Runs in", directory, ""));
+    }
+    Some(if checkout == target.directory {
+        // The path alone names it.
+        Fact::new("Project", directory, "")
+    } else {
+        Fact::new("Project", folder_name(checkout), directory)
+    })
+}
+
+/// Who the runs of `definition` are, named as `accounts` and `models` have it.
+pub(super) fn agent_facts<'a>(
+    definition: &Definition,
+    accounts: impl IntoIterator<Item = &'a AccountChoice>,
+    models: &Models,
+) -> Vec<Fact> {
+    let agent = &definition.agent;
+    let account = agent.account.as_ref().map_or(AUTO, |saved| {
+        accounts
+            .into_iter()
+            .find(|account| account.id == *saved)
+            .map_or("Saved account is unavailable", |account| {
+                account.label.as_str()
+            })
+    });
+    let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
+    // Its own defaults go without saying.
+    facts.extend(
+        agent
+            .model
+            .as_deref()
+            .map(|model| Fact::new("Model", models.label(agent.provider, model), "")),
+    );
+    facts.extend(
+        agent
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
+    );
+    facts.push(permissions_fact(definition));
+    facts
+}
+
 /// The zone the times of `when` are in, if it is a schedule.
 fn zone(when: &When) -> Option<jiff::tz::TimeZone> {
     jiff::tz::db().get(&when.schedule()?.timezone).ok()
@@ -170,8 +271,10 @@ impl State {
     pub(super) fn facts(&self, automation: &Automation) -> Vec<Fact> {
         let definition = &automation.definition;
         let mut facts = Vec::with_capacity(8);
-        facts.extend(self.place_fact(definition));
-        facts.extend(self.agent_facts(definition));
+        let checkout = self.main_checkout(&definition.agent.target.repository);
+        facts.extend(place_fact(definition, checkout));
+        let accounts = self.accounts.iter().chain(&self.archived_accounts);
+        facts.extend(agent_facts(definition, accounts, &self.models));
         if definition.session_mode == SessionMode::Reuse {
             facts.push(Fact::new(
                 "Chat",
@@ -204,62 +307,6 @@ impl State {
         if hides_text(definition) {
             facts.push(Fact::new("Note", crate::hidden_text::NOTE, "").written());
         }
-        facts
-    }
-
-    /// Where its runs work. Whose events start them is said of each trigger.
-    fn place_fact(&self, definition: &Definition) -> Option<Fact> {
-        let target = &definition.agent.target;
-        let checkout = self.main_checkout(&target.repository);
-        let directory = crate::ui_controls::display_path(&target.directory);
-        let placed = !target.directory.as_os_str().is_empty();
-        let everywhere = definition.answers_everywhere();
-        // The folder of one without a project says nothing: it is its own.
-        if definition.bot.project_agnostic {
-            let project = if everywhere {
-                "Every project"
-            } else {
-                "No project"
-            };
-            return Some(Fact::new("Project", project, ""));
-        }
-        if everywhere {
-            return placed.then(|| Fact::new("Runs in", directory, ""));
-        }
-        Some(if checkout == target.directory {
-            // The path alone names it.
-            Fact::new("Project", directory, "")
-        } else {
-            Fact::new("Project", folder_name(checkout), directory)
-        })
-    }
-
-    fn agent_facts(&self, definition: &Definition) -> Vec<Fact> {
-        let agent = &definition.agent;
-        let account = agent.account.as_ref().map_or(AUTO, |saved| {
-            self.accounts
-                .iter()
-                .chain(&self.archived_accounts)
-                .find(|account| account.id == *saved)
-                .map_or("Saved account is unavailable", |account| {
-                    account.label.as_str()
-                })
-        });
-        let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
-        // Its own defaults go without saying.
-        facts.extend(
-            agent
-                .model
-                .as_deref()
-                .map(|model| Fact::new("Model", model, "")),
-        );
-        facts.extend(
-            agent
-                .reasoning_effort
-                .as_deref()
-                .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
-        );
-        facts.push(permissions_fact(definition));
         facts
     }
 

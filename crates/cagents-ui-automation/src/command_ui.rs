@@ -10,7 +10,7 @@
 use crate::{
     account::AccountId,
     agent::Provider,
-    automation_ui::{AccountChoice, permission_allows, permission_label},
+    automation_ui::{AccountChoice, Fact, facts_card, permission_allows, permission_label},
     commands::{
         Accepts, Accounts, Change, Command, CreatedBy, Definition, Followers, ProposalSummary,
         Request, Response, RoutingDecision, RunError, RunSummary, Session, Summary, Variant,
@@ -34,8 +34,10 @@ use std::{
 };
 use uuid::Uuid;
 
+mod review;
 mod shown;
 mod unsent;
+pub use review::CommandReview;
 pub use shown::{Returning, Shown};
 
 /// From this width a row of the list has a column for what its command runs
@@ -1290,12 +1292,6 @@ fn error_text<'a>(text: impl Into<std::borrow::Cow<'a, str>> + 'a) -> Element<'a
         .into()
 }
 
-fn fact<'a>(label: &'static str, value: Element<'a, Action>) -> Element<'a, Action> {
-    widget::column::with_children(vec![crate::design::caption(label).into(), value])
-        .spacing(space::XXS)
-        .into()
-}
-
 /// `content` in the frame every page has, a bot's among them.
 fn page<'a>(
     content: impl Into<Element<'a, Action>>,
@@ -1662,76 +1658,6 @@ impl State {
         Some(column.into())
     }
 
-    fn definition_facts<'a>(&'a self, definition: &'a Definition) -> Element<'a, Action> {
-        let mut providers =
-            widget::column::with_capacity(definition.variants.len()).spacing(space::XXS);
-        for (index, variant) in definition.variants.iter().enumerate() {
-            let mut line = format!("{}. {}", index + 1, variant.provider.label());
-            if let Some(model) = &variant.model {
-                line.push_str(" · ");
-                line.push_str(model);
-            }
-            if let Some(effort) = &variant.reasoning_effort {
-                line.push_str(" · ");
-                line.push_str(effort);
-                line.push_str(" effort");
-            }
-            let permissions = format!(
-                "Permissions: {}",
-                permission_label(variant.provider, variant.permission_mode.as_deref())
-            );
-            providers = providers
-                .push(crate::design::body(line))
-                .push(crate::design::caption(permissions));
-        }
-        let accounts: Element<'_, Action> = match &definition.accounts {
-            Accounts::Auto => widget::column::with_children(vec![
-                crate::design::body(crate::automation_ui::AUTO).into(),
-                crate::design::caption(
-                    "Each run uses whichever allowed account has the most usage to spare.",
-                )
-                .into(),
-            ])
-            .spacing(space::XXS)
-            .into(),
-            Accounts::Pinned(pinned) => crate::design::body(
-                pinned
-                    .iter()
-                    .map(|id| account_label(&self.accounts, id))
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-            .into(),
-        };
-        let mut facts = vec![fact(
-            "Runs on",
-            crate::design::body(accepts_label(definition.accepts)).into(),
-        )];
-        if let Some(label) = &definition.input_label {
-            facts.push(fact("Asks for", crate::design::body(label).into()));
-        }
-        facts.push(fact(
-            if definition.variants.len() > 1 {
-                "Agents, in order of preference"
-            } else {
-                "Agent"
-            },
-            providers.into(),
-        ));
-        facts.push(fact("Accounts", accounts));
-        facts.push(fact(
-            "How it runs",
-            crate::design::body(match definition.session {
-                Session::Foreground => "Opens as a pane in its project",
-                Session::Background => "Runs in the background and notifies when done",
-            })
-            .into(),
-        ));
-        widget::column::with_children(facts)
-            .spacing(space::M)
-            .into()
-    }
-
     fn command_view<'a>(&'a self, command: &'a Command, users: &Followers) -> Element<'a, Action> {
         let busy = self.busy();
         let definition = &command.definition;
@@ -1780,17 +1706,18 @@ impl State {
                 )),
             );
         }
-        let facts = widget::column::with_capacity(2)
-            .push(self.definition_facts(definition))
-            .push_maybe(match users {
-                Followers::Named { names, .. } => Some(fact(
-                    "Used by bots",
-                    crate::design::body(names.clone()).into(),
-                )),
-                Followers::Unknown | Followers::Nobody => None,
-            })
-            .spacing(space::M);
-        column = column.push(facts).push(self.history_view());
+        let setup = CommandReview::setup(definition, None, &self.accounts, &self.models);
+        for card in setup.view() {
+            column = column.push(card);
+        }
+        if let Followers::Named { names, .. } = users {
+            column = column.push(facts_card(vec![Fact::new(
+                "Used by bots",
+                names.clone(),
+                "",
+            )]));
+        }
+        column = column.push(self.history_view());
         let toggle = crate::ui_controls::button::disclosure(
             "Show instructions",
             "Hide instructions",
@@ -1874,7 +1801,7 @@ impl State {
             .spacing(space::XXS)
             .into(),
         };
-        fact("Recent runs", rows)
+        crate::settings_widgets::titled("Recent runs", rows)
     }
 
     fn draft_view<'a>(&'a self, draft: &'a Draft, users: &Followers) -> Element<'a, Action> {
@@ -2206,14 +2133,10 @@ fn instructions(prompt: &str) -> Element<'_, Action> {
             .class(cosmic::theme::Text::Custom(crate::design::warning_text))
     });
     let prompt = shown.map_or(Cow::Borrowed(prompt), Cow::Owned);
-    let prompt = widget::container(crate::design::body(prompt).font(cosmic::iced::Font::MONOSPACE))
-        .padding(space::M)
-        .width(Length::Fill)
-        .class(crate::design::surface(
-            Some(crate::design::raised),
-            [crate::design::RADIUS_M; 4],
-            false,
-        ));
+    let prompt = crate::design::body(prompt)
+        .wrapping(cosmic::iced::widget::text::Wrapping::WordOrGlyph)
+        .width(Length::Fill);
+    let prompt = crate::settings_widgets::card(vec![prompt.into()]);
     widget::column::with_capacity(2)
         .push_maybe(note)
         .push(prompt)
