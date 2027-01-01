@@ -27586,6 +27586,7 @@ fn resume_waits_for_the_exact_stopped_conversations_identity_to_publish() {
                     runtime.composer_note(),
                     Some("Wait for confirmation of your settings change, then try again.")
                 );
+                assert_eq!(runtime.composer_note_tone(), composer_note::NoteTone::Info);
                 assert!(runtime.commands.finish(id).is_some());
                 assert_eq!(runtime.composer_note(), None);
             }
