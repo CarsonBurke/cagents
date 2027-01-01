@@ -2111,7 +2111,10 @@ impl Cagents {
                 self.account_ui.popover_bar_choices = false;
                 let open = self.open_chrome_popup(chrome_ui::Popup::Accounts(scope));
                 let probe = self.probe_accounts(Trigger::Focus);
-                Task::batch([open, probe, self.refresh_forecasts()])
+                // It says where new chats start, which `cagents account` may
+                // have changed since the last tick.
+                let registry = self.follow_registry();
+                Task::batch([open, registry, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
                 let Some(account) = self.account_ui.account(&id) else {
