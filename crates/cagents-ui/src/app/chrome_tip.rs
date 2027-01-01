@@ -283,9 +283,10 @@ impl Cagents {
     /// one shown down once it no longer holds.
     ///
     /// A source must be in the window's view, since a host the view stops
-    /// building tells of none, and a toolbar's page must be in, or for the
-    /// sidebar, which has tips by the row, any page; and no dialog or the switcher may be open over the window, which hides the
-    /// pages. A hosted tip may still be withheld: see
+    /// building tells of none, and a toolbar's page must be in. For the
+    /// sidebar, whose tips open over whichever pane is beside it, any page
+    /// will do. No dialog or the switcher may be open over the window, which
+    /// hides the pages. A hosted tip may still be withheld: see
     /// [`Self::chrome_tip_withheld`].
     fn chrome_tip_hosts(&self, source: TipSource) -> bool {
         if !super::chrome_popup::surfaces() || self.chrome_tip.in_window || self.window_layer_open()
