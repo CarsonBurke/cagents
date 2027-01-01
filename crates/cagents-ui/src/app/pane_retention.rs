@@ -518,7 +518,8 @@ impl Cagents {
     }
 
     /// The room around the strip of panes. Panes side by side lie on the
-    /// window's own chrome, a gap from its edges as from each other; each
+    /// window's own chrome, a gap from its edges as from each other, except
+    /// beside the sidebar, whose rows already end short of its edge. Each
     /// slot of the strip ends in its gap. The strip keeps its scrollbars and
     /// trailing controls out of the window's resize border, as the rightmost
     /// surface.
@@ -531,7 +532,7 @@ impl Cagents {
                 top: (gap - TAB_CLEARANCE).max(0.0),
                 right: (inset - gap).max(0.0),
                 bottom: gap,
-                left: gap,
+                left: 0.0,
             }
         })
     }

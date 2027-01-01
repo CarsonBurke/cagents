@@ -13,8 +13,9 @@ pub use focus_outline::focus_outline;
 /// same pitch the strip lays out with.
 pub const SPACING: f32 = 4.0;
 
-/// Content inset at each end of the scrolling row. It scrolls with the tabs;
-/// reveal and reorder coordinates include the leading inset.
+/// Room past the end of a strip. A [`reorderable`] one starts flush, so that
+/// its first tab lines up with what its owner puts beneath it; a plain strip
+/// has the same room at both ends, which scrolls with its tabs.
 pub const EDGE_INSET: f32 = 8.0;
 
 /// The end of a [`reorderable`] strip its tabs leave to the control pinned
@@ -35,7 +36,7 @@ pub const SHRUNK_TAB_WIDTH: f32 = 136.0;
 /// [`SHRUNK_TAB_WIDTH`] the strip scrolls instead so every tab keeps room
 /// for a readable title.
 pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
-    let share = |tabs: f32| (room - 2.0 * EDGE_INSET) / tabs - SPACING;
+    let share = |tabs: f32| (room - EDGE_INSET) / tabs - SPACING;
     let fitting = share(count.max(1) as f32);
     if fitting >= natural {
         return natural;
@@ -46,13 +47,13 @@ pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
 /// The narrowest strip, the control pinned after the tabs included, that
 /// shows `count` tabs without scrolling.
 pub fn narrowest_strip(count: usize) -> f32 {
-    2.0 * EDGE_INSET + count as f32 * (SHRUNK_TAB_WIDTH + SPACING) + design::PRIMARY_CONTROL_SIZE
+    count as f32 * (SHRUNK_TAB_WIDTH + SPACING) + PINNED_WIDTH
 }
 
 /// How wide the scrolling row of a [`reorderable`] strip is: `count` tabs
-/// `width` wide after its inset, each followed by its gap.
+/// `width` wide, each followed by its gap.
 fn row_width(count: usize, width: f32) -> f32 {
-    EDGE_INSET + count as f32 * (width + SPACING)
+    count as f32 * (width + SPACING)
 }
 
 /// Where a [`reorderable`] strip scrolled to `offset` scrolls to show the tab
@@ -63,7 +64,7 @@ fn row_width(count: usize, width: f32) -> f32 {
 /// the control pinned after the tabs included. The tab is kept
 /// [`OVERFLOW_FADE`](crate::interaction::OVERFLOW_FADE) clear of an edge
 /// where the strip fades, so a revealed tab never reads as cut off; at the
-/// row's own ends there is no fade, and the tab may reach the inset.
+/// row's own ends there is no fade, and the tab may reach them.
 ///
 /// A tab already in view stays where it is whatever the offset, even one
 /// past the row's end, as while the pointer holds a strip's extent after a
@@ -80,7 +81,7 @@ pub fn reveal_offset(
     let viewport = content.min((strip - PINNED_WIDTH).max(0.0));
     let max = (content - viewport).max(0.0);
     let margin = crate::interaction::OVERFLOW_FADE;
-    let leading = EDGE_INSET + index as f32 * pitch;
+    let leading = index as f32 * pitch;
     // Each fade is as deep as what lies past its edge, up to `margin`.
     let leading_fade = offset.clamp(0.0, margin);
     let trailing_fade = (content - offset - viewport).clamp(0.0, margin);
@@ -258,14 +259,14 @@ fn strip<'a, Message: 'a>(
             width = Length::Fixed(row_width(config.order.len(), config.tab_width));
             pinned = Some(control);
             crate::reorder::strip(
-                row.padding(cosmic::iced::Padding::ZERO.left(EDGE_INSET).right(SPACING)),
+                row.padding(cosmic::iced::Padding::ZERO.right(SPACING)),
                 config
                     .order
                     .into_iter()
                     .enumerate()
                     .map(|(index, id)| crate::reorder::Item {
                         id,
-                        start: EDGE_INSET + index as f32 * (config.tab_width + SPACING),
+                        start: index as f32 * (config.tab_width + SPACING),
                         width: config.tab_width,
                     })
                     .collect(),
@@ -354,9 +355,9 @@ mod tests {
         }
     }
 
-    /// The room `count` tabs `width` wide take, insets included.
+    /// The room `count` tabs `width` wide take, the strip's end included.
     fn row(count: usize, width: f32) -> f32 {
-        count as f32 * (width + SPACING) + 2.0 * EDGE_INSET
+        count as f32 * (width + SPACING) + EDGE_INSET
     }
 
     #[test]
@@ -416,7 +417,7 @@ mod tests {
         assert_eq!(reveal(1, 0.0), None);
         assert_eq!(reveal(5, 400.0), None);
         // Past the trailing edge: its end comes to rest one fade inside it.
-        let leading = |index: usize| EDGE_INSET + index as f32 * (112.0 + SPACING);
+        let leading = |index: usize| index as f32 * (112.0 + SPACING);
         let target = reveal(6, 0.0).unwrap();
         assert!((leading(6) + 112.0 + margin - (target + 600.0)).abs() < 0.01);
         // Before the leading edge: its start comes to rest one fade inside.
@@ -439,7 +440,7 @@ mod tests {
         assert_eq!(reveal(9, max + 116.0), None);
         // A tab wider than the strip keeps its start in view.
         let wide = reveal_offset(1, 3, 900.0, strip, 0.0).unwrap();
-        assert!((wide - (EDGE_INSET + 904.0 - margin)).abs() < 0.01);
+        assert!((wide - (904.0 - margin)).abs() < 0.01);
     }
 
     #[test]
@@ -766,7 +767,7 @@ mod tests {
     #[test]
     fn the_pinned_control_follows_the_last_tab_and_stays_in_view() {
         let few = Strip::new(3).mounted();
-        assert_eq!(few.pinned.x, EDGE_INSET + 3.0 * (TAB + SPACING));
+        assert_eq!(few.pinned.x, 3.0 * (TAB + SPACING));
         assert_eq!(few.tabs.x + few.tabs.width, few.pinned.x);
         let mut many = Strip::new(30);
         for scrolled in [false, true] {
@@ -780,7 +781,7 @@ mod tests {
             assert_eq!(mounted.tabs.x + mounted.tabs.width, mounted.pinned.x);
         }
         // None at all: the control starts the strip.
-        assert_eq!(Strip::new(0).mounted().pinned.x, EDGE_INSET);
+        assert_eq!(Strip::new(0).mounted().pinned.x, 0.0);
     }
 
     #[test]

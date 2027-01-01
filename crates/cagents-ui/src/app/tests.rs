@@ -22623,6 +22623,7 @@ fn the_title_bar_has_the_same_width_over_tiled_panes() {
         app.settings.pane_gap = gap;
         let tiled = app.strip_padding(app.pane_tiling());
         let alone = app.strip_padding(None);
+        assert_eq!(tiled.left, 0.0, "panes start at the sidebar's edge");
         let window = 1_600.0;
         drop(
             app.workspace

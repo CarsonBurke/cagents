@@ -308,6 +308,20 @@ fn a_full_row_fills_the_mounted_strip_and_keeps_the_new_tab_control_in_view() {
     }
 }
 
+/// Beside the sidebar, whose rows already end short of its edge, more room
+/// before the tabs would set them apart from the panes they name.
+#[test]
+fn the_first_tab_lines_up_with_the_panes_beneath_it() {
+    for maximized in [false, true] {
+        let mut app = tab_fixture(2, 1_400.0);
+        app.core.window.is_maximized = maximized;
+        let (bounds, _) = mounted_header(&app, 1_400.0);
+        let first = app.workspace.order().next().unwrap();
+        let tab = bounds[&card_control_id(first, "tab").to_string()];
+        assert_eq!(tab.x, 0.0, "maximized: {maximized}");
+    }
+}
+
 #[test]
 fn a_resized_header_draws_its_tabs_at_their_new_width_at_once() {
     let mounted = |app: &Cagents, width| {
@@ -552,8 +566,7 @@ fn tab_density_fits_four_compact_and_real_titles_when_comfortable() {
     let app = tab_fixture(30, 900.0);
     let (available, width) = app.tab_strip_geometry();
     assert!(
-        4.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET
-            <= available + 0.1
+        4.0 * (width + crate::tab_strip::SPACING) + crate::tab_strip::EDGE_INSET <= available + 0.1
     );
     let mut app = tab_fixture(2, 1600.0);
     let id = app.durable.cards[0].id;
@@ -797,7 +810,7 @@ fn tab_density_compacts_overflowing_rows_even_in_wide_workspaces() {
             width >= crate::tab_strip::SHRUNK_TAB_WIDTH,
             "{viewport}: tabs stay wide enough for ~12 letters ({width})"
         );
-        let visible = ((available - 2.0 * crate::tab_strip::EDGE_INSET)
+        let visible = ((available - crate::tab_strip::EDGE_INSET)
             / (width + crate::tab_strip::SPACING))
             .floor();
         assert!(visible >= if viewport >= 1500.0 { 8.0 } else { 4.0 });
@@ -816,9 +829,8 @@ fn tabs_shrink_continuously_past_the_rows_fit_boundary() {
     );
     let (available, _) = app.tab_strip_geometry();
     let overhead = app.workspace.viewport_width() - available;
-    let fitting = overhead
-        + 2.0 * (comfortable + crate::tab_strip::SPACING)
-        + 2.0 * crate::tab_strip::EDGE_INSET;
+    let fitting =
+        overhead + 2.0 * (comfortable + crate::tab_strip::SPACING) + crate::tab_strip::EDGE_INSET;
     app.workspace.resize_viewport(fitting + 0.5);
     assert_eq!(app.tab_strip_geometry().1, comfortable);
     // Just short of fitting, the tabs give up a sliver rather than
@@ -827,8 +839,7 @@ fn tabs_shrink_continuously_past_the_rows_fit_boundary() {
     let (available, width) = app.tab_strip_geometry();
     assert!(width < comfortable && width > comfortable - 1.0, "{width}");
     assert!(
-        (2.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET
-            - available)
+        (2.0 * (width + crate::tab_strip::SPACING) + crate::tab_strip::EDGE_INSET - available)
             .abs()
             < 0.01
     );
@@ -847,7 +858,7 @@ fn a_wide_window_shares_its_strip_rather_than_leaving_it_empty() {
     );
     drop(app.sync_chrome());
     let (available, width) = app.tab_strip_geometry();
-    let row = 7.0 * (width + crate::tab_strip::SPACING) + 2.0 * crate::tab_strip::EDGE_INSET;
+    let row = 7.0 * (width + crate::tab_strip::SPACING) + crate::tab_strip::EDGE_INSET;
     assert!(width >= design::TAB_MIN_WIDTH, "{width}");
     assert!(
         (row - available).abs() < 0.01,

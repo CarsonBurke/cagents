@@ -2408,6 +2408,8 @@ impl Cagents {
             .focus_chain()
             .iter()
             .any(|id| Some(*id) == self.core.main_window_id());
+        let leading_controls =
+            self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading);
         let mut header = widget::header_bar()
             .density(cosmic::cosmic_theme::Density::Compact)
             .focused(focused)
@@ -2419,6 +2421,11 @@ impl Cagents {
             .on_right_click(Message::NativeWindowAction(
                 cosmic::app::Action::ShowWindowMenu,
             ));
+        // The first tab lines up with the panes beneath it, unless the traffic
+        // lights come before it.
+        if leading_controls <= 0.0 {
+            header = header.leading_padding(0);
+        }
         let mut has_window_controls = false;
         if window_controls {
             if self.core.window.show_close
@@ -2459,11 +2466,7 @@ impl Cagents {
         // past the projects pane.
         let header = widget::container(header)
             .center_y(design::HEADER_CONTENT_HEIGHT)
-            .padding(
-                Padding::ZERO
-                    .left(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading))
-                    .right(inset),
-            )
+            .padding(Padding::ZERO.left(leading_controls).right(inset))
             .width(Length::Fill);
         let rounded = window_controls && !self.window_corners_sharp();
         design::chrome_layer(
