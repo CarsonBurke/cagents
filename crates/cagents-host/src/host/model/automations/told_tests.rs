@@ -204,31 +204,84 @@ fn a_run_that_never_began_changes_nothing() {
     assert_eq!(told.holds("Only report"), Some(Holds::Others));
 }
 
-/// Words that two runs were sent for different instructions tell nothing, and
-/// neither do those of a run whose trigger is forgotten.
+/// Words that two runs were sent for different instructions aren't taken for
+/// the ones wanted.
 #[test]
-fn a_message_that_could_be_either_tells_nothing() {
-    let mut kept = Kept::new("Report\n\nAll of it");
-    kept.run(None);
-    kept.edit("Report");
-    kept.run(Some("All of it"));
-    let next = kept.start(None);
-    let told = kept.told(&next).unwrap();
-    assert_eq!(told.holds("Report\n\nAll of it"), Some(Holds::Some));
+fn a_message_that_could_be_either_holds_others() {
+    for reports in [
+        ["Report\n\nAll of it", "Report"],
+        ["Report", "Report\n\nAll of it"],
+    ] {
+        let mut kept = Kept::new("Look");
+        for rules in reports {
+            kept.edit(rules);
+            kept.run((rules == "Report").then_some("All of it"));
+        }
+        let next = kept.start(None);
+        let told = kept.told(&next).unwrap();
+        assert_eq!(told.holds("Report\n\nAll of it"), Some(Holds::Others));
+    }
+}
 
+/// The history of triggers is cut short, while the chat goes on.
+#[test]
+fn a_run_whose_trigger_is_forgotten_is_known_by_its_words() {
+    let came = |text: &str| {
+        let mut prompt = crate::prompt_data::Prompt::for_trigger("A trigger started this run.");
+        prompt.data([("text", text.into())]);
+        prompt.finish()
+    };
     let mut kept = Kept::new(RULES);
-    let first = kept.run(None);
+    let alone = kept.run(None);
+    let triggered = kept.run(Some(&came("v1 is out")));
+    kept.edit("Review the release");
+    let shorter = kept.run(Some(&came("v2 is out")));
+    kept.edit(RULES);
+    kept.run(None);
     let next = kept.start(None);
-    kept.registry
-        .db
-        .execute(
-            "DELETE FROM automation_firings WHERE run_id=?1",
-            [first.run.id.to_string()],
-        )
-        .unwrap();
+    for forgotten in [&alone, &triggered, &shorter] {
+        kept.registry
+            .db
+            .execute(
+                "DELETE FROM automation_firings WHERE run_id=?1",
+                [forgotten.run.id.to_string()],
+            )
+            .unwrap();
+    }
     let told = kept.told(&next).unwrap();
-    assert_eq!(told.holds(RULES), Some(Holds::Some));
     assert!(!told.changed);
+    assert_eq!(told.holds(RULES), Some(Holds::Same));
+    assert_eq!(told.holds(&kept.sent(&triggered)), Some(Holds::Same));
+    assert_eq!(told.holds(&kept.sent(&shorter)), Some(Holds::Others));
+    // Nor does one need to be among the runs that are looked at.
+    let sent = |rules: &str| format!("{rules}\n\n{}", came("v0 is out"));
+    assert_eq!(told.holds(&sent(RULES.trim_end())), Some(Holds::Same));
+    for other in [
+        "Review the release",
+        "Review the release, then report\n\nAll",
+    ] {
+        assert_eq!(told.holds(&sent(other)), None, "{other:?}");
+    }
+}
+
+/// The message of a run with other instructions can read otherwise where its
+/// provider saved it, so that it was told them stands until a run with these
+/// has succeeded.
+#[test]
+fn instructions_stay_changed_until_a_run_with_the_new_ones_succeeded() {
+    let mut kept = Kept::new(RULES);
+    kept.run(None);
+    kept.edit("/review");
+    kept.run(None);
+    kept.edit(RULES);
+    let unsent = kept.start(None);
+    assert!(kept.told(&unsent).unwrap().changed);
+    kept.cancel(&unsent);
+    let next = kept.start(None);
+    assert!(kept.told(&next).unwrap().changed);
+    kept.done(&next);
+    let last = kept.start(None);
+    assert!(!kept.told(&last).unwrap().changed);
 }
 
 /// A provider does something with these at each message that has them.

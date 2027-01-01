@@ -475,34 +475,17 @@ fn after_prompt(history: &mut dyn History, prompt: &str) -> Result<Option<Vec<It
     Ok(None)
 }
 
-/// See [`instructions`]. Only the last that were given count, as an automation
-/// that was changed and changed back says something else in between.
-/// With the ID of the item that gave them, where it is known to be the same.
+/// See [`instructions`]. With the ID of the item that gave them, where they are
+/// the same.
 fn last_instructions(
     history: &mut dyn History,
     told: &Told,
 ) -> Result<(Instructions, Option<String>), String> {
     let (mut items, mut earlier) = history.newest()?;
     for _ in 0..MAX_PAGES {
-        for item in items.iter().rev() {
-            if chat::is_compacted_notice(&item.content) || item.is_unread() {
-                return Ok((Instructions::Unclear, None));
-            }
-            let ItemContent::Text { text, .. } = &item.content else {
-                continue;
-            };
-            if item.role != Role::User {
-                continue;
-            }
-            let given = Given::of(text);
-            match told.holds(given.prompt) {
-                Some(Holds::Same) => return Ok((Instructions::Same, Some(item.id.clone()))),
-                Some(Holds::Others) => return Ok((Instructions::Others, None)),
-                Some(Holds::Some) => return Ok((Instructions::Unclear, None)),
-                // It says itself that it holds instructions.
-                None if given.replaces => return Ok((Instructions::Others, None)),
-                None => {}
-            }
+        if let Some((found, item)) = last_given(&items, told) {
+            let same = found == Instructions::Same;
+            return Ok((found, same.then(|| item.id.clone())));
         }
         if !earlier {
             return Ok((Instructions::Missing, None));
@@ -510,6 +493,32 @@ fn last_instructions(
         (items, earlier) = history.earlier()?;
     }
     Ok((Instructions::Unclear, None))
+}
+
+/// What the last of `items` that says anything of instructions says of them.
+/// Only the last that were given count, as an automation that was changed and
+/// changed back says something else in between.
+fn last_given<'a>(items: &'a [Item], told: &Told) -> Option<(Instructions, &'a Item)> {
+    items.iter().rev().find_map(|item| {
+        if chat::is_compacted_notice(&item.content) || item.is_unread() {
+            return Some((Instructions::Unclear, item));
+        }
+        let ItemContent::Text { text, .. } = &item.content else {
+            return None;
+        };
+        if item.role != Role::User {
+            return None;
+        }
+        let given = Given::of(text);
+        let found = match told.holds(given.prompt) {
+            Some(Holds::Same) => Instructions::Same,
+            Some(Holds::Others) => Instructions::Others,
+            // It says itself that it holds instructions.
+            None if given.replaces => Instructions::Others,
+            None => return None,
+        };
+        Some((found, item))
+    })
 }
 
 /// The conversation a resume hint names, with its provider.
@@ -1393,13 +1402,24 @@ impl Source {
 
     /// See [`instructions`].
     fn instructions(&self, rollouts: &Rollouts, told: &Told) -> Result<Instructions, String> {
+        // Of the others, nothing that cagents reads says that the agent
+        // summarized its conversation.
+        if !matches!(
+            self.launch.provider,
+            Provider::Claude | Provider::Codex | Provider::Muse
+        ) {
+            return Ok(Instructions::Unclear);
+        }
         let (_, (found, message)) =
             self.read(rollouts, false, |history| last_instructions(history, told))?;
         // A provider can take turns back, which the items still show.
         let kept = match (found, self.launch.provider) {
-            (Instructions::Same, Provider::Codex) => !Rollout::open(&self.path()?)?
-                .took_turns_back()
-                .map_err(|error| error.to_string())?,
+            (Instructions::Same, Provider::Codex) => Rollout::open(&self.path()?)?
+                .since_turns_were_taken_back()
+                .map_err(|error| error.to_string())?
+                .is_none_or(|items| {
+                    last_given(&items, told).is_some_and(|(found, _)| found == Instructions::Same)
+                }),
             (Instructions::Same, Provider::Claude) => {
                 let record = message.as_deref().and_then(|id| id.split(':').next());
                 match record {
@@ -2399,10 +2419,6 @@ mod tests {
         assert_eq!(turn("secon"), None);
     }
 
-    fn told(prompts: &[(&str, Holds)]) -> Told {
-        Told::fixture(prompts)
-    }
-
     /// Writes what Claude saves of `messages`, in order, over what it had.
     fn saved_claude(root: &std::path::Path, messages: &[serde_json::Value]) -> Source {
         let source = long_claude(root, 0);
@@ -2437,11 +2453,7 @@ mod tests {
             "content":[{"type":"text","text":RULES}]}});
         let mut compacted = user("This session goes on from one that ran out of context.");
         compacted["isCompactSummary"] = true.into();
-        let told = told(&[
-            (RULES, Holds::Same),
-            ("Only report", Holds::Others),
-            ("Either", Holds::Some),
-        ]);
+        let told = Told::fixture(RULES, &[("Only report", Holds::Others)]);
         let short = run_again::of(uuid::Uuid::nil(), None);
         let again = chat::ask_again(RULES, chat::CONTINUE_AFTER_CUT);
         let others = run_again::replacing("Forgotten since");
@@ -2474,7 +2486,6 @@ mod tests {
                 Instructions::Same,
             ),
             (vec![user(RULES), user(&others)], Instructions::Others),
-            (vec![user(RULES), user("Either")], Instructions::Unclear),
         ] {
             let root = tempfile::tempdir().unwrap();
             let source = saved_claude(root.path(), &messages);
@@ -2527,7 +2538,7 @@ mod tests {
     /// conversation still shows them.
     #[test]
     fn a_codex_chat_that_took_turns_back_may_lack_its_instructions() {
-        let told = told(&[("Look at the release", Holds::Same)]);
+        let told = Told::fixture("Look at the release", &[]);
         let event = |payload: serde_json::Value| {
             format!(
                 "{}\n",
@@ -2554,6 +2565,12 @@ mod tests {
                 asked("Look at the release")
                     + &event(serde_json::json!({"type":"thread_rolled_back","num_turns":1})),
                 Instructions::Unclear,
+            ),
+            (
+                asked("Look at the release")
+                    + &event(serde_json::json!({"type":"thread_rolled_back","num_turns":1}))
+                    + &asked("Look at the release"),
+                Instructions::Same,
             ),
             (
                 asked("Look at the release") + &compacted,

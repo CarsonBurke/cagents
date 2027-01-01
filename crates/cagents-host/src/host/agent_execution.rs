@@ -4019,10 +4019,11 @@ fn prompt_for_chat(
             transcript::Instructions::Unclear
         });
     let replaces = match has {
-        transcript::Instructions::Same => return chat::run_again::of(id, told.input.as_deref()),
+        transcript::Instructions::Same if !told.changed => {
+            return chat::run_again::of(id, told.input.as_deref());
+        }
         transcript::Instructions::Others => true,
-        transcript::Instructions::Unclear => told.changed,
-        transcript::Instructions::Missing => false,
+        _ => told.changed,
     };
     if replaces {
         let replacing = chat::run_again::replacing(&prompt);

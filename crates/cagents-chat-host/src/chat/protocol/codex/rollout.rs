@@ -348,31 +348,37 @@ impl Rollout {
         (items, finished)
     }
 
-    /// Whether Codex took turns back at some time, which the
-    /// [items](Self::read) don't say: they still have those turns.
-    pub fn took_turns_back(&self) -> std::io::Result<bool> {
+    /// What the conversation says since Codex last took turns back, or `None`
+    /// if it never did. The [items](Self::read) don't tell: they still have
+    /// those turns.
+    pub fn since_turns_were_taken_back(&self) -> std::io::Result<Option<Vec<Item>>> {
         // In a message these quotes would be escaped.
         const RECORD: &[u8] = b"\"type\":\"thread_rolled_back\"";
         let finder = memchr::memmem::Finder::new(RECORD);
         let mut reader = self.span(0, self.bytes());
         let mut buffer = vec![0; 256 * 1024];
+        let mut start = 0;
         let mut kept = 0;
+        let mut last = None;
         loop {
             let read = match reader.read(&mut buffer[kept..]) {
-                Ok(0) => return Ok(false),
+                Ok(0) => break,
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             };
             let end = kept + read;
-            if finder.find(&buffer[..end]).is_some() {
-                return Ok(true);
+            if let Some(at) = finder.find_iter(&buffer[..end]).last() {
+                last = Some(start + at as u64);
             }
             // The record can begin at the end of what was read.
             let rest = end.saturating_sub(RECORD.len() - 1);
             buffer.copy_within(rest..end, 0);
+            start += rest as u64;
             kept = end - rest;
         }
+        // What is left of the record's own line is none by itself.
+        Ok(last.map(|at| self.parse(&mut self.span(at, self.bytes() - at), 0)))
     }
 
     /// What the turn did after the message its sender gave the ID `message`
@@ -2451,23 +2457,30 @@ mod tests {
 
     /// Wherever in the file it stands, and never for what a message says.
     #[test]
-    fn a_rollout_says_that_turns_were_taken_back() {
+    fn a_rollout_says_what_came_since_turns_were_taken_back() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("rollout.jsonl");
         let back =
             json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}})
                 .to_string();
         let quoted = message("user", &back).to_string();
+        let said = message("user", "Hello").to_string();
         for before in [0, 1, 256 * 1024 - back.len() / 2, 600 * 1024] {
             for (record, taken) in [(&back, true), (&quoted, false)] {
                 let padding = "x".repeat(before);
-                std::fs::write(&path, format!("{padding}\n{record}\n{{}}\n")).unwrap();
-                let rollout = Rollout::open(&path).unwrap();
-                assert_eq!(
-                    rollout.took_turns_back().unwrap(),
-                    taken,
-                    "{before}: {record}"
-                );
+                for (saved, items) in [
+                    (format!("{padding}\n{said}\n{record}\n"), 0),
+                    (format!("{record}\n{padding}\n{record}\n{said}\n"), 1),
+                    (format!("{record}\n{said}\n{padding}\n{said}\n"), 2),
+                ] {
+                    std::fs::write(&path, saved).unwrap();
+                    let rollout = Rollout::open(&path).unwrap();
+                    assert_eq!(
+                        (rollout.since_turns_were_taken_back().unwrap()).map(|items| items.len()),
+                        taken.then_some(items),
+                        "{before}: {record}"
+                    );
+                }
             }
         }
     }

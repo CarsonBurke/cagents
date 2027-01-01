@@ -9,7 +9,7 @@ use crate::hidden_text::reveal;
 use uuid::Uuid;
 
 /// Before the ID of the bot, whose instructions are read by it.
-const OPENS: &str = "This is a new run of the instructions you were given earlier in this chat. They haven't changed. Carry them out again from the start, since what you found before may be out of date. If you no longer have their exact words, read them first with `cagents bot show ";
+const OPENS: &str = "This is a new run of the instructions you were given earlier in this chat. They haven't changed. Carry them out again from the start, since what you found before may be out of date, but keep to what you were told here since. If you no longer have their exact words, read them first with `cagents bot show ";
 const ENDS: &str = "`.";
 
 /// Before instructions that aren't those the chat was given last.
@@ -56,7 +56,7 @@ impl<'a> Given<'a> {
         let text = super::asked_again(text).unwrap_or(text);
         let replaced = replaced_with(text);
         Self {
-            prompt: replaced.unwrap_or(text).trim_end(),
+            prompt: replaced.unwrap_or(text).trim(),
             replaces: replaced.is_some(),
         }
     }
@@ -186,15 +186,19 @@ mod tests {
         );
         assert_eq!(Given::of(&replacing(prompt)), new);
         assert_eq!(Given::of(prompt), old);
-        let again = |prompt: &str| crate::chat::ask_again(prompt, crate::chat::CONTINUE_AFTER_CUT);
-        assert_eq!(Given::of(&again(&replacing(prompt))), new);
-        assert_eq!(Given::of(&again(prompt)), old);
+        #[cfg(feature = "host")]
+        {
+            let again =
+                |prompt: &str| crate::chat::ask_again(prompt, crate::chat::CONTINUE_AFTER_CUT);
+            assert_eq!(Given::of(&again(&replacing(prompt))), new);
+            assert_eq!(Given::of(&again(prompt)), old);
+        }
     }
 
     /// Chats that were sent these words are read by them.
     #[test]
     fn the_words_stay_as_they_were_sent() {
-        let sent = "This is a new run of the instructions you were given earlier in this chat. They haven't changed. Carry them out again from the start, since what you found before may be out of date. If you no longer have their exact words, read them first with `cagents bot show 7065726d-6973-7369-6f6e-726576696577`.";
+        let sent = "This is a new run of the instructions you were given earlier in this chat. They haven't changed. Carry them out again from the start, since what you found before may be out of date, but keep to what you were told here since. If you no longer have their exact words, read them first with `cagents bot show 7065726d-6973-7369-6f6e-726576696577`.";
         assert_eq!(opening(sent), Some(sent.len()));
     }
 }

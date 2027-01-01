@@ -2007,11 +2007,15 @@ the message until you choose **Show more**. The instructions go to the chat whol
 again when:
 
 - you changed them; the message says that they replace the earlier ones
-- the agent summarized its conversation to make room
-- cagents can't find them in the conversation that the agent's own program saved. It
-  can't read those of OpenCode, Oh My Pi and Mistral Vibe, so there every run sends them
+- the agent summarized its conversation to make room, or went back to before it was
+  given them
+- cagents can't find them in the conversation that the agent's own program saved
 - they are more than words to the agent: they start with a slash command, or name a
   file with `@` or a Codex skill with `$`, which it reads again each time
+
+Every run sends them whole to an agent other than Claude Code, Codex and Muse, as
+cagents can't tell what its conversation still has, and to a bot that answers
+permission requests or looks after pull requests.
 
 You can talk to the agent in that chat between runs, for example to tell it what to
 leave out from now on. The chat stays the automation's, and the next run knows what
