@@ -1221,7 +1221,7 @@ impl Cagents {
                     "{name} can't be read on {here} right now. Choose a project for this chat."
                 ),
                 NoProject::Several => format!(
-                    "More than one project on {here} is called {name}. Choose one for this chat."
+                    "More than one project on {here} could be {name}. Choose one for this chat."
                 ),
             });
         }
