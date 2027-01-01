@@ -2872,6 +2872,17 @@ fn take_unknown(changes: &mut Vec<FileChange>, kinds: &[(usize, String)]) -> (St
     named.reverse();
     (named.join("\n"), patches.trim_end().to_owned())
 }
+/// Whether `uri` names the file `path` does, in the environment Codex runs in,
+/// and so says nothing that `path` doesn't. Codex 0.181 gives one beside each
+/// path, to tell apart files of other environments.
+fn is_local_file(uri: &Value, path: &Value) -> bool {
+    uri.as_str()
+        .and_then(|uri| uri.strip_prefix("env://local"))
+        .zip(path.as_str())
+        .is_some_and(|(file, path)| {
+            path.starts_with('/') && percent_encoding::percent_decode_str(file).eq(path.bytes())
+        })
+}
 /// The entries of a file change that would do something [`file_changes`]
 /// doesn't read, by their place in it, each with its kind as Codex gave it: a
 /// kind this version doesn't know, or one that comes with more than it knows.
@@ -2889,6 +2900,14 @@ fn unknown_kinds(value: &Value) -> Vec<(usize, String)> {
             };
             let mut beyond = details_beyond(&["path", "kind", "diff"], change);
             beyond.extend(details_beyond(moves, kind));
+            for (holder, uri, path) in [
+                (change, "pathUri", "path"),
+                (kind, "movePathUri", "move_path"),
+            ] {
+                if is_local_file(&holder[uri], &holder[path]) {
+                    beyond.remove(uri);
+                }
+            }
             match kind["type"].as_str() {
                 Some("add" | "delete" | "update") if beyond.is_empty() => None,
                 Some(known @ ("add" | "delete" | "update")) => {

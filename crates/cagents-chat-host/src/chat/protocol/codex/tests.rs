@@ -15772,6 +15772,39 @@ fn a_kind_of_change_this_version_does_not_know_is_named_and_not_drawn_as_an_edit
     assert!(subject.changes.is_empty() && alone.main_answer().is_none());
 }
 
+/// Codex 0.181 names each file by its environment too. In the one it runs in
+/// that says nothing more, and in any other the file isn't the one it seems.
+#[test]
+fn a_file_named_by_its_environment_too_is_drawn_only_where_codex_runs() {
+    let diff = "@@ -1 +1 @@\n-old\n+new\n";
+    let edit = |uri: &str| json!({"path":"/work/a b.rs","pathUri":uri,"kind":{"type":"update","move_path":null,"movePathUri":null},"diff":diff});
+    let moved = |uri: &str| json!({"path":"/work/a.rs","pathUri":"env://local/work/a.rs","kind":{"type":"update","move_path":"/work/\u{e9}.rs","movePathUri":uri},"diff":diff});
+    let local = json!([
+        edit("env://local/work/a%20b.rs"),
+        moved("env://local/work/%C3%A9.rs"),
+        {"path":"/work/c.rs","pathUri":"env://local/work/c.rs","kind":{"type":"add"},"diff":"new\n"},
+        {"path":"/work/d.rs","pathUri":"env://local/work/d.rs","kind":{"type":"delete"},"diff":"old\n"},
+        {"path":"/work/e.rs","pathUri":null,"kind":{"type":"delete"},"diff":"old\n"},
+    ]);
+    let request = asks_to_change(local, json!({}));
+    let subject = request.subject.as_ref().unwrap();
+    assert_eq!(subject.changes.len(), 5);
+    assert!(subject.is_whole(), "{subject:?}");
+    assert!(request.main_answer().is_some() && !request.only_a_person_answers());
+    for change in [
+        edit("env://devbox/work/a%20b.rs"),
+        edit("env://local/etc/passwd"),
+        edit("env://localhost/work/a%20b.rs"),
+        moved("env://devbox/work/%C3%A9.rs"),
+    ] {
+        let request = asks_to_change(json!([change]), json!({}));
+        let subject = request.subject.as_ref().unwrap();
+        assert!(subject.changes.is_empty(), "{subject:?}");
+        assert!(subject.literal.contains("env://"), "{subject:?}");
+        assert!(request.main_answer().is_none() && request.only_a_person_answers());
+    }
+}
+
 #[test]
 fn a_folder_codex_asks_for_in_another_form_is_stated() {
     let edit =
