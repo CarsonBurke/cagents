@@ -40,6 +40,13 @@ fn still_holds(closed: &chat::Session, current: &chat::Session) -> bool {
     }
 }
 
+fn close_again_after(card: CardId, tries: usize, wait: Duration) -> Task<Message> {
+    cosmic::task::future(async move {
+        tokio::time::sleep(wait).await;
+        Message::CloseChatAgain(card, tries)
+    })
+}
+
 impl Cagents {
     fn closing_conversation(&self, card: CardId) -> Option<&chat::Session> {
         let state = self.card_state(card)?;
@@ -90,10 +97,17 @@ impl Cagents {
         // What was captured may be what no longer holds. Nothing is said yet.
         self.shared_views.removals.remove(&card);
         self.resolve_notice(NoticeKey::CloseKept(card));
-        cosmic::task::future(async move {
-            tokio::time::sleep(wait).await;
-            Message::CloseChatAgain(card, tries)
-        })
+        close_again_after(card, tries, wait)
+    }
+
+    /// Whether the conversation `card` holds was closed already and waits to
+    /// close again. Another press has nothing to add.
+    pub(in crate::app) fn chat_close_held(&self, card: CardId) -> bool {
+        self.terminal_close_state
+            .held_chats
+            .get(&card)
+            .zip(self.closing_conversation(card))
+            .is_some_and(|(held, current)| still_holds(&held.conversation, current))
     }
 
     /// Makes `card`'s close again after it was held up for the `tries`th time,
@@ -127,12 +141,12 @@ impl Cagents {
             self.report_close_kept(card, TransientNotice::warning(Raised::Asked, message));
             return Task::none();
         }
-        // The person has gone on to something else, or an update is about to
-        // take the window. It closes, and asks what it has to, after that.
+        // The person has gone on to something else, or another close is under
+        // way. This one goes on, and asks what it has to, after that. It waits
+        // here rather than in the queue, which doesn't know which conversation
+        // the person closed.
         if self.close_queue_held() {
-            self.forget_held_chat_close(card);
-            self.queue_card_close(card, false);
-            return Task::none();
+            return close_again_after(card, tries, WAITS[WAITS.len() - 1]);
         }
         let task = if answered {
             self.begin_chat_close(card)

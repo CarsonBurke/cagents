@@ -1489,6 +1489,18 @@ fn settled_here(app: &mut Cagents, pane: &Pane) {
     }
 }
 
+/// What the registry says `card`'s pane holds.
+fn listed_kind(app: &Cagents, card: CardId) -> CardKind {
+    app.workspace_model
+        .views
+        .iter()
+        .flat_map(|view| &view.panes)
+        .find(|listed| listed.id == card)
+        .unwrap()
+        .kind
+        .clone()
+}
+
 fn held_up(app: &Cagents, card: CardId) -> usize {
     app.terminal_close_state.held_chats[&card].tries
 }
@@ -1575,15 +1587,7 @@ fn a_held_up_close_keeps_a_pane_that_moved_on_to_another_conversation() {
     changed_elsewhere(&mut app, &pane);
     drop(app.request_chat_close(card));
     // Another window cleared it: the pane goes on under the same chat.
-    let listed = app
-        .workspace_model
-        .views
-        .iter()
-        .flat_map(|view| &view.panes)
-        .find(|listed| listed.id == card)
-        .unwrap()
-        .kind
-        .clone();
+    let listed = listed_kind(&app, card);
     app.card_state_mut(card).unwrap().kind = listed;
     close_again(&mut app, card);
     assert!(app.card_state(card).unwrap().existence.is_open());
@@ -1647,34 +1651,74 @@ fn a_chat_closed_on_its_way_between_views_leaves_the_one_it_moved_to() {
     );
 }
 
-/// A held-up close neither asks its question over what the person opened since
-/// nor closes anything while an update is about to take the window. It waits
-/// its turn, and no one is told to close it again.
+/// A held-up close asks nothing over what the person opened since, and an
+/// update waits for it. Pressed again meanwhile, it goes on as it was.
 #[test]
-fn a_held_up_close_waits_for_an_update_and_for_the_queue() {
+fn a_held_up_close_waits_for_what_the_person_opened_since() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
+    changed_elsewhere(&mut app, &pane);
+    assert_eq!(app.window_update_blocker(), None);
+    drop(app.request_chat_close(card));
+    assert!(app.window_update_blocker().is_some());
+    close_again(&mut app, card);
+    drop(app.request_chat_close(card));
+    assert_eq!(held_up(&app, card), 2, "it isn't started over");
+
+    settled_here(&mut app, &pane);
+    app.window_exit.update_prepared = true;
+    for _ in 0..10 {
+        close_again(&mut app, card);
+    }
+    assert!(app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(held_up(&app, card), 2, "waiting its turn uses up no try");
+    assert!(!app.close_control_enabled(card));
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+
+    app.window_exit.update_prepared = false;
+    close_again(&mut app, card);
+    if app.dialogs.chat_close_confirm.is_some() {
+        drop(app.confirm_chat_close());
+    }
+    assert!(!app.card_state(card).unwrap().existence.is_open());
+    assert_eq!(app.terminal_close_state.held_chats.len(), 0);
+}
+
+/// However long it waited, only the conversation the person closed goes.
+#[test]
+fn a_held_up_close_that_waited_its_turn_keeps_another_conversation() {
     let (mut app, _, _, pane) = retained_chat_move_fixture();
     let card = pane.id;
     changed_elsewhere(&mut app, &pane);
     drop(app.request_chat_close(card));
-    settled_here(&mut app, &pane);
     app.window_exit.update_prepared = true;
+    close_again(&mut app, card);
+    let listed = listed_kind(&app, card);
+    app.card_state_mut(card).unwrap().kind = listed;
+    app.window_exit.update_prepared = false;
     close_again(&mut app, card);
     assert!(app.card_state(card).unwrap().existence.is_open());
     assert!(app.terminal_close_state.held_chats.is_empty());
-    assert!(app.close_waiting_its_turn(card));
+    let notices = notices(&app);
+    assert!(
+        notices.len() == 1 && notices[0].contains("moved on to another conversation"),
+        "{notices:?}"
+    );
+}
 
-    // Its turn comes while its views differ again.
+/// Closed along with other panes, a chat its views hold up goes by itself too.
+#[test]
+fn a_chat_closed_from_the_queue_waits_for_its_views() {
+    let (mut app, _, _, pane) = retained_chat_move_fixture();
+    let card = pane.id;
     changed_elsewhere(&mut app, &pane);
-    app.window_exit.update_prepared = false;
+    app.queue_card_close(card, true);
     drop(app.next_queued_card_close());
     assert_eq!(held_up(&app, card), 1);
     assert!(notices(&app).is_empty(), "{:?}", notices(&app));
 
     settled_here(&mut app, &pane);
     close_again(&mut app, card);
-    if app.dialogs.chat_close_confirm.is_some() {
-        drop(app.confirm_chat_close());
-    }
     assert!(!app.card_state(card).unwrap().existence.is_open());
 }
 

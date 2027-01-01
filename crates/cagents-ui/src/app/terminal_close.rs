@@ -982,6 +982,12 @@ impl Cagents {
             || self.terminal_close_state.completed_release.is_some()
     }
 
+    /// A chat was closed and waits for its views to agree. An update that took
+    /// the window now would bring it back with nothing said.
+    pub(super) fn chat_closes_held(&self) -> bool {
+        !self.terminal_close_state.held_chats.is_empty()
+    }
+
     /// Closes a fenced pane, whatever its kind, or a kept copy of a draft,
     /// like any other pane - it leaves the shared view and can be reopened
     /// from recently closed - but asks nothing of its agent. Its saved
@@ -1235,7 +1241,7 @@ impl Cagents {
         if !self.prepare_shared_removal(card)
             && !self.close_despite_refused_capture(card, allow_active)
         {
-            return Task::none();
+            return self.close_chat_again_later(card, unasked);
         }
         // Closing here only asks nothing of the daemon: what the pane ran
         // stays for the windows that still show it, or is released once its

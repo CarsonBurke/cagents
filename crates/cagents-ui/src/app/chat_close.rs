@@ -76,6 +76,9 @@ impl Cagents {
 
     /// A close the reader asked for, from anywhere a chat pane can be closed.
     pub(super) fn request_chat_close(&mut self, card: CardId) -> Task<Message> {
+        if self.chat_close_held(card) {
+            return Task::none();
+        }
         self.reset_shared_removal_for_new_close(card);
         // A discard confirmed for an earlier close that didn't go ahead
         // answers nothing about this one.
