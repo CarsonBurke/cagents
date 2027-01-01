@@ -2678,9 +2678,9 @@ fn unsent_feedback_comes_back_with_the_window() {
 }
 
 /// A window that won't come back asks about every candidate's feedback, and
-/// can't drop what is on its way.
+/// can't go without what is on its way. What was given up is there if it stays.
 #[test]
-fn unsent_feedback_can_be_dropped_unless_it_is_on_its_way() {
+fn unsent_feedback_can_be_given_up_unless_it_is_on_its_way() {
     let first = candidate(1, "First", 100);
     let second = candidate(2, "Second", 100);
     let mut state = page_on(first.clone(), Vec::new());
@@ -2697,15 +2697,29 @@ fn unsent_feedback_can_be_dropped_unless_it_is_on_its_way() {
     );
 
     let outgoing = sent(&state.update(Action::Page(page::Action::Send)));
-    assert!(!state.discard_unsent());
+    assert!(!state.give_up_unsent());
     state.update(Action::Page(page::Action::Sent(
         outgoing.id,
         Err("the author stopped".into()),
     )));
-    assert!(state.discard_unsent());
+    assert!(state.give_up_unsent());
     assert_eq!(state.unsent_blocker(), None);
+    assert!(
+        state.unsent_feedback().is_empty(),
+        "the window saves none of it"
+    );
+
+    // What is written after that holds the window again.
     state.open_page(first.id);
-    assert_eq!(state.page().unwrap().composer_text().trim(), "");
+    write(&mut state, ", please");
+    assert_eq!(state.unsent_blocker(), one);
+
+    // The window stays, and all of it is where it was written.
+    assert!(state.give_up_unsent());
+    state.keep_unsent();
+    assert_eq!(state.unsent_feedback().len(), 2);
+    let text = state.page().unwrap().composer_text();
+    assert!(text.contains("Split this function"), "{text}");
 }
 
 /// Feedback on its way when the window went may have arrived. It is sent again

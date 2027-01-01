@@ -1844,12 +1844,11 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
-                if self.automation_ui.draft_close_blocker().is_none()
-                    || !self.automation_ui.discard_draft_before_close()
+                if self.automation_ui.close_blocker().is_none()
+                    || !self.automation_ui.give_up_draft()
                 {
                     return Task::none();
                 }
-                self.resolve_draft_notice();
                 self.dialogs.transient_work_close = None;
                 cosmic::task::message(Message::WindowCloseRequested(window))
             }
@@ -1875,8 +1874,8 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
-                if self.commands.pane.draft_close_blocker().is_none()
-                    || !self.commands.pane.discard_draft_before_close()
+                if self.commands.pane.close_blocker().is_none()
+                    || !self.commands.pane.give_up_draft()
                 {
                     return Task::none();
                 }
@@ -1900,7 +1899,7 @@ impl Cagents {
                 let Some(window) = self.dialogs.transient_work_close else {
                     return Task::none();
                 };
-                if self.feedback_close_blocker().is_none() || !self.candidates_ui.discard_unsent() {
+                if self.feedback_close_blocker().is_none() || !self.candidates_ui.give_up_unsent() {
                     return Task::none();
                 }
                 self.dialogs.transient_work_close = None;

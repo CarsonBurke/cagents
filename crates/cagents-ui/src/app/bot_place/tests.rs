@@ -684,7 +684,7 @@ fn closing_the_only_page_returns_to_where_the_person_was() {
         drop(app.update(Message::Sidebar(open.clone())));
         assert_eq!(shown(&app), [page(&app)], "{open:?}");
         let only = page(&app);
-        app.automation_ui.discard_draft_before_close();
+        app.automation_ui.drop_draft_for_test();
         close(&mut app, only);
         assert_eq!(app.durable.active_channel, Some(channel), "{open:?}");
         assert_eq!(shown(&app), panes);
@@ -1175,6 +1175,6 @@ fn a_projects_menu_starts_a_bot_that_works_in_it() {
         drop(app.update(Message::Sidebar(SidebarAction::NewBot { project: from })));
         assert!(app.automation_ui.has_draft());
         assert_eq!(app.automation_ui.draft_project_for_test(), place);
-        app.automation_ui.discard_draft_before_close();
+        app.automation_ui.drop_draft_for_test();
     }
 }

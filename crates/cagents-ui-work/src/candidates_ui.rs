@@ -42,7 +42,7 @@ use rows::{Counts, Figures, Filter, Fold, Line, Listing, Row, Standing};
 use crate::{
     agent::{ActivityState, Provider},
     candidates::{
-        Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision,
+        Candidate, CandidateId, FeedbackDelivery, FeedbackReceipt, Revision, SentComment,
         State as CandidateState, UnsentFeedback, items::ItemRef, steward,
     },
     chat::unfinished::{CUT_OFF, Fact},
@@ -608,6 +608,14 @@ impl Places {
     }
 }
 
+/// What the person gave up to close the window, as it was then. It all stays
+/// where it was written, since the window may stay too.
+#[derive(Debug, Default)]
+struct GivenUp {
+    feedback: BTreeMap<CandidateId, UnsentFeedback>,
+    comments: Vec<SentComment>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     /// The branches and pull requests there are, as the Work board has them.
@@ -694,6 +702,7 @@ pub struct State {
     unsent: HashMap<CandidateId, page::Unsent>,
     /// Comments sent to the agents that made pull requests.
     outbox: outbox::Outbox,
+    given_up: GivenUp,
     /// Whether the window can read the candidates' Git repositories: not
     /// while it shows another device's projects.
     local: bool,
@@ -727,6 +736,7 @@ impl State {
             branch_visit: self.branch_visit,
             unsent,
             outbox: std::mem::take(&mut self.outbox),
+            given_up: std::mem::take(&mut self.given_up),
             halts: std::mem::take(&mut self.halts),
             deletions: std::mem::take(&mut self.deletions),
             steward: self.steward.take(),
@@ -2019,9 +2029,11 @@ impl State {
     /// go with it.
     pub fn unsent_blocker(&self) -> Option<&'static str> {
         match self.unsent_feedback().len() {
-            0 => self.outbox.has_unsent().then_some(
-                "Your comment on a pull request didn’t arrive, or may not have. Look at it in Candidates or discard it.",
-            ),
+            0 => (self.outbox.unsent())
+                .any(|comment| !self.given_up.comments.contains(comment))
+                .then_some(
+                    "Your comment on a pull request didn’t arrive, or may not have. Look at it in Candidates or discard it.",
+                ),
             1 => Some("Your feedback on a candidate isn’t sent. Send it or discard it."),
             _ => Some("Your feedback on several candidates isn’t sent. Send it or discard it all."),
         }
@@ -2038,22 +2050,28 @@ impl State {
             .chain(self.unsent.keys().copied())
     }
 
-    /// Drops the feedback written on every candidate and not sent, unless
-    /// some is on its way.
-    pub fn discard_unsent(&mut self) -> bool {
+    /// The person closes the window without the feedback they wrote on every
+    /// candidate and have not sent, which is still there if the window stays.
+    /// False where some is on its way.
+    pub fn give_up_unsent(&mut self) -> bool {
         if self.close_blocker().is_some() {
             return false;
         }
-        self.unsent.clear();
-        self.outbox.discard_unsent();
-        if let Some(page) = &mut self.page {
-            page.discard_unsent();
-        }
+        self.keep_unsent();
+        self.given_up = GivenUp {
+            feedback: self.unsent_feedback(),
+            comments: self.unsent_comments(),
+        };
         true
     }
 
+    /// The window stays after all, so the next close asks about it again.
+    pub fn keep_unsent(&mut self) {
+        self.given_up = GivenUp::default();
+    }
+
     /// What the person wrote on each candidate and has not sent, for the
-    /// window to save.
+    /// window to save, without what they gave up with it.
     pub fn unsent_feedback(&self) -> BTreeMap<CandidateId, UnsentFeedback> {
         let left = self
             .unsent
@@ -2063,7 +2081,9 @@ impl State {
             .page
             .as_ref()
             .and_then(|page| Some((page.id(), page.unsent()?.saved())));
-        left.chain(shown).collect()
+        left.chain(shown)
+            .filter(|(candidate, unsent)| self.given_up.feedback.get(candidate) != Some(unsent))
+            .collect()
     }
 
     /// The view of a window that comes back with this feedback not sent.

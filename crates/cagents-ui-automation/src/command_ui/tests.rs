@@ -206,14 +206,23 @@ fn leaving_a_changed_draft_asks_first_and_an_unchanged_one_does_not() {
 }
 
 #[test]
-fn a_changed_draft_holds_the_window_close_until_saved_or_discarded() {
+fn a_changed_draft_holds_the_window_close_until_saved_or_given_up() {
     let mut state = State::default();
     state.start_new();
     assert!(state.draft_close_blocker().is_none(), "nothing typed yet");
     type_name(&mut state, "Half written");
     assert!(state.draft_close_blocker().is_some());
-    assert!(state.discard_draft_before_close());
-    assert!(state.draft_close_blocker().is_none());
+    assert!(state.give_up_draft());
+    assert!(state.close_blocker().is_none());
+    assert!(state.unsent().is_empty(), "the window saves none of it");
+
+    // Written on, it holds the window again, as it does once that stays.
+    type_name(&mut state, "Half written still");
+    assert!(state.close_blocker().is_some());
+    assert!(state.give_up_draft());
+    state.keep_draft();
+    assert!(state.close_blocker().is_some());
+    assert_eq!(state.unsent()[0].name, "Half written still");
 }
 
 #[test]

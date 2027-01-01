@@ -1828,7 +1828,10 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(Message::DiscardAutomationAndClose(
         app.dialogs.automation_close_generation,
     )));
-    assert!(!app.automation_ui.has_draft());
+    assert_eq!(app.window_close_transient_blocker(), None);
+    assert!(app.unsent_text().automations.is_empty());
+    // The window could still stay, and the form with it.
+    assert!(app.automation_ui.draft_dirty());
     // The discard schedules a fresh close request so device/repository/chat
     // blockers are checked again instead of entering exit directly.
     assert!(app.window_exit.exit.is_none());
@@ -1837,6 +1840,78 @@ async fn automation_draft_window_close_keeps_work_and_restarts_close_after_disca
     drop(app.update(reply));
     assert!(app.window_exit.exit.is_some());
 }
+
+/// What holds the window is discarded one question at a time, and the window
+/// can still stay at the next one, or because it couldn't be saved.
+#[test]
+fn drafts_discarded_for_a_close_are_there_if_the_window_stays() {
+    use crate::{automation_ui, candidates_ui, command_ui as pane_ui};
+    use cosmic::widget::text_editor;
+    let mut app = context_inspector_test_app(true);
+    app.window_comes_back = false;
+    let window = window::Id::unique();
+    app.core.set_main_window_id(Some(window));
+    let candidate = crate::candidates::CandidateId::from(uuid::Uuid::from_u128(7));
+    drop(app.open_candidates(Some(candidate)));
+    drop(app.update_candidates_ui(candidates_ui::Action::Page(
+        candidates_ui::page::Action::Compose(text_editor::Action::Edit(text_editor::Edit::Paste(
+            Arc::new("Split this function".into()),
+        ))),
+    )));
+    app.automation_ui.update(automation_ui::Action::New);
+    app.automation_ui.update(automation_ui::Action::Field(
+        automation_ui::Field::Name,
+        "Unsaved bot".into(),
+    ));
+    app.commands.pane.update(pane_ui::Action::New);
+    app.commands.pane.update(pane_ui::Action::Field(
+        pane_ui::Field::Name,
+        "Unsaved command".into(),
+    ));
+    let written = app.unsent_text();
+    assert_eq!(
+        (
+            written.automations.len(),
+            written.commands.len(),
+            written.feedback.len()
+        ),
+        (1, 1, 1)
+    );
+
+    drop(app.update(Message::WindowCloseRequested(window)));
+    drop(app.update(Message::DiscardAutomationAndClose(
+        app.dialogs.automation_close_generation,
+    )));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    drop(app.update(Message::DiscardCommandAndClose(
+        app.dialogs.automation_close_generation,
+    )));
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(app.dialogs.transient_work_close, Some(window));
+    drop(app.update(Message::DiscardFeedbackAndClose(
+        app.dialogs.automation_close_generation,
+    )));
+    assert_eq!(app.window_close_transient_blocker(), None);
+    assert!(app.unsent_text().is_empty(), "the window goes without them");
+
+    // It can't be saved, and the person keeps it open after all.
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert!(app.dialogs.close_save_error.is_some());
+    app.navigation_save = None;
+    drop(app.update(Message::CancelTransientWorkClose));
+    assert!(app.window_exit.exit.is_none());
+    assert_eq!(app.unsent_text(), written);
+    assert!(app.navigation_save.is_some(), "and saved with it again");
+    drop(app.update(Message::WindowCloseRequested(window)));
+    assert_eq!(
+        app.dialogs.transient_work_close,
+        Some(window),
+        "the next close asks again"
+    );
+    assert!(app.dialogs.close_save_error.is_none());
+}
+
 /// An update restarts every window, and each comes back with what was written
 /// in its forms. It waits only for one that is just being saved, which would
 /// come back as if it weren't.
@@ -1929,7 +2004,7 @@ fn automation_draft_window_close_rejects_discard_from_an_older_prompt() {
     drop(app.update(Message::WindowCloseRequested(window)));
     let old = app.dialogs.automation_close_generation;
     drop(app.update(Message::CancelTransientWorkClose));
-    assert!(app.automation_ui.discard_draft_before_close());
+    app.automation_ui.drop_draft_for_test();
     app.automation_ui.update(crate::automation_ui::Action::New);
     app.automation_ui
         .update(crate::automation_ui::Action::Field(
