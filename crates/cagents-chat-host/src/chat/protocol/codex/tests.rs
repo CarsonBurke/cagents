@@ -4370,6 +4370,7 @@ pub(super) fn adapter() -> Codex {
         ahead: None,
         given: Vec::new(),
         next_mode_told: None,
+        access_told: None,
         left_told: String::new(),
         unarchives: false,
         awaited_mode: None,

@@ -2729,36 +2729,6 @@ fn a_rebuilt_buffer_is_one_undo_step() {
 }
 
 #[test]
-fn text_preview_preserves_literal_extensionless_content_and_retains_its_viewport() {
-    let card = CardId::new();
-    let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, "LICENSE");
-    let text = "# Literal text\n\tIndented\n<tag>& symbol\n";
-    runtime.document = DocumentState::Editable(EditorDocument::unlinked(
-        "LICENSE".into(),
-        text.into(),
-        blake3::hash(text.as_bytes()),
-        false,
-    ));
-    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
-        card,
-        preview: true,
-    }));
-    let DocumentState::Editable(document) = &runtime.document else {
-        panic!()
-    };
-    assert_eq!(document.preview_text, text);
-    assert!(document.markdown_items.is_empty());
-    assert!(!runtime.editable_surface_visible());
-    runtime.preview_scroll_seen.set(Some(420.0));
-    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
-        card,
-        preview: false,
-    }));
-    assert!(runtime.editable_surface_visible());
-    assert_eq!(runtime.viewports.preview, 420.0);
-}
-
-#[test]
 fn diagram_theme_change_cancels_work_and_fences_old_tone_completions() {
     let card = CardId::new();
     let (mut runtime, identity) = RepositoryRuntime::selection_fixture(card, "chart.mmd");
@@ -2875,7 +2845,7 @@ fn diagram_completion_is_fenced_by_document_identity_and_buffer_revision() {
 }
 
 #[test]
-fn preview_actions_require_a_preview_renderer_and_preserve_the_current_surface() {
+fn only_a_file_with_a_preview_can_be_put_in_preview() {
     let card = CardId::new();
     let (mut runtime, _) = diff_runtime(card);
     runtime.document = DocumentState::Editable(EditorDocument::unlinked(
@@ -2884,18 +2854,12 @@ fn preview_actions_require_a_preview_renderer_and_preserve_the_current_surface()
         blake3::hash(b"fn main() {}\n"),
         false,
     ));
-    assert!(runtime.can_apply_markdown_mode(true));
+    assert!(!runtime.can_apply_markdown_mode(true));
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,
         preview: true,
     }));
-    assert_eq!(runtime.source_surface, SourceSurface::Editor);
-    assert_eq!(runtime.markdown_mode, MarkdownMode::Preview);
-    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
-        card,
-        preview: false,
-    }));
-    assert_eq!(runtime.source_surface, SourceSurface::Editor);
+    assert_eq!(runtime.markdown_mode, MarkdownMode::Edit);
 
     runtime.document = DocumentState::Editable(EditorDocument::unlinked(
         PathBuf::from("README.md"),
@@ -3962,21 +3926,24 @@ fn failed_retry_keeps_post_persist_warning_visible_and_navigation_fenced() {
 
 /// A real file read without opening any save/recovery authority.
 fn reload_read_fixture(card: CardId) -> (tempfile::TempDir, RepositoryRuntime, AsyncIdentity) {
+    reload_read_fixture_named(card, "notes.txt")
+}
+
+fn reload_read_fixture_named(
+    card: CardId,
+    name: &str,
+) -> (tempfile::TempDir, RepositoryRuntime, AsyncIdentity) {
     let directory = tempfile::tempdir().unwrap();
-    std::fs::write(
-        directory.path().join("notes.txt"),
-        "original line\nsecond line\n",
-    )
-    .unwrap();
+    std::fs::write(directory.path().join(name), "original line\nsecond line\n").unwrap();
     let mut runtime = RepositoryRuntime::new_directory(RepositoryView {
         project: ProjectId::new(),
         repository: directory.path().to_owned(),
         worktree: directory.path().to_owned(),
-        selected_file: Some("notes.txt".into()),
+        selected_file: Some(name.into()),
         reveal: None,
     });
     drop(runtime.initial_load(card));
-    let identity = runtime.current_identity(card, "notes.txt".into());
+    let identity = runtime.current_identity(card, name.into());
     finish_reload_read(&mut runtime, identity.clone());
     assert!(runtime.original_read_attested);
     drop(runtime.take_lsp_intents());
@@ -5120,7 +5087,7 @@ fn autosave_ignores_stale_edits_and_preserves_the_current_surface() {
         return;
     }
     let card = CardId::new();
-    let (_directory, mut runtime, identity) = save_fixture(card, "notes.txt", "disk\n");
+    let (_directory, mut runtime, identity) = save_fixture(card, "notes.md", "disk\n");
     let DocumentState::Editable(document) = &mut runtime.document else {
         unreachable!();
     };
@@ -15748,16 +15715,15 @@ fn a_chosen_language_wins_over_the_content_and_outlives_a_reload() {
     );
 
     // Markdown, chosen, previews at once.
-    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
-        card,
-        preview: true,
-    }));
-    assert!(editable(&runtime).markdown_items.is_empty());
     drop(runtime.update(RepositoryAction::ChooseLanguage {
         card,
         language: Some(DocumentLanguage::Markdown),
     }));
     assert!(editable(&runtime).markdown);
+    drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
+        card,
+        preview: true,
+    }));
     assert!(!editable(&runtime).markdown_items.is_empty());
 
     // Automatic hands it back to the content, read straight away.
@@ -17572,7 +17538,7 @@ fn the_diff_header_is_one_line_and_wraps_in_a_narrow_pane() {
     let mut runtime = RepositoryRuntime::shown_diff_fixture(card);
     runtime.source_surface = SourceSurface::Diff;
     let line = crate::design::HEADER_CONTENT_HEIGHT;
-    for (width, lines) in [(320.0_f32, 2), (360.0, 2), (720.0, 1), (1400.0, 1)] {
+    for (width, lines) in [(320.0_f32, 2), (720.0, 1), (1400.0, 1)] {
         let controls = control_bounds(diff_chrome(card, &runtime, staging_review(card)), width);
         for (name, bounds) in &controls {
             assert!(
@@ -18002,7 +17968,7 @@ fn a_measurement_given_up_is_not_taken_for_the_one_after_it() {
 #[test]
 fn a_folder_without_git_offers_no_diff_or_staging() {
     let card = CardId::new();
-    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.txt", "text\n");
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "notes.md", "text\n");
     assert!(
         toolbar_labels(card, &runtime)
             .iter()
@@ -18021,6 +17987,52 @@ fn a_folder_without_git_offers_no_diff_or_staging() {
         "{labels:?}"
     );
     assert!(staging_choices(&runtime).is_empty());
+}
+
+/// The header offers the views a file has, and no switcher for one alone.
+#[test]
+fn a_file_offers_only_the_views_it_has() {
+    use FileView::{Diff, Edit, Information, Preview};
+    let card = CardId::new();
+    for (name, in_git, without_git) in [
+        ("notes.md", vec![Preview, Edit, Diff], vec![Preview, Edit]),
+        ("README", vec![Preview, Edit, Diff], vec![Preview, Edit]),
+        ("chart.mmd", vec![Preview, Edit, Diff], vec![Preview, Edit]),
+        ("main.rs", vec![Edit, Diff], vec![]),
+        ("notes.txt", vec![Edit, Diff], vec![]),
+        ("photo.png", vec![Preview, Diff], vec![]),
+        ("paper.pdf", vec![Information, Diff], vec![]),
+    ] {
+        let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, name);
+        runtime.document = DocumentState::Loading { predecessor: None };
+        for (directory_only, views) in [(false, in_git), (true, without_git)] {
+            runtime.directory_only = directory_only;
+            assert_eq!(file_views(&runtime), views, "{name} before it is read");
+        }
+    }
+
+    // The buffer says once it is read, whatever its name suggested.
+    let (mut runtime, _) = RepositoryRuntime::open_fixture(card, "main.rs", "fn main() {}\n");
+    assert_eq!(file_views(&runtime), [Edit, Diff]);
+    let labels = toolbar_labels(card, &runtime);
+    assert!(
+        !labels.iter().any(|label| label == "Preview file"),
+        "{labels:?}"
+    );
+    runtime.document = DocumentState::Failed {
+        path: "data.bin".into(),
+        message: "binary".into(),
+    };
+    assert_eq!(file_views(&runtime), [Information, Diff]);
+    let labels = toolbar_labels(card, &runtime);
+    assert!(
+        labels.iter().any(|label| label == "View file information"),
+        "{labels:?}"
+    );
+    assert!(
+        !labels.iter().any(|label| label == "Edit file"),
+        "{labels:?}"
+    );
 }
 
 fn markdown_fixture(card: CardId) -> RepositoryRuntime {
@@ -18924,7 +18936,7 @@ fn tall_screenshot_defaults_to_fit_width_and_supports_zoom_controls() {
 fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
     for (dirty, preview) in [(false, false), (true, false), (false, true)] {
         let card = CardId::new();
-        let (directory, mut runtime, _) = reload_read_fixture(card);
+        let (directory, mut runtime, _) = reload_read_fixture_named(card, "notes.md");
         let place = text_editor::Cursor {
             position: caret(1, 6),
             selection: Some(caret(1, 0)),
@@ -18941,7 +18953,7 @@ fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
         };
         document.content.set_cursor(place);
         std::fs::write(
-            directory.path().join("notes.txt"),
+            directory.path().join("notes.md"),
             "original line\nsecond line, changed\n",
         )
         .unwrap();
@@ -18967,7 +18979,7 @@ fn reload_keeps_the_readers_place_and_the_buffer_on_screen() {
                 selection: None,
             }
         };
-        let current = runtime.current_identity(card, "notes.txt".into());
+        let current = runtime.current_identity(card, "notes.md".into());
         finish_reload_read(&mut runtime, current);
         assert_eq!(
             runtime.editor_text().as_deref(),

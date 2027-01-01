@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::chat::{self, DeliveryKind, Item, ItemContent, Role, ToolStatus};
 
+pub mod search;
+
 /// Messages a page holds unless the caller asks for more or fewer.
 pub const DEFAULT_LIMIT: u16 = 10;
 pub const MAX_LIMIT: u16 = 200;
@@ -232,9 +234,19 @@ impl ToolRun {
         let edited: usize = self.edited.iter().take(EDITED_PATHS).map(String::len).sum();
         calls + edited
     }
+
+    /// Puts the most used first and counts the paths beyond those listed, of
+    /// a run nothing more folds into. Every path is kept until then, so one
+    /// edited again isn't counted again.
+    fn settle(&mut self) {
+        self.calls
+            .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        self.more_edited = self.edited.len().saturating_sub(EDITED_PATHS) as u32;
+        self.edited.truncate(EDITED_PATHS);
+    }
 }
 
-/// A tool call condensed to its name, one line of what it acted on, and its output.
+/// A tool call as its name, what it acted on, and its output, none of it clipped.
 fn tool(content: &ItemContent) -> Option<(Tool, Vec<String>)> {
     let (name, summary, status, output, edited) = match content {
         ItemContent::Command {
@@ -314,7 +326,7 @@ fn tool(content: &ItemContent) -> Option<(Tool, Vec<String>)> {
     Some((
         Tool {
             name,
-            summary: one_line(&summary, TOOL_SUMMARY_BYTES),
+            summary,
             status,
             output: (!output.trim().is_empty()).then(|| Text {
                 text: output.to_owned(),
@@ -366,12 +378,18 @@ fn one_line(text: &str, limit: usize) -> String {
     }
 }
 
+/// How much of an item an entry shows.
+#[derive(Debug, Clone, Copy)]
+struct Condenser {
+    tools: bool,
+    full: bool,
+}
+
 /// Builds one page from items offered newest first.
 pub struct Builder {
     before: Option<String>,
     limit: usize,
-    tools: bool,
-    full: bool,
+    condenser: Condenser,
     /// Newest first until `finish`.
     entries: Vec<Entry>,
     messages: usize,
@@ -386,8 +404,10 @@ impl Builder {
         Self {
             before: query.before.clone(),
             limit: usize::from(query.limit.clamp(1, MAX_LIMIT)),
-            tools: query.tools,
-            full: query.full,
+            condenser: Condenser {
+                tools: query.tools,
+                full: query.full,
+            },
             entries: Vec::new(),
             messages: 0,
             bytes: 0,
@@ -421,7 +441,7 @@ impl Builder {
             }
             return true;
         }
-        let Some(content) = self.condense(item) else {
+        let Some(content) = self.condenser.condense(item) else {
             // Thinking and empty text are covered without an entry.
             self.oldest = Some(item.id.clone());
             return true;
@@ -469,7 +489,31 @@ impl Builder {
         true
     }
 
-    fn condense(&self, item: &Item) -> Option<Content> {
+    /// The finished page, oldest first. `exhausted` says the history held
+    /// nothing older than the last item offered.
+    pub fn finish(mut self, exhausted: bool) -> Result<(Vec<Entry>, Option<String>), String> {
+        if let Some(cursor) = self.before {
+            return Err(format!(
+                "Entry {cursor} is no longer in this conversation's history; read the newest page again"
+            ));
+        }
+        for entry in &mut self.entries {
+            if let Content::Tools(run) = &mut entry.content {
+                run.settle();
+            }
+        }
+        self.entries.reverse();
+        let earlier = if self.full_page || !exhausted {
+            self.oldest
+        } else {
+            None
+        };
+        Ok((self.entries, earlier))
+    }
+}
+
+impl Condenser {
+    fn condense(self, item: &Item) -> Option<Content> {
         let limit = |bytes| (!self.full).then_some(bytes);
         match &item.content {
             ItemContent::Text {
@@ -520,6 +564,7 @@ impl Builder {
             content => {
                 let (mut tool, edited) = tool(content)?;
                 if self.tools {
+                    tool.summary = one_line(&tool.summary, TOOL_SUMMARY_BYTES);
                     tool.output = tool
                         .output
                         .map(|output| Text::clipped(&output.text, limit(TOOL_OUTPUT_BYTES)));
@@ -541,33 +586,6 @@ impl Builder {
                 }
             }
         }
-    }
-
-    /// The finished page, oldest first. `exhausted` says the history held
-    /// nothing older than the last item offered.
-    pub fn finish(mut self, exhausted: bool) -> Result<(Vec<Entry>, Option<String>), String> {
-        if let Some(cursor) = self.before {
-            return Err(format!(
-                "Entry {cursor} is no longer in this conversation's history; read the newest page again"
-            ));
-        }
-        for entry in &mut self.entries {
-            if let Content::Tools(run) = &mut entry.content {
-                run.calls
-                    .sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-                // Every path is kept until here, so one edited again isn't
-                // counted again.
-                run.more_edited = run.edited.len().saturating_sub(EDITED_PATHS) as u32;
-                run.edited.truncate(EDITED_PATHS);
-            }
-        }
-        self.entries.reverse();
-        let earlier = if self.full_page || !exhausted {
-            self.oldest
-        } else {
-            None
-        };
-        Ok((self.entries, earlier))
     }
 }
 

@@ -47,6 +47,10 @@ mod option_mark;
 pub use option_mark::option_mark;
 pub mod option_row;
 mod owned;
+mod page;
+pub use page::{
+    COMPACT_PAGE_WIDTH, PAGE_WIDTH, TABLE_PAGE_WIDTH, page_column, page_gutter, page_top,
+};
 mod pane_toolbar;
 mod placeholder;
 mod pointed;
@@ -118,10 +122,10 @@ pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
-    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_unavailable,
-    popover_menu, popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
-    scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
-    surface_popover, take_left,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_noted,
+    popover_item_unavailable, popover_menu, popover_scroll, popover_surface, return_focus,
+    reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface, scrolling_width,
+    surface_overlay_anchor, surface_popover, take_left,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,

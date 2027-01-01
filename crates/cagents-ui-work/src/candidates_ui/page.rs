@@ -510,11 +510,6 @@ pub enum Effect {
         theme: SyntaxTheme,
         ticket: u64,
     },
-    /// Record that the user has seen the candidate as of this update.
-    MarkViewed {
-        id: CandidateId,
-        through_ms: u64,
-    },
     /// Send feedback, answering [`Action::Sent`].
     Feedback {
         id: CandidateId,
@@ -1658,7 +1653,6 @@ impl Page {
 
     /// Takes a page read: the candidate, its newest events and the sessions.
     fn take(&mut self, shown: Shown, local: bool) -> Vec<Effect> {
-        let viewed = shown.candidate.last_viewed_ms;
         // A tab not read yet reads the tips along with what it shows.
         self.tips_due |=
             !(matches!(self.commits, Load::Idle) && matches!(self.comparison, Load::Idle));
@@ -1680,18 +1674,6 @@ impl Page {
         let mut effects = self.merge(shown.timeline.events);
         self.await_starts(first_read);
         self.sync_fences();
-        // The user has now seen it as of the read.
-        if let Some(through_ms) = shown.timeline.through_ms
-            && viewed.is_none_or(|viewed| viewed < through_ms)
-        {
-            if let Some(candidate) = &mut self.candidate {
-                candidate.last_viewed_ms = Some(through_ms.min(candidate.updated_ms));
-            }
-            effects.push(Effect::MarkViewed {
-                id: self.id,
-                through_ms,
-            });
-        }
         effects.extend(self.load_tab(local, false));
         effects
     }

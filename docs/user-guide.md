@@ -406,8 +406,10 @@ determine which models and permissions are available.
   reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
-  Keyboard settings let you record a chord, remove it, or reset a command;
-  conflicts name the command that already uses the chord.
+  In **Settings → Keyboard**, press a shortcut's keys to change them. Point at
+  its row to add another or remove one; a changed row has **Undo changes**. If
+  another command already uses the keys, its name is shown and you can take
+  them from it.
 
 ### Change how wide panes are
 
@@ -492,11 +494,14 @@ floats over the side. The sidebar's edge works the same way.
   shows a different worktree, or when you moved another section above that one;
   press either for the folder's details.
 - The icons beneath act on the pane's folder: a new terminal there, your editor,
-  and the file manager. In a chat, **View changes** opens what changed in an editor
-  beside it. In a terminal or an editor, the magnifier searches the files' text,
-  and an arrow appears while there are commits to pull or push. The **⋯** menu at
-  the end of the line has your other editors, **Copy branch**, and the folder's
-  details: the project, its path and the branch with its upstream. While a tab of
+  and its files. **Show files** lists the folder in an editor beside a chat, and in
+  the inspector itself for a terminal or an editor. It works the same in a window
+  of another computer, and for a folder that isn't in Projects. In a chat, **View
+  changes** opens what changed in an editor beside it. In a terminal or an editor,
+  the magnifier searches the files' text, and an arrow appears while there are
+  commits to pull or push. The **⋯** menu at the end of the line has your other
+  editors, **Show in file manager** on this computer, **Copy branch**, and the
+  folder's details: the project, its path and the branch with its upstream. While a tab of
   changes is shown it also has **Fetch**, and on **Changes** it has **Stash
   changes**, **Amend last commit** and how the changes are listed.
 - One row of tabs switches between the worktree's **Changes**, **Branch**,
@@ -1191,10 +1196,6 @@ in one worktree, the menu names each. It also opens the worktree in cagents, in
 an editor you have installed or in the file manager, copies the branch's name or
 the worktree's path, and [deletes the worktree](#removing-a-worktree).
 
-A **dot** beside a title marks work you haven't opened since it last changed.
-To clear it without opening the work, select it and press **Mark as read**. Rows
-that couldn't be marked stay selected, to try again.
-
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
 branch changes, or its agent's chat while there is nothing to read yet. The
@@ -1229,8 +1230,20 @@ that the agent isn't told twice.
 In the list, `Space` selects the row, holding `Shift` selects as you move, and
 `Ctrl+A` (`Cmd+A` on macOS) selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` (`Cmd` on macOS) or `Shift` and click.
-What can be done with the selected rows is in a bar under the list. Once it is
-done, those rows are no longer selected. One it couldn't be done to stays
+With rows selected, the box for a new chat is under the list, with the agent,
+model, permissions and attachments you choose there. Type or press `Enter` to
+write in it, and `Escape` to go back to the list and then to clear the
+selection. The agent gets what you wrote, with each candidate's pull request or
+branch, its worktree and the comments left on it. **Steward** and **Steward and
+merge** are in the box's `+` menu and under `/`; each writes what it asks for in
+the message, and nothing starts until you send it. One chat about the whole
+selection opens beside the list. To start one for each candidate instead, turn on
+the switch for separate chats, which says how many that is; each goes in a channel
+of its own. The count of candidates in the box lists them, where you can take one
+out.
+
+Beside it are the actions that need no agent, such as deleting worktrees. Once
+one is done, those rows are no longer selected. One it couldn't be done to stays
 selected, so you can try again. Rows you select stay selected when a filter
 hides them, but are left alone until they are listed again. Rows keep
 their places while the pointer is over the list, while rows are selected and while
@@ -1253,7 +1266,7 @@ that another open candidate was filed from stays. To delete it anyway, choose
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
 link its pull request, or discard it. The page shows its feedback as that
-agent's comment, and the work still counts as new to you.
+agent's comment.
 
 What could not be read, such as while GitHub limits how often it may be asked, is
 said in one line above the list. Click it for each problem, its reason and the
@@ -2452,10 +2465,10 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
-**Accounts**, in the bar at the bottom of the window, lists every account, those
-running low first; pressing one shows each of its limits and, unless new chats
-already use it, a button such as **Use for new Claude chats**. The bar itself
-names an account you are using only while it is
+**Accounts**, in the bar at the bottom of the window, lists every account under
+its agent, those that can take work first; pressing one shows each of its limits
+and, unless new chats already use it, a button such as **Use for new Claude
+chats**. The bar itself names an account you are using only while it is
 running low, out of usage or signed out, with what is left of the limit that
 will stop it first and when that resets. To keep the figures of the agent in front
 in the bar, tick the limits
@@ -3376,9 +3389,12 @@ turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
 requests are then shown again. Network or further access that the turn or a
 subagent was already given stays until that one's turn ends; the menu says so,
-also after a restart of the daemon and on the phone. Where the turn still differs from the
-mode you chose, the control beside the message box says **Next turn**, and the
-permissions menu says what differs and offers **Stop this turn**.
+also after a restart of the daemon and on the phone. The permissions menu
+says which work keeps that access and whether files in the chat's folder can
+already change. The control beside the message box says **Next turn** while
+work still has different permissions. The menu offers **Stop this turn**
+when stopping it would bring the selected mode into effect. If a subagent
+still has extra access, wait for it to finish or stop it separately.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another

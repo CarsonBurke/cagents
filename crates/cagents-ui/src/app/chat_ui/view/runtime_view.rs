@@ -2636,6 +2636,7 @@ impl Runtime {
             Vec::new(),
             None,
             1.0,
+            None,
         )
     }
 
@@ -2671,6 +2672,9 @@ impl Runtime {
         // What the conversation waits for since a usage limit stopped it.
         limit_wait: Option<Element<'a, Message>>,
         surface_scale: f32,
+        // What the message is about, first in the composer. The composer then
+        // stands under what that was chosen from, rather than in a pane.
+        about: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let transition = transition.into();
         let transitioning = transition.holds_pane();
@@ -3668,7 +3672,7 @@ impl Runtime {
         // needs the transcript's room, so the composer stands below it.
         let mut place = place;
         let scope = place.scope.take().filter(|_| selected.is_none());
-        let composer_alone = scope.is_some()
+        let composer_alone = (scope.is_some() || about.is_some())
             && show_transcript
             && self.nothing_said()
             && self.image_viewer.is_none();
@@ -4350,9 +4354,14 @@ impl Runtime {
         // from the rest by the queue's rule. Its slot is always there, empty
         // while the conversation's own transcript is shown, so going to a
         // subagent and back never moves the draft's tree.
-        let subagent_bar: Element<'_, Message> = match self.subagent_bar(available) {
+        // What the message is about has the same place.
+        let head = self
+            .subagent_bar(available)
+            .map(|bar| self.with_keys_resting(bar))
+            .or(about);
+        let subagent_bar: Element<'_, Message> = match head {
             Some(bar) => widget::column![
-                widget::container(self.with_keys_resting(bar))
+                widget::container(bar)
                     .padding([step::GAP_XS, step::GAP_S])
                     .width(Length::Fill),
                 queue_hairline(),
@@ -4446,7 +4455,11 @@ impl Runtime {
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
                 ),
-                format!("{works_in}\nOnly shown here; its files and branch stay where it works"),
+                if place.fitted {
+                    works_in.clone()
+                } else {
+                    format!("{works_in}\nOnly shown here; its files and branch stay where it works")
+                },
             ));
         } else if status_bar.branch
             && fit != FooterFit::Tight

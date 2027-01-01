@@ -67,8 +67,9 @@ pub use startup::{
     start_daemon,
 };
 pub use startup::{
-    connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,
-    connect_ready_daemon_for_explicit_action_at, existing_daemon_socket_path,
+    allow_restore_start, connect_ready_daemon_at, connect_ready_daemon_for_explicit_action,
+    connect_ready_daemon_for_explicit_action_at, connect_ready_daemon_for_restore_at,
+    existing_daemon_socket_path,
 };
 pub use types::{
     KeyAction, KeyInput, KeyModifiers, KeypadKey, ModifierKey, MouseAction, MouseButton,

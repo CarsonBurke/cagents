@@ -4624,6 +4624,10 @@ removes them too, so copy what you need first.
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
   `cleanup` removes nothing without that.
+- `init --runtime-in-memory` puts the private user's `XDG_RUNTIME_DIR` in
+  `/dev/shm/ROOT_NAME-rt` instead of the root, as a real user's is in memory. Each start
+  syncs files there, which can wait long for a busy disk. `scripts/prove-update --install`
+  uses it. `cleanup` removes that directory too.
 - `init` refuses a root with a `.git` in its ancestry, as recovery storage does. A
   sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
   `/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a `/dev/shm`
@@ -4761,7 +4765,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
 - `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
-  pictures of a run with failures, in `REPORT.shots/`.
+  pictures of a run with failures, in `REPORT.shots/`. Its `runtime_filesystem` says where the
+  private user's `XDG_RUNTIME_DIR` was. Don't compare the start times of a run in memory
+  (`tmpfs`) with those of one on a disk, or with a report from before it said so.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree

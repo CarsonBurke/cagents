@@ -330,13 +330,17 @@ impl Cagents {
         for card in asked {
             let seen = self.workspace.is_in_viewport(card)
                 && !self.pane_content_inputs_blocked(card)
-                && !self.workspace_switcher_open();
+                && !self.workspace_switcher_shown();
+            // A held switcher has the keys before its panel shows.
+            let held = self.workspace_switcher_held();
             let window_focused = self.refresh_ui.focused;
             if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&card)
                 && let Some(asked) = &mut browser.dialog
             {
                 asked.seen.follow(seen);
-                asked.heard.follow(seen && window_focused && asked.focused);
+                asked
+                    .heard
+                    .follow(seen && !held && window_focused && asked.focused);
             }
         }
         // A pane passes in and out of the strip while an update runs others.
@@ -897,7 +901,8 @@ mod tests {
                         channel_id: crate::model::ChannelId::new(),
                     });
                     app.chrome_ui.workspace_preview_since = Some(Instant::now());
-                    assert!(app.workspace_switcher_open());
+                    app.chrome_ui.workspace_switcher_shown = Some(Instant::now());
+                    assert!(app.workspace_switcher_shown());
                 },
                 &|app| app.cancel_workspace_preview(),
             ),

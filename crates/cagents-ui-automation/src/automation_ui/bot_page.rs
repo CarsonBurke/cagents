@@ -664,14 +664,29 @@ impl State {
     ) -> Result<Vec<Element<'_, Action>>, Element<'_, Action>> {
         let rows = self.run_rows(calendar);
         if rows.is_empty() {
+            if matches!(self.pending, Some((_, Pending::ViewRun(_)))) {
+                return Err(crate::ui_controls::placeholder("Loading run…").into());
+            }
             return Err(match &self.history_status {
-                HistoryStatus::Failed(error) => {
-                    crate::ui_controls::placeholder("Couldn't load run history")
+                HistoryStatus::Failed(history) => {
+                    let (what, error, retry, action) = match (&self.error, self.unopened) {
+                        // They came for the run, not for the history.
+                        (Some(error), Some(run)) => {
+                            ("Couldn't open this run", error, "Try again", run.action())
+                        }
+                        _ => (
+                            "Couldn't load run history",
+                            history,
+                            "Retry",
+                            Action::Refresh,
+                        ),
+                    };
+                    crate::ui_controls::placeholder(what)
                         .icon(crate::ui_controls::Icon::Warning.handle())
                         .detail(crate::design::failure_cause(error))
                         .action(
-                            crate::ui_controls::button::secondary("Retry")
-                                .on_press_maybe((!busy).then_some(Action::Refresh)),
+                            crate::ui_controls::button::secondary(retry)
+                                .on_press_maybe((!busy).then_some(action)),
                         )
                         .into()
                 }

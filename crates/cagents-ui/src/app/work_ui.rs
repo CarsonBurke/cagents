@@ -115,7 +115,7 @@ impl Cagents {
                             url,
                         }))
                     }
-                    None => self.open_pull_request_on_github(url),
+                    None => self.open_clicked_link(url),
                 }
             }
             Effect::OpenUrl(url) => match Url::parse(&url) {
@@ -123,9 +123,7 @@ impl Cagents {
                 _ => Task::none(),
             },
             Effect::OpenOnGitHub(url) => match Url::parse(&url) {
-                Ok(url) if matches!(url.scheme(), "https" | "http") => {
-                    self.open_pull_request_on_github(url)
-                }
+                Ok(url) if matches!(url.scheme(), "https" | "http") => self.open_clicked_link(url),
                 _ => Task::none(),
             },
             Effect::OpenFolder => {

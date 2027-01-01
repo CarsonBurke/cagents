@@ -879,6 +879,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
             Vec::new(),
             None,
             1.0,
+            None,
         )
     };
 
@@ -1032,6 +1033,7 @@ fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
     assert!(
@@ -3222,7 +3224,7 @@ fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
         item("answer", Assistant, Some(2)),
     ];
     let last = |rest: Vec<Arc<chat::Item>>| {
-        LastActive::of(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
+        chat::turn_outcome::last_active(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
     };
     assert_eq!(last(vec![]), Some(2));
     // A notice is no work of the conversation's.
@@ -8838,6 +8840,7 @@ fn lay_out_in_transition(
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
     let probe = operated(
@@ -9454,6 +9457,18 @@ fn a_turn_that_edits_is_offered_no_edits() {
     };
     assert!(!offered(&runtime));
     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("untrusted/read-only".into());
+    assert!(offered(&runtime));
+
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = None;
+    snapshot.granted_access = Some(chat::permission_mode::GrantedAccess {
+        holder: chat::permission_mode::GrantHolder::Subagents,
+        turn_mode: Some("workspaceWrite".into()),
+        workspace_edits: false,
+    });
+    assert!(!offered(&runtime));
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.granted_access.as_mut().unwrap().turn_mode = Some("readOnly".into());
     assert!(offered(&runtime));
 }
 

@@ -36,6 +36,7 @@ import androidx.compose.material.icons.outlined.Image
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.NotificationsNone
 import androidx.compose.material.icons.outlined.Psychology
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.StopCircle
 import androidx.compose.material.icons.outlined.Terminal
@@ -137,6 +138,7 @@ internal fun TimelineRowView(row: TimelineRow, context: TimelineContext) {
         is TimelineRow.Working -> WorkingRow(row.label)
         is TimelineRow.Failure -> FailureRow(row.message)
         is TimelineRow.Ended -> EndedRow(row)
+        is TimelineRow.LastActive -> LastActiveRow(row)
     }
 }
 
@@ -692,6 +694,14 @@ private fun EndedRow(row: TimelineRow.Ended) {
         TurnOutcome.Unknown -> Triple(Icons.AutoMirrored.Outlined.HelpOutline, timelineInk(), "Ended $`when` · outcome unknown")
     }
     EndLine(icon, tint, label)
+}
+
+/** When a reopened chat at rest was last active: "Last active 2 days ago". */
+@Composable
+private fun LastActiveRow(row: TimelineRow.LastActive) {
+    val now = rememberMinute()
+    val `when` = ago(row.at, now) { at -> dayAndClock(at, now) }
+    EndLine(Icons.Outlined.Schedule, timelineInk(), "Last active $`when`")
 }
 
 /** Where a turn before the last one was stopped. */

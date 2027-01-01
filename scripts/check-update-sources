@@ -33,9 +33,10 @@ RECORDINGS = Path("tests/fixtures/wire-formats")
 CONTRACTS = Path("tests/fixtures/protocol-contract")
 # Older snapshots predate the first explicitly qualified update source.
 FIRST_DECISION_PROTOCOL = 156
-# The admitted candidate-line CLI and lifecycle regression test use protocol
-# 128 independently of the live-update source list.
-PROOF_RECORDINGS = {128}
+# The candidate-line CLI and lifecycle regression test use 128. Protocol
+# 334 was never released, but remains in the range served in both directions
+# by every_protocol_in_the_range_is_read_in_both_directions.
+PROOF_RECORDINGS = {128, 334}
 
 
 def array_tokens(tokens: list[str], name: str) -> list[str] | None:

@@ -1695,7 +1695,8 @@ impl Cagents {
         }
         let target = self.chat_ui.next_target(card);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-            || self.quick_chat.shown_card() == Some(card);
+            || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1704,6 +1705,7 @@ impl Cagents {
             self.settings.syntax_theme(),
         );
         runtime.draft_model_chosen = model_chosen;
+        runtime.page_commands = self.page_boxes.commands(card);
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
         self.draft_saved_queue(card);
@@ -1802,7 +1804,6 @@ impl Cagents {
             subscriptions.push(find_navigation::availability());
         }
         if visible().next().is_some() {
-            subscriptions.push(Subscription::run(math_rendered));
             subscriptions.push(Subscription::run(edit_previews_read));
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {

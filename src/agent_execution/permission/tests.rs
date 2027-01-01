@@ -24,7 +24,7 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
                     assert!(
                         matches!(
                             (level, provider),
-                            (PortablePermission::ReadOnly, Provider::Muse | Provider::Omp)
+                            (PortablePermission::ReadOnly, Provider::Omp)
                                 | (PortablePermission::Edit, Provider::Muse)
                         ),
                         "unexpected refusal for {provider:?} {name}: {message}"
@@ -45,9 +45,15 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
         (Provider::Claude, "plan"),
         (Provider::Codex, "untrusted/read-only"),
         (Provider::Codex, "on-request/read-only"),
+        (Provider::Muse, crate::agent::muse::READ_ONLY),
     ] {
         let ceiling = Ceiling::confirmed(provider, Some(mode));
-        for child in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+        for child in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
             let named = PortablePermission::ReadOnly.resolve(child).unwrap();
             assert_eq!(
                 ceiling.child(child, Some(named)).as_deref(),
@@ -72,6 +78,93 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
             .child(Provider::Codex, Some(codex_full))
             .unwrap(),
         "never/danger-full-access"
+    );
+}
+
+#[test]
+fn muse_portable_permissions_cover_acp_and_terminal_launch_paths() {
+    use crate::agent::muse::READ_ONLY as MUSE_READ_ONLY;
+    use crate::chat::{apply_acp_permission_mode, apply_terminal_permission_mode};
+    use crate::model::LaunchRecipe;
+
+    assert_eq!(
+        PortablePermission::ReadOnly.resolve(Provider::Muse),
+        Ok(MUSE_READ_ONLY)
+    );
+    assert_eq!(
+        PortablePermission::Ask.resolve(Provider::Muse),
+        Ok("manual")
+    );
+    assert_eq!(
+        PortablePermission::Full.resolve(Provider::Muse),
+        Ok("bypassPermissions")
+    );
+    let edit_err = PortablePermission::Edit
+        .resolve(Provider::Muse)
+        .unwrap_err();
+    assert!(
+        edit_err.contains("edit-only"),
+        "Edit must remain explicitly refused for Muse: {edit_err}"
+    );
+
+    let blank = || LaunchRecipe {
+        program: "muse".into(),
+        arguments: Vec::new(),
+        working_directory: "/work".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+
+    // ACP launch path: ReadOnly maps to dontAsk + --disable-write --disable-shell.
+    let mut acp_ro = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_ro,
+        Provider::Muse,
+        MUSE_READ_ONLY
+    ));
+    assert_eq!(
+        acp_ro.arguments,
+        [
+            "--approval-mode",
+            "dontAsk",
+            "--disable-write",
+            "--disable-shell"
+        ]
+    );
+
+    // ACP launch path: Ask -> untrusted, Full -> never.
+    let mut acp_ask = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_ask,
+        Provider::Muse,
+        "manual"
+    ));
+    assert_eq!(acp_ask.arguments, ["--approval-mode", "untrusted"]);
+
+    let mut acp_full = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_full,
+        Provider::Muse,
+        "bypassPermissions"
+    ));
+    assert_eq!(acp_full.arguments, ["--approval-mode", "never"]);
+
+    // Terminal handoff path: Ask and Full translate cleanly; ReadOnly is explicitly refused
+    // because Muse's TUI has no `denyUnmatched`/`dontAsk` mode.
+    let mut term_ask = blank();
+    assert!(apply_terminal_permission_mode(&mut term_ask, Provider::Muse, Some("manual")).is_ok());
+    assert_eq!(term_ask.arguments, ["--approval-mode", "untrusted"]);
+
+    let mut term_full = blank();
+    assert!(
+        apply_terminal_permission_mode(&mut term_full, Provider::Muse, Some("bypassPermissions"))
+            .is_ok()
+    );
+    assert_eq!(term_full.arguments, ["--approval-mode", "never"]);
+
+    let mut term_ro = blank();
+    assert!(
+        apply_terminal_permission_mode(&mut term_ro, Provider::Muse, Some(MUSE_READ_ONLY)).is_err()
     );
 }
 
@@ -181,6 +274,7 @@ fn every_rankable_mode_reaches_its_tier() {
         (Provider::Antigravity, "acceptEdits", AutoEdit),
         (Provider::Antigravity, "accept-edits", AutoEdit),
         (Provider::Antigravity, "auto", AutoRun),
+        (Provider::Muse, "dontAsk/read-only", ReadOnly),
         (Provider::Muse, "dontAsk", Ask),
         (Provider::Muse, "manual", Ask),
         (Provider::Muse, "untrusted", Ask),

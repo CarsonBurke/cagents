@@ -351,7 +351,7 @@ impl Cagents {
             self.slots_ui.installed,
             self.durable.active_channel,
             self.active_workspace.as_deref(),
-            self.workspace.camera().offset(),
+            self.workspace.resting_offset(),
         );
     }
 
@@ -895,6 +895,8 @@ impl Cagents {
         }
         let blurred = was_focused && !focused;
         if blurred {
+            // The keys are for the pane that has the keyboard now.
+            self.palette.stop_listening();
             self.settings_ui.font_picker.close();
             self.flush_settings_drafts()
         } else {

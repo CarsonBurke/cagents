@@ -1,5 +1,4 @@
 use super::*;
-pub(super) use cagents_ui_settings::record_shortcut_button;
 use notify::Watcher as _;
 
 /// Settings pane editor, draft, validation, search, and reset-confirmation
@@ -742,6 +741,7 @@ impl Cagents {
                 invalid: &self.settings_ui.invalid,
                 font_picker: &self.settings_ui.font_picker,
                 pressed_key: self.palette.pressed_key_filter(),
+                keys: self.palette.key_listener(),
                 active_layout: self.keyboard_layout.as_deref(),
                 conflict_layout: self.settings_ui.shortcut_conflict_layout,
                 device: crate::device::selected().map(|device| device.name.as_str()),
@@ -802,7 +802,12 @@ fn message(action: cagents_ui_settings::Action) -> Message {
         Action::RemoveDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationRemove(id)),
         Action::InstallDictationModel(id) => Message::ChatUi(chat_ui::Action::DictationInstall(id)),
         Action::FilterByKey => Message::Palette(palette_ui::Action::FilterKey),
-        Action::RecordShortcut(field) => Message::Palette(palette_ui::Action::Record(field)),
+        Action::RecordShortcut(recording) => {
+            Message::Palette(palette_ui::Action::Record(recording))
+        }
+        Action::ReassignShortcut => Message::Palette(palette_ui::Action::Reassign),
+        Action::CancelKeys => Message::Palette(palette_ui::Action::CancelKeys),
+        Action::LeaveKeys(listening) => Message::Palette(palette_ui::Action::LeaveKeys(listening)),
     }
 }
 
@@ -858,7 +863,7 @@ fn keyboard_conflict_preview_keeps_tracking_the_main_windows_layout() {
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
-fn settings_pressed_key_filter_retains_events_until_search_or_category_changes() {
+fn settings_pressed_key_filter_keeps_its_keys_until_search_or_category_changes() {
     let mut app = super::tests::context_inspector_test_app(false);
     let press = |value: &str, modified: &str, code, modifiers| keyboard::Event::KeyPressed {
         key: keyboard::Key::Character(value.into()),
@@ -875,10 +880,22 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         keyboard::key::Code::Digit1,
         keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
     );
+    let filter = |event: &keyboard::Event, chord: &str| cagents_ui_settings::PressedKey {
+        event: event.clone(),
+        chord: chord.into(),
+    };
+    app.settings_ui.search = "conflicts".into();
     drop(app.update_palette(palette_ui::Action::FilterKey));
     drop(app.palette_key_event(&shifted));
-    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
-    assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
+    assert!(
+        app.settings_ui.search.is_empty(),
+        "it looks through them all"
+    );
+    assert_eq!(app.settings_ui.category, SettingsCategory::Keyboard);
+    assert_eq!(
+        app.palette.pressed_key_filter(),
+        Some(&filter(&shifted, "Ctrl+Shift+1"))
+    );
 
     drop(app.update_palette(palette_ui::Action::FilterKey));
     drop(app.palette_key_event(&keyboard::Event::KeyPressed {
@@ -890,9 +907,11 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         text: None,
         repeat: false,
     }));
-    assert!(!app.palette.is_open());
-    assert_eq!(app.settings_ui.search, "Ctrl+Shift+1");
-    assert_eq!(app.palette.pressed_key_filter(), Some(&shifted));
+    assert!(!app.palette_records_keys());
+    assert_eq!(
+        app.palette.pressed_key_filter(),
+        Some(&filter(&shifted, "Ctrl+Shift+1"))
+    );
 
     let numpad = press(
         "1",
@@ -912,15 +931,17 @@ fn settings_pressed_key_filter_retains_events_until_search_or_category_changes()
         keyboard::key::Code::Digit0,
         keyboard::Modifiers::CTRL,
     );
-    for (event, search) in [
+    for (event, chord) in [
         (&numpad, "Ctrl+Shift+1"),
         (&keypad_reset, "Ctrl+0"),
         (&non_latin, "Ctrl+0"),
     ] {
         drop(app.update_palette(palette_ui::Action::FilterKey));
         drop(app.palette_key_event(event));
-        assert_eq!(app.settings_ui.search, search);
-        assert_eq!(app.palette.pressed_key_filter(), Some(event));
+        assert_eq!(
+            app.palette.pressed_key_filter(),
+            Some(&filter(event, chord))
+        );
     }
 
     drop(app.update(Message::SettingsSearchChanged("typed query".into())));

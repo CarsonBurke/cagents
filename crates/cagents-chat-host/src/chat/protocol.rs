@@ -1987,6 +1987,53 @@ pub fn create_claude_history_page(
     claude::create_history_page(launch, bytes)
 }
 
+/// Whether what `provider` saves of a conversation can be read without
+/// starting it.
+pub fn saves_readable_history(provider: crate::agent::Provider) -> bool {
+    use crate::agent::Provider;
+    matches!(provider, Provider::Claude | Provider::Codex)
+}
+
+/// Where a provider saved a conversation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SavedTranscript {
+    At(PathBuf),
+    /// There is nothing of it.
+    Missing,
+}
+
+/// Finds what the provider of `launch` saved of the conversation it resumes,
+/// under the account it resumes it with.
+pub fn saved_transcript(launch: &Launch) -> Result<SavedTranscript, SetupError> {
+    match launch.provider {
+        crate::agent::Provider::Claude => claude::saved_transcript(launch),
+        crate::agent::Provider::Codex => codex::saved_transcript(launch),
+        _ => Err("This provider saves no history that can be read without it".into()),
+    }
+}
+
+/// A reader of only the pages of a saved conversation: with an `ending` of
+/// [`saved_endings`], from about that much of its end.
+pub fn create_saved_pages(
+    launch: &Launch,
+    ending: Option<u64>,
+) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {
+    match launch.provider {
+        crate::agent::Provider::Claude => claude::create_history_pages(launch, ending),
+        _ => create_history_for_start(launch),
+    }
+}
+
+/// How much of the end of what `provider` saved in `length` bytes to try
+/// before all of it, the least first.
+pub fn saved_endings(provider: crate::agent::Provider, length: u64) -> impl Iterator<Item = u64> {
+    claude_history_endings(if provider == crate::agent::Provider::Claude {
+        length
+    } else {
+        0
+    })
+}
+
 pub fn create_history_for_start(
     launch: &Launch,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), SetupError> {

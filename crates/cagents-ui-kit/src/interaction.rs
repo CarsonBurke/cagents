@@ -28,7 +28,7 @@ use overflow_fade::*;
 mod composer_popover;
 pub use composer_popover::composer_popover;
 mod pair;
-pub use pair::{footed, with_inspector};
+pub use pair::{footed, footed_reserving, with_inspector};
 mod hover_card;
 pub use hover_card::{HoverCard, OPEN_DELAY as HOVER_CARD_DELAY, place_for_anchor};
 pub mod hover_hold;
@@ -60,7 +60,7 @@ pub use reveal_focus::{
     reveal_group, reveal_group_in_view,
 };
 mod row_focus;
-pub(crate) use row_focus::{Passing, passing_control};
+pub(crate) use row_focus::{Passing, RowLookup, passing_control};
 pub use row_focus::{
     RowKind, RowMark, focus_row, mark_hash, marked_control, retain_row_focus, row_content,
 };
@@ -74,6 +74,8 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod press_beyond;
+pub use press_beyond::press_beyond;
 mod second_press;
 pub use second_press::closes_whole;
 #[cfg(any(test, feature = "test-support"))]
@@ -153,7 +155,23 @@ pub fn focused_key<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Effect {
         content: content.into(),
-        kind: Kind::FocusedKey,
+        kind: Kind::FocusedKey(None),
+        tip: None,
+        on_focused_key: Some(Box::new(on_key)),
+    }
+    .into()
+}
+
+/// As [`focused_key`], but only while `control` itself has the keyboard: for a
+/// row whose own key does something else than those of the controls in it.
+pub fn control_key<'a, Message: 'a>(
+    control: Id,
+    content: impl Into<Element<'a, Message>>,
+    on_key: impl Fn(&cosmic::iced::keyboard::Event) -> Option<Message> + 'a,
+) -> Element<'a, Message> {
+    Effect {
+        content: content.into(),
+        kind: Kind::FocusedKey(Some(control)),
         tip: None,
         on_focused_key: Some(Box::new(on_key)),
     }
@@ -351,6 +369,23 @@ enum Focus {
 
 #[derive(Default)]
 struct ChildFocus(bool);
+
+/// Whether the control with this ID has the keyboard.
+struct ControlFocus<'a>(&'a Id, bool);
+
+impl Operation for ControlFocus<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn operation::Focusable,
+    ) {
+        self.1 |= state.is_focused() && id == Some(self.0);
+    }
+}
 
 /// Where the focused control beneath is, if Tab stops on it.
 #[derive(Default)]
@@ -613,8 +648,8 @@ pub fn keyboard_list_entry<'a, Message: 'a>(
     .into()
 }
 
-struct ListRowMarker {
-    entry: bool,
+pub(crate) struct ListRowMarker {
+    pub(crate) entry: bool,
 }
 
 #[derive(Default)]
@@ -646,6 +681,10 @@ impl Operation for ListFocus {
         self.views.scrollable(bounds);
     }
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            lookup.list_step = true;
+            return;
+        }
         if let Some(marker) = state.downcast_ref::<ListRowMarker>() {
             self.active_entry = marker.entry;
             self.active = Some(self.rows.len());
@@ -711,6 +750,10 @@ impl Operation for MoveListFocus {
         operate(self);
     }
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            lookup.list_step = true;
+            return;
+        }
         if state.is::<ListRowMarker>() {
             self.active = Some(self.index);
             self.index += 1;
@@ -3587,7 +3630,8 @@ pub const OVERFLOW_FADE: f32 = 24.0;
 enum Kind {
     A11yTarget,
     KeyboardList(bool),
-    FocusedKey,
+    /// For one control inside, or any of them.
+    FocusedKey(Option<Id>),
     ListRow,
     ListEntry,
     TabHistory(Option<[Option<crate::settings::ShortcutBinding>; 2]>),
@@ -4484,7 +4528,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
         match self.kind {
             Kind::A11yTarget => tree::Tag::of::<A11yTargetTag>(),
             Kind::KeyboardList(_) => tree::Tag::of::<KeyboardListTag>(),
-            Kind::FocusedKey => tree::Tag::of::<FocusedKeyTag>(),
+            Kind::FocusedKey(_) => tree::Tag::of::<FocusedKeyTag>(),
             Kind::UnclaimedKey(_) => tree::Tag::of::<UnclaimedKeyTag>(),
             Kind::KeyOutOfView { .. } => tree::Tag::of::<KeyOutOfViewTag>(),
             Kind::ListRow | Kind::ListEntry => tree::Tag::of::<ListRowTag>(),
@@ -4742,7 +4786,7 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             shell.capture_event();
             return;
         }
-        if matches!(self.kind, Kind::FocusedKey)
+        if let Kind::FocusedKey(control) = &self.kind
             && let Some(on_key) = &self.on_focused_key
             && let Event::Keyboard(event) = event
         {
@@ -4753,17 +4797,23 @@ impl<'a, Message: 'a> Widget<Message, Theme, Renderer> for Effect<'a, Message> {
             // where finding focus walks the content, and a list can wrap
             // every row this way while the reader types elsewhere.
             if let Some(message) = on_key(event) {
-                let mut focus = ChildFocus::default();
+                let mut any = ChildFocus::default();
+                let mut one = control.as_ref().map(|control| ControlFocus(control, false));
+                let focus: &mut dyn Operation = match &mut one {
+                    Some(one) => one,
+                    None => &mut any,
+                };
                 self.content.as_widget_mut().operate(
                     &mut tree.children[0],
                     layout,
                     renderer,
-                    &mut focus,
+                    focus,
                 );
-                let menu = focus.0
+                let focused = one.map_or(any.0, |one| one.1);
+                let menu = focused
                     && crate::ui_controls::is_escape(event)
                     && any_raised(&mut self.content, &mut tree.children[0], layout, renderer);
-                if focus.0 && !menu {
+                if focused && !menu {
                     shell.publish(message);
                     shell.capture_event();
                     return;

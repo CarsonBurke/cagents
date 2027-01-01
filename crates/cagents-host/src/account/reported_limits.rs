@@ -235,7 +235,10 @@ impl ReportedLimits {
             self.remember(report);
         }
         self.0.retain(|report| report.stands(now));
-        crate::secure_file::replace_private_file(&path(directory), &serde_json::to_vec(&self)?)?;
+        crate::secure_file::replace_private_file_unsynced(
+            &path(directory),
+            &serde_json::to_vec(&self)?,
+        )?;
         Ok(())
     }
 

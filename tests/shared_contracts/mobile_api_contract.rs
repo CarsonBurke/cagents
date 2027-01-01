@@ -117,6 +117,7 @@ fn state() -> ConversationState {
             text: "Also run clippy".into(),
             files: Vec::new(),
             with_agent: false,
+            timing: None,
         }],
         plan: vec![PlanStep {
             text: "Reproduce".into(),
@@ -135,6 +136,7 @@ fn state() -> ConversationState {
         permission_mode: None,
         fast_mode: None,
         finished: None,
+        last_active: None,
         background: None,
         standing: None,
     }
@@ -172,6 +174,21 @@ fn titled(verb: &str, label: &str, path: bool, tally: StepTally, count: u64) -> 
 /// One message of every shape, named.
 fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
     let session = || "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10".to_owned();
+    let queued = |message| {
+        event(Event::Conversation(Box::new(ConversationUpdate {
+            session: session(),
+            reset: false,
+            read_checkpoint: None,
+            state: ConversationState {
+                queued: vec![message],
+                ..state()
+            },
+            order: None,
+            items: Vec::new(),
+            appends: Vec::new(),
+            catalog: None,
+        })))
+    };
     let command = || "57a1eeb8-7745-47d6-ab1a-9adc040f10bb".to_owned();
     let subject = || CommandSubject {
         host: "github.com".into(),
@@ -1171,24 +1188,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "event conversation with agent",
-            event(Event::Conversation(Box::new(ConversationUpdate {
-                session: session(),
-                reset: false,
-                read_checkpoint: None,
-                state: ConversationState {
-                    queued: vec![QueuedMessage {
-                        id: "q2".into(),
-                        text: "Only the unit tests".into(),
-                        files: Vec::new(),
-                        with_agent: true,
-                    }],
-                    ..state()
-                },
-                order: None,
-                items: Vec::new(),
-                appends: Vec::new(),
-                catalog: None,
-            }))),
+            queued(QueuedMessage {
+                id: "q2".into(),
+                text: "Only the unit tests".into(),
+                files: Vec::new(),
+                with_agent: true,
+                timing: None,
+            }),
+        ),
+        (
+            "event conversation next step",
+            queued(QueuedMessage {
+                id: "q3".into(),
+                text: "Start with checkout.".into(),
+                files: Vec::new(),
+                with_agent: false,
+                timing: Some(QueueTiming::NextStep),
+            }),
         ),
         (
             "event conversation",
@@ -3902,6 +3918,28 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             event(Event::Closing {
                 message: "The computer's cagents daemon is stopping.".into(),
             }),
+        ),
+        (
+            "event conversation last active",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Idle,
+                    busy: false,
+                    error: None,
+                    requests: Vec::new(),
+                    queued: Vec::new(),
+                    finished: None,
+                    last_active: Some(1_700_000_000_000),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
         ),
     ])
 }

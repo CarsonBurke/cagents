@@ -2398,6 +2398,7 @@ async fn deleting_a_worktree_gives_up_a_chat_that_has_yet_to_start_in_it() {
     app.project_ui.deletions.insert(
         linked.id,
         Deletion {
+            row_report: None,
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -2442,6 +2443,7 @@ fn worktree_deletion_transport_failure_stays_visible_and_retryable() {
     app.project_ui.deletions.insert(
         linked.id,
         Deletion {
+            row_report: None,
             target: target.clone(),
             started_at: Instant::now(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -2478,6 +2480,7 @@ fn a_worktree_delete_waiting_on_sessions_releases_only_its_original_attempt() {
         app.project_ui.deletions.insert(
             linked.id,
             Deletion {
+                row_report: None,
                 started_at,
                 target: target.clone(),
                 consent: Answer::clean().consent(false).unwrap(),
@@ -2529,6 +2532,7 @@ fn a_held_worktree_delete_refused_for_a_changed_workspace_asks_again() {
     app.project_ui.deletions.insert(
         linked.id,
         Deletion {
+            row_report: None,
             started_at: Instant::now(),
             target: target.clone(),
             consent: Answer::clean().consent(false).unwrap(),
@@ -4191,6 +4195,7 @@ fn stalled_worktree_deletion_becomes_retryable() {
     app.project_ui.deletions.insert(
         linked.id,
         Deletion {
+            row_report: None,
             target: target.clone(),
             started_at: Instant::now() - Duration::from_secs(46),
             consent: Answer::clean().consent(false).unwrap(),
@@ -4651,16 +4656,20 @@ fn a_failed_deletion_is_told_by_its_row_where_that_shows() {
 
     let target = app.project_target(project, Some(linked.id)).unwrap();
     let id = linked.id;
-    app.project_ui
-        .fail_deleting(project, id, linked.path.clone());
+    app.register_worktree_deletion(
+        &target,
+        Answer::clean().consent(false).unwrap(),
+        Cause::Chosen,
+    )
+    .unwrap();
     // A screen reader hears the sentence whether or not a notice shows it.
     let told = |app: &mut Cagents, view: f32, focused: bool, reason: &str| {
         list::scrolled(&app.candidates_ui, 0.0, view);
         app.refresh_ui.focused = focused;
         app.status = None;
-        app.say_deletion_stopped(&target, &Failure::retry(reason));
+        app.worktree_deletion_failed(&target, Failure::retry(reason));
         let notice = deletion_notice(&target, &Failure::retry(reason)).message;
-        let said = app.project_ui.failure_said();
+        let said = spoken_failures(app).into_iter().next();
         assert_eq!(said, app.status.is_none().then_some(notice));
         app.status.is_some()
     };
@@ -4674,10 +4683,198 @@ fn a_failed_deletion_is_told_by_its_row_where_that_shows() {
     // Trying again takes the words back, so the same failure is heard again.
     let deletion = app.project_ui.deletions.get_mut(&id).unwrap();
     let failure = deletion.failure.take();
-    assert_eq!(app.project_ui.failure_said(), None);
+    assert!(spoken_failures(&app).is_empty());
     app.project_ui.deletions.get_mut(&id).unwrap().failure = failure;
     app.dismiss_failed_worktree_deletion(id);
-    assert_eq!(app.project_ui.failure_said(), None);
+    assert!(spoken_failures(&app).is_empty());
+}
+
+fn spoken_failures(app: &Cagents) -> Vec<String> {
+    use iced_accessibility::accesskit::{Live, Role};
+    crate::app::tests::accessible_nodes(
+        &mut app.project_ui.deletion_announcements(),
+        &crate::app::tests::headless_renderer(),
+        iced::Size::new(500.0, 200.0),
+    )
+    .iter()
+    .map(|node| node.node())
+    .filter(|node| node.role() == Role::Status && node.live() == Some(Live::Polite))
+    .filter_map(|node| node.label().map(str::to_owned))
+    .collect()
+}
+
+/// Keep both operations in view, as when two refusals reach the window
+/// between frames. Each row has a separate polite live region.
+fn showing_deletions(app: &mut Cagents, items: &[SidebarWorktree]) {
+    use crate::candidates_ui::test_support as list;
+    drop(app.open_candidates(None));
+    app.workspace.resize_viewport(1_200.0);
+    app.refresh_ui.focused = true;
+    assert!(app.work_pane_visible());
+    let rows = items
+        .iter()
+        .enumerate()
+        .map(|(n, worktree)| {
+            let mut row = list::branch("atlas", worktree.label(), worktree.label(), n as u64 + 1);
+            row.worktree.as_mut().unwrap().path = worktree.path.clone();
+            row
+        })
+        .collect();
+    app.candidates_ui = list::viewing(list::board(&["atlas"], rows), Vec::new());
+    list::scrolled(&app.candidates_ui, 0.0, 700.0);
+}
+
+#[test]
+fn retries_refused_at_once_clear_the_old_notice_and_announce_both_rows() {
+    let (mut app, _directory, project, worktrees) = two_worktrees();
+    let ids = worktrees.each_ref().map(|tree| tree.id);
+    for id in ids {
+        let target = app.project_target(project, Some(id)).unwrap();
+        app.register_worktree_deletion(
+            &target,
+            Answer::clean().consent(false).unwrap(),
+            Cause::Chosen,
+        )
+        .unwrap();
+        app.worktree_deletion_failed(&target, Failure::retry("Git is busy."));
+        app.notices.record(app.status.take().unwrap());
+    }
+    showing_deletions(&mut app, &worktrees);
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    for id in ids {
+        drop(app.handle_project_action(Action::RetryDelete(id)));
+    }
+    let spoken = |app: &Cagents| {
+        let words = spoken_failures(app);
+        assert_eq!(words.len(), 2, "{words:?}");
+        ids.map(|id| {
+            let label = &app.project_ui.deletions[&id].target.label;
+            words
+                .iter()
+                .find(|text| text.contains(label))
+                .unwrap()
+                .clone()
+        })
+    };
+    let first = spoken(&app);
+    for (id, words) in ids.into_iter().zip(&first) {
+        assert!(
+            words.contains(&app.project_ui.deletions[&id].target.label),
+            "{words}"
+        );
+        assert!(
+            !app.notices
+                .recent()
+                .any(|entry| entry.notice.key == Some(NoticeKey::WorktreeDelete(id)))
+        );
+    }
+    assert_ne!(first[0], first[1]);
+    drop(app.handle_project_action(Action::RetryDelete(ids[0])));
+    let second = spoken(&app);
+    assert_ne!(first[0], second[0]);
+    assert!(second[0].ends_with(&first[0]));
+    assert_eq!(first[1], second[1]);
+}
+
+#[test]
+fn a_batch_quotes_the_first_reason_the_person_cannot_see() {
+    use candidates_selection_ui::Action as Group;
+    for visible in 1..=2 {
+        let (mut app, _directory, _, worktrees) = two_worktrees();
+        drop(app.ask_candidates_deletion(clearable(&worktrees)));
+        for tree in &worktrees {
+            app.project_ui.answer_deletion_check(tree.id, pushed());
+        }
+        drop(app.update_candidates_selection(Group::Confirm));
+        showing_deletions(&mut app, &worktrees[..visible]);
+        for tree in &worktrees {
+            let target = app.project_ui.deletions[&tree.id].target.clone();
+            drop(app.handle_project_action(Action::Deleted {
+                capture: Box::new(app.capture_worktree_removal(&target)),
+                target,
+                result: Err(Failure::retry(format!("{} is busy.", tree.label()))),
+            }));
+        }
+        let message = &app.status.as_ref().unwrap().message;
+        if visible == 2 {
+            assert_eq!(message, "Kept 2 worktrees. Their rows say why.");
+        } else {
+            assert!(message.contains("second is busy"), "{message}");
+            assert!(!message.contains("first is busy"), "{message}");
+        }
+    }
+}
+
+/// An immediate refusal supersedes an older reason while the second
+/// deletion is still running. Saved work has a notice of its own.
+#[test]
+fn a_retry_before_the_end_of_a_batch_retires_the_old_reason() {
+    use candidates_selection_ui::Action as Group;
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    drop(app.ask_candidates_deletion(clearable(&worktrees)));
+    for tree in &worktrees {
+        app.project_ui.answer_deletion_check(tree.id, pushed());
+    }
+    drop(app.update_candidates_selection(Group::Confirm));
+    let [first, second] = worktrees
+        .each_ref()
+        .map(|tree| app.project_ui.deletions[&tree.id].target.clone());
+    app.worktree_deletion_failed(&first, Failure::retry("Old refusal."));
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+    drop(app.handle_project_action(Action::RetryDelete(worktrees[0].id)));
+    let saved = "The unsaved work is saved in refs/cagents/snapshots/1-ab.";
+    app.worktree_deletion_failed(&second, Failure::reconfirm(saved));
+    drop(app.settle_worktree_batch());
+    let report = app.status.as_ref().unwrap();
+    assert!(
+        report.message.contains(saved),
+        "saved-work notice must stay visible on top: {}",
+        report.message
+    );
+    assert!(report.details.is_none());
+    let notices: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect();
+    assert!(!notices.iter().any(|words| words.contains(saved)));
+    assert!(!notices.iter().any(|words| words.contains("Old refusal")));
+    assert!(
+        notices
+            .iter()
+            .any(|words| words.contains("Could not delete first"))
+    );
+}
+
+/// Immediate sidebar retries (when Candidates isn't showing the row) vary the
+/// status message so screen readers re-announce repeat refusals.
+#[test]
+fn immediate_sidebar_retries_vary_the_status_notice_each_time() {
+    let (mut app, _directory, _, worktrees) = two_worktrees();
+    let project = app.sidebar_model.projects[0].id;
+    let first = worktrees[0].id;
+    drop(app.handle_project_action(Action::Command {
+        project_id: project,
+        worktree_id: Some(first),
+        command: ProjectCommand::Delete,
+    }));
+    app.project_ui.answer_deletion_check(first, Answer::clean());
+    drop(app.handle_project_action(Action::ConfirmDelete));
+    let target = app.project_ui.deletions[&first].target.clone();
+    app.worktree_deletion_failed(&target, Failure::retry("Old refusal."));
+    app.sidebar_model.projects[0].unreachable = Some("No folder found at /repo".into());
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let first_msg = app.status.as_ref().unwrap().message.clone();
+    assert!(!first_msg.starts_with("Tried again. "), "{first_msg}");
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let second_msg = app.status.as_ref().unwrap().message.clone();
+    assert_eq!(second_msg, format!("Tried again. {first_msg}"));
+
+    drop(app.handle_project_action(Action::RetryDelete(first)));
+    let third_msg = app.status.as_ref().unwrap().message.clone();
+    assert_eq!(third_msg, first_msg);
 }
 
 /// A failed deletion the user decides to live with is put away from its
@@ -6854,7 +7051,7 @@ fn worktrees_deleted_together_are_reported_once() {
     assert!(app.project_ui.deletions[&ids[0]].failure.is_some());
 }
 
-/// The report quotes one reason, and says where the others are.
+/// The report keeps every offscreen reason, including those on hidden rows.
 #[test]
 fn a_report_on_several_kept_worktrees_says_where_the_other_reasons_are() {
     use candidates_selection_ui::Action as Group;
@@ -6877,9 +7074,9 @@ fn a_report_on_several_kept_worktrees_says_where_the_other_reasons_are() {
         said.starts_with("Kept 2 worktrees. first: Git is busy"),
         "{said}"
     );
-    assert!(
-        said.ends_with(". The other one's row says why it stayed."),
-        "{said}"
+    assert_eq!(
+        app.status.as_ref().unwrap().details.as_deref(),
+        Some("second: Git is busy")
     );
     assert!(
         ids.iter()

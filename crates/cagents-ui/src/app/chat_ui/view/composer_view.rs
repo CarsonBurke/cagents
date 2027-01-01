@@ -70,10 +70,14 @@ impl Runtime {
                     )),
                 );
             }
-            HistoryNotice::NotKept => {
+            HistoryNotice::NotKept { gone } => {
+                let says = if gone {
+                    chat::failure::HISTORY_NOT_SAVED
+                } else {
+                    "These messages can’t be shown right now."
+                };
                 return widget::container(
-                    design::transcript("These messages can’t be shown right now.")
-                        .class(cosmic::theme::Text::Custom(design::muted_text)),
+                    design::transcript(says).class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
                 .center_x(Length::Fill)
                 .into();
@@ -1308,7 +1312,12 @@ impl Runtime {
 
     /// Whether the turn under way can change files, whatever the next one may.
     fn turn_may_edit(&self) -> bool {
-        let mode = self.snapshot.permission_mode.as_deref();
+        // A grant to a subagent can hide the parent's own mode.
+        let mode = self
+            .snapshot
+            .permission_mode
+            .as_deref()
+            .or_else(|| self.snapshot.granted_access.as_ref()?.turn_mode.as_deref());
         self.snapshot.busy
             && mode.is_some_and(|mode| !chat::permission_mode::codex_reads_only(mode))
     }
@@ -1380,7 +1389,7 @@ impl Runtime {
             }
             let (words, tone) = gauge?.shorter_warning.as_ref()?;
             let text =
-                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.alert_class());
+                crate::ui_controls::FadeText::caption(words.as_str()).class(tone.text_class());
             Some(if fit == FooterFit::Wide {
                 text.into()
             } else {
@@ -1593,7 +1602,7 @@ impl Runtime {
                             match shorter.take_if(|_| outlook.shorter) {
                                 Some(limit) => widget::row::with_children(vec![
                                     design::caption(limit.figure())
-                                        .class(limit.tone.alert_class())
+                                        .class(limit.tone.text_class())
                                         .into(),
                                     time.into(),
                                 ])
@@ -1616,7 +1625,7 @@ impl Runtime {
                     if let Some(shorter) = shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
-                                .class(shorter.tone.alert_class())
+                                .class(shorter.tone.text_class())
                                 .into(),
                         );
                     }

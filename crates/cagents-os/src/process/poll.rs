@@ -91,16 +91,21 @@ impl Drop for PolledChild {
     }
 }
 
-struct PipeCapture<R> {
+struct PipeCapture<'a, R> {
     pipe: Option<R>,
     captured: PipeRead,
     /// Takes the output instead of `captured`, and never exceeds its limit.
     ends: Option<output::Ends>,
+    /// Optional streaming callback; when present, chunks are passed directly
+    /// without buffering into `captured.output`.
+    on_chunk: Option<&'a mut dyn FnMut(&[u8]) -> StreamControl>,
+    streamed_bytes: usize,
+    stopped_early: bool,
     error: Option<String>,
     limit: usize,
 }
 
-impl<R: Read + AsFd> PipeCapture<R> {
+impl<'a, R: Read + AsFd> PipeCapture<'a, R> {
     fn new(pipe: R, limit: usize, keeps_ends: bool) -> Self {
         Self {
             pipe: Some(pipe),
@@ -109,6 +114,29 @@ impl<R: Read + AsFd> PipeCapture<R> {
                 limit_exceeded: false,
             },
             ends: keeps_ends.then(|| output::Ends::new(limit)),
+            on_chunk: None,
+            streamed_bytes: 0,
+            stopped_early: false,
+            error: None,
+            limit,
+        }
+    }
+
+    fn streaming(
+        pipe: R,
+        limit: usize,
+        on_chunk: &'a mut dyn FnMut(&[u8]) -> StreamControl,
+    ) -> Self {
+        Self {
+            pipe: Some(pipe),
+            captured: PipeRead {
+                output: Vec::new(),
+                limit_exceeded: false,
+            },
+            ends: None,
+            on_chunk: Some(on_chunk),
+            streamed_bytes: 0,
+            stopped_early: false,
             error: None,
             limit,
         }
@@ -144,6 +172,21 @@ impl<R: Read + AsFd> PipeCapture<R> {
                 }
                 Ok(read) => {
                     drained += read;
+                    if let Some(on_chunk) = self.on_chunk.as_deref_mut() {
+                        let next = self.streamed_bytes.saturating_add(read);
+                        if next > self.limit {
+                            self.captured.limit_exceeded = true;
+                            self.pipe.take();
+                            break;
+                        }
+                        self.streamed_bytes = next;
+                        if on_chunk(&buffer[..read]) == StreamControl::Stop {
+                            self.stopped_early = true;
+                            self.pipe.take();
+                            break;
+                        }
+                        continue;
+                    }
                     if let Some(ends) = &mut self.ends {
                         ends.push(&buffer[..read]);
                         continue;
@@ -255,6 +298,24 @@ pub(super) fn execute(
     cancellation: &CancellationToken,
     output_peer: Option<&OutputHangup>,
 ) -> Result<ProcessOutput, ProcessFailure> {
+    execute_inner(spec, cancellation, output_peer, None).map(|streamed| streamed.output)
+}
+
+pub(super) fn execute_streaming(
+    spec: &CommandSpec,
+    cancellation: &CancellationToken,
+    output_peer: Option<&OutputHangup>,
+    on_stdout: &mut dyn FnMut(&[u8]) -> StreamControl,
+) -> Result<StreamedProcessOutput, ProcessFailure> {
+    execute_inner(spec, cancellation, output_peer, Some(on_stdout))
+}
+
+fn execute_inner(
+    spec: &CommandSpec,
+    cancellation: &CancellationToken,
+    output_peer: Option<&OutputHangup>,
+    on_stdout: Option<&mut dyn FnMut(&[u8]) -> StreamControl>,
+) -> Result<StreamedProcessOutput, ProcessFailure> {
     let mut child = spawn_unless_busy(spec, cancellation).map_err(|error| {
         process_failure(spec, ProcessFailureKind::Spawn, &error.to_string(), false)
     })?;
@@ -312,7 +373,10 @@ pub(super) fn execute(
     let mut child = PolledChild::new(child, identity);
     let _registration =
         cancellation.register_notifier(CancellationNotifier::Descriptor(Arc::clone(&wake.notify)));
-    let mut stdout = PipeCapture::new(stdout, spec.stdout_limit, spec.keeps_output_ends);
+    let mut stdout = match on_stdout {
+        Some(on_chunk) => PipeCapture::streaming(stdout, spec.stdout_limit, on_chunk),
+        None => PipeCapture::new(stdout, spec.stdout_limit, spec.keeps_output_ends),
+    };
     let mut stderr = PipeCapture::new(stderr, spec.stderr_limit, spec.keeps_output_ends);
     let input = spec.stdin.as_deref().unwrap_or_default();
     let mut checkout_input = spec.checkout_input.as_ref();
@@ -341,7 +405,7 @@ pub(super) fn execute(
                 Some(ProcessFailureKind::Cancelled)
             } else if stdout.captured.limit_exceeded || stderr.captured.limit_exceeded {
                 Some(ProcessFailureKind::OutputLimit)
-            } else if deadline.is_some_and(|deadline| now >= deadline) {
+            } else if !stdout.stopped_early && deadline.is_some_and(|deadline| now >= deadline) {
                 Some(ProcessFailureKind::TimedOut)
             } else {
                 None
@@ -363,10 +427,11 @@ pub(super) fn execute(
                 }
             }
         }
-        if terminal_kind.is_some() && !termination_started {
+        if (terminal_kind.is_some() || stdout.stopped_early) && !termination_started {
             termination_started = true;
-            // Stop feeding a cancelled command. Pipe reads still drain during
-            // termination, so a TERM handler cannot deadlock on its diagnostics.
+            // Stop feeding a cancelled or consumer-stopped command. Pipe reads
+            // still drain during termination, so a TERM handler cannot deadlock
+            // on its diagnostics.
             stdin.take();
             if child.signal(SIGTERM) {
                 term_deadline = Some(now + spec.termination_grace);
@@ -502,6 +567,7 @@ pub(super) fn execute(
         ];
         open.into_iter().flatten().for_each(discard_rest);
     }
+    let stopped_early = stdout.stopped_early;
     let stdout_read = stdout.finish();
     let stderr_read = stderr.finish();
     if let Some(kind) = terminal_kind {
@@ -532,6 +598,22 @@ pub(super) fn execute(
             stderr_read.output,
             message,
         ));
+    }
+    if stopped_early {
+        let output = match status {
+            Some(status) => ProcessOutput::from_parts(status, Vec::new(), stderr_read.output),
+            None => ProcessOutput {
+                exit_code: None,
+                signal: None,
+                success: false,
+                stdout: Vec::new(),
+                stderr: stderr_read.output,
+            },
+        };
+        return Ok(StreamedProcessOutput {
+            output,
+            stopped_early: true,
+        });
     }
     let status = status.ok_or_else(|| {
         process_failure(
@@ -566,11 +648,10 @@ pub(super) fn execute(
             message,
         ));
     }
-    Ok(ProcessOutput::from_parts(
-        status,
-        stdout_read.output,
-        stderr_read.output,
-    ))
+    Ok(StreamedProcessOutput {
+        output: ProcessOutput::from_parts(status, stdout_read.output, stderr_read.output),
+        stopped_early: false,
+    })
 }
 
 fn started_failure(
@@ -1099,5 +1180,27 @@ mod tests {
         assert_eq!(failure.stderr.len(), FAILURE_EXCERPT_LIMIT);
         assert!(failure.stdout.iter().all(|byte| *byte == 0));
         assert!(failure.stderr.iter().all(|byte| *byte == 0));
+    }
+
+    #[test]
+    fn streaming_stdout_stops_unbounded_producer_cleanly_without_buffering() {
+        let command = CommandSpec::new("/bin/sh")
+            .args(["-c", "exec cat /dev/zero"])
+            .output_limits(64 * 1024 * 1024, DEFAULT_STDERR_LIMIT)
+            .timeout(Duration::from_secs(5));
+        let mut seen = 0usize;
+        let streamed = SystemProcessExecutor
+            .execute_streaming_stdout(&command, &CancellationToken::new(), &mut |chunk| {
+                seen += chunk.len();
+                if seen >= 64 * 1024 {
+                    StreamControl::Stop
+                } else {
+                    StreamControl::Continue
+                }
+            })
+            .unwrap();
+        assert!(streamed.stopped_early);
+        assert!(streamed.output.stdout.is_empty());
+        assert!((64 * 1024..512 * 1024).contains(&seen), "seen={seen}");
     }
 }

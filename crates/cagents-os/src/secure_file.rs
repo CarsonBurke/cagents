@@ -295,6 +295,22 @@ pub fn prepare_private_sqlite_file(path: &Path) -> io::Result<()> {
 /// the file be written under one fixed name first, so what a process killed
 /// here leaves behind is replaced by the next write.
 pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    replace_private_file_inner(path, bytes, true)
+}
+
+/// Replaces `path` atomically with `bytes` (`0o600`, replacing any symlink
+/// rather than following it) without `sync_all()` on the file or its parent
+/// directory.
+///
+/// Use only for reconstructible caches whose loss on a power cut merely forces
+/// a fresh read or fetch, never for user-authored state, credentials, or
+/// billing records. As with [`replace_private_file`], the caller holds the
+/// lock serializing writers to `path`.
+pub fn replace_private_file_unsynced(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    replace_private_file_inner(path, bytes, false)
+}
+
+fn replace_private_file_inner(path: &Path, bytes: &[u8], sync: bool) -> io::Result<File> {
     let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
         return Err(storage_error(path, "expected a file name"));
     };
@@ -313,19 +329,21 @@ pub fn replace_private_file(path: &Path, bytes: &[u8]) -> io::Result<File> {
         .mode(PRIVATE_FILE_MODE)
         .open(&unfinished)?;
     file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) })
         .and_then(|()| fs::rename(&unfinished, path))
         .inspect_err(|_| {
             let _ = remove();
         })?;
-    let directory = if directory.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        directory
-    };
-    // The file is in place, so failing here would only claim that it isn't.
-    if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
-        tracing::warn!(path = %path.display(), %error, "a replaced file may not survive a power cut");
+    if sync {
+        let directory = if directory.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            directory
+        };
+        // The file is in place, so failing here would only claim that it isn't.
+        if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {
+            tracing::warn!(path = %path.display(), %error, "a replaced file may not survive a power cut");
+        }
     }
     Ok(file)
 }
@@ -425,6 +443,54 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"whole");
         assert_eq!(fs::read(&elsewhere).unwrap(), b"not ours to write");
         assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn replacing_a_private_file_unsynced_keeps_permissions_and_replaces_symlinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cache.json");
+        let elsewhere = directory.path().join("elsewhere");
+        fs::write(&elsewhere, "not ours to write").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        fs::write(directory.path().join(".cache.json.cagents-new"), "{\"cut").unwrap();
+
+        replace_private_file_unsynced(&path, b"cached").unwrap();
+
+        let metadata = fs::symlink_metadata(&path).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.mode() & 0o777, PRIVATE_FILE_MODE);
+        assert_eq!(fs::read(&path).unwrap(), b"cached");
+        assert_eq!(fs::read(&elsewhere).unwrap(), b"not ours to write");
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
+    }
+
+    #[test]
+    #[ignore = "measurement benchmark for #12118 reconstructible cache fsync removal"]
+    fn measure_replace_private_file_synced_vs_unsynced() {
+        let directory = tempfile::Builder::new()
+            .prefix("cagents-measure-replace-")
+            .tempdir_in("/var/tmp")
+            .unwrap();
+        let synced_path = directory.path().join("synced.json");
+        let unsynced_path = directory.path().join("unsynced.json");
+        let payload = vec![b'x'; 8 * 1024];
+
+        let synced_start = std::time::Instant::now();
+        for _ in 0..40 {
+            replace_private_file(&synced_path, &payload).unwrap();
+        }
+        let synced_ms = synced_start.elapsed().as_secs_f64() * 1000.0;
+
+        let unsynced_start = std::time::Instant::now();
+        for _ in 0..40 {
+            replace_private_file_unsynced(&unsynced_path, &payload).unwrap();
+        }
+        let unsynced_ms = unsynced_start.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "replace_private_file x40 (8 KiB on /var/tmp): synced={synced_ms:.1}ms (80 fsyncs) | unsynced={unsynced_ms:.1}ms (0 fsyncs, {:.1}x)",
+            synced_ms / unsynced_ms
+        );
     }
 
     #[test]

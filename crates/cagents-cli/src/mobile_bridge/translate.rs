@@ -348,6 +348,23 @@ pub fn resumable(snapshot: &chat::Snapshot) -> bool {
         && snapshot.read_only_reason.is_none()
 }
 
+/// A stop can withdraw a steer before the running turn has ended. The
+/// provider tells us whether the messages then wait for the reader.
+fn queue_timing(snapshot: &chat::Snapshot, delivery: chat::QueueDelivery) -> api::QueueTiming {
+    use api::QueueTiming;
+    use chat::QueueDelivery;
+    match delivery {
+        QueueDelivery::WithAgent => QueueTiming::NextStep,
+        _ if snapshot.capabilities.queue_holds && (snapshot.stopping() || !snapshot.busy) => {
+            QueueTiming::Held
+        }
+        _ if snapshot.stopping() => QueueTiming::NextTurn,
+        QueueDelivery::NextStep if snapshot.compacting => QueueTiming::AfterCompaction,
+        QueueDelivery::NextStep => QueueTiming::NextStep,
+        QueueDelivery::NextTurn => QueueTiming::NextTurn,
+    }
+}
+
 pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
     let resumable = resumable(snapshot);
     // Nothing goes on in it, whatever its provider last reported.
@@ -388,6 +405,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
                     .map(chat::Attachment::label)
                     .collect(),
                 with_agent: message.delivery == chat::QueueDelivery::WithAgent,
+                timing: Some(queue_timing(snapshot, message.delivery)),
             })
             .collect(),
         plan: plan(snapshot),
@@ -414,6 +432,7 @@ pub fn conversation_state(snapshot: &chat::Snapshot) -> api::ConversationState {
             .fast_mode
             .then(|| fast_mode(snapshot.fast_mode.as_ref())),
         finished: finished(snapshot, TurnOutcome::of(snapshot)),
+        last_active: last_active(snapshot),
     }
 }
 
@@ -628,6 +647,34 @@ fn say_refused(item: &mut api::Item, login: ClaudeLogin) -> bool {
     changed
 }
 
+/// A reopened chat can have a time to show without a finish we saw.
+/// The bridge also presents a quietly parked agent or read-only saved
+/// history as at rest even when its process has exited.
+fn last_active(snapshot: &chat::Snapshot) -> Option<u64> {
+    if snapshot.finished_at.is_some()
+        || snapshot.compacting
+        || snapshot.history_loading
+        || snapshot.has_later
+        || !snapshot.queued_messages.is_empty()
+        || snapshot.send_now.is_some()
+        || turn_outcome::reports_error(snapshot)
+    {
+        return None;
+    }
+    let parked = snapshot.exited && snapshot.provider_parked && snapshot.read_only_reason.is_none();
+    let at_rest = if parked || snapshot.read_only_reason.is_some() {
+        !snapshot.busy
+            && !snapshot.waiting
+            && snapshot.requests.is_empty()
+            && !snapshot.is_working()
+    } else {
+        snapshot.ready && snapshot.has_finished()
+    };
+    at_rest
+        .then(|| turn_outcome::last_active(&snapshot.items))
+        .flatten()
+}
+
 /// How a settled conversation's last turn ended, `outcome` as kept since
 /// it did, said as the desktop's closing stamp says it. Nothing while the
 /// conversation is still at work or the turn's end is unknown.
@@ -693,12 +740,14 @@ fn mode_until_turn_ends(
 ) -> Option<(&str, Cow<'static, str>)> {
     let next = snapshot.next_permission_mode.as_deref()?;
     let now = snapshot.permission_mode.as_deref();
-    let runs = snapshot.busy || now.is_none() && snapshot.a_subagent_runs();
+    let runs = snapshot.busy || snapshot.waiting_on_subagent_access();
     if !runs || now == Some(next) {
         return None;
     }
-    let keeps = chat::permission_mode::turn_keeps(provider, now, next)?;
+    let keeps =
+        chat::permission_mode::turn_keeps(provider, now, next, snapshot.granted_access.as_ref())?;
     Some(match now {
+        Some(now) if snapshot.granted_access.is_some() => (now, keeps.into()),
         Some(now) => (now, chat::permission_mode::UNTIL_TURN_ENDS.into()),
         None => (next, keeps.into()),
     })
@@ -1511,6 +1560,7 @@ impl Mirror {
         }
         if let Some((message, failed)) = &self.resume_failure {
             state.error = Some(message.clone());
+            state.last_active = None;
             if *failed {
                 state.standing = Some(api::Standing::Failed);
             }

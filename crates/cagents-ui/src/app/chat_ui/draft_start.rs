@@ -3278,11 +3278,22 @@ impl Cagents {
             let revision = runtime.revision;
             return self.wake_parked_chat(target, IdleResumeAction::Submit { revision, mode });
         }
-        let returning = self.bring_back_for_message(target);
-        if let Some(runtime) = self.chat_runtime_mut(target) {
-            runtime.clear_stop_on_return();
-            runtime.queue_written(true);
-        }
+        let queue = |app: &mut Self| {
+            if let Some(runtime) = app.chat_runtime_mut(target) {
+                runtime.clear_stop_on_return();
+                runtime.queue_written(true);
+            }
+        };
+        // The window's own reconnect may start the agent only where a message
+        // already waits for it. Reconnect reads what the composer still has.
+        let returning = if self.chat_reconnects_quietly(target.card) {
+            queue(self);
+            self.bring_back_for_message(target)
+        } else {
+            let returning = self.bring_back_for_message(target);
+            queue(self);
+            returning
+        };
         self.persist();
         self.message_goes_or_returns(target);
         Task::batch([
@@ -4282,6 +4293,10 @@ impl Cagents {
         if let Some(sent) = self.send_quick_chat(&action) {
             return sent;
         }
+        self.note_box_used(&action);
+        if let Some(sent) = self.send_page_box(&action) {
+            return sent;
+        }
         if let Some(target) = action
             .mutation_target()
             .or_else(|| action.submission_target())
@@ -4299,6 +4314,10 @@ impl Cagents {
         // Its account may be pinned now, or what it says keep it there.
         if let Some(target) = changed {
             self.note_draft_stand_ins(Some(target.card));
+        }
+        if self.page_boxes.awaits_starts() {
+            let settled = self.settle_page_boxes();
+            return Task::batch([task, settled]);
         }
         task
     }

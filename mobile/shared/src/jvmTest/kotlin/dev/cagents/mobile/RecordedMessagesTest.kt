@@ -36,6 +36,7 @@ import dev.cagents.mobile.protocol.NoticeKind
 import dev.cagents.mobile.protocol.PlanStatus
 import dev.cagents.mobile.protocol.PullRequestOffer
 import dev.cagents.mobile.protocol.PullRequestState
+import dev.cagents.mobile.protocol.QueueTiming
 import dev.cagents.mobile.protocol.RequestKind
 import dev.cagents.mobile.protocol.ReviewState
 import dev.cagents.mobile.protocol.Role
@@ -395,9 +396,14 @@ class RecordedMessagesTest {
         assertEquals(PlanStatus.Active, state.plan.single().status)
         assertEquals("Also run clippy", state.queued.single().text)
         assertFalse(state.queued.single().withAgent)
+        assertNull(state.queued.single().timing)
         val withAgent = event<Event.Conversation>("event conversation with agent").update.state.queued.single()
         assertEquals("Only the unit tests", withAgent.text)
         assertTrue(withAgent.withAgent)
+        val steer = event<Event.Conversation>("event conversation next step").update.state.queued.single()
+        assertEquals("Start with checkout.", steer.text)
+        assertEquals(QueueTiming.NextStep, steer.timing)
+        assertFalse(steer.withAgent)
         assertEquals(ToolStatus.Running, state.subagents.single().status)
 
         val request = state.requests.single()
@@ -464,6 +470,11 @@ class RecordedMessagesTest {
         assertTrue(plain.items.all { it.step == null })
         assertTrue(assertIs<ItemBody.Changes>(plain.items.first { it.id == "c" }.body).files.single().preview.isEmpty())
         assertNull(plain.state.finished)
+        assertNull(plain.state.lastActive)
+
+        val reopened = event<Event.Conversation>("event conversation last active").update
+        assertNull(reopened.state.finished)
+        assertEquals(1700000000000L, reopened.state.lastActive)
     }
 
     @Test
@@ -1007,6 +1018,18 @@ class RecordedMessagesTest {
         assertEquals(listOf("Folder" to "/srv/app"), decision.details.map { it.label to it.value })
         assertEquals("decision-0", decision.primary?.id)
         assertTrue(decision.recommendsPrimary)
+    }
+
+    @Test
+    fun queueTimingDecodesKnownUnknownAndNullWireValues() {
+        val decode = { wire: String -> LenientJson.decodeFromString<dev.cagents.mobile.protocol.QueuedMessage>(wire).timing }
+        assertEquals(QueueTiming.NextStep, decode("""{"id":"q1","text":"hi","timing":"next_step"}"""))
+        assertEquals(QueueTiming.NextTurn, decode("""{"id":"q2","text":"hi","timing":"next_turn"}"""))
+        assertEquals(QueueTiming.AfterCompaction, decode("""{"id":"q3","text":"hi","timing":"after_compaction"}"""))
+        assertEquals(QueueTiming.Held, decode("""{"id":"q4","text":"hi","timing":"held"}"""))
+        assertEquals(QueueTiming.Unknown, decode("""{"id":"q5","text":"hi","timing":"after_review"}"""))
+        assertNull(decode("""{"id":"q6","text":"hi","timing":null}"""))
+        assertNull(decode("""{"id":"q7","text":"hi"}"""))
     }
 }
 
