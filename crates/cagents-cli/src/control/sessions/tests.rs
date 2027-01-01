@@ -1226,9 +1226,67 @@ fn remote_row(
             terminal: false,
             state: RowState::Working,
             owner,
+            rest: None,
         },
         yours,
     }
+}
+
+/// A chat on a linked device says its cache is cold as one here does. A
+/// device whose cagents tells nothing of it leaves the row as it was.
+#[test]
+fn a_linked_devices_chat_says_its_cache_is_cold() {
+    use cagents::agent_execution::directory::GUESSED_TTL_MS;
+    use cagents::device_trust::{
+        DeviceSessions, RelayState, RowContext, RowOwner, RowRest, RowState,
+    };
+
+    let mut resting = remote_row(
+        "3e81d0aa-0000-4000-8000-000000000001",
+        "Port the parser",
+        RowOwner::Person,
+    );
+    resting.row.state = RowState::Idle;
+    let older = resting.clone();
+    resting.row.rest = Some(RowRest {
+        active_at: Some(60_000),
+        context: Some(RowContext {
+            tokens: 131_000,
+            budget: None,
+        }),
+        cache: None,
+    });
+    let said = |row, now| {
+        let mut directory = Sessions {
+            caller: None,
+            scope: Scope::All,
+            sessions: Vec::new(),
+        };
+        let devices = vec![DeviceSessions {
+            device: "lab".into(),
+            state: RelayState::Connected,
+            rows: vec![row],
+            left_out: 0,
+        }];
+        let elsewhere = Elsewhere::join(Ok(devices), &mut directory);
+        let listing = Listing {
+            program: "cagents",
+            again: "cagents ls --all",
+            widened: false,
+            answerers_left_out: 0,
+            elsewhere: &elsewhere,
+            omitted_devices: &[],
+        };
+        sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, now)
+    };
+    let (warm, cold) = (60_000 + GUESSED_TTL_MS - 1, 60_000 + GUESSED_TTL_MS);
+    assert!(!said(resting.clone(), warm).contains("cache cold"));
+    let human = said(resting, cold);
+    assert!(human.contains("cache cold (131k tokens)"), "{human}");
+    assert!(human.contains("active "), "{human}");
+    let human = said(older, cold);
+    assert!(!human.contains("cache cold"), "{human}");
+    assert!(!human.contains("active "), "{human}");
 }
 
 /// `ls --all` names the computer each session runs on once any runs on a
@@ -3807,6 +3865,7 @@ fn attention_filter_surfaces_linked_computer_waiting_and_failed_chats() {
             owner: RowOwner::Person,
             agent: None,
             run: None,
+            rest: None,
         },
         yours: false,
     };

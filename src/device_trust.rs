@@ -26,7 +26,8 @@ use crate::agent_execution::Lineage;
 mod directory;
 pub use directory::{
     DeviceSessions, DirectoryRow, ElsewhereRow, MAX_DIRECTORY_BYTES, MAX_ROWS, RelayDirectory,
-    RelayNews, RelayWatch, RowOwner, RowState, Sessions, SessionsReply, plain_line,
+    RelayNews, RelayWatch, RowCache, RowCacheBasis, RowContext, RowOwner, RowRest, RowState,
+    Sessions, SessionsReply, SessionsReplyV2, SessionsV2, plain_line,
 };
 
 /// The bytes of a link key, a nonce and a proof.
