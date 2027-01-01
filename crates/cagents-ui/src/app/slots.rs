@@ -42,9 +42,9 @@ pub(super) struct State {
     /// Whether a slot's pane gave way to another that shows the same session,
     /// which the strip and the saved view have yet to show; see [`Cagents::replace_slot_pane`].
     replaced: bool,
-    /// How far the strip was scrolled when the window was saved, for the
-    /// first strip shown.
-    pub(super) saved_offset: Option<f32>,
+    /// Where the strip rested when the window was saved, for the first strip
+    /// shown.
+    pub(super) saved_place: Option<StripPlace>,
 }
 
 #[cfg(test)]
@@ -1025,8 +1025,8 @@ impl Cagents {
         change: DurableChange,
     ) -> Task<Message> {
         self.slots_ui.installed = true;
-        let offset = self.slots_ui.saved_offset.take();
-        let installed = self.install_strip(strip, offset, change);
+        let place = self.slots_ui.saved_place.take();
+        let installed = self.install_strip(strip, place, change);
         let close = self.close_stale_slot_picker().unwrap_or_else(Task::none);
         if changed {
             Task::batch([installed, close, self.save_window_view_soon()])

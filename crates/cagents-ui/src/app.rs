@@ -371,8 +371,8 @@ use crate::{
     terminal::{TerminalConfig, TerminalEvent},
     ui_controls::Icon,
     workspace::{
-        CardWidth, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace, WorkspaceCard,
-        WorkspaceConfig, normalize_card_name,
+        CardWidth, StripPlace, ViewportUpdate, VisibilityClass, VisibilityTransition, Workspace,
+        WorkspaceCard, WorkspaceConfig, normalize_card_name,
     },
     workspace_widget::{self, FrameClock, WorkspaceViewportEvent},
 };
@@ -678,8 +678,9 @@ pub struct Cagents {
     active_workspace: Option<PathBuf>,
     read_only_history_workspace: Option<PathBuf>,
     worktree_focus: HashMap<PathBuf, CardId>,
-    worktree_offsets: HashMap<PathBuf, f32>,
-    channel_offsets: HashMap<crate::model::ChannelId, f32>,
+    /// Where each worktree's strip rested when it was last saved.
+    worktree_places: HashMap<PathBuf, StripPlace>,
+    channel_places: HashMap<crate::model::ChannelId, StripPlace>,
     worktree_owners: crate::revision::Revisioned<HashMap<CardId, PathBuf>>,
     /// The worktrees the last protection sync asked to protect, which the
     /// projection check compares.
@@ -1190,10 +1191,12 @@ impl Cagents {
         scope_project: Option<ProjectId>,
     ) -> Task<Message> {
         if let Some(view) = &view {
-            self.worktree_offsets.clone_from(&view.worktree_offsets);
-            self.channel_offsets.clone_from(&view.channel_offsets);
+            self.worktree_places = strip_places(&view.worktree_offsets, &view.worktree_places);
+            self.channel_places = strip_places(&view.channel_offsets, &view.channel_places);
             self.slots_ui.slots.clone_from(&view.slots);
-            self.slots_ui.saved_offset = view.slots_offset;
+            self.slots_ui.saved_place = view
+                .slots_offset
+                .map(|offset| strip_place(offset, view.slots_place.as_ref()));
             self.settings_persistence
                 .unknown_view
                 .clone_from(&view.unknown);
@@ -1215,7 +1218,7 @@ impl Cagents {
         self.slots_ui.ready = true;
         let scope = self.restore_workspace_scope(view.is_some(), scope_project);
         let workspace = self.reconcile_slots().unwrap_or_else(Task::none);
-        self.slots_ui.saved_offset = None;
+        self.slots_ui.saved_place = None;
         let entered_from = if self.slots_shown() {
             self.ensure_slots_entered_from()
         } else {
@@ -1918,8 +1921,8 @@ impl Application for Cagents {
             active_workspace: None,
             read_only_history_workspace: None,
             worktree_focus: HashMap::new(),
-            worktree_offsets: HashMap::new(),
-            channel_offsets: HashMap::new(),
+            worktree_places: HashMap::new(),
+            channel_places: HashMap::new(),
             worktree_owners: Default::default(),
             #[cfg(any(test, feature = "development"))]
             projected_protections: Default::default(),
@@ -2781,8 +2784,12 @@ impl Application for Cagents {
             }
             None => task,
         };
-        let task = if self.dispatching == 0 && self.workspace_view_generation != strip {
-            Task::batch([task, self.rest_new_strip()])
+        let task = if self.dispatching == 0
+            && self.strip_rests_at_once(
+                self.workspace_view_generation != strip,
+                cosmic::iced::core::animation::reduced_motion(),
+            ) {
+            Task::batch([task, self.rest_strip()])
         } else {
             task
         };

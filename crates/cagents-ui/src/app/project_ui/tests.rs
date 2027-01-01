@@ -1868,7 +1868,13 @@ fn a_pane_out_of_view_takes_only_a_keyboard_that_is_free() {
         let durable = Arc::make_mut(&mut app.durable);
         durable.active_channel = None;
         durable.channels[0].focused = Some(far);
-        app.channel_offsets.insert(channel, scrolled);
+        app.channel_places.insert(
+            channel,
+            StripPlace {
+                offset: scrolled,
+                pane: None,
+            },
+        );
         let shown = app.unasked(|app| app.select_channel(channel));
         assert_eq!(app.workspace.focused(), Some(far));
         let in_view = |app: &Cagents| {

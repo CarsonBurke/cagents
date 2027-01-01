@@ -497,9 +497,10 @@ determine which models and permissions are available.
   one; **Escape** cancels.
   If your desktop takes **Alt+Tab** itself, use **Ctrl+Alt+PageDown** / **Ctrl+Alt+PageUp**, or
   bind another chord in **Settings → Keyboard**.
-- Each worktree keeps its scroll position, focused pane and open files while you
-  are elsewhere, and its terminals keep running. Each window remembers its own
-  after a restart.
+- Each channel and worktree keeps its scroll position, focused pane and open
+  files while you are elsewhere, and its terminals keep running. It comes back
+  to the same pane if the window or the sidebar has another width by then. Each
+  window remembers its own after a restart.
 - Closing the application checks unsaved editors in every worktree, not only
   the visible one.
 

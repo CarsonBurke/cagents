@@ -20282,8 +20282,8 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
         active_workspace: None,
         read_only_history_workspace: None,
         worktree_focus: HashMap::new(),
-        channel_offsets: HashMap::new(),
-        worktree_offsets: HashMap::new(),
+        channel_places: HashMap::new(),
+        worktree_places: HashMap::new(),
         worktree_owners: Default::default(),
         #[cfg(any(test, feature = "development"))]
         projected_protections: Default::default(),
