@@ -812,7 +812,7 @@ impl Cagents {
         match row {
             SelectionRow::Card(card) => Some(card),
             SelectionRow::Channel(id) => worktree_ui::channel_focus(&self.durable, id),
-            SelectionRow::Project(_) | SelectionRow::Worktree(..) => None,
+            SelectionRow::Project(_) | SelectionRow::Worktree(..) | SelectionRow::Bot(_) => None,
         }
     }
 

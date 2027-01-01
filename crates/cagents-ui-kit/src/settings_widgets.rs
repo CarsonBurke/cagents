@@ -547,11 +547,25 @@ const LIST_INSET: f32 = space::M - design::list::INSET;
 
 /// `content` under `title`, set apart as a [`group`]'s card is from its own.
 pub fn titled<'a, Message: 'a>(
-    title: &'a str,
+    title: impl Into<Cow<'a, str>> + 'a,
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     widget::column::with_children([
         design::title(title).width(Length::Fill).into(),
+        content.into(),
+    ])
+    .spacing(space::S)
+    .width(Length::Fill)
+    .into()
+}
+
+/// [`titled`] within something that has a title of its own, such as a dialog.
+pub fn headed<'a, Message: 'a>(
+    heading: impl Into<Cow<'a, str>> + 'a,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::column::with_children([
+        design::heading(heading).width(Length::Fill).into(),
         content.into(),
     ])
     .spacing(space::S)

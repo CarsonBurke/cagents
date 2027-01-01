@@ -18,6 +18,8 @@ pub enum ProjectCommand {
     NewTerminal,
     NewChannel,
     NewWorktree,
+    /// A bot that works in the project.
+    NewBot,
     RepositoryUrl,
     OpenEditor(String),
     /// Queue the worktree's work for the automations that steward it.
@@ -90,7 +92,8 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         ProjectCommand::NewTerminal
         | ProjectCommand::NewChannel
         | ProjectCommand::NewWorktree
-        | ProjectCommand::NewWorktreeFromBranch => 0,
+        | ProjectCommand::NewWorktreeFromBranch
+        | ProjectCommand::NewBot => 0,
         ProjectCommand::CopyPath | ProjectCommand::CopyBranch => 1,
         ProjectCommand::Reveal
         | ProjectCommand::OpenEditor(_)
@@ -110,6 +113,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::NewWorktree
         | ProjectCommand::NewWorktreeFromBranch
         | ProjectCommand::CopyBranch => Icon::Branch,
+        ProjectCommand::NewBot => Icon::Alarm,
         ProjectCommand::CopyPath => Icon::CopyPath,
         ProjectCommand::Reveal | ProjectCommand::OpenEditor(_) => Icon::OpenFolder,
         ProjectCommand::RepositoryUrl => Icon::Browser,
@@ -197,6 +201,10 @@ pub(super) fn project_menu_commands(
     ];
     if git {
         commands.push(("New worktree".to_owned(), None, ProjectCommand::NewWorktree));
+    }
+    // A bot is this computer's, whose projects it works in.
+    if worktree_id.is_none() && menus.device.is_none() {
+        commands.push(("New bot".to_owned(), None, ProjectCommand::NewBot));
     }
     commands.push(("Copy path".into(), None, ProjectCommand::CopyPath));
     if worktree_id.is_some() {
