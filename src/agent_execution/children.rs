@@ -21,6 +21,7 @@ pub const REPORT_PREVIEW_BYTES: usize = 4 * 1024;
 /// The agents one read returns, newest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Children {
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub children: Vec<Child>,
     /// The conversation started more agents than the read's limit; the
     /// oldest are left out.

@@ -737,6 +737,18 @@ pub(super) async fn open_session(
             .await?;
         let _ = response(session, 3, PROBE_REFUSAL).await;
     }
+    if let Some(id) = &opened.session
+        && capabilities["sessionCapabilities"]["delete"].is_object()
+    {
+        session
+            .send(
+                &json!({"jsonrpc": "2.0", "id": 4, "method": "session/delete", "params": {
+                    "sessionId": id,
+                }}),
+            )
+            .await?;
+        let _ = response(session, 4, PROBE_REFUSAL).await;
+    }
     Ok(Observed {
         value: opened,
         observed_at: created.observed_at,

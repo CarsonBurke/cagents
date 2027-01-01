@@ -25,14 +25,15 @@ use crate::terminal_ipc::named::{
     MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
     PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
     PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
-    RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
-    ResolveExistingChat, RestartHostedChat, RestartHostedChatReply, RoutingUsage, SearchFiles,
-    SendAsking, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
-    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
-    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
-    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
-    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
-    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
+    RecoverTerminal, RemoveAgentName, RenameProject, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat, RestartHostedChatReply,
+    RoutingUsage, SearchFiles, SendAsking, SendOnce, SessionListing, SessionListingV2,
+    ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
+    StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
+    TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
+    UsageReportReply, WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack,
+    WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply,
+    WorktreeCreation,
 };
 
 mod accounts;
@@ -336,6 +337,7 @@ fn dispatch(
         Some(CheckoutChannel::CAPABILITY) => {
             workspace::checkout_channel(host, client_id, frame, proof)
         }
+        Some(RenameProject::CAPABILITY) => workspace::rename_project(host, client_id, frame, proof),
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatSettle::CAPABILITY) => chats::settle(host, client_id, frame, proof),

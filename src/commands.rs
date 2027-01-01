@@ -122,12 +122,14 @@ pub enum Response {
     Command(Box<Command>),
     Removed,
     Run(Box<RunOutcome>),
-    History(Vec<RunSummary>),
+    History(#[serde(serialize_with = "crate::agent::for_older::known_entries")] Vec<RunSummary>),
     Proposals(Vec<ProposalSummary>),
     Proposal(Box<Proposal>),
     RunStatus(Box<Run>),
     Refused(RunError),
-    RunConfirmations(Vec<RunSummary>),
+    RunConfirmations(
+        #[serde(serialize_with = "crate::agent::for_older::known_entries")] Vec<RunSummary>,
+    ),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +149,7 @@ pub struct Summary {
     pub description: String,
     pub accepts: Accepts,
     pub input_label: Option<String>,
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub providers: Vec<Provider>,
     pub created_by: CreatedBy,
     /// Unix milliseconds when the current revision was published.
@@ -494,6 +497,7 @@ pub struct RunSummary {
     pub input: Option<String>,
     pub project: PathBuf,
     pub session: Session,
+    #[serde(serialize_with = "crate::agent::absent_where_unknown")]
     pub routing: Option<RoutingDecision>,
     pub accepted_ms: u64,
     pub state: agent_execution::State,
@@ -526,6 +530,7 @@ struct BaselineRunSummary {
     input: Option<String>,
     project: PathBuf,
     session: Session,
+    #[serde(serialize_with = "crate::agent::absent_where_unknown")]
     routing: Option<RoutingDecision>,
     accepted_ms: u64,
     state: agent_execution::State,
@@ -596,7 +601,10 @@ pub enum RunError {
     #[error("Select a project to run this command")]
     NoFocusedProject,
     #[error("No eligible account{}", reset_notice(earliest.as_ref()))]
-    NoEligibleAccount { earliest: Option<AccountReset> },
+    NoEligibleAccount {
+        #[serde(serialize_with = "crate::agent::absent_where_unknown")]
+        earliest: Option<AccountReset>,
+    },
     #[error("Sign in to {} to run this command", provider.label())]
     LoginNeeded {
         provider: Provider,
@@ -687,7 +695,7 @@ pub struct RoutingDecision {
     #[serde(default)]
     pub variant_index: u32,
     pub window: Option<ScoredWindow>,
-    #[serde(default)]
+    #[serde(default, serialize_with = "crate::agent::for_older::known_entries")]
     pub refused: Vec<RefusedCandidate>,
 }
 

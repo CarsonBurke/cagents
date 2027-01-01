@@ -47,9 +47,14 @@ pub(super) const NOT_ADMITTED_ERROR: u16 = 188;
 pub const ANTIGRAVITY_AND_MUSE: u16 = 191;
 
 /// The first protocol whose `Provider` names OpenCode. A client before it has
-/// no encoding for `Provider::OpenCode`, so messages naming it are refused or
-/// withheld for older peers.
+/// no encoding for `Provider::OpenCode`: see `crate::agent::for_older` for what it
+/// is sent instead.
 pub const OPENCODE: u16 = 336;
+
+/// The first protocol whose `Provider` names Mistral Vibe. A client before it
+/// has no encoding for `Provider::Vibe`: see `crate::agent::for_older` for what it
+/// is sent instead.
+pub const MISTRAL_VIBE: u16 = 337;
 
 /// The first protocol whose account usage readings carry reset inventories and
 /// reported plan details. An earlier client is sent the reading without them.

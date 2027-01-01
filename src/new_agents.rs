@@ -86,6 +86,8 @@ pub struct Choice {
 pub enum Unavailable {
     /// Turned off in Settings.
     TurnedOff,
+    /// The computer runs a cagents from before the harness was added.
+    Unsupported,
     /// Its CLI isn't installed where the computer's agents run.
     NotInstalled,
     /// Every account it has needs signing in again.
@@ -99,6 +101,7 @@ impl Unavailable {
         let label = provider.label();
         match self {
             Self::TurnedOff => format!("{label} is turned off"),
+            Self::Unsupported => format!("{label} needs a newer cagents on this computer"),
             Self::NotInstalled => format!("{label} isn't installed on this computer"),
             Self::SignedOut => format!("{label} is signed out"),
         }
@@ -118,6 +121,19 @@ impl Unavailable {
             None
         }
     }
+}
+
+/// The harnesses a computer's cagents is too old to know, by what its daemon
+/// said of each one's CLI: it looks for every harness it knows, so one it
+/// leaves out of an answer was added after it. Nothing read is no answer.
+pub fn unsupported(installed: &BTreeMap<Provider, bool>) -> BTreeSet<Provider> {
+    if installed.is_empty() {
+        return BTreeSet::new();
+    }
+    Provider::ALL
+        .into_iter()
+        .filter(|provider| !installed.contains_key(provider))
+        .collect()
 }
 
 /// Whether a harness can start a new agent on a computer.
@@ -142,8 +158,8 @@ impl Standing {
 /// Accounts snapshot says. What it doesn't say rules nothing out.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Computer {
-    /// Whether each harness's CLI was found; one absent here wasn't looked
-    /// for.
+    /// Whether each harness's CLI was found. One absent where others are
+    /// listed is [`unsupported`].
     pub installed: BTreeMap<Provider, bool>,
     pub turned_off: BTreeSet<Provider>,
     /// Every account they have needs signing in again.
@@ -180,12 +196,22 @@ impl Computer {
         }
     }
 
+    /// Whether a new agent of `provider` has nothing to run there, as far as
+    /// is known.
+    pub fn lacks(&self, provider: Provider) -> Option<Unavailable> {
+        if unsupported(&self.installed).contains(&provider) {
+            return Some(Unavailable::Unsupported);
+        }
+        Unavailable::of(true, self.installed.get(&provider).copied(), false)
+    }
+
     pub fn standing(&self, provider: Provider) -> Standing {
-        match Unavailable::of(
-            !self.turned_off.contains(&provider),
-            self.installed.get(&provider).copied(),
-            self.signed_out.contains(&provider),
-        ) {
+        let uses = !self.turned_off.contains(&provider);
+        match uses
+            .then(|| self.lacks(provider))
+            .flatten()
+            .or_else(|| Unavailable::of(uses, None, self.signed_out.contains(&provider)))
+        {
             Some(why) => Standing::Unavailable(why),
             None if self.proven.contains(&provider) => Standing::Proven,
             None => Standing::Unproven,
@@ -927,6 +953,7 @@ mod tests {
         let fixed = defaults(StartWith::Fixed, Some(Provider::Claude));
         for why in [
             Unavailable::TurnedOff,
+            Unavailable::Unsupported,
             Unavailable::NotInstalled,
             Unavailable::SignedOut,
         ] {
@@ -1183,6 +1210,48 @@ mod tests {
                 replaced: None,
             }
         );
+    }
+
+    /// A linked computer that has not updated lists only the harnesses its
+    /// cagents knows, so this one's default may be none of them.
+    #[test]
+    fn a_harness_the_computers_cagents_predates_gives_way_there() {
+        let older = Computer {
+            installed: [
+                (Provider::Claude, true),
+                (Provider::Codex, true),
+                (Provider::Omp, false),
+                (Provider::Antigravity, false),
+                (Provider::Muse, false),
+            ]
+            .into(),
+            ..Computer::default()
+        };
+        let chosen = defaults(StartWith::Fixed, Some(Provider::Vibe));
+        assert_eq!(
+            chosen.harness(None, |provider| older.standing(provider)),
+            Harness {
+                provider: Some(Provider::Codex),
+                replaced: Some((Provider::Vibe, Unavailable::Unsupported)),
+            }
+        );
+        assert_eq!(
+            older.lacks(Provider::OpenCode),
+            Some(Unavailable::Unsupported)
+        );
+        assert_eq!(older.lacks(Provider::Muse), Some(Unavailable::NotInstalled));
+        assert_eq!(older.lacks(Provider::Codex), None);
+        // Turned off is said first: nothing there would bring it back.
+        let off = Computer {
+            turned_off: [Provider::Vibe].into(),
+            ..older
+        };
+        assert_eq!(
+            off.standing(Provider::Vibe),
+            Standing::Unavailable(Unavailable::TurnedOff)
+        );
+        // A computer that has not been read yet rules nothing out.
+        assert_eq!(Computer::default().lacks(Provider::Vibe), None);
     }
 
     #[test]

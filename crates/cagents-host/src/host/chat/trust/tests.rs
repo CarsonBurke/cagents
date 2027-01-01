@@ -599,6 +599,28 @@ fn a_folder_that_is_no_project_is_left_to_the_provider() {
     }
 }
 
+/// Mistral Vibe takes no answer from cagents, so a chat says what it is
+/// without and where to trust the project.
+#[test]
+fn a_mistral_vibe_chat_says_what_its_own_trust_leaves_out() {
+    let fixture = Fixture::new();
+    let started = || fixture.start(Provider::Vibe, &[], false, on());
+    assert_eq!(started(), NOTHING);
+    fs::write(fixture.project.join("AGENTS.md"), "Be brief.").unwrap();
+    let (arguments, _, notice) = started();
+    assert!(arguments.is_empty(), "{arguments:?}");
+    let said = body(notice);
+    assert!(said.contains("from the project: instructions."), "{said}");
+    assert!(
+        said.contains("run Mistral Vibe in a terminal in this folder and trust it"),
+        "{said}"
+    );
+    let record = fixture.home.join(".vibe/trusted_folders.toml");
+    fs::create_dir(record.parent().unwrap()).unwrap();
+    fs::write(record, format!("trusted = [{:?}]", fixture.project)).unwrap();
+    assert_eq!(started(), NOTHING);
+}
+
 /// Trust a terminal was started with doesn't outlast the person's no.
 #[test]
 fn a_launch_that_carried_trust_follows_the_project_now() {

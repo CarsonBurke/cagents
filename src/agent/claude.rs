@@ -192,6 +192,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--effort",
         "--thinking-display",
     ],
+    new_conversation_options: &[],
     switches: &[
         "--dangerously-skip-permissions",
         "--bare",

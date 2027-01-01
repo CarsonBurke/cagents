@@ -105,10 +105,11 @@ pub(super) use pane_chat_starts::{
     Binding as PaneChatBinding, in_succession, is_saved_resume_source,
 };
 pub(in crate::host) use views::may_hold_agent;
-pub(super) use views::shows_resumed;
+pub(super) use views::{require_shown, shows_resumed};
 mod device_relay;
 mod navigation;
 mod page_titles;
+mod project_names;
 mod project_order;
 #[cfg(test)]
 mod public_delta_tests;
@@ -1651,6 +1652,8 @@ impl Registry {
                     } else {
                         false
                     };
+                    let given = project_names::given(&transaction, key)?;
+                    let name = given.as_ref().unwrap_or(name);
                     let existing: Option<(String, String)> = transaction
                         .query_row(
                             "SELECT name, kind FROM projects WHERE repository = ?1",

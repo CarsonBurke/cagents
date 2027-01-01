@@ -3363,7 +3363,7 @@ pub struct Scroll {
     /// until the transcript has laid out its rows.
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
-    unloaded: Unloaded,
+    pub(super) unloaded: Unloaded,
     /// Where the rows start, on the far side, that a page for the space on
     /// screen leaves out. Known only while such space is on screen.
     next_drops: Option<f32>,
@@ -4413,6 +4413,7 @@ impl Cagents {
                         .filter(|_| !in_use)
                         .map(|state| self.card_display_title(state).to_owned()),
                 );
+                runtime.starter.replace(self.starter(runtime));
                 runtime.unalerted.set(self.unalerted_ends(card));
                 runtime.left_unfinished(
                     self.left_unfinished(&runtime.session),

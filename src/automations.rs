@@ -334,7 +334,7 @@ impl Request {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Response {
-    Listed(Vec<Summary>),
+    Listed(#[serde(serialize_with = "crate::agent::for_older::known_entries")] Vec<Summary>),
     Automation(Box<Automation>),
     Firing(Box<Firing>),
     History(HistoryPage),
@@ -3043,6 +3043,52 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_bot_names_its_project_to_those_that_ask_for_it() {
+        let automation = |project_agnostic| {
+            let mut definition = starts_on(&[daily(9)]);
+            definition.agent.target.repository = "/repo/.git".into();
+            definition.agent.target.directory = "/work/fix".into();
+            definition.bot.project_agnostic = project_agnostic;
+            Automation {
+                id: Uuid::from_u128(1),
+                revision: 1,
+                execution_revision: 1,
+                definition,
+                target_identity: DirectoryIdentity {
+                    device: 1,
+                    inode: 2,
+                },
+                enabled: true,
+                created_ms: 1,
+                updated_ms: 1,
+                next: None,
+                active_firing: None,
+                reuse_agent: None,
+                channel: None,
+                blocked: None,
+                also_active: Vec::new(),
+                paused_because: None,
+                trigger_notes: Vec::new(),
+                requested_by: None,
+            }
+        };
+        let row = automation(false).summary(None);
+        assert_eq!(row.repository.as_deref(), Some("/repo/.git".as_ref()));
+        assert_eq!(automation(true).summary(None).repository, None);
+
+        // A daemon before this one says nothing of it.
+        let mut json = serde_json::to_value(&row).unwrap();
+        json.as_object_mut().unwrap().remove("repository").unwrap();
+        let older: Summary = serde_json::from_value(json).unwrap();
+        assert_eq!(older.repository, None);
+        // The layout fixed for the terminal protocol stays as it was.
+        assert_eq!(
+            postcard::to_allocvec(&row).unwrap(),
+            postcard::to_allocvec(&older).unwrap()
+        );
+    }
+
+    #[test]
     fn requested_by_is_saved_but_leaves_the_ipc_layout_and_older_records_alone() {
         let automation = Automation {
             id: Uuid::from_u128(1),
@@ -3488,6 +3534,11 @@ pub struct Summary {
     /// Whether this bot runs in a project-agnostic workspace.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub project_agnostic: bool,
+    /// The repository of the project it works in, which [`Self::directory`] is
+    /// a checkout of. Absent for a bot without a project, and from a daemon
+    /// that doesn't say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<std::path::PathBuf>,
     /// Concise summary of the primary trigger for sidebar & Bot Mode rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_label: Option<String>,
@@ -3579,6 +3630,8 @@ impl Automation {
             command: self.definition.command.as_ref().map(|command| command.id),
             pinned: self.definition.bot.pinned,
             project_agnostic: self.definition.bot.project_agnostic,
+            repository: (!self.definition.is_project_agnostic())
+                .then(|| self.definition.agent.target.repository.clone()),
             trigger_label: Some(redacted_when.trigger_summary()),
             trigger_count: 1 + self.definition.bot.extra_triggers.len(),
             runs_by_hand: Some(self.definition.can_run_manually()),

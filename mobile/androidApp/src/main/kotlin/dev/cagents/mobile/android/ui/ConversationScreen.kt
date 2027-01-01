@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -86,6 +87,7 @@ import dev.cagents.mobile.client.TimelineMemo
 import dev.cagents.mobile.client.WorkShown
 import dev.cagents.mobile.client.TimelineRow
 import dev.cagents.mobile.client.allowPicturesHint
+import dev.cagents.mobile.client.firstMessage
 import dev.cagents.mobile.client.leavesBehind
 import dev.cagents.mobile.client.pictureHint
 import dev.cagents.mobile.client.sendNowCaption
@@ -99,6 +101,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 /** How far from the newest item still counts as at the end. */
@@ -510,6 +513,19 @@ private fun Transcript(
             .collect { onFollow(atEnd) }
     }
 
+    // Marked once the chat's start is out of view: one that fits the view shows that there is no more, and the
+    // mark would push its messages down.
+    val start = conversation.firstMessage?.id
+    var startPassed by rememberSaveable(session, start) { mutableStateOf(false) }
+    LaunchedEffect(listState, start) {
+        if (start != null) {
+            // The list still has the layout of whatever it held before.
+            withFrameNanos { }
+            snapshotFlow { listState.canScrollForward }.first { it }
+            startPassed = true
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         LazyColumn(
             state = listState,
@@ -536,6 +552,17 @@ private fun Transcript(
                             TextButton(onClick = { vm.loadEarlier(session) }) { Text("Load earlier messages") }
                         }
                     }
+                }
+            }
+            if (start != null && startPassed) {
+                item(key = "beginning") {
+                    Text(
+                        "Beginning of chat",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    )
                 }
             }
             if (conversation.items.isEmpty() && !state.hasEarlier && sending.isEmpty()) {

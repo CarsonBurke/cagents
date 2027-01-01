@@ -303,6 +303,7 @@ pub fn provider_artwork(provider: crate::agent::Provider) -> (&'static [u8], boo
         Provider::Antigravity => (include_bytes!("../icons/antigravity.svg"), false),
         Provider::Muse => (include_bytes!("../icons/muse.svg"), false),
         Provider::OpenCode => (include_bytes!("../icons/opencode.svg"), true),
+        Provider::Vibe => (include_bytes!("../icons/vibe.svg"), true),
     }
 }
 
@@ -373,7 +374,15 @@ mod tests {
     /// variant, so none is left behind to be drawn some other way.
     #[test]
     fn every_drawing_is_a_glyph() {
-        let providers = ["antigravity", "claude", "codex", "muse", "omp", "opencode"];
+        let providers = [
+            "antigravity",
+            "claude",
+            "codex",
+            "muse",
+            "omp",
+            "opencode",
+            "vibe",
+        ];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/icons");
         let used: BTreeSet<&str> = Icon::ALL.iter().map(|icon| icon.file()).collect();
         let unused: Vec<String> = std::fs::read_dir(&dir)

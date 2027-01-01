@@ -435,6 +435,14 @@ mod tests {
         let resumes = ["muse", "resume", CONVERSATION];
         assert!(may_be(Provider::Muse, muse, &resumes, Some(&[]), None));
 
+        // Python runs the script Mistral Vibe's package installs.
+        let (python, vibe) = (Some("/usr/bin/python3.13"), "/home/u/.local/bin/vibe-acp");
+        let serves = ["python3", vibe];
+        assert!(may_be(Provider::Vibe, python, &serves, Some(&ours), here));
+        assert!(!may_be(Provider::Vibe, python, &serves, Some(&[]), here));
+        let other = ["python3", "/home/u/.local/bin/other"];
+        assert!(!may_be(Provider::Vibe, python, &other, Some(&ours), here));
+
         // Under Node, Claude Code wrote its name over what it was given.
         let (node, titled) = (Some("/usr/bin/node"), ["claude", "", ""]);
         assert!(may_write(node, &titled, Some(&ours), here));

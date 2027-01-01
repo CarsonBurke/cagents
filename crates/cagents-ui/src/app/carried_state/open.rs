@@ -26,6 +26,8 @@ pub(super) const RENAME: &str = "open.rename";
 pub(super) const PALETTE: &str = "open.palette";
 /// `KeptAutomations` of `automation_ui`.
 pub(super) const AUTOMATIONS: &str = "open.automations";
+/// `KeptProjectPage` of `project_page`.
+pub(super) const PROJECT_PAGE: &str = "open.project-page";
 
 impl State {
     fn was_open<T: DeserializeOwned>(&mut self, facet: &'static str) -> Option<T> {
@@ -47,6 +49,7 @@ impl Cagents {
         let mut stamp = foldhash::fast::FixedState::default().build_hasher();
         let closes = self.open_clears_on_close();
         closes.hash(&mut stamp);
+        self.hash_kept_project_page(&mut stamp);
         if !closes {
             self.hash_kept_clone(&mut stamp);
             self.hash_kept_files(&mut stamp);
@@ -70,6 +73,8 @@ impl Cagents {
             return;
         }
         let closes = self.open_clears_on_close();
+        // Its pane opens again with the window, and would show the settings.
+        let project_page = self.kept_project_page();
         let clone = (!closes).then(|| self.kept_clone()).flatten();
         let files = (!closes).then(|| self.kept_files()).flatten();
         let worktree = (!closes).then(|| self.kept_worktree_dialog()).flatten();
@@ -92,6 +97,7 @@ impl Cagents {
                 "rename": &rename,
                 "palette": &palette,
                 "automations": &automations,
+                "project_page": &project_page,
             });
             let before = self.carried.last_open.replace(now);
             if same {
@@ -116,6 +122,8 @@ impl Cagents {
             .set(CarriedKey::Window, PALETTE, palette.as_ref());
         self.carried
             .set(CarriedKey::Window, AUTOMATIONS, automations.as_ref());
+        self.carried
+            .set(CarriedKey::Window, PROJECT_PAGE, project_page.as_ref());
     }
 
     /// Opens again what was open as the process before this one ended, from
@@ -124,6 +132,9 @@ impl Cagents {
         let mut opened = Vec::new();
         if let Some(kept) = self.carried.was_open(AUTOMATIONS) {
             self.reopen_automations(kept);
+        }
+        if let Some(kept) = self.carried.was_open(PROJECT_PAGE) {
+            self.reopen_project_page(&kept);
         }
         if let Some(kept) = self.carried.was_open(CLONE) {
             self.reopen_clone(kept);
@@ -232,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_killed_window_opens_with_what_was_open_in_it() {
-        let opens: [(&str, fn(&mut Cagents)); 8] = [
+        let opens: [(&str, fn(&mut Cagents)); 9] = [
             ("clone", |app| {
                 let form = json!({ "address": "owner/repository", "parent": "/repo" });
                 app.reopen_clone(serde_json::from_value(form).unwrap());
@@ -246,6 +257,11 @@ mod tests {
                 let channel = app.durable.channels[0].id;
                 drop(app.update_chrome(chrome_ui::Action::RenameChannel(channel)));
                 drop(app.update_chrome(chrome_ui::Action::RenameChanged(String::new())));
+            }),
+            ("rename", |app| {
+                let project = app.sidebar_model.projects[0].id;
+                drop(app.update_chrome(chrome_ui::Action::RenameProject(project)));
+                drop(app.update_chrome(chrome_ui::Action::RenameChanged("Notes".into())));
             }),
             ("files", |app| {
                 drop(app.update_device(device_ui::Action::OpenIn {
@@ -278,6 +294,27 @@ mod tests {
             let next = killed(killed(app, &store), &store);
             assert_eq!(open(&next), left, "{name}");
         }
+    }
+
+    /// Its pane is the settings', which would otherwise open on those.
+    #[test]
+    fn a_killed_window_opens_on_the_projects_page_it_showed() {
+        let (_directory, store) = store();
+        let mut app = window(&store);
+        let project = app.sidebar_model.projects[0].id;
+        drop(app.update(Message::Sidebar(SidebarAction::OpenProjectPage(project))));
+        settle(&mut app);
+        assert!(app.carried.flush());
+        std::mem::forget(std::mem::take(&mut app.carried));
+
+        let (mut next, _) = alt_tab_test_app();
+        next.durable = app.durable.clone();
+        next.sidebar_model = app.sidebar_model.clone();
+        next.carried = State::open(&store, next.durable.id);
+        assert_eq!(next.project_page.project(), None);
+        drop(next.reopen_carried());
+        assert_eq!(next.project_page.project(), Some(project));
+        assert!(next.leads_to_project_page(project));
     }
 
     #[test]

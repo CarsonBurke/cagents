@@ -167,8 +167,8 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     )
 }
 
-/// Gives the channels and views of a lost project that project back, by its
-/// folder's name, rather than losing them with it.
+/// Gives the channels and views of a lost project that project back, by the name
+/// the person gave it or else its folder's, rather than losing them with it.
 fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let lost = tx
         .prepare(
@@ -195,6 +195,7 @@ fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             (&repository, name.to_string_lossy(), kind),
         )?;
     }
+    super::project_names::name_as_given(tx)?;
     Ok(())
 }
 

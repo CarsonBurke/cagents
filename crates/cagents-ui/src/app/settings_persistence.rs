@@ -163,11 +163,13 @@ impl Cagents {
             .map(|card| card.id)
     }
 
-    /// Whether the settings pane is the focused card.
+    /// Whether the settings pane is the focused card, and shows the settings.
     pub(super) fn settings_card_focused(&self) -> bool {
-        self.workspace
-            .focused()
-            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
+        self.project_page.project().is_none()
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
     }
 
     pub(super) fn work_card_focused(&self) -> bool {
@@ -184,6 +186,14 @@ impl Cagents {
     /// somewhere it is not visible moves it here instead of taking the user
     /// away from their work to wherever it was last opened.
     pub(super) fn open_utility_card(&mut self, kind: CardKind) -> Task<Message> {
+        if kind == CardKind::Settings {
+            self.leave_project_page();
+        }
+        self.show_utility_card(kind)
+    }
+
+    /// [`Self::open_utility_card`], whatever the pane shows.
+    pub(super) fn show_utility_card(&mut self, kind: CardKind) -> Task<Message> {
         debug_assert!(kind.is_utility());
         let Some(id) = self.utility_card(&kind) else {
             return self.add_utility_card(kind);
@@ -1347,6 +1357,7 @@ impl Cagents {
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
             self.device_ui.set_syntax_theme(syntax_theme);
             self.automation_ui.set_syntax_theme(syntax_theme);
+            self.project_page.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {

@@ -30,6 +30,7 @@ pub enum Reply {
     },
     Agents {
         identity: Uuid,
+        #[serde(serialize_with = "crate::agent::for_older::known_entries")]
         agents: Vec<Agent>,
     },
     AgentLabels {

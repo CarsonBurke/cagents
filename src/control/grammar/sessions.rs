@@ -27,7 +27,7 @@ pub struct SessionsArgs {
     /// Show the count and context usage of each project and worktree.
     #[arg(long, conflicts_with_all = ["tree", "fields", "channel", "limit"])]
     pub rollup: bool,
-    /// Show only this provider (e.g., claude, codex, agy, muse, opencode, omp).
+    /// Show only this provider (e.g., claude, codex, agy, muse, opencode, vibe, omp).
     #[arg(long, value_parser = super::agents::parse_provider)]
     pub provider: Option<crate::agent::Provider>,
     /// Show only what is live and needs attention (pending approval or question,

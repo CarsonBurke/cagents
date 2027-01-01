@@ -910,6 +910,11 @@ install it. If the schema cannot be read, the installation is not changed; if th
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
+Before returning to 0.2.26 or an earlier release, send or clear what is unsent
+in OpenCode and Mistral Vibe chats, and close their drafts. Those releases don't
+know these agents, and a window that kept such a draft opens there without its
+chats and channels until you update again.
+
 Before returning to 0.2.19 from a later release, send or copy any unsent text
 you want to keep. 0.2.19 opens the same windows, but erases text it has no
 place for:
