@@ -540,47 +540,57 @@ pub(super) fn provider_index(provider: Provider) -> Option<usize> {
         .iter()
         .position(|candidate| *candidate == provider)
 }
-/// Every timezone the schedule can name, read once from the system database.
-pub(super) fn timezone_names() -> &'static [String] {
-    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    NAMES.get_or_init(|| {
-        let mut names = crate::automations::schedule::timezones();
-        names.sort_unstable();
-        names
-    })
+/// This computer's timezone, which new schedules are in. Where the computer
+/// has a clock but no name for it, as when `/etc/localtime` is a copied file,
+/// this is a timezone that keeps the same clock.
+pub(super) fn own_timezone() -> String {
+    static LIKE_IT: std::sync::LazyLock<Option<String>> =
+        std::sync::LazyLock::new(|| named_like(&jiff::tz::TimeZone::system()));
+    crate::automations::schedule::system_timezone()
+        .or_else(|| LIKE_IT.clone())
+        .unwrap_or_else(|| "UTC".into())
 }
 
-/// At most `limit` timezones for `query`, which matches any part of a name
-/// with spaces for underscores: a city (`vancouver`, `new york`) before a
-/// region or a fragment elsewhere in the name.
-pub(super) fn timezone_matches(query: &str, limit: usize) -> Vec<&'static str> {
-    let query = query.trim().to_lowercase().replace(' ', "_");
-    if query.is_empty() {
-        return Vec::new();
-    }
-    let mut matches = timezone_names()
-        .iter()
-        .filter_map(|name| {
-            let lower = name.to_lowercase();
-            let city = lower.rsplit('/').next().unwrap_or(&lower);
-            let rank = if city.starts_with(&query) {
-                0
-            } else if lower.starts_with(&query) {
-                1
-            } else if lower.contains(&query) {
-                2
-            } else {
-                return None;
-            };
-            Some((rank, name.as_str()))
+/// A named timezone that keeps the clock of `zone`: UTC if it does, or the
+/// first there is.
+pub(super) fn named_like(zone: &jiff::tz::TimeZone) -> Option<String> {
+    let now = jiff::Timestamp::now();
+    let clock = coming_year(zone, now);
+    let database = jiff::tz::db();
+    std::iter::once("UTC".to_owned())
+        .chain(database.available().map(|name| name.as_str().to_owned()))
+        .find(|name| {
+            database
+                .get(name)
+                .is_ok_and(|named| coming_year(&named, now) == clock)
         })
-        .collect::<Vec<_>>();
-    matches.sort_unstable();
-    matches
-        .into_iter()
-        .take(limit)
-        .map(|(_, name)| name)
-        .collect()
+}
+
+/// How far the clock of `zone` is from UTC at `now`, and each change to that
+/// through the coming year.
+fn coming_year(
+    zone: &jiff::tz::TimeZone,
+    now: jiff::Timestamp,
+) -> (jiff::tz::Offset, Vec<(jiff::Timestamp, jiff::tz::Offset)>) {
+    let year = jiff::SignedDuration::from_hours(366 * 24);
+    let changes = zone
+        .following(now)
+        .map(|change| (change.timestamp(), change.offset()))
+        .take_while(|(at, _)| at.duration_since(now) <= year)
+        .collect();
+    (zone.to_offset(now), changes)
+}
+
+/// Whether the timezones named `one` and `other` keep the same clock from now
+/// through the coming year, as those of Toronto and New York do. One this
+/// computer doesn't know keeps another.
+pub(super) fn same_clock(one: &str, other: &str) -> bool {
+    let now = jiff::Timestamp::now();
+    let clock = |name: &str| {
+        let zone = jiff::tz::db().get(name.trim()).ok()?;
+        Some(coming_year(&zone, now))
+    };
+    clock(one).is_some_and(|one| clock(other) == Some(one))
 }
 
 pub(super) fn optional(value: &str) -> Option<String> {

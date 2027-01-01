@@ -2410,7 +2410,7 @@ impl Cagents {
         if !self.terminal_close_dialog_visible() {
             return None;
         }
-        let rows: Vec<Element<'_, Message>> = vec![
+        let mut rows: Vec<Element<'_, Message>> = vec![
             crate::design::title(intent.title()).into(),
             // Panes can share a title's first words, and a group close asks
             // about each in turn, so this says exactly which one is meant.
@@ -2428,6 +2428,21 @@ impl Cagents {
             .into(),
             crate::design::body(intent.body()).into(),
         ];
+        // Read as the dialog is drawn: the agent may have its answer since.
+        if intent.active && intent.detail.is_none() && !intent.unconfirmed {
+            let waits = self
+                .agent_waits_on_person(intent.card)
+                .then_some("Its agent is waiting for your answer.");
+            let handed_out = self
+                .agent_works_for_another(intent.card)
+                .then_some(super::chat_close::HANDED_OUT);
+            rows.extend(
+                [waits, handed_out]
+                    .into_iter()
+                    .flatten()
+                    .map(|line| crate::design::body(line).into()),
+            );
+        }
         // A detail is an outcome the dialog is reporting, not a question it is
         // asking: it offers one way out rather than a refusal beside a
         // destructive button that can never be pressed. The dismissal keeps

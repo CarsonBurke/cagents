@@ -331,51 +331,71 @@ impl Draft {
 
     /// When a schedule starts it.
     fn schedule_rows(&self) -> Vec<Setting<'_, Action>> {
-        let mut rows = vec![select_row(
+        let mut repeats = select_row(
             "Repeats",
-            "",
+            self.next_run(),
             SCHEDULES.to_vec(),
             Some(self.schedule),
             Action::Schedule,
-        )];
+        );
         if self.schedule == 3 {
-            rows.push(select_row(
-                "Day",
-                "",
-                WEEKDAYS.to_vec(),
-                Some(self.weekday),
-                Action::Weekday,
-            ));
+            repeats = repeats.beside(
+                crate::ui_controls::field::select(
+                    WEEKDAYS.to_vec(),
+                    Some(self.weekday),
+                    Action::Weekday,
+                )
+                .name("Day")
+                .into(),
+            );
         }
-        let next = self.next_run();
-        rows.push(match self.schedule {
-            0 => typed_row(
-                "Minutes past the hour",
-                next,
-                "0",
-                &self.minute,
-                Field::Minute,
-                AMOUNT_INPUT_WIDTH,
-            ),
-            4 => typed_row(
-                "Cron",
-                next,
-                "0 9 * * 1-5",
-                &self.cron,
-                Field::Cron,
-                TEXT_INPUT_WIDTH,
-            ),
-            _ => typed_row(
-                "Time",
-                next,
-                "9:30",
-                &self.time,
-                Field::Time,
-                TIME_INPUT_WIDTH,
-            ),
-        });
-        rows.push(field("Timezone", "", self.timezone_picker()));
+        let at = match self.schedule {
+            0 => widget::row::with_children([
+                crate::design::body("at minute").into(),
+                typed_input("Minutes past the hour", "0", &self.minute, Field::Minute)
+                    .width(Length::Fixed(AMOUNT_INPUT_WIDTH))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .align_y(Alignment::Center)
+            .into(),
+            4 => typed_input("Cron", "0 9 * * 1-5", &self.cron, Field::Cron)
+                .width(Length::Fixed(TEXT_INPUT_WIDTH))
+                .into(),
+            _ => typed_input("Time", "9:30", &self.time, Field::Time)
+                .width(Length::Fixed(TIME_INPUT_WIDTH))
+                .into(),
+        };
+        let mut rows = vec![repeats.beside(at)];
+        rows.extend(self.timezone_row());
         rows
+    }
+
+    /// Whose clock the schedule goes by, where that isn't this computer's, and
+    /// the way back to it.
+    fn timezone_row(&self) -> Option<Setting<'_, Action>> {
+        let zones = self.timezone_choices();
+        if zones.len() == 1 {
+            return None;
+        }
+        let chosen = zones
+            .iter()
+            .position(|zone| *zone == self.timezone)
+            .or(Some(0));
+        let names = zones
+            .iter()
+            .enumerate()
+            .map(|(index, zone)| match index {
+                0 => format!("This computer’s ({zone})"),
+                _ => zone.clone(),
+            })
+            .collect();
+        Some(
+            select_row("Timezone", "", names, chosen, move |choice| {
+                Action::Field(Field::Timezone, zones[choice].clone())
+            })
+            .error((!self.knows_timezone()).then_some(UNKNOWN_TIMEZONE)),
+        )
     }
 }
 
@@ -592,12 +612,21 @@ fn typed_row<'a>(
     field(
         label,
         detail,
-        crate::ui_controls::field::text(example, value)
-            .name(label)
-            .on_input(move |value| Action::Field(typed, value))
+        typed_input(label, example, value, typed)
             .width(Length::Fixed(width))
             .into(),
     )
+}
+
+fn typed_input<'a>(
+    name: &'static str,
+    example: impl Into<Cow<'a, str>>,
+    value: &'a str,
+    typed: Field,
+) -> crate::ui_controls::field::TextInput<'a, Action> {
+    crate::ui_controls::field::text(example, value)
+        .name(name)
+        .on_input(move |value| Action::Field(typed, value))
 }
 
 /// How many seconds something takes.
@@ -618,6 +647,8 @@ fn seconds_row<'a>(
         ),
     )
 }
+
+const UNKNOWN_TIMEZONE: &str = "This computer doesn’t know this timezone. Choose this computer’s.";
 
 const CHANGED_ELSEWHERE: &str = "This bot was changed elsewhere since you opened it. Save again to replace those changes with yours, or leave without saving to see them.";
 
@@ -684,7 +715,7 @@ impl Draft {
     }
 
     /// Whose events start it and where it runs, then which of the project's
-    /// checkouts.
+    /// checkouts where that isn't the main one.
     fn place_rows(&self) -> Vec<Setting<'_, Action>> {
         let label = if self.watches() {
             "Projects"
@@ -694,14 +725,14 @@ impl Draft {
         let place = self.place();
         let (names, places): (Vec<_>, Vec<_>) = self.places().into_iter().unzip();
         let chosen = places.iter().position(|offered| Some(*offered) == place);
-        let effect = self.place_effect();
-        let checkouts = self.project_targets();
+        let checkouts = self.checkout_choices();
         // Which checkout is nothing to choose for an agent with no work there,
         // unless the one it has is gone.
         let chooses_checkout = matches!(place, Some(Place::Project(_)))
             && checkouts.len() > 1
             && (!self.only_answers_prompts()
                 || self.gone_checkout.is_some() && self.gone_checkout == self.target);
+        let effect = self.place_effect(chooses_checkout);
         let drops_devices = self.drops_devices().filter(|_| self.answers_prompts());
         let mut rows = vec![select_row(
             label,
@@ -737,19 +768,48 @@ impl Draft {
     }
 
     /// What the choice of place doesn't say of it: that its runs change files
-    /// the person may be working on.
-    fn place_effect(&self) -> &'static str {
+    /// the person may be working on. It stands by the choice of a checkout
+    /// where the form is `choosing` one, and by the project otherwise.
+    fn place_effect(&self, choosing: bool) -> &'static str {
+        if self.only_answers_prompts() {
+            return "";
+        }
+        let stewards = self.stewards();
         match self.place() {
             None => "",
-            Some(_) if self.only_answers_prompts() => "",
-            Some(Place::Project(_)) if self.stewards() => {
-                "An item without a worktree is worked on in this checkout, uncommitted changes included."
+            Some(Place::Project(_)) => {
+                let Some(checkout) = self
+                    .target
+                    .filter(|_| self.target != self.gone_checkout)
+                    .and_then(|index| self.targets.get(index))
+                else {
+                    return "";
+                };
+                let named = choosing || !checkout.main;
+                match (stewards, named) {
+                    (true, true) => {
+                        "An item without a worktree is worked on in this checkout, uncommitted changes included."
+                    }
+                    (true, false) => {
+                        "An item without a worktree is worked on in its main checkout, uncommitted changes included."
+                    }
+                    (false, true) => {
+                        "Runs work in this checkout itself, uncommitted changes included."
+                    }
+                    // A plain folder has no checkouts to tell apart.
+                    (false, false) if checkout.target.repository == checkout.target.directory => "",
+                    (false, false) => {
+                        "Runs work in its main checkout, uncommitted changes included."
+                    }
+                }
             }
-            Some(_) if self.stewards() => {
+            Some(_) if stewards => {
                 "An item without a worktree is worked on in its project’s main checkout, uncommitted changes included."
             }
             Some(Place::OwnFolder) => "",
-            Some(_) => "Runs work in this checkout itself, uncommitted changes included.",
+            Some(Place::KeptCheckout) => {
+                "Runs work in this checkout itself, uncommitted changes included."
+            }
         }
     }
 
@@ -889,36 +949,16 @@ impl Draft {
         field("Account", detail, select.into()).error(error)
     }
 
-    /// The timezone is typed to search the system's zones; a match fills it.
-    fn timezone_picker(&self) -> Element<'_, Action> {
-        let mut column = widget::column::with_children(vec![
-            crate::ui_controls::field::search("City or region", &self.timezone)
-                .name("Timezone")
-                .on_input(|value| Action::Field(Field::Timezone, value))
-                .into(),
-        ])
-        .spacing(space::XS)
-        .width(TEXT_INPUT_WIDTH);
-        if let Some(matches) = &self.timezone_matches {
-            if matches.is_empty() && !self.timezone.trim().is_empty() {
-                column = column.push(crate::design::description(
-                    "No timezone matches this search.",
-                ));
-            }
-            for name in matches.iter().copied() {
-                column = column.push(
-                    widget::button::custom(crate::design::body(name))
-                        .class(crate::ui_controls::control_style(false, None))
-                        .width(Length::Fill)
-                        .on_press(Action::Field(Field::Timezone, name.to_owned())),
-                );
-            }
-        }
-        column.into()
+    fn knows_timezone(&self) -> bool {
+        jiff::tz::db().get(self.timezone.trim()).is_ok()
     }
 
-    /// When the schedule as entered runs next, or why it cannot run.
+    /// When the schedule as entered runs next, or why it cannot run, unless
+    /// that is its timezone, whose own row says so.
     pub(super) fn next_run(&self) -> String {
+        if !self.knows_timezone() {
+            return self.pattern().err().unwrap_or_default();
+        }
         let calendar = Calendar::now();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

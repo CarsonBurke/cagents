@@ -953,6 +953,7 @@ impl Cagents {
                 } else {
                     (*name).to_owned()
                 },
+                main: *directory == main && !project.lacks_main_checkout(),
                 target: crate::agent_execution::Target {
                     repository: project.repository.clone(),
                     directory: directory.to_path_buf(),

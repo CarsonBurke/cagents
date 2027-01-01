@@ -42,11 +42,13 @@ pub(super) const ALL_INSPECTORS_CONTROL_ID: &str = "inspectors.all";
 /// compact inspector together closes it.
 pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 400.0;
 
-/// The space between what the inspector holds and the edges of its column.
-pub(super) const CARD_GAP: f32 = space::S;
+/// The space between what the inspector holds and the edges of its column:
+/// the list grid's gutter, which its header and every section share.
+pub(super) const CARD_GAP: f32 = design::list::GUTTER;
 
-/// The further space around the inspector's toolbar.
-pub(super) const CARD_PADDING: f32 = space::XS;
+/// The further space beside the inspector's toolbar, whose glyphs stand on
+/// the lines of the sections' icons and marks.
+pub(super) const CARD_PADDING: f32 = design::list::BUTTON_INSET;
 
 /// How far the closed inspector's toggle, and a slot's actions beside it, stay
 /// from the pane's trailing edge: where the toggle ends the open inspector's
@@ -56,7 +58,7 @@ pub(super) const CORNER_INSET: f32 = CARD_GAP + CARD_PADDING;
 /// The gap between the floating toggle and the top of the pane's content:
 /// where the toggle sits in the open inspector's toolbar, so opening the
 /// inspector leaves it in place.
-pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
+pub(super) const TOGGLE_INSET: f32 = CARD_GAP + space::XS;
 
 /// An inspector dragged narrower than this closes: well inside its narrowest
 /// width, so it takes a deliberate pull.
@@ -2237,7 +2239,9 @@ impl Cagents {
             })
         });
         let surface: Element<'_, Message> = widget::container(sections)
-            .padding(Padding::new(CARD_GAP).bottom(0.0))
+            // The card keeps the gutters, within what scrolls, so that its
+            // scrollbar stands at the pane's edge.
+            .padding(Padding::ZERO.top(CARD_GAP))
             .align_y(Alignment::Start)
             .width(Length::Fill)
             .height(Length::Fill)

@@ -5,7 +5,8 @@ Revision: caec74c2559924443f12fc6faf97a5bcefe6271d
 Bundled cosmic-icons submodule: 5252095787cc96e2aed64604158f94e450703455
 
 This copy contains only the libcosmic package, its embedded fonts, translations,
-and scalable bundled icons required by build.rs on non-Unix/macOS targets.
+and scalable bundled icons: build.rs embeds them all on non-Unix/macOS targets,
+and `src/widget/icon/bundle.rs` the ones the widgets draw on the others.
 Sibling packages and the iced workspace are not vendored here. Their original
 path dependencies point to the exact same pinned Git revision. Inherited registry
 dependencies are expanded from the upstream workspace with their original version
@@ -205,6 +206,20 @@ its text took the surface's ink. In a light theme that drew the window
 controls blue beside the application's neutral toolbar icons. A focused header
 now gives its icons the same ink as its text; an unfocused one still mutes
 both, and the controls' own hover fill is unchanged.
+
+# Widgets carry the icons they draw
+
+On Linux a named icon came only from an installed icon theme, and one found
+nowhere drew nothing: without the COSMIC icons the window's close button was an
+empty circle under the pointer and invisible otherwise. The icons these widgets
+name themselves are now embedded there too. They are COSMIC's own, so they are
+drawn straight away under that theme, the default; under another, that theme's
+come first. A name found in no theme also takes its embedded icon before its
+shortened names are tried, which are other icons.
+
+`the_widgets_icons_need_no_icon_theme` in
+`crates/cagents-ui/src/app/chrome_ui/tests.rs` reads the names out of the
+widgets' source, so a new one has to be embedded too.
 
 # Buttons are named by the text they show
 

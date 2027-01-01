@@ -638,6 +638,7 @@ fn refreshing_choices_preserves_the_open_drafts_launch_selection() {
         let target = TargetChoice {
             project: "Fixture".into(),
             label: "Original target".into(),
+            main: true,
             target: existing.definition.agent.target.clone(),
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -3486,6 +3487,7 @@ fn editing(model: Option<&str>, effort: Option<&str>) -> (State, Automation) {
         vec![TargetChoice {
             project: "Fixture".into(),
             label: "Fixture".into(),
+            main: true,
             target: agent.target.clone(),
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -3737,6 +3739,7 @@ fn a_new_automation_shows_every_setting() {
         vec![TargetChoice {
             project: "Fixture".into(),
             label: "Fixture".into(),
+            main: true,
             target: automation().definition.agent.target,
             defaults: BTreeMap::new(),
             own: BTreeSet::new(),
@@ -3762,8 +3765,6 @@ fn a_new_automation_shows_every_setting() {
         "Name",
         "Trigger",
         "Repeats",
-        "Time",
-        "Timezone",
         "Project",
         "Instructions",
         "Account",
@@ -3773,6 +3774,10 @@ fn a_new_automation_shows_every_setting() {
         "If it fails, the agent isn’t started.",
     ] {
         assert!(shows(&state, label), "{label}");
+    }
+    // What is as anyone would have it goes without saying.
+    for label in ["Time", "Timezone", "Worktree"] {
+        assert!(!shows(&state, label), "{label}");
     }
     // The title is the name it will have.
     state.update(Action::Field(Field::Name, "Morning review".into()));
@@ -4353,6 +4358,7 @@ fn a_new_automation_leaves_its_account_to_each_run() {
     let target = TargetChoice {
         project: "Fixture".into(),
         label: "Work project".into(),
+        main: true,
         target: automation().definition.agent.target,
         defaults: BTreeMap::new(),
         own: BTreeSet::new(),
@@ -4397,33 +4403,128 @@ fn a_new_automation_starts_in_the_system_timezone() {
     let mut state = State::default();
     state.update(Action::New);
     let timezone = &state.draft.as_ref().unwrap().timezone;
-    assert_eq!(
-        Some(timezone),
-        crate::automations::schedule::system_timezone()
-            .or_else(|| Some("UTC".into()))
-            .as_ref()
-    );
+    assert_eq!(*timezone, own_timezone());
+    if let Some(named) = crate::automations::schedule::system_timezone() {
+        assert_eq!(*timezone, named);
+    }
 }
 
+/// Nowhere else keeps its clock, so it isn't that of the computer testing.
+const ELSEWHERE: &str = "Pacific/Kiritimati";
+
+/// A bot goes on by the clock it was saved with, which the form shows with the
+/// way back to this computer's. One on this computer's has nothing to choose.
 #[test]
-fn timezones_are_found_by_city_before_any_other_part() {
-    assert_eq!(timezone_matches("vancouver", 6), ["America/Vancouver"]);
-    assert_eq!(timezone_matches("New york", 1), ["America/New_York"]);
-    let europe = timezone_matches("europe/", 6);
-    assert_eq!(europe.len(), 6);
-    assert!(europe.iter().all(|name| name.starts_with("Europe/")));
-    // A city match ranks before a name that only contains the query.
-    let city = |name: &str| name.rsplit('/').next().unwrap().to_lowercase();
-    let ho = timezone_matches("ho", 200);
-    let first_other = ho.iter().position(|name| !city(name).starts_with("ho"));
-    assert!(first_other.is_some_and(|index| index > 0));
-    assert!(
-        ho[first_other.unwrap()..]
+fn a_timezone_is_shown_only_where_it_is_not_this_computers() {
+    let shown = |state: &State| {
+        Outline::of(state, 900.0, 2400.0)
+            .texts
             .iter()
-            .all(|name| !city(name).starts_with("ho"))
+            .any(|(text, _)| text == "Timezone")
+    };
+    let zone = |state: &State| state.draft.as_ref().unwrap().schedule().unwrap().timezone;
+    let saved_in = |zone: &str| {
+        let mut saved = placed(
+            automation().definition.when,
+            Some(atlas_and_notes()[0].target.clone()),
+        );
+        saved.definition.when.schedule_mut().unwrap().timezone = zone.into();
+        saved
+    };
+    assert!(!shown(&editing_placed(&saved_in(&own_timezone()))));
+
+    let saved = saved_in(ELSEWHERE);
+    let mut state = editing_placed(&saved);
+    assert!(shown(&state) && !state.draft_dirty());
+    assert_eq!(zone(&state), ELSEWHERE);
+    assert_eq!(
+        state.draft.as_ref().unwrap().timezone_choices(),
+        [own_timezone(), ELSEWHERE.to_owned()]
     );
-    assert!(timezone_matches("", 6).is_empty());
-    assert!(timezone_matches("Mars", 6).is_empty());
+    state.update(Action::Field(Field::Timezone, own_timezone()));
+    assert_eq!(zone(&state), own_timezone());
+    assert!(shown(&state), "it can be taken back");
+
+    // So can one left in the form as the window went.
+    let left = state.unsent();
+    let mut back = editing_placed(&saved);
+    back.update(Action::CancelEdit);
+    back.restore_unsent(left);
+    back.update(Action::Edit);
+    assert_eq!(zone(&back), own_timezone());
+    assert!(shown(&back));
+    back.update(Action::Field(Field::Timezone, ELSEWHERE.into()));
+    assert!(!back.draft_dirty());
+
+    // A copy keeps the clock too.
+    let mut copy = editing_placed(&saved);
+    copy.update(Action::CancelEdit);
+    copy.update(Action::Duplicate);
+    assert_eq!(zone(&copy), ELSEWHERE);
+    assert!(shown(&copy));
+}
+
+/// Zones that go by one clock are one to a person; two that only agree today
+/// are not.
+#[test]
+fn zones_are_the_same_while_their_clocks_are() {
+    assert!(same_clock("America/Toronto", "America/New_York"));
+    assert!(same_clock("etc/utc", "UTC"));
+    assert!(!same_clock("UTC", "Europe/London"));
+    assert!(!same_clock("UTC", ELSEWHERE));
+    assert!(!same_clock("UTC", "Vancouver"));
+
+    // A computer whose clock has no name goes by one that has.
+    let unnamed = jiff::tz::TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap();
+    let like_it = named_like(&unnamed).unwrap();
+    assert!(same_clock(&like_it, "America/New_York"), "{like_it}");
+    let unnamed = jiff::tz::TimeZone::posix("XXX0").unwrap();
+    assert_eq!(named_like(&unnamed).as_deref(), Some("UTC"));
+}
+
+/// How often and when are one row, whatever the repeat: each control has its
+/// name and follows the last, and none is cut in a narrow pane.
+#[test]
+fn the_repeat_and_its_time_share_a_row() {
+    use crate::ui_controls::accessibility_probe::control_bounds;
+    for (repeat, controls) in [
+        (0, &["Repeats", "Minutes past the hour"][..]),
+        (1, &["Repeats", "Time"]),
+        (2, &["Repeats", "Time"]),
+        (3, &["Repeats", "Day", "Time"]),
+        (4, &["Repeats", "Cron"]),
+    ] {
+        let (mut state, _) = editing(None, None);
+        state.update(Action::Schedule(repeat));
+        let laid = |width: f32| {
+            let named = control_bounds(state.view(), width);
+            controls
+                .iter()
+                .map(|control| {
+                    let place = named.iter().position(|(name, _)| name == control);
+                    let place = place.unwrap_or_else(|| panic!("{control} in {named:?}"));
+                    (place, named[place].1)
+                })
+                .collect::<Vec<_>>()
+        };
+        let wide = laid(900.0);
+        assert!(wide.is_sorted_by(|(before, left), (after, right)| {
+            before < after
+                && left.x + left.width < right.x
+                && (left.center_y() - right.center_y()).abs() < 1.0
+        }));
+        for width in [300.0, 360.0, 420.0] {
+            let narrow = laid(width);
+            for ((_, bounds), (_, whole)) in narrow.iter().zip(&wide) {
+                assert!(
+                    (bounds.width - whole.width).abs() < 0.5
+                        && (bounds.height - whole.height).abs() < 0.5,
+                    "{controls:?} at {width}: {bounds:?}, not {whole:?}"
+                );
+                assert!(bounds.x >= 0.0 && bounds.x + bounds.width <= width);
+            }
+        }
+    }
 }
 
 #[test]
@@ -4433,6 +4534,12 @@ fn an_unknown_timezone_is_refused_before_the_daemon_sees_it() {
     let draft = state.draft.as_ref().unwrap();
     let error = draft.definition(&state.models, &[]).unwrap_err();
     assert!(error.contains("\"Vancouver\""), "{error}");
+    // Its own row says so, and the schedule's still says what is wrong there.
+    assert_eq!(draft.next_run(), "");
+    state.update(Action::Field(Field::Time, "9:3".into()));
+    let time = state.draft.as_ref().unwrap().next_run();
+    assert!(time.starts_with("Enter a time"), "{time}");
+    state.update(Action::Field(Field::Time, "9:30".into()));
     state.update(Action::Field(Field::Timezone, "america/vancouver".into()));
     let saved = state
         .draft
@@ -4568,6 +4675,7 @@ fn an_older_automation_may_leave_its_account_until_one_is_picked() {
             vec![TargetChoice {
                 project: "Fixture".into(),
                 label: "Fixture".into(),
+                main: true,
                 target: Target {
                     directory: "/elsewhere".into(),
                     ..existing.definition.agent.target.clone()
@@ -8709,6 +8817,7 @@ fn atlas_and_notes() -> Vec<TargetChoice> {
     .map(|(project, label, directory)| TargetChoice {
         project: project.into(),
         label: label.into(),
+        main: label == "Main checkout",
         target: Target {
             repository: format!("/{project}").into(),
             directory: directory.into(),
@@ -8831,8 +8940,8 @@ fn an_automation_opened_and_saved_unchanged_stays_as_it_was() {
         for (_, other) in places {
             state.update(Action::Place(other));
             state.update(Action::Place(place));
-            if let (Place::Project(_), Some(checkout)) = (place, checkout) {
-                state.update(Action::Target(checkout));
+            if let Place::Project(_) = place {
+                assert_eq!(state.draft.as_ref().unwrap().target, checkout);
             }
             unchanged(&state, "chosen again");
         }
@@ -8913,10 +9022,10 @@ fn the_place_chosen_sets_scope_project_and_folder_together() {
     }
 }
 
-/// An agent with no work in one is asked for no worktree, but one whose worktree
-/// was removed can be given another.
+/// A bot in its project's main checkout is asked for no worktree, and neither is
+/// an agent with no work in one, unless its own was removed.
 #[test]
-fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
+fn a_worktree_is_shown_only_where_runs_leave_the_main_checkout() {
     let shown = |directory: &str, when: When| {
         let mut target = atlas_and_notes()[0].target.clone();
         target.directory = directory.into();
@@ -8928,8 +9037,83 @@ fn a_permission_reviewer_chooses_a_worktree_only_when_its_own_is_gone() {
     let [prompts, merges, queue] = watching(PromptScope::Project);
     assert!(!shown("/worktrees/export", prompts.clone()));
     assert!(shown("/worktrees/removed", prompts));
-    assert!(shown("/atlas", merges));
-    assert!(shown("/atlas", queue));
+    for when in [merges, queue, automation().definition.when] {
+        assert!(!shown("/atlas", when.clone()));
+        assert!(shown("/worktrees/export", when.clone()));
+        assert!(shown("/worktrees/removed", when));
+    }
+}
+
+/// A bot saved in another checkout stays there until someone moves it to the
+/// main one, and can be moved back.
+#[test]
+fn a_bot_saved_in_a_worktree_is_offered_that_and_the_main_checkout() {
+    for directory in ["/worktrees/export", "/worktrees/removed"] {
+        let mut target = atlas_and_notes()[0].target.clone();
+        target.directory = directory.into();
+        let saved = placed(automation().definition.when, Some(target));
+        let mut state = editing_placed(&saved);
+        let sent = |state: &State| {
+            let draft = state.draft.as_ref().unwrap();
+            let sent = draft.definition(&state.models, &[]).unwrap();
+            sent.agent.target.directory
+        };
+        let draft = state.draft.as_ref().unwrap();
+        let own = draft.target.unwrap();
+        assert_eq!(draft.checkout_choices(), [0, own]);
+        state.update(Action::Target(0));
+        assert_eq!(sent(&state), std::path::Path::new("/atlas"));
+        assert_eq!(state.draft.as_ref().unwrap().checkout_choices(), [0, own]);
+        assert!(Outline::of(&state, 900.0, 2400.0).says("Worktree"));
+        state.update(Action::Target(own));
+        assert_eq!(sent(&state), std::path::Path::new(directory));
+        assert!(!state.draft_dirty());
+    }
+}
+
+/// Without a main checkout none is the one that goes without saying.
+#[test]
+fn a_project_without_a_main_checkout_offers_them_all() {
+    let mut targets = atlas_and_notes();
+    for target in &mut targets {
+        target.main = false;
+    }
+    let mut state = State::default();
+    state.set_choices(targets, Vec::new(), Models::default());
+    state.update(Action::New);
+    assert_eq!(state.draft.as_ref().unwrap().checkout_choices(), [0, 1]);
+    assert!(Outline::of(&state, 900.0, 2400.0).says("Worktree"));
+}
+
+/// Where runs change the person's own files, the form says so beside the
+/// project, or beside the checkout where that is shown.
+#[test]
+fn the_form_says_that_runs_work_in_the_main_checkout() {
+    let says = |main: bool, repository: &str| {
+        let mut targets = atlas_and_notes();
+        for target in &mut targets[..2] {
+            target.target.repository = repository.into();
+        }
+        let saved = placed(
+            automation().definition.when,
+            Some(targets[usize::from(!main)].target.clone()),
+        );
+        let mut state = State {
+            selected: Some(saved),
+            ..State::default()
+        };
+        state.set_choices(targets, Vec::new(), Models::default());
+        state.update(Action::Edit);
+        let outline = Outline::of(&state, 900.0, 2400.0);
+        (
+            outline.says("Runs work in its main checkout"),
+            outline.says("Runs work in this checkout"),
+        )
+    };
+    assert_eq!(says(true, "/atlas/.git"), (true, false));
+    assert_eq!(says(false, "/atlas/.git"), (false, true));
+    // A plain folder is the project itself.
+    assert_eq!(says(true, "/atlas"), (false, false));
 }
 
 /// A reviewer of every project, whose place is about to change.
@@ -10931,6 +11115,7 @@ fn a_bot_keeps_its_other_triggers_whatever_its_first_one_becomes() {
     let target = TargetChoice {
         project: "Fixture".into(),
         label: "Main checkout".into(),
+        main: true,
         target: existing.definition.agent.target.clone(),
         defaults: BTreeMap::new(),
         own: BTreeSet::new(),
@@ -11658,7 +11843,8 @@ fn the_form_refuses_a_trigger_the_bot_has_already() {
 /// things, and where it does those.
 #[test]
 fn the_form_keeps_the_permissions_and_folder_of_a_bot_that_also_answers_prompts() {
-    for bot in scheduled_reviewers() {
+    for mut bot in scheduled_reviewers() {
+        bot.definition.agent.target.directory = "/worktrees/export".into();
         let mut state = editing_placed(&bot);
         let may = "on-request/workspace-write";
         state.draft.as_mut().unwrap().permission = may.into();
