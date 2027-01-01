@@ -310,6 +310,57 @@ impl Runtime {
             && self.attachment_inserts.count() == 0
     }
 
+    fn reopen_wait(&self, live_only: bool) -> Option<(u64, &'static str)> {
+        let pending = if live_only {
+            self.commands.live_pending_change()?
+        } else {
+            self.commands.pending_change()?
+        };
+        let why = if pending.sent.is_some() || !pending.sent_attachments.is_empty() {
+            "Wait for confirmation that your message went through, then try again."
+        } else if pending.choice.is_some() {
+            "Wait for confirmation of your settings change, then try again."
+        } else {
+            "Wait for the previous action to finish, then try again."
+        };
+        Some((pending.id, why))
+    }
+
+    /// Even when the button is already disabled, show what will unlock it.
+    pub(super) fn reopen_wait_note(&self, fresh_available: bool) -> Option<&'static str> {
+        let elsewhere = self.files_elsewhere.is_some() || crate::device::selected().is_some();
+        self.start_blocked
+            .filter(|reopen| reopen.reopens_from(elsewhere))?;
+        if self.closed_elsewhere
+            || self.is_draft()
+            || self.agent_may_still_run()
+            || self.comes_back_on_send(fresh_available)
+            || self.after_stop == AfterStop::Asked
+            || self.view_refused.is_some()
+            || self.capacity_refused()
+            || self.identity_refused()
+            || self.missing_cli_provider().is_some()
+        {
+            return None;
+        }
+        self.reopen_wait(false).map(|(_, why)| why)
+    }
+
+    /// A press can race the redraw that disables the button, or the pane
+    /// can acquire work while its new identity is being published.
+    pub(super) fn command_holds_reopen(&mut self, fresh_available: bool, live_only: bool) -> bool {
+        let Some((id, why)) = self.reopen_wait(live_only) else {
+            return false;
+        };
+        // A blocked pane already explains the wait, independently of any
+        // dismissible note. A deferred resume or hidden control can lack that
+        // caption, so give it its own transient explanation.
+        if self.reopen_wait_note(fresh_available).is_none() {
+            self.note_while(composer_note::Cause::Reopening(id), why);
+        }
+        true
+    }
+
     /// Whether nothing is said of this chat's agent not being here: it is on
     /// its way back, or a message brings it back. The chat then looks as it
     /// does while its agent runs. `fresh_available`: the card offers Start a
@@ -429,7 +480,11 @@ impl Runtime {
             {
                 return Stopped {
                     guidance,
-                    primary: Some((reopen.reopen_label(), Press::Reopen, enabled)),
+                    primary: Some((
+                        reopen.reopen_label(),
+                        Press::Reopen,
+                        self.reconnect_enabled(transitioning),
+                    )),
                     secondary: Some(("Close", Press::Close, !transitioning)),
                 };
             }
@@ -1005,7 +1060,11 @@ impl Runtime {
         let body = (!said.is_empty()).then(|| failure::card_text(said));
         let again = stopped.primary.map(|(_, pressed, enabled)| {
             crate::ui_controls::button::primary("Retry")
-                .description("Connects this chat again, and sends what couldn't be sent")
+                .description(if pressed == Press::Retry {
+                    "Connects this chat again, and sends what couldn't be sent"
+                } else {
+                    "Connects this chat again"
+                })
                 .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into()
         });
