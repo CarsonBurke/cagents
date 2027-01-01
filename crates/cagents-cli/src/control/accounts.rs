@@ -292,7 +292,8 @@ fn human(
         ));
         let refresh = || {
             format!(
-                "`cagents account info {} --refresh`",
+                "`{} account info {} --refresh`",
+                super::format::program(),
                 super::format::shell_word(&match typed {
                     Some(typed) => typed.to_owned(),
                     None => reference::typeable(account, &report.accounts, limited),
@@ -471,6 +472,31 @@ fn account_info(id: &str) -> cagents::account::info::AccountInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stale_reading_is_read_again_on_the_device_it_is_from() {
+        use cagents::account::{UsageSnapshot, UsageStatus};
+        crate::control::tests::on_a_named_device(|| {
+            let mut account = account_info("claude/system");
+            account.set_usage(
+                UsageSnapshot::state(UsageStatus::Ok, "fixture", 100_000),
+                100_000,
+            );
+            account.stale = true;
+            let report = Report {
+                sampled_at: 100_000,
+                caller: None,
+                accounts: vec![account],
+                diagnostics: vec![],
+            };
+            let info = human(&report, false, None, None, None);
+            assert!(
+                info.contains("stale, read it again with `cagents --device local account info "),
+                "{info}"
+            );
+        });
+    }
+
     #[test]
     fn account_info_defaults_to_cached_and_refresh_names_one_account() {
         let parsed = Cli::try_parse_from(["cagents", "account", "info", "--json"]).unwrap();

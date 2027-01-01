@@ -109,6 +109,31 @@ fn inherited_daemon_lease_is_not_a_serving_daemon() {
     }
 }
 
+/// Runs `check` in a process of its own that was asked for a device by name,
+/// as `--device local` does. That choice holds for a whole process, so the
+/// calling test runs again by itself for it.
+pub(super) fn on_a_named_device(check: impl FnOnce()) {
+    const CHILD: &str = "CAGENTS_TEST_NAMED_DEVICE";
+    if std::env::var_os(CHILD).is_some() {
+        cagents::device::select(Some("local")).unwrap();
+        check();
+        return;
+    }
+    let name = thread::current().name().unwrap().to_owned();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+        .env(CHILD, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+}
+
 #[test]
 fn a_daemon_refusal_reaches_a_person_as_its_own_sentence() {
     let refusal = ControlError::Remote {

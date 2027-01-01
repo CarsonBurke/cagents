@@ -225,7 +225,10 @@ pub(super) fn named<'a>(items: &'a [Item], name: &str) -> Result<&'a Item, AppEr
         (Some(item), None) => Ok(item),
         (None, _) => Err(AppError::new(
             "work",
-            format!("No card on the board is named {name}. `cagents work` lists them."),
+            format!(
+                "No card on the board is named {name}. `{} work` lists them.",
+                super::super::format::program()
+            ),
         )),
         (Some(_), Some(_)) => Err(AppError::new(
             "work",
@@ -252,7 +255,10 @@ fn one(records: Vec<ItemRecord>, id: &str) -> Result<(ItemRef, Comment), AppErro
         (Some(comment), None) => Ok(comment),
         (None, _) => Err(AppError::new(
             "work",
-            format!("No comment that waits has the ID {id}. `cagents work comments` lists them."),
+            format!(
+                "No comment that waits has the ID {id}. `{} work comments` lists them.",
+                super::super::format::program()
+            ),
         )),
         _ => Err(AppError::new(
             "work",
@@ -455,6 +461,19 @@ mod tests {
         for missing in ["0300", "", "01", "010"] {
             assert!(found(missing).is_err(), "{missing:?}");
         }
+    }
+
+    #[test]
+    fn hints_name_the_device_the_board_is_on() {
+        crate::control::tests::on_a_named_device(|| {
+            let card = named(&[], "gone").unwrap_err().message;
+            assert!(card.contains("`cagents --device local work`"), "{card}");
+            let comment = one(records(), "0300").unwrap_err().message;
+            assert!(
+                comment.contains("`cagents --device local work comments`"),
+                "{comment}"
+            );
+        });
     }
 
     #[test]

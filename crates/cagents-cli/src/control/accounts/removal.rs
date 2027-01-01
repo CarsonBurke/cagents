@@ -164,7 +164,8 @@ fn archive_error(error: ControlError, account: &str) -> AppError {
     AppError::new(
         "timeout",
         format!(
-            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `cagents account list` before retrying. ({error})"
+            "Timed out waiting for {account} to finish archiving; the background service may still be running it. Check `{} account list` before retrying. ({error})",
+            super::super::format::program()
         ),
     )
 }
@@ -194,11 +195,8 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    /// Scripts tell a wait that ran out from a refusal by its kind and exit
-    /// code.
-    #[test]
-    fn an_archive_that_outlasts_the_wait_is_a_timeout() {
-        let error = archive_error(
+    fn wait_ran_out() -> AppError {
+        archive_error(
             ControlError::ReplyTimeout {
                 timeout: std::time::Duration::from_secs(30),
                 error: cagents::terminal_ipc::FrameError::Io(std::io::Error::new(
@@ -207,10 +205,28 @@ mod tests {
                 )),
             },
             "Work",
-        );
+        )
+    }
+
+    /// Scripts tell a wait that ran out from a refusal by its kind and exit
+    /// code.
+    #[test]
+    fn an_archive_that_outlasts_the_wait_is_a_timeout() {
+        let error = wait_ran_out();
         assert_eq!(error.kind, "timeout");
         assert_eq!(error_exit_code(&error), std::process::ExitCode::from(3));
         assert!(error.message.contains("may still be running it"));
+    }
+
+    #[test]
+    fn a_wait_that_ran_out_names_the_device_to_check() {
+        crate::control::tests::on_a_named_device(|| {
+            let message = wait_ran_out().message;
+            assert!(
+                message.contains("`cagents --device local account list`"),
+                "{message}"
+            );
+        });
     }
 
     #[test]

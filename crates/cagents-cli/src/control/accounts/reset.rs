@@ -605,10 +605,11 @@ fn output(
                 .map(|window| cagents::account::display_window_label(window).into_owned())
                 .collect();
             lines.push(format!(
-                "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `cagents account info {} --refresh`. Usage as last read:",
+                "The reset was used. {} doesn't show the refill of {} yet; the new numbers can take a few minutes. Don't spend another reset; in a few minutes, read them with `{} account info {} --refresh`. Usage as last read:",
                 super::provider_of(&request.account)
                     .map_or("The provider", |provider| provider.label()),
                 behind_human.join(" and "),
+                super::super::format::program(),
                 request.account
             ));
         }
@@ -631,7 +632,8 @@ fn output(
         );
     } else if outcome.status == ConsumeStatus::Reset {
         lines.push(format!(
-            "The reset was used, but current usage couldn't be read. The new numbers can take a few minutes; read them then with `cagents account info {} --refresh`.",
+            "The reset was used, but current usage couldn't be read. The new numbers can take a few minutes; read them then with `{} account info {} --refresh`.",
+            super::super::format::program(),
             request.account
         ));
     } else {
@@ -1357,6 +1359,43 @@ mod tests {
             "{refilled}"
         );
         assert!(!shown(0.92, ConsumeStatus::NotLimited).contains("refill"));
+    }
+
+    #[test]
+    fn a_reset_is_checked_on_the_device_it_was_used_on() {
+        use cagents::account::{UsageSnapshot, UsageStatus, resets::ConsumeStatus};
+        crate::control::tests::on_a_named_device(|| {
+            let request = ConsumeRequest {
+                account: "claude/system".parse().unwrap(),
+                reset_id: "weekly".into(),
+                idempotency_key: "key".into(),
+                expected_identity: None,
+            };
+            let window = UsageWindow {
+                key: "weekly".into(),
+                kind: cagents::account::WindowKind::Weekly,
+                label: "Weekly".into(),
+                used: 0.92,
+                resets_at: None,
+                span_secs: None,
+                binding: false,
+            };
+            let mut behind = UsageSnapshot::state(UsageStatus::Ok, "fixture", 100_000);
+            behind.windows = vec![window.clone()];
+            for snapshot in [Some(behind), None] {
+                let outcome = ConsumeOutcome {
+                    status: ConsumeStatus::Reset,
+                    message: None,
+                    snapshot,
+                };
+                let shown =
+                    output(&request, "claude", &outcome, std::slice::from_ref(&window)).human;
+                assert!(
+                    shown.contains("`cagents --device local account info claude/system --refresh`"),
+                    "{shown}"
+                );
+            }
+        });
     }
 
     /// What `account info --refresh` just read is enough to ask on, since the

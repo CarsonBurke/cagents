@@ -29,9 +29,10 @@ pub(super) fn execute(
             Ok(CommandOutput {
                 command: "browser.open",
                 human: format!(
-                    "Opened browser pane {} at {}, right of your pane. Close it with `cagents browser close {}`.",
+                    "Opened browser pane {} at {}, right of your pane. Close it with `{} browser close {}`.",
                     pane.browser,
                     pane.url,
+                    format::program(),
                     short(pane.browser)
                 ),
                 data: json!({ "browser": pane }),
@@ -164,7 +165,10 @@ fn find(panes: &[BrowserPane], id: &str) -> Result<BrowserId, AppError> {
         )),
         (None, _) => Err(AppError::new(
             "not_found",
-            format!("No browser pane of yours goes by {id:?}. `cagents browser list` lists them"),
+            format!(
+                "No browser pane of yours goes by {id:?}. `{} browser list` lists them",
+                format::program()
+            ),
         )),
     }
 }
@@ -174,11 +178,13 @@ fn find(panes: &[BrowserPane], id: &str) -> Result<BrowserId, AppError> {
 fn list_lines(panes: &[BrowserPane], agent: bool) -> String {
     if panes.is_empty() {
         return if agent {
-            "No browser panes. Open one with `cagents browser open URL`."
+            format!(
+                "No browser panes. Open one with `{} browser open URL`.",
+                format::program()
+            )
         } else {
-            "No agent browser panes are open."
-        }
-        .into();
+            "No agent browser panes are open.".into()
+        };
     }
     panes
         .iter()
@@ -338,6 +344,22 @@ mod tests {
                 short(panes[1].browser)
             )
         );
+    }
+
+    #[test]
+    fn hints_name_the_device_the_panes_are_on() {
+        crate::control::tests::on_a_named_device(|| {
+            let empty = list_lines(&[], true);
+            assert!(
+                empty.contains("`cagents --device local browser open URL`"),
+                "{empty}"
+            );
+            let missing = find(&[], "1a2b").unwrap_err().message;
+            assert!(
+                missing.contains("`cagents --device local browser list`"),
+                "{missing}"
+            );
+        });
     }
 
     #[test]

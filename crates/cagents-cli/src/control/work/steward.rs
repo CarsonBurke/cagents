@@ -130,13 +130,15 @@ fn entry<'a>(queue: &'a Queue, name: &str) -> Result<&'a Entry, AppError> {
         [] => Err(AppError::new(
             "work",
             format!(
-                "Nothing in the steward queue is named {name}. `cagents work steward` lists it."
+                "Nothing in the steward queue is named {name}. `{} work steward` lists it.",
+                program()
             ),
         )),
         _ => Err(AppError::new(
             "work",
             format!(
-                "Several items in the steward queue are named {name}. Use its ID from `cagents work steward`."
+                "Several items in the steward queue are named {name}. Use its ID from `{} work steward`.",
+                program()
             ),
         )),
     }
@@ -304,6 +306,19 @@ mod tests {
         assert!(found("other").is_err());
         assert!(found("").is_err());
         assert!(found("gone").is_err());
+    }
+
+    #[test]
+    fn hints_name_the_device_the_queue_is_on() {
+        crate::control::tests::on_a_named_device(|| {
+            for name in ["gone", "other"] {
+                let refusal = entry(&queue(), name).unwrap_err().message;
+                assert!(
+                    refusal.contains("`cagents --device local work steward`"),
+                    "{refusal}"
+                );
+            }
+        });
     }
 
     #[test]

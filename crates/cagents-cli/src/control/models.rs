@@ -139,9 +139,10 @@ pub(super) fn resolution_error(resolution: Resolution) -> AppError {
                     message.push_str(&format!("\n  {}", candidate.qualified()));
                 }
             }
+            let program = super::format::program();
             let list_cmd = match provider {
-                Some(p) => format!("cagents models --provider {}", p.executable()),
-                None => "cagents models".into(),
+                Some(p) => format!("{program} models --provider {}", p.executable()),
+                None => format!("{program} models"),
             };
             message.push_str(&format!("\n\nRun `{list_cmd}` to see available models."));
             if provider.is_none() {
@@ -178,6 +179,7 @@ fn render(
     fields: &[String],
 ) -> CommandOutput {
     let detail = Detail::of(fields);
+    let program = super::format::program();
     let provider_totals: std::collections::BTreeMap<Provider, &ProviderModels> = report
         .providers
         .iter()
@@ -223,7 +225,7 @@ fn render(
                 let hidden = total.saturating_sub(shown);
                 if hidden > 0 {
                     summarized_notes.push(format!(
-                        "{}: +{hidden} more models (`cagents models --provider {}` or pass a query)",
+                        "{}: +{hidden} more models (`{program} models --provider {}` or pass a query)",
                         provider.executable(),
                         provider.executable()
                     ));
@@ -319,7 +321,7 @@ fn render(
         .collect();
     if !uncached.is_empty() && query.is_none() {
         human.push_str(&format!(
-            "\n\nNot cached yet: {} (run `cagents models --refresh`)",
+            "\n\nNot cached yet: {} (run `{program} models --refresh`)",
             uncached.join(", ")
         ));
     }
@@ -329,9 +331,9 @@ fn render(
     }
 
     if !visible.is_empty() {
-        human.push_str(
-            "\n\nhint: `cagents agent spawn --model <MODEL> \"…\"` resolves short names (e.g. `neon`, `astra`) and `<provider>/<id>`",
-        );
+        human.push_str(&format!(
+            "\n\nhint: `{program} agent spawn --model <MODEL> \"…\"` resolves short names (e.g. `neon`, `astra`) and `<provider>/<id>`",
+        ));
     }
 
     let json_rows: Vec<Value> = matched
@@ -463,6 +465,36 @@ mod tests {
         assert!(out.human.contains("carsonburke22"), "{}", out.human);
         assert!(out.human.contains("all (2)"), "{}", out.human);
         assert!(out.human.contains("gemini-4-neon"), "{}", out.human);
+    }
+
+    /// Run as printed, a hint lists and starts agents on the device whose
+    /// models these are.
+    #[test]
+    fn hints_name_the_device_the_models_are_on() {
+        crate::control::tests::on_a_named_device(|| {
+            let mut report = sample_report();
+            let entry = report.providers[0].models[1].clone();
+            report.providers[0].models = vec![entry; SUMMARY_LIMIT_PER_PROVIDER + 1];
+            report.providers[1].models.clear();
+            let out = render(&report, None, None, false, &[]);
+            for hint in [
+                "`cagents --device local models --provider codex`",
+                "`cagents --device local models --refresh`",
+                "`cagents --device local agent spawn --model <MODEL> \"…\"`",
+            ] {
+                assert!(out.human.contains(hint), "{hint}: {}", out.human);
+            }
+            let unknown = resolution_error(Resolution::NotFound {
+                query: "neno".into(),
+                provider: None,
+                suggestions: Vec::new(),
+            });
+            assert!(
+                unknown.message.contains("`cagents --device local models`"),
+                "{}",
+                unknown.message
+            );
+        });
     }
 
     #[test]
