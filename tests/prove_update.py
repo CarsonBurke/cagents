@@ -1892,19 +1892,19 @@ class StoppedChats(unittest.TestCase):
 
     def test_waits_for_the_agent_itself(self):
         self.assertEqual([re.search(r"\S+(?=\]$)", prompt)[0] for prompt in self.proof.spawned],
-                         ["then=exit", "cache=5m", "sleep=0.1", "then=exit", "sleep=0.1"])
+                         ["then=exit", "cache=5m", "sleep=0.1"] * 2)
         self.assertEqual(self.proof.launches_besides, 3)
         self.running = {13, 23}  # until they are killed
         self.stopped.wait()
         self.assertEqual({chat["session"]: chat["agent"] for chat in self.stopped.chats.values()},
-                         {"ended": 11, "idle": 12, "killed": 13, "c-ended": 21, "c-killed": 23})
+                         {"ended": 11, "idle": 12, "killed": 13, "c-ended": 21, "c-idle": 22, "c-killed": 23})
         self.assertEqual(self.failures, [])
 
     def test_one_that_still_runs_says_nothing_of_the_version(self):
         self.running, self.woken = {21}, ["ended"]
         self.stopped.wait()
         self.assertEqual(self.failures, [("agents_not_stopped", "harness")])
-        self.assertEqual(list(self.stopped.chats), ["claude-idle-1", "claude-killed-1", "codex-killed-1"])
+        self.assertEqual(list(self.stopped.chats), ["claude-idle-1", "claude-killed-1", "codex-idle-1", "codex-killed-1"])
         # Its prompt is still none of the chats that torture-restart counts.
         self.assertTrue(self.stopped.ran({"token": "codex-ended", "session": "c-ended"}))
         self.assertTrue(self.stopped.ran({"token": "written", "session": "idle"}))

@@ -2388,9 +2388,7 @@ class StoppedChats:
     def __init__(self, proof, providers):
         self.proof = proof
         self.chats = {f"{provider}-{how}-1": {"provider": provider, "how": how}
-                      for provider in providers for how in ("ended", "idle", "killed")
-                      # Its first message isn't sent yet: https://github.com/CarsonBurke/cagents/issues/12296
-                      if (provider, how) != ("codex", "idle")}
+                      for provider in providers for how in ("ended", "idle", "killed")}
         self.seeds = []
         self.report = {}
         self.wrong = {}  # what the look after the update has found so far, by chat
