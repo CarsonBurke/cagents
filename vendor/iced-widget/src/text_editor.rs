@@ -1656,9 +1656,19 @@ impl<Message> Binding<Message> {
                     && !modifiers.logo()
                     && let Some(text) = text
                 {
-                    let c = text.chars().find(|c| !c.is_control())?;
+                    // cagents: a compose sequence, a dead key that doesn't
+                    // combine or a ligature key types several characters.
+                    let mut typed: Vec<Self> = text
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .map(Self::Insert)
+                        .collect();
 
-                    Some(Self::Insert(c))
+                    if typed.len() > 1 {
+                        Some(Self::Sequence(typed))
+                    } else {
+                        typed.pop()
+                    }
                 } else if let keyboard::Key::Named(named_key) =
                     modified_key.as_ref()
                 {
