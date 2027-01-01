@@ -34,6 +34,7 @@ fn status_mark(
 
 mod kept;
 mod notice_visibility;
+mod retained;
 
 /// What a tab spends beside its title at its natural width: its frame,
 /// leading provider/card icon, and optional trailing state mark. Hover
@@ -2685,7 +2686,7 @@ impl Cagents {
                     event: WorkspaceViewportEvent::Reordered { card, before },
                 }),
             },
-            self.new_tab_control(),
+            self.retained_new_tab_control(),
         )
     }
 
@@ -2705,13 +2706,7 @@ impl Cagents {
             |width| Message::ChromeUi(Action::TabsMeasured(width)),
             |width| self.tab_strip(width),
         );
-        let workflow = self.workflow_header();
-        let actions = (!workflow.is_empty()).then(|| {
-            widget::row::with_children(workflow)
-                .spacing(space::XXS)
-                .align_y(Alignment::Center)
-                .into()
-        });
+        let actions = self.retained_workflow_header();
         let header = self.native_header(tabs, actions, true);
         // Its tips open over the panes, and a browser page draws over what
         // the window draws.
@@ -3459,6 +3454,19 @@ impl Cagents {
     }
 
     fn column_header(&self, id: CardId, focused: bool, width: f32) -> Element<'_, Message> {
+        if let Some(retained_tab) = self.retained_column_header_body(id, focused, width) {
+            return crate::interaction::context_menu_lazy(retained_tab, move || {
+                widget::menu::items(
+                    &pane_menu_bindings(
+                        id,
+                        focused.then(|| self.focused_pane()),
+                        self.is_workspace_slot(id),
+                        &self.settings.keyboard_shortcuts,
+                    ),
+                    self.pane_menu_entries(id),
+                )
+            });
+        }
         let card = self.card_state(id);
         let labels = self.card_labels(card.map(|card| &card.kind));
         let chrome = self.card_chrome.get(&id);
@@ -3780,6 +3788,14 @@ impl Cagents {
         let tab = iced::widget::mouse_area(tab)
             .on_enter(Message::ChromeUi(Action::HoverTab(Some(id))))
             .on_exit(Message::ChromeUi(Action::UnhoverTab(id)));
+        let tab = cagents_ui_kit::retained_subtree::RetainedSubtree::<
+            retained::TabBodyProps,
+            Message,
+        >::live(tab)
+        .with_size(iced::Size::new(
+            Length::Fixed(width),
+            Length::Fixed(design::PRIMARY_CONTROL_SIZE),
+        ));
         crate::interaction::context_menu_lazy(tab, move || {
             widget::menu::items(
                 &pane_menu_bindings(

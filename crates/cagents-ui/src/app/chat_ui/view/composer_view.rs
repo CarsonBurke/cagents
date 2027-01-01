@@ -794,12 +794,26 @@ impl Runtime {
     ) -> Option<(Element<'_, Message>, Option<Element<'_, Message>>)> {
         let target = self.target;
         let snapshot = &self.snapshot;
-        let rows = self.composer_action_rows(transitioning, waiting_for_workspace);
-        if rows.is_empty() && !self.composer_menu_searchable() {
+        let open = self.composer_actions || self.branch_picker;
+        let has_attach = self.accepts_draft_attachments();
+        if !open {
+            let has_any = has_attach
+                || self.plan_toggle().is_some()
+                || !snapshot.capabilities.interrupt_modes.is_empty()
+                || snapshot.capabilities.branch
+                || snapshot.capabilities.compact
+                || self.composer_menu_searchable();
+            if !has_any {
+                return None;
+            }
+        } else if self
+            .composer_action_rows(transitioning, waiting_for_workspace)
+            .is_empty()
+            && !self.composer_menu_searchable()
+        {
             return None;
         }
-        let open = self.composer_actions || self.branch_picker;
-        let label = if rows.iter().any(|(row, _)| *row == ComposerRow::Attach) {
+        let label = if has_attach {
             "Attach files and more actions"
         } else {
             "More actions"
@@ -1311,7 +1325,7 @@ impl Runtime {
     }
 
     /// Whether the turn under way can change files, whatever the next one may.
-    fn turn_may_edit(&self) -> bool {
+    pub(super) fn turn_may_edit(&self) -> bool {
         let mode = self.snapshot.permission_mode.as_deref();
         self.snapshot.busy
             && mode.is_some_and(|mode| !chat::permission_mode::codex_reads_only(mode))

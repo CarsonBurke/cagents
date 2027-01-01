@@ -11,6 +11,7 @@ mod default_footer;
 mod find_bar;
 mod find_list;
 pub(super) use find_list::height as find_list_height;
+mod footer_retained;
 mod model_picker;
 mod new_chat_row;
 mod plan;
@@ -4396,9 +4397,11 @@ impl Cagents {
                     }]
                 };
                 runtime.show_agents_beside(self.inspector_lists_agents(card));
-                runtime
-                    .model_catalogs
-                    .replace(self.account_ui.model_catalogs());
+                if runtime.model_catalogs.borrow().version() != self.account_ui.catalog_version() {
+                    runtime
+                        .model_catalogs
+                        .replace(self.account_ui.model_catalogs());
+                }
                 runtime.limit_ways.replace(self.limit_ways(runtime));
                 runtime
                     .continuing
@@ -4418,10 +4421,15 @@ impl Cagents {
                     self.left_unfinished(&runtime.session),
                     self.waits_after_cut(&runtime.session),
                 );
-                let reset_controls = self.chat_reset_controls(
-                    runtime.session.launch.provider,
-                    &runtime.session.launch.recipe,
-                );
+                let reset_controls =
+                    if !runtime.failure_ui.incidents.is_empty() || runtime.limit_wait_shown() {
+                        self.chat_reset_controls(
+                            runtime.session.launch.provider,
+                            &runtime.session.launch.recipe,
+                        )
+                    } else {
+                        None
+                    };
                 let limit_wait = runtime.limit_wait_view(reset_controls.as_ref());
                 if runtime.may_show_patches() {
                     runtime.show_patches_of(
@@ -4430,7 +4438,11 @@ impl Cagents {
                     );
                 }
                 let view = runtime.view_with_resets(
-                    self.chat_auth_recovery(runtime),
+                    runtime
+                        .auth_error()
+                        .is_some()
+                        .then(|| self.chat_auth_recovery(runtime))
+                        .flatten(),
                     self.chat_pane_transition(card),
                     self.settings.chat_enter_sends,
                     self.settings.context_usage_display,

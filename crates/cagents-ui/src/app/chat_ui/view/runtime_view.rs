@@ -2716,6 +2716,8 @@ impl Runtime {
         // ten pixels.
         let dark = cosmic::theme::is_dark();
         let active_theme = cosmic::theme::active();
+        let theme_hash =
+            transcript_theme_hash(&active_theme, dark, self.syntax_theme, surface_scale);
         let markdown_settings = design::markdown_settings(&active_theme, design::text_transcript());
         let selected = self
             .selected_subagent
@@ -3161,12 +3163,6 @@ impl Runtime {
                     let history_awaiting_navigation = self.awaits_history_viewport();
                     let find_intent_epoch = self.find_navigation.intent_epoch();
                     let scroll_memory_revision = self.scroll_memory.revision();
-                    let theme_hash = transcript_theme_hash(
-                        &active_theme,
-                        dark,
-                        self.syntax_theme,
-                        surface_scale,
-                    );
                     let key = TranscriptSubtreeKey::Main(Box::new(MainTranscriptKey {
                         target,
                         stamp: built.stamp,
@@ -4430,394 +4426,431 @@ impl Runtime {
         // footer width. Branch and cost are off by default and every item can
         // be toggled in Settings or from the bar's context menu.
         let fit = FooterFit::for_width(content_width);
-        let mut status: Vec<Element<'_, Message>> = Vec::new();
-        // Where a pane shown in another project works, at every
-        // width: it says which files the conversation edits.
-        if let Some(works_in) = &place.works_in {
-            // The tightest footer has room for the place alone, which the
-            // folder's icon and the tooltip introduce.
-            let shown = match works_in.strip_prefix("Works in ") {
-                Some(place) if fit == FooterFit::Tight => place,
-                _ => works_in.as_str(),
-            };
-            let label = crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
-            let label: Element<'_, Message> = if fit == FooterFit::Tight {
-                crate::ui_controls::labelled(label, works_in.clone())
-            } else {
-                label.into()
-            };
-            status.push(crate::interaction::tooltip_above(
-                footer_cell(
+        let retain_footer = !self.account_picker
+            && self.model_picker.is_none()
+            && !self.permission_picker
+            && snapshot.schedule.is_empty();
+        let footer_element: Element<'_, Message> = if retain_footer {
+            self.retained_chat_footer(
+                theme_hash,
+                transitioning,
+                context_display,
+                status_bar,
+                shortcuts,
+                fit,
+                &place,
+                connecting,
+                accounts.as_ref(),
+                &offers,
+            )
+        } else {
+            let mut status: Vec<Element<'_, Message>> = Vec::new();
+            // Where a pane shown in another project works, at every
+            // width: it says which files the conversation edits.
+            if let Some(works_in) = &place.works_in {
+                // The tightest footer has room for the place alone, which the
+                // folder's icon and the tooltip introduce.
+                let shown = match works_in.strip_prefix("Works in ") {
+                    Some(place) if fit == FooterFit::Tight => place,
+                    _ => works_in.as_str(),
+                };
+                let label =
+                    crate::ui_controls::FadeText::caption(shown.to_owned()).limit(FOOTER_LABEL);
+                let label: Element<'_, Message> = if fit == FooterFit::Tight {
+                    crate::ui_controls::labelled(label, works_in.clone())
+                } else {
+                    label.into()
+                };
+                status.push(crate::interaction::tooltip_above(
+                    footer_cell(
+                        widget::row::with_children(vec![
+                            crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
+                            label,
+                        ])
+                        .spacing(step::GAP_XS)
+                        .align_y(Alignment::Center),
+                    ),
+                    if place.fitted {
+                        works_in.clone()
+                    } else {
+                        format!(
+                            "{works_in}\nOnly shown here; its files and branch stay where it works"
+                        )
+                    },
+                ));
+            } else if status_bar.branch
+                && fit != FooterFit::Tight
+                && let Some(branch) = &place.branch
+            {
+                let label =
+                    crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
+                let label = if fit == FooterFit::Narrow {
+                    label.least(FOOTER_NAME_LEAST)
+                } else {
+                    label
+                };
+                let cell = footer_cell(
                     widget::row::with_children(vec![
-                        crate::ui_controls::passive_icon(Icon::Folder.handle(), 12),
-                        label,
+                        crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
+                        label.into(),
                     ])
                     .spacing(step::GAP_XS)
                     .align_y(Alignment::Center),
-                ),
-                if place.fitted {
-                    works_in.clone()
+                );
+                status.push(if fit == FooterFit::Wide {
+                    bounded(cell, branch, "Branch", fit.label_limit())
                 } else {
-                    format!("{works_in}\nOnly shown here; its files and branch stay where it works")
-                },
-            ));
-        } else if status_bar.branch
-            && fit != FooterFit::Tight
-            && let Some(branch) = &place.branch
-        {
-            let label =
-                crate::ui_controls::FadeText::caption(branch.clone()).limit(fit.label_limit());
-            let label = if fit == FooterFit::Narrow {
-                label.least(FOOTER_NAME_LEAST)
-            } else {
-                label
-            };
-            let cell = footer_cell(
-                widget::row::with_children(vec![
-                    crate::ui_controls::passive_icon(crate::sidebar::worktree_icon(), 12),
-                    label.into(),
-                ])
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-            );
-            status.push(if fit == FooterFit::Wide {
-                bounded(cell, branch, "Branch", fit.label_limit())
-            } else {
-                crate::interaction::tooltip_above(cell, format!("Branch: {branch}"))
-            });
-        }
-        let (model_footer, permission_footer) = match default_footer {
-            Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
-            footer => (None, footer),
-        };
-        let mut controls = SessionControls::default();
-        if !self.closed_elsewhere {
-            controls = self.session_controls(
-                transitioning,
-                accounts,
-                offers,
-                model_footer,
-                shortcuts,
-                fit,
-                status_bar,
-            );
-            // The tightest footer sets the account with what the reader acts
-            // on, whose glyphs keep their width while a project's name gives
-            // way beside them.
-            if fit != FooterFit::Tight {
-                status.extend(controls.account.take());
+                    crate::interaction::tooltip_above(cell, format!("Branch: {branch}"))
+                });
             }
-        }
-        if let Some(words) = connecting {
-            // The line is as tall with nothing to say yet.
-            status.push(footer_cell(
-                widget::container(words.map_or_else(
-                    || widget::Space::new().into(),
-                    |words| -> Element<'_, Message> {
-                        crate::ui_controls::FadeText::caption(words).into()
-                    },
-                ))
-                .height(design::line_caption()),
-            ));
-        }
-        let notice = permissions::notice(snapshot).map(|notice| {
-            // A narrow footer shows the mark alone, so the tooltip says what
-            // it is waiting on.
-            let tip = if fit == FooterFit::Wide {
-                crate::interaction::TipBody::from("Resolve blocked permissions")
-            } else {
-                crate::interaction::RichTip::new("Resolve blocked permissions")
-                    .note(notice.to_string())
-                    .into()
+            let (model_footer, permission_footer) = match default_footer {
+                Some(footer) if footer.part == DefaultPart::Model => (Some(footer), None),
+                footer => (None, footer),
             };
-            let control = widget::button::custom(
-                widget::row::with_children(
-                    std::iter::once(crate::ui_controls::passive_icon(
-                        Icon::Warning,
-                        design::COMPACT_ICON_SIZE,
-                    ))
-                    .chain((fit == FooterFit::Wide).then(|| {
-                        let warning = cosmic::theme::Text::Custom(design::warning_text);
-                        match notice {
-                            // A long tool name fades and "blocked" stays.
-                            permissions::Notice::One(tool) => crate::ui_controls::trailing(
-                                crate::ui_controls::FadeText::caption(tool)
-                                    .limit(permissions::Notice::TOOL_CHARS)
-                                    .class(warning),
-                                design::caption("blocked")
-                                    .class(warning)
-                                    .wrapping(iced::widget::text::Wrapping::None),
-                                space::XS,
-                            ),
-                            many @ permissions::Notice::Many(_) => {
-                                design::caption(many.to_string())
-                                    .class(warning)
-                                    .wrapping(iced::widget::text::Wrapping::None)
-                                    .into()
-                            }
-                        }
-                    })),
-                )
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-            )
-            .name("Resolve blocked permissions")
-            .id(card_control_id(
-                target.card,
-                super::super::PERMISSION_RESOLVE_CONTROL,
-            ))
-            .class(crate::ui_controls::control_style(
-                self.permission_picker,
-                None,
-            ))
-            .padding(CONTROL_PADDING)
-            .on_press(action(Action::ResolvePermissions(target)));
-            crate::interaction::tooltip_above(control, tip)
-        });
-        // Money a reader is spending: two decimals, because four decimals of
-        // a dollar is a number nobody reads. Hidden by default; opt-in via
-        // composer status bar customization.
-        let cost = status_bar
-            .cost
-            .then(|| {
-                usage
-                    .cost_microusd
-                    .map(|cost| {
-                        let cost = dollars(cost);
-                        (cost.clone(), cost)
-                    })
-                    .or_else(|| usage.cost_estimate.map(cost_estimate_label))
-            })
-            .flatten();
-        // Keep budget and cost together when the footer wraps.
-        let mut spend: Vec<Element<'_, Message>> = Vec::new();
-        let mut cost_shown = false;
-        // Until the provider reports a context window there is no proportion
-        // to draw, and the raw counts alone are nothing a reader acts on.
-        if status_bar.context
-            && let Some(meter) = ContextMeter::of(usage, context_display)
-        {
-            // A context budget is a quantity a reader acts on - compact now,
-            // or lose the thread - so it is drawn as a ring with its figure
-            // beside it. The linear capsule this replaces spent the width of a
-            // whole caption saying what the percentage already said.
-            //
-            // The raw counts are checked once, if ever, so they are held
-            // here rather than spending a permanent run of status-line
-            // width: the ring and its percentage are what a reader acts on.
-            // The tightest pane says the cost here too, rather than drop it,
-            // when cost is enabled.
-            let mut detail = meter.detail;
-            if fit == FooterFit::Tight
-                && let Some((label, _)) = &cost
-            {
-                detail.push_str(" · ");
-                detail.push_str(label);
-                cost_shown = true;
-            }
-            // The ring is a glyph; a screen reader hears what its tooltip
-            // says, which in the tightest pane is also the only figure.
-            let ring = crate::ui_controls::labelled(
-                crate::ui_controls::budget_radial(meter.fraction),
-                detail.clone(),
-            );
-            spend.push(crate::interaction::tooltip_above(
-                widget::row::with_children(std::iter::once(ring).chain(
-                    (fit != FooterFit::Tight).then(|| {
-                        design::caption(meter.figure)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into()
-                    }),
-                ))
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center),
-                detail,
-            ));
-        }
-        if !cost_shown && let Some((label, tooltip)) = cost {
-            let caption =
-                design::caption(label.clone()).wrapping(iced::widget::text::Wrapping::None);
-            spend.push(if label == tooltip {
-                caption.into()
-            } else {
-                crate::interaction::tooltip_above(caption, tooltip)
-            });
-        }
-        // A footer with nothing spent yet, as a fresh draft's is, ends on its
-        // last picker rather than on an empty cell's inset.
-        let spend = (!spend.is_empty()).then(|| {
-            footer_cell(
-                widget::row::with_children(spend)
-                    .spacing(step::GAP_S)
-                    .align_y(Alignment::Center),
-            )
-        });
-        // Anchor the permissions popover directly to its trigger chip (or to
-        // the blocked-permissions notice when no mode chip is shown) so it
-        // aligns above the control that opened it, matching the model picker.
-        // When both toggles (or neither) are present, fall back to the footer
-        // row so either toggle closes cleanly while presses elsewhere dismiss.
-        let mut permissions_popup = self
-            .permission_picker
-            .then(|| self.permissions_view(available, content_width - 32.0, permission_footer));
-        let permissions_close = |toggles: &[&str]| {
-            self.picker_close(
-                super::super::PERMISSION_PICKER_CONTROL,
-                Action::PermissionPicker(target, false),
-            )
-            .placed_by_anchor(
-                toggles
-                    .iter()
-                    .map(|control| card_control_id(target.card, control)),
-            )
-        };
-        let (permissions_control, notice, anchor_on_footer) = match (controls.permissions, notice) {
-            (Some(trigger), None) => (
-                Some(crate::ui_controls::scrolling_popover(
-                    trigger,
-                    permissions_popup.take(),
-                    widget::popover::Position::Top,
-                    permissions_close(&[super::super::PERMISSION_PICKER_CONTROL]),
-                )),
-                None,
-                false,
-            ),
-            (None, Some(resolve)) => (
-                None,
-                Some(crate::ui_controls::scrolling_popover(
-                    resolve,
-                    permissions_popup.take(),
-                    widget::popover::Position::Top,
-                    permissions_close(&[super::super::PERMISSION_RESOLVE_CONTROL]),
-                )),
-                false,
-            ),
-            (permissions_control, notice) => (permissions_control, notice, true),
-        };
-        // What the reader acts on: a blocked permission and the schedule.
-        let mut actions: Vec<Element<'_, Message>> =
-            controls.account.into_iter().chain(notice).collect();
-        actions.extend(self.schedule_controls(fit, status_bar.schedule));
-        // Every item carries `CONTROL_PADDING` on each side, so the items
-        // themselves sit only `GAP_XS` apart, as the composer's controls do.
-        let trailing: Element<'_, Message> = if fit == FooterFit::Tight {
-            // Here the model's name gives way first, then the permission
-            // mode's; the icons, chevrons and context ring stay.
-            let beside = |lead: Option<Element<'a, Message>>,
-                          trail: Option<Element<'a, Message>>,
-                          keep: f32|
-             -> Option<Element<'a, Message>> {
-                match (lead, trail) {
-                    (Some(lead), Some(trail)) => Some(crate::ui_controls::trailing_keeping(
-                        lead,
-                        trail,
-                        step::GAP_XS,
-                        keep,
-                    )),
-                    (lead, trail) => lead.or(trail),
+            let mut controls = SessionControls::default();
+            if !self.closed_elsewhere {
+                controls = self.session_controls(
+                    transitioning,
+                    accounts,
+                    offers,
+                    model_footer,
+                    shortcuts,
+                    fit,
+                    status_bar,
+                );
+                // The tightest footer sets the account with what the reader acts
+                // on, whose glyphs keep their width while a project's name gives
+                // way beside them.
+                if fit != FooterFit::Tight {
+                    status.extend(controls.account.take());
                 }
-            };
-            let mode = beside(permissions_control, spend, TIGHT_PERMISSIONS_LEAST);
-            beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
-                widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
-            })
-        } else {
-            widget::row::with_children(
-                [
-                    // First, where the room it leaves is no gap between others.
-                    controls.allow_edits,
-                    controls.model,
-                    permissions_control,
-                    spend,
-                ]
-                .into_iter()
-                .flatten(),
-            )
-            .spacing(step::GAP_XS)
-            .align_y(Alignment::Center)
-            .into()
-        };
-        let footer_row: Element<'_, Message> = if fit == FooterFit::Wide {
-            // The leading group wraps when the place is long; the trailing
-            // one holds the footer's far edge. The flex row stays shrink-wide
-            // inside a filling container: a filling flex row hands its width
-            // to every item as a minimum, setting each on a line of its own.
-            let mut leading = status;
-            leading.extend(actions);
-            widget::row::with_children(vec![
-                widget::container(
-                    widget::flex_row(leading)
-                        .spacing(step::GAP_XS as u16)
-                        .align_items(Alignment::Center),
+            }
+            if let Some(words) = connecting {
+                // The line is as tall with nothing to say yet.
+                status.push(footer_cell(
+                    widget::container(words.map_or_else(
+                        || widget::Space::new().into(),
+                        |words| -> Element<'_, Message> {
+                            crate::ui_controls::FadeText::caption(words).into()
+                        },
+                    ))
+                    .height(design::line_caption()),
+                ));
+            }
+            let notice = permissions::notice(snapshot).map(|notice| {
+                // A narrow footer shows the mark alone, so the tooltip says what
+                // it is waiting on.
+                let tip = if fit == FooterFit::Wide {
+                    crate::interaction::TipBody::from("Resolve blocked permissions")
+                } else {
+                    crate::interaction::RichTip::new("Resolve blocked permissions")
+                        .note(notice.to_string())
+                        .into()
+                };
+                let control = widget::button::custom(
+                    widget::row::with_children(
+                        std::iter::once(crate::ui_controls::passive_icon(
+                            Icon::Warning,
+                            design::COMPACT_ICON_SIZE,
+                        ))
+                        .chain((fit == FooterFit::Wide).then(|| {
+                            let warning = cosmic::theme::Text::Custom(design::warning_text);
+                            match notice {
+                                // A long tool name fades and "blocked" stays.
+                                permissions::Notice::One(tool) => crate::ui_controls::trailing(
+                                    crate::ui_controls::FadeText::caption(tool)
+                                        .limit(permissions::Notice::TOOL_CHARS)
+                                        .class(warning),
+                                    design::caption("blocked")
+                                        .class(warning)
+                                        .wrapping(iced::widget::text::Wrapping::None),
+                                    space::XS,
+                                ),
+                                many @ permissions::Notice::Many(_) => {
+                                    design::caption(many.to_string())
+                                        .class(warning)
+                                        .wrapping(iced::widget::text::Wrapping::None)
+                                        .into()
+                                }
+                            }
+                        })),
+                    )
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
                 )
-                .width(Length::Fill)
-                .into(),
-                trailing,
-            ])
-            .spacing(step::GAP_S)
-            .align_y(Alignment::Center)
-            .width(Length::Fill)
-            .into()
-        } else {
-            // The trailing controls keep their width while the account
-            // group gives up the remaining space, its name first, before what
-            // the reader acts on: a blocked permission and the schedule.
-            // The filling container holds the trailing group at the far
-            // edge, as in a wide pane, while the shrinkable inside it keeps
-            // the leading group at its natural width.
-            let status = widget::row::with_children(status)
-                .spacing(step::GAP_XS)
-                .align_y(Alignment::Center);
-            let leading: Element<'_, Message> = if actions.is_empty() {
-                status.into()
-            } else {
-                crate::ui_controls::trailing(
-                    status,
-                    widget::row::with_children(actions)
-                        .spacing(step::GAP_XS)
+                .name("Resolve blocked permissions")
+                .id(card_control_id(
+                    target.card,
+                    super::super::PERMISSION_RESOLVE_CONTROL,
+                ))
+                .class(crate::ui_controls::control_style(
+                    self.permission_picker,
+                    None,
+                ))
+                .padding(CONTROL_PADDING)
+                .on_press(action(Action::ResolvePermissions(target)));
+                crate::interaction::tooltip_above(control, tip)
+            });
+            // Money a reader is spending: two decimals, because four decimals of
+            // a dollar is a number nobody reads. Hidden by default; opt-in via
+            // composer status bar customization.
+            let cost = status_bar
+                .cost
+                .then(|| {
+                    usage
+                        .cost_microusd
+                        .map(|cost| {
+                            let cost = dollars(cost);
+                            (cost.clone(), cost)
+                        })
+                        .or_else(|| usage.cost_estimate.map(cost_estimate_label))
+                })
+                .flatten();
+            // Keep budget and cost together when the footer wraps.
+            let mut spend: Vec<Element<'_, Message>> = Vec::new();
+            let mut cost_shown = false;
+            // Until the provider reports a context window there is no proportion
+            // to draw, and the raw counts alone are nothing a reader acts on.
+            if status_bar.context
+                && let Some(meter) = ContextMeter::of(usage, context_display)
+            {
+                // A context budget is a quantity a reader acts on - compact now,
+                // or lose the thread - so it is drawn as a ring with its figure
+                // beside it. The linear capsule this replaces spent the width of a
+                // whole caption saying what the percentage already said.
+                //
+                // The raw counts are checked once, if ever, so they are held
+                // here rather than spending a permanent run of status-line
+                // width: the ring and its percentage are what a reader acts on.
+                // The tightest pane says the cost here too, rather than drop it,
+                // when cost is enabled.
+                let mut detail = meter.detail;
+                if fit == FooterFit::Tight
+                    && let Some((label, _)) = &cost
+                {
+                    detail.push_str(" · ");
+                    detail.push_str(label);
+                    cost_shown = true;
+                }
+                // The ring is a glyph; a screen reader hears what its tooltip
+                // says, which in the tightest pane is also the only figure.
+                let ring = crate::ui_controls::labelled(
+                    crate::ui_controls::budget_radial(meter.fraction),
+                    detail.clone(),
+                );
+                spend.push(crate::interaction::tooltip_above(
+                    widget::row::with_children(std::iter::once(ring).chain(
+                        (fit != FooterFit::Tight).then(|| {
+                            design::caption(meter.figure)
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .into()
+                        }),
+                    ))
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center),
+                    detail,
+                ));
+            }
+            if !cost_shown && let Some((label, tooltip)) = cost {
+                let caption =
+                    design::caption(label.clone()).wrapping(iced::widget::text::Wrapping::None);
+                spend.push(if label == tooltip {
+                    caption.into()
+                } else {
+                    crate::interaction::tooltip_above(caption, tooltip)
+                });
+            }
+            // A footer with nothing spent yet, as a fresh draft's is, ends on its
+            // last picker rather than on an empty cell's inset.
+            let spend = (!spend.is_empty()).then(|| {
+                footer_cell(
+                    widget::row::with_children(spend)
+                        .spacing(step::GAP_S)
                         .align_y(Alignment::Center),
-                    step::GAP_XS,
+                )
+            });
+            // Anchor the permissions popover directly to its trigger chip (or to
+            // the blocked-permissions notice when no mode chip is shown) so it
+            // aligns above the control that opened it, matching the model picker.
+            // When both toggles (or neither) are present, fall back to the footer
+            // row so either toggle closes cleanly while presses elsewhere dismiss.
+            let mut permissions_popup = self
+                .permission_picker
+                .then(|| self.permissions_view(available, content_width - 32.0, permission_footer));
+            let permissions_close = |toggles: &[&str]| {
+                self.picker_close(
+                    super::super::PERMISSION_PICKER_CONTROL,
+                    Action::PermissionPicker(target, false),
+                )
+                .placed_by_anchor(
+                    toggles
+                        .iter()
+                        .map(|control| card_control_id(target.card, control)),
                 )
             };
-            if fit == FooterFit::Tight {
-                // The leading group is little more than glyphs here, so it
-                // is sure of their room while the trailing one, its model's
-                // name first, is cut to the rest.
-                crate::ui_controls::trailing_apart(
-                    leading,
-                    trailing,
-                    step::GAP_S,
-                    TIGHT_LEADING_LEAST,
-                )
+            let (permissions_control, notice, anchor_on_footer) =
+                match (controls.permissions, notice) {
+                    (Some(trigger), None) => (
+                        Some(crate::ui_controls::scrolling_popover(
+                            trigger,
+                            permissions_popup.take(),
+                            widget::popover::Position::Top,
+                            permissions_close(&[super::super::PERMISSION_PICKER_CONTROL]),
+                        )),
+                        None,
+                        false,
+                    ),
+                    (None, Some(resolve)) => (
+                        None,
+                        Some(crate::ui_controls::scrolling_popover(
+                            resolve,
+                            permissions_popup.take(),
+                            widget::popover::Position::Top,
+                            permissions_close(&[super::super::PERMISSION_RESOLVE_CONTROL]),
+                        )),
+                        false,
+                    ),
+                    (permissions_control, notice) => (permissions_control, notice, true),
+                };
+            // What the reader acts on: a blocked permission and the schedule.
+            let mut actions: Vec<Element<'_, Message>> =
+                controls.account.into_iter().chain(notice).collect();
+            actions.extend(self.schedule_controls(fit, status_bar.schedule));
+            // Every item carries `CONTROL_PADDING` on each side, so the items
+            // themselves sit only `GAP_XS` apart, as the composer's controls do.
+            let trailing: Element<'_, Message> = if fit == FooterFit::Tight {
+                // Here the model's name gives way first, then the permission
+                // mode's; the icons, chevrons and context ring stay.
+                let beside = |lead: Option<Element<'a, Message>>,
+                              trail: Option<Element<'a, Message>>,
+                              keep: f32|
+                 -> Option<Element<'a, Message>> {
+                    match (lead, trail) {
+                        (Some(lead), Some(trail)) => Some(crate::ui_controls::trailing_keeping(
+                            lead,
+                            trail,
+                            step::GAP_XS,
+                            keep,
+                        )),
+                        (lead, trail) => lead.or(trail),
+                    }
+                };
+                let mode = beside(permissions_control, spend, TIGHT_PERMISSIONS_LEAST);
+                beside(controls.model, mode, TIGHT_MODEL_LEAST).unwrap_or_else(|| {
+                    widget::row::with_children(Vec::<Element<'a, Message>>::new()).into()
+                })
             } else {
+                widget::row::with_children(
+                    [
+                        // First, where the room it leaves is no gap between others.
+                        controls.allow_edits,
+                        controls.model,
+                        permissions_control,
+                        spend,
+                    ]
+                    .into_iter()
+                    .flatten(),
+                )
+                .spacing(step::GAP_XS)
+                .align_y(Alignment::Center)
+                .into()
+            };
+            let footer_row: Element<'_, Message> = if fit == FooterFit::Wide {
+                // The leading group wraps when the place is long; the trailing
+                // one holds the footer's far edge. The flex row stays shrink-wide
+                // inside a filling container: a filling flex row hands its width
+                // to every item as a minimum, setting each on a line of its own.
+                let mut leading = status;
+                leading.extend(actions);
                 widget::row::with_children(vec![
-                    widget::container(crate::ui_controls::shrinkable(leading))
-                        .width(Length::Fill)
-                        .into(),
+                    widget::container(
+                        widget::flex_row(leading)
+                            .spacing(step::GAP_XS as u16)
+                            .align_items(Alignment::Center),
+                    )
+                    .width(Length::Fill)
+                    .into(),
                     trailing,
                 ])
                 .spacing(step::GAP_S)
                 .align_y(Alignment::Center)
                 .width(Length::Fill)
                 .into()
-            }
-        };
-        let footer = if anchor_on_footer {
-            crate::ui_controls::scrolling_popover(
-                footer_row,
-                permissions_popup.take(),
-                widget::popover::Position::Top,
-                // The footer only places the picker above itself: a press on
-                // it, such as on its spend or status, is outside the picker,
-                // but for one on the chip or the blocked notice, which toggle
-                // it.
-                permissions_close(&[
-                    super::super::PERMISSION_PICKER_CONTROL,
-                    super::super::PERMISSION_RESOLVE_CONTROL,
-                ]),
-            )
-        } else {
-            footer_row
+            } else {
+                // The trailing controls keep their width while the account
+                // group gives up the remaining space, its name first, before what
+                // the reader acts on: a blocked permission and the schedule.
+                // The filling container holds the trailing group at the far
+                // edge, as in a wide pane, while the shrinkable inside it keeps
+                // the leading group at its natural width.
+                let status = widget::row::with_children(status)
+                    .spacing(step::GAP_XS)
+                    .align_y(Alignment::Center);
+                let leading: Element<'_, Message> = if actions.is_empty() {
+                    status.into()
+                } else {
+                    crate::ui_controls::trailing(
+                        status,
+                        widget::row::with_children(actions)
+                            .spacing(step::GAP_XS)
+                            .align_y(Alignment::Center),
+                        step::GAP_XS,
+                    )
+                };
+                if fit == FooterFit::Tight {
+                    // The leading group is little more than glyphs here, so it
+                    // is sure of their room while the trailing one, its model's
+                    // name first, is cut to the rest.
+                    crate::ui_controls::trailing_apart(
+                        leading,
+                        trailing,
+                        step::GAP_S,
+                        TIGHT_LEADING_LEAST,
+                    )
+                } else {
+                    widget::row::with_children(vec![
+                        widget::container(crate::ui_controls::shrinkable(leading))
+                            .width(Length::Fill)
+                            .into(),
+                        trailing,
+                    ])
+                    .spacing(step::GAP_S)
+                    .align_y(Alignment::Center)
+                    .width(Length::Fill)
+                    .into()
+                }
+            };
+            let footer = if anchor_on_footer {
+                crate::ui_controls::scrolling_popover(
+                    footer_row,
+                    permissions_popup.take(),
+                    widget::popover::Position::Top,
+                    // The footer only places the picker above itself: a press on
+                    // it, such as on its spend or status, is outside the picker,
+                    // but for one on the chip or the blocked notice, which toggle
+                    // it.
+                    permissions_close(&[
+                        super::super::PERMISSION_PICKER_CONTROL,
+                        super::super::PERMISSION_RESOLVE_CONTROL,
+                    ]),
+                )
+            } else {
+                footer_row
+            };
+            let live_footer = crate::interaction::context_menu_lazy(
+                widget::container(footer)
+                    .id(card_control_id(target.card, "chat-footer"))
+                    .padding(
+                        iced::Padding::from([0.0, step::GAP_M + FOOTER_INSET]).bottom(step::GAP_M),
+                    ),
+                move || composer_status_bar_menu(status_bar),
+            );
+            cagents_ui_kit::retained_subtree::RetainedSubtree::<
+                footer_retained::ChatFooterProps,
+                Message,
+            >::live(live_footer)
+            .with_size(iced::Size::new(Length::Fill, Length::Shrink))
+            .into()
         };
         let arrange = if fitted {
             super::super::layout::fitted_pane
@@ -4874,23 +4907,9 @@ impl Runtime {
                     .then(|| action(Action::ComposerRests))
             },
         );
-        let pane = widget::container(arrange(
-            body,
-            // Drawn a control's inset further out than the composer's glyphs,
-            // which every footer item then restores: see `footer_cell`.
-            // Right-clicking anywhere on the status bar opens its customization
-            // menu without taking horizontal space from the row.
-            crate::interaction::context_menu_lazy(
-                widget::container(footer)
-                    .id(card_control_id(target.card, "chat-footer"))
-                    .padding(
-                        iced::Padding::from([0.0, step::GAP_M + FOOTER_INSET]).bottom(step::GAP_M),
-                    ),
-                move || composer_status_bar_menu(status_bar),
-            ),
-        ))
-        .width(Length::Fill)
-        .height(pane_height);
+        let pane = widget::container(arrange(body, footer_element))
+            .width(Length::Fill)
+            .height(pane_height);
         let pane = widget::container(pane)
             .center_x(Length::Fill)
             .height(pane_height);

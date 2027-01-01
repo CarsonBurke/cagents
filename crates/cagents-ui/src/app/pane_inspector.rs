@@ -1119,6 +1119,46 @@ impl PlanSign {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times a retained closed pane-inspector toggle rebuilt.
+    static CLOSED_TOGGLE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn closed_toggle_builds() -> usize {
+    CLOSED_TOGGLE_BUILDS.with(std::cell::Cell::get)
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ClosedToggleProps {
+    app_theme: settings::AppTheme,
+    system_is_dark: bool,
+    system_is_high_contrast: bool,
+    ui_scale_bits: u32,
+    scale_factor_bits: u32,
+    typography_epoch: u64,
+    card: CardId,
+    id: widget::Id,
+    reach: ToggleReach,
+    plan: Option<PlanSign>,
+    modal_open: bool,
+}
+
+fn build_closed_toggle(props: &ClosedToggleProps) -> Element<'static, Message> {
+    #[cfg(test)]
+    CLOSED_TOGGLE_BUILDS.with(|builds| builds.set(builds.get() + 1));
+
+    pane_inspector_toggle_view(
+        props.card,
+        props.id.clone(),
+        false,
+        &props.reach,
+        props.plan.clone(),
+        props.modal_open,
+    )
+}
+
 /// The toggle of `card`'s inspector. With `plan`, while the inspector is
 /// closed, a quiet line under its glyph shows how far along the plan is, and
 /// its tooltip says the step.
@@ -2003,15 +2043,32 @@ impl Cagents {
         card: CardId,
         open: bool,
     ) -> Element<'static, Message> {
-        pane_inspector_toggle_view(
+        let id = self.pane_inspector_toggle_id(card);
+        let reach = ToggleReach::of(&self.settings);
+        let modal_open = self.modal_is_open();
+        if open {
+            let live = pane_inspector_toggle_view(card, id, true, &reach, None, modal_open);
+            return cagents_ui_kit::retained_subtree::RetainedSubtree::<ClosedToggleProps, Message>::live(live)
+                .with_size(iced::Size::new(Length::Shrink, Length::Shrink))
+                .into();
+        }
+        let system = self.core.system_theme().cosmic();
+        let props = ClosedToggleProps {
+            app_theme: self.settings.app_theme,
+            system_is_dark: system.is_dark,
+            system_is_high_contrast: system.is_high_contrast,
+            ui_scale_bits: self.settings.ui_scale.to_bits(),
+            scale_factor_bits: self.window_geometry.scale_factor.to_bits(),
+            typography_epoch: design::typography_epoch(),
             card,
-            self.pane_inspector_toggle_id(card),
-            open,
-            &ToggleReach::of(&self.settings),
-            // Open, it lists the plan itself.
-            (!open).then(|| self.plan_sign(card)).flatten(),
-            self.modal_is_open(),
-        )
+            id,
+            reach,
+            plan: self.plan_sign(card),
+            modal_open,
+        };
+        cagents_ui_kit::retained_subtree::RetainedSubtree::pure(props, build_closed_toggle)
+            .with_size(iced::Size::new(Length::Shrink, Length::Shrink))
+            .into()
     }
 
     /// What `card`'s inspector says while closed of the plan its chat's agent
@@ -2338,3 +2395,46 @@ impl Cagents {
 
 #[cfg(test)]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod closed_toggle_retention_tests {
+    use super::*;
+    use cosmic::iced::advanced::{layout, widget::Tree};
+
+    #[test]
+    fn closed_inspector_toggle_retains_across_unchanged_frames_and_invalidates_on_change() {
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let card = app.workspace.focused().expect("focused card");
+        let renderer = crate::app::tests::headless_renderer();
+        let limits = layout::Limits::new(iced::Size::ZERO, iced::Size::new(200.0, 48.0));
+
+        let mut tree = Tree::empty();
+        let mut render = |app: &Cagents, open: bool| {
+            let mut element = app.pane_inspector_toggle(card, open);
+            tree.diff(element.as_widget_mut());
+            let _ = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+        };
+
+        let builds0 = closed_toggle_builds();
+        render(&app, false);
+        let builds1 = closed_toggle_builds();
+        assert_eq!(builds1, builds0 + 1);
+
+        render(&app, false);
+        render(&app, false);
+        assert_eq!(closed_toggle_builds(), builds1);
+
+        // Transitioning to open uses live mode, then closing rebuilds retained.
+        render(&app, true);
+        assert_eq!(closed_toggle_builds(), builds1);
+        render(&app, false);
+        assert_eq!(closed_toggle_builds(), builds1 + 1);
+
+        // Changing theme invalidates the retained closed toggle.
+        app.settings.app_theme = settings::AppTheme::Light;
+        render(&app, false);
+        assert_eq!(closed_toggle_builds(), builds1 + 2);
+    }
+}

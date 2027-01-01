@@ -1599,7 +1599,7 @@ impl Cagents {
 
     /// The slot `card` is in, and whether it is the marked one, while the
     /// window shows its workspace.
-    fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
+    pub(super) fn slots_tab_slot(&self, card: CardId) -> Option<(usize, bool)> {
         if !self.slots_ui.installed {
             return None;
         }
