@@ -22969,8 +22969,8 @@ fn permissions_popover_anchors_to_its_trigger_and_falls_back_to_footer() {
         measure_overlay(&runtime, 720.0, Some(PERMISSION_PICKER_CONTROL));
     let narrow_trigger = narrow_trigger.unwrap();
     assert!(
-        narrow_scroll.x >= crate::ui_controls::SCROLLING_FRAME - 0.5
-            && narrow_scroll.x + narrow_scroll.width + crate::ui_controls::SCROLLING_FRAME <= 720.5,
+        narrow_scroll.x >= design::BORDER_WIDTH - 0.5
+            && narrow_scroll.x + narrow_scroll.width + design::BORDER_WIDTH <= 720.5,
         "clamped popover should stay inside the pane: {narrow_scroll:?}"
     );
     assert!(
@@ -23051,8 +23051,8 @@ fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
             "New chats · Last used",
         ),
         (
-            crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
-                - design::SCROLLBAR_GUTTER,
+            design::PERMISSIONS_POPOVER_WIDTH
+                - 2.0 * (crate::ui_controls::SCROLLING_FRAME - space::XS),
             DefaultPart::PermissionMode,
             "New Claude Code chats start with what you used last.",
         ),

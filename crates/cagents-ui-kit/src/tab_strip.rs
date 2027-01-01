@@ -43,6 +43,12 @@ pub fn shared_tab_width(count: usize, natural: f32, room: f32) -> f32 {
     fitting.max(SHRUNK_TAB_WIDTH.min(natural))
 }
 
+/// The narrowest strip, the control pinned after the tabs included, that
+/// shows `count` tabs without scrolling.
+pub fn narrowest_strip(count: usize) -> f32 {
+    2.0 * EDGE_INSET + count as f32 * (SHRUNK_TAB_WIDTH + SPACING) + design::PRIMARY_CONTROL_SIZE
+}
+
 /// How wide the scrolling row of a [`reorderable`] strip is: `count` tabs
 /// `width` wide after its inset, each followed by its gap.
 fn row_width(count: usize, width: f32) -> f32 {
@@ -391,6 +397,12 @@ mod tests {
         assert_eq!(shared_tab_width(30, 420.0, 1_200.0), SHRUNK_TAB_WIDTH);
         assert_eq!(shared_tab_width(30, 420.0, 400.0), SHRUNK_TAB_WIDTH);
         assert_eq!(shared_tab_width(30, 420.0, 100.0), SHRUNK_TAB_WIDTH);
+        // The narrowest strip for some tabs gives each exactly that width.
+        for count in 1..6 {
+            let room = narrowest_strip(count) - design::PRIMARY_CONTROL_SIZE;
+            assert!((shared_tab_width(count, 420.0, room) - SHRUNK_TAB_WIDTH).abs() < 0.01);
+            assert!(shared_tab_width(count, 420.0, room + 10.0) > SHRUNK_TAB_WIDTH);
+        }
     }
 
     #[test]

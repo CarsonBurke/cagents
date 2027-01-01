@@ -695,12 +695,11 @@ impl Cagents {
             }
             Shows::Popup(Popup::Device) => super::device_ui::POPOVER_WIDTH + 2.0 * space::XS,
             Shows::Popup(Popup::Phone) => {
-                super::phone_ui::phone_popover_width() + 2.0 * crate::ui_controls::SCROLLING_FRAME
+                crate::ui_controls::scrolling_popover_width(super::phone_ui::phone_popover_width())
             }
-            Shows::Popup(Popup::Accounts(_)) => {
-                super::account_ui::account_popover_width()
-                    + 2.0 * crate::ui_controls::SCROLLING_FRAME
-            }
+            Shows::Popup(Popup::Accounts(_)) => crate::ui_controls::scrolling_popover_width(
+                super::account_ui::account_popover_width(),
+            ),
             Shows::Overlay => self.window_overlay_width(),
             Shows::Modal => 0.0,
         };
