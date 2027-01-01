@@ -5246,6 +5246,62 @@ class Trim(unittest.TestCase):
         # file system would mark a read.
         self.assertEqual(os.stat(dependency[1]).st_atime, read)
 
+    def test_workspace_units_used_last_stay_within_the_budget_over_all_profiles(self):
+        target = self.slot / "src/target"
+        def unit(profile, crate, source, hours):
+            """A unit of 1 MiB that a build used `hours` ago."""
+            listed = target / profile / f"deps/{crate}-{hours}a.d"
+            files = {target / profile / f".fingerprint/{crate}-{hours}a/lib-{crate}": b"fingerprint",
+                     listed: f"lib{crate}-{hours}a.rlib: {source}\n".encode(),
+                     target / profile / f"deps/lib{crate}-{hours}a.rlib": os.urandom(1 << 20)}
+            for path, content in files.items():
+                path.parent.mkdir(parents=True, exist_ok=True)
+                with open(path, "wb") as file:
+                    file.write(content)
+                    file.flush()
+                    os.fsync(file.fileno())  # Btrfs counts no blocks before.
+                os.utime(path, (time.time() - hours * 3600,) * 2)
+            return target / profile / f".fingerprint/{crate}-{hours}a/lib-{crate}"
+        newest = unit("debug", "newest", "src/lib.rs", 1)
+        crossing = unit("dev-runtime", "crossing", "src/lib.rs", 2)
+        older = unit("debug", "older", "crates/older/src/lib.rs", 3)
+        oldest = unit("dev-runtime", "oldest", "src/lib.rs", 4)
+        dependency = unit("debug", "dependency", "/registry/dependency/src/lib.rs", 5)
+        before = {path: os.stat(path) for path in (newest, crossing, dependency)}
+        now = time.time()
+        sweep = self.agent["sweep_dependencies"]
+        self.assertEqual(sweep(str(self.slot), now - 3 * 86400, now - 2 * 86400), 0)
+        moved = sweep(str(self.slot), now - 3 * 86400, now - 2 * 86400, 3 << 19)
+        self.assertGreaterEqual(moved, 2 << 20)
+        self.assertEqual([path.exists() for path in (newest, crossing, older, oldest, dependency)],
+                         [True, True, False, False, True])
+        self.assertFalse((target / "debug/deps/libolder-3a.rlib").exists())
+        # What stays keeps its times, which Cargo and the next sweep compare.
+        for path, status in before.items():
+            after = os.stat(path)
+            self.assertEqual((after.st_atime_ns, after.st_mtime_ns), (status.st_atime_ns, status.st_mtime_ns))
+
+    def test_a_kept_units_next_read_is_dated(self):
+        """Also under relatime, which leaves the access time of a file read
+        after its last change alone for a day."""
+        if os.statvfs(self.slot).f_flag & os.ST_NOATIME:
+            self.skipTest("this file system keeps no access times")
+        fingerprint = self.slot / "src/target/debug/.fingerprint/member-1a/lib-member"
+        listed = self.slot / "src/target/debug/deps/member-1a.d"
+        for path, content in ((fingerprint, "fingerprint"), (listed, "libmember-1a.rlib: src/lib.rs\n")):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content)
+            os.utime(path, (time.time() - 7200, time.time() - 10800))
+        # The build that compiled the next crate read it, which the file
+        # system dates; under relatime no later read is for a day.
+        fingerprint.read_text()
+        read = os.stat(fingerprint).st_atime_ns
+        time.sleep(0.05)
+        now = time.time()
+        self.agent["sweep_dependencies"](str(self.slot), now - 3 * 86400, now - 2 * 86400, 1 << 30)
+        fingerprint.read_text()
+        self.assertGreater(os.stat(fingerprint).st_atime_ns, read)
+
     def test_a_stale_examples_executable_goes_with_its_unit(self):
         profile = self.slot / "src/target/debug"
         def written(path, days):

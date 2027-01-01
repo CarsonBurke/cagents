@@ -1927,12 +1927,19 @@ fw16 removing them freed about 39% of the slots' incremental state. It then keep
 incremental state of the crates the slot compiled most recently until they
 fill `CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB` (default 20), the one that crosses
 it included, and moves the rest out of the target; with `0` it keeps none. Every
-6 hours it also moves out compiled units no build has looked at for 3 days,
+2 hours it also moves out compiled units no build has looked at for 3 days,
 such as old versions after a dependency update, and a workspace member's unit
 (its dependency list names a relative source outside `vendor/`) after 48 hours:
 its sources change all the time, so a build needing it again mostly compiles it
 again anyway. Under `relatime`, which updates an access time at most daily,
-that unit has gone unread for at least a day. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
+that unit has gone unread for at least a day. Of the members' units left, it keeps
+those builds used last until they fill 30 GiB (`WORKSPACE_BUDGET` in
+`scripts/cargo-offload`), and moves the rest out: a slot is lent to many
+checkouts a day, each leaving its own copy of every large crate, and with only
+the 48 hours to bound them slots on fw16 reached 75–180 GiB, filled the disk
+and had others emptied, so most builds started cold. So that a small crate every
+build needs does not look old, the sweep sets the times of each kept unit's
+fingerprint to what they are, after which `relatime` dates its next read. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
 as idle; it used to hide its whole profile from the sweep. Cargo reads the fingerprint
 of every unit in a build's graph, even one it doesn't compile, so a unit is
 dated by its fingerprint and its outputs: a build dependency's rlib or a
@@ -1946,7 +1953,7 @@ rebuilt; an example's output whose unit has gone goes once as idle. From 1.100, 
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
 `CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB` and the [guard's](#compilation-jobs-and-shared-build-directories)
 default, when a lease finds no other slot to empty and none still being emptied,
-or less than 16 GiB is free beyond the floor, a slot keeps a quarter of the budget, its dependencies are looked
+or less than 16 GiB is free beyond the floor, a slot keeps a quarter of the incremental budget, its dependencies are looked
 through at once, and the lease does the same to every other slot no lease
 holds, under that slot's locks; it holds their lease locks shared, which no
 lease, admission or hold takes for a running build. A crate whose session a `rustc` holds stays,
