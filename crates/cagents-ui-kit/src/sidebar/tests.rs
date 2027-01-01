@@ -5870,6 +5870,31 @@ fn navigation_rows(
     }
 }
 
+/// The [`navigation_rows`] inside retained rows, which the list's layout has
+/// only the bounds of.
+#[derive(Default)]
+struct KeptRows(Vec<(cosmic::iced::Rectangle, Vec<cosmic::iced::Rectangle>)>);
+
+impl cosmic::iced::advanced::widget::Operation for KeptRows {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&Id>,
+        bounds: cosmic::iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(crate::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+            let layout = Layout::with_offset(bounds.position() - node.bounds().position(), node);
+            navigation_rows(layout, &mut self.0);
+        }
+    }
+}
+
 fn grid_fixture() -> SidebarModel {
     let mut entry = project();
     // The first worktree is the repository itself, so `main` is the
@@ -5989,8 +6014,13 @@ fn navigation_rows_share_one_content_grid() {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 512.0)),
         );
-        let mut rows = Vec::new();
+        let mut rows = KeptRows::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut rows);
+        let mut rows = rows.0;
         navigation_rows(Layout::new(&node), &mut rows);
+        rows.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
         rows
     };
     // `RowInteraction::group` stashes its header's layout for sticky
@@ -15763,6 +15793,8 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     let mut element = make(false);
     let mut tree = Tree::new(&element);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 640.0));
+    // The list's own layout, with that of each channel's row.
+    let whole = 1 + display_project().channels.len();
     let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
     let start = layouts();
     let node = element
@@ -15781,7 +15813,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
                 .layout(&mut tree, &renderer, &limits),
         );
     }
-    assert_eq!(layouts() - start, 1, "an unchanged list keeps its layout");
+    assert_eq!(
+        layouts() - start,
+        whole,
+        "an unchanged list keeps its layout"
+    );
 
     // An event the rows ignore leaves a pending window relayout pending.
     let mut messages = Vec::new();
@@ -15807,7 +15843,7 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     );
     assert_eq!(
         layouts() - start,
-        1,
+        whole,
         "another widget's relayout keeps the list's"
     );
 
@@ -15816,7 +15852,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 2, "new limits lay the list out again");
+    assert_eq!(
+        layouts() - start,
+        2 * whole,
+        "new limits lay the list out again"
+    );
     element = make(true);
     tree.diff(element.as_widget_mut());
     drop(element.as_widget_mut().layout(
@@ -15824,7 +15864,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 3, "a rebuilt list is laid out again");
+    assert_eq!(
+        layouts() - start,
+        3 * whole,
+        "a list whose rows all changed is laid out again"
+    );
 }
 
 /// A row content that notes each update, cursor query and overlay
@@ -16775,13 +16819,17 @@ fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
 
 /// The list reconciles its own named states when it is rebuilt, so a
 /// focused row stays focused when it moves, as it does when a project
-/// before it is added.
+/// before it is added. It says what it now should, and a row that only moved
+/// is not laid out again.
 #[test]
-fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
+fn rebuilt_cached_project_list_keeps_moved_rows() {
     use cosmic::iced::advanced::widget::operation;
     #[derive(Default)]
-    struct Focused(Option<Id>);
-    impl operation::Operation for Focused {
+    struct Shown {
+        focused: Option<Id>,
+        texts: Vec<String>,
+    }
+    impl operation::Operation for Shown {
         fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
             operate(self);
         }
@@ -16792,8 +16840,11 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
             state: &mut dyn operation::Focusable,
         ) {
             if state.is_focused() {
-                self.0 = id.cloned();
+                self.focused = id.cloned();
             }
+        }
+        fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+            self.texts.push(text.to_owned());
         }
     }
     let renderer = headless_renderer();
@@ -16809,7 +16860,18 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
     other.channels.clear();
     other.pull_requests.clear();
     let before = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
-    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, display_project()]);
+    let mut moved = display_project();
+    moved.channels[0] = SidebarChannel::new(
+        moved.channels[0].id,
+        "Planning the release".into(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        1,
+    );
+    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, moved]);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
     let mut element = crate::retained_subtree::view_pure(
         SidebarProjectsProps::capture(&before, &state, false, false),
@@ -16832,15 +16894,25 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
         SidebarProjectsProps::capture(&after, &state, false, false),
         build_project_list,
     );
+    let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
+    let start = layouts();
     tree.diff(element.as_widget_mut());
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut focused = Focused::default();
+    assert_eq!(
+        layouts() - start,
+        2,
+        "the list and the renamed channel are laid out, not the other channel"
+    );
+    let mut shown = Shown::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
-    assert_eq!(focused.0, Some(focus));
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+    assert_eq!(shown.focused, Some(focus));
+    let drawn = |title: &str| shown.texts.iter().any(|text| text == title);
+    assert!(drawn("Planning the release"), "{:?}", shown.texts);
+    assert!(!drawn("Planning"), "{:?}", shown.texts);
 }
 
 #[test]

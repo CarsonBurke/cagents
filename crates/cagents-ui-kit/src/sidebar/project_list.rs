@@ -3058,7 +3058,8 @@ impl MemberViews<'_> {
                     Arc::from(nav.query.as_str()),
                     nav.channel_offers(channel.id),
                 );
-                (content, &channel.deletion)
+                let enabled = !modal_open && channel.deletion != Some(RowDeletion::Deleting);
+                return RowInteraction::retained_channel(content, channel, nav, enabled);
             }
             Member::Worktree(at) => {
                 let worktree = &project.worktrees[at];
@@ -3778,7 +3779,7 @@ fn compact_project<'a>(
     let query: Arc<str> = Arc::from(nav.query.as_str());
     let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
         let row = SelectionRow::Channel(channel.id);
-        let element = RowInteraction::selectable(
+        let element = RowInteraction::retained_channel(
             retained_channel_view(
                 entity,
                 channel,
@@ -3790,7 +3791,7 @@ fn compact_project<'a>(
                 Arc::clone(&query),
                 nav.channel_offers(channel.id),
             ),
-            row,
+            channel,
             nav,
             !modal_open && channel.deletion != Some(RowDeletion::Deleting),
         );
@@ -4800,7 +4801,7 @@ fn retained_channel_view(
         query,
         offers,
     };
-    crate::retained_subtree::view_pure_nested(props, build_retained_channel_row)
+    crate::retained_subtree::view_pure_row(props, build_retained_channel_row)
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].

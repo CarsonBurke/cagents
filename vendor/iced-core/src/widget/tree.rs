@@ -464,6 +464,26 @@ impl Tree {
             return;
         }
 
+        // Children already in the order of their names need no index.
+        fn name(id: &Option<Id>) -> Option<&str> {
+            match id {
+                Some(Id(Internal::Custom(_, name))) => Some(name.as_ref()),
+                _ => None,
+            }
+        }
+        if self.children.len() == new_children.len()
+            && self
+                .children
+                .iter()
+                .zip(&new_ids)
+                .all(|(child, id)| name(&child.id) == name(id))
+        {
+            for (child, new) in self.children.iter_mut().zip(new_children) {
+                diff(child, new);
+            }
+            return;
+        }
+
         // Match by identity, then assemble in the new widget order. Keeping
         // matched children at their old indices can hand a widget its sibling's
         // state after a reorder; truncating first also loses surviving names.
