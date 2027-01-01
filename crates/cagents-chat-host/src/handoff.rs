@@ -46,6 +46,10 @@ pub struct Staged {
 /// Stages `source`'s history for `replacement`'s account. It refuses an
 /// alternate account whose copy of the conversation has diverged.
 pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> {
+    stage_as(source, replacement, Staging::Active)
+}
+
+fn stage_as(source: &Session, replacement: &Session, staging: Staging) -> Result<Staged, String> {
     let provider = source.launch.provider;
     let (source, destination, bases) = locate(source, replacement)?;
     let bases = bases
@@ -53,7 +57,7 @@ pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> 
         .map(stage_base)
         .collect::<io::Result<Vec<_>>>()
         .map_err(rollouts::stays)?;
-    stage_transcript(source, destination, Staging::Active)
+    stage_transcript(source, destination, staging)
         .and_then(|mut staged| {
             staged.bases = bases;
             if provider == Provider::Claude {
@@ -71,33 +75,56 @@ pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> 
 /// Prepares history from a removed, at-rest account for `replacement`.
 /// In addition to everything [`stage`] copies, this handles a Codex thread
 /// whose rollout was compressed (including one already copied or materialized
-/// on `replacement` during an earlier account removal).
+/// on `replacement` during an earlier account removal). A conversation that
+/// went on under `replacement` since it was copied there stays as it is.
 pub fn stage_removed(source: &Session, replacement: &Session) -> Result<Staged, String> {
-    if source.launch.provider == Provider::Codex {
-        let (id, original, target) = homes(source, replacement)?;
-        if let Some((src, dst)) =
-            rollouts::compressed_removed(&original, &target, id).map_err(rollouts::stays)?
-        {
-            let staged = if dst.extension().is_some_and(|ext| ext == "zst") {
-                stage_transcript(
-                    src,
-                    dst,
-                    Staging::Idle {
-                        clean: false,
-                        accept_extension: false,
-                    },
-                )
-            } else {
-                verify_existing_transcript(src, dst, inventory::codex::decoded)
-            };
-            return staged.map_err(|error| {
-                format!(
-                    "The conversation history could not be prepared on the alternate account: {error}"
-                )
-            });
-        }
+    if let Some(compressed) = compressed_removed(source, replacement)? {
+        let (source, destination) = compressed.map_err(rollouts::stays)?;
+        let staged = match decode_for(&destination) {
+            Some(decode) => verify_existing_transcript(source, destination, decode),
+            None => stage_transcript(
+                source,
+                destination,
+                Staging::Idle {
+                    clean: false,
+                    accept_extension: false,
+                },
+            ),
+        };
+        return staged.map_err(|error| {
+            format!(
+                "The conversation history could not be prepared on the alternate account: {error}"
+            )
+        });
     }
-    stage(source, replacement)
+    stage_as(
+        source,
+        replacement,
+        Staging::Idle {
+            clean: true,
+            accept_extension: true,
+        },
+    )
+}
+
+/// The compressed rollout of a removed account's Codex conversation and its
+/// destination, or why that can't move. None where it has no such rollout.
+fn compressed_removed(
+    source: &Session,
+    replacement: &Session,
+) -> Result<Option<io::Result<(PathBuf, PathBuf)>>, String> {
+    if source.launch.provider != Provider::Codex {
+        return Ok(None);
+    }
+    let (id, original, target) = homes(source, replacement)?;
+    Ok(rollouts::compressed_removed(&original, &target, id).transpose())
+}
+
+/// How a compressed rollout is read to compare it with its `destination`. One
+/// that is compressed too has to be the same file.
+fn decode_for(destination: &Path) -> Option<Decode> {
+    let compressed = destination.extension().is_some_and(|ext| ext == "zst");
+    (!compressed).then_some(inventory::codex::decoded as Decode)
 }
 
 enum Publication {
@@ -230,18 +257,55 @@ pub fn stays(source: &Session, replacement: &Session) -> Option<String> {
     .map(rollouts::stays)
 }
 
+/// As [`stays`], for what [`stage_removed`] refuses.
+pub fn stays_removed(source: &Session, replacement: &Session) -> Option<String> {
+    match compressed_removed(source, replacement).ok()? {
+        Some(Ok(_)) => None,
+        Some(Err(error)) => Some(error)
+            .filter(|error| !rollouts::unreadable(error))
+            .map(rollouts::stays),
+        None => stays(source, replacement),
+    }
+}
+
 /// Whether `replacement`'s account has the conversation of `source` with other
 /// messages than it has here, which [`stage`] never replaces. Reads all that
 /// both have in common, so it is for after a move was refused.
 pub fn diverged(source: &Session, replacement: &Session) -> bool {
-    let compare = || -> io::Result<Overlap> {
+    let compare = || {
         let (path, destination, _) = locate(source, replacement).map_err(io::Error::other)?;
-        let mut copy = open_transcript(&destination)?;
-        require_regular(&copy)?;
-        let history = History::open(&path, None)?;
-        overlap(&mut copy, &mut history.read()?)
+        compare_copy(&path, &destination, None)
     };
     matches!(compare(), Ok(Overlap::Extended | Overlap::Divergent))
+}
+
+/// As [`diverged`], for what [`stage_removed`] refuses.
+pub fn diverged_removed(source: &Session, replacement: &Session) -> bool {
+    let compare = || match compressed_removed(source, replacement).map_err(io::Error::other)? {
+        Some(compressed) => {
+            let (path, destination) = compressed?;
+            let decode = decode_for(&destination);
+            let found = compare_copy(&path, &destination, decode)?;
+            Ok(match (found, decode) {
+                // A copy is only ever made of a whole compressed file, and one
+                // that is unpacked there is only ever added to.
+                (Overlap::Extended, None) | (Overlap::Start(_), Some(_)) => Overlap::Divergent,
+                (found, _) => found,
+            })
+        }
+        None => {
+            let (path, destination, _) = locate(source, replacement).map_err(io::Error::other)?;
+            compare_copy(&path, &destination, None)
+        }
+    };
+    matches!(compare(), Ok::<_, io::Error>(Overlap::Divergent))
+}
+
+fn compare_copy(path: &Path, destination: &Path, decode: Option<Decode>) -> io::Result<Overlap> {
+    let mut copy = open_transcript(destination)?;
+    require_regular(&copy)?;
+    let history = History::open(path, decode)?;
+    overlap(&mut copy, &mut history.read()?)
 }
 
 /// The conversation's identity and its account's home, with links resolved,

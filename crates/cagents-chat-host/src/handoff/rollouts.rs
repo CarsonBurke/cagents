@@ -734,9 +734,45 @@ mod tests {
         ));
     }
 
+    /// Someone who archived an account with its chats moved can have gone on in
+    /// one before they open its old entry, which then leads to what is there.
+    #[test]
+    fn a_removed_accounts_chat_that_went_on_elsewhere_stays_as_it_is_there() {
+        use super::super::{diverged_removed, stage_removed, stays_removed};
+
+        let branch = Branch::new();
+        let homes = &branch.homes;
+        let (source, replacement) = (homes.session("original"), homes.session("alternate"));
+        let open = || stage_removed(&source, &replacement)?.commit_after_close();
+        open().unwrap();
+        let kept = homes.home("alternate").join(named(homes.id));
+        let original = fs::read(homes.home("original").join(named(homes.id))).unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), original);
+
+        let went_on = [&original[..], b"{\"type\":\"response_item\"}\n"].concat();
+        fs::write(&kept, &went_on).unwrap();
+        assert!(!diverged_removed(&source, &replacement));
+        open().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), went_on);
+        // An account still in use can have written what it has here last.
+        assert!(stage(&source, &replacement).is_err());
+
+        // Only the beginning of it there is completed.
+        let (beginning, _) = original.split_at(original.len() - 5);
+        fs::write(&kept, beginning).unwrap();
+        open().unwrap();
+        assert_eq!(fs::read(&kept).unwrap(), original);
+
+        fs::write(&kept, "something else\n").unwrap();
+        assert!(matches!(open(), Err(error) if error.contains("divergent")));
+        assert!(diverged_removed(&source, &replacement));
+        assert_eq!(stays_removed(&source, &replacement), None);
+        assert_eq!(fs::read(&kept).unwrap(), b"something else\n");
+    }
+
     #[test]
     fn removed_account_compressed_rollout_stages_verifies_and_guards_symlinks_and_index() {
-        use super::super::stage_removed;
+        use super::super::{diverged_removed, stage_removed, stays_removed};
 
         let homes = Homes::new();
         let plain_rel = named(homes.id);
@@ -751,6 +787,8 @@ mod tests {
 
         // Live stage still refuses compressed rollouts, while stage_removed copies them.
         assert!(stage(&source, &replacement).is_err());
+        assert!(stays(&source, &replacement).is_some());
+        assert_eq!(stays_removed(&source, &replacement), None);
         stage_removed(&source, &replacement)
             .unwrap()
             .commit_after_close()
@@ -769,6 +807,7 @@ mod tests {
         let altered_zst = zstd::stream::encode_all(altered.as_slice(), 3).unwrap();
         fs::write(alternate.join(&zst_rel), &altered_zst).unwrap();
         assert!(stage_removed(&source, &replacement).is_err());
+        assert!(diverged_removed(&source, &replacement));
         fs::remove_file(alternate.join(&zst_rel)).unwrap();
 
         // Materialized plain `.jsonl` (extended continuation) on target verifies without overwriting.
@@ -778,17 +817,20 @@ mod tests {
             .commit_after_close()
             .unwrap();
         assert_eq!(fs::read(alternate.join(&plain_rel)).unwrap(), altered);
+        assert!(!diverged_removed(&source, &replacement));
         assert!(!alternate.join(&zst_rel).exists());
 
         // Divergent materialized plain `.jsonl` on target is refused.
         fs::write(alternate.join(&plain_rel), b"divergent\n").unwrap();
         assert!(stage_removed(&source, &replacement).is_err());
+        assert!(diverged_removed(&source, &replacement));
         fs::remove_file(alternate.join(&plain_rel)).unwrap();
 
         // A symlinked plain sibling on target (or source) is refused instead of ignored.
         let outside = homes.directory.path().join("outside.jsonl");
         fs::write(&outside, &plain_bytes).unwrap();
         std::os::unix::fs::symlink(&outside, alternate.join(&plain_rel)).unwrap();
+        assert!(stays_removed(&source, &replacement).is_some());
         assert!(matches!(
             stage_removed(&source, &replacement),
             Err(error) if error.contains("unreadable rollout file")

@@ -1963,7 +1963,7 @@ fn a_codex_conversation_that_can_not_move_waits_for_its_own_account() {
             &chat.chat,
             &chat.accounts.default.id(),
             (None, None),
-            |other| history_stays(&chat.chat, other).is_some(),
+            |other| history_stays(&chat.chat, other, false).is_some(),
         )
     };
     assert_eq!(has_room(), Ok(true), "a whole history can move");
@@ -3218,8 +3218,34 @@ fn a_chat_whose_account_was_removed_takes_its_history_along() {
         return;
     }
     let (chat, begin, _) = paused_on_a_removed_account();
+    continue_as_the_person(&chat, &begin);
+}
+
+/// Its history was copied when the account was removed, and someone went on
+/// with it there before they opened it here again.
+#[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+)]
+fn a_chat_whose_account_was_removed_goes_on_from_what_the_other_account_has() {
+    if isolated_retained() {
+        return;
+    }
+    let (chat, begin, _) = paused_on_a_removed_account();
+    let own = std::fs::read_to_string(chat.history(&chat.accounts.default)).unwrap();
+    let there = chat.history(&chat.accounts.other);
+    std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+    let went_on = format!("{own}{{\"type\":\"later\"}}\n");
+    std::fs::write(&there, &went_on).unwrap();
+    continue_as_the_person(&chat, &begin);
+    let kept = std::fs::read_to_string(there).unwrap();
+    assert!(kept.starts_with(&went_on), "{kept}");
+}
+
+fn continue_as_the_person(chat: &Limited, begin: &Begin) {
     let source = begin.wait.session.clone();
-    let replacement = replacement(&chat, &source);
+    let replacement = replacement(chat, &source);
     let successor = replacement.id;
     let answer = crate::host::chat::recover_account(
         &chat.host,

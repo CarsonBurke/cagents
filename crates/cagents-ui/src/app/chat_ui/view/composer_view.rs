@@ -21,6 +21,7 @@ fn transfer_row<'a>(
 /// Said of the account of a chat that nobody tied to it.
 const MOVES_WHEN_OUT: &str =
     "If this account runs out, your next message moves to one with usage left.";
+const STAYS_WHEN_OUT: &str = "Pinned to this account. The chat stays on it, even when it runs out.";
 
 /// The footer's controls for the conversation's account and agent, each absent
 /// where it is hidden or there is nothing to choose.
@@ -1569,6 +1570,10 @@ impl Runtime {
                 "Your next message moves the chat here from {last}."
             )),
             (None, None) if !self.is_draft() => tip.note(MOVES_WHEN_OUT),
+            _ => tip,
+        };
+        let tip = match accounts.held {
+            Some(HeldBy::Conversation) if !self.is_draft() => tip.note(STAYS_WHEN_OUT),
             _ => tip,
         };
         let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);
