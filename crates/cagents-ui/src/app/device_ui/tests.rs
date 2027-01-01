@@ -4,6 +4,7 @@ use crate::workspace_model::{
     ModelProject,
     delta::{EditEffects, EditReceipt},
 };
+use cosmic::widget::text_editor;
 use iced::advanced::widget::{Operation as WidgetOperation, operation};
 use iced::runtime::{UserInterface, user_interface::Cache};
 use workspace_model_sync::{ModelRequest, ModelUpdate, test_server};
@@ -6795,9 +6796,10 @@ fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal(
     empty_runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
     app.cards
         .insert(empty_card, CardRuntime::Repository(Box::new(empty_runtime)));
+    let generation = app.durable.generation;
     Arc::make_mut(&mut app.durable).cards.push(CardState {
         id: empty_card,
-        generation: app.durable.generation,
+        generation,
         title: "report.pdf".into(),
         width_fraction: 0.5,
         existence: Existence::Open,
