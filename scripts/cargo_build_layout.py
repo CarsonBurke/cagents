@@ -32,6 +32,9 @@ HASHED_LIBRARY = re.compile(r"lib.+-[0-9a-f]{16}\.(rlib|rmeta)")
 # The other, where it assembles an rlib or staticlib (tempfile's ".tmp"
 # prefix and six random letters or digits, then ".temp-archive").
 RUSTC_SCRATCH = re.compile(r"rmeta[0-9A-Za-z]{6}|\.tmp[0-9A-Za-z]{6}\.temp-archive")
+# The installation that the switch contract tests in crates/cagents-host make
+# beside the program they test, which outlives a test that was killed.
+TEST_SCRATCH = re.compile(r"switch-contract-[0-9A-Za-z]{6}")
 PROFILE_PARTS = (".fingerprint", "deps", "build")
 PROFILE_MARKERS = {*PROFILE_PARTS, "incremental"}
 PROFILE_LOCKS = (".cargo-lock", ".cargo-artifact-lock", ".cargo-build-lock")
@@ -220,8 +223,9 @@ class BuildProfile:
     build_script_outputs: tuple[Path, ...] = ()
     seed_parts: tuple[Path, ...] = ()
     clone_probe: Path | None = None
-    # rustc's scratch directories in deps/, recognized only for a caller
-    # handling old build debris; see RUSTC_SCRATCH.
+    # rustc's scratch directories in deps/ and a test's beside it, recognized
+    # only for a caller handling old build debris; see RUSTC_SCRATCH and
+    # TEST_SCRATCH.
     scratch: tuple[Path, ...] = ()
     # For such a caller too, outputs in examples/ named after a unit no
     # fingerprint is left of: Cargo builds a unit again without one, so
@@ -246,7 +250,8 @@ class BuildProfile:
         directories beside the profile's own that hold no unit's output:
         empty ones, such as the `extensions/` a program run from the profile
         made beside itself, and `doc/`, where a build script such as stylo's
-        writes documentation.
+        writes documentation. What a killed test left there is scratch, as
+        rustc's is.
         They are never members of an evictable unit and do not by themselves
         establish a known layout.
         """
@@ -258,7 +263,11 @@ class BuildProfile:
             # Do not mistake a supported subset for a complete private layout
             # when Cargo introduces another directory alongside it.
             entries = _entries(build, parents_checked=True)
+            scratch = []
             for entry in entries:
+                if pass_strays and TEST_SCRATCH.fullmatch(entry.name) and stat.S_ISDIR(entry.lstat().st_mode):
+                    scratch.append(entry)
+                    continue
                 if (stat.S_ISDIR(entry.lstat().st_mode)
                         and entry.name not in PROFILE_MARKERS | {"examples"}
                         and not (pass_strays and (entry.name == "doc" or _empty(entry)))):
@@ -283,7 +292,6 @@ class BuildProfile:
             outputs = {key: [] for key in legacy_units}
             dependencies = list(_files(target, ".d"))
             probe = None
-            scratch = []
             for output in _entries(build / "deps", parents_checked=True):
                 match = LEGACY_UNIT.fullmatch(output.name.split(".", 1)[0])
                 mode = output.lstat().st_mode
@@ -483,7 +491,7 @@ def last_use(parts):
             return None
         if stat.S_ISDIR(status.st_mode):
             used, size = _newest_file(path)
-            if RUSTC_SCRATCH.fullmatch(path.name):
+            if RUSTC_SCRATCH.fullmatch(path.name) or TEST_SCRATCH.fullmatch(path.name):
                 # It may hold nothing yet.
                 used = max(used, status.st_mtime)
         elif stat.S_ISREG(status.st_mode):

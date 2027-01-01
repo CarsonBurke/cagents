@@ -5187,6 +5187,22 @@ class Trim(unittest.TestCase):
                                                      archive, archiving)],
                          [False, False, False, True, True, False, True])
 
+    def test_what_a_killed_test_left_does_not_hide_the_profile_and_goes_once_idle(self):
+        profile = self.slot / "src/target/debug"
+        stale = profile / ".fingerprint/old-crate-1a/lib-old_crate"
+        stale.parent.mkdir(parents=True)
+        stale.write_bytes(b"output")
+        left = profile / "switch-contract-rDIE3J"
+        running = profile / "switch-contract-MHWWzj"
+        for installation in (left, running):
+            (installation / "versions/one/bin").mkdir(parents=True)
+            (installation / "versions/one/bin/cagents").write_text("")
+        for path in (stale, left / "versions/one/bin/cagents", left):
+            os.utime(path, (time.time() - 4 * 86400,) * 2)
+        self.assertGreaterEqual(self.agent["sweep_dependencies"](str(self.slot), time.time() - 3 * 86400), 0)
+        self.assertEqual([path.exists() for path in (stale, left, running)], [False, False, True])
+        self.assertFalse((self.slot / self.agent["UNREADABLE_PROFILES"]).exists())
+
     def test_an_empty_stray_directory_does_not_hide_the_profile_and_an_unreadable_one_is_named(self):
         profile = self.slot / "src/target/debug"
         stale = profile / ".fingerprint/old-crate-1a/lib-old_crate"
