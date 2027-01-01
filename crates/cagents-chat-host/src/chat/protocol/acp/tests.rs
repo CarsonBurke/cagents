@@ -5912,6 +5912,59 @@ fn an_image_is_sent_inline_only_to_an_agent_that_reads_them() {
     });
 }
 
+/// A screenshot a tool took is an image beneath its step, as it is for the
+/// other providers, whoever ran the tool and when the chat is read again.
+#[test]
+fn an_image_a_tool_returns_is_shown_beneath_its_step() {
+    let content = json!([
+        {"type": "content", "content": {"type": "text", "text": "Took a screenshot"}},
+        {"type": "content", "content": {"type": "image", "mimeType": "image/png", "data": "iVBORw0KGgo="}},
+        {"type": "content", "content": {"type": "image", "mimeType": "text/html", "data": "PGI+"}},
+    ]);
+    let call = |id: &str| {
+        json!({"sessionUpdate": "tool_call", "toolCallId": id, "title": "Screenshot",
+            "kind": "other", "status": "completed", "content": content})
+    };
+    let shows = |items: &[&Item], id: &str| {
+        let [step, image] = items else {
+            panic!("{items:?}");
+        };
+        assert_eq!(step.id, format!("tool:{id}"));
+        assert!(
+            matches!(&step.content, ItemContent::Tool { output, .. } if output == "Took a screenshot")
+        );
+        assert_eq!(image.id, format!("tool:{id}/image/0"));
+        assert_eq!(image.role, Role::Assistant);
+        assert!(
+            matches!(&image.content, ItemContent::Image { path, .. } if path == "data:image/png;base64,iVBORw0KGgo=")
+        );
+    };
+    let mut acp = adapter(&[], None);
+    let session = ready(&mut acp);
+    prompt(&mut acp, "look");
+    let step = acp.receive(update(&session, call("shot"))).unwrap();
+    shows(&items(&step), "shot");
+
+    let child = "7a0e2f4c-93a5-4b1e-8d0a-3c1f0e5b6a77:shot";
+    let step = acp.receive(update(&session, call(child))).unwrap();
+    let own: Vec<_> = step
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::SubagentItem { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    shows(&own, child);
+
+    let mut reopened = adapter(&[], Some("s"));
+    reopened.session = Some("s".into());
+    reopened.replay = Some(history::Replay::default());
+    reopened.receive(update("s", call("shot"))).unwrap();
+    let (replayed, _, _) = reopened.replay.take().unwrap().finish();
+    shows(&replayed.iter().collect::<Vec<_>>(), "shot");
+}
+
 /// A file no agent takes inline, such as a spreadsheet, and an image larger
 /// than the agent takes inline, both go as `resource_link`s to their
 /// absolute paths, and the transcript shows each as the file it is.

@@ -976,6 +976,42 @@ pub(super) fn block_text(block: &Value) -> Option<&str> {
     }
 }
 
+/// The address of the image in a content block, unless the transcript can't
+/// hold it.
+pub(super) fn block_image(block: &Value) -> Option<String> {
+    let (mime, data) = block["mimeType"].as_str().zip(block["data"].as_str())?;
+    let path = format!("data:{mime};base64,{data}");
+    (block["type"] == "image"
+        && mime.starts_with("image/")
+        && path.len() <= chat::MAX_INLINE_IMAGE_URL_BYTES)
+        .then_some(path)
+}
+
+/// The images among what `update` says its call produced, as items named after
+/// the call's own, which shows only text.
+pub(super) fn images(update: &Value) -> Vec<(String, ItemContent)> {
+    let id = update["toolCallId"].as_str().unwrap_or_default();
+    update["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|block| block["type"] == "content")
+        .filter_map(|block| block_image(&block["content"]))
+        .enumerate()
+        .map(|(index, path)| {
+            (
+                format!("tool:{id}/image/{index}"),
+                ItemContent::Image {
+                    path,
+                    description: "Tool image".into(),
+                    reference: None,
+                    steered: false,
+                },
+            )
+        })
+        .collect()
+}
+
 fn diff(block: &Value) -> Option<FileChange> {
     let path = block["path"].as_str().filter(|path| !path.is_empty())?;
     let after = block["newText"].as_str()?;

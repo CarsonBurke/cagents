@@ -20,8 +20,8 @@
 //! own conversation is looked at, and one whose steps have come to rest is
 //! listed as finished; one that takes up work again is listed working.
 use super::subagent_records::{ChildState, Records, Stamp};
-use super::tool_item;
 use super::tools::{self, CallEnd, Calls};
+use super::{call_items, tool_item};
 use crate::chat::{Event, ItemContent, ToolStatus, antigravity_tool};
 use crate::notifications::Kind;
 use serde_json::Value;
@@ -480,10 +480,12 @@ impl Subagents {
             });
         }
         if let Some((item, content)) = item {
-            events.push(Event::SubagentItem {
-                id: known.subagent.clone(),
-                item: tool_item(item, content),
-            });
+            events.extend(
+                call_items(item, content, update).map(|item| Event::SubagentItem {
+                    id: known.subagent.clone(),
+                    item,
+                }),
+            );
         }
         // A child watched in the background has ended only when its
         // conversation shows it: a streamed tool can finish mid-work, or
