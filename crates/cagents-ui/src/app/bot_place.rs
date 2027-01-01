@@ -57,6 +57,14 @@ impl BotPlace {
     }
 }
 
+/// What the chats in a bot's place have to say.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct News {
+    chats: crate::sidebar::AttentionSummary,
+    /// What they left running, in words.
+    running: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     /// Where the window was when the last update ended.
@@ -83,7 +91,7 @@ pub(super) struct State {
     channels: HashSet<ChannelId>,
     /// What the chats in the bots' places have to say, as the sidebar was
     /// last told.
-    news: HashMap<Uuid, crate::sidebar::AttentionSummary>,
+    news: HashMap<Uuid, News>,
     /// The model whose newest runs were last filed with their bots.
     filed: Option<(Uuid, u64)>,
     /// The run last opened in its bot's place, and the bot; see
@@ -93,7 +101,15 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn news(&self, bot: Uuid) -> crate::sidebar::AttentionSummary {
-        self.news.get(&bot).copied().unwrap_or_default()
+        self.news
+            .get(&bot)
+            .map(|news| news.chats)
+            .unwrap_or_default()
+    }
+
+    /// What the chats in `bot`'s place left running, in words.
+    pub(super) fn running(&self, bot: Uuid) -> Option<&str> {
+        self.news.get(&bot)?.running.as_deref()
     }
 }
 
@@ -605,15 +621,28 @@ impl Cagents {
 
     /// What the chats in each bot's place have to say, as a channel's row
     /// says it of the channel's. Few panes have anything to.
-    fn bot_news(&self) -> HashMap<Uuid, crate::sidebar::AttentionSummary> {
-        let mut news = HashMap::<_, crate::sidebar::AttentionSummary>::new();
+    fn bot_news(&self) -> HashMap<Uuid, News> {
+        let mut news = HashMap::<_, News>::new();
         for card in &self.durable.cards {
             let summary = self.sidebar_state.card_attention(card.id);
             if card.existence.is_open()
                 && summary != crate::sidebar::AttentionSummary::default()
                 && let Some(bot) = self.card_bot_place(card.id)
             {
-                news.entry(bot).or_default().add(summary);
+                let news = news.entry(bot).or_default();
+                news.chats.add(summary);
+                if let Some((state, background)) = self.sidebar_state.card_background(card.id) {
+                    let now = crate::chat::now_ms().unwrap_or_default();
+                    let brief = background.brief(state, now);
+                    let brief = crate::hidden_text::shown_line(&brief);
+                    match &mut news.running {
+                        Some(running) => {
+                            running.push_str(" · ");
+                            running.push_str(&brief);
+                        }
+                        none => *none = Some(brief.into_owned()),
+                    }
+                }
             }
         }
         news

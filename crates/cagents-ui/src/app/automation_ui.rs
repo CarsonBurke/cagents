@@ -358,16 +358,8 @@ impl Cagents {
             .iter()
             .map(|row| {
                 let news = self.bot_places.news(row.id);
-                // A chat may ask something after the run that began it ended.
-                let end = if news.waits_on_user() {
-                    Some(cagents_ui_kit::bot::End::WaitsForInput)
-                } else {
-                    cagents_ui_kit::bot::End::of(row)
-                };
-                let working = news.activity() == Some(crate::agent::ActivityState::Working)
-                    || row.active_firing.is_some()
-                        && row.waiting.is_none()
-                        && row.last_state != Some(crate::automations::FiringState::Waiting);
+                let running = self.bot_places.running(row.id).map(str::to_owned);
+                let standing = cagents_ui_kit::bot::Standing::of(row, news, running);
                 crate::sidebar::SidebarBot {
                     id: row.id,
                     project: projects.get(&row.id).copied(),
@@ -375,14 +367,14 @@ impl Cagents {
                     name: crate::hidden_text::shown_line(&row.name).into_owned(),
                     pinned: row.pinned,
                     enabled: row.enabled,
-                    working,
                     warning: bot_warning(row),
                     notice: self.notification_ui.automation_notice(row.id).cloned(),
                     unread: news.unread > 0,
                     trigger_summary: cagents_ui_kit::bot::trigger_words(row),
-                    facts: cagents_ui_kit::bot::facts(row, &calendar),
-                    end,
-                    states: cagents_ui_kit::bot::states(row),
+                    facts: cagents_ui_kit::bot::facts(row, &standing, &calendar),
+                    end: standing.end,
+                    doing: standing.doing,
+                    states: cagents_ui_kit::bot::states(row, &standing),
                     offers: cagents_ui_kit::bot::Offers::of(row),
                     builtin_key: row.builtin.as_ref().map(|r| r.key.clone()),
                     selected: here == Some(row.id),

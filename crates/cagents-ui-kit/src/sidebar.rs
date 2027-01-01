@@ -328,7 +328,6 @@ pub struct SidebarBot {
     pub name: String,
     pub pinned: bool,
     pub enabled: bool,
-    pub working: bool,
     pub warning: Option<BotWarning>,
     /// What a notice says of it that nobody has looked at, as that it missed a
     /// run.
@@ -336,10 +335,12 @@ pub struct SidebarBot {
     /// Whether a chat in its place has something nobody has read.
     pub unread: bool,
     pub trigger_summary: String,
-    /// Where it runs, how its last run went and what starts it, for its tip.
+    /// Where it runs, how it stands and what starts it, for its tip.
     pub facts: String,
-    /// What its row says at its end.
+    /// What holds it up, which its row ends in.
     pub end: Option<crate::bot::End>,
+    /// What it does meanwhile.
+    pub doing: Option<crate::bot::Doing>,
     /// The states a search finds it by.
     pub states: Vec<String>,
     pub offers: crate::bot::Offers,
@@ -417,15 +418,24 @@ impl SidebarBot {
     /// Whether it asks something, is held up or failed. As with a chat, mere
     /// news isn't that.
     pub fn needs_attention(&self) -> bool {
-        self.warning.is_some() || self.end == Some(crate::bot::End::WaitsForInput)
+        self.warning.is_some() || self.asks()
+    }
+
+    /// Whether a chat of its waits for the person.
+    pub fn asks(&self) -> bool {
+        matches!(self.end, Some(crate::bot::End::Asks(_)))
+    }
+
+    pub fn working(&self) -> bool {
+        self.doing == Some(crate::bot::Doing::Working)
     }
 
     /// Whether what its notice says is what its row is marked for, which its
     /// page tells more of.
     pub fn marked_for_notice(&self) -> bool {
         self.notice.is_some()
-            && !self.working
-            && self.end != Some(crate::bot::End::WaitsForInput)
+            && !self.working()
+            && !self.asks()
             && self.warning.as_ref().is_none_or(|warning| !warning.failed)
     }
 }
@@ -4550,11 +4560,7 @@ impl NavigationListState {
 
     /// Whether the Attention list names `bot` under its project.
     fn lists_bot(&self, bot: &SidebarBot) -> bool {
-        self.held_in_list(
-            SelectionRow::Bot(bot.id),
-            bot.needs_attention(),
-            bot.end == Some(crate::bot::End::WaitsForInput),
-        )
+        self.held_in_list(SelectionRow::Bot(bot.id), bot.needs_attention(), bot.asks())
     }
 
     /// Whether the Attention list's main section lists `channel`.

@@ -890,8 +890,8 @@ fn history_shows_when_an_accepted_run_waits_for_a_slot_or_busy_agent() {
         shown_states(&state),
         [
             "Waiting for an agent slot",
-            "Waiting for agent",
-            "Waiting",
+            "Starts when the agent's turn ends",
+            "Not started yet",
             "Starting",
         ]
     );

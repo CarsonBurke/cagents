@@ -1873,6 +1873,11 @@ other devices as you. The switch in the inspector beside a bot's chat does the s
 allows beside it. The search button above the list finds a name, a folder, what starts a
 bot or a state: try `paused`, `failed` or `waiting`.
 
+A bot's row ends in [the marks a chat's does](#see-which-agents-are-working-or-waiting),
+for what it is doing now. A grey clock is a run that starts by itself later, as once an
+agent slot is free. Point at the row to read what it waits for, and what its chat is
+still running.
+
 When cagents pauses an automation itself, it says why and what to do next: on
 the automation's page, in its row, in a notification that opens it, and in
 `cagents automation list` and `show`. Once that is seen to, turn it on again to carry on.
@@ -3797,6 +3802,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   - A **small dot**: something finished, and you haven't looked at it. The
     row's tooltip says how much is new. Unread work isn't listed under
     **Show projects needing attention**, which is for the first two.
+  - A **turning ring**: an agent is at work. An **hourglass** of the same
+    color: its turn is over or waits, and something it started still runs in the
+    background.
 - A failed mark outlasts looking at the chat, closing the window and restarting,
   and every window shows it. It goes once you retry or continue the chat, or
   choose **Mark as done** in the row's menu.
