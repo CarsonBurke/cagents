@@ -5,7 +5,7 @@
     "headline": "Chat with OpenCode, and chats whose agent is still working no longer look stopped after an update.",
     "new": [
       "Chat with OpenCode, once it is installed, beside Claude, Codex, Antigravity, Muse and Oh My Pi.",
-      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments. Steward is in its + menu.",
+      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments.",
       "Formulas are drawn in Markdown files and pull request descriptions, as they are in chats.",
       "In Settings → Keyboard, click a shortcut and press the new keys to change it.",
       "The folder button in the inspector now lists the files in cagents; Show in file manager is in its ⋯ menu."
