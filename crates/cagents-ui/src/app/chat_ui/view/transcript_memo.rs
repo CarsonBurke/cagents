@@ -82,6 +82,12 @@ pub(super) enum RowBuild {
         paging_earlier: bool,
         disabled: bool,
     },
+    /// Earlier history that couldn't be loaded, where none is known to come
+    /// before the window but the provider says there is some.
+    EarlierFailed {
+        notice: HistoryNotice,
+    },
+    Beginning(String),
     EmptyState {
         page: super::saved_view::EmptyPage,
     },
@@ -138,6 +144,9 @@ struct GlobalKey {
     reset_controls_hash: Option<u64>,
     notice_context_hash: u64,
     schedule_stops_hash: u64,
+    /// Whether the window begins with the task another chat started this one
+    /// with, which its row says.
+    starts_with_task: bool,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -147,6 +156,7 @@ struct PrefixKey {
     paging_earlier: bool,
     paging_disabled: bool,
     history_notice: Option<HistoryNotice>,
+    beginning: Option<String>,
     empty_state: Option<super::saved_view::EmptyPage>,
     /// `(incident_index, key_hash, revision, card)` for unanchored notices.
     unanchored: Vec<(usize, u64, u64, bool)>,
@@ -816,6 +826,19 @@ impl Runtime {
                 unloaded.before,
                 history_notice.clone(),
             ));
+        } else if let Some(notice) = (history_notice.clone())
+            .filter(|notice| !matches!(notice, HistoryNotice::Taken { .. }))
+            .filter(|_| self.snapshot.has_earlier && !paging_earlier)
+        {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: hash_value(&notice),
+                estimate: 80.0,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::EarlierFailed { notice },
+            });
         } else if self.snapshot.has_earlier {
             specs.push(LogicalRowSpec {
                 key: 0,
@@ -828,6 +851,20 @@ impl Runtime {
                     paging_earlier,
                     disabled: paging_disabled,
                 },
+            });
+        }
+        let beginning = self.beginning();
+        if let Some(says) = &beginning {
+            specs.push(LogicalRowSpec {
+                key: 0,
+                revision: hash_value(says),
+                // As tall as it is drawn, so whoever reaches the top of the chat
+                // isn't moved by measuring it.
+                estimate: design::line_body() + 2.0 * step::GAP_S,
+                aliases: Rc::from([]),
+                rhythm: Some(Rhythm::Opening),
+                footer: 0.0,
+                build: RowBuild::Beginning(says.clone()),
             });
         }
         let empty_state = self.nothing_said().then(|| {
@@ -869,6 +906,7 @@ impl Runtime {
             paging_earlier,
             paging_disabled,
             history_notice,
+            beginning,
             empty_state,
             unanchored: unanchored_key,
         };
@@ -1283,6 +1321,7 @@ impl Runtime {
             reset_controls_hash,
             notice_context_hash,
             schedule_stops_hash,
+            starts_with_task: self.starts_with_task(),
         };
 
         let (prefix_key, prefix_specs) = self.build_prefix_specs(unloaded, reset_controls);
@@ -2043,6 +2082,14 @@ impl Runtime {
                 paging_earlier,
                 disabled,
             } => earlier_history_view(self.target, *paging_earlier, *disabled),
+            RowBuild::EarlierFailed { notice } => self.history_notice(notice.clone()),
+            RowBuild::Beginning(says) => widget::container(
+                crate::ui_controls::fade_text(says.clone())
+                    .class(cosmic::theme::Text::Custom(design::muted_text)),
+            )
+            .center_x(Length::Fill)
+            .padding(step::GAP_S)
+            .into(),
             RowBuild::EmptyState {
                 page: super::saved_view::EmptyPage::Unread { retries: true },
             } => widget::container(self.history_notice(HistoryNotice::Failed {
@@ -2410,6 +2457,13 @@ mod tests {
         }
     }
 
+    /// Where the first turn's first message is, below the gap above it.
+    fn first_message_row(runtime: &Runtime) -> usize {
+        let memo = runtime.transcript_memo.borrow();
+        let start = memo.turns[0].flat_range.start;
+        start + usize::from(memo.descriptors[start].space)
+    }
+
     #[test]
     fn invalidates_correctly_on_fold_copy_find_theme_width_and_history_prepend() {
         let mut items = seeded_turns(12);
@@ -2515,9 +2569,12 @@ mod tests {
         let before_theme = render(&runtime, 720.0, false);
         let after_dark = render(&runtime, 720.0, true);
         assert_eq!(runtime.transcript_memo.borrow().turn_rebuilds, 30);
+        // The rows above the first turn, such as the chat's beginning, take
+        // their colors as they are drawn, and a gap has none.
+        let first = first_message_row(&runtime);
         assert_ne!(
-            after_dark.descriptors[0].revision,
-            before_theme.descriptors[0].revision
+            after_dark.descriptors[first].revision,
+            before_theme.descriptors[first].revision
         );
 
         // 6. Width change invalidates all turns and updates estimates.
@@ -2539,8 +2596,9 @@ mod tests {
         });
         let after_prepend = render(&runtime, 320.0, true);
         assert!(after_prepend.descriptors.len() > before_len);
+        let first = first_message_row(&runtime);
         assert!(
-            after_prepend.descriptors[0]
+            after_prepend.descriptors[first]
                 .aliases
                 .contains(&scroll::item_id("older-prompt")),
             "prepended history must appear at the start of the cached descriptor table"

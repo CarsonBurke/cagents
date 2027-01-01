@@ -15,6 +15,7 @@ use crate::terminal_ipc::{
 
 use super::{
     ControlClient, ControlError, IO_TIMEOUT, Signer, message_name, reply_error, sign_here,
+    unwritten,
 };
 
 /// Longer than the daemon spends asking the accounts' CLIs, so its answer
@@ -1211,7 +1212,8 @@ impl ControlClient {
             self.run.proof.clone(),
             capability,
             request,
-        )?;
+        )
+        .map_err(|error| unwritten(self.protocol, error))?;
         if budget.is_some_and(|budget| budget.reply.is_none()) {
             self.stream
                 .set_read_timeout(None)

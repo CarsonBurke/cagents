@@ -98,7 +98,7 @@ impl State {
 }
 
 impl Cagents {
-    fn bot_summary(&self, id: Uuid) -> Option<&crate::automations::Summary> {
+    pub(super) fn bot_summary(&self, id: Uuid) -> Option<&crate::automations::Summary> {
         self.automation_ui
             .summaries()
             .iter()

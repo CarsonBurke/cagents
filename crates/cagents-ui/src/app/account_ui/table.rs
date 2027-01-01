@@ -998,7 +998,7 @@ fn heading<'a>(
     // a card under it says so itself.
     if let Some(notice) = notice {
         name.push(crate::ui_controls::FadeText::caption(notice).into());
-        if missing {
+        if missing && !state.is_unsupported(provider) {
             name.push(install_button(state, provider));
         }
     }
@@ -1135,7 +1135,7 @@ fn group<'a>(
         && (provider != Provider::Omp || state.omp_problem().is_none())
     {
         let notice = match crate::device::selected() {
-            Some(device) => super::missing_device_cli(provider, &device.name),
+            Some(device) => state.missing_on_device(provider, &device.name),
             None => format!("{} isn’t installed", probe::cli_name(provider)),
         };
         return heading(app, provider, layout, false, Some(notice));
@@ -1204,6 +1204,7 @@ fn group<'a>(
     // A missing CLI stops every account of the provider, so the group says
     // so once, with its remedy, rather than each row reporting a failed check.
     if lines.is_empty() || missing {
+        let installable = missing && !state.is_unsupported(provider);
         let notice = match state
             .omp_problem()
             .filter(|_| provider == Provider::Omp && lines.is_empty())
@@ -1213,10 +1214,11 @@ fn group<'a>(
                 probe::cli_name(provider)
             ),
             None if missing => match crate::device::selected() {
-                Some(device) => format!(
+                Some(device) if installable => format!(
                     "{}. Install runs its maker's own command there.",
-                    super::missing_device_cli(provider, &device.name)
+                    state.missing_on_device(provider, &device.name)
                 ),
+                Some(device) => format!("{}.", state.missing_on_device(provider, &device.name)),
                 None => format!(
                     "{} isn't installed on this computer. Install runs its maker's own command in a terminal.",
                     probe::cli_name(provider)
@@ -1234,7 +1236,7 @@ fn group<'a>(
                 .width(Length::Fill)
                 .into(),
         ];
-        if missing {
+        if installable {
             notice.push(install_button(state, provider));
         }
         lines.push(

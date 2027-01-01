@@ -1677,6 +1677,107 @@ fn a_missing_cli_is_explained_once_for_the_group_with_its_remedy() {
     );
 }
 
+/// A device whose cagents predates a provider can't run it whatever is
+/// installed there, so its window names the cagents, in Accounts and in a
+/// chat's notice, and offers no installation that wouldn't help.
+#[test]
+fn a_provider_a_devices_cagents_predates_asks_for_a_newer_cagents() {
+    const CHILD: &str = "CAGENTS_TEST_DEVICE_PREDATES_PROVIDER";
+    if std::env::var_os(CHILD).is_none() {
+        let directory = tempfile::tempdir().unwrap();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!(
+                    "{module}::a_provider_a_devices_cagents_predates_asks_for_a_newer_cagents"
+                ),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("HOME", directory.path())
+            .env("XDG_CONFIG_HOME", directory.path().join("config"))
+            .env("XDG_DATA_HOME", directory.path().join("data"))
+            .env("XDG_STATE_HOME", directory.path().join("state"))
+            .env("XDG_CACHE_HOME", directory.path().join("cache"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use crate::new_agents::{Standing, Unavailable};
+
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let configuration = crate::device::configuration_path().unwrap();
+    std::fs::create_dir_all(configuration.parent().unwrap()).unwrap();
+    std::fs::write(
+        configuration,
+        br#"{"devices":[{"name":"laptop","host":"fixture.invalid"}]}"#,
+    )
+    .unwrap();
+    // Selection is configuration-only: no SSH is started.
+    crate::device::select(Some("laptop")).unwrap();
+    let read = |app: &mut Cagents, installed| {
+        let generation = app.account_ui.discovery_generation;
+        drop(app.update(Message::AccountUi(Action::RemoteLoaded(
+            generation,
+            Ok(Box::new(
+                crate::app::account_ui::app_tests::accounts_snapshot(
+                    Registry::default(),
+                    installed,
+                ),
+            )),
+        ))));
+    };
+    let mut listed: std::collections::BTreeMap<_, _> = Provider::ALL
+        .into_iter()
+        .map(|provider| (provider, true))
+        .collect();
+    listed.remove(&Provider::Vibe);
+    read(&mut app, listed.clone());
+    assert_eq!(
+        app.account_ui.standing(Provider::Vibe),
+        Standing::Unavailable(Unavailable::Unsupported)
+    );
+    assert_eq!(
+        app.account_ui.provider_settings_status(Provider::Vibe),
+        "Mistral Vibe needs a newer cagents on laptop"
+    );
+    assert_eq!(
+        app.missing_provider_note(Provider::Vibe, true, false),
+        "Mistral Vibe needs a newer cagents on laptop. Update cagents there, or choose another model."
+    );
+    let texts = rendered_texts(group(&app, Provider::Vibe, &layout(1_100.0), None), 1_100.0);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("needs a newer cagents on laptop")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Install")),
+        "{texts:?}"
+    );
+
+    // Updated, it says whether the CLI is there like any other.
+    listed.insert(Provider::Vibe, false);
+    read(&mut app, listed);
+    assert_eq!(
+        app.account_ui.standing(Provider::Vibe),
+        Standing::Unavailable(Unavailable::NotInstalled)
+    );
+    let texts = rendered_texts(group(&app, Provider::Vibe, &layout(1_100.0), None), 1_100.0);
+    assert!(
+        texts.iter().any(|text| text.starts_with("Install")),
+        "{texts:?}"
+    );
+}
+
 /// A window with a linked Codex home, whose menu can offer to forget it,
 /// and the directory holding the home.
 pub(in crate::app) fn linked_home(app: &mut Cagents) -> (AccountId, tempfile::TempDir) {

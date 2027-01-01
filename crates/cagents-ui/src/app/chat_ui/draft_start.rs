@@ -3680,7 +3680,8 @@ impl Cagents {
             runtime.page_request = Some((page, runtime.snapshot.generation));
             match page {
                 view::Page::Earlier => {
-                    runtime.earlier_asked = Some(runtime.parent_scroll().content())
+                    runtime.earlier_asked = Some(runtime.parent_scroll().content());
+                    runtime.earlier_page_asked();
                 }
                 view::Page::Newer | view::Page::Latest => {
                     runtime.later_asked = Some(runtime.parent_scroll().content())

@@ -94,6 +94,25 @@ struct Attempt {
     failed: bool,
 }
 
+/// What a chat said and held as its earlier messages were asked for.
+#[derive(Default)]
+pub(super) struct AskedOver {
+    asked: bool,
+    error: Option<String>,
+    /// The first item, by its ID.
+    first: Option<String>,
+}
+
+/// Whether `error` may be why the agent ended. That it did can be published
+/// after the error itself.
+pub(super) fn ends_agent(snapshot: &Snapshot, error: &str) -> bool {
+    snapshot.exited || failure::says_agent_ended(error)
+}
+
+fn first_item(snapshot: &Snapshot) -> Option<String> {
+    snapshot.items.first().map(|item| item.id.clone())
+}
+
 /// A page that is not asked for again by itself.
 pub(super) struct PageFailure {
     pub(super) page: view::Page,
@@ -458,7 +477,7 @@ impl Runtime {
     pub(super) fn space_left_by(&self, pending: &commands::PendingCommand) -> Option<view::Page> {
         let scroll = self.parent_scroll();
         let provider_page = pending.page == Some(view::Page::Earlier)
-            && self.snapshot.history.unfetched.unwrap_or(0) > 0;
+            && (self.snapshot.history.unfetched.unwrap_or(0) > 0 || self.offers_earlier());
         let provider_seek =
             pending.seeks() && self.deferred_page == Some(HistoryNavigation::ContinueSeek);
         if provider_page || provider_seek {
@@ -514,6 +533,65 @@ impl Runtime {
         if !goes_again {
             self.history_space.failure = Some((edge, PageFailure { page, reason }));
         }
+    }
+
+    /// Remembers what the chat says and holds as earlier messages are asked
+    /// for, by which [`Self::refusal_in`] knows how that ended.
+    pub(super) fn earlier_page_asked(&mut self) {
+        self.page_asked_over = AskedOver {
+            asked: true,
+            error: self.snapshot.error.clone(),
+            first: first_item(&self.snapshot),
+        };
+    }
+
+    /// Why the provider sent no earlier messages, where `snapshot` ends the
+    /// wait for them. Codex and Oh My Pi take the request, and refuse it only
+    /// later, as an error of the chat: one that is new, or the same again,
+    /// with nothing loaded. An agent that ended meanwhile says why at the
+    /// chat's end.
+    pub(super) fn refusal_in(&self, snapshot: &Snapshot) -> Option<String> {
+        let error = snapshot.error.as_ref()?;
+        let earlier = snapshot.has_earlier || snapshot.history.unfetched.unwrap_or(0) > 0;
+        let asked = &self.page_asked_over;
+        (earlier
+            && !ends_agent(snapshot, error)
+            && asked.asked
+            && asked.first == first_item(snapshot)
+            && (asked.error.as_ref() != Some(error) || self.page_refusal.as_ref() == Some(error)))
+        .then(|| error.clone())
+    }
+
+    /// The provider answered `error` in place of earlier messages. Where they
+    /// would stand says so, and the chat itself hasn't failed: its end says
+    /// nothing of it.
+    pub(super) fn earlier_page_refused(&mut self, error: String) {
+        self.page_missed(view::Page::Earlier, Some(error.clone()));
+        self.said_above(error);
+    }
+
+    /// Takes `error`, which stands in place of the earlier messages, from the
+    /// chat's end, also where the chat has still to report it.
+    pub(super) fn said_above(&mut self, error: String) {
+        if self.page_refusal.as_ref() == Some(&error) || ends_agent(&self.snapshot, &error) {
+            return;
+        }
+        if self.snapshot.error.as_ref() == Some(&error)
+            && self.page_asked_over.error.as_ref() != Some(&error)
+        {
+            if let Some(index) = self.failures.iter().rposition(|note| note.text == error) {
+                self.failures.remove(index);
+            }
+            self.unplaced_failures.retain(|notice| *notice != error);
+        }
+        self.page_refusal = Some(error);
+    }
+
+    /// The error the provider last reported about the chat, leaving out why
+    /// earlier messages didn't come.
+    pub(super) fn provider_error(&self) -> Option<&str> {
+        (self.snapshot.error.as_deref())
+            .filter(|error| self.page_refusal.as_deref() != Some(*error))
     }
 
     fn shows_parent_history(&self) -> bool {

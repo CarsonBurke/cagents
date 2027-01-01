@@ -468,12 +468,20 @@ pub enum Reply {
     Home {
         path: PathBuf,
         shell: String,
+        #[serde(serialize_with = "crate::agent::for_older::known_keys")]
         environment: std::collections::BTreeMap<
             crate::agent::Provider,
             std::collections::BTreeMap<String, String>,
         >,
     },
-    Accounts(#[serde(with = "wire_json")] serde_json::Value),
+    /// An [`AccountSnapshot`].
+    Accounts(
+        #[serde(
+            serialize_with = "serialize_accounts",
+            deserialize_with = "wire_json::deserialize"
+        )]
+        serde_json::Value,
+    ),
     Skills(Vec<crate::chat::Skill>),
     AccountProbe(#[serde(with = "wire_json")] serde_json::Value),
     AccountRegistry(#[serde(with = "wire_json")] serde_json::Value),
@@ -683,6 +691,22 @@ impl NavigationWorktree {
     pub fn mark_folder_gone(&mut self) {
         self.prunable_reason = Some(WORKTREE_FOLDER_GONE.into());
     }
+}
+
+/// The snapshot, without the providers the client can't read. The reply holds
+/// it as JSON, which was written for no client in particular.
+fn serialize_accounts<S: serde::Serializer>(
+    value: &serde_json::Value,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    #[cfg(any(feature = "ui", feature = "host"))]
+    if !crate::agent::for_older::knows_every_provider() {
+        let snapshot = <AccountSnapshot as serde::Deserialize>::deserialize(value)
+            .and_then(serde_json::to_value)
+            .map_err(serde::ser::Error::custom)?;
+        return wire_json::serialize(&snapshot, serializer);
+    }
+    wire_json::serialize(value, serializer)
 }
 
 /// JSON's self-describing value visitor cannot run on Postcard. Keep JSON
@@ -4001,11 +4025,13 @@ mod request_tests;
 pub struct AccountSnapshot {
     pub registry: crate::account::registry::Registry,
     pub homes: Option<crate::account::home::Homes>,
+    #[serde(serialize_with = "crate::agent::for_older::known_keys")]
     pub system_homes: std::collections::BTreeMap<crate::agent::Provider, PathBuf>,
     pub entries: std::collections::BTreeMap<String, crate::account::cache::Entry>,
     /// Canonical cache keys must be resolved by this daemon, never the UI's filesystem.
     #[serde(default)]
     pub cache_keys: std::collections::BTreeMap<crate::account::AccountId, String>,
+    #[serde(serialize_with = "crate::agent::for_older::known_keys")]
     pub catalogs: std::collections::BTreeMap<
         crate::agent::Provider,
         crate::account::cache::CatalogObservation,
@@ -4015,6 +4041,7 @@ pub struct AccountSnapshot {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub account_catalogs:
         std::collections::BTreeMap<String, crate::account::cache::CatalogObservation>,
+    #[serde(serialize_with = "crate::agent::for_older::known_keys")]
     pub installed: std::collections::BTreeMap<crate::agent::Provider, bool>,
     /// Device accounts whose settings grant bypass for new Antigravity chats.
     /// An older device leaves this empty, so its unnamed drafts ask.
@@ -4041,6 +4068,7 @@ pub struct AccountSnapshot {
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        serialize_with = "crate::agent::for_older::known_entries",
         deserialize_with = "known_providers"
     )]
     pub signed_out: std::collections::BTreeSet<crate::agent::Provider>,
@@ -4049,6 +4077,7 @@ pub struct AccountSnapshot {
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        serialize_with = "crate::agent::for_older::known_entries",
         deserialize_with = "known_providers"
     )]
     pub turned_off: std::collections::BTreeSet<crate::agent::Provider>,
@@ -4058,6 +4087,7 @@ pub struct AccountSnapshot {
     #[serde(
         default,
         skip_serializing_if = "std::collections::BTreeSet::is_empty",
+        serialize_with = "crate::agent::for_older::known_entries",
         deserialize_with = "known_providers"
     )]
     pub proven: std::collections::BTreeSet<crate::agent::Provider>,

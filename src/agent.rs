@@ -59,6 +59,9 @@ pub use omp::{
 #[cfg(feature = "host")]
 pub mod observe;
 
+pub mod for_older;
+pub(crate) use for_older::absent_where_unknown;
+
 /// The provider-owned transcript of the exact conversation this launch names.
 #[cfg(any(feature = "ui", feature = "host"))]
 pub fn native_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
@@ -118,9 +121,9 @@ pub enum Provider {
 /// Encoded as the derived implementation would, except to a client from
 /// before the provider existed, which has no encoding for it: there the value
 /// refuses to encode, and the daemon refuses or withholds the message holding
-/// it rather than send that client something it cannot decode. An optional
-/// value marked with [`absent_where_unknown`] reaches that client as absent
-/// instead.
+/// it rather than send that client something it cannot decode. Where a field
+/// is marked with one of [`for_older`]'s, only the value or entry naming the
+/// provider is left out.
 impl Serialize for Provider {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if !self.is_encodable() {
@@ -141,41 +144,6 @@ impl Serialize for Provider {
         };
         serializer.serialize_unit_variant("Provider", *self as u32, name)
     }
-}
-
-/// A value that names a provider.
-pub(crate) trait NamesProvider {
-    fn provider(&self) -> Provider;
-}
-
-impl NamesProvider for Provider {
-    fn provider(&self) -> Provider {
-        *self
-    }
-}
-
-impl NamesProvider for Activity {
-    fn provider(&self) -> Provider {
-        self.provider
-    }
-}
-
-/// Serializes an optional value naming a provider as absent for a client from
-/// before that provider, which could not decode it, so the rest of the message
-/// still reaches that client. Use with `#[serde(serialize_with)]` where absence
-/// is something the client already understands.
-pub(crate) fn absent_where_unknown<T, S>(
-    value: &Option<T>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    T: NamesProvider + Serialize,
-    S: serde::Serializer,
-{
-    value
-        .as_ref()
-        .filter(|value| value.provider().is_encodable())
-        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
