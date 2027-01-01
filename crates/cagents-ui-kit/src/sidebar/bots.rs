@@ -1192,8 +1192,10 @@ pub(super) fn bot_mode_list(
         .into();
     }
 
-    let (pinned, more): (Vec<&SidebarBot>, Vec<&SidebarBot>) =
-        matching.iter().copied().partition(|bot| pinned_over_projects(bot));
+    let (pinned, more): (Vec<&SidebarBot>, Vec<&SidebarBot>) = matching
+        .iter()
+        .copied()
+        .partition(|bot| pinned_over_projects(bot));
     let existing_builtins: HashSet<&str> = bots
         .iter()
         .filter_map(|bot| bot.builtin_key.as_deref())
