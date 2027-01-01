@@ -486,6 +486,13 @@ fn tex_delimiters_are_handed_over_as_math() {
             "Sum \\[ \\sum_i i \\] here.",
             "Sum $$\\[ \\sum_i i \\]$$ here.",
         ),
+        ("Run tool \\[-o <file>\\].", "Run tool \\[-o \\<file>\\]."),
+        // In a sentence it has what makes it math, whatever it names.
+        (
+            "So \\[a + b = c\\], \\[v_{max} = 5\\], \\[loss = e^x\\] and \\[\\text{rate} = r\\].",
+            "So $$\\[a + b = c\\]$$, $$\\[v_{max} = 5\\]$$, $$\\[loss = e^x\\]$$ and \
+             $$\\[\\text{rate} = r\\]$$.",
+        ),
         (
             "Then\n\\[\na = b\n\\]\nafter\n",
             "Then\n$$\\[\u{2028}a = b\u{2028}\\]$$\nafter\n",
@@ -519,6 +526,8 @@ fn tex_delimiters_are_handed_over_as_math() {
         "Match \\(.*\\) or \\([^)]*\\) or \\(\\d+\\).",
         "Escape \\( and \\) like \\(foo\\).",
         "See \\[1\\], \\[x\\] done, \\[WIP\\], \\[0, 1\\] and \\[a\\](b).",
+        "Run tool \\[--output=FILE\\] \\[--dry\\_run\\] \\[--n=1\\] path.",
+        "Set \\[MAX_SIZE=10\\] here.",
         "A literal \\\\(x\\\\) backslash.",
         "Code `\\(x\\)` and\n\n```\n\\[\nx^2\n\\]\n```\n",
         "Braces \\(\\frac{1}{\\) and \\(a $ b\\).",
