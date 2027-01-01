@@ -27,12 +27,12 @@ use crate::terminal_ipc::named::{
     PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RestartHostedChat, RestartHostedChatReply, RoutingUsage, SearchFiles,
-    SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
-    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
-    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    SendAsking, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -372,6 +372,7 @@ fn dispatch(
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(SendOnce::CAPABILITY) => agents::send_once(host, client_id, stream, frame, proof),
+        Some(SendAsking::CAPABILITY) => agents::send_asking(host, client_id, stream, frame, proof),
         Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),

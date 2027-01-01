@@ -294,11 +294,11 @@ cli=$CAGENTS_EVIDENCE_TASK/target-$SIDE/dev-runtime/cagents
 printf '%q automation propose --request-id 6f2c1a52-8a3e-4c1e-9d47-2b5f0e9a1c11 --definition %q\n' \
     "$cli" "$definition" >"$config/fixture-run-once"
 converse "$id" 'Schedule the weekly release check.' 'Releases'
-await 'Scheduled work requested' 90
+await 'Bot requested|Scheduled work requested' 90
 # The button's label, through the accessibility tree; the screen reading may
 # read it as two words.
 evidence drive click 'Review request' >/dev/null 2>&1 || evidence drive click 'Review' >/dev/null
 # The dialog's buttons read whole where its heading may not.
-await 'Not now|Approve and|Approve scheduled' 15
+await 'Not now|Approve and|Approve bot|Approve scheduled' 15
 shot approval-dialog
 evidence drive key Escape >/dev/null

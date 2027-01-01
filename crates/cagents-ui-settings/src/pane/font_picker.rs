@@ -12,7 +12,7 @@ use cagents_ui_kit::{
 };
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length, keyboard},
+    iced::{self, Length, keyboard},
     widget,
 };
 
@@ -567,16 +567,23 @@ pub(super) fn font_setting_with_families<'a>(
         MISSING_FONT_WARNING
     });
 
+    let inset_y = ((design::DENSE_ROW_HEIGHT - design::line_body()) / 2.0).max(2.0);
     let mut input = ui_controls::field::text(unset, family)
         .name(field.label())
         .id(field_input_id.clone())
+        .padding(iced::Padding {
+            top: inset_y,
+            right: design::COMPACT_CONTROL_SIZE + space::XS,
+            bottom: inset_y,
+            left: space::S,
+        })
         .combobox_expanded(list_id.clone(), active_id, shown)
         .on_input(move |value| Action::SettingsDraftChanged { field, value })
         .on_submit(move |value| Action::FontPicker(FontPickerAction::Submit { field, value }))
         .submit_on_fresh_enter()
         .on_focus(Action::FontPicker(FontPickerAction::Focused(field)))
         .on_unfocus(Action::FontPicker(FontPickerAction::Unfocused(field)))
-        .width(Length::Fill);
+        .width(Length::Fixed(TEXT_INPUT_WIDTH));
     if let Some(error) = error {
         input = input.error(error);
     }
@@ -621,7 +628,7 @@ pub(super) fn font_setting_with_families<'a>(
 
     let toggle = interaction::expanded(
         ui_controls::icon_button(Icon::ChevronDown, format!("Choose {}", field.label()))
-            .dense()
+            .compact()
             .tab_stop(false)
             .selected(shown)
             .id(toggle_id(field))
@@ -629,9 +636,15 @@ pub(super) fn font_setting_with_families<'a>(
         shown,
     );
 
-    let anchor: Element<'a, Action> = widget::row::with_children([field_control, toggle])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
+    let embedded_toggle = widget::container(toggle)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .align_y(iced::alignment::Vertical::Center)
+        .padding(iced::Padding::ZERO.right(2.0))
+        .class(design::transparent());
+
+    let anchor: Element<'a, Action> = iced::widget::stack([field_control, embedded_toggle.into()])
         .width(Length::Fixed(TEXT_INPUT_WIDTH))
         .into();
 

@@ -178,9 +178,10 @@ fn human(queue: &Queue, now_ms: u64) -> String {
                 "Taken by {}",
                 cagents::hidden_text::shown_line(&taker.name)
             )),
-            (None, State::Queued) => {
-                Some("No automation that is on starts on the steward queue for it".into())
-            }
+            (None, State::Queued) => Some(
+                "No automation that is on takes it. PR merger can once you turn it on in the app"
+                    .into(),
+            ),
             (None, _) => None,
         };
         let by = entry

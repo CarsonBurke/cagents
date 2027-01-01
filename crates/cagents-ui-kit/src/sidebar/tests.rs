@@ -35,6 +35,20 @@ fn in_progress_rows<'a>(
     super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
+fn in_progress_section_of(
+    rows: &[InProgressRow<'_>],
+    state: &SidebarState,
+) -> Element<'static, SidebarAction> {
+    in_progress_section(
+        rows,
+        &state.nav,
+        &BTreeSet::new(),
+        state.drawn_followed_card(),
+        false,
+        false,
+    )
+}
+
 fn header_selection(
     project: &SidebarProject,
     state: &SidebarState,
@@ -5870,6 +5884,31 @@ fn navigation_rows(
     }
 }
 
+/// The [`navigation_rows`] inside retained rows, which the list's layout has
+/// only the bounds of.
+#[derive(Default)]
+struct KeptRows(Vec<(cosmic::iced::Rectangle, Vec<cosmic::iced::Rectangle>)>);
+
+impl cosmic::iced::advanced::widget::Operation for KeptRows {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+    ) {
+        operate(self);
+    }
+    fn custom(
+        &mut self,
+        _: Option<&Id>,
+        bounds: cosmic::iced::Rectangle,
+        state: &mut dyn std::any::Any,
+    ) {
+        if let Some(crate::retained_subtree::KeptLayout(node)) = state.downcast_ref() {
+            let layout = Layout::with_offset(bounds.position() - node.bounds().position(), node);
+            navigation_rows(layout, &mut self.0);
+        }
+    }
+}
+
 fn grid_fixture() -> SidebarModel {
     let mut entry = project();
     // The first worktree is the repository itself, so `main` is the
@@ -5989,8 +6028,13 @@ fn navigation_rows_share_one_content_grid() {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 512.0)),
         );
-        let mut rows = Vec::new();
+        let mut kept = KeptRows::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut rows = kept.0;
         navigation_rows(Layout::new(&node), &mut rows);
+        rows.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
         rows
     };
     // `RowInteraction::group` stashes its header's layout for sticky
@@ -6189,17 +6233,12 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
             ProjectIdentityDetails::default(),
         ),
         vec![
+            project_grip(&model.projects[0], false),
             icon_action(
                 Icon::ChannelAdd,
                 "New channel",
                 None,
                 Id::new("test.channel"),
-            ),
-            icon_action(
-                Icon::WorktreeAdd,
-                "New worktree",
-                None,
-                Id::new("test.worktree"),
             ),
         ],
         icon_action(
@@ -6251,6 +6290,81 @@ fn project_hover_commands_preserve_disclosure_position_and_reserve_only_visible_
     );
     assert_eq!(resting.1, hovered.1, "the disclosure target stays in place");
     assert_eq!(hovered.1.x + hovered.1.width, width);
+}
+
+/// Resting on a heading shows its commands, which the tooltip it also opens
+/// leaves in reach.
+#[test]
+fn a_headings_tooltip_opens_past_its_commands() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Vector,
+        advanced::{Shell, clipboard},
+        mouse, window,
+    };
+    use std::time::{Duration, Instant};
+    let renderer = headless_renderer();
+    let model = grid_fixture();
+    let state = SidebarState::default();
+    let mut projects = filtered_projects(&model, &state, false);
+    // Its grip is one of them.
+    projects[0].movable = true;
+    let width = design::NAVIGATION_DEFAULT_WIDTH;
+    let mut element = project_view(
+        &projects[0],
+        true,
+        false,
+        None,
+        false,
+        row_interaction::StickyViewport::default(),
+        None,
+    );
+    let mut tree = Tree::new(&element);
+    let limits = layout::Limits::new(Size::ZERO, Size::new(width, 512.0));
+    let screen = Rectangle::with_size(Size::new(900.0, 512.0));
+    let at = Point::new(40.0, PROJECT_HEADER_HEIGHT / 2.0);
+    for event in [
+        Event::Mouse(mouse::Event::CursorMoved { position: at }),
+        Event::Window(window::Event::RedrawRequested(
+            Instant::now() + Duration::from_secs(2),
+        )),
+    ] {
+        let node = element
+            .as_widget_mut()
+            .layout(&mut tree, &renderer, &limits);
+        element.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(at),
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &screen,
+        );
+    }
+    let node = element
+        .as_widget_mut()
+        .layout(&mut tree, &renderer, &limits);
+    let mut open = element
+        .as_widget_mut()
+        .overlay(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &screen,
+            Vector::ZERO,
+        )
+        .expect("the heading's tooltip");
+    let groups = open.as_overlay_mut().layout(&renderer, screen.size());
+    let mut tip = &groups;
+    while tip.size() == screen.size() {
+        tip = &tip.children()[0];
+    }
+    assert!(
+        tip.bounds().x >= width,
+        "{:?} covers the heading's commands",
+        tip.bounds()
+    );
 }
 
 /// Rows with open panes keep a full-strength glyph and idle rows quiet
@@ -7850,8 +7964,16 @@ impl PanelKeys {
         self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
-        messages
-            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
+        messages.retain(|message| {
+            !matches!(
+                message,
+                SidebarAction::CommitSubjectEditorAction { .. }
+                    | SidebarAction::CommitEditorAction {
+                        action: cosmic::iced::widget::text_editor::Action::ClearSelection,
+                        ..
+                    }
+            )
+        });
         messages
     }
 
@@ -8345,8 +8467,8 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
-/// The commit box goes with the last change, its description with the
-/// message, and the publish form with what it was opened for.
+/// The commit box goes with the last change, and the publish form with what it
+/// was opened for.
 #[test]
 fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     let key = main_key();
@@ -8381,7 +8503,11 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
         &PanelScope::Standalone.entity("panel.commit.description", id),
     );
     panel.state.apply(&message(""));
-    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+    assert_eq!(
+        panel.focused_id(&left),
+        Some(PanelScope::Standalone.entity("panel.commit.description", id)),
+        "the description stays while there are files to commit"
+    );
 
     let mut panel = PanelKeys::new();
     panel.state.apply(&SidebarAction::OpenPublish {
@@ -8403,6 +8529,8 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
 fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     let stash = |seed: u8| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some("main".into()),
         message: format!("stash {seed}"),
         unix_seconds: 0,
@@ -11870,6 +11998,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 
     for expanded in [true, false] {
         let mut sidebar = Sidebar::roomy();
+        sidebar.model.projects.push(other_project());
         let project = sidebar.model.projects[0].id;
         let chrome = sidebar.model.projects[0].chrome.clone();
         if !expanded {
@@ -11885,7 +12014,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
         assert_eq!(
             hovered_identity.width,
             resting_identity.width - 2.0 * ICON_CONTROL_SIZE,
-            "pointer movement alone reveals creation commands (expanded={expanded})",
+            "pointer movement alone reveals the grip and New channel (expanded={expanded})",
         );
         assert_eq!(
             hovered_disclosure, resting_disclosure,
@@ -11908,7 +12037,7 @@ fn full_sidebar_hover_reveals_project_commands_without_moving_disclosure() {
 }
 
 #[test]
-fn project_drag_does_not_activate_the_pressed_header() {
+fn only_a_projects_grip_drags_it() {
     use cosmic::iced::{
         Event, Point, Rectangle,
         advanced::{Shell, clipboard},
@@ -11916,15 +12045,16 @@ fn project_drag_does_not_activate_the_pressed_header() {
     };
     let renderer = headless_renderer();
     let content = widget::column::with_children((1..=2).map(|id| {
-        button::custom(design::body("Project"))
-            .height(PROJECT_HEADER_HEIGHT)
-            .width(240)
-            .on_press(SidebarAction::ToggleProject(project_id(id)))
-            .into()
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
     }));
     let mut element = RowInteraction::projects(
         content.into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -11935,18 +12065,19 @@ fn project_drag_does_not_activate_the_pressed_header() {
         &renderer,
         &layout::Limits::new(Size::ZERO, viewport.size()),
     );
-    let origin = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let heading = Point::new(100.0, PROJECT_HEADER_HEIGHT / 2.0);
+    let origin = Point::new(GRIP_X, PROJECT_HEADER_HEIGHT / 2.0);
     let end = Point::new(100.0, 1.9 * PROJECT_HEADER_HEIGHT);
-    assert_eq!(
+    assert_ne!(
         element.as_widget().mouse_interaction(
             &tree,
             Layout::new(&node),
-            mouse::Cursor::Available(origin),
+            mouse::Cursor::Available(heading),
             &viewport,
             &renderer,
         ),
         mouse::Interaction::Grab,
-        "project titles expose their existing drag gesture",
+        "a heading is pressed, never dragged",
     );
     let mut dispatch = |event: Event, point: Point| {
         let mut messages = Vec::new();
@@ -11962,6 +12093,21 @@ fn project_drag_does_not_activate_the_pressed_header() {
         );
         messages
     };
+    // A press on the heading that slips stays a press of the heading.
+    let slipped = Point::new(heading.x + 40.0, heading.y);
+    for (event, point) in [
+        (mouse::Event::ButtonPressed(mouse::Button::Left), heading),
+        (mouse::Event::CursorMoved { position: slipped }, slipped),
+    ] {
+        assert!(dispatch(Event::Mouse(event), point).is_empty());
+    }
+    assert_eq!(
+        dispatch(
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+            slipped
+        ),
+        vec![SidebarAction::ToggleProject(project_id(1))],
+    );
     // A scrollable translates the cursor but not CursorMoved's raw position.
     // Jitter below the threshold must remain a click even after scrolling.
     assert!(
@@ -11987,7 +12133,7 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             jitter
         ),
-        vec![SidebarAction::ToggleProject(project_id(1))],
+        vec![SidebarAction::FocusProjectGrip(project_id(1))],
     );
     assert!(
         dispatch(
@@ -12009,10 +12155,13 @@ fn project_drag_does_not_activate_the_pressed_header() {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     // A release outside the pane cancels instead of using a stale target.
     assert!(
@@ -12036,6 +12185,166 @@ fn project_drag_does_not_activate_the_pressed_header() {
         )
         .is_empty()
     );
+}
+
+/// Where [`heading_with_grip`] puts its grip's middle.
+const GRIP_X: f32 = 240.0 - ICON_CONTROL_SIZE / 2.0;
+
+/// A project heading 240 wide, ending in the project's grip.
+fn heading_with_grip(
+    heading: button::Button<'static, SidebarAction>,
+    id: u128,
+) -> Element<'static, SidebarAction> {
+    let mut entry = project();
+    entry.id = project_id(id);
+    widget::row::with_children(vec![
+        heading
+            .width(240.0 - ICON_CONTROL_SIZE)
+            .height(PROJECT_HEADER_HEIGHT)
+            .into(),
+        project_grip(&entry, false),
+    ])
+    .height(PROJECT_HEADER_HEIGHT)
+    .into()
+}
+
+fn other_project() -> SidebarProject {
+    SidebarProject::new(
+        project_id(99),
+        RepositoryId(Uuid::from_u128(99)),
+        "Notes".into(),
+        "/repo/notes".into(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+#[test]
+fn alt_arrows_move_the_project_whose_grip_has_the_keyboard() {
+    use cosmic::iced::{
+        Event, Rectangle,
+        advanced::{Shell, clipboard, widget::operation},
+        keyboard::{self, key::Named},
+        mouse,
+    };
+    let renderer = headless_renderer();
+    let headings = [1, 2, 9, 3].map(|id| {
+        heading_with_grip(
+            button::custom(design::body("Project"))
+                .id(selection_row_focus_id(SelectionRow::Project(project_id(
+                    id,
+                ))))
+                .on_press(SidebarAction::ToggleProject(project_id(id))),
+            id,
+        )
+    });
+    // The third row is a project that could not be read, which has no place
+    // of its own to move past.
+    let mut element = RowInteraction::projects(
+        widget::column::with_children(headings).into(),
+        vec![
+            Some(project_id(1)),
+            Some(project_id(2)),
+            None,
+            Some(project_id(3)),
+        ],
+        // A filter hides the one after them.
+        Some(project_id(4)),
+        true,
+        row_interaction::StickyViewport::default(),
+    );
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(240.0, 4.0 * PROJECT_HEADER_HEIGHT));
+    let node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+    let mut press = |focus: Id, key: Named, modifiers: keyboard::Modifiers| {
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::focusable::focus::<()>(focus),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key),
+                modified_key: keyboard::Key::Named(key),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            }),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut clipboard::Null,
+            &mut shell,
+            &viewport,
+        );
+        let captured = shell.is_event_captured();
+        (messages, captured)
+    };
+    let moved = |id, before: Option<u128>| {
+        (
+            vec![
+                SidebarAction::ReorderProject {
+                    project: project_id(id),
+                    before: before.map(project_id),
+                },
+                SidebarAction::FocusProjectGrip(project_id(id)),
+            ],
+            true,
+        )
+    };
+    let alt = keyboard::Modifiers::ALT;
+    let grip = |id| project_grip_id(project_id(id));
+    assert_eq!(press(grip(2), Named::ArrowUp, alt), moved(2, Some(1)));
+    assert_eq!(press(grip(2), Named::ArrowDown, alt), moved(2, Some(4)));
+    assert_eq!(press(grip(1), Named::ArrowDown, alt), moved(1, Some(3)));
+    // At either end the keys are still the grip's, rather than a shortcut's.
+    assert_eq!(press(grip(1), Named::ArrowUp, alt), (Vec::new(), true));
+    assert_eq!(press(grip(3), Named::ArrowDown, alt), (Vec::new(), true));
+    let heading = selection_row_focus_id(SelectionRow::Project(project_id(2)));
+    assert_eq!(press(heading, Named::ArrowUp, alt), (Vec::new(), false));
+    assert_eq!(
+        press(grip(2), Named::ArrowUp, alt | keyboard::Modifiers::SHIFT),
+        (Vec::new(), false),
+    );
+}
+
+/// A grip is offered only where moving the project means something: beside
+/// another project, in the projects' own order, with room for it. One that
+/// could not be read moves as any other does.
+#[test]
+fn a_grip_shows_only_where_its_project_can_move() {
+    let renderer = headless_renderer();
+    let grips = |model: &SidebarModel, state: &SidebarState, compact| {
+        accessible_names(&renderer, body(model, state, compact, false))
+            .into_iter()
+            .filter(|name| name.ends_with("project, Alt with an arrow key"))
+            .count()
+    };
+    let alone = SidebarModel::ready(SidebarMode::Expanded, vec![project()]);
+    let mut unread = other_project();
+    unread.unreachable = Some("Git is not installed".into());
+    unread.channels.clear();
+    unread.panes.clear();
+    let pair = SidebarModel::ready(SidebarMode::Expanded, vec![project(), unread]);
+    let mut state = SidebarState::default();
+    assert_eq!(grips(&alone, &state, false), 0);
+    assert_eq!(grips(&pair, &state, false), 2);
+    assert_eq!(grips(&pair, &state, true), 0);
+    // Both are in it.
+    state.apply(&SidebarAction::SearchChanged("/repo/".into()));
+    assert_eq!(grips(&pair, &state, false), 0, "a search has its own order");
 }
 
 #[test]
@@ -12768,6 +13077,7 @@ fn nested_member_drag_translates_accessibility_bounds_once_when_scrolled() {
     let mut element = RowInteraction::projects(
         widget::column::with_children(vec![members]).into(),
         vec![Some(project_id(9))],
+        None,
         true,
         row_interaction::StickyViewport::default(),
     );
@@ -13025,18 +13335,17 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
                 Id::unique()
             })
             .name(format!("Sticky project {id}"))
-            .width(240)
-            .height(PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::ToggleProject(project_id(id)));
         let member = button::custom(design::body("Worktree"))
             .width(240)
             .height(3.0 * PROJECT_HEADER_HEIGHT)
             .on_press(SidebarAction::OpenRepositoryPicker);
-        RowInteraction::group(header.into(), member.into(), sticky.clone())
+        RowInteraction::group(heading_with_grip(header, id), member.into(), sticky.clone())
     });
     let mut element = RowInteraction::projects(
         widget::column::with_children(groups).into(),
         vec![Some(project_id(1)), Some(project_id(2))],
+        None,
         true,
         sticky,
     );
@@ -13105,7 +13414,7 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             "the displayed header owns the click, not the worktree underneath",
         );
     }
-    let origin = Point::new(100.0, 80.0);
+    let origin = Point::new(GRIP_X, 80.0);
     let end = Point::new(100.0, 150.0);
     assert!(
         dispatch(
@@ -13131,10 +13440,13 @@ fn sticky_project_headers_share_displayed_hit_focus_and_push_off_bounds() {
             64.0,
             end
         ),
-        vec![SidebarAction::ReorderProject {
-            project: project_id(1),
-            before: None
-        }],
+        vec![
+            SidebarAction::ReorderProject {
+                project: project_id(1),
+                before: None
+            },
+            SidebarAction::FocusProjectGrip(project_id(1)),
+        ],
     );
     element.as_widget_mut().operate(
         &mut tree,
@@ -14417,10 +14729,9 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each Working row
-/// names the project and the checkout its pane runs in, and is drawn as
-/// every other row is, its kind first and its work in the indicator slot,
-/// where the header keeps its count too.
+/// Two working panes in one project read apart: each Working row names the
+/// checkout its pane runs in, under the project's name, and is drawn as every
+/// other row is, its kind first and its work in the indicator slot.
 #[test]
 fn in_progress_rows_say_where_they_are() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -14455,8 +14766,7 @@ fn in_progress_rows_say_where_they_are() {
     }
 
     let rows = in_progress_rows(&model, &state, false);
-    let section =
-        || in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = || in_progress_section_of(&rows, &state);
     let mut element = section();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -14466,33 +14776,27 @@ fn in_progress_rows_say_where_they_are() {
     );
     let mut grid = Vec::new();
     navigation_rows(Layout::new(&node), &mut grid);
-    assert_eq!(grid.len(), 3, "the header and two rows");
-    let status = grid[0].1[2];
-    let chevron = grid[0].1[3];
-    let count = drawn_texts(section(), 260.0)
-        .into_iter()
-        .find(|(text, _)| text == "2")
-        .expect("the header's count")
-        .1;
-    let label = grid[0].1[1];
+    assert_eq!(grid.len(), 2, "the two rows");
+    let drawn = drawn_texts(section(), 260.0);
+    let text = |wanted: &str| {
+        let found: Vec<_> = drawn.iter().filter(|(text, _)| text == wanted).collect();
+        assert_eq!(found.len(), 1, "{wanted}: {drawn:?}");
+        found[0].1
+    };
+    // The project is named once, above its rows, which say only their checkout.
+    let (header, count, heading) = (text("Working"), text("2"), text("Cagents"));
     assert!(
-        label.contains(count.center()) && count.x + count.width <= status.x,
-        "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
+        header.x + header.width <= count.x,
+        "the count follows the label"
     );
-    assert!(
-        chevron.x >= status.x + status.width,
-        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
-    );
-    // The header's disclosure chevron sits at the trailing edge where its
-    // rows' spinners end.
-    for (_, slots) in &grid[1..] {
-        assert_eq!(
-            slots[2].x + slots[2].width,
-            chevron.x + chevron.width,
-            "one trailing column"
-        );
-        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
+    assert!(header.y < heading.y && heading.y < grid[0].0.y);
+    assert!((header.x - heading.x).abs() < 0.5, "one leading edge");
+    for checkout in [main.label(), feature.label()] {
+        text(&format!(" · {checkout}"));
     }
+    // Every row's spinner is in one trailing column.
+    assert_eq!(grid[0].1[2].width, ROW_STATUS_WIDTH);
+    assert_eq!(grid[0].1[2].x, grid[1].1[2].x);
     assert!(draws_work_spinner(&section()));
 
     state.set_agent_activity(root, project, main.id, activity(ActivityState::Idle));
@@ -14502,6 +14806,62 @@ fn in_progress_rows_say_where_they_are() {
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
+}
+
+/// Working rows of several projects stand under each project's name, in the
+/// list's order, and a pane outside them under Other folders. Folded, none of
+/// them is named, and the header's spinner speaks for them.
+#[test]
+fn in_progress_rows_stand_under_their_project() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut checkout = worktree(40, "main", false);
+    checkout.path = "/repo/santa".into();
+    let other = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Santa".into(),
+        "/repo/santa".into(),
+        vec![checkout],
+        Vec::new(),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project(), other]);
+    let cards = [201, 202, 203, 204].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let first = model.projects[0].worktrees[0].clone();
+    let second = model.projects[1].worktrees[0].clone();
+    let durable = pane_workspace(&[
+        (cards[0], &first.path),
+        (cards[1], &second.path),
+        (cards[2], &first.path),
+        (cards[3], Path::new("/srv/notes")),
+    ]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let working = || Activity::new(Provider::Codex, ActivityState::Working);
+    for (card, project, worktree) in [
+        (cards[0], project_id(1), first.id),
+        (cards[1], project_id(2), second.id),
+        (cards[2], project_id(1), first.id),
+    ] {
+        state.set_agent_activity(card, project, worktree, working());
+    }
+    state.set_card_activity(cards[3], working());
+    refresh_attention(&mut state, &mut model, &durable);
+
+    let headings = |state: &SidebarState| {
+        let rows = in_progress_rows(&model, state, false);
+        assert_eq!(rows.len(), 4);
+        drawn_texts(in_progress_section_of(&rows, state), 260.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| ["Cagents", "Santa", OTHER_FOLDERS].contains(&text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headings(&state), ["Cagents", "Santa", OTHER_FOLDERS]);
+
+    state.apply(&SidebarAction::ToggleInProgress);
+    assert!(headings(&state).is_empty());
+    let rows = in_progress_rows(&model, &state, false);
+    assert!(draws_work_spinner(&in_progress_section_of(&rows, &state)));
 }
 
 #[test]
@@ -14559,7 +14919,7 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
     // Working channel row renders its members' counted mark rather than a
     // generic channel icon.
     let rows = in_progress_rows(&model, &state, false);
-    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = in_progress_section_of(&rows, &state);
     let texts: Vec<String> = drawn_texts(section, 260.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -15763,6 +16123,8 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     let mut element = make(false);
     let mut tree = Tree::new(&element);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 640.0));
+    // The list's own layout, with that of each channel's row.
+    let whole = 1 + display_project().channels.len();
     let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
     let start = layouts();
     let node = element
@@ -15781,7 +16143,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
                 .layout(&mut tree, &renderer, &limits),
         );
     }
-    assert_eq!(layouts() - start, 1, "an unchanged list keeps its layout");
+    assert_eq!(
+        layouts() - start,
+        whole,
+        "an unchanged list keeps its layout"
+    );
 
     // An event the rows ignore leaves a pending window relayout pending.
     let mut messages = Vec::new();
@@ -15807,7 +16173,7 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
     );
     assert_eq!(
         layouts() - start,
-        1,
+        whole,
         "another widget's relayout keeps the list's"
     );
 
@@ -15816,7 +16182,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 2, "new limits lay the list out again");
+    assert_eq!(
+        layouts() - start,
+        2 * whole,
+        "new limits lay the list out again"
+    );
     element = make(true);
     tree.diff(element.as_widget_mut());
     drop(element.as_widget_mut().layout(
@@ -15824,7 +16194,11 @@ fn unchanged_cached_project_list_skips_the_named_sweep_and_layout() {
         &renderer,
         &layout::Limits::new(Size::ZERO, Size::new(320.0, 640.0)),
     ));
-    assert_eq!(layouts() - start, 3, "a rebuilt list is laid out again");
+    assert_eq!(
+        layouts() - start,
+        3 * whole,
+        "a list whose rows all changed is laid out again"
+    );
 }
 
 /// A row content that notes each update, cursor query and overlay
@@ -16773,29 +17147,105 @@ fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
     assert_eq!(focused(&mut element, &mut tree), Some(heading));
 }
 
-/// The list reconciles its own named states when it is rebuilt, so a
-/// focused row stays focused when it moves, as it does when a project
-/// before it is added.
-#[test]
-fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
-    use cosmic::iced::advanced::widget::operation;
-    #[derive(Default)]
-    struct Focused(Option<Id>);
-    impl operation::Operation for Focused {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&Id>,
-            _bounds: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if state.is_focused() {
-                self.0 = id.cloned();
-            }
+/// The control with keyboard focus, and the texts beside it.
+#[derive(Default)]
+struct Shown {
+    focused: Option<Id>,
+    texts: Vec<String>,
+}
+impl cosmic::iced::advanced::widget::operation::Operation for Shown {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::operation::Operation),
+    ) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.focused = id.cloned();
         }
     }
+    fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+        self.texts.push(text.to_owned());
+    }
+}
+
+/// A channel goes between its project's rows and Working as its agent asks
+/// for something and goes on, and its row stays focused.
+#[test]
+fn a_channel_row_keeps_focus_between_its_project_and_working() {
+    use cosmic::iced::advanced::widget::operation;
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.nav.in_progress_open = true;
+    let waiting = AttentionSummary {
+        waiting: 1,
+        ..AttentionSummary::default()
+    };
+    let working = AttentionSummary {
+        working: 1,
+        ..AttentionSummary::default()
+    };
+    let model = |attention| {
+        let mut project = display_project();
+        project.channels[0].attention = attention;
+        project.channels[1].attention = waiting;
+        SidebarModel::ready(SidebarMode::Expanded, vec![project])
+    };
+    let focus = selection_row_focus_id(SelectionRow::Channel(display_project().channels[0].id));
+    for compact in [false, true] {
+        for (before, after) in [(working, waiting), (waiting, working)] {
+            let list = |attention: AttentionSummary| {
+                let model = model(attention);
+                assert_eq!(
+                    in_progress_rows(&model, &state, compact).len(),
+                    attention.working,
+                    "the channel is in Working only while it works"
+                );
+                crate::retained_subtree::view_pure(
+                    SidebarProjectsProps::capture(&model, &state, compact, false),
+                    build_project_list,
+                )
+            };
+            let mut element = list(before);
+            let mut tree = Tree::new(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::focusable::focus::<()>(focus.clone()),
+            );
+            let mut element = list(after);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut shown = Shown::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+            assert_eq!(shown.focused, Some(focus.clone()), "compact: {compact}");
+        }
+    }
+}
+
+/// The list reconciles its own named states when it is rebuilt, so a
+/// focused row stays focused when it moves, as it does when a project
+/// before it is added. It says what it now should, and a row that only moved
+/// is not laid out again.
+#[test]
+fn rebuilt_cached_project_list_keeps_moved_rows() {
+    use cosmic::iced::advanced::widget::operation;
     let renderer = headless_renderer();
     let state = expanded_worktree_state();
     let mut other = project();
@@ -16809,7 +17259,18 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
     other.channels.clear();
     other.pull_requests.clear();
     let before = SidebarModel::ready(SidebarMode::Expanded, vec![display_project()]);
-    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, display_project()]);
+    let mut moved = display_project();
+    moved.channels[0] = SidebarChannel::new(
+        moved.channels[0].id,
+        "Planning the release".into(),
+        false,
+        None,
+        false,
+        0,
+        false,
+        1,
+    );
+    let after = SidebarModel::ready(SidebarMode::Expanded, vec![other, moved]);
     let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
     let mut element = crate::retained_subtree::view_pure(
         SidebarProjectsProps::capture(&before, &state, false, false),
@@ -16832,15 +17293,25 @@ fn rebuilt_cached_project_list_keeps_a_moved_row_focused() {
         SidebarProjectsProps::capture(&after, &state, false, false),
         build_project_list,
     );
+    let layouts = || crate::retained_subtree::LAYOUTS.with(std::cell::Cell::get);
+    let start = layouts();
     tree.diff(element.as_widget_mut());
     let node = element
         .as_widget_mut()
         .layout(&mut tree, &renderer, &limits);
-    let mut focused = Focused::default();
+    assert_eq!(
+        layouts() - start,
+        2,
+        "the list and the renamed channel are laid out, not the other channel"
+    );
+    let mut shown = Shown::default();
     element
         .as_widget_mut()
-        .operate(&mut tree, Layout::new(&node), &renderer, &mut focused);
-    assert_eq!(focused.0, Some(focus));
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+    assert_eq!(shown.focused, Some(focus));
+    let drawn = |title: &str| shown.texts.iter().any(|text| text == title);
+    assert!(drawn("Planning the release"), "{:?}", shown.texts);
+    assert!(!drawn("Planning"), "{:?}", shown.texts);
 }
 
 #[test]
@@ -17040,8 +17511,8 @@ fn cached_project_list_preserves_actual_accessibility_press_focus_and_overlay_st
             &viewport,
             &renderer
         ),
-        mouse::Interaction::Grab,
-        "the cached project header keeps its existing reorder gesture"
+        mouse::Interaction::Pointer,
+        "the cached project header is pressed, and only its grip drags"
     );
     element.as_widget_mut().update(
         &mut tree,
@@ -21329,6 +21800,8 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
     let stash = |seed: u8, branch: &str, message: &str| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some(branch.into()),
         message: message.into(),
         unix_seconds: 0,
@@ -22106,10 +22579,10 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
-/// Until a message is begun, the box is the line it is written on. Amending
-/// needs none, so it is offered apart.
+/// Subject, Description, Commit and Amend stay visible before and after a
+/// message is typed so typing never shifts the file list beneath the box.
 #[test]
-fn an_empty_commit_box_is_one_line() {
+fn an_empty_commit_box_keeps_controls_visible() {
     let renderer = headless_renderer();
     let mut staged = snapshot();
     staged
@@ -22132,7 +22605,7 @@ fn an_empty_commit_box_is_one_line() {
             commands.iter().any(|label| label == "Amend last commit"),
         )
     };
-    assert_eq!(shown(&state), (true, false, true));
+    assert_eq!(shown(&state), (true, true, false));
     state.apply(&SidebarAction::CommitMessageChanged {
         key: main_key(),
         message: "Say something".into(),
@@ -25192,6 +25665,7 @@ fn member_drag_scrolls_only_toward_the_lists_own_edges() {
         ])
         .into(),
         vec![None, Some(project_id(1))],
+        None,
         true,
         sticky,
     );
@@ -28182,4 +28656,65 @@ fn hovering_actions_row_relays_base_locally_without_invalidating_layout() {
         "hover leave must not invalidate surrounding layout"
     );
     assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+}
+
+#[test]
+fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_terminal() {
+    use super::project_list::MARK_READ_LABEL;
+    let menu_for = |unread: usize| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = unread;
+        let id = channel.id;
+        let build = || {
+            channel_view(
+                &project(),
+                &channel,
+                Listing::Live,
+                channel.attention,
+                false,
+                false,
+                Some(1),
+                "",
+                ChannelOffers::default(),
+            )
+        };
+        (
+            id,
+            chosen_in_menu(build(), MARK_READ_LABEL),
+            chosen_in_menu(build(), "New chat"),
+            chosen_in_menu(build(), "New terminal"),
+        )
+    };
+
+    let (read_channel, read_mark, read_chat, read_terminal) = menu_for(0);
+    assert_eq!(
+        read_mark, None,
+        "Mark as read must be hidden when channel has no unread items"
+    );
+    assert_eq!(
+        read_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(read_channel))
+    );
+    assert_eq!(
+        read_terminal.expect("New terminal in channel menu").last(),
+        Some(&SidebarAction::NewChannelTerminal(read_channel))
+    );
+
+    let (unread_channel, unread_mark, unread_chat, unread_terminal) = menu_for(2);
+    assert_eq!(
+        unread_mark
+            .expect("Mark as read when channel is unread")
+            .last(),
+        Some(&SidebarAction::MarkChannelRead(unread_channel))
+    );
+    assert_eq!(
+        unread_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(unread_channel))
+    );
+    assert_eq!(
+        unread_terminal
+            .expect("New terminal in channel menu")
+            .last(),
+        Some(&SidebarAction::NewChannelTerminal(unread_channel))
+    );
 }

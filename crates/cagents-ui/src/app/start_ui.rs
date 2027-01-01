@@ -831,7 +831,12 @@ impl Cagents {
         actions.push(quick(
             Icon::Browser,
             "Browser",
-            NEW_BROWSER.into(),
+            if self.browser_is_external_only() {
+                "Open in system browser"
+            } else {
+                NEW_BROWSER
+            }
+            .into(),
             "empty.new-browser",
             Message::NewBrowser,
         ));

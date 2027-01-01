@@ -11,7 +11,6 @@ use cagents_ui_kit::{
     settings_widgets::{
         self, Group, Setting, TEXT_INPUT_WIDTH, field as setting_field, group as settings_group,
     },
-    sidebar,
     ui_controls::{self, Icon},
     workspace_widget,
 };
@@ -57,6 +56,8 @@ pub enum Action {
         value: String,
     },
     FontPicker(FontPickerAction),
+    ComposerStatusBar(ui_controls::MultiSelectAction<settings::ComposerStatusBarItem>),
+    TrustedProjects(ui_controls::MultiSelectAction<String>),
     /// Changes an answer the person gave about trusting a project.
     TrustProject {
         project: String,
@@ -98,6 +99,8 @@ pub enum Action {
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
+    AskRemoveDictationModel(&'static str),
+    CancelRemoveDictationModel,
     RemoveDictationModel(&'static str),
     InstallDictationModel(&'static str),
     FilterByKey,
@@ -281,11 +284,12 @@ fn stepper_control<'a>(
     let changed = reset.is_some();
     let reset: Element<'a, Action> = match reset {
         Some((tip, action)) => ui_controls::icon_button(Icon::Undo, tip)
+            .dense()
             .id(stepper_button(field, "reset"))
             .on_press(action)
             .into(),
         None => iced::widget::Space::new()
-            .width(design::PRIMARY_CONTROL_SIZE)
+            .width(design::DENSE_ROW_HEIGHT)
             .into(),
     };
     // A button stays under the keyboard as the last step disables it, and
@@ -302,9 +306,22 @@ fn stepper_control<'a>(
             interaction::RichTip::new(title).note(end).into()
         };
         ui_controls::icon_button(icon, tip)
+            .dense()
             .id(stepper_button(field, part))
             .focus_stop()
             .on_press_maybe(next.map(change))
+            .into()
+    };
+    let divider = || -> Element<'a, Action> {
+        widget::container(iced::widget::Space::new())
+            .width(Length::Fixed(design::BORDER_WIDTH))
+            .height(Length::Fixed(14.0))
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(design::hairline(theme))),
+                    ..Default::default()
+                }
+            }))
             .into()
     };
     let shown = show(current);
@@ -313,33 +330,50 @@ fn stepper_control<'a>(
         stepper_button(field, "value"),
         Some(format!("{label}, {shown}")),
     );
-    let control = widget::row::with_children(vec![
-        reset,
-        step_button(
-            Icon::Minus,
-            "decrease",
-            format!("Decrease {label}"),
-            (current > min).then_some(current - step),
-            "Already at its lowest",
-        ),
-        widget::container(widget::row::with_children(vec![
-            design::body(shown).into(),
-            said,
-        ]))
-        .center_x(72)
-        .center_y(design::PRIMARY_CONTROL_SIZE)
-        .into(),
-        step_button(
-            Icon::Plus,
-            "increase",
-            format!("Increase {label}"),
-            (current < max).then_some(current + step),
-            "Already at its highest",
-        ),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .width(Length::Shrink);
+    let framed = widget::container(
+        widget::row::with_children(vec![
+            step_button(
+                Icon::Minus,
+                "decrease",
+                format!("Decrease {label}"),
+                (current > min).then_some(current - step),
+                "Already at its lowest",
+            ),
+            divider(),
+            widget::container(widget::row::with_children(vec![
+                design::body(shown).into(),
+                said,
+            ]))
+            .center_x(72)
+            .center_y(design::DENSE_ROW_HEIGHT)
+            .into(),
+            divider(),
+            step_button(
+                Icon::Plus,
+                "increase",
+                format!("Increase {label}"),
+                (current < max).then_some(current + step),
+                "Already at its highest",
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(design::DENSE_ROW_HEIGHT)),
+    )
+    .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+    .class(cosmic::theme::Container::custom(|theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(design::lift(theme))),
+            border: iced::Border {
+                radius: design::RADIUS_S.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }));
+    let control = widget::row::with_children(vec![reset, framed.into()])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Shrink);
     // Reset goes once pressed, and hands the keyboard to the button beside it.
     interaction::focus_fallbacks(
         control,
@@ -593,15 +627,7 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
             "",
             "confirm closing active processes active_processes terminal",
         ),
-        settings::Confirmation::DeleteChannel => (
-            "Files with unsaved changes always ask.",
-            "confirm deleting a channel delete_channel",
-        ),
         settings::Confirmation::RemoveProject => ("", "confirm removing a project remove_project"),
-        settings::Confirmation::DeleteSidebarSelection => (
-            "Deleting worktrees always asks.",
-            "confirm deleting several at once delete_selection channels projects",
-        ),
     };
     let field = SettingsField::Confirm(kind);
     toggle(field, detail, asks).keywords(keywords)
@@ -625,6 +651,7 @@ fn toggle<'a>(
 fn trust_settings<'a>(
     draft: &SettingsDraft,
     answers: &[ProjectAnswer],
+    trusted_projects: &'a ui_controls::MultiSelectState<String>,
 ) -> Vec<Setting<'a, Action>> {
     let mut settings = vec![
         toggle(
@@ -634,33 +661,106 @@ fn trust_settings<'a>(
         )
         .keywords(device_trust::KEYWORDS),
     ];
-    if !answers.is_empty() {
-        settings.push(
-            setting_field(
-                "Trusted projects",
-                "New chats leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it.",
-                project_rows(answers, true),
-            )
-            .stacked()
-            .keywords("trust project_trust"),
-        );
+    if let Some(projects_setting) = trusted_projects_setting(
+        "New chats leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it.",
+        answers,
+        true,
+        trusted_projects,
+    ) {
+        settings.push(projects_setting);
     }
     settings
 }
 
-/// The projects answered for one by one. While they aren't `enabled`, a change
-/// waits for the device they are on.
-fn project_rows<'a>(answers: &[ProjectAnswer], enabled: bool) -> Element<'a, Action> {
-    let rows = answers.iter().map(|answer| {
-        // A button pressed with the keyboard hands it to the switch that
-        // takes its place.
+/// Compact multi-select for answered projects, keeping explicit Trust / Turn off
+/// prompts only for projects that have never been answered (whose Claude Code
+/// hooks and MCP servers still run while unanswered).
+fn trusted_projects_setting<'a>(
+    detail: impl Into<Cow<'a, str>>,
+    answers: &[ProjectAnswer],
+    enabled: bool,
+    state: &'a ui_controls::MultiSelectState<String>,
+) -> Option<Setting<'a, Action>> {
+    if answers.is_empty() {
+        return None;
+    }
+    let answered: Vec<&ProjectAnswer> = answers
+        .iter()
+        .filter(|answer| answer.trusted.is_some())
+        .collect();
+    let unanswered: Vec<&ProjectAnswer> = answers
+        .iter()
+        .filter(|answer| answer.trusted.is_none())
+        .collect();
+    let keywords: String = answers
+        .iter()
+        .map(|answer| format!("{} {}", answer.name, answer.project))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let picker = (!answered.is_empty()).then(|| {
+        let options: Vec<ui_controls::MultiOption<String>> = answered
+            .iter()
+            .map(|answer| {
+                let option =
+                    ui_controls::MultiOption::new(answer.project.clone(), answer.name.clone());
+                match &answer.off_with {
+                    Some(folder) => option.note(format!("Off with {folder}")),
+                    None => option,
+                }
+            })
+            .collect();
+        let chosen = ui_controls::Chosen::These(
+            answered
+                .iter()
+                .filter(|answer| answer.trusted == Some(true))
+                .map(|answer| answer.project.clone())
+                .collect(),
+        );
+        ui_controls::multi_select(
+            "settings.trusted_projects",
+            "Trusted projects",
+            options,
+            &chosen,
+        )
+        .filled()
+        .enabled(enabled)
+        .placeholder("None")
+        .search("Find a project")
+        .view(state)
+        .map(Action::TrustedProjects)
+    });
+
+    let unanswered_rows = (!unanswered.is_empty()).then(|| {
+        let rows = unanswered
+            .iter()
+            .map(|answer| project_answer(answer, enabled));
         interaction::region_focus_fallback(
-            project_answer(answer, enabled),
+            widget::column::with_children(rows)
+                .spacing(space::S)
+                .width(Length::Fill),
             interaction::Watch::Leaving,
-            project_switch(&answer.project),
+            ui_controls::multi_select::trigger_id("settings.trusted_projects"),
         )
     });
-    widget::column::with_children(rows).spacing(space::S).into()
+
+    let (control, stacked): (Element<'a, Action>, bool) = match (picker, unanswered_rows) {
+        (Some(picker), None) => (picker, false),
+        (None, Some(rows)) => (rows, true),
+        (Some(picker), Some(rows)) => (
+            widget::column::with_children(vec![picker, rows])
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+            true,
+        ),
+        (None, None) => return None,
+    };
+
+    let setting = setting_field("Trusted projects", detail, control)
+        .keywords("trust project_trust")
+        .keywords(keywords);
+    Some(if stacked { setting.stacked() } else { setting })
 }
 
 /// The switch of a project the settings list.
@@ -867,6 +967,10 @@ pub struct SettingsContext<'a> {
     pub invalid: &'a HashMap<SettingsField, String>,
     /// Ephemeral dropdown state for the monospace-font comboboxes.
     pub font_picker: &'a FontPicker,
+    /// Ephemeral dropdown state for the composer status bar multi-select.
+    pub composer_status_bar: &'a ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+    /// Ephemeral dropdown state for the trusted projects multi-select.
+    pub trusted_projects: &'a ui_controls::MultiSelectState<String>,
     pub pressed_key: Option<&'a PressedKey>,
     pub keys: KeyListener<'a>,
     pub active_layout: Option<&'a [LayoutKey]>,
@@ -907,6 +1011,8 @@ pub struct DictationSettings<'a> {
     pub problem: Option<&'a str>,
     /// The models whose own last download or removal failed.
     pub failed: &'a [&'static str],
+    /// The model waiting for deletion confirmation, if any.
+    pub confirm_remove: Option<&'static str>,
 }
 
 fn settings_category_controls<'a>(
@@ -1397,7 +1503,13 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group("Trust", "", context.project_trust.settings(draft)),
+                settings_group(
+                    "Trust",
+                    "",
+                    context
+                        .project_trust
+                        .settings(draft, context.trusted_projects),
+                ),
                 settings_group(
                     "Work",
                     "",
@@ -1496,6 +1608,51 @@ vec![settings_group("", "", fields),            settings_group(
                     chat_font_size_setting(draft, invalid),
                 ],
             );
+            let status_bar_options: Vec<ui_controls::MultiOption<settings::ComposerStatusBarItem>> =
+                settings::ComposerStatusBarItem::ALL
+                    .into_iter()
+                    .map(|item| ui_controls::MultiOption::new(item, item.label()))
+                    .collect();
+            let status_bar_chosen = ui_controls::Chosen::These(
+                settings::ComposerStatusBarItem::ALL
+                    .into_iter()
+                    .filter(|&item| draft.composer_status_bar.shows(item))
+                    .collect(),
+            );
+            let status_bar_control = ui_controls::multi_select(
+                "settings.composer_status_bar",
+                "Under the message box",
+                status_bar_options,
+                &status_bar_chosen,
+            )
+            .filled()
+            .placeholder("Nothing")
+            .footer("Blocked permissions and missed scheduled runs always show.")
+            .view(context.composer_status_bar)
+            .map(Action::ComposerStatusBar);
+            let status_bar_keywords = settings::ComposerStatusBarItem::ALL
+                .into_iter()
+                .map(|item| {
+                    let synonyms = match item {
+                        settings::ComposerStatusBarItem::Branch => "git worktree",
+                        settings::ComposerStatusBarItem::Account => "usage ring",
+                        settings::ComposerStatusBarItem::Model => "reasoning effort",
+                        settings::ComposerStatusBarItem::Permissions => {
+                            "approval mode allowed actions only don't ask dontask"
+                        }
+                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
+                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
+                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
+                    };
+                    format!(
+                        "{} {} {} {synonyms}",
+                        item.label(),
+                        item.key(),
+                        item.description()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             let messages = settings_group(
                 "Messages",
                 "",
@@ -1522,34 +1679,12 @@ vec![settings_group("", "", fields),            settings_group(
                         usage_choices(draft.context_usage_display),
                     )
                     .keywords("context usage context_usage_display remaining consumed compaction autocompact window tokens"),
+                    setting_field("Under the message box", "", status_bar_control)
+                        .keywords("composer status bar footer")
+                        .keywords(status_bar_keywords),
                 ],
             );
-            let status_bar_toggles = settings::ComposerStatusBarItem::ALL
-                .into_iter()
-                .map(|item| {
-                    let synonyms = match item {
-                        settings::ComposerStatusBarItem::Branch => "git worktree",
-                        settings::ComposerStatusBarItem::Account => "usage ring",
-                        settings::ComposerStatusBarItem::Model => "reasoning effort",
-                        settings::ComposerStatusBarItem::Permissions => {
-                            "approval mode allowed actions only don't ask dontask"
-                        }
-                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
-                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
-                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
-                    };
-                    toggle(
-                        SettingsField::ComposerStatusBar(item),
-                        item.description(),
-                        draft.composer_status_bar.shows(item),
-                    )
-                    .keywords(format!("footer {} {synonyms}", item.key()))
-                })
-                .collect();
-            let composer_status_bar =
-                settings_group("Under the message box", "", status_bar_toggles)
-                    .keywords("composer status bar");
-            [text, messages, composer_status_bar]
+            [text, messages]
                 .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
@@ -2099,10 +2234,6 @@ pub fn category_icon(category: SettingsCategory) -> Icon {
     }
 }
 
-fn settings_icon(name: Icon) -> widget::icon::Icon {
-    name.handle().icon().size(16)
-}
-
 /// A page's row in the rail.
 fn category_row(item: SettingsCategory) -> widget::Id {
     widget::Id::new(format!("settings.category.{item:?}"))
@@ -2548,6 +2679,18 @@ fn megabytes(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
+fn dictation_command_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.command.{id}"))
+}
+
+fn dictation_cancel_remove_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.remove-cancel.{id}"))
+}
+
+fn dictation_confirm_remove_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.remove-confirm.{id}"))
+}
+
 /// Dictation: which speech model, downloading or removing it, and whether
 /// stopping sends. None where this copy of cagents cannot dictate.
 fn dictation_group<'a>(
@@ -2565,6 +2708,7 @@ fn dictation_group<'a>(
         .map(|model| {
             let selected = model.id == chosen.id;
             let installed = dictation.installed.contains(&model.id);
+            let confirming = installed && dictation.confirm_remove == Some(model.id);
             let downloading = dictation
                 .downloading
                 .filter(|(id, _, _)| *id == model.id)
@@ -2600,45 +2744,34 @@ fn dictation_group<'a>(
                         .then(|| format!("{} isn’t downloaded", model.name))
                 },
             );
-            let marker: Element<'a, Action> = if selected {
-                settings_icon(Icon::Check).into()
-            } else {
-                iced::widget::Space::new().width(16).height(16).into()
-            };
-            let choice = widget::button::custom(
-                widget::row::with_children(vec![
-                    marker,
-                    widget::column::with_children(vec![
-                        design::body(model.name).into(),
-                        design::caption(format!("{} · {status}", model.languages))
-                            .class(cosmic::theme::Text::Custom(design::secondary_text))
-                            .into(),
-                    ])
-                    .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-            )
-            .name(model.name)
-            .description(described)
-            .class(sidebar::sidebar_button_style(selected))
-            .selected(selected)
-            .padding([space::XS, space::S])
-            .width(Length::Fill)
-            .on_press(Action::SettingsChanged {
-                field: SettingsField::DictationModel,
-                value: model.id.to_owned(),
-            });
+            let choice: Element<'a, Action> = ui_controls::option_row(model.name)
+                .description(format!("{} · {status}", model.languages))
+                .accessible_description(described)
+                .selected(selected)
+                .on_press(Action::SettingsChanged {
+                    field: SettingsField::DictationModel,
+                    value: model.id.to_owned(),
+                })
+                .into();
             // The caption beside the command already says where the model
             // stands ("120 MB to download", "Downloaded"), so the command is
             // its verb alone, at one width in every row.
             let command: Element<'a, Action> = if downloading.is_some() {
                 ui_controls::icon_button(Icon::Cancel, format!("Cancel downloading {}", model.name))
+                    .dense()
+                    .id(dictation_command_button(model.id))
                     .on_press(Action::CancelDictationDownload)
                     .into()
             } else if installed {
                 ui_controls::icon_button(Icon::Delete, format!("Remove {}", model.name))
-                    .on_press(Action::RemoveDictationModel(model.id))
+                    .dense()
+                    .id(dictation_command_button(model.id))
+                    .selected(confirming)
+                    .on_press(if confirming {
+                        Action::CancelRemoveDictationModel
+                    } else {
+                        Action::AskRemoveDictationModel(model.id)
+                    })
                     .into()
             } else {
                 let title = format!("Download {}", model.name);
@@ -2652,19 +2785,100 @@ fn dictation_group<'a>(
                             catalog::find(other).map_or("the other model", |other| other.name)
                         )),
                     )
+                    .dense()
+                    .id(dictation_command_button(model.id))
                     .focus_stop()
                     .into(),
                     None => ui_controls::icon_button(Icon::Download, title)
+                        .dense()
+                        .id(dictation_command_button(model.id))
                         .on_press(Action::InstallDictationModel(model.id))
                         .into(),
                 }
             };
-            let row = widget::row::with_children(vec![choice.into(), command])
+            let row = widget::row::with_children(vec![choice, command])
                 .spacing(space::S)
                 .align_y(Alignment::Center);
-            widget::column::with_children(vec![row.into(), said])
+            let mut parts: Vec<Element<'a, Action>> = vec![row.into()];
+            if let Some((done, total)) = downloading {
+                let progress = if total > 0 {
+                    ui_controls::budget_bar(
+                        (done as f32 / total as f32).clamp(0.0, 1.0),
+                        design::Tone::Themed(design::accent_color),
+                    )
+                } else {
+                    ui_controls::indeterminate_progress_bar(true, design::BUDGET_BAR_HEIGHT)
+                };
+                parts.push(
+                    widget::container(progress)
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: design::DENSE_ROW_HEIGHT + space::S,
+                            bottom: space::XXS,
+                            left: design::POPOVER_ROW_INSET_X,
+                        })
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            if confirming {
+                let prompt = format!(
+                    "Remove {}? You’ll need to download {size} MB again to use it.",
+                    model.name
+                );
+                let confirm_bar = widget::container(
+                    widget::column::with_children(vec![
+                        design::description(prompt).width(Length::Fill).into(),
+                        widget::row::with_children(vec![
+                            iced::widget::Space::new().width(Length::Fill).into(),
+                            ui_controls::button::secondary("Cancel")
+                                .id(dictation_cancel_remove_button(model.id))
+                                .on_press(Action::CancelRemoveDictationModel)
+                                .into(),
+                            ui_controls::button::destructive("Remove")
+                                .id(dictation_confirm_remove_button(model.id))
+                                .name(format!("Confirm removing {}", model.name))
+                                .on_press(Action::RemoveDictationModel(model.id))
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ])
+                    .spacing(space::S),
+                )
+                .padding([space::S, design::POPOVER_ROW_INSET_X])
                 .width(Length::Fill)
-                .into()
+                .class(design::surface(
+                    Some(design::base),
+                    [design::RADIUS_S; 4],
+                    true,
+                ));
+                parts.push(confirm_bar.into());
+            }
+            // Keep `said` at a permanent child slot so toggling progress or
+            // confirmation never shifts its index and resets `SaidState`.
+            let content = widget::column::with_children(vec![
+                widget::column::with_children(parts)
+                    .spacing(space::XXS)
+                    .width(Length::Fill)
+                    .into(),
+                said,
+            ])
+            .width(Length::Fill);
+            interaction::focus_fallbacks(
+                content,
+                vec![
+                    (
+                        confirming.then(|| dictation_cancel_remove_button(model.id)),
+                        dictation_command_button(model.id),
+                    ),
+                    (
+                        confirming.then(|| dictation_confirm_remove_button(model.id)),
+                        dictation_command_button(model.id),
+                    ),
+                ],
+            )
         })
         .collect();
     let models = setting_field(
@@ -3300,10 +3514,17 @@ mod keyboard_table_tests {
         dictation: DictationSettings<'a>,
     ) -> SettingsContext<'a> {
         static EMPTY_FONT_PICKER: FontPicker = FontPicker::new();
+        static EMPTY_COMPOSER_STATUS_BAR: std::sync::LazyLock<
+            ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+        > = std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         SettingsContext {
             feedback: None,
             invalid,
             font_picker: &EMPTY_FONT_PICKER,
+            composer_status_bar: &EMPTY_COMPOSER_STATUS_BAR,
+            trusted_projects: &EMPTY_TRUSTED_PROJECTS,
             pressed_key: None,
             keys: KeyListener::default(),
             active_layout: None,
@@ -3408,12 +3629,14 @@ mod keyboard_table_tests {
     }
 
     fn device_trust(answers: DeviceAnswers<'_>) -> Group<'_, Action> {
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let trust = Trust::Device {
             device: "amd",
             answers,
         };
-        settings_group("Trust", "", trust.settings(&draft))
+        settings_group("Trust", "", trust.settings(&draft, &EMPTY_TRUSTED_PROJECTS))
     }
 
     #[test]
@@ -3480,14 +3703,19 @@ mod keyboard_table_tests {
         };
         for saving in [false, true] {
             let controls = announced_in(known(saving, None, None).view("Projects", "").unwrap());
-            for name in [SettingsField::TrustProjectsInChats.label(), "example"] {
-                let switch = controls.iter().filter(|control| control.name == name);
-                assert!(
-                    switch.clone().any(|control| control.enabled) != saving,
-                    "{name} while saving: {saving}, {controls:#?}"
-                );
-                assert!(switch.count() > 0, "{name}");
-            }
+            let switch = find(&controls, SettingsField::TrustProjectsInChats.label());
+            assert_eq!(
+                switch.enabled, !saving,
+                "master switch while saving: {saving}"
+            );
+            let picker = controls
+                .iter()
+                .find(|control| control.name == "Trusted projects" && control.description.is_some())
+                .unwrap_or_else(|| panic!("no Trusted projects picker in {controls:#?}"));
+            assert_eq!(
+                picker.enabled, !saving,
+                "Trusted projects picker while saving: {saving}, {controls:#?}"
+            );
         }
         let says = |group, expected: &str| {
             laid_out_group(group)
@@ -3521,8 +3749,16 @@ mod keyboard_table_tests {
                 project("kept", Some(true), None),
             ]
         };
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let draft = SettingsDraft::from_settings(&AppSettings::default());
-        let here = || settings_group("Trust", "", Trust::Here(projects()).settings(&draft));
+        let here = || {
+            settings_group(
+                "Trust",
+                "",
+                Trust::Here(projects()).settings(&draft, &EMPTY_TRUSTED_PROJECTS),
+            )
+        };
         let there = || {
             device_trust(DeviceAnswers::Known {
                 automatic: true,
@@ -3533,22 +3769,75 @@ mod keyboard_table_tests {
             })
         };
         for group in [&here as &dyn Fn() -> Group<'static, Action>, &there] {
-            let texts = laid_out_group(group()).1;
-            let captions: Vec<_> = texts
-                .iter()
-                .filter(|(text, _)| text.starts_with("Off with"))
-                .map(|(text, _)| text.as_str())
-                .collect();
-            assert_eq!(captions, ["Off with /work"]);
             let controls = announced_in(group().view("Projects", "").unwrap());
-            for name in ["inner", "kept"] {
-                assert!(
-                    controls
-                        .iter()
-                        .any(|control| control.name == name && control.enabled),
-                    "{name}: {controls:#?}"
-                );
+            let picker = controls
+                .iter()
+                .find(|control| control.name == "Trusted projects" && control.description.is_some())
+                .unwrap_or_else(|| panic!("no Trusted projects picker in {controls:#?}"));
+            assert!(picker.enabled, "{controls:#?}");
+            assert_eq!(
+                picker.description.as_deref(),
+                Some("1 chosen: kept"),
+                "{controls:#?}"
+            );
+            // Opening the multi-select exposes each project and its "Off with" note.
+            let mut open = ui_controls::MultiSelectState::<String>::default();
+            let mut row = group().view("Projects", "").unwrap();
+            let actions = click_labeled(&mut row, "Trusted projects");
+            let mut chosen = ui_controls::Chosen::These(vec!["/work/kept".into()]);
+            for action in actions {
+                if let Action::TrustedProjects(action) = action {
+                    let _ = open.update::<()>(action, &mut chosen);
+                }
             }
+            assert!(open.is_open());
+            let open_group =
+                settings_group("Trust", "", Trust::Here(projects()).settings(&draft, &open));
+            let mut open_view = open_group.view("Projects", "").unwrap();
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let viewport = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(900.0, 900.0));
+            let mut tree = iced::advanced::widget::Tree::new(open_view.as_widget());
+            let node = open_view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            if let Some(mut overlay) = open_view.as_widget_mut().overlay(
+                &mut tree,
+                iced::advanced::Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            ) {
+                let _ = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            }
+            let open_nodes = open_view.as_widget().a11y_nodes(
+                iced::advanced::Layout::new(&node),
+                &tree,
+                iced::advanced::mouse::Cursor::Unavailable,
+            );
+            let options: Vec<_> = open_nodes
+                .root()
+                .iter()
+                .chain(open_nodes.children())
+                .map(|entry| entry.node())
+                .filter_map(|entry| {
+                    Some((
+                        entry.label()?.to_owned(),
+                        entry.description().map(ToOwned::to_owned),
+                    ))
+                })
+                .collect();
+            assert!(
+                options.iter().any(|(name, desc)| {
+                    name == "inner" && desc.as_deref() == Some("Off with /work")
+                }),
+                "{options:#?}"
+            );
+            assert!(
+                options.iter().any(|(name, _)| name == "kept"),
+                "{options:#?}"
+            );
         }
     }
 
@@ -4139,6 +4428,7 @@ mod keyboard_table_tests {
                 downloading: None,
                 problem: None,
                 failed: &[],
+                confirm_remove: None,
             },
         );
         let download = find(&idle, "Download Parakeet TDT 0.6B v3");
@@ -4154,6 +4444,7 @@ mod keyboard_table_tests {
                 downloading: Some((v3, 10, 100)),
                 problem: None,
                 failed: &[],
+                confirm_remove: None,
             },
         );
         assert!(find(&busy, "Cancel downloading Parakeet TDT 0.6B v3").enabled);
@@ -4396,7 +4687,7 @@ mod keyboard_table_tests {
     /// moved to.
     #[test]
     fn every_earlier_name_finds_its_setting() {
-        use settings::{ComposerStatusBarItem, Confirmation, Experiment};
+        use settings::{Confirmation, Experiment};
         let mut settings = AppSettings::default();
         settings.set_experiment(Experiment::SidebarCheckouts, true);
         let confirm = SettingsField::Confirm;
@@ -4452,7 +4743,7 @@ mod keyboard_table_tests {
                 SettingsField::CreditCagentsInCommits,
             ),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
-            ("Confirmations", confirm(Confirmation::DeleteChannel)),
+            ("Confirmations", confirm(Confirmation::StopWorkingChat)),
             (
                 "Confirm closing a working chat",
                 confirm(Confirmation::StopWorkingChat),
@@ -4462,26 +4753,14 @@ mod keyboard_table_tests {
                 confirm(Confirmation::CloseActiveTerminal),
             ),
             (
-                "Confirm deleting a channel",
-                confirm(Confirmation::DeleteChannel),
-            ),
-            (
                 "Confirm removing a project",
                 confirm(Confirmation::RemoveProject),
-            ),
-            (
-                "Confirm deleting several at once",
-                confirm(Confirmation::DeleteSidebarSelection),
             ),
             ("Enter sends a chat message", SettingsField::ChatEnterSends),
             ("Chat send key", SettingsField::ChatEnterSends),
             (
                 "Expand tool groups by default",
                 SettingsField::ChatExpandToolGroups,
-            ),
-            (
-                "Schedule",
-                SettingsField::ComposerStatusBar(ComposerStatusBarItem::Schedule),
             ),
             (
                 "Show inspectors by default",
@@ -5074,39 +5353,184 @@ mod keyboard_table_tests {
     }
 
     #[test]
-    fn native_chat_settings_expose_composer_status_bar_toggles_and_search() {
+    fn native_chat_settings_expose_composer_status_bar_multi_select_and_search() {
         let controls = announced(
             SettingsCategory::NativeChat,
             "",
             DictationSettings::default(),
         );
-        for item in settings::ComposerStatusBarItem::ALL {
-            let toggle = find(&controls, item.label());
-            assert!(toggle.enabled, "{} should be enabled", item.label());
-        }
-        let searched = announced(
-            SettingsCategory::General,
-            "composer status bar",
-            DictationSettings::default(),
+        let picker = controls
+            .iter()
+            .find(|control| {
+                control.name == "Under the message box" && control.description.is_some()
+            })
+            .unwrap_or_else(|| panic!("no Under the message box picker in {controls:#?}"));
+        assert!(picker.enabled);
+        assert_eq!(
+            picker.description.as_deref(),
+            Some("4 chosen: Account, Model, Permissions and 1 more")
         );
-        for item in settings::ComposerStatusBarItem::ALL {
-            let toggle = find(&searched, item.label());
+
+        for query in ["composer status bar", "dollars", "Schedule", "branch"] {
+            let searched = announced(
+                SettingsCategory::General,
+                query,
+                DictationSettings::default(),
+            );
             assert!(
-                toggle.enabled,
-                "{} should match composer status bar search",
-                item.label()
+                searched.iter().any(|control| {
+                    control.name == "Under the message box"
+                        && control.description.is_some()
+                        && control.enabled
+                }),
+                "{query:?} should match Under the message box: {searched:#?}"
             );
         }
-        let cost_only = announced(
-            SettingsCategory::General,
-            "dollars",
-            DictationSettings::default(),
-        );
-        assert!(find(&cost_only, "Cost").enabled);
+    }
+
+    #[test]
+    fn dictation_remove_requires_inline_confirmation() {
+        let v2 = "parakeet-tdt-0.6b-v2";
+        let installed = [v2];
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let make_page = |confirm_remove| {
+            let context = test_context(
+                &invalid,
+                DictationSettings {
+                    available: true,
+                    installed: &installed,
+                    downloading: None,
+                    problem: None,
+                    failed: &[],
+                    confirm_remove,
+                },
+            );
+            settings_layout(SettingsCategory::NativeChat, &draft, "", &context, 900.0)
+        };
+
+        // First click asks for confirmation instead of immediately removing.
+        let actions = click_labeled(&mut make_page(None), "Remove Parakeet TDT 0.6B v2");
         assert!(
-            !cost_only.iter().any(|control| control.name == "Branch"),
-            "searching dollars should narrow to Cost: {cost_only:#?}"
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::AskRemoveDictationModel(id) if *id == v2)),
+            "{actions:?}"
         );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::RemoveDictationModel(_))),
+            "first click must not immediately delete the model: {actions:?}"
+        );
+
+        // Confirmation bar offers Cancel and destructive Remove.
+        let confirming = announced_in(make_page(Some(v2)));
+        assert!(find(&confirming, "Cancel").enabled);
+        assert!(find(&confirming, "Confirm removing Parakeet TDT 0.6B v2").enabled);
+
+        let cancel = click_labeled(&mut make_page(Some(v2)), "Cancel");
+        assert!(
+            cancel
+                .iter()
+                .any(|action| matches!(action, Action::CancelRemoveDictationModel)),
+            "{cancel:?}"
+        );
+
+        let remove = click_labeled(
+            &mut make_page(Some(v2)),
+            "Confirm removing Parakeet TDT 0.6B v2",
+        );
+        assert!(
+            remove
+                .iter()
+                .any(|action| matches!(action, Action::RemoveDictationModel(id) if *id == v2)),
+            "{remove:?}"
+        );
+    }
+
+    #[test]
+    fn stepper_and_font_picker_match_dense_row_silhouette() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let invalid = HashMap::new();
+
+        let mut stepper: Element<'_, Action> = stepper_control(
+            "Font size",
+            SettingsField::TerminalFontSize,
+            14.0,
+            StepBounds {
+                min: 8.0,
+                max: 40.0,
+                step: 1.0,
+            },
+            None,
+            pixels,
+        );
+        let mut tree = Tree::new(stepper.as_widget());
+        let node = stepper.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 200.0)),
+        );
+        assert_eq!(node.size().height, design::DENSE_ROW_HEIGHT);
+
+        let picker = FontPicker::default();
+        let installed = vec!["Fira Code".to_owned()];
+        let mut font_row = settings_group(
+            "Text",
+            "",
+            vec![font_picker::font_setting_with_families(
+                "Fira Code",
+                font_picker::TERMINAL_FONT_UNSET,
+                SettingsField::TerminalFontFamily,
+                &invalid,
+                &picker,
+                &installed,
+            )],
+        )
+        .view("Terminal", "")
+        .unwrap();
+        let mut tree = Tree::new(font_row.as_widget());
+        let node = font_row.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 200.0)),
+        );
+        let a11y = font_row.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::advanced::mouse::Cursor::Unavailable,
+        );
+        let nodes: Vec<_> = a11y.root().iter().chain(a11y.children()).collect();
+        let combo = nodes
+            .iter()
+            .find(|n| {
+                n.node().label() == Some("Font")
+                    && n.node().role()
+                        == ui_controls::accessibility_probe::iced_accessibility::accesskit::Role::EditableComboBox
+            })
+            .unwrap()
+            .node()
+            .bounds()
+            .unwrap();
+        let chevron = nodes
+            .iter()
+            .find(|n| n.node().label() == Some("Choose Font"))
+            .unwrap()
+            .node()
+            .bounds()
+            .unwrap();
+        // The chevron sits inside the input frame, not beside it.
+        assert!(
+            chevron.x0 >= combo.x0 && chevron.x1 <= combo.x1,
+            "{combo:?} vs {chevron:?}"
+        );
+        assert!(
+            chevron.y0 >= combo.y0 && chevron.y1 <= combo.y1,
+            "{combo:?} vs {chevron:?}"
+        );
+        assert!(((combo.y1 - combo.y0) as f32 - design::DENSE_ROW_HEIGHT).abs() < 1.0);
     }
 
     #[test]
@@ -5369,6 +5793,7 @@ mod keyboard_table_tests {
             downloading,
             problem: None,
             failed: &[],
+            confirm_remove: None,
         };
         let without = || vec![format!("{NAME} isn’t downloaded")];
         let page = |dictation| {
@@ -5409,6 +5834,7 @@ mod keyboard_table_tests {
             downloading,
             problem,
             failed,
+            confirm_remove: None,
         };
         let why = Some("The speech model did not download: no network.");
         let mut tree = iced::advanced::widget::Tree::new(page(dictation(&[], None)).as_widget());
@@ -5592,11 +6018,26 @@ mod keyboard_table_tests {
             .chain(nodes.children())
             .find_map(|entry| {
                 let entry = entry.node();
-                if entry.label() == Some(label) {
+                if entry.label() == Some(label)
+                    && entry.role()
+                        == ui_controls::accessibility_probe::iced_accessibility::accesskit::Role::Button
+                {
                     entry.bounds()
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find_map(|entry| {
+                        let entry = entry.node();
+                        (entry.label() == Some(label))
+                            .then(|| entry.bounds())
+                            .flatten()
+                    })
             })
             .unwrap_or_else(|| panic!("no accessible node labeled {label:?}"));
         let center = Point::new(
@@ -5974,10 +6415,12 @@ mod keyboard_table_tests {
                 off_with: None,
             }]
         };
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let here = laid_out_group(settings_group(
             "Trust",
             "",
-            Trust::Here(projects()).settings(&draft),
+            Trust::Here(projects()).settings(&draft, &EMPTY_TRUSTED_PROJECTS),
         ))
         .1;
         for said in [

@@ -240,13 +240,15 @@ pub(crate) fn types(event: &cosmic::iced::Event) -> bool {
             modifiers,
             ..
         }) => {
-            !is_chord(*modifiers)
-                && (matches!(
-                    key,
-                    Key::Named(Named::Enter | Named::Backspace | Named::Delete)
-                ) || text
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)))
+            crate::text_selection::deletion_motion_for(*modifiers, key, cfg!(target_os = "macos"))
+                .is_some()
+                || (!is_chord(*modifiers)
+                    && (matches!(
+                        key,
+                        Key::Named(Named::Enter | Named::Backspace | Named::Delete)
+                    ) || text.as_ref().is_some_and(|text| {
+                        !text.is_empty() && !text.chars().any(char::is_control)
+                    })))
         }
         Event::InputMethod(event) => matches!(
             event,
@@ -1287,7 +1289,7 @@ pub fn tooltip_beside_worded_on_open<'a, Message: 'a>(
                 build: Box::new(label),
                 built: None,
             },
-            placement: TipPlacement::Beside,
+            placement: TipPlacement::Beside { rest: 0.0 },
             explains_disabled: false,
             spoken: Some(description.into()),
             content: None,
@@ -1361,7 +1363,18 @@ pub fn tooltip_beside<'a, Message: 'a>(
     content: impl Into<Element<'a, Message>>,
     label: impl Into<TipBody<'a>>,
 ) -> Element<'a, Message> {
-    tooltip_positioned(content, label, TipPlacement::Beside)
+    tooltip_beside_row(content, label, 0.0)
+}
+
+/// [`tooltip_beside`] for a control that other controls follow in its row,
+/// taking up `rest` of it. The tip opens past them, where it would otherwise
+/// cover what the pointer may be on its way to.
+pub(crate) fn tooltip_beside_row<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    label: impl Into<TipBody<'a>>,
+    rest: f32,
+) -> Element<'a, Message> {
+    tooltip_positioned(content, label, TipPlacement::Beside { rest })
 }
 
 /// A tooltip that says why its disabled control can't be used, such as
@@ -1440,13 +1453,16 @@ pub fn tipless_tooltip<'a, Message: 'a>(
 }
 
 /// Where a tooltip opens around its control.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum TipPlacement {
     /// Beneath it, or above it where there is no room beneath.
     Below,
     Above,
-    /// At its leading side, level with the pointer.
-    Beside,
+    /// At its leading side, level with the pointer, or where there is no room
+    /// there, past the `rest` of its row.
+    Beside {
+        rest: f32,
+    },
 }
 
 fn tooltip_positioned<'a, Message: 'a>(
@@ -1572,6 +1588,8 @@ thread_local! {
     /// The keys held down whose presses a menu took: see [`follows_menu_key`].
     static MENU_KEYS: RefCell<Vec<cosmic::iced::keyboard::key::Physical>> =
         const { RefCell::new(Vec::new()) };
+    /// A menu closed on an Escape the application is still to see.
+    static MENU_ESCAPED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// How long after a key did something a second press of it is taken for the
@@ -1833,6 +1851,19 @@ pub(crate) fn rest_menu_key(event: &Event) {
             rest_answer_key(MENU_SECOND_PRESS.get());
         }
     }
+}
+
+/// Notes that Escape closed a menu that tells the application nothing of it.
+/// The application sees the press all the same, and asks
+/// [`take_menu_escape`] before it closes what the menu was open over.
+pub(crate) fn note_menu_escape() {
+    MENU_ESCAPED.set(true);
+}
+
+/// Whether the Escape that has just reached the application closed a menu,
+/// said once.
+pub fn take_menu_escape() -> bool {
+    MENU_ESCAPED.take()
 }
 
 /// Whether `event` is what is left of a press a menu took: a repeat, or the
@@ -4482,10 +4513,13 @@ impl<'a, Message: 'a> Effect<'a, Message> {
             // Above the window's native child surfaces, a tip kept above
             // them opens below its control as any other does.
             TipPlacement::Below | TipPlacement::Above => (bounds, TipSide::Below),
-            TipPlacement::Beside => {
+            TipPlacement::Beside { rest } => {
                 let level = pointer.map_or(bounds.center_y(), |pointer| bounds.y + pointer.y);
                 (
-                    Rectangle::new(Point::new(bounds.x, level), Size::new(bounds.width, 0.0)),
+                    Rectangle::new(
+                        Point::new(bounds.x, level),
+                        Size::new(bounds.width + rest, 0.0),
+                    ),
                     TipSide::Leading,
                 )
             }
@@ -5951,12 +5985,12 @@ impl<'b, Message: 'b> overlay::Overlay<Message, Theme, Renderer> for TipOverlay<
         );
         let size = node.size();
         let (x, y) = match placement {
-            TipPlacement::Beside => {
+            TipPlacement::Beside { rest } => {
                 let leading = self.anchor.x - size.width - TIP_GAP;
                 let x = if leading >= 0.0 {
                     leading
                 } else {
-                    self.anchor.x + self.anchor.width + TIP_GAP
+                    self.anchor.x + self.anchor.width + rest + TIP_GAP
                 };
                 let level = self
                     .pointer
@@ -6050,6 +6084,46 @@ fn draw_tip<Message>(
             &layout.bounds(),
         );
     });
+}
+
+#[cfg(test)]
+mod menu_typing_tests {
+    use super::types;
+    use cosmic::iced::{
+        Event,
+        keyboard::{self, Key, Location, Modifiers, key::Named},
+    };
+
+    #[test]
+    fn open_menu_blocks_word_and_line_deletion_chords() {
+        let press = |named: Named, modifiers: Modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let word_mod = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        assert!(types(&press(Named::Backspace, Modifiers::empty())));
+        assert!(types(&press(Named::Backspace, word_mod)));
+        assert!(types(&press(Named::Delete, word_mod)));
+        if cfg!(target_os = "macos") {
+            assert!(types(&press(Named::Backspace, Modifiers::LOGO)));
+            assert!(types(&press(Named::Delete, Modifiers::LOGO)));
+        }
+        // Unrelated navigation keys still pass through.
+        assert!(!types(&press(Named::Tab, Modifiers::empty())));
+    }
 }
 
 #[cfg(test)]

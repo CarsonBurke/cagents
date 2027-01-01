@@ -2439,4 +2439,265 @@ mod tests {
         assert_eq!(default_open.controls(), [list_node_id].as_slice());
         assert_eq!(default_open.active_descendant(), Some(active_node_id));
     }
+
+    #[test]
+    fn single_line_fields_handle_word_deletion_punctuation_undo_masked_tab_and_keeps_lines() {
+        use cosmic::iced::advanced::{clipboard, widget::operation};
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+        #[derive(Clone, Debug)]
+        enum Msg {
+            Input(String),
+            Submit(String),
+        }
+
+        let word_mod = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        let cmd_mod = Modifiers::COMMAND;
+
+        let named_key = |named: key::Named, modifiers: Modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let char_key = |ch: &str, code: key::Code, modifiers: Modifiers, text: Option<&str>| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Character(ch.into()),
+                modified_key: Key::Character(ch.into()),
+                physical_key: key::Physical::Code(code),
+                location: Location::Standard,
+                modifiers,
+                text: text.map(Into::into),
+                repeat: false,
+            })
+        };
+
+        let run_field = |initial: &str,
+                         secure: bool,
+                         keeps_lines: bool,
+                         events: Vec<Event>|
+         -> (String, Vec<String>) {
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let field_id = Id::new("editable-text-field-test");
+            let bounds = Size::new(400.0, 60.0);
+            let mut value = initial.to_owned();
+            let mut submits = Vec::new();
+            let build = |value: &str,
+                         cache: Cache,
+                         renderer: &mut Renderer|
+             -> UserInterface<'static, Msg, Theme, Renderer> {
+                let mut field = TextInput::new("Field", value.to_owned())
+                    .id(field_id.clone())
+                    .secure(secure)
+                    .on_input(Msg::Input)
+                    .on_submit(Msg::Submit);
+                if keeps_lines {
+                    field = field.keeps_lines();
+                }
+                UserInterface::build(Element::from(field), bounds, cache, renderer)
+            };
+
+            let mut ui = build(&value, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut operation::focusable::focus::<()>(field_id.clone()),
+            );
+            for event in events {
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    std::slice::from_ref(&event),
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                if !messages.is_empty() {
+                    let cache = ui.into_cache();
+                    for message in messages {
+                        match message {
+                            Msg::Input(next) => value = next,
+                            Msg::Submit(sent) => submits.push(sent),
+                        }
+                    }
+                    ui = build(&value, cache, &mut renderer);
+                }
+            }
+            (value, submits)
+        };
+
+        // 1. Ctrl+Backspace after punctuation and several spaces, plus Undo & Redo.
+        let (value, _) = run_field(
+            "hello,   world!",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Backspace, word_mod), // removes "!"
+                named_key(key::Named::Backspace, word_mod), // removes "world"
+                named_key(key::Named::Backspace, word_mod), // removes ",   "
+            ],
+        );
+        assert_eq!(value, "hello");
+
+        let (value, _) = run_field(
+            "foo -> ",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Backspace, word_mod), // removes "-> "
+                char_key("z", key::Code::KeyZ, cmd_mod, None), // undo restores "foo -> "
+            ],
+        );
+        assert_eq!(value, "foo -> ");
+
+        let (value, _) = run_field(
+            "foo -> ",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Backspace, word_mod), // removes "-> " -> "foo "
+                char_key("z", key::Code::KeyZ, cmd_mod, None), // undo -> "foo -> "
+                char_key("z", key::Code::KeyZ, cmd_mod | Modifiers::SHIFT, None), // redo -> "foo "
+            ],
+        );
+        assert_eq!(value, "foo ");
+
+        // 2. Ctrl+Delete from start, Home/End, Ctrl+Left/Right with Shift, selection deletion, edges.
+        let (value, _) = run_field(
+            "   foo(bar) baz",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Home, Modifiers::empty()),
+                named_key(key::Named::Backspace, word_mod), // at start: no-op
+                named_key(key::Named::Delete, word_mod),    // removes "   foo"
+                named_key(key::Named::Delete, word_mod),    // removes "("
+                named_key(key::Named::End, Modifiers::empty()),
+                named_key(key::Named::Delete, word_mod), // at end: no-op
+                named_key(key::Named::ArrowLeft, word_mod | Modifiers::SHIFT), // select "baz"
+                named_key(key::Named::Backspace, word_mod), // deletes only selection "baz"
+            ],
+        );
+        assert_eq!(value, "bar) ");
+
+        // 3. Ctrl+A + Ctrl+Backspace deletes whole selection.
+        let (value, _) = run_field(
+            "alpha beta gamma",
+            false,
+            false,
+            vec![
+                char_key("a", key::Code::KeyA, cmd_mod, None),
+                named_key(key::Named::Backspace, word_mod),
+            ],
+        );
+        assert_eq!(value, "");
+
+        // 4. Tab and Ctrl+Tab without on_tab must NOT lock the field read-only.
+        let (value, submits) = run_field(
+            "hello world",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Tab, Modifiers::empty()),
+                named_key(key::Named::Tab, Modifiers::CTRL),
+                named_key(key::Named::Backspace, word_mod),
+                char_key("!", key::Code::Digit1, Modifiers::empty(), Some("!")),
+                named_key(key::Named::Enter, Modifiers::CTRL), // ignored
+                named_key(key::Named::Enter, Modifiers::empty()), // submits
+            ],
+        );
+        assert_eq!(value, "hello !");
+        assert_eq!(submits, vec!["hello !".to_owned()]);
+
+        // 5. Masked field: Ctrl+Backspace clears to start, Ctrl+Left jumps to start,
+        //    and Ctrl+Z does not retain or restore masked secrets.
+        let (value, _) = run_field(
+            "secret pass phrase",
+            true,
+            false,
+            vec![
+                named_key(key::Named::Backspace, word_mod),
+                char_key("z", key::Code::KeyZ, cmd_mod, None),
+            ],
+        );
+        assert_eq!(value, "");
+
+        let (value, _) = run_field(
+            "secret pass",
+            true,
+            false,
+            vec![
+                named_key(key::Named::ArrowLeft, word_mod), // jumps to 0
+                named_key(key::Named::Delete, word_mod),    // clears to end
+            ],
+        );
+        assert_eq!(value, "");
+
+        // 6. keeps_lines stops at newlines rather than crossing into prior lines.
+        let (value, _) = run_field(
+            "first\n   ",
+            false,
+            true,
+            vec![named_key(key::Named::Backspace, word_mod)],
+        );
+        assert_eq!(value, "first\n");
+
+        // 7. iced_widget::text_input: Ctrl+X with no selection must not delete a character.
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let iced_id = Id::new("iced-text-input-cut-test");
+        let bounds = Size::new(400.0, 60.0);
+        let mut iced_value = "abcdef".to_owned();
+        let build_iced = |value: &str,
+                          cache: Cache,
+                          renderer: &mut Renderer|
+         -> UserInterface<'static, Msg, Theme, Renderer> {
+            UserInterface::build(
+                Element::from(
+                    cosmic::iced::widget::text_input::<Msg, Theme, Renderer>("Input", value)
+                        .id(iced_id.clone())
+                        .on_input(Msg::Input),
+                ),
+                bounds,
+                cache,
+                renderer,
+            )
+        };
+        let mut ui = build_iced(&iced_value, Cache::new(), &mut renderer);
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus::<()>(iced_id.clone()),
+        );
+        for event in [
+            named_key(key::Named::Home, Modifiers::empty()),
+            char_key("x", key::Code::KeyX, cmd_mod, None),
+        ] {
+            let mut messages = Vec::new();
+            let _ = ui.update(
+                std::slice::from_ref(&event),
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            if !messages.is_empty() {
+                let cache = ui.into_cache();
+                for message in messages {
+                    if let Msg::Input(next) = message {
+                        iced_value = next;
+                    }
+                }
+                ui = build_iced(&iced_value, cache, &mut renderer);
+            }
+        }
+        assert_eq!(iced_value, "abcdef");
+    }
 }

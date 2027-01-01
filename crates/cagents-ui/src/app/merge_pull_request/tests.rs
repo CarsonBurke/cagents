@@ -56,6 +56,12 @@ fn dialog(app: &mut Cagents) -> &mut Dialog {
     app.merge_pull_request.dialog.as_mut().expect("a question")
 }
 
+fn confirmed(app: &Cagents) -> Option<Confirmed> {
+    let dialog = app.merge_pull_request.dialog.as_ref()?;
+    let local = app.local_merge_warnings_for_dialog();
+    dialog.confirmed(&local)
+}
+
 fn answer(app: &mut Cagents, answer: Result<Reply, String>) -> Task<Message> {
     let ticket = dialog(app).ticket;
     app.update(Message::MergePullRequest(Action::Answered {
@@ -264,8 +270,8 @@ fn new_commits_need_a_choice_of_their_own() {
         question.standing.head = commit.repeat(40);
         question
     };
-    let mut app = asked(new("c"));
-    assert!(dialog(&mut app).confirmed().is_none());
+    let app = asked(new("c"));
+    assert!(confirmed(&app).is_none());
     assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
 
     let mut app = asked(question(Vec::new(), None));
@@ -283,12 +289,12 @@ fn new_commits_need_a_choice_of_their_own() {
     answer_with(&mut app, new("d"));
     assert_eq!(dialog(&mut app).title, "Mine");
     assert_eq!(dialog(&mut app).failure.as_deref(), Some(refused));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     // Ticked for one commit, it isn't for the next.
     send(&mut app, Action::Anyway(true));
-    assert!(dialog(&mut app).confirmed().is_some());
+    assert!(confirmed(&app).is_some());
     answer_with(&mut app, new("e"));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
 }
 
 #[test]
@@ -323,10 +329,11 @@ fn a_question_that_could_not_be_asked_again_keeps_the_message_and_merges_nothing
         "and sends nothing before"
     );
     drop(answer(&mut app, Err("Offline.".into())));
+    assert!(confirmed(&app).is_none());
     let shown = dialog(&mut app);
     assert_eq!(shown.failure.as_deref(), Some("The answer was lost."));
     assert_eq!(shown.title, "Mine");
-    assert!(shown.confirmed().is_none() && shown.may_ask_again());
+    assert!(shown.may_ask_again());
     assert_eq!(shown.heading(), "#1 can't be merged now");
     send(&mut app, Action::Confirm);
     assert_eq!(dialog(&mut app).doing, Doing::Unanswered);
@@ -334,7 +341,7 @@ fn a_question_that_could_not_be_asked_again_keeps_the_message_and_merges_nothing
 
     send(&mut app, Action::AskAgain);
     answer_with(&mut app, question(Vec::new(), None));
-    assert_eq!(dialog(&mut app).confirmed().unwrap().head, "a".repeat(40));
+    assert_eq!(confirmed(&app).unwrap().head, "a".repeat(40));
     assert_eq!(
         app.merge_pull_request_focus(),
         Some(close_focus_id()),
@@ -347,9 +354,10 @@ fn checks_or_reviews_that_were_not_read_do_not_look_ready() {
     for held in [Held::ReviewsUnread, Held::ChecksUnread] {
         let mut app = asked(question(Vec::new(), Some(held)));
         assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+        assert!(confirmed(&app).is_none());
         let dialog = dialog(&mut app);
         assert_eq!(dialog.heading(), "#1 can't be merged now");
-        assert!(dialog.confirmed().is_none() && dialog.may_ask_again());
+        assert!(dialog.may_ask_again());
     }
 }
 
@@ -424,7 +432,7 @@ fn a_closed_unclear_merge_reattaches_while_looking_and_settles_on_look() {
     assert_eq!(dialog(&mut app).doing, Doing::Asking);
     assert!(dialog(&mut app).unclear);
     assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     send(&mut app, Action::Confirm);
     assert_eq!(dialog(&mut app).doing, Doing::Asking, "nothing is sent");
 
@@ -444,7 +452,7 @@ fn a_closed_unclear_merge_reattaches_while_looking_and_settles_on_look() {
     assert_eq!(dialog(&mut app).doing, Doing::Waiting);
     assert!(!dialog(&mut app).unclear);
     assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
-    assert!(dialog(&mut app).confirmed().is_some());
+    assert!(confirmed(&app).is_some());
     assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
     assert!(app.status.is_none());
     send(&mut app, Action::Dismiss);
@@ -467,7 +475,7 @@ fn a_closed_unclear_merge_reattaches_while_looking_and_settles_on_look() {
     assert!(!dialog(&mut app).unclear);
     assert_eq!(dialog(&mut app).failure, None);
     assert_eq!(dialog(&mut app).heading(), "#1 is merged");
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     assert_eq!(app.status.as_ref().unwrap().message, MERGED);
     assert!(app.merge_pull_request.under_way.is_empty());
 
@@ -484,7 +492,7 @@ fn a_closed_unclear_merge_reattaches_while_looking_and_settles_on_look() {
     assert_eq!(dialog(&mut app).doing, Doing::Unanswered);
     assert_eq!(dialog(&mut app).failure.as_deref(), Some("Lost."));
     assert!(dialog(&mut app).may_ask_again());
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     send(&mut app, Action::Dismiss);
     assert!(app.merge_pull_request.under_way.is_empty());
 
@@ -712,19 +720,19 @@ fn an_answer_arrives_while_an_update_is_prepared() {
 fn it_confirms_the_commit_it_showed_with_the_message_as_edited() {
     let mut app = asked(question(Vec::new(), None));
     send(&mut app, Action::Title("  Warm cache (#1) ".into()));
-    let confirmed = dialog(&mut app).confirmed().unwrap();
-    assert_eq!(confirmed.pull_request, key());
-    assert_eq!(confirmed.head, "a".repeat(40));
-    assert_eq!(confirmed.base, "main");
-    assert_eq!(confirmed.method, MergeMethod::Squash);
-    let message = confirmed.message.unwrap();
+    let confirmed_merge = confirmed(&app).unwrap();
+    assert_eq!(confirmed_merge.pull_request, key());
+    assert_eq!(confirmed_merge.head, "a".repeat(40));
+    assert_eq!(confirmed_merge.base, "main");
+    assert_eq!(confirmed_merge.method, MergeMethod::Squash);
+    let message = confirmed_merge.message.unwrap();
     assert_eq!(message.title, "Warm cache (#1)");
     assert_eq!(message.body, "Reads it once.");
-    assert!(confirmed.despite.is_empty());
+    assert!(confirmed_merge.despite.is_empty());
 
     // Without a title there is no commit to make.
     send(&mut app, Action::Title("  ".into()));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
 }
 
 #[test]
@@ -732,10 +740,9 @@ fn lines_left_out_come_back_only_when_asked_for() {
     let mut app = asked(question(Vec::new(), None));
     assert!(!dialog(&mut app).body.text().contains("Claude"));
     send(&mut app, Action::PutBack);
-    let dialog = dialog(&mut app);
-    assert!(dialog.left_out.is_empty());
+    assert!(dialog(&mut app).left_out.is_empty());
     assert_eq!(
-        dialog.confirmed().unwrap().message.unwrap().body,
+        confirmed(&app).unwrap().message.unwrap().body,
         "Reads it once.\n\nCo-authored-by: Claude <noreply@example.com>"
     );
 }
@@ -743,30 +750,30 @@ fn lines_left_out_come_back_only_when_asked_for() {
 #[test]
 fn what_stands_against_it_needs_a_choice_of_its_own() {
     let mut app = asked(question(vec![objection("PRR_1")], None));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     send(&mut app, Action::Confirm);
     assert_eq!(dialog(&mut app).doing, Doing::Waiting, "nothing is sent");
 
     send(&mut app, Action::Anyway(true));
-    let confirmed = dialog(&mut app).confirmed().unwrap();
-    assert_eq!(confirmed.despite, [objection("PRR_1")]);
+    let confirmed_merge = confirmed(&app).unwrap();
+    assert_eq!(confirmed_merge.despite, [objection("PRR_1")]);
 
     // Read again with nothing new against it, the choice stands; with a
     // second "no", it has to be made again.
     answer_with(&mut app, question(vec![objection("PRR_1")], None));
-    assert!(dialog(&mut app).confirmed().is_some());
+    assert!(confirmed(&app).is_some());
     answer_with(
         &mut app,
         question(vec![objection("PRR_1"), objection("PRR_2")], None),
     );
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
 }
 
 #[test]
 fn one_held_back_has_nothing_to_confirm() {
     let mut app = asked(question(Vec::new(), Some(Held::Conflicts)));
     send(&mut app, Action::Anyway(true));
-    assert!(dialog(&mut app).confirmed().is_none());
+    assert!(confirmed(&app).is_none());
     assert!(!dialog(&mut app).may_ask_again());
     assert_eq!(dialog(&mut app).heading(), "#1 can't be merged now");
 
@@ -796,13 +803,10 @@ fn a_merge_that_failed_says_why_and_asks_again_with_the_edited_message() {
     );
     assert_eq!(dialog(&mut app).doing, Doing::Asking);
     answer_with(&mut app, question(vec![objection("PRR_1")], None));
+    assert!(confirmed(&app).is_none(), "merging anyway is asked again");
     let dialog = dialog(&mut app);
     assert_eq!(dialog.failure.as_deref(), Some("It has new commits."));
     assert_eq!(dialog.title, "Mine");
-    assert!(
-        dialog.confirmed().is_none(),
-        "merging anyway is asked again"
-    );
 }
 
 #[test]
@@ -876,7 +880,7 @@ fn one_already_merged_says_so_rather_than_that_it_failed() {
     let dialog = dialog(&mut app);
     assert_eq!(dialog.failure, None);
     assert_eq!(dialog.heading(), "#1 is merged");
-    assert!(dialog.confirmed().is_none());
+    assert!(confirmed(&app).is_none());
 }
 
 /// The ways out of a dialog that throw nothing away: Escape, its Cancel and a
@@ -1353,4 +1357,616 @@ fn the_commit_description_fades_into_the_dialog() {
         iced::Size::new(1000, 900),
     );
     assert_eq!(faded, ["Commit description"]);
+}
+
+fn push_board_item(app: &mut Cagents, revision: u64, item: crate::work::Item) {
+    let board = crate::work::Board {
+        generated_at_unix_ms: 1_000,
+        stale_after_days: 7,
+        projects: vec![crate::work::Project {
+            repository: item.project.clone(),
+            name: item.project_name.clone(),
+            root: item.worktree.as_ref().map(|wt| wt.path.clone()),
+            base: Some("origin/main".into()),
+            scanned_at_unix_ms: Some(1_000),
+            scan_error: None,
+            forge: crate::work::Forge::NotGitHub,
+        }],
+        items: vec![item],
+        linear_unavailable: None,
+    };
+    let generation = app.work_ui.watch_generation();
+    drop(app.update_work_ui(crate::work_ui::Action::Watched(
+        generation,
+        crate::work_ui::Watch::Board {
+            version: crate::work_ui::BoardVersion {
+                daemon: Arc::new(crate::model::DaemonRun::from(HostSessionProof {
+                    host_session_id: crate::model::HostSessionId::new("host"),
+                    boot_id: crate::model::BootId::new("boot"),
+                    host_incarnation: crate::model::HostIncarnation::new("one"),
+                })),
+                revision,
+            },
+            board: Arc::new(board),
+            first: revision == 1,
+        },
+    )));
+}
+
+fn board_item_for_pr1() -> crate::work::Item {
+    crate::work::Item {
+        project: "/repo/.git".into(),
+        project_name: "r".into(),
+        key: crate::work::ItemKey::Branch("feature".into()),
+        branch: Some("feature".into()),
+        worktree: Some(crate::work::Worktree {
+            path: "/repo/wt-feature".into(),
+            primary: false,
+            locked: false,
+            created_at_unix_ms: Some(500),
+        }),
+        head: Some(crate::work::Head {
+            oid: "a".repeat(40),
+            committed_at_unix_ms: Some(500),
+        }),
+        comparison: None,
+        dirty: None,
+        pull_request: Some(crate::work::PullRequest {
+            number: 1,
+            title: "Change 1".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            state: crate::work::PullRequestState::Open,
+            draft: false,
+            head_oid: "a".repeat(40),
+            contains_local_head: true,
+            checks: None,
+            review: None,
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            read: None,
+            size: None,
+            created_at: None,
+            mergeable: Some(true),
+        }),
+        linear: None,
+        sessions: Vec::new(),
+        last_activity: None,
+        error: None,
+        column: crate::work::Column::InReview,
+        derived: crate::work::Column::InReview,
+        pinned: false,
+        head_comparison: None,
+        subject: None,
+        summary: None,
+        size: None,
+    }
+}
+
+fn add_sidebar_worktree(
+    app: &mut Cagents,
+    repo_owner: &str,
+    repo_name: &str,
+    branch: &str,
+    path: &str,
+) {
+    let project_id = ProjectId::new();
+    let repo_key = crate::github::GitHubRepoKey::new("github.com", None, repo_owner, repo_name)
+        .expect("valid repo key");
+    let mut worktree = crate::sidebar::SidebarWorktree::from_durable(
+        crate::model::WorktreeId::new(),
+        path.into(),
+        Some(branch.into()),
+    );
+    worktree.head_repository = Some(repo_key.clone());
+    app.sidebar_model.projects.push(SidebarProject::new(
+        project_id,
+        RepositoryId::new(),
+        repo_name.into(),
+        format!("/{repo_name}/.git").into(),
+        vec![worktree],
+        Vec::new(),
+    ));
+    app.repository_load.github_availability.insert(
+        project_id,
+        GitHubAvailability::Ready {
+            repository_key: repo_key,
+            pull_requests: Vec::new(),
+            read: None,
+        },
+    );
+}
+
+fn dialog_texts(app: &Cagents) -> Vec<String> {
+    crate::app::chat_ui::tests::texts(
+        app.merge_pull_request_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    )
+}
+
+/// Semantic tones distinguish failures/objections (error red), running checks
+/// (calm muted), and genuine cautions including local work (warning yellow).
+#[test]
+fn against_lines_assigns_semantic_tones() {
+    let lines = against_lines(
+        &[
+            Against::NewCommits("b".repeat(40)),
+            objection("PRR_1"),
+            Against::FailedCheck("ci".into()),
+            Against::RunningCheck("lint".into()),
+            Against::Checks,
+            Against::ChecksMayStart,
+            Against::UnlistedChecks(2),
+        ],
+        &[
+            LocalWarning::AgentWorking,
+            LocalWarning::StewardActive,
+            LocalWarning::UnpushedCommits(Some(1)),
+            LocalWarning::UnpushedCommits(Some(3)),
+            LocalWarning::UnpushedCommits(None),
+            LocalWarning::UncommittedChanges,
+        ],
+    );
+    assert_eq!(
+        lines
+            .iter()
+            .map(|line| (line.text.as_str(), line.tone))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "It has new commits, which weren't there when you opened it",
+                NoticeTone::Warning,
+            ),
+            (
+                "ann asked for changes at bbbbbbbbbbbb (2 commits since)",
+                NoticeTone::Error,
+            ),
+            ("1 check didn't pass: ci", NoticeTone::Error),
+            ("1 check is still running: lint", NoticeTone::Muted),
+            ("Not every check has passed", NoticeTone::Warning),
+            (
+                "It changed a few minutes ago, so checks may still start",
+                NoticeTone::Warning,
+            ),
+            (
+                "2 checks weren't read, and may have failed",
+                NoticeTone::Warning,
+            ),
+            (
+                "An agent is still working on this branch",
+                NoticeTone::Warning,
+            ),
+            (
+                "A steward run is active on this branch",
+                NoticeTone::Warning,
+            ),
+            ("1 local commit isn't pushed", NoticeTone::Warning),
+            ("3 local commits aren't pushed", NoticeTone::Warning),
+            ("Local commits aren't pushed", NoticeTone::Warning),
+            ("Uncommitted changes in this worktree", NoticeTone::Warning),
+        ]
+    );
+}
+
+/// An agent still mid-turn on the PR's branch keeps initial focus on Cancel
+/// and requires ticking "Merge anyway" even when GitHub reports clean.
+#[test]
+fn working_agent_on_branch_blocks_autofocus_and_requires_merge_anyway() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let mut item = board_item_for_pr1();
+    item.sessions.push(crate::work::Session {
+        id: crate::model::TerminalId::new(),
+        provider: Some(crate::agent::Provider::Claude),
+        title: Some("Fix".into()),
+        state: crate::agent::ActivityState::Working,
+        background: None,
+        standing: None,
+    });
+    push_board_item(&mut app, 1, item);
+
+    drop(app.open_merge_question(asking()));
+    let arrives = answer_now(&mut app, question(Vec::new(), None));
+    assert_eq!(
+        crate::app::tests::focused_element(app.merge_pull_request_dialog().unwrap(), arrives),
+        None,
+        "must not move focus to Confirm while an agent is working"
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+    let texts = dialog_texts(&app);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "An agent is still working on this branch"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == "Merge anyway"), "{texts:?}");
+    assert!(!confirms(&typed(&app, confirm_focus_id(), enter(false))));
+
+    send(&mut app, Action::Anyway(true));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_some());
+    assert!(confirms(&typed(&app, confirm_focus_id(), enter(false))));
+}
+
+/// Idle or finished agents (including one that left a dev server running or
+/// scheduled a future turn) and plain shells do not trigger the working guard.
+#[test]
+fn idle_finished_or_non_agent_sessions_do_not_warn() {
+    for (provider, state, standing) in [
+        (
+            Some(crate::agent::Provider::Claude),
+            crate::agent::ActivityState::Idle,
+            None,
+        ),
+        (
+            Some(crate::agent::Provider::Claude),
+            crate::agent::ActivityState::LeftRunning,
+            Some(crate::agent::standing::Standing::Background),
+        ),
+        (
+            Some(crate::agent::Provider::Claude),
+            crate::agent::ActivityState::Scheduled,
+            None,
+        ),
+        (
+            Some(crate::agent::Provider::Claude),
+            crate::agent::ActivityState::Working,
+            Some(crate::agent::standing::Standing::Idle),
+        ),
+        (None, crate::agent::ActivityState::Working, None),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let mut item = board_item_for_pr1();
+        item.sessions.push(crate::work::Session {
+            id: crate::model::TerminalId::new(),
+            provider,
+            title: None,
+            state,
+            background: None,
+            standing,
+        });
+        push_board_item(&mut app, 1, item);
+        drop(app.open_merge_question(asking()));
+        drop(answer_now(&mut app, question(Vec::new(), None)));
+        assert_eq!(
+            app.merge_pull_request_focus(),
+            Some(confirm_focus_id()),
+            "({provider:?}, {state:?}, {standing:?}) should not block clean merge"
+        );
+        assert!(confirmed(&app).is_some());
+    }
+}
+
+/// An open chat/agent card in the PR's worktree whose live activity is
+/// unfinished triggers the working-agent guard even without a board snapshot.
+#[test]
+fn live_working_card_in_pr_worktree_guards_merge() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
+    let mut card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(session) = &mut card.kind else {
+        unreachable!()
+    };
+    session.launch.working_directory = "/r/wt-feature/sub".into();
+    let card_id = card.id;
+    Arc::make_mut(&mut app.durable).cards.push(card);
+    app.sidebar_state.set_card_activity(
+        card_id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Approval,
+        ),
+    );
+
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+    assert!(
+        dialog_texts(&app)
+            .iter()
+            .any(|text| text == "An agent is still working on this branch")
+    );
+}
+
+/// An active steward run on this PR or branch guards merging, while queued or
+/// finished steward entries do not.
+#[test]
+fn active_steward_run_guards_merge_while_done_or_queued_does_not() {
+    use crate::candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, State as StewardState},
+    };
+    let make_entry = |state, firing| Entry {
+        id: uuid::Uuid::new_v4(),
+        item: ItemRef::of_pull_request("https://github.com/o/r/pull/1".into(), "feature"),
+        mode: Mode::Soft,
+        state,
+        queued_at_unix_ms: 100,
+        queued_by: None,
+        finished_at_unix_ms: None,
+        automation: None,
+        firing,
+        agent: None,
+        note: None,
+    };
+
+    for (entry, expects_guard) in [
+        (make_entry(StewardState::Running, None), true),
+        (
+            make_entry(StewardState::NeedsMe, Some(uuid::Uuid::new_v4())),
+            true,
+        ),
+        (make_entry(StewardState::Queued, None), false),
+        (make_entry(StewardState::Done, None), false),
+    ] {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        app.steward.queue = Some(Arc::new(Queue {
+            entries: vec![entry],
+        }));
+        drop(app.open_merge_question(asking()));
+        drop(answer_now(&mut app, question(Vec::new(), None)));
+        if expects_guard {
+            assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+            assert!(confirmed(&app).is_none());
+            assert!(
+                dialog_texts(&app)
+                    .iter()
+                    .any(|text| text == "A steward run is active on this branch")
+            );
+        } else {
+            assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+            assert!(confirmed(&app).is_some());
+        }
+    }
+}
+
+/// Unpushed local commits (with count from sidebar worktree or fallback from
+/// Work board head comparison) and uncommitted edits guard merging, without
+/// false positives from unrelated repos, forks, or upstream-only ahead counts
+/// when the board confirms the PR already has the local head.
+#[test]
+fn unpushed_commits_and_uncommitted_edits_guard_merge() {
+    // Sidebar worktree ahead count + uncommitted edits.
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
+    {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(2);
+        wt.dirty = Some(crate::repository::DirtyState {
+            unstaged: 1,
+            ..Default::default()
+        });
+    }
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+    let texts = dialog_texts(&app);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "2 local commits aren't pushed"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Uncommitted changes in this worktree"),
+        "{texts:?}"
+    );
+
+    // If a new local warning appears after "Merge anyway" was ticked, the
+    // confirmation gate resets until the person ticks it again.
+    send(&mut app, Action::Anyway(true));
+    assert!(confirmed(&app).is_some());
+    app.sidebar_model.projects[0].worktrees[0].ahead = Some(3);
+    assert!(confirmed(&app).is_none());
+    send(&mut app, Action::Anyway(true));
+    assert!(confirmed(&app).is_some());
+
+    // Board head_comparison unpushed=false suppresses a stale upstream ahead
+    // count (e.g. a branch whose upstream is origin/main rather than the PR).
+    let mut synced = board_item_for_pr1();
+    synced.worktree.as_mut().unwrap().path = "/r/wt-feature".into();
+    synced.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(false),
+        unpulled: Some(false),
+    });
+    app.sidebar_model.projects[0].worktrees[0].dirty = None;
+    push_board_item(&mut app, 1, synced);
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+
+    // Board-only unpushed & dirty worktree without any sidebar project.
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    let mut item = board_item_for_pr1();
+    item.head.as_mut().unwrap().oid = "b".repeat(40);
+    item.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(false),
+    });
+    item.dirty = Some(crate::work::Dirty {
+        paths: 1,
+        conflicted: 0,
+        newest_modified_at_unix_ms: None,
+    });
+    push_board_item(&mut app, 1, item);
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+    let texts = dialog_texts(&app);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Local commits aren't pushed"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Uncommitted changes in this worktree"),
+        "{texts:?}"
+    );
+
+    // Unrelated repository with the same branch name must not trigger warnings.
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "other", "repo", "feature", "/repo/wt-feature");
+    {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(5);
+        wt.dirty = Some(crate::repository::DirtyState {
+            staged: 2,
+            ..Default::default()
+        });
+    }
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+}
+
+/// An active agent inside a nested worktree (e.g. `/r/.worktrees/other-task`)
+/// must not trigger a working-agent warning when merging a PR whose branch is
+/// checked out in the primary checkout `/r`.
+#[test]
+fn nested_worktree_activity_does_not_false_match_primary_checkout_pr() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r");
+    let nested = crate::sidebar::SidebarWorktree::from_durable(
+        crate::model::WorktreeId::new(),
+        "/r/.worktrees/other-task".into(),
+        Some("other-task".into()),
+    );
+    app.sidebar_model.projects[0].worktrees.push(nested);
+
+    let mut card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(session) = &mut card.kind else {
+        unreachable!()
+    };
+    session.launch.working_directory = "/r/.worktrees/other-task/src".into();
+    let card_id = card.id;
+    Arc::make_mut(&mut app.durable).cards.push(card);
+    app.sidebar_state.set_card_activity(
+        card_id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ),
+    );
+
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+    assert!(
+        !dialog_texts(&app)
+            .iter()
+            .any(|text| text == "An agent is still working on this branch")
+    );
+
+    // By contrast, an agent in a plain subdirectory of `/r` still guards `/r`.
+    let mut sub_card = crate::app::tests::terminal_card_state();
+    let CardKind::Terminal(sub_session) = &mut sub_card.kind else {
+        unreachable!()
+    };
+    sub_session.launch.working_directory = "/r/crates/app".into();
+    let sub_id = sub_card.id;
+    Arc::make_mut(&mut app.durable).cards.push(sub_card);
+    app.sidebar_state.set_card_activity(
+        sub_id,
+        crate::agent::Activity::new(
+            crate::agent::Provider::Claude,
+            crate::agent::ActivityState::Working,
+        ),
+    );
+    assert_eq!(app.merge_pull_request_focus(), Some(close_focus_id()));
+    assert!(confirmed(&app).is_none());
+}
+
+/// When `head_repository` is absent and `head_ref_name == base_ref_name`, the
+/// PR is necessarily from a fork and must not match the maintainer's local
+/// default branch or branch-only steward runs.
+#[test]
+fn fork_pr_with_missing_head_repository_and_same_branch_name_does_not_match_local_main() {
+    use crate::candidates::{
+        items::ItemRef,
+        steward::{Entry, Mode, Queue, State as StewardState},
+    };
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "main", "/r");
+    {
+        let wt = &mut app.sidebar_model.projects[0].worktrees[0];
+        wt.ahead = Some(4);
+        wt.dirty = Some(crate::repository::DirtyState {
+            unstaged: 2,
+            ..Default::default()
+        });
+    }
+    app.steward.queue = Some(Arc::new(Queue {
+        entries: vec![Entry {
+            id: uuid::Uuid::new_v4(),
+            item: ItemRef {
+                project: "/r/.git".into(),
+                key: crate::work::ItemKey::Branch("main".into()),
+                pull_request: None,
+            },
+            mode: Mode::Soft,
+            state: StewardState::Running,
+            queued_at_unix_ms: 100,
+            queued_by: None,
+            finished_at_unix_ms: None,
+            automation: None,
+            firing: None,
+            agent: None,
+            note: None,
+        }],
+    }));
+
+    let mut fork_question = question(Vec::new(), None);
+    fork_question.pull_request.head_ref_name = "main".into();
+    fork_question.pull_request.base_ref_name = "main".into();
+    fork_question.pull_request.head_repository = None;
+    fork_question.pull_request.head_repository_owner = None;
+
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, fork_question));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+}
+
+/// Immediately after pushing, GitHub's fresh `Question` already has the local
+/// head OID even if the Work board's cached `head_comparison` still says
+/// `unpushed: Some(true)` — do not show a stale unpushed-commits warning.
+#[test]
+fn matching_fresh_pr_head_oid_suppresses_stale_board_unpushed_warning() {
+    let mut app = crate::app::tests::context_inspector_test_app(true);
+    add_sidebar_worktree(&mut app, "o", "r", "feature", "/r/wt-feature");
+    app.sidebar_model.projects[0].worktrees[0].ahead = Some(2);
+
+    let mut item = board_item_for_pr1();
+    item.worktree.as_mut().unwrap().path = "/r/wt-feature".into();
+    item.head = Some(crate::work::Head {
+        oid: "a".repeat(40),
+        committed_at_unix_ms: Some(900),
+    });
+    item.head_comparison = Some(crate::work::HeadComparison {
+        unpushed: Some(true),
+        unpulled: Some(false),
+    });
+    item.pull_request.as_mut().unwrap().contains_local_head = false;
+    push_board_item(&mut app, 1, item);
+
+    // `question()` reports `pull_request.head_ref_oid == "aaaa..."`, matching `item.head.oid`.
+    drop(app.open_merge_question(asking()));
+    drop(answer_now(&mut app, question(Vec::new(), None)));
+    assert_eq!(app.merge_pull_request_focus(), Some(confirm_focus_id()));
+    assert!(confirmed(&app).is_some());
+    assert!(
+        !dialog_texts(&app)
+            .iter()
+            .any(|text| text.contains("isn't pushed") || text.contains("aren't pushed"))
+    );
 }

@@ -2498,8 +2498,12 @@ impl State {
             Action::Steward(command) => {
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
-                // Its chat takes the keyboard.
-                let leaves = matches!(command, crate::steward_ui::Command::OpenAgent(..));
+                // What it opens takes the keyboard.
+                let leaves = matches!(
+                    command,
+                    crate::steward_ui::Command::OpenAgent(..)
+                        | crate::steward_ui::Command::OpenPrMerger
+                );
                 self.effects.push(Effect::Steward(command));
                 let back = self.leave_more_menu();
                 if leaves { ActionTask::none() } else { back }

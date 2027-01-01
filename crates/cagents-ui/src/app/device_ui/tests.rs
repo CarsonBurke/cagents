@@ -2922,6 +2922,8 @@ fn remote_sidebar_actions_run_use_their_device_equivalent_or_say_why() {
         },
         SidebarAction::OpenRepositoryPicker,
         SidebarAction::NewChannel { project_id },
+        SidebarAction::NewChannelChat(channel),
+        SidebarAction::NewChannelTerminal(channel),
         SidebarAction::RenameChannel(channel),
         SidebarAction::MarkChannelRead(channel),
         SidebarAction::DeleteChannel {
@@ -5472,6 +5474,71 @@ fn a_failed_copy_withdraws_its_progress_from_the_window() {
         app.device_ui.notice.as_deref(),
         Some("report.pdf isn't on the device any more.")
     );
+}
+
+/// A page on another computer can't be read by the integrated browser, so it is
+/// copied here for the system's, and the button is there all the same.
+#[test]
+fn a_page_opens_in_the_browser_whichever_computer_has_it() {
+    use crate::repository_widget::{FileHost, RepositoryRuntime, SelectedDevice};
+
+    for (name, remote, offered) in [
+        ("report.html", true, true),
+        ("report.HTM", false, true),
+        ("report.rs", true, false),
+    ] {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let (mut runtime, _) = RepositoryRuntime::selection_fixture(card, name);
+        if remote {
+            runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+        }
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        let names =
+            super::super::context_sections::tests::names_in(app.card_view(card, true, false));
+        assert_eq!(
+            names.iter().any(|drawn| drawn == "Open in browser"),
+            offered,
+            "{name}: {names:?}"
+        );
+        if !offered {
+            continue;
+        }
+        drop(app.update(Message::OpenPageInBrowser(card)));
+        let copied: Vec<_> = app
+            .external_opens
+            .device_file_opens
+            .values()
+            .map(|open| open.source.path().to_owned())
+            .collect();
+        if remote {
+            assert_eq!(copied, [Path::new("/repo").join(name)]);
+        } else {
+            assert!(copied.is_empty(), "this computer's page is opened in place");
+            #[cfg(target_os = "linux")]
+            assert!(app.durable.cards.iter().any(|card| matches!(
+                &card.kind,
+                CardKind::Browser(page) if page.current_url.as_str() == "file:///repo/report.HTM"
+            )));
+        }
+    }
+
+    // What a copy would show isn't what the editor does until it is saved.
+    let mut app = super::super::tests::context_inspector_test_app(true);
+    let card = app.workspace.focused().unwrap();
+    let mut runtime = RepositoryRuntime::dirty_fixture(card);
+    runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(runtime)));
+    drop(app.update(Message::OpenPageInBrowser(card)));
+    assert!(app.external_opens.device_file_opens.is_empty());
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect();
+    assert_eq!(said, ["Save the file before opening it in the browser"]);
 }
 
 /// The process waits for a copy's read of the device, which can take half an

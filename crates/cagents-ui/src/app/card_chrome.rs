@@ -277,7 +277,10 @@ impl Cagents {
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
         self.note_chat_readings();
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
-        projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
+        projection_stage!(
+            "sidebar_channels",
+            self.refresh_sidebar_channels_for_project()
+        );
         projection_stage!("decision_inbox", self.sync_decision_inbox_summary());
         projection_stage!(
             "retained_attention",
@@ -451,7 +454,9 @@ impl Cagents {
         }
         // After the titles above, which set the width a renewed hold takes.
         self.refresh_tabs_hold();
-        self.sync_window_title()
+        // The tools the title bar shows follow the panes, and so does whether
+        // they all fit.
+        Task::batch([self.reconcile_overflow_popup(), self.sync_window_title()])
     }
 
     pub(super) fn sync_terminal_ordinals(&mut self) {
