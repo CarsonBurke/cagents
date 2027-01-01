@@ -2009,6 +2009,7 @@ again when:
 - you changed them; the message says that they replace the earlier ones
 - the agent summarized its conversation to make room, or went back to before it was
   given them
+- the agent was stopped before it did anything with them
 - cagents can't find them in the conversation that the agent's own program saved
 - they are more than words to the agent: they start with a slash command, or name a
   file with `@` or a Codex skill with `$`, which it reads again each time
