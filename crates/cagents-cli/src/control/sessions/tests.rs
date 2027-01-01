@@ -1513,7 +1513,7 @@ fn a_listing_counts_what_runs_on_linked_devices() {
 
     // Whose the rows a device had no room for are is unknown.
     let codex = SessionFilter {
-        provider: Some(Provider::Codex),
+        provider: Some(cagents::agent::Provider::Codex),
         ..every
     };
     let (counted, _) = read(codex, true);
