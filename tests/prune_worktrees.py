@@ -496,7 +496,7 @@ class PruneWorktreesTest(unittest.TestCase):
             keep_branches={"feat/early", "feat/late"},
             include_gone=False,
             min_age_seconds=0,
-            process_cwds=set(),
+            use=mod.ProcessUse(),
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path) for path in paths])
         early, late = paths
@@ -539,7 +539,7 @@ class PruneWorktreesTest(unittest.TestCase):
             keep_branches=set(),
             include_gone=False,
             min_age_seconds=0,
-            process_cwds=set(),
+            use=mod.ProcessUse(),
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
         dropped = self.commit(path, "dropped.txt")
@@ -638,7 +638,7 @@ class PruneWorktreesTest(unittest.TestCase):
             keep_branches=set(),
             include_gone=False,
             min_age_seconds=0,
-            process_cwds=set(),
+            use=mod.ProcessUse(),
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
         (path / "dist" / "notes.md").write_text("mine\n")
@@ -759,6 +759,45 @@ class PruneWorktreesTest(unittest.TestCase):
         finally:
             holder.terminate()
             holder.wait(timeout=5)
+
+    def test_a_worktree_a_process_works_in_from_elsewhere_is_never_removed(self) -> None:
+        if not Path("/proc").is_dir():
+            self.skipTest("/proc is required for live process detection")
+        made = {name: self.merged_worktree(name) for name in (
+            "edited", "linked", "reading", "running", "run", "gone")}
+        (made["running"] / "target").mkdir()
+        program = made["running"] / "target/program"
+        shutil.copy2(shutil.which("sleep"), program)
+        wait = "import sys; print(flush=True); sys.stdin.read()"
+        held = open(made["reading"] / "README.md")
+        self.addCleanup(held.close)
+        holders = [
+            # An editor started on it, and one that names it within an argument.
+            # Neither names "run", whose name only begins another's.
+            subprocess.Popen([sys.executable, "-c", wait, str(made["edited"])], cwd="/",
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE),
+            subprocess.Popen([sys.executable, "-c", wait, f"--folder-uri=file://{made['linked']}/src"], cwd="/",
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE),
+            subprocess.Popen([str(program), "600"], cwd="/"),
+        ]
+        try:
+            for holder in holders[:2]:
+                holder.stdout.readline()
+            result = run_prune(self.repo, "--apply", "--json", "--min-age-seconds", "0")
+        finally:
+            for holder in holders:
+                holder.kill()
+                holder.communicate()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        decided = {entry["path"]: (entry["action"], entry["reason"]) for entry in json.loads(result.stdout)["worktrees"]}
+        for name, path in made.items():
+            with self.subTest(name=name):
+                if name in ("run", "gone"):
+                    self.assertEqual(decided[str(path)][0], "remove")
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(decided[str(path)], ("keep", "in-use"))
+                    self.assertTrue(path.exists())
 
     def test_include_gone_prunes_squash_merged_but_preserves_unpushed_commits(self) -> None:
         # Branch A: genuinely squash-merged into main, then remote branch deleted
@@ -895,7 +934,7 @@ class PruneWorktreesTest(unittest.TestCase):
         path = self.merged_worktree("late")
         worktrees, branches = mod.plan_prune(
             repo=self.repo, base_ref="origin/main", cwd=self.repo, keep_paths=set(), keep_branches=set(),
-            include_gone=False, min_age_seconds=0, process_cwds=set(),
+            include_gone=False, min_age_seconds=0, use=mod.ProcessUse(),
         )
         shutil.rmtree(path)
         [refused] = mod.apply_prune(self.repo, worktrees, branches, base_ref="origin/main")
@@ -914,7 +953,7 @@ class PruneWorktreesTest(unittest.TestCase):
             keep_branches=set(),
             include_gone=False,
             min_age_seconds=0,
-            process_cwds=set(),
+            use=mod.ProcessUse(),
         )
         self.assertEqual([item.path for item in worktrees if item.action == "remove"], [str(path)])
         (path / ".env").write_text("TOKEN=1\n")
@@ -1060,7 +1099,7 @@ exec {shutil.which("git")} "$@"
             keep_branches=set(),
             include_gone=False,
             min_age_seconds=0,
-            process_cwds=set(),
+            use=mod.ProcessUse(),
         )
         # Concurrent commit lands after planning, before apply
         (wt / "new-work.txt").write_text("do not drop\n")
