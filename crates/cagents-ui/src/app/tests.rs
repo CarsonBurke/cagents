@@ -15580,6 +15580,40 @@ fn an_editor_drawing_source_control_pins_the_worktree_it_shows() {
     );
 }
 
+/// An editor whose inspector lists problems and references: a server that
+/// stopped, whose lines are open, and results from before it did.
+pub(super) fn editor_with_language_results() -> (Cagents, CardId) {
+    use crate::lsp::{LspCoordinates, LspDiagnostic, LspLocation, LspPosition, LspRange};
+    let mut app = lsp_test_app();
+    let card = repository_card(&mut app, "/repo");
+    let range = LspRange::new(LspPosition::new(7, 2), LspPosition::new(7, 9));
+    let context = &mut lsp_state(&mut app, card).context;
+    context.status = Some(crate::lsp::LspStatus::Failed {
+        server: "rust-analyzer".into(),
+        reason: "The server exited with status 101".into(),
+        stderr_tail: vec!["thread 'main' panicked".into()],
+    });
+    context.details_open = true;
+    context.attachment.results.diagnostics = vec![LspDiagnostic::new(
+        range,
+        crate::lsp::LspSeverity::Error,
+        "cannot find value `retries` in this scope".into(),
+        None,
+        None,
+    )];
+    context.attachment.results.locations = Some((
+        crate::lsp::LocationKind::References,
+        vec![LspLocation {
+            target: crate::lsp::LspTarget::Workspace {
+                path: "src/queue.rs".into(),
+            },
+            range,
+            coordinates: LspCoordinates::Utf16,
+        }],
+    ));
+    (app, card)
+}
+
 #[test]
 fn editor_language_results_expand_their_section() {
     use context_sections::Section;
