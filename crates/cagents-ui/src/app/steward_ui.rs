@@ -132,6 +132,7 @@ impl Cagents {
                 })
             }
             Command::OpenAgent(agent) => self.open_steward_agent(agent, place),
+            Command::OpenPrMerger => self.open_pr_merger(),
             Command::StopRun { automation, firing } => {
                 if self.refuse_workspace_write() {
                     return Task::none();

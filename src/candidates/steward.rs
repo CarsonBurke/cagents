@@ -1,9 +1,9 @@
 //! The steward queue: branches and pull requests the person, or an agent with
 //! Full approvals, marked for an agent to work through, softly or up to
 //! merging them. The queue only keeps them in order. What runs is an
-//! automation of the person's own, started by
+//! automation, the built-in PR merger or one of the person's own, started by
 //! [`When::StewardQueue`](crate::automations::When::StewardQueue) once for
-//! each item, in that item's worktree, with a prompt they wrote.
+//! each item, in that item's worktree, with the prompt it holds.
 
 use std::{
     borrow::Cow,
@@ -420,7 +420,10 @@ pub fn notes(entry: &Entry, landing: Option<Landing>) -> Vec<String> {
             Some(format!("“{name}” takes it once it can"))
         }
         (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
-        (State::Queued, None) => Some("No automation that is on takes the queue".to_owned()),
+        (State::Queued, None) => Some(
+            "No automation that is on takes the queue. PR merger does once you turn it on"
+                .to_owned(),
+        ),
         (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
             "“{name}” has taken it. Its agent hasn’t started yet"
         )),

@@ -33,6 +33,8 @@ pub enum Command {
     OpenAgent(AgentId),
     /// Stop the run that has an item.
     StopRun { automation: Uuid, firing: Uuid },
+    /// Go to the built-in PR merger, to turn it on.
+    OpenPrMerger,
 }
 
 /// Something to do with one item, as a menu offers it.
@@ -142,14 +144,24 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
             before,
         }))
     };
-    let mut choices = Vec::with_capacity(4);
+    let mut choices = Vec::with_capacity(5);
+    if entry.automation.is_none() {
+        choices.push(Choice {
+            label: "Turn on PR merger",
+            detail: "No automation that is on takes the queue",
+            icon: Icon::MergedPullRequest,
+            command: Some(Command::OpenPrMerger),
+            divided: false,
+        });
+    }
+    let before_moves = choices.len();
     if first != Some(entry.id) {
         choices.push(Choice {
             label: "Take next",
             detail: "Ahead of everything else that waits",
             icon: Icon::ChevronUp,
             command: to(first),
-            divided: false,
+            divided: before_moves > 0,
         });
     }
     if last != Some(entry.id) {
@@ -158,7 +170,7 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
             detail: "After everything else that waits",
             icon: Icon::ChevronDown,
             command: to(None),
-            divided: false,
+            divided: before_moves > 0 && choices.len() == before_moves,
         });
     }
     // It keeps its place and takes the other mode.
@@ -685,18 +697,50 @@ mod tests {
         waits.automation = None;
         assert_eq!(
             tip(&waits, None).plain(),
-            "Steward and merge\nNo automation that is on takes the queue"
+            "Steward and merge\nNo automation that is on takes the queue. PR merger does once you turn it on"
         );
         waits.queued_by = Some(Uuid::nil().into());
         assert_eq!(
             tip(&waits, None).plain(),
-            "Steward and merge\nNo automation that is on takes the queue\nAn agent put it in the queue"
+            "Steward and merge\nNo automation that is on takes the queue. PR merger does once you turn it on\nAn agent put it in the queue"
         );
         let mut failed = entry(branch("two"), State::Failed);
         failed.note = Some("Its worktree is gone".into());
         assert_eq!(
             tip(&failed, None).plain(),
             "Steward\n“Nightly” worked on it\nIts worktree is gone"
+        );
+    }
+
+    #[test]
+    fn work_that_nothing_takes_offers_the_pr_merger_first() {
+        let waits = |name: &str| Entry {
+            automation: None,
+            ..entry(branch(name), State::Queued)
+        };
+        let queue = Queue {
+            entries: vec![waits("one"), waits("two"), waits("three")],
+        };
+        let offered = choices(&queue, &branch("two"));
+        assert_eq!(offered[0].command, Some(Command::OpenPrMerger));
+        let divided: Vec<_> = offered
+            .iter()
+            .map(|choice| (choice.label, choice.divided))
+            .collect();
+        assert_eq!(
+            divided,
+            [
+                ("Turn on PR merger", false),
+                ("Take next", true),
+                ("Move to the end", false),
+                ("Steward and merge", true),
+                ("Take off the queue", true),
+            ]
+        );
+        let first = choices(&queue, &branch("one"));
+        assert_eq!(
+            (first[1].label, first[1].divided),
+            ("Move to the end", true)
         );
     }
 

@@ -179,7 +179,10 @@ fn human(queue: &Queue, now_ms: u64) -> String {
                 cagents::hidden_text::shown_line(&taker.name)
             )),
             (None, State::Queued) => {
-                Some("No automation that is on starts on the steward queue for it".into())
+                Some(
+                    "No automation that is on starts on the steward queue for it. PR merger does once it is on"
+                        .into(),
+                )
             }
             (None, _) => None,
         };

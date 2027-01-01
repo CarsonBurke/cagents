@@ -740,6 +740,22 @@ impl Cagents {
         Task::batch([open, add])
     }
 
+    /// Goes to the built-in PR merger, or to adding it where the person removed
+    /// it. Where it isn't known which, the bots are shown.
+    pub(super) fn open_pr_merger(&mut self) -> Task<Message> {
+        use crate::automations::builtin::PR_MERGER;
+        let merger =
+            self.automation_ui.summaries().iter().find(|row| {
+                (row.builtin.as_ref()).is_some_and(|reference| reference.key == PR_MERGER)
+            });
+        let list = self.bot_list();
+        match merger.map(|row| row.id) {
+            Some(id) => self.open_automation(id),
+            None if list.complete() && list.takes_builtins => self.add_builtin_bot(PR_MERGER),
+            None => self.open_automations(),
+        }
+    }
+
     /// Automations, their runs or their receipts changed: `told` by the
     /// daemon, which is answering again, or possibly while the window could
     /// not watch it, when reads that failed keep waiting before they retry.
