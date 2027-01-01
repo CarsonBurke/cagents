@@ -3294,6 +3294,7 @@ impl Cagents {
             self.chat_ui.finish(target, |_| true);
             self.chat_ui.abandoned.remove(&target);
             self.chat_ui.rebinding.remove(&target);
+            self.end_idle_resume(target);
             // An obsolete pane or registry cannot authorize retiring a
             // managed actor. Dropping a handle only detaches this window.
             if let Action::Ready(_, ready) | Action::ReadyAfterExitedQueue(_, _, _, ready) = action
@@ -4328,7 +4329,7 @@ impl Cagents {
             SharedChatAttachment::Upgrade(_) => chat::Intent::Restore,
             SharedChatAttachment::Reissued(_) => chat::Intent::RestoreExisting,
         };
-        self.start_chat_with_admission(
+        let attaching = self.start_chat_with_admission(
             card,
             source,
             intent,
@@ -4338,7 +4339,15 @@ impl Cagents {
             None,
             None,
             false,
-        )
+        );
+        // What waits for a start that this one supersedes goes with it.
+        if let Some(target) = self.chat_ui.attempt(card).map(|attempt| attempt.target)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && let Some((Some(waits_for), _)) = &mut runtime.idle_resume
+        {
+            *waits_for = target;
+        }
+        attaching
     }
 
     pub(super) fn start_chat_with_admission(
@@ -4387,7 +4396,7 @@ impl Cagents {
             && session.launch.session_id.is_some()
             && (!session.native_continuity.retains_provider()
                 || (intent == chat::Intent::RetryStart
-                    && chat::client::is_parked_codex_retry_source(&session)))
+                    && chat::client::is_stopped_codex_retry_source(&session)))
         {
             self.chat_ui
                 .explicit_starts

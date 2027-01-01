@@ -3133,7 +3133,7 @@ fn a_question_totals_only_a_list_too_long_to_show_whole() {
         .map(|id| (*id, Path::new("/elsewhere")))
         .collect();
     let rows = |listed: &[_]| {
-        app.listed_worktree_deletion_rows(listed, listed.len(), listed.len())
+        app.listed_worktree_deletion_rows(listed, listed.len())
             .len()
     };
     assert_eq!(rows(&listed[..LISTED_WHOLE]), 0);
@@ -3891,9 +3891,10 @@ fn a_long_list_totals_the_terminals_that_close_once_they_need_scrolling() {
     assert!(!told, "chats that close lose nothing: {chats:?}");
 }
 
-/// Once another look finds that a worktree may go after all, its row can come
-/// in above those in view. What it loses is said beneath the list as well, so
-/// nobody deletes it without having had that before them.
+/// Once more worktrees are being deleted than fit without scrolling, what even
+/// one of them loses is summarised beneath the list. Staying worktrees do not
+/// trigger that summary, so a single deleted worktree's row warning is never
+/// repeated verbatim below the list.
 #[test]
 fn a_list_that_scrolls_says_beneath_it_what_even_one_worktree_loses() {
     let losing = || {
@@ -3918,9 +3919,12 @@ fn a_list_that_scrolls_says_beneath_it_what_even_one_worktree_loses() {
                 "1 of these worktrees has ignored files that will be lost.",
             ],
         ),
-        // Those that stay make the list scroll, too.
+        // 3 selected, 2 stay, 1 goes: its row is at the top of the list and
+        // must not be repeated verbatim beneath the list.
+        (deletion_told(many, [losing(), kept(), kept()]), vec![row]),
+        // 4 selected, 2 stay, 2 go: both deleted rows fit without scrolling.
         (
-            deletion_told(many, [losing(), kept(), kept()]),
+            deletion_told(many + 1, [losing(), losing(), kept(), kept()]),
             vec![row, row],
         ),
     ] {
@@ -3929,6 +3933,90 @@ fn a_list_that_scrolls_says_beneath_it_what_even_one_worktree_loses() {
             .collect();
         assert_eq!(lost, told, "{said:?}");
     }
+}
+
+/// Dismissing several candidates when only one of their worktrees is deleted
+/// sorts that warning-bearing row to the top of the list (even when it was
+/// last in selection order) and shows its loss warning once without repeating
+/// it verbatim beneath the list.
+#[test]
+fn dismissing_candidates_does_not_repeat_single_deleted_worktree_warning() {
+    use crate::candidates::{Candidate, CandidateId, State};
+    let (mut app, _directory, _, _) = two_worktrees();
+    // Place the losing worktree last behind 3 kept worktrees (`[kept, kept, kept, losing]`).
+    let worktrees: Vec<_> = (0..=LISTED_WHOLE + 1)
+        .map(|at| {
+            SidebarWorktree::from_durable(
+                WorktreeId::new(),
+                format!("/repo/.worktrees/{at}").into(),
+                Some(format!("feature-{at}")),
+            )
+        })
+        .collect();
+    app.sidebar_model.projects[0]
+        .worktrees
+        .extend(worktrees.iter().cloned());
+    let candidates: Vec<_> = worktrees
+        .iter()
+        .enumerate()
+        .map(|(index, worktree)| Candidate {
+            id: CandidateId::new_v4(),
+            title: format!("Candidate {index}"),
+            description: String::new(),
+            project: "/repo/.git".into(),
+            worktree: worktree.path.clone(),
+            branch: "feature".into(),
+            base_branch: "refs/heads/main".into(),
+            author: None,
+            created_ms: 100,
+            updated_ms: 100,
+            state: State::Discarded,
+            channel: None,
+            last_viewed_ms: None,
+            worktree_gone: false,
+            session_ended: false,
+        })
+        .collect();
+    drop(app.ask_candidates_dismissal(candidates));
+    drop(app.update_candidates_selection(candidates_selection_ui::Action::DeleteWorktrees(true)));
+    let losing = reviewed(|review, inspection| {
+        review.unpushed = Some(0);
+        inspection.ignored = vec![crate::worktree_content::IgnoredEntry {
+            path: ".env".into(),
+            directory: false,
+        }];
+        inspection.ignored_total = 1;
+    });
+    let kept = Answer::Kept("Another candidate is still open in it.".into());
+    let last = worktrees.len() - 1;
+    for worktree in &worktrees[..last] {
+        app.project_ui
+            .answer_deletion_check(worktree.id, kept.clone());
+    }
+    app.project_ui
+        .answer_deletion_check(worktrees[last].id, losing);
+    let said = super::super::chat_ui::tests::texts(
+        app.candidates_selection_dialog().unwrap(),
+        iced::Size::new(1200.0, 800.0),
+    );
+    let lost: Vec<_> = said
+        .iter()
+        .filter(|text| text.contains("will be lost"))
+        .collect();
+    assert_eq!(lost, ["Ignored files will be lost: .env."], "{said:?}");
+    let losing_title = format!("Candidate {last}");
+    let losing_pos = said
+        .iter()
+        .position(|text| text.as_str() == losing_title)
+        .expect("losing candidate is shown");
+    let first_kept_pos = said
+        .iter()
+        .position(|text| text == "Candidate 0")
+        .expect("kept candidate is shown");
+    assert!(
+        losing_pos < first_kept_pos,
+        "losing row must sort to the top above staying rows: {said:?}"
+    );
 }
 
 /// A question about several worktrees says of all of them at once that their
@@ -3976,7 +4064,7 @@ fn a_question_about_several_worktrees_says_once_that_their_branches_stay() {
     app.project_ui
         .answer_deletion_check(one.0, Answer::DeviceRemovable(None));
     for (rows, times) in [
-        (app.listed_worktree_deletion_rows(&[one], 1, 1), 0),
+        (app.listed_worktree_deletion_rows(&[one], 1), 0),
         (app.worktree_deletion_rows(one, false), 1),
     ] {
         let said = told(widget::column::with_children(rows).into());

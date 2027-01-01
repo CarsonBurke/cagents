@@ -126,3 +126,13 @@ text is shaped, which can hold up the first frame for half a second. The
 application keeps what they say (`installed_fonts` in cagents-ui-kit).
 `an_application_loads_the_installed_fonts_itself` in `crates/iced-contracts`
 covers it. Remove this patch when upstream takes a font database.
+
+# A selection that holds nothing
+
+`Editor::copy` is `None` for a word or line selection on an empty line, which
+upstream reports as an empty string. The word and line deletions ask it whether
+there is a selection to delete, and Copy and Cut whether to replace the
+clipboard. Covered, with the matching change in
+`vendor/cosmic-text/LOCAL_CHANGES.md`, by
+`deletions_at_line_edges_also_work_after_a_click_that_selects_nothing` in
+cagents-ui-kit.

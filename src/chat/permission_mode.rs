@@ -385,9 +385,11 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         }
         // OpenCode's modes.
         (Provider::OpenCode, "default") => {
-            "Edit files and run commands; ask before restricted actions"
+            "Edit files and run commands; ask where your OpenCode permissions say to"
         }
-        (Provider::OpenCode, "plan") => "Read-only mode; explore and plan without editing files",
+        (Provider::OpenCode, "plan") => {
+            "Explore and plan without the editing tools; commands can still run"
+        }
         _ => generic_description(mode),
     }
 }

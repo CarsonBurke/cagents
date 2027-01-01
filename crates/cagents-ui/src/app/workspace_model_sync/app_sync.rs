@@ -2531,12 +2531,18 @@ impl Cagents {
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
         // its revision and the navigation list its cache.
+        let mut navigation_orders: HashMap<&Path, &[crate::workspace_model::NavigationItem]> =
+            HashMap::with_capacity(model.navigation_orders.len());
+        for order in &model.navigation_orders {
+            navigation_orders
+                .entry(order.repository.as_path())
+                .or_insert(order.items.as_slice());
+        }
         let navigation_order = |project: &SidebarProject| {
-            model
-                .navigation_orders
-                .iter()
-                .find(|order| order.repository == project.repository)
-                .map_or(&[][..], |order| order.items.as_slice())
+            navigation_orders
+                .get(project.repository.as_path())
+                .copied()
+                .unwrap_or(&[])
         };
         if self
             .sidebar_model
@@ -2551,16 +2557,16 @@ impl Cagents {
                 }
             }
         }
+        let mut channel_indices: HashMap<ChannelId, usize> =
+            HashMap::with_capacity(self.durable.channels.len());
+        for (index, local) in self.durable.channels.iter().enumerate() {
+            channel_indices.entry(local.id).or_insert(index);
+        }
         for shared in &model.channels {
             if self.channel_ui.is_deleting(shared.id) || self.channel_ui.was_deleted(shared.id) {
                 continue;
             }
-            match self
-                .durable
-                .channels
-                .iter()
-                .position(|local| local.id == shared.id)
-            {
+            match channel_indices.get(&shared.id).copied() {
                 Some(index) => {
                     if self.absorb_shared_channel(index, shared) {
                         changed = true;
@@ -2568,7 +2574,11 @@ impl Cagents {
                 }
                 None => {
                     match self.adopt_shared_channel(shared, model.project(&shared.repository)) {
-                        Adoption::Applied => changed = true,
+                        Adoption::Applied => {
+                            let index = self.durable.channels.len().saturating_sub(1);
+                            channel_indices.insert(shared.id, index);
+                            changed = true;
+                        }
                         Adoption::Opening(task) => tasks.push(task),
                         Adoption::Retained => {}
                     }
