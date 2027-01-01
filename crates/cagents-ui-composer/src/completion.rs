@@ -57,7 +57,12 @@ impl Token {
                 start = index + character.len_utf8();
                 break;
             }
-            if !is_name_character(character) && character != '/' && !sigils.contains(&character) {
+            // A dot goes on, as it may be in a file's name; the word it is in
+            // is judged below, once its sigil is known.
+            if !is_name_character(character)
+                && !matches!(character, '/' | '.')
+                && !sigils.contains(&character)
+            {
                 return None;
             }
         }
@@ -65,23 +70,27 @@ impl Token {
         let sigil = word.chars().next().filter(|sigil| sigils.contains(sigil))?;
         let query = &word[sigil.len_utf8()..];
         // Anything but a name inside the word makes it a path, an expression
-        // or punctuation, `/usr/bin` or `$HOME/x`, rather than a name.
-        let name_character =
-            |character| is_name_character(character) || (sigil == '@' && character == '/');
+        // or punctuation, `/usr/bin` or `$HOME/x`, rather than a name. A file
+        // is named by its path, extension and all.
+        let name_character = |character| {
+            is_name_character(character) || (sigil == '@' && matches!(character, '/' | '.'))
+        };
         if !query.chars().all(name_character) {
             return None;
         }
         // The word runs on past the caret as far as the name does, so a comma
-        // or a closing parenthesis after it stays where it is. A sigil typed
+        // or a closing parenthesis after it stays where it is, and so does
+        // the full stop of a sentence that ends with a file. A sigil typed
         // just ahead of a word names something of its own, and the word it
         // was typed against stays.
         let after = &line[caret.column..];
         let rest = if query.is_empty() {
             0
         } else {
-            after
+            let end = after
                 .find(|character: char| !name_character(character))
-                .unwrap_or(after.len())
+                .unwrap_or(after.len());
+            after[..end].trim_end_matches('.').len()
         };
         if after[rest..].starts_with(sigils) {
             return None;
@@ -101,7 +110,9 @@ impl Token {
     /// Keeps the part of the word past the caret only when the whole word is
     /// still part of a name among `rows`, as when the reader goes back into a
     /// name to change it. Otherwise it is a word of its own the sigil was
-    /// typed against, as `/re|please` is, and choosing leaves it be.
+    /// typed against, as `/re|please` is, and choosing leaves it be. A file
+    /// is part of its path's letters as its search finds them, `s/ch` of
+    /// `src/chat.rs`.
     pub fn fit(&mut self, rows: &[Candidate]) {
         if self.tail.is_empty() {
             return;
@@ -110,6 +121,7 @@ impl Token {
         if !rows.iter().any(|row| {
             row.names().any(|name| name.to_lowercase().contains(&word))
                 || opens_any(row.also, &word)
+                || (row.kind == Kind::File && finds_path(row.name, &word))
         }) {
             self.end -= self.tail.len();
             self.tail.clear();
@@ -167,6 +179,16 @@ thread_local! {
 #[cfg(test)]
 fn files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
     file_candidates(paths, &file_matches(paths, query))
+}
+
+/// Whether the lowercased `query` finds `path`, as [`file_matches`] does: its
+/// letters are in it, in their order.
+fn finds_path(path: &str, query: &str) -> bool {
+    let path = path.to_lowercase();
+    let mut path = path.chars();
+    query
+        .chars()
+        .all(|character| path.any(|held| held == character))
 }
 
 /// The best matching paths, in the order shown by the completion list.
@@ -583,6 +605,60 @@ mod tests {
             (5, 12, "src/ch")
         );
     }
+
+    /// The file at `|` in `draft`, chosen as `chosen` from `paths`, and how
+    /// the draft then reads.
+    fn chosen_file(draft: &str, paths: &[&str], chosen: &str) -> Option<String> {
+        let paths: Vec<String> = paths.iter().map(|path| (*path).to_owned()).collect();
+        let (draft, at) = marked(draft);
+        let mut token = token_in(&draft, at, &['/', '@'])?;
+        let rows = files(&paths, &token.query);
+        token.fit(&rows);
+        let row = rows.iter().find(|row| row.name == chosen)?;
+        let mut composer = text_editor::Content::with_text(&draft);
+        apply(&mut composer, &token, &row.insertion).expect("the name is put in");
+        Some(composer.text())
+    }
+
+    /// A file's extension is typed like the rest of its path, and a folder's
+    /// name can open with a dot.
+    #[test]
+    fn a_file_is_named_through_its_dots() {
+        let paths = ["Cargo.toml", "Cargo.lock", ".github/ci.yml", "src/main.rs"];
+        for (draft, chosen, reads) in [
+            ("see @Cargo.t|", "Cargo.toml", "see Cargo.toml "),
+            ("see @Cargo.|", "Cargo.lock", "see Cargo.lock "),
+            ("@.git|", ".github/ci.yml", ".github/ci.yml "),
+            // Back inside the name, all of it is replaced.
+            (
+                "see @src/ma|in.rs now",
+                "src/main.rs",
+                "see src/main.rs now",
+            ),
+            ("see @s/ma|n.rs now", "src/main.rs", "see src/main.rs now"),
+            // The sentence's own full stop stays, before it and after.
+            ("see @src/ma|in.rs.", "src/main.rs", "see src/main.rs."),
+            (
+                "see @src/main|. Then",
+                "src/main.rs",
+                "see src/main.rs. Then",
+            ),
+            // A word the file is typed against is the reader's.
+            ("see @src/ma|then", "src/main.rs", "see src/main.rs then"),
+        ] {
+            assert_eq!(
+                chosen_file(draft, &paths, chosen).as_deref(),
+                Some(reads),
+                "{draft:?}"
+            );
+        }
+        // An address isn't a file, and only a file has dots in its name.
+        for draft in ["me@example.com|", "/review.x|", "1.5|"] {
+            let (draft, at) = marked(draft);
+            assert_eq!(token_in(&draft, at, &['/', '@']), None, "{draft:?}");
+        }
+    }
+
     fn reference_files<'a>(paths: &'a [String], query: &str) -> Vec<Candidate<'a>> {
         let query = query.to_lowercase();
         let mut matches = paths
