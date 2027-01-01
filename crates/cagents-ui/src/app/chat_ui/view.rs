@@ -324,8 +324,8 @@ fn composer_line_height_at(size: f32) -> f32 {
 }
 /// Where the composer's glyphs and captions start: the `+` glyph, and the
 /// suggestion hint and footer aligned beneath it.
-const COMPOSER_PADDING: f32 =
-    COMPOSER_TOOLBAR_PADDING + (design::PRIMARY_CONTROL_SIZE - design::ROW_ICON_SIZE as f32) / 2.0;
+const COMPOSER_PADDING: f32 = COMPOSER_TOOLBAR_PADDING
+    + design::list::glyph_inset(design::PRIMARY_CONTROL_SIZE, design::ROW_ICON_SIZE);
 /// The controls' inset from the composer's sides, the same as from its foot,
 /// so the hover square of `+` or send sits evenly in the composer's corner,
 /// concentric with it.
@@ -1060,7 +1060,7 @@ impl Rhythm {
             (ItemContent::Text { .. } | ItemContent::Image { .. }, _) => Self::Block,
             // A compaction boundary divider separates the work before and after
             // compaction with full block breathing room, not tight line pitch.
-            (content, _) if step::is_compaction_notice(content) => Self::Block,
+            (content, _) if chat::is_compacted_notice(content) => Self::Block,
             // A step, or a notice the grouping placed among the prose, is
             // drawn as a step's row.
             _ => Self::Line,
@@ -1491,7 +1491,7 @@ const MESSAGE_ACTION_REACH: f32 =
 const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
-    + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
+    + design::list::glyph_inset(design::COMPACT_CONTROL_SIZE, design::COMPACT_ICON_SIZE);
 
 /// Floating copy & timestamp pill revealed at `place` by a message on
 /// hover, keyboard focus, or while `pinned` (e.g. showing copy feedback) —
@@ -5701,7 +5701,7 @@ pub(super) fn long_runtime_for_test(
 }
 
 #[cfg(test)]
-pub(super) mod tests;
+pub(in crate::app) mod tests;
 
 #[cfg(test)]
 mod prepared_disclosure_tests {

@@ -1074,7 +1074,7 @@ impl Cagents {
                 crate::pull_request_review::Action::begin_line_comment(fence, anchor),
             ),
             Message::Repository(RepositoryAction::ToggleTabFocus { .. }) => self.toggle_tab_focus(),
-            Message::Travel(travel) => self.travel(travel),
+            Message::Travel(travel) => self.travel_by_mouse(travel),
             Message::Repository(RepositoryAction::ZoomFont { card, delta }) => {
                 self.dispatch(Message::ZoomFont {
                     card,
@@ -1938,7 +1938,7 @@ impl Cagents {
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
             }
-            // A tab whose chat still has something going is only put away.
+            // A tab whose chat goes on without the person is only put away.
             Message::CloseCard(id) => self
                 .put_away(id)
                 .unwrap_or_else(|| self.end_chat_asking(id)),
@@ -4463,6 +4463,7 @@ impl Cagents {
             self.settle_opened_file(),
             self.settle_diff_keyboard(),
         ]);
+        self.note_place();
         let preview = self.settle_workspace_switcher_preview();
         self.settle_resume_preview();
         // Showing a cold chat can classify a current rejection synchronously,

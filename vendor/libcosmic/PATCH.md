@@ -492,6 +492,15 @@ the window covered the control that opened it. The kit's multi-select uses it.
 `it_opens_under_the_value_at_its_right_and_above_where_there_is_no_room` in
 `crates/cagents-ui-kit/src/ui_controls/multi_select/tests.rs` covers it.
 
+# A scrollbar with no track
+
+`widget::scrollable` and its `vertical` and `horizontal` keep `iced_widget`'s
+default scrollbar, which cagents makes thin there, rather than one 8 wide, and
+the default `style::iced::Scrollable` is `Minimal`, which draws no track. Every
+scrollbar so looks like the one in the projects sidebar.
+`the_default_scrollbar_is_the_apps` in `crates/cagents-ui-kit/src/design.rs`
+covers both.
+
 # One small switch that shows on any accent
 
 `Toggler` drew 48 by 24 whatever its `size`, which it stored and never read, so

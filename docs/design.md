@@ -22,6 +22,19 @@ build custom ones where they don't.
   off. Show a number only where someone acts on it, in quiet text.
 - End no action, destination or placeholder in an ellipsis: it means work under
   way or cut-off text.
+- A space is what shows between two things, whoever leaves it. Where one of them
+  already keeps room at its edge, as the title bar, the sidebar and the status bar
+  do, add none to it. Leave as much above what a bar holds as below it.
+- Stand a pane's contents on two lines at each side. Icons, headings and text with
+  no icon start on one, and text beside an icon starts on the other. Marks and
+  chevrons end on the line their headings' do. Judge an icon button by its glyph,
+  not by the square it is pressed in. The pane keeps the room at its edge, once,
+  and nothing in it adds its own.
+- Build a row, or a line between rows, from `ui_controls` (`list_row`, `leading`,
+  `on_label_column`) and never from a padding that looks right: `design::list`
+  holds the columns, and the `space` sizes say how big a gap is, not where a thing
+  stands. A surface whose parts come from several modules has a test that lays them
+  out and compares where they start.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.

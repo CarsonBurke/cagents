@@ -99,9 +99,9 @@ CASES = (
 
 SCENES = (
     "account-continue-scene.sh",
-    "account-move-scene.sh",
+    "account-forecast-scene.sh", "account-move-scene.sh", "account-remove-scene.sh",
+    "account-route-scene.sh", "accounts-pane-scene.sh",
     "chat-beginning-scene.sh",
-    "account-forecast-scene.sh", "account-route-scene.sh", "accounts-pane-scene.sh",
     "activity-timeline-scene.sh", "agent-arrange-scene.sh", "agent-file-open-scene.sh",
     "account-switch-busy-scene.sh",
     "busy-workspace-scene.sh", "editor-formulas-scene.sh",
@@ -109,7 +109,7 @@ SCENES = (
     "artifact-card-scene.sh",
     "chat-loop-scene.sh", "chat-names-scene.sh", "inspector-activity-scene.sh", "inspector-started-scene.sh",
     "automation-account-scene.sh", "automation-channel-scene.sh", "automation-missed-scene.sh",
-    "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh",
+    "automation-request-scene.sh", "account-usage-scene.sh", "courier-steer-scene.sh", "interrupt-scene.sh", "kept-chat-bot-scene.sh",
     "live-agent-status-scene.sh",
     "message-card-scene.sh", "mobile-scene.sh", "nested-agents-scene.sh", "owner-message-scene.sh",
     "plan-card-scene.sh", "plan-reopen-scene.sh", "queued-for-agent-scene.sh",

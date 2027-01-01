@@ -46,16 +46,23 @@ pub(super) const PANE_CONTENT_MIN_WIDTH: f32 = 400.0;
 /// inspector drawn over the rest of it.
 const EMPTY_PANE_MIN_WIDTH: f32 = 200.0;
 
-/// The space between what the inspector holds and the edges of its column.
-pub(super) const CARD_GAP: f32 = space::S;
+/// The space between what the inspector holds and the edges of its column:
+/// the list grid's gutter, which its header and every section share.
+pub(super) const CARD_GAP: f32 = design::list::GUTTER;
 
-/// The further space around the inspector's toolbar.
-pub(super) const CARD_PADDING: f32 = space::XS;
+/// The further space beside the inspector's toolbar, whose glyphs stand on
+/// the lines of the sections' icons and marks.
+pub(super) const CARD_PADDING: f32 = design::list::BUTTON_INSET;
+
+/// How far the closed inspector's toggle, and a slot's actions beside it, stay
+/// from the pane's trailing edge: where the toggle ends the open inspector's
+/// toolbar, clear of the scrollbar at the pane's edge.
+pub(super) const CORNER_INSET: f32 = CARD_GAP + CARD_PADDING;
 
 /// The gap between the floating toggle and the top of the pane's content:
 /// where the toggle sits in the open inspector's toolbar, so opening the
 /// inspector leaves it in place.
-pub(super) const TOGGLE_INSET: f32 = CARD_GAP + CARD_PADDING;
+pub(super) const TOGGLE_INSET: f32 = CARD_GAP + space::XS;
 
 /// An inspector dragged narrower than this closes: well inside its narrowest
 /// width, so it takes a deliberate pull.
@@ -1071,7 +1078,6 @@ impl PaneInspectors {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ClosedInspectorProps {
     id: widget::Id,
-    trailing_gap_bits: u32,
 }
 
 /// What pressing a pane's inspector toggle does, for every pane's alike.
@@ -1225,10 +1231,7 @@ pub(super) fn with_closed_pane_inspector_view(
     modal_open: bool,
 ) -> Element<'static, Message> {
     let fade = crate::ui_controls::Fade::new();
-    let trailing_gap = f32::from_bits(props.trailing_gap_bits);
-    let inset = Padding::ZERO
-        .top(TOGGLE_INSET)
-        .right(trailing_gap + CARD_PADDING);
+    let inset = Padding::ZERO.top(TOGGLE_INSET).right(CORNER_INSET);
     let toggle = pane_inspector_toggle_view(card, props.id.clone(), false, reach, None, modal_open);
     let content = pane_corner_actions(
         card,
@@ -2043,7 +2046,6 @@ impl Cagents {
     pub(super) fn closed_inspector_props(&self, card: CardId) -> ClosedInspectorProps {
         ClosedInspectorProps {
             id: self.pane_inspector_toggle_id(card),
-            trailing_gap_bits: self.card_trailing_gap(card).to_bits(),
         }
     }
 
@@ -2054,8 +2056,7 @@ impl Cagents {
         if !self.pane_shows_inspector_toggle(card) {
             return 0.0;
         }
-        let toggle =
-            self.card_trailing_gap(card) + CARD_PADDING + design::PRIMARY_CONTROL_SIZE + space::S;
+        let toggle = CORNER_INSET + design::PRIMARY_CONTROL_SIZE + space::S;
         let margin = pane_width(&self.workspace, self.pane_tiling(), card)
             .map_or(0.0, |pane| (pane - measure) / 2.0);
         (toggle - margin.max(0.0)).max(0.0)
@@ -2078,7 +2079,7 @@ impl Cagents {
             return 0.0;
         }
         let right_offset = if layout.is_none() {
-            self.card_trailing_gap(card) + CARD_PADDING
+            CORNER_INSET
         } else {
             space::S
         };
@@ -2108,7 +2109,7 @@ impl Cagents {
         let fade = crate::ui_controls::Fade::new();
         let show_floating_toggle = layout.is_none() && !toolbar_hosts_toggle;
         let right_offset = if layout.is_none() {
-            self.card_trailing_gap(card) + CARD_PADDING
+            CORNER_INSET
         } else {
             space::S
         };
@@ -2233,18 +2234,6 @@ impl Cagents {
             .into()
     }
 
-    /// The space between what `card`'s inspector holds and the pane's
-    /// trailing edge. Against the window's edge, the strip's inset for the
-    /// window's resize border already makes some of it. A tiled pane keeps
-    /// its own gap from the window's edge.
-    pub(super) fn card_trailing_gap(&self, card: CardId) -> f32 {
-        if self.pane_tiling().is_none() && self.workspace.card_at_viewport_edge() == Some(card) {
-            (CARD_GAP - self.trailing_edge_inset()).max(0.0)
-        } else {
-            CARD_GAP
-        }
-    }
-
     /// The open inspector `width` wide: a column of the pane as tall as the
     /// pane, on the same surface, with its toolbar and the toggle at its top.
     fn pane_inspector_panel(
@@ -2254,7 +2243,6 @@ impl Cagents {
         open: bool,
         layout: InspectorLayout,
     ) -> Element<'_, Message> {
-        let trailing = self.card_trailing_gap(card);
         let sections = self.context_card_view(card, self.pane_inspector_toggle(card, open));
         let dismissible = open && !self.modal_is_open();
         let overlay = layout == InspectorLayout::Overlay;
@@ -2268,7 +2256,9 @@ impl Cagents {
             })
         });
         let surface: Element<'_, Message> = widget::container(sections)
-            .padding(Padding::ZERO.top(CARD_GAP).left(CARD_GAP).right(trailing))
+            // The card keeps the gutters, within what scrolls, so that its
+            // scrollbar stands at the pane's edge.
+            .padding(Padding::ZERO.top(CARD_GAP))
             .align_y(Alignment::Start)
             .width(Length::Fill)
             .height(Length::Fill)

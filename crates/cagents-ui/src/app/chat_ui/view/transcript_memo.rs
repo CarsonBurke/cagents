@@ -720,7 +720,7 @@ impl Runtime {
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    if step::is_compaction_notice(&items[index].content) {
+                    if chat::is_compacted_notice(&items[index].content) {
                         Rhythm::Block
                     } else {
                         Rhythm::Line

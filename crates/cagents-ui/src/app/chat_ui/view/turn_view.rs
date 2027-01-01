@@ -362,7 +362,7 @@ impl Runtime {
                 TurnPart::Prompt(index)
                     if matches!(items[index].content, ItemContent::Delivery { .. }) =>
                 {
-                    if step::is_compaction_notice(&items[index].content) {
+                    if chat::is_compacted_notice(&items[index].content) {
                         Rhythm::Block
                     } else {
                         Rhythm::Line
@@ -3050,7 +3050,7 @@ impl Runtime {
             return;
         };
         // A compaction's divider draws its body alone.
-        if step::is_compaction_notice(&item.content) || !self.row_expanded(item) {
+        if chat::is_compacted_notice(&item.content) || !self.row_expanded(item) {
             return;
         }
         let notice = self
@@ -3188,7 +3188,7 @@ impl Runtime {
         else {
             return self.prompt_view(item);
         };
-        if step::is_compaction_notice(&item.content) {
+        if chat::is_compacted_notice(&item.content) {
             return self.compaction_divider_view(item, cached, settings);
         }
         let expanded = self.row_expanded(item);

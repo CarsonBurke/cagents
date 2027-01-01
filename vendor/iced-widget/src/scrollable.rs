@@ -457,11 +457,13 @@ pub struct Scrollbar {
 }
 
 impl Default for Scrollbar {
+    /// A thin scroller centered in a rail twice as wide, all of which grabs
+    /// it.
     fn default() -> Self {
         Self {
-            width: 10.0,
-            margin: 0.0,
-            scroller_width: 10.0,
+            width: 4.0,
+            margin: 2.0,
+            scroller_width: 4.0,
             alignment: Anchor::Start,
             spacing: None,
             padding: 0.0,
@@ -478,7 +480,7 @@ impl Scrollbar {
     /// Create a [`Scrollbar`] with zero width to allow a [`Scrollable`] to scroll without a visible
     /// scroller.
     pub fn hidden() -> Self {
-        Self::default().width(0).scroller_width(0)
+        Self::default().width(0).scroller_width(0).margin(0)
     }
 
     /// Sets the scrollbar width of the [`Scrollbar`] .
@@ -1502,23 +1504,8 @@ where
                         );
                     }
 
-                    if let Some(scroller) = scrollbar.scroller
-                        && scroller.bounds.width > 0.0
-                        && scroller.bounds.height > 0.0
-                        && (style.scroller.background
-                            != Background::Color(Color::TRANSPARENT)
-                            || (style.scroller.border.color
-                                != Color::TRANSPARENT
-                                && style.scroller.border.width > 0.0))
-                    {
-                        renderer.fill_quad(
-                            renderer::Quad {
-                                bounds: scroller.bounds,
-                                border: style.scroller.border,
-                                ..renderer::Quad::default()
-                            },
-                            style.scroller.background,
-                        );
+                    if let Some(scroller) = scrollbar.scroller {
+                        fill_scroller(renderer, style.scroller, scroller.bounds);
                     }
                 };
 
@@ -1604,8 +1591,12 @@ where
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) =
             scrollbars.is_mouse_over(cursor);
 
-        if state.scrollers_grabbed() {
-            return mouse::Interaction::None;
+        if state.scrollers_grabbed()
+            || cursor
+                .position()
+                .is_some_and(|position| scrollbars.over_scroller(position))
+        {
+            return mouse::Interaction::Scroller;
         }
 
         let translation =
@@ -3055,6 +3046,28 @@ impl Scrollbars {
         }
     }
 
+    /// Whether `position` is beside a scroller in its rail, where a press
+    /// grabs it.
+    fn over_scroller(&self, position: Point) -> bool {
+        let y = self.y.is_some_and(|bar| {
+            bar.total_bounds.contains(position)
+                && bar.scroller.is_some_and(|scroller| {
+                    (scroller.bounds.y
+                        ..scroller.bounds.y + scroller.bounds.height)
+                        .contains(&position.y)
+                })
+        });
+        let x = self.x.is_some_and(|bar| {
+            bar.total_bounds.contains(position)
+                && bar.scroller.is_some_and(|scroller| {
+                    (scroller.bounds.x
+                        ..scroller.bounds.x + scroller.bounds.width)
+                        .contains(&position.x)
+                })
+        });
+        y || x
+    }
+
     fn is_y_disabled(&self) -> bool {
         self.y.map(|y| y.disabled).unwrap_or(false)
     }
@@ -3128,8 +3141,50 @@ const MIN_SCROLLER_LENGTH: f32 = 32.0;
 /// It is proportional to the visible share, but no shorter than
 /// [`MIN_SCROLLER_LENGTH`], or half a track too short for that, so it always
 /// leaves itself room to travel: a drag is read back across that travel.
-fn scroller_length(track: f32, ratio: f32) -> f32 {
+///
+/// It is public, as [`draw_scroller`] is, for a widget that scrolls its own
+/// content to draw the same bar.
+pub fn scroller_length(track: f32, ratio: f32) -> f32 {
     (track * ratio).max(MIN_SCROLLER_LENGTH.min(track / 2.0))
+}
+
+/// Draws the scroller of a [`Scrollable`] of `theme`'s default class at
+/// `bounds`, for a widget that scrolls its own content.
+pub fn draw_scroller<Theme: Catalog>(
+    renderer: &mut impl crate::core::Renderer,
+    theme: &Theme,
+    bounds: Rectangle,
+) {
+    let style = theme.style(
+        &Theme::default(),
+        Status::Active {
+            is_horizontal_scrollbar_disabled: false,
+            is_vertical_scrollbar_disabled: false,
+        },
+    );
+    fill_scroller(renderer, style.vertical_rail.scroller, bounds);
+}
+
+fn fill_scroller(
+    renderer: &mut impl crate::core::Renderer,
+    style: Scroller,
+    bounds: Rectangle,
+) {
+    if bounds.width > 0.0
+        && bounds.height > 0.0
+        && (style.background != Background::Color(Color::TRANSPARENT)
+            || (style.border.color != Color::TRANSPARENT
+                && style.border.width > 0.0))
+    {
+        renderer.fill_quad(
+            renderer::Quad {
+                bounds,
+                border: style.border,
+                ..renderer::Quad::default()
+            },
+            style.background,
+        );
+    }
 }
 
 /// Where a scroller sits along its track: the share of `scrollable` content

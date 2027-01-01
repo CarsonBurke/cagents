@@ -21,6 +21,7 @@ fn transfer_row<'a>(
 /// Said of the account of a chat that nobody tied to it.
 const MOVES_WHEN_OUT: &str =
     "If this account runs out, your next message moves to one with usage left.";
+const STAYS_WHEN_OUT: &str = "Pinned to this account. The chat stays on it, even when it runs out.";
 
 /// The footer's controls for the conversation's account and agent, each absent
 /// where it is hidden or there is nothing to choose.
@@ -889,7 +890,6 @@ impl Runtime {
                             .direction(iced::widget::scrollable::Direction::Vertical(
                                 design::scrollbar(),
                             ))
-                            .class(cosmic::style::iced::Scrollable::Minimal)
                             .height(Length::Shrink),
                             design::floating_fill,
                         );
@@ -1569,6 +1569,14 @@ impl Runtime {
                 "Your next message moves the chat here from {last}."
             )),
             (None, None) if !self.is_draft() => tip.note(MOVES_WHEN_OUT),
+            _ => tip,
+        };
+        // A move to an account the reader picked keeps the chat there.
+        let tip = match (accounts.leaves, accounts.held) {
+            (Some(_), Some(HeldBy::Conversation)) => {
+                tip.note("The chat then stays on this account, even when it runs out.")
+            }
+            (None, Some(HeldBy::Conversation)) if !self.is_draft() => tip.note(STAYS_WHEN_OUT),
             _ => tip,
         };
         let anchor = crate::interaction::menu_tooltip_above(anchor, usage(tip), open);

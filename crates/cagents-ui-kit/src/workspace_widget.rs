@@ -2360,7 +2360,6 @@ where
             widget::scrollable::Scrollbar::hidden(),
         ))
         .id(scroll_id.clone())
-        .class(cosmic::style::iced::Scrollable::Minimal)
         .width(Length::Fill)
         .height(Length::Fill)
         .on_scroll(move |viewport| {

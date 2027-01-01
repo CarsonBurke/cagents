@@ -1308,8 +1308,8 @@ pub struct AppSettings {
     /// [`Self::default_column_fraction`], which now sizes every new pane.
     #[serde(default = "default_panes_side_by_side")]
     pub panes_side_by_side: u32,
-    /// The space between panes that share the workspace, and around them. A
-    /// pane alone fills the workspace, without a gap, corners or an outline.
+    /// The space between panes that share the workspace, and between them and
+    /// the window's bare edges. A pane alone fills the workspace, without a gap, corners or an outline.
     #[serde(default = "default_pane_gap")]
     pub pane_gap: u16,
     #[serde(default = "default_pane_corner_radius")]

@@ -39,6 +39,7 @@ use cosmic::iced::advanced::{
     text::{self, Ellipsize, LineHeight, Text, Wrapping},
     widget::{self, Widget, operation},
 };
+use cosmic::iced::widget::scrollable;
 pub use cosmic::iced::widget::text_editor::{
     Action, Binding, Cursor, Edit, KeyPress, Line, LineEnding, Motion, Position, Selection,
 };
@@ -3644,54 +3645,39 @@ where
         }
         drop(internal);
         let geometry = self.scroll_geometry(bounds);
-        if geometry.scrollable {
-            draw_scrollbar(
-                renderer,
-                geometry.track,
-                geometry.thumb,
-                style.value,
-                state.scrollbar_grab.is_some() || _cursor.is_over(geometry.track),
-            );
-        }
-        if let Some(scroll) = geometry.horizontal {
-            draw_scrollbar(
-                renderer,
-                scroll.track,
-                scroll.thumb,
-                style.value,
-                state.horizontal_grab.is_some() || _cursor.is_over(scroll.track),
-            );
+        let vertical = geometry.scrollable.then_some(geometry.thumb);
+        let horizontal = geometry.horizontal.map(|scroll| scroll.thumb);
+        if vertical.is_some() || horizontal.is_some() {
+            let theme = resolve_cosmic_theme(theme);
+            for thumb in vertical.into_iter().chain(horizontal) {
+                scrollable::draw_scroller(renderer, theme.as_ref(), thumb);
+            }
         }
     }
 
     fn mouse_interaction(
         &self,
-        _tree: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
-        if !cursor
-            .position()
-            .is_some_and(|point| _viewport.contains(point))
-        {
-            return mouse::Interaction::default();
+        let state = tree.state.downcast_ref::<State<Highlighter, Theme>>();
+        if state.scrollbar_grab.is_some() || state.horizontal_grab.is_some() {
+            return mouse::Interaction::Scroller;
         }
-        let geometry = self.scroll_geometry(layout.bounds());
-        let over_horizontal = geometry
-            .horizontal
-            .is_some_and(|scroll| cursor.is_over(scroll.track));
-        if cursor.is_over(geometry.track) || over_horizontal {
-            return if !is_disabled && (geometry.scrollable || over_horizontal) {
-                mouse::Interaction::Pointer
+        let Some(point) = cursor.position().filter(|point| _viewport.contains(*point)) else {
+            return mouse::Interaction::default();
+        };
+        // The rails lie in the padding around the text.
+        if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
+            return if !is_disabled && self.scroll_geometry(layout.bounds()).over_thumb(point) {
+                mouse::Interaction::Scroller
             } else {
                 mouse::Interaction::default()
             };
-        }
-        if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
-            return mouse::Interaction::default();
         }
         if cursor.is_over(layout.bounds()) {
             if is_disabled {
@@ -4122,30 +4108,8 @@ impl<Message> Update<Message> {
     }
 }
 
-/// One scrollbar's track and thumb, in the shell's scrollbar tokens.
-fn draw_scrollbar<Renderer: renderer::Renderer>(
-    renderer: &mut Renderer,
-    track: Rectangle,
-    thumb: Rectangle,
-    color: cosmic::iced::Color,
-    active: bool,
-) {
-    let quad = |bounds| renderer::Quad {
-        bounds,
-        border: Border {
-            radius: 4.0.into(),
-            ..Border::default()
-        },
-        ..renderer::Quad::default()
-    };
-    let mut track_color = color;
-    track_color.a *= 0.06;
-    renderer.fill_quad(quad(track), track_color);
-    let mut thumb_color = color;
-    thumb_color.a *= if active { 0.55 } else { 0.3 };
-    renderer.fill_quad(quad(thumb), thumb_color);
-}
-
+/// The editor's bars, as a `Scrollable`'s: each thumb lies in the middle of
+/// its rail, and the whole rail grabs it.
 #[derive(Debug, Clone, Copy)]
 struct ScrollGeometry {
     track: Rectangle,
@@ -4179,6 +4143,18 @@ impl HorizontalScroll {
 }
 
 impl ScrollGeometry {
+    /// Whether `point` is beside a thumb in its rail, where a press grabs it.
+    fn over_thumb(&self, point: Point) -> bool {
+        let vertical = self.scrollable
+            && self.track.contains(point)
+            && (self.thumb.y..self.thumb.y + self.thumb.height).contains(&point.y);
+        vertical
+            || self.horizontal.is_some_and(|scroll| {
+                scroll.track.contains(point)
+                    && (scroll.thumb.x..scroll.thumb.x + scroll.thumb.width).contains(&point.x)
+            })
+    }
+
     fn new(
         bounds: Rectangle,
         text: Rectangle,
@@ -4189,13 +4165,12 @@ impl ScrollGeometry {
         offset: f32,
     ) -> Self {
         let track = Rectangle {
-            x: bounds.x + bounds.width - crate::design::SCROLLBAR_GUTTER
-                + crate::design::SCROLLBAR_MARGIN,
+            x: bounds.x + bounds.width - crate::design::SCROLLBAR_GUTTER,
             y: text.y,
-            width: crate::design::SCROLLBAR_THUMB_WIDTH,
+            width: crate::design::SCROLLBAR_GUTTER,
             height: text.height.max(0.0),
         };
-        let height = (track.height * visible / total).max(24.0).min(track.height);
+        let height = scrollable::scroller_length(track.height, visible / total).min(track.height);
         let maximum = (total - visible).max(0.0);
         let fraction = if maximum > 0.0 {
             (first / maximum).clamp(0.0, 1.0)
@@ -4205,9 +4180,10 @@ impl ScrollGeometry {
         Self {
             track,
             thumb: Rectangle {
+                x: track.x + crate::design::SCROLLBAR_MARGIN,
                 y: track.y + (track.height - height) * fraction,
+                width: crate::design::SCROLLBAR_THUMB_WIDTH,
                 height,
-                ..track
             },
             visible,
             scrollable: maximum > 0.0,
@@ -4227,21 +4203,19 @@ impl ScrollGeometry {
         }
         let track = Rectangle {
             x: text.x,
-            y: bounds.y + bounds.height - crate::design::SCROLLBAR_GUTTER
-                + crate::design::SCROLLBAR_MARGIN,
+            y: bounds.y + bounds.height - crate::design::SCROLLBAR_GUTTER,
             width: text.width,
-            height: crate::design::SCROLLBAR_THUMB_WIDTH,
+            height: crate::design::SCROLLBAR_GUTTER,
         };
-        let width = (track.width * text.width / canvas_width)
-            .max(24.0)
-            .min(track.width);
+        let width = scrollable::scroller_length(track.width, text.width / canvas_width);
         let fraction = (offset / maximum).clamp(0.0, 1.0);
         Some(HorizontalScroll {
             track,
             thumb: Rectangle {
                 x: track.x + (track.width - width) * fraction,
+                y: track.y + crate::design::SCROLLBAR_MARGIN,
                 width,
-                ..track
+                height: crate::design::SCROLLBAR_THUMB_WIDTH,
             },
             maximum,
         })

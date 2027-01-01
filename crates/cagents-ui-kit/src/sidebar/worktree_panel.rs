@@ -1274,7 +1274,6 @@ fn source_control_panel<'a>(
                             .width(Length::Fill),
                     )
                     .direction(sidebar_scroll_direction())
-                    .class(cosmic::style::iced::Scrollable::Minimal)
                     .width(Length::Fill)
                     .height(Length::Fill),
                     design::base,
@@ -2232,7 +2231,6 @@ impl<'a> FilesParts<'a> {
                 )
                 .id(files_scroll_id(key))
                 .direction(sidebar_scroll_direction())
-                .class(cosmic::style::iced::Scrollable::Minimal)
                 .width(Length::Fill)
                 .height(Length::Fill),
                 design::base,

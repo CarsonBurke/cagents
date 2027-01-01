@@ -500,7 +500,7 @@ impl SettingsField {
             Self::EarlyUpdates => "Get nightly versions",
             Self::EditorSyntaxTheme => "Code colors",
             Self::Confirm(settings::Confirmation::StopWorkingChat) => {
-                "Closing a chat that is working"
+                "Closing a chat that is working or waiting for you"
             }
             Self::Confirm(settings::Confirmation::CloseActiveTerminal) => {
                 "Closing a terminal that is running something"

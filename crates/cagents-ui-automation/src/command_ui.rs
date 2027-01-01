@@ -1551,7 +1551,6 @@ impl State {
             .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
                 crate::design::scrollbar(),
             ))
-            .class(cosmic::style::iced::Scrollable::Minimal)
             .width(Length::Fill)
             .height(Length::Fill);
         // Each page scrolls by itself, so one opens at its top however far
