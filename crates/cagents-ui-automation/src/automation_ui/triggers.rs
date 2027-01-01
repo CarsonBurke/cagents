@@ -121,6 +121,22 @@ impl TriggerRow {
     }
 }
 
+/// How long the command of each of `definition`'s triggers may run, beneath its
+/// row in `rows`, for a person who decides on what someone else wrote.
+pub(super) fn note_time_limits(rows: &mut [TriggerRow], definition: &Definition) {
+    for (row, when) in rows.iter_mut().zip(definition.all_triggers()) {
+        if let When::ShellCommand {
+            timeout_seconds, ..
+        } = when
+        {
+            row.note(&format!(
+                "Stopped if it runs for over {}.",
+                lasting(*timeout_seconds)
+            ));
+        }
+    }
+}
+
 /// Every trigger of `definition`, in their order.
 pub(super) fn trigger_rows(definition: &Definition, calendar: &Calendar) -> Vec<TriggerRow> {
     definition

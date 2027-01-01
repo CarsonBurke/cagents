@@ -565,6 +565,8 @@ impl Said {
     ) -> Self {
         let definition = definition(shared, command, nowhere());
         let mut facts = facts(shared, command, &definition);
+        let mut triggers = trigger_rows(&definition, calendar);
+        super::triggers::note_time_limits(&mut triggers, &definition);
         let mut asks_project = String::new();
         match &shared.project {
             None => facts.push(Fact::new(
@@ -582,7 +584,7 @@ impl Said {
         Self {
             name: revealed_line(&shared.name).into_owned(),
             named,
-            triggers: trigger_rows(&definition, calendar),
+            triggers,
             facts,
             asks_project,
             instructions: reveal(&shared.instructions),
