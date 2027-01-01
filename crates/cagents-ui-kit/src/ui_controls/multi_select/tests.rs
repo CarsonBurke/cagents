@@ -793,7 +793,7 @@ fn the_value_has_no_outline_at_rest_or_open() {
     let theme = cosmic::Theme::dark();
     let accent = design::accent_color(&theme);
     for (open, focused) in [(false, false), (false, true), (true, false), (true, true)] {
-        let style = theme.active(focused, false, &value_class(open));
+        let style = theme.active(focused, false, &value_class(open, false));
         assert_ne!(style.border_color, accent);
         assert_eq!(style.outline_width, 0.0);
         assert_eq!(
@@ -801,5 +801,9 @@ fn the_value_has_no_outline_at_rest_or_open() {
             open || focused,
             "open {open}, focused {focused}"
         );
+        let filled_style = theme.active(focused, false, &value_class(open, true));
+        assert_ne!(filled_style.border_color, accent);
+        assert_eq!(filled_style.outline_width, 0.0);
+        assert!(filled_style.background.is_some());
     }
 }

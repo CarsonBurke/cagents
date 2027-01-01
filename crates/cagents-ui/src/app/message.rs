@@ -936,6 +936,11 @@ pub enum Message {
         value: String,
     },
     SettingsFontPicker(cagents_ui_settings::FontPickerAction),
+    SettingsComposerStatusBar(
+        crate::ui_controls::MultiSelectAction<settings::ComposerStatusBarItem>,
+    ),
+    SettingsTrustedProjects(crate::ui_controls::MultiSelectAction<String>),
+    SettingsDictationConfirmRemove(Option<&'static str>),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,

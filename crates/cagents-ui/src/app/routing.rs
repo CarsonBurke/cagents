@@ -244,12 +244,15 @@ pub(super) fn user_workspace_message_blocked_while_modal(message: &Message) -> b
                 | device_worktree_cleanup::Action::ApplyToAllComputers,
         )
         | Message::SettingsDraftChanged { .. }
+        | Message::SettingsDictationConfirmRemove(_)
         | Message::ResetSettings
         | Message::ReopenWindow
         | Message::DismissStatus => true,
         Message::SettingsFontPicker(action) => {
             !matches!(action, cagents_ui_settings::FontPickerAction::Close)
         }
+        Message::SettingsComposerStatusBar(action) => !action.is_close(),
+        Message::SettingsTrustedProjects(action) => !action.is_close(),
         // A dialog that opens during a drag still lets it end.
         Message::ContextInspector(action) => {
             *action != crate::inspector::InspectorAction::ResizeFinished
@@ -486,6 +489,9 @@ pub(super) fn user_message_blocked_during_update(message: &Message) -> bool {
                 )
                 | Message::SettingsDraftChanged { .. }
                 | Message::SettingsFontPicker(_)
+                | Message::SettingsComposerStatusBar(_)
+                | Message::SettingsTrustedProjects(_)
+                | Message::SettingsDictationConfirmRemove(_)
                 | Message::ResetSettings
                 | Message::ConfirmResetSettings
                 | Message::CancelResetSettings
