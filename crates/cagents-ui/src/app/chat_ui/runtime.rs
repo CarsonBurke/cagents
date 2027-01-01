@@ -1033,22 +1033,27 @@ impl Runtime {
         {
             self.restored_queue = None;
         }
-        let restored = RestoredWaiting::collect_queues(queues, delivery, returned, |message| {
-            // The conversation also shows a message that may not have gone,
-            // which it can't keep: the draft can.
-            let doubted = chat::may_not_have_gone_id(&message.id);
-            let wanted = !self.queue_taken_back(&message.id)
-                && (!queue_message_in_history(snapshot, message)
-                    || snapshot.items.iter().any(|item| item.id == doubted));
-            if message.editable {
-                let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
-                    source,
-                    ids: Vec::new(),
-                });
-                receipt_changed |= receipt.remember(&message.id);
-            }
-            wanted
-        });
+        let restored = RestoredWaiting::collect_queues(
+            queues,
+            delivery,
+            Some((self.target.card, returned)),
+            |message| {
+                // The conversation also shows a message that may not have gone,
+                // which it can't keep: the draft can.
+                let doubted = chat::may_not_have_gone_id(&message.id);
+                let wanted = !self.queue_taken_back(&message.id)
+                    && (!queue_message_in_history(snapshot, message)
+                        || snapshot.items.iter().any(|item| item.id == doubted));
+                if message.editable {
+                    let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                        source,
+                        ids: Vec::new(),
+                    });
+                    receipt_changed |= receipt.remember(&message.id);
+                }
+                wanted
+            },
+        );
         if let Some((text, attachments, notice)) = restored {
             self.insert_recovered_queue(&text, attachments);
             self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
@@ -1159,10 +1164,14 @@ impl Runtime {
         messages: Vec<chat::QueuedMessage>,
         returned: &mut ReturnedQueueMessages,
     ) {
+        let mut source = self.session.clone();
+        if source.launch.session_id.is_none() {
+            source.launch.session_id = self.snapshot.session_id.clone();
+        }
         if let Some((text, attachments, notice)) = RestoredWaiting::collect_queues(
-            &[QueueForDraft::of(&self.session, &messages)],
+            &[QueueForDraft::of(&source, &messages)],
             RecoveredDelivery::Uncertain,
-            returned,
+            Some((self.target.card, returned)),
             |_| true,
         ) {
             if !text.is_empty() || !attachments.is_empty() {
