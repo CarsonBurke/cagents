@@ -30,7 +30,8 @@ pub struct TranscriptArgs {
     #[arg(long, value_name = "WHEN", value_parser = bound)]
     pub until: Option<Bound>,
     /// Show only what one party said: `person`, `agent`, or another session
-    /// by its name or ID.
+    /// by its name or ID, with `DEVICE:` before the ID of one on a linked
+    /// computer.
     #[arg(long, value_name = "WHO", value_parser = sender)]
     pub from: Option<Sender>,
     /// Show where this text is in the messages, whatever its case: a line for

@@ -1160,8 +1160,7 @@ fn starts_html_line_break(line: &str) -> bool {
 }
 
 /// `text` escaped so that Markdown shows it as written.
-#[cfg(feature = "host")]
-fn markdown_literal(text: &str) -> String {
+pub(super) fn markdown_literal(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_ascii_punctuation() {
