@@ -1240,6 +1240,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         in_progress_section(
             &in_progress,
             nav,
+            &props.names_alike,
             props.drawn_followed_card,
             compact,
             modal_open,
@@ -5223,10 +5224,12 @@ fn other_folders_section(
 /// The Attention list's last section, Working: channels and panes whose agents are
 /// working and need nothing from the user yet. They are worth knowing about
 /// but not acting on, so they sit below everything that is, folded under one
-/// header until the user opens it, whose spinner says work goes on.
+/// header until the user opens it, whose spinner says work goes on. Open, the
+/// rows stand under the name of their project, as the list's own do.
 pub(super) fn in_progress_section(
     rows: &[InProgressRow<'_>],
     nav: &NavigationListState,
+    names_alike: &BTreeSet<ProjectId>,
     drawn_followed_card: Option<CardId>,
     compact: bool,
     modal_open: bool,
@@ -5262,25 +5265,22 @@ pub(super) fn in_progress_section(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        // Folded, the spinner says the hidden rows are still at work. Open,
-        // each has its own, and the header's stands still.
-        let mark: Element<'static, SidebarAction> = if collapsed {
-            crate::ui_controls::activity_spinner(
-                f32::from(CHILD_ROW_ICON_SIZE),
-                design::activity_color,
+        // Folded, the spinner says the hidden rows are still at work, in the
+        // column of their own. Open, each has its own.
+        let mark = collapsed.then(|| {
+            crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
+        });
+        widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .height(Length::Fill)
+            .spacing(grid.gutter())
+            .push(label)
+            .push(mark.map(in_slot))
+            .push(
+                widget::container(glyph)
+                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                    .center_y(Length::Fill),
             )
-        } else {
-            Icon::AgentWorking
-                .handle()
-                .icon()
-                .size(CHILD_ROW_ICON_SIZE)
-                .into()
-        };
-        grid.content(mark, Some(label.into()), None).push(
-            widget::container(glyph)
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .center_y(Length::Fill),
-        )
     };
     let tip = format!("{} {name}", if collapsed { "Expand" } else { "Collapse" });
     let header = grid
@@ -5296,7 +5296,15 @@ pub(super) fn in_progress_section(
             compact,
         )));
     if !collapsed {
+        let mut above = None;
         for row in rows {
+            // What starts working while the pointer holds the list comes
+            // last, so a project can be named again there until it settles.
+            let project = row.project.map(|project| project.id);
+            if !compact && above != Some(project) {
+                column = column.push(in_progress_heading(row.project, names_alike));
+            }
+            above = Some(project);
             column = column.push(in_progress_row(
                 *row,
                 nav,
@@ -5313,10 +5321,32 @@ pub(super) fn in_progress_section(
     }
 }
 
+/// The project whose Working rows follow, or that they are in none. It only
+/// names them: the project's own row is what opens and folds it.
+fn in_progress_heading(
+    project: Option<&SidebarProject>,
+    names_alike: &BTreeSet<ProjectId>,
+) -> Element<'static, SidebarAction> {
+    let (name, edge) = match project {
+        Some(project) if names_alike.contains(&project.id) => {
+            (project.name.clone(), crate::ui_controls::FadeEdge::Start)
+        }
+        Some(project) => (project.name.clone(), crate::ui_controls::FadeEdge::End),
+        None => (OTHER_FOLDERS.to_owned(), crate::ui_controls::FadeEdge::End),
+    };
+    widget::container(
+        crate::ui_controls::FadeText::section_heading(name)
+            .edge(edge)
+            .width(Length::Fill),
+    )
+    .padding([space::XS, ROW_GUTTER])
+    .into()
+}
+
 /// A "Working" row, drawn like the row it stands for: its kind, its
-/// title and where it is, and its work in the indicator slot. The section
-/// gathers rows from every project, so the place names the project, and for
-/// a pane also its checkout: "Claude Code · cagents › fix-sidebar".
+/// title and, for a pane, its checkout, and its work in the indicator slot.
+/// The heading above names its project, which the row's own name and tooltip
+/// say too: "Claude Code · cagents › fix-sidebar".
 fn in_progress_row(
     row: InProgressRow<'_>,
     nav: &NavigationListState,
@@ -5326,6 +5356,7 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
+    let within = row.within();
     let shown = if compact {
         NameShown::none()
     } else {
@@ -5400,7 +5431,7 @@ fn in_progress_row(
             glyph,
             Some(titled_label(
                 title,
-                Some(&place),
+                within,
                 &nav.query,
                 RowInk::Full,
                 TitleWeight::Row,
