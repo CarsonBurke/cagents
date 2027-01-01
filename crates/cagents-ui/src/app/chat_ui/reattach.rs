@@ -26,6 +26,11 @@
 //! still hosts ([`chat::Intent::RestoreExisting`]): its attempts go over the
 //! bridge that never starts the device's daemon, and never start a provider.
 //!
+//! A daemon that still hosts the chat ID can end the old subscription
+//! when another client restarts a crashed provider. In that case the pane
+//! only attaches to the same confirmed conversation. What waited for the
+//! old provider stays with the reader.
+//!
 //! A pane can also be refused the first time it attaches, as in a window that
 //! opens while the daemon still takes its chats over from the one before, or
 //! brings one up. Such a pane is followed as if it had lost its connection,
@@ -245,6 +250,12 @@ impl Runtime {
         }
     }
 
+    /// The chat outlived this reader's grant. Another client can restart
+    /// a stopped provider before this window even learns that it stopped.
+    pub(super) fn lost_attachment(&self) -> bool {
+        self.disconnected && self.handle().is_some_and(|handle| handle.lost_attachment())
+    }
+
     /// Whether the pane says nothing of its lost connection.
     pub(super) fn reconnects_quietly(&self) -> bool {
         self.disconnected && self.rejoin == Rejoin::Quiet
@@ -369,7 +380,10 @@ impl Reattach {
 /// Whether a conversation may be put back by itself.
 enum Readiness {
     /// Attach this saved conversation now.
-    Now(Box<chat::Session>),
+    Now {
+        session: Box<chat::Session>,
+        detached: bool,
+    },
     /// Something of the reader's is in the way for the moment.
     Later,
     /// Another start already has its card, and its answer looks again.
@@ -911,7 +925,8 @@ impl Cagents {
         let waited_for = self.reader_waits_for_agent(card)
             && matches!(self.cards.get(&card),
                 Some(CardRuntime::Chat(runtime))
-                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore);
+                    if self.reattach_intent(card, &runtime.session, runtime.lost_attachment())
+                        == chat::Intent::Restore);
         let mut restores = false;
         let hidden = self.workspace.visibility(card) != Some(VisibilityClass::Visible);
         let reattach = &mut self.chat_ui.reattach;
@@ -1121,8 +1136,8 @@ impl Cagents {
                 continue;
             }
             let incompatible = self.card_service_incompatible(card);
-            let session = match self.reattach_readiness(card) {
-                Readiness::Now(session) if !incompatible => session,
+            let (session, detached) = match self.reattach_readiness(card) {
+                Readiness::Now { session, detached } if !incompatible => (session, detached),
                 Readiness::Later if !incompatible => {
                     if let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) {
                         lost.step = Step::Waiting(now + RECHECK);
@@ -1136,7 +1151,7 @@ impl Cagents {
                     self.chat_ui.reattach.chats.remove(&card);
                     continue;
                 }
-                Readiness::Now(_) | Readiness::Later | Readiness::Awaited => {
+                Readiness::Now { .. } | Readiness::Later | Readiness::Awaited => {
                     self.chat_ui.reattach.chats.remove(&card);
                     continue;
                 }
@@ -1146,7 +1161,7 @@ impl Cagents {
             if hidden && attaching >= CONCURRENT {
                 continue;
             }
-            let intent = self.reattach_intent(card, &session);
+            let intent = self.reattach_intent(card, &session, detached);
             let task = self.start_chat(card, *session, intent, None, false);
             let started = self.chat_ui.attempt(card).map(|attempt| attempt.target);
             let Some(lost) = self.chat_ui.reattach.chats.get_mut(&card) else {
@@ -1188,7 +1203,12 @@ impl Cagents {
     /// What the next attempt asks for `card`'s conversation, which `session`
     /// describes. One that a message of the reader's waits for may start its
     /// agent, as sending does to a chat whose agent isn't there.
-    fn reattach_intent(&self, card: CardId, session: &chat::Session) -> chat::Intent {
+    fn reattach_intent(
+        &self,
+        card: CardId,
+        session: &chat::Session,
+        detached: bool,
+    ) -> chat::Intent {
         let coming_up = self
             .chat_ui
             .reattach
@@ -1199,7 +1219,8 @@ impl Cagents {
             // A pane whose device isn't connected starts nothing.
             self.card_endpoint(card)
                 .map_or(true, |endpoint| endpoint.is_remote()),
-            self.chat_runs_as_open_agent(card, session)
+            detached
+                || self.chat_runs_as_open_agent(card, session)
                 || ((coming_up || self.agent_outlives_daemon(card, session))
                     && !self.reader_waits_for_agent(card)),
             crate::instance::window_restore_policy(),
@@ -1233,7 +1254,8 @@ impl Cagents {
             && self.reader_waits_for_agent(card)
             && matches!(self.cards.get(&card),
                 Some(CardRuntime::Chat(runtime))
-                    if self.reattach_intent(card, &runtime.session) == chat::Intent::Restore)
+                    if self.reattach_intent(card, &runtime.session, runtime.lost_attachment())
+                        == chat::Intent::Restore)
     }
 
     /// The attempt after `attempted` restores its conversation, for what waits
@@ -1266,6 +1288,7 @@ impl Cagents {
             .card_state(card)
             .is_some_and(|state| state.existence.is_open());
         let latest = runtime.latest_snapshot();
+        let detached = runtime.lost_attachment();
         let never = [
             (!runtime.disconnected, "it is connected"),
             (runtime.is_draft(), "it has not started"),
@@ -1273,20 +1296,34 @@ impl Cagents {
                 runtime.closed_elsewhere || self.chat_closed_elsewhere(card),
                 "it was closed elsewhere",
             ),
-            // Its provider had stopped: there is nothing to rejoin, and
-            // starting it again is the reader's to ask for. An idle-parked
-            // provider is still an ordinary chat to rejoin. The connection
-            // may have reported that after the pane last read it.
+            // A detached reader may only ask for the same confirmed
+            // conversation. A reused chat ID alone cannot prove continuity.
             (
-                latest.exited && !(latest.provider_parked && latest.read_only_reason.is_none()),
+                detached
+                    && runtime
+                        .session
+                        .launch
+                        .session_id
+                        .as_deref()
+                        .is_none_or(str::is_empty),
+                "its conversation is unconfirmed",
+            ),
+            // A stopped provider stays stopped until somebody starts it. A
+            // lost subscription can mean another client did so already.
+            (
+                latest.exited
+                    && !((latest.provider_parked || detached) && latest.read_only_reason.is_none()),
                 "its agent had stopped",
             ),
-            (runtime.resume_failed, "its resume failed"),
+            (!detached && runtime.resume_failed, "its resume failed"),
             (
                 runtime.start_blocked.is_some() || self.chat_retry_blocked(card),
                 "its start was refused",
             ),
-            (runtime.capacity_refused(), "the background service is full"),
+            (
+                !detached && runtime.capacity_refused(),
+                "the background service is full",
+            ),
             (runtime.missing_cli_failed(), "its agent isn't installed"),
             (
                 runtime.auth_error().is_some(),
@@ -1336,7 +1373,10 @@ impl Cagents {
         {
             return Readiness::Later;
         }
-        Readiness::Now(Box::new(runtime.session.clone()))
+        Readiness::Now {
+            session: Box::new(runtime.session.clone()),
+            detached,
+        }
     }
 
     /// Tells each pane whether its conversation is on its way back.
@@ -1505,7 +1545,8 @@ fn automatic_intent(
         // where its registry says: a provider the window started beside it
         // would not be the agent's, and its pane would stop following it.
         // Nor may one be started unasked beside a chat the daemon is bringing
-        // up, or where the one that ran before has ended.
+        // up, one whose old subscription has ended, or where the one that ran
+        // before has ended.
         chat::Intent::RestoreExisting
     } else {
         // A window that may only attach to what exists keeps to that.
@@ -4347,6 +4388,108 @@ pub(super) mod tests {
             chat::PromptMode::Send,
         ))));
         assert_eq!(text(&app), ">Dont!");
+    }
+
+    #[test]
+    fn reopen_explains_an_unanswered_action_until_its_own_reply() {
+        for (command, note) in [
+            (
+                Command::Prompt {
+                    text: "Check the build".into(),
+                    attachments: Vec::new(),
+                    mode: PromptMode::Send,
+                },
+                "Wait for confirmation that your message went through, then try again.",
+            ),
+            (
+                Command::SetModel {
+                    model: "other".into(),
+                    reasoning: None,
+                },
+                "Wait for confirmation of your settings change, then try again.",
+            ),
+            (
+                Command::Interrupt,
+                "Wait for the previous action to finish, then try again.",
+            ),
+        ] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            make_attempt(&mut app, card);
+            end_the_silence(&mut app);
+            refuse(&mut app, card, chat::Recovery::DaemonLost);
+            write(&mut app, card, "This draft stays here");
+            let runtime = chat_runtime_mut(&mut app, card);
+            let pending = commands::PendingCommand::new(42, &command);
+            assert!(
+                runtime
+                    .commands
+                    .push(pending, command, &runtime.snapshot)
+                    .is_some()
+            );
+            // While sending alone would reopen the chat, no Retry bar is shown.
+            assert!(runtime.comes_back_on_send(false));
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            // Once an explicit attempt failed, Retry is visible and explains the wait.
+            runtime.connect = saved_view::Connect::Failed;
+            assert!(!runtime.comes_back_on_send(false));
+            assert_eq!(runtime.reopen_wait_note(false), Some(note));
+            assert_eq!(
+                runtime.stopped(false, false).primary,
+                Some((
+                    blocked_recovery::REOPEN_LABEL,
+                    stopped::Press::Reopen,
+                    false,
+                ))
+            );
+            runtime.note_attempt("An unrelated warning");
+            // A click may already be on the way as Retry becomes disabled.
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(!app.chat_start_pending(card));
+            let runtime = chat_runtime_mut(&mut app, card);
+            assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
+            assert_eq!(runtime.reopen_wait_note(false), Some(note));
+            runtime.closed_elsewhere = true;
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            runtime.closed_elsewhere = false;
+            assert!(runtime.commands.finish(42).is_some());
+            assert_eq!(runtime.composer_note(), Some("An unrelated warning"));
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            assert_eq!(runtime.composer.text().trim_end(), "This draft stays here");
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(app.chat_start_pending(card));
+            assert!(chat_runtime(&app, card).commands.is_idle());
+            assert_eq!(
+                chat_runtime(&app, card).composer.text().trim_end(),
+                "This draft stays here"
+            );
+        }
+    }
+
+    #[test]
+    fn reopening_can_leave_an_unanswered_history_read_behind() {
+        for command in [Command::LoadEarlier, Command::Seek { index: 42 }] {
+            let mut app = test_app();
+            let card = working_chat_quietly_lost(&mut app, Instant::now());
+            make_attempt(&mut app, card);
+            end_the_silence(&mut app);
+            refuse(&mut app, card, chat::Recovery::DaemonLost);
+            let runtime = chat_runtime_mut(&mut app, card);
+            let pending = commands::PendingCommand::new(1, &command);
+            assert!(
+                runtime
+                    .commands
+                    .push(pending, command, &runtime.snapshot)
+                    .is_some()
+            );
+            assert_eq!(runtime.reopen_wait_note(false), None);
+            assert_eq!(
+                runtime.stopped(false, false).primary,
+                Some((blocked_recovery::REOPEN_LABEL, stopped::Press::Reopen, true,))
+            );
+            drop(app.update(Message::ChatUi(Action::ReopenStopped(card))));
+            assert!(app.chat_start_pending(card));
+        }
     }
 
     /// Reopen chat waits for a file that is being chosen or read, and says so

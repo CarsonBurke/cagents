@@ -2,8 +2,8 @@
 //!
 //! Nobody looks at a list first, so this deletes only what the board and Git
 //! both say is finished: its pull request merged at the very commit checked
-//! out, the work is in the default branch, and nobody touched it for
-//! [`UNTOUCHED`]. Whatever is less certain stays, and so does anything a pane,
+//! out, the work is in the default branch, and nobody touched it for the
+//! configured wait period. Whatever is less certain stays, and so does anything a pane,
 //! a stopped agent or an automation would come back to. The removal itself is
 //! the one `cagents work rm --landed` makes, except that Git is not told to
 //! force it, and the branch always stays. So does a worktree that was ever on
@@ -45,9 +45,11 @@ use crate::{
 const SETTLE: Duration = Duration::from_secs(10 * 60);
 /// How often it looks for finished worktrees, and at the setting.
 const LOOK: Duration = Duration::from_secs(10 * 60);
-/// How long nothing may have touched a worktree, all the way down, or its pull
-/// request.
-const UNTOUCHED: Duration = Duration::from_secs(24 * 60 * 60);
+/// Default wait when no other is configured.
+#[cfg(test)]
+const UNTOUCHED: Duration = Duration::from_secs(
+    crate::settings::DEFAULT_DELETE_FINISHED_WORKTREES_AFTER_HOURS as u64 * 60 * 60,
+);
 /// How long a worktree that stayed is left alone, unless it changes, when only
 /// what uses it was in the way, which is quick to find out.
 const USED: Duration = Duration::from_secs(60 * 60);
@@ -60,21 +62,33 @@ const STAYS_LONGEST: Duration = Duration::from_secs(48 * 60 * 60);
 /// as long as that took, so a long backlog leaves the disk to others.
 const REST: Duration = Duration::from_secs(5);
 
+fn untouched_duration(after_hours: u16) -> Duration {
+    Duration::from_secs(u64::from(after_hours) * 60 * 60)
+}
+
 /// `None` where nothing can say that no other program uses a folder: there,
 /// nothing is deleted.
 pub(in crate::host) fn start(host: &SharedHost) -> Result<Option<Cleaning>, String> {
     if !cfg!(target_os = "linux") {
         return Ok(None);
     }
+    let wake = Arc::new(Wake::default());
+    host.set_finished_worktrees_wake(Some(Arc::clone(&wake)));
     let inner = Arc::new(Inner {
         host: Arc::downgrade(host),
-        wake: Wake::default(),
+        wake,
     });
     let owner = Arc::clone(&inner);
-    let thread = std::thread::Builder::new()
+    let thread = match std::thread::Builder::new()
         .name("finished-worktrees".into())
         .spawn(move || owner.run())
-        .map_err(|error| error.to_string())?;
+    {
+        Ok(thread) => thread,
+        Err(error) => {
+            host.set_finished_worktrees_wake(None);
+            return Err(error.to_string());
+        }
+    };
     Ok(Some(Cleaning {
         inner,
         thread: Some(thread),
@@ -93,6 +107,7 @@ impl Drop for Cleaning {
         // In this order: a look that begins now sees that it is stopped.
         self.inner.wake.stop();
         if let Some(host) = self.inner.host.upgrade() {
+            host.set_finished_worktrees_wake(None);
             host.unattended_removals().cancel();
         }
         if let Some(thread) = self.thread.take() {
@@ -103,7 +118,7 @@ impl Drop for Cleaning {
 
 struct Inner {
     host: Weak<HostLock>,
-    wake: Wake,
+    wake: Arc<Wake>,
 }
 
 /// The worktrees that stayed, by their path.
@@ -124,11 +139,17 @@ type Facts = (Option<String>, Option<u64>);
 
 impl Rest {
     /// The rest after `stays`, following `before` if it rested already.
-    fn after(stays: &Stays, facts: Facts, before: Option<&Self>, now: SystemTime) -> Self {
+    fn after(
+        stays: &Stays,
+        facts: Facts,
+        before: Option<&Self>,
+        now: SystemTime,
+        untouched: Duration,
+    ) -> Self {
         let length = match stays {
             Stays::Passing(_) => USED,
             // Until then, reading all of it again would find the same.
-            Stays::Until(rest) => (*rest).clamp(USED, UNTOUCHED),
+            Stays::Until(rest) => (*rest).clamp(USED.min(untouched), untouched),
             Stays::Lasting(_) => before
                 .filter(|before| before.facts == facts && before.lasting)
                 .map_or(STAYS, |before| (before.length * 2).min(STAYS_LONGEST)),
@@ -162,26 +183,57 @@ impl From<&str> for Stays {
     }
 }
 
+/// Evicts non-lasting cached entries when the wait period shrinks so
+/// worktrees waiting only on time are reconsidered on the next look without
+/// re-walking lasting blockers.
+fn note_after_hours(stayed: &mut Stayed, last_after_hours: &mut Option<u16>, after_hours: u16) {
+    if last_after_hours.is_some_and(|previous| after_hours < previous) {
+        stayed.retain(|_, rest| rest.lasting);
+    }
+    *last_after_hours = Some(after_hours);
+}
+
 impl Inner {
     fn run(&self) {
         let mut stayed = Stayed::new();
-        let mut wait = SETTLE;
-        while self.rest(wait) {
+        let mut last_after_hours = None;
+        if !self.rest_full(SETTLE) {
+            return;
+        }
+        loop {
+            let Some(observed) = self.wake.generation() else {
+                return;
+            };
             let Some(host) = self.host.upgrade() else {
                 return;
             };
-            if let Err(error) = self.look(&host, &mut stayed) {
+            if let Err(error) = self.look(&host, &mut stayed, &mut last_after_hours) {
                 tracing::warn!(%error, "could not look for finished worktrees");
             }
-            wait = LOOK;
+            if !self.wake.wait(observed, Some(LOOK)) {
+                return;
+            }
         }
     }
 
-    /// Waits for `time`. False once stopped.
-    fn rest(&self, time: Duration) -> bool {
-        self.wake
-            .generation()
-            .is_some_and(|observed| self.wake.wait(observed, Some(time)))
+    /// Waits for the full `time`, ignoring policy wakes (ending early only when
+    /// stopped). Keeps startup settle and per-item disk cooldown intact.
+    fn rest_full(&self, time: Duration) -> bool {
+        let deadline = Instant::now() + time;
+        loop {
+            let Some(observed) = self.wake.generation() else {
+                return false;
+            };
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return true;
+            };
+            if remaining.is_zero() {
+                return true;
+            }
+            if !self.wake.wait(observed, Some(remaining)) {
+                return false;
+            }
+        }
     }
 
     /// What stops this look, or nothing if it is not to begin.
@@ -193,11 +245,18 @@ impl Inner {
         (!last.is_cancelled() && self.wake.generation().is_some()).then_some(cancellation)
     }
 
-    fn look(&self, host: &SharedHost, stayed: &mut Stayed) -> Result<(), String> {
-        let Some(managed) = allowed_in(host)? else {
+    fn look(
+        &self,
+        host: &SharedHost,
+        stayed: &mut Stayed,
+        last_after_hours: &mut Option<u16>,
+    ) -> Result<(), String> {
+        let Some(policy) = policy_for(host)? else {
             stayed.clear();
+            *last_after_hours = None;
             return Ok(());
         };
+        note_after_hours(stayed, last_after_hours, policy.after_hours);
         let Some(cancellation) = self.begin(host) else {
             return Ok(());
         };
@@ -208,7 +267,24 @@ impl Inner {
         stayed.retain(|path, _| path.exists());
         // The longest untouched first.
         for item in board.items.iter().rev() {
-            let Some(path) = finished(&board, item, &managed, SystemTime::now()) else {
+            // Asked again for each, since a backlog takes a while.
+            if cancellation.is_cancelled() {
+                return Ok(());
+            }
+            let Some(current_policy) = policy_for(host)? else {
+                stayed.clear();
+                *last_after_hours = None;
+                return Ok(());
+            };
+            note_after_hours(stayed, last_after_hours, current_policy.after_hours);
+            let untouched = untouched_duration(current_policy.after_hours);
+            let Some(path) = finished(
+                &board,
+                item,
+                &current_policy.managed_directory,
+                SystemTime::now(),
+                untouched,
+            ) else {
                 continue;
             };
             let facts = (
@@ -222,15 +298,20 @@ impl Inner {
             {
                 continue;
             }
-            // Asked again for each, since a backlog takes a while.
-            if cancellation.is_cancelled() || allowed_in(host)?.is_none() {
-                return Ok(());
-            }
-            let still = |board: &Board, item: &Item| match allowed_in(host)? {
-                Some(managed) => finished(board, item, &managed, SystemTime::now())
+            let still = |board: &Board, item: &Item| match policy_for(host)? {
+                Some(policy) => {
+                    let untouched = untouched_duration(policy.after_hours);
+                    finished(
+                        board,
+                        item,
+                        &policy.managed_directory,
+                        SystemTime::now(),
+                        untouched,
+                    )
                     .filter(|now| *now == path)
-                    .map(drop)
-                    .ok_or_else(|| "it is no longer finished".to_owned()),
+                    .map(|_| untouched)
+                    .ok_or_else(|| "it is no longer finished".to_owned())
+                }
                 None => Err("the setting was turned off".to_owned()),
             };
             let removed =
@@ -245,11 +326,17 @@ impl Inner {
                 Err(_) if cancellation.is_cancelled() => return Ok(()),
                 Err(reason) => {
                     tracing::info!(path = %path.display(), %reason, "a finished worktree stays");
-                    let rest = Rest::after(&reason, facts, stayed.get(&path), SystemTime::now());
+                    let rest = Rest::after(
+                        &reason,
+                        facts,
+                        stayed.get(&path),
+                        SystemTime::now(),
+                        untouched,
+                    );
                     stayed.insert(path, rest);
                 }
             }
-            if !self.rest(started.elapsed().max(REST)) {
+            if !self.rest_full(started.elapsed().max(REST)) {
                 return Ok(());
             }
         }
@@ -257,21 +344,30 @@ impl Inner {
     }
 }
 
-/// The directory setting for worktrees, if finished ones may be deleted now.
-fn allowed_in(host: &SharedHost) -> Result<Option<String>, String> {
+/// The directory and wait settings for worktrees, if finished ones may be
+/// deleted now.
+fn policy_for(
+    host: &SharedHost,
+) -> Result<Option<crate::settings::FinishedWorktreesPolicy>, String> {
     if crate::host::client::ensure_control_open(host).is_err()
         || agent_execution::mailbox::refuses_for_update(host)
     {
         return Ok(None);
     }
     crate::instance::settings_path().map_or(Ok(None), |path| {
-        crate::settings::finished_worktrees_deleted_in(&path)
+        crate::settings::finished_worktrees_policy(&path)
     })
 }
 
 /// The worktree of `item`, if by what the board says it is finished and lies
 /// in the `managed` directory. A pin, a lock or an error reading it keeps it.
-fn finished(board: &Board, item: &Item, managed: &str, now: SystemTime) -> Option<PathBuf> {
+fn finished(
+    board: &Board,
+    item: &Item,
+    managed: &str,
+    now: SystemTime,
+    untouched: Duration,
+) -> Option<PathBuf> {
     let worktree = item.worktree.as_ref()?;
     let project = board
         .projects
@@ -291,7 +387,7 @@ fn finished(board: &Board, item: &Item, managed: &str, now: SystemTime) -> Optio
         return None;
     }
     let now = u64::try_from(now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_millis()).ok()?;
-    let untouched = u64::try_from(UNTOUCHED.as_millis()).ok()?;
+    let untouched = u64::try_from(untouched.as_millis()).ok()?;
     // One made a moment ago for a branch merged long ago is about to be used.
     let touched = item
         .touched_at_unix_ms()?
@@ -306,19 +402,20 @@ fn finished(board: &Board, item: &Item, managed: &str, now: SystemTime) -> Optio
 }
 
 /// What the worktree at `path` holds, if nothing in it, however deep, changed
-/// within [`UNTOUCHED`], and nothing was committed or staged there. `admin` is
+/// within `untouched`, and nothing was committed or staged there. `admin` is
 /// Git's own directory for it.
 fn quiet(
     path: &Path,
     admin: &Path,
     now: SystemTime,
+    untouched: Duration,
     cancellation: &CancellationToken,
 ) -> Result<Survey, Stays> {
     let untouched_since = |changed: SystemTime| {
         // A time to come is as recent as one just past.
         let age = now.duration_since(changed).unwrap_or_default();
-        if age < UNTOUCHED {
-            return Err(Stays::Until(UNTOUCHED - age));
+        if age < untouched {
+            return Err(Stays::Until(untouched - age));
         }
         Ok(())
     };
@@ -379,8 +476,8 @@ fn last_logged(log: &[u8]) -> io::Result<Option<SystemTime>> {
 
 impl Handle {
     /// Deletes the worktree of `card`, at `path` with links resolved, if
-    /// nothing would be lost by it and it was left alone for [`UNTOUCHED`]
-    /// before `now`, or says why it stays. `still` judges the card as the
+    /// nothing would be lost by it and it was left alone for the wait duration
+    /// `still` returns, or says why it stays. `still` judges the card as the
     /// board has it by then, both before the worktree is read and once nothing
     /// new can start in it.
     pub(super) fn remove_finished(
@@ -389,7 +486,7 @@ impl Handle {
         card: &Item,
         path: &Path,
         now: SystemTime,
-        still: impl Fn(&Board, &Item) -> Result<(), String>,
+        still: impl Fn(&Board, &Item) -> Result<Duration, String>,
         cancellation: &CancellationToken,
     ) -> Result<crate::work::Removed, Stays> {
         let scope = Scope::Project(card.project.clone());
@@ -400,8 +497,8 @@ impl Handle {
                 .iter()
                 .find(|item| item.project == card.project && item.key == card.key)
                 .ok_or("it is no longer on the board")?;
-            still(&board, item)?;
-            Ok::<_, String>(item.clone())
+            let untouched = still(&board, item)?;
+            Ok::<_, String>((item.clone(), untouched))
         };
         let recorded = card
             .worktree
@@ -421,12 +518,12 @@ impl Handle {
             }
             Ok(())
         };
-        let untouched = || -> Result<Survey, Stays> {
+        let untouched_check = |untouched: Duration| -> Result<Survey, Stays> {
             let git = crate::project_location::git_directories(path)
                 .ok_or("Git's record of it can't be found")?;
-            quiet(path, &git.private, now, cancellation)
+            quiet(path, &git.private, now, untouched, cancellation)
         };
-        let item = current()?;
+        let (item, initial_untouched) = current()?;
         ensure_unnamed()?;
         // Whatever runs in it may run for days, so this comes before anything
         // that reads all of the worktree.
@@ -434,7 +531,7 @@ impl Handle {
         let ensure_held = || history::ensure_held(path, cancellation);
         ensure_held().map_err(Stays::Lasting)?;
         let subject = self.subject_of(item)?;
-        untouched()?;
+        untouched_check(initial_untouched)?;
         let (plan, stays) = self
             .clearing_plan_of(host, &subject, cancellation)
             .map_err(Stays::Lasting)?;
@@ -467,12 +564,16 @@ impl Handle {
             },
             removal::Care::Unattended {
                 allows: &|| {
-                    current()?;
+                    let (_, fresh_untouched) = current()?;
                     ensure_unnamed()?;
-                    let found = untouched().map_err(|stays| stays.to_string())?;
+                    let found =
+                        untouched_check(fresh_untouched).map_err(|stays| stays.to_string())?;
                     // Reading it can take long enough for a person to pin it
                     // or to save an automation that opens there.
-                    current()?;
+                    let (_, after_untouched) = current()?;
+                    if after_untouched > fresh_untouched {
+                        return Err("the wait before deleting was lengthened".into());
+                    }
                     ensure_unnamed()?;
                     Ok(found)
                 },

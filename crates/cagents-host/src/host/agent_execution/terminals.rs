@@ -105,6 +105,9 @@ pub(in crate::host) enum Guardrail {
     Names,
     /// Which projects chats trust, so that they start with what those bring.
     ProjectTrust,
+    /// Whether this computer deletes finished worktrees automatically, and how
+    /// long it waits first.
+    WorktreeCleanup,
     /// Which linked computers' automations may answer the prompts here, and
     /// which devices' prompts the automations here may.
     LinkedAnswerers,
@@ -143,6 +146,10 @@ impl Guardrail {
             ),
             Self::ProjectTrust => (
                 "Only the person says which projects chats trust",
+                "Ask the person to change it in Settings, under Projects.",
+            ),
+            Self::WorktreeCleanup => (
+                "Only the person changes whether finished worktrees are deleted automatically",
                 "Ask the person to change it in Settings, under Projects.",
             ),
             Self::LinkedAnswerers => (

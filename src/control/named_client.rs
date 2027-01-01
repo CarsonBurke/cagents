@@ -136,6 +136,18 @@ impl ControlClient {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
+    /// Reads or changes automatic finished-worktree deletion on the daemon's
+    /// computer; see [`crate::device_service::worktree_cleanup`]. `Ok(None)`
+    /// from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worktree_cleanup(
+        &mut self,
+        request: crate::device_service::worktree_cleanup::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::worktree_cleanup::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
     /// Whether a landed worktree may be cleared with others. `Ok(None)` from
     /// a daemon that predates it.
     pub fn plan_worktree_clearing(

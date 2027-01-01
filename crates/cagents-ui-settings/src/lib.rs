@@ -15,10 +15,11 @@ pub use form::{
     settings_update,
 };
 pub use pane::{
-    Action, DefaultChoice, DeviceAnswers, DictationSettings, FontFocus, FontPicker,
-    FontPickerAction, FontPickerEffect, KeyListener, Listening, PressedKey, ProjectAnswer,
-    Recording, SettingsContext, Trust, UpdateFace, UpdateSummary, add_shortcut_button,
-    category_icon, key_filter_button, key_listener, reassign_button, reset_trust_detail,
+    Action, DefaultChoice, DeviceAnswers, DeviceWorktreeCleanup, DictationSettings, FontFocus,
+    FontPicker, FontPickerAction, FontPickerEffect, KeyListener, Listening, OtherComputerCleanup,
+    OtherComputerStatus, OtherComputers, PressedKey, ProjectAnswer, Recording, SettingsContext,
+    Trust, UpdateFace, UpdateSummary, WorktreeCleanup, add_shortcut_button, category_icon,
+    format_wait_hours, key_filter_button, key_listener, reassign_button, reset_trust_detail,
     settings_pane, shortcut_button,
 };
 

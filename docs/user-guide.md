@@ -1604,12 +1604,14 @@ detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays
 On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
 the background service deletes worktrees whose work is done, with or without a window open.
 It is off until you turn it on, and applies to every project on that computer.
+Use **Wait before deleting** (default **1 day**, between 3 hours and 30 days) to choose how long a finished worktree must stay untouched first.
+From a window connected to another computer, the same controls show and change that computer's setting (even from macOS, when the other computer runs Linux). From a window on this computer, **Other computers → Check other computers** lets you view and override each running Linux computer individually, or (on Linux) apply this computer's setting to every reachable Linux computer at once.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
   default branch, and you haven't pinned its card. With remotes for both a
   project and a fork of it, the project's default branch is meant
-- for a day, nothing was committed or staged, its pull request didn't change,
+- for the configured wait period (1 day by default), nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
   puts the deletion off too
@@ -1640,7 +1642,7 @@ the folders you list go by their name alone. Your list replaces the whole
 default one, so name `node_modules` and the others you want in it too.
 
 The background service looks every 10 minutes and deletes one worktree at a time, with a
-rest after each. One that changed lately isn't read again until its day is up.
+rest after each. One that changed lately isn't read again until its wait period is up.
 Turning the setting off stops it before the next one. Before a worktree goes,
 the background service writes the time, its path, its branch and its last commit in
 `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it

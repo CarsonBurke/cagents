@@ -61,6 +61,7 @@ mod device_source_watch;
 mod device_statuses;
 mod device_ui;
 mod device_update_ui;
+mod device_worktree_cleanup;
 pub(crate) mod dialog_ui;
 mod dispatch;
 #[cfg(test)]
@@ -1743,6 +1744,8 @@ impl Application for Cagents {
         let mut settings_ui = settings_ui::State::from_settings(&settings);
         settings_ui.device_trust = crate::device::selected()
             .map(|device| device_project_trust::State::new(device.name.clone()));
+        settings_ui.device_worktree_cleanup = crate::device::selected()
+            .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
