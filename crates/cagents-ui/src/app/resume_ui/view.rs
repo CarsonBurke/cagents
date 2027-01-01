@@ -980,7 +980,7 @@ impl Cagents {
                 widget::button::custom(build_resume_row_content(&props))
                     .id(widget::Id::new(format!("start.resume.{}", row.card)))
                     .name(choosing_name(row))
-                    .class(sidebar::navigation_row_style(false))
+                    .class(sidebar::sidebar_button_style(false))
                     .padding(0)
                     .width(Length::Fill)
                     .on_press_maybe(

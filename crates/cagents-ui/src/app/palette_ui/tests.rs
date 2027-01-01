@@ -76,7 +76,7 @@ fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
 }
 
 /// One result is highlighted, whichever of the pointer and the keys moved
-/// last: the pointer moves the row Enter takes and draws nothing of its own.
+/// last: the pointer moves the row Enter takes and draws no fill of its own.
 #[test]
 fn the_pointer_moves_the_row_enter_takes() {
     for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
