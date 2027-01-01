@@ -2519,7 +2519,13 @@ impl Cagents {
                 0.0
             }
             + 12.0;
-        controls + self.update_control_width() + 16.0
+        // The header pads its leading side only past the traffic lights.
+        let padding = if self.window_controls_reach(sidebar::WindowControlsEdge::Leading) > 0.0 {
+            16.0
+        } else {
+            8.0
+        };
+        controls + self.update_control_width() + padding
     }
 
     /// The width of the workflow tools while the header shows each of them.

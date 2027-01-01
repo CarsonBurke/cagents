@@ -260,7 +260,7 @@ Floating-point ranges include both ends. NaN and infinity are rejected.
 | `inspector_show_activity` | boolean | `true` | No longer used; kept for older versions sharing the file |
 | `default_column_fraction` | float | `0.5` | `0.25` through `1.0`. The share of the workspace every new pane takes beside others (Settings → Appearance → **New panes take**) |
 | `panes_side_by_side` | integer | `6` | `2` through `8`. The most panes **Fit panes to window** lays out across the workspace, and the narrowest **Cycle pane width** preset, one of this many. Fewer fit where a pane would be narrower than 480 logical pixels, so a 2560 px window with the sidebar open fits four |
-| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and between them and the window's other edges; the sidebar's side has none (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
+| `pane_gap` | integer | `8` | `0` through `32` logical pixels between panes that share the workspace, and between them and the window's bare edges. The title bar, the sidebar and the status bar keep their own space (Settings → Appearance → **Space between panes**). A pane alone fills the workspace, with no gap, rounded corners or outline |
 | `pane_corner_radius` | integer | `10` | `0` through `24` logical pixels. How round the corners of panes that share the workspace are |
 | `pane_outline_width` | integer | `1` | `0` through `4` logical pixels. The outline of panes that share the workspace; `0` draws none |
 | `pane_highlight_active` | boolean | `true` | Draws the active pane's outline brighter than the others' |
