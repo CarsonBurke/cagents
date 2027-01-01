@@ -966,6 +966,8 @@ fn an_unread_layout_is_not_replaced_until_a_copy_is_kept() {
         assert_eq!(saved("unread_window_view_v1").as_deref(), Some(UNREAD));
         assert_ne!(saved("window_view_v1").as_deref(), Some(UNREAD));
     }
+    drop(app.update(Message::WindowViewSaved(Ok(()))));
+    assert!(!app.notices.has(NoticeKey::WindowLayout), "it is saved now");
 }
 
 /// A window that opens although its store can't be opened says why its panes

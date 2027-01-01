@@ -28,6 +28,17 @@ fn a_preview_leaves_out_a_title_already_known() {
     );
 }
 
+/// The window keeps trying to update its alerts, and no longer says that it
+/// couldn't once it has.
+#[test]
+fn alerts_that_could_not_be_updated_are_no_longer_reported_once_they_are() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    drop(app.update(Message::NotificationUi(Action::Failed("refused".into()))));
+    assert!(app.notices.has(NoticeKey::DesktopAlerts));
+    drop(app.update(Message::NotificationUi(Action::Delivered)));
+    assert!(!app.notices.has(NoticeKey::DesktopAlerts));
+}
+
 #[test]
 fn a_terminal_mid_close_refusing_presence_raises_no_notice() {
     use crate::control::ControlError;

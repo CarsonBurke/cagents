@@ -212,7 +212,8 @@ fn a_kept_connection_the_daemon_closed_is_replaced_without_a_notice() {
 }
 
 /// A refusal is the daemon's answer, not a lost connection: it is reported
-/// once, the refused presence stays pending, and the connection is kept.
+/// once, the refused presence stays pending, and the connection is kept. Once
+/// it is taken, the report is withdrawn.
 #[test]
 fn a_refusal_on_the_kept_connection_is_reported_and_keeps_it() {
     const REFUSAL: &str = "fixture refuses this presence";
@@ -242,9 +243,13 @@ fn a_refusal_on_the_kept_connection_is_reported_and_keeps_it() {
     assert_eq!(fixture.connects.load(Ordering::SeqCst), 1);
     // Reported before the retry was sent, and only once.
     let actions = fixture.finish();
-    assert_eq!(actions.len(), 1, "{} actions", actions.len());
+    assert_eq!(actions.len(), 2, "{} actions", actions.len());
     assert!(
         matches!(&actions[0], Action::Failed(message) if message.contains(REFUSAL)),
         "the refusal was not reported as itself"
+    );
+    assert!(
+        matches!(&actions[1], Action::Delivered),
+        "the retry that was taken was not said"
     );
 }

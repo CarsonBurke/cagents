@@ -6444,6 +6444,38 @@ fn the_outage_banner_withdraws_lost_projects_filed_notices() {
     assert!(app.status.is_none(), "{:?}", app.status);
 }
 
+/// A project the device lists again, whether its read was lost or failed, is
+/// no longer reported as one that couldn't be read. Another's report stands.
+#[test]
+fn a_project_read_again_withdraws_that_it_could_not_be() {
+    let (mut app, ids) = device_projects(&["lost", "broken", "still broken"]);
+    let [lost, broken, still_broken] = ids[..] else {
+        unreachable!()
+    };
+    let failed = || ReadFailure::Failed("Project directory is unavailable".into());
+    let load = |app: &mut Cagents, project_id, result| {
+        app.repository_load.generations.insert(project_id, 1);
+        drop(app.update(Message::DeviceProjectLoaded {
+            project_id,
+            generation: 1,
+            result,
+        }));
+    };
+    load(&mut app, lost, Err(disconnected("reset")));
+    load(&mut app, broken, Err(failed()));
+    load(&mut app, still_broken, Err(failed()));
+    let filed = |app: &Cagents| {
+        [lost, broken, still_broken].map(|project| app.notices.has(NoticeKey::ProjectLost(project)))
+    };
+    assert_eq!(filed(&app), [true; 3]);
+
+    for project in [lost, broken] {
+        let result = answer(&app, project);
+        load(&mut app, project, result);
+    }
+    assert_eq!(filed(&app), [false, false, true]);
+}
+
 /// Another project answering means the device is back, so a lost one is
 /// read then; a project removed or closing while lost is no longer probed.
 #[test]

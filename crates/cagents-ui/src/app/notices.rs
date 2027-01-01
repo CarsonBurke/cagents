@@ -270,14 +270,23 @@ pub(super) enum NoticeKey {
     PrCheckout(CardId),
     /// Finding the chat to ask about something quoted from this card.
     AskedLines(CardId),
-    /// Reading this device project, which lost the connection. An outage the
-    /// window's banner names withdraws it.
+    /// Reading this device project, which failed. It being read withdraws it,
+    /// as does an outage the window's banner names where that is why.
     ProjectLost(ProjectId),
-    /// Following this project's Git state as it changes. Its folder being
-    /// gone withdraws it.
+    /// Following this project's Git state as it changes. Following it again
+    /// withdraws it, as does its folder being gone.
     GitWatch(ProjectId),
-    /// Reading this project's Git status. Its folder being gone withdraws it.
+    /// Reading this project's Git status. A whole read withdraws it, as does
+    /// its folder being gone.
     GitStatus(ProjectId),
+    /// Telling the daemon that this window saved its new terminals. It
+    /// hearing so withdraws it.
+    TerminalHandoff,
+    /// Updating this window's desktop alerts. An update that arrives
+    /// withdraws it.
+    DesktopAlerts,
+    /// Saving the window's layout. The next save withdraws it.
+    WindowLayout,
     /// Queuing the work of the worktree at this path for stewarding.
     StewardWorktree(PathBuf),
     /// Finding the session that a link names by this ID or start of one.
@@ -844,6 +853,7 @@ pub(super) fn terminal_handoff_pending_notice(error: String) -> TransientNotice 
         "This window couldn't yet confirm that it saved its new terminals. It will try again once saving works.",
     )
     .with_cause(error)
+    .with_key(NoticeKey::TerminalHandoff)
 }
 
 /// A card the window's saved state could not restore. The notice stands until

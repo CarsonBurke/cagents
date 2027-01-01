@@ -1044,6 +1044,56 @@ fn a_gone_projects_filed_git_notices_are_withdrawn() {
     assert!(app.status.is_none(), "{:?}", app.status);
 }
 
+/// What was said about a project that couldn't be followed or read goes once
+/// it can be, each by itself.
+#[test]
+fn git_notices_are_withdrawn_once_the_project_is_followed_and_read_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let (mut app, project) = catalog_app(&fixture(&directory.path().join("repo")));
+    app.apply_git_changes([(
+        project.id,
+        git_watch::Change {
+            error: Some("watch lost".into()),
+            ..Default::default()
+        },
+    )]);
+    app.report_status_notice();
+    drop(app.update(Message::GitUi(Action::Read {
+        project: project.id,
+        generation: 1,
+        result: Err("temporary Git error".into()),
+    })));
+    let filed = |app: &Cagents| {
+        [
+            NoticeKey::GitWatch(project.id),
+            NoticeKey::GitStatus(project.id),
+        ]
+        .map(|key| app.notices.has(key))
+    };
+    assert_eq!(filed(&app), [true; 2]);
+
+    app.apply_git_changes([(
+        project.id,
+        git_watch::Change {
+            coverage: Some(true),
+            ..Default::default()
+        },
+    )]);
+    app.resolve_card_notices();
+    assert_eq!(filed(&app), [false, true]);
+
+    // The read that the failed one asked for was dropped with its task.
+    let entry = app.refresh_ui.git.entries.get_mut(&project.id).unwrap();
+    entry.cancellation = None;
+    let action = finished_read(&mut app, project.id);
+    assert!(
+        matches!(&action, Action::Read { result: Ok(_), .. }),
+        "{action:?}"
+    );
+    drop(app.update(Message::GitUi(action)));
+    assert_eq!(filed(&app), [false; 2]);
+}
+
 /// A read that fails while the folder is there is tried again as ever, and
 /// so is one of a folder that cannot be looked at.
 #[test]

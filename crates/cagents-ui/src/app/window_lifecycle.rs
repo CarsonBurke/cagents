@@ -619,6 +619,32 @@ impl Cagents {
         }
     }
 
+    /// Withdraws what was said about reading or following a project once it
+    /// is read or followed again, or is open no more.
+    fn resolve_recovered_projects(&mut self) {
+        let recovered = self
+            .notices
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                let key = entry.notice.key.as_ref()?;
+                let stands = match key {
+                    NoticeKey::GitWatch(project) => self.refresh_ui.git.follow_fails(*project),
+                    NoticeKey::GitStatus(project) => self.refresh_ui.git.read_fails(*project),
+                    NoticeKey::ProjectLost(project) => self
+                        .sidebar_model
+                        .project(*project)
+                        .is_some_and(|row| row.unreachable.is_some()),
+                    _ => return None,
+                };
+                (!stands).then(|| key.clone())
+            })
+            .collect::<Vec<_>>();
+        for key in recovered {
+            self.notices.resolve(key);
+        }
+    }
+
     /// Withdraws reports about cards that are gone. A card leaves by many
     /// paths - a close, a deleted worktree or channel, a sign-in's terminal
     /// retiring, another client removing a shared pane - so this holds for
@@ -629,6 +655,7 @@ impl Cagents {
         self.prune_terminal_save_notices();
         self.resolve_worktree_close_notices();
         self.resolve_waits();
+        self.resolve_recovered_projects();
         if !self.slots_full() {
             self.notices.resolve(NoticeKey::SlotLimit);
         }

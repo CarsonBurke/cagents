@@ -1220,7 +1220,10 @@ impl Cagents {
                             self.device_ui.statuses.reconnected(project_id);
                         }
                         self.device_ui.probe.forget(project_id);
-                        Some(TransientNotice::warning(Raised::Background, reason.clone()))
+                        Some(
+                            TransientNotice::warning(Raised::Background, reason.clone())
+                                .with_key(NoticeKey::ProjectLost(project_id)),
+                        )
                     }
                 };
                 let unreachable_detail = match &failure {
