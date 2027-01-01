@@ -497,10 +497,12 @@ determine which models and permissions are available.
   one; **Escape** cancels.
   If your desktop takes **Alt+Tab** itself, use **Ctrl+Alt+PageDown** / **Ctrl+Alt+PageUp**, or
   bind another chord in **Settings → Keyboard**.
-- The mouse's back button goes to the channel, worktree or bot you were at
-  before, and further back each time you press it; its forward button comes back
-  again. In a file editor they go through your jumps first, and in a browser
-  page through the pages. To send them to a program in a terminal, hold Shift.
+- The mouse's back button goes to the channel, worktree, project or bot you were
+  at before, and further back each time you press it; its forward button comes
+  back again. They pass over what you have closed since, and do nothing while
+  the window shows workspace slots. In a file editor they go through your jumps
+  first, and in a browser page through the pages. To send them to a program in a
+  terminal, hold Shift.
 - Each worktree keeps its scroll position, focused pane and open files while you
   are elsewhere, and its terminals keep running. Each window remembers its own
   after a restart.

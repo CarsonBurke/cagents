@@ -4,89 +4,103 @@
 //! each was last used, so a tap there goes between two of them; this goes on
 //! to the one before.
 
-use super::*;
+use super::{bot_place::BotPlace, *};
+use crate::model::ChannelId;
 use repository_widget::Travel;
+use uuid::Uuid;
 
 /// How many places are kept each way.
 const LIMIT: usize = 64;
 
-/// What decides the place on screen, cheap enough to compare on each update.
-type Shown = (Option<crate::model::ChannelId>, Option<PathBuf>);
+/// Somewhere the window can be. A bot's own channel is that channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    Channel(ChannelId),
+    Bot(Uuid),
+    /// The strip of a worktree or folder, which a project's page is in too.
+    Checkout(PathBuf),
+}
 
 #[derive(Debug, Default)]
 pub(super) struct PlaceTrail {
-    shown: Option<Shown>,
     /// `None` at a place nothing leads back to, such as the list of bots.
-    here: Option<WorkspaceDestination>,
+    here: Option<Place>,
     /// The nearest last, in both.
-    back: Vec<WorkspaceDestination>,
-    forward: Vec<WorkspaceDestination>,
+    back: Vec<Place>,
+    forward: Vec<Place>,
 }
 
 impl PlaceTrail {
     /// Somewhere new, which ends the way forward as in a browser.
-    fn arrive(&mut self, place: Option<WorkspaceDestination>) {
-        if place == self.here {
-            return;
-        }
-        if let Some(left) = self.here {
+    fn arrive(&mut self, place: Option<Place>) {
+        if let Some(left) = std::mem::replace(&mut self.here, place) {
             self.back.push(left);
             if self.back.len() > LIMIT {
                 self.back.remove(0);
             }
             self.forward.clear();
         }
-        self.here = place;
     }
 
-    /// The places that way, nearest first.
-    fn ahead(&self, travel: Travel) -> impl Iterator<Item = WorkspaceDestination> + '_ {
+    /// The places that way, the nearest last.
+    fn ahead(&mut self, travel: Travel) -> &mut Vec<Place> {
         match travel {
-            Travel::Back => &self.back,
-            Travel::Forward => &self.forward,
+            Travel::Back => &mut self.back,
+            Travel::Forward => &mut self.forward,
         }
-        .iter()
-        .rev()
-        .copied()
     }
 
-    /// Went to `place`, past the `passed` nearer ones, which are gone.
-    fn step(&mut self, travel: Travel, passed: usize, place: WorkspaceDestination) {
-        let (from, to) = match travel {
-            Travel::Back => (&mut self.back, &mut self.forward),
-            Travel::Forward => (&mut self.forward, &mut self.back),
-        };
-        from.truncate(from.len().saturating_sub(passed + 1));
-        to.extend(self.here.replace(place));
+    /// Went that way to `place`, which was taken from [`Self::ahead`].
+    fn step(&mut self, travel: Travel, place: Option<Place>) {
+        let left = std::mem::replace(&mut self.here, place);
+        match travel {
+            Travel::Back => &mut self.forward,
+            Travel::Forward => &mut self.back,
+        }
+        .extend(left);
     }
 }
 
 impl Cagents {
-    fn shown_place_is(&self, shown: &Shown) -> bool {
-        shown.0 == self.durable.active_channel
-            && shown.1.as_deref() == self.active_workspace.as_deref()
+    fn place_on_screen(&self) -> Option<Place> {
+        if let Some(channel) = self.durable.active_channel {
+            return Some(Place::Channel(channel));
+        }
+        let strip = self.active_workspace.as_deref()?;
+        match BotPlace::at(strip) {
+            Some(BotPlace::Bot(bot)) => Some(Place::Bot(bot)),
+            Some(BotPlace::Shared) => None,
+            None => Some(Place::Checkout(strip.to_path_buf())),
+        }
+    }
+
+    /// Whether `place` is on screen, asked after every update.
+    fn is_at(&self, place: Option<&Place>) -> bool {
+        match (place, self.durable.active_channel) {
+            (Some(Place::Channel(channel)), shown) => shown == Some(*channel),
+            (_, Some(_)) => false,
+            (Some(Place::Checkout(strip)), None) => {
+                self.active_workspace.as_deref() == Some(strip.as_path())
+            }
+            (place, None) => self.place_on_screen().as_ref() == place,
+        }
     }
 
     /// Adds the place on screen to the trail, however it was gone to.
     pub(super) fn note_place(&mut self) {
-        let moved = !self
-            .place_trail
-            .shown
-            .as_ref()
-            .is_some_and(|shown| self.shown_place_is(shown));
-        // A place whose project is still loading has no name yet.
-        if !moved && self.place_trail.here.is_some() {
+        // The workspace's slots come from anywhere, and are no place.
+        if self.slots_shown() || self.is_at(self.place_trail.here.as_ref()) {
             return;
         }
-        let place = self.active_workspace_destination();
-        if moved {
-            self.place_trail.shown = Some((
-                self.durable.active_channel,
-                self.active_workspace.as_deref().map(Path::to_path_buf),
-            ));
-            self.place_trail.arrive(place);
-        } else {
+        let place = self.place_on_screen();
+        // A bot's first run can give it a channel while it is on screen.
+        if let (Some(Place::Bot(bot)), Some(Place::Channel(channel))) =
+            (&self.place_trail.here, &place)
+            && self.channel_bot(*channel) == Some(*bot)
+        {
             self.place_trail.here = place;
+        } else {
+            self.place_trail.arrive(place);
         }
     }
 
@@ -100,8 +114,8 @@ impl Cagents {
     }
 
     fn travel_places(&mut self, travel: Travel) -> Task<Message> {
-        // The workspace's slots come from anywhere, and stay as they are. A
-        // held switcher is a choice of place being made.
+        // The slots stay as they are. A held switcher is a choice of place
+        // being made.
         if self.workspace_inputs_blocked()
             || self.slots_shown()
             || self.chrome_ui.workspace_preview.is_some()
@@ -109,67 +123,102 @@ impl Cagents {
             return Task::none();
         }
         self.note_place();
-        let rows = self.workspace_actions();
-        let found = self
-            .place_trail
-            .ahead(travel)
-            .enumerate()
-            .find_map(|(passed, place)| {
-                let (place, action) = self.place_action(&rows, place)?;
-                (Some(place) != self.place_trail.here).then_some((passed, place, action))
-            });
-        let Some((passed, place, action)) = found else {
-            return Task::none();
+        // Owners of panes, which say what a strip holds.
+        self.refresh_worktree_owners(None);
+        let place = loop {
+            let Some(place) = self.place_trail.ahead(travel).pop() else {
+                return Task::none();
+            };
+            if let Some(place) = self.place_still_there(place)
+                && !self.is_at(Some(&place))
+            {
+                break place;
+            }
         };
         if self.focused_repository_is_saving() {
+            self.place_trail.ahead(travel).push(place);
             self.report_command_awaits_save();
             return Task::none();
         }
-        let task = self.dispatch(Message::Sidebar(action));
-        if self.active_workspace_destination() == Some(place) {
-            self.place_trail.step(travel, passed, place);
-            self.place_trail.shown = Some((
-                self.durable.active_channel,
-                self.active_workspace.as_deref().map(Path::to_path_buf),
-            ));
+        // Going there is no arrival of its own.
+        let mut trail = std::mem::take(&mut self.place_trail);
+        let task = self.go_to_place(place);
+        // Somewhere that refuses them, and says so, isn't tried again.
+        if !self.is_at(trail.here.as_ref()) {
+            trail.step(travel, self.place_on_screen());
         }
+        self.place_trail = trail;
         task
     }
 
-    /// What goes to `place`, and where that is now, or `None` once it is
-    /// gone or being deleted.
-    fn place_action(
-        &self,
-        rows: &HashMap<WorkspaceDestination, SidebarAction>,
-        place: WorkspaceDestination,
-    ) -> Option<(WorkspaceDestination, SidebarAction)> {
-        // The switcher leaves out a bot neither kept in the sidebar nor
-        // known to have been visited, and one may have gained a channel.
-        let channel = match place {
-            WorkspaceDestination::Bot(id) => match self.bot_channel(id) {
-                Some(channel) => channel,
-                None => {
-                    return self
-                        .sidebar_model
-                        .bots
+    /// Where `place` is now, or `None` once it is gone or nothing is open in
+    /// it. The buttons only go back to things: they never start one.
+    fn place_still_there(&self, place: Place) -> Option<Place> {
+        let place = match place {
+            Place::Bot(bot) => self.bot_channel(bot).map_or(place, Place::Channel),
+            _ => place,
+        };
+        let there = match &place {
+            Place::Channel(channel) => {
+                !self.channel_ui.is_deleting(*channel) && self.channel_directory(*channel).is_some()
+            }
+            Place::Bot(bot) => self.sidebar_model.bots.iter().any(|row| row.id == *bot),
+            Place::Checkout(strip) => {
+                self.checkout_project(strip).is_some()
+                    && (self.strip_holds_own_panes(strip)
+                        || self.page_to_return_to(strip).is_some())
+            }
+        };
+        there.then_some(place)
+    }
+
+    /// Whether the strip at `root` holds an open pane that isn't in every
+    /// strip.
+    fn strip_holds_own_panes(&self, root: &Path) -> bool {
+        self.legacy_strip_holds_panes(root)
+            || self.durable.cards.iter().any(|card| {
+                card.existence.is_open()
+                    && self
+                        .worktree_owners
+                        .get(&card.id)
+                        .is_some_and(|owner| owner == root)
+                    && !self
+                        .durable
+                        .channels
                         .iter()
-                        .any(|bot| bot.id == id)
-                        .then_some((place, SidebarAction::OpenBot(id)));
+                        .any(|channel| channel.cards.contains(&card.id))
+            })
+    }
+
+    /// The project whose page was what the strip at `root` last showed.
+    fn page_to_return_to(&self, root: &Path) -> Option<ProjectId> {
+        let (project, _) = self.checkout_project(root)?;
+        (self.leads_to_project_page(project.id)
+            && worktree_ui::project_main_checkout(project) == root
+            && !self.legacy_strip_holds_panes(root))
+        .then_some(project.id)
+    }
+
+    fn go_to_place(&mut self, place: Place) -> Task<Message> {
+        match place {
+            Place::Channel(channel_id) => {
+                self.dispatch(Message::Sidebar(SidebarAction::OpenChannel { channel_id }))
+            }
+            Place::Bot(bot) if self.bot_place_holds_panes(bot) => {
+                let loaded = self.ensure_bot_loaded(bot);
+                Task::batch([self.show_bot_place(BotPlace::Bot(bot)), loaded])
+            }
+            // Only its page was there, which goes from bot to bot.
+            Place::Bot(bot) => self.open_automation(bot),
+            Place::Checkout(strip) => match self.page_to_return_to(&strip) {
+                Some(project) => self.open_project_page(project),
+                None => {
+                    self.capture_workspace_history();
+                    self.show_checkout_strip(&strip)
+                        .map_or_else(Task::none, |(_, shown)| shown)
                 }
             },
-            WorkspaceDestination::Channel(id) if self.channel_bot(id).is_some() => id,
-            _ => return Some((place, rows.get(&place)?.clone())),
-        };
-        self.durable
-            .channels
-            .iter()
-            .any(|row| row.id == channel)
-            .then_some((
-                WorkspaceDestination::Channel(channel),
-                SidebarAction::OpenChannel {
-                    channel_id: channel,
-                },
-            ))
+        }
     }
 }
 
@@ -242,23 +291,115 @@ mod tests {
     #[test]
     fn the_trail_keeps_its_latest_places_and_skips_none_it_left() {
         let bots: Vec<_> = (0..LIMIT as u128 + 10)
-            .map(|id| WorkspaceDestination::Bot(Uuid::from_u128(id)))
+            .map(|id| Place::Bot(Uuid::from_u128(id)))
             .collect();
         let mut trail = PlaceTrail::default();
         for bot in &bots {
-            trail.arrive(Some(*bot));
-            trail.arrive(Some(*bot));
+            trail.arrive(Some(bot.clone()));
         }
         assert_eq!(trail.back.len(), LIMIT);
-        assert_eq!(
-            trail.ahead(Travel::Back).next(),
-            bots.iter().rev().nth(1).copied()
-        );
+        assert_eq!(trail.back.last(), bots.iter().rev().nth(1));
         // From a place with no name, back leads to the one before it.
         trail.arrive(None);
-        assert_eq!(trail.ahead(Travel::Back).next(), bots.last().copied());
-        trail.step(Travel::Back, 0, *bots.last().unwrap());
-        assert_eq!(trail.here, bots.last().copied());
-        assert_eq!(trail.ahead(Travel::Forward).next(), None);
+        let last = trail.ahead(Travel::Back).pop();
+        assert_eq!(last.as_ref(), bots.last());
+        trail.step(Travel::Back, last);
+        assert_eq!(trail.here.as_ref(), bots.last());
+        assert!(trail.forward.is_empty());
+    }
+
+    /// Opens the page of the repository of the test app, whose main checkout
+    /// has nothing open but that, from its channel.
+    fn on_a_page() -> (Cagents, ChannelId, ProjectId) {
+        let (mut app, channel) = alt_tab_test_app();
+        let main_pane = app.durable.cards[0].id;
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|card| card.id != main_pane);
+        let project = app.sidebar_model.projects[0].id;
+        go(
+            &mut app,
+            SidebarAction::OpenChannel {
+                channel_id: channel,
+            },
+        );
+        go(&mut app, SidebarAction::OpenProjectPage(project));
+        assert_eq!(app.project_page.project(), Some(project));
+        (app, channel, project)
+    }
+
+    fn go(app: &mut Cagents, action: SidebarAction) {
+        drop(app.update(Message::Sidebar(action)));
+    }
+
+    #[test]
+    fn a_projects_page_is_gone_back_to_and_starts_no_channel() {
+        let (mut app, channel, project) = on_a_page();
+        let page = app.active_workspace_destination();
+        let channels = app.durable.channels.len();
+        go(
+            &mut app,
+            SidebarAction::OpenChannel {
+                channel_id: channel,
+            },
+        );
+        assert_eq!(press(&mut app, Travel::Back), page);
+        assert_eq!(app.project_page.project(), Some(project));
+        assert!(app.workspace.shown().next().is_some());
+        press(&mut app, Travel::Back);
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert_eq!(press(&mut app, Travel::Forward), page);
+        assert_eq!(app.durable.channels.len(), channels);
+    }
+
+    #[test]
+    fn a_closed_page_is_passed_over() {
+        use crate::workspace_widget::GlobalShortcut::CloseFocusedCard;
+        let (mut app, channel, _) = on_a_page();
+        let feature = app.sidebar_model.projects[0].worktrees[1].path.clone();
+        let channels = app.durable.channels.len();
+        let page = app.utility_card(&CardKind::Settings).unwrap();
+        drop(app.update(Message::RunCommand(CloseFocusedCard)));
+        drop(app.update(Message::CommitClose(page)));
+        assert_eq!(app.durable.active_channel, Some(channel));
+        for travel in [Travel::Back, Travel::Back, Travel::Forward] {
+            press(&mut app, travel);
+            assert_eq!(app.durable.active_channel, Some(channel));
+        }
+        // Nor does it stand between two places that are still there.
+        app.place_trail.back = vec![
+            Place::Checkout(feature.clone()),
+            Place::Checkout("/repo".into()),
+        ];
+        press(&mut app, Travel::Back);
+        assert_eq!(app.active_workspace.as_ref(), Some(&feature));
+        assert_eq!(app.durable.channels.len(), channels);
+    }
+
+    #[test]
+    fn settings_that_took_the_page_leave_nothing_to_go_back_to() {
+        let (mut app, channel, _) = on_a_page();
+        let channels = app.durable.channels.len();
+        go(
+            &mut app,
+            SidebarAction::OpenChannel {
+                channel_id: channel,
+            },
+        );
+        go(&mut app, SidebarAction::OpenSettings);
+        press(&mut app, Travel::Back);
+        assert_eq!(app.durable.active_channel, Some(channel));
+        assert_eq!(app.durable.channels.len(), channels);
+    }
+
+    #[test]
+    fn the_slots_leave_the_trail_as_it_was() {
+        let (mut app, places) = visited(&[1, 2]);
+        let back = app.place_trail.back.clone();
+        app.slots_ui.installed = true;
+        assert_eq!(press(&mut app, Travel::Back), places[2]);
+        Arc::make_mut(&mut app.durable).active_channel = Some(app.durable.channels[0].id);
+        app.note_place();
+        assert_eq!(app.place_trail.back, back);
     }
 }
