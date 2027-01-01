@@ -10159,10 +10159,24 @@ fn only_a_folder_that_does_not_claim_the_worktree_counts_as_occupying_it() {
     )
     .unwrap();
     assert!(super::claims_worktree(&repository, &checkout));
+    let refused = |registered| {
+        let error = "not confirmed".to_owned();
+        let refusal = super::checkout_refusal(&repository, Some(&checkout), error.clone());
+        assert_eq!(
+            refusal,
+            CheckoutRefusal::Failed {
+                error,
+                present: true,
+                registered,
+            }
+        );
+    };
+    refused(true);
 
     // Git forgot it, but the folder still names this repository.
     std::fs::remove_dir_all(&administrative).unwrap();
     assert!(super::claims_worktree(&repository, &checkout));
+    refused(false);
 
     let plain = root.join("notes");
     std::fs::create_dir_all(&plain).unwrap();
