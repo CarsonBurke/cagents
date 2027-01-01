@@ -938,7 +938,7 @@ impl Acp {
                     }
                     // A background command's own progress is not the agent
                     // at work; its end, or any other step, is.
-                    if live && !self.calls.only_background_live() {
+                    if live && (waited || new_parent_call || !self.calls.only_background_live()) {
                         self.at_work(&mut events);
                     }
                 }

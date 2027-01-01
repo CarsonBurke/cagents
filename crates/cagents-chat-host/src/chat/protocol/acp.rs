@@ -620,6 +620,9 @@ struct Turn {
     /// The agent refused a steer because it waits for an answer, with nothing
     /// here to answer, and has shown no work since.
     unshown_answer: Option<UnshownAnswer>,
+    /// The reader's steers taken for read and not yet answered. Words the
+    /// agent wrote before it refused one look like its answer to it.
+    read_steers: Vec<Steered>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -666,6 +669,8 @@ struct Queued {
     items: Vec<Item>,
     /// Its blocks' serialized size, which the queue's bound counts.
     bytes: usize,
+    /// The steer that last carried it, if the agent gave it back unread.
+    returned: Option<u64>,
 }
 
 impl QueuedPrompt for Queued {
@@ -715,7 +720,7 @@ fn add_message(prompt: &mut Vec<Value>, blocks: impl IntoIterator<Item = Value>)
 /// before then returns it to the queue, held for the reader: Antigravity
 /// 1.5.25 forgets a steer it had not read when stopped. Returned messages go
 /// ahead of what was queued for the next turn, since they were sent to go
-/// ahead of it.
+/// ahead of it, in the order they were sent.
 struct Steered {
     /// The `session/prompt` that carried it.
     request: u64,
@@ -2097,6 +2102,7 @@ impl Acp {
             run: RunSlot::default(),
             command: false,
             unshown_answer: None,
+            read_steers: Vec::new(),
         });
         step.events.extend(items.into_iter().map(Event::Item));
         TurnBoundary::Started.publish(&mut step.events);
@@ -2177,13 +2183,56 @@ impl Acp {
             self.courier.accept();
         }
         events.extend(
-            read.into_iter()
-                .flat_map(|steered| steered.message.items)
+            read.iter()
+                .flat_map(|steered| steered.message.items.iter().cloned())
                 .map(Event::Item),
         );
+        if let Some(turn) = &mut self.turn {
+            turn.read_steers
+                .extend(read.into_iter().filter(|steered| !steered.courier));
+        }
         if listed {
             events.push(self.queue_listing());
         }
+    }
+
+    /// The agent never took `request`, though the words it wrote meanwhile
+    /// passed for an answer to it: its messages leave the transcript and are
+    /// unread again.
+    fn unread_after_all(&mut self, request: u64, events: &mut Vec<Event>) {
+        let Some(turn) = &mut self.turn else {
+            return;
+        };
+        let (unread, read) = std::mem::take(&mut turn.read_steers)
+            .into_iter()
+            .partition::<Vec<_>, _>(|steered| steered.request == request);
+        turn.read_steers = read;
+        if unread.is_empty() {
+            return;
+        }
+        events.push(Event::ItemsRemoved {
+            ids: unread
+                .iter()
+                .flat_map(|steered| &steered.message.items)
+                .map(|item| item.id.clone())
+                .collect(),
+        });
+        self.steered.extend(unread);
+    }
+
+    /// Takes from the queue what the running turn gave back only because it
+    /// waited for an answer, to go in ahead of a message it takes now.
+    fn take_returned(&mut self) -> Vec<Queued> {
+        let Some(turn) = self
+            .turn
+            .as_ref()
+            .filter(|turn| turn.queue_blocked_at.is_none())
+        else {
+            return Vec::new();
+        };
+        let began = turn.first_request;
+        self.queue
+            .take_where(|message| message.returned.is_some_and(|request| request > began))
     }
 
     /// The model response under way ended. What was sent while it was
@@ -2196,9 +2245,9 @@ impl Acp {
         }
     }
 
-    /// Returns the reader's steered messages `which` selects to the front of
-    /// the queue, unread, to go as the next turn, and says whether there were
-    /// any. One they took back meanwhile is forgotten. The courier's goes back
+    /// Returns the reader's steered messages `which` selects to the queue,
+    /// unread, to go as the next turn behind those returned before them and
+    /// ahead of the rest, and says whether there were any. One they took back meanwhile is forgotten. The courier's goes back
     /// to the courier, answered with `courier`.
     fn unread_steered(
         &mut self,
@@ -2224,11 +2273,15 @@ impl Acp {
         if unread.is_empty() {
             return false;
         }
-        self.queue.prepend(unread.into_iter().map(|steered| {
+        for steered in unread {
+            let request = steered.request;
             let mut message = steered.message;
             message.input.preview.delivery = chat::QueueDelivery::NextTurn;
-            message
-        }));
+            message.returned = Some(request);
+            self.queue.insert_behind(message, |queued| {
+                queued.returned.is_some_and(|earlier| earlier <= request)
+            });
+        }
         self.queue_changed(step);
         true
     }
@@ -2416,6 +2469,7 @@ impl Acp {
             blocks,
             items,
             bytes,
+            returned: None,
         }
     }
 
@@ -2513,6 +2567,19 @@ impl Acp {
             );
         let waiting_answer =
             refused_steer && !blocks_queue && outcome.is_err_and(waiting_for_answer_refusal);
+        if waiting_answer {
+            self.unread_after_all(request, &mut step.events);
+        } else if let Some(turn) = &mut self.turn {
+            turn.read_steers
+                .retain(|steered| steered.request != request);
+        }
+        // With no message to give back, the refusal is all that says it
+        // never arrived.
+        let waiting_answer = waiting_answer
+            && self
+                .steered
+                .iter()
+                .any(|steered| steered.request == request);
         // The courier hears of a refusal of its own message, unless it says
         // what the reader must do.
         let courier = refused_steer

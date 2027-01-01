@@ -94,7 +94,11 @@ impl Acp {
                         let message =
                             self.waiting_message(text, attachments, prompt.blocks, prompt.items)?;
                         let mut step = Step::default();
-                        self.steer(vec![message], false, &mut step);
+                        // What the turn couldn't take earlier was written
+                        // first, so it goes first, in the same prompt.
+                        let mut messages = self.take_returned();
+                        messages.push(message);
+                        self.steer(messages, false, &mut step);
                         step
                     }
                 };
