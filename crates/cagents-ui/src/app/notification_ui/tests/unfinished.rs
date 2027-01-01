@@ -411,6 +411,47 @@ fn a_reopened_chat_that_waits_for_usage_is_not_shown_as_failed() {
     assert_eq!(state, Some(AttentionState::Failed));
 }
 
+/// "Until tomorrow" is true for a day at most, so a row that says when usage is
+/// back is said again at midnight, whether the daemon holds the chat or its own
+/// process met the limit.
+#[test]
+fn a_row_that_names_the_day_usage_returns_is_said_again_at_midnight() {
+    use crate::terminal_ipc::named::{LimitWaitState, LimitWaitView};
+    let midnight = || {
+        let midnight = jiff::Zoned::now().tomorrow().unwrap().start_of_day();
+        u64::try_from(midnight.unwrap().timestamp().as_millisecond()).unwrap()
+    };
+    let due_at_midnight = |window: &Window, before: u64| {
+        let due = window.app.channel_ui.schedules_change_at().unwrap();
+        // The chat's clock is read a moment after the window's.
+        assert!(
+            due + 5_000 > before && due <= midnight(),
+            "{due} isn't the midnight after {before}"
+        );
+    };
+    let in_days = |days: u64| crate::chat::now_ms().unwrap() + days * 86_400_000;
+
+    let mut window = Window::new();
+    let chat = window.session().id;
+    let before = midnight();
+    window.app.limit_waits_told(vec![LimitWaitView {
+        chat,
+        state: LimitWaitState::Waiting,
+        until_ms: Some(in_days(3)),
+        back: false,
+        own: false,
+        account: None,
+    }]);
+    due_at_midnight(&window, before);
+
+    window.app.limit_waits_told(Vec::new());
+    assert_eq!(window.app.channel_ui.schedules_change_at(), None);
+
+    let before = midnight();
+    crate::app::chat_ui::tests::tell_usage_limit(&mut window.app, window.card, in_days(3) / 1_000);
+    due_at_midnight(&window, before);
+}
+
 /// Looking at a failed chat leaves its mark, in the row and on its tab, and
 /// "Next failed" keeps going to it. Trying again ends both, and the filter
 /// keeps the row where it was; so does "Mark as done".

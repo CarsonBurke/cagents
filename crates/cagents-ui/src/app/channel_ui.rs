@@ -5050,7 +5050,7 @@ impl Cagents {
         self.sidebar_state.set_row_schedules(row_schedules);
         self.channel_ui.row_schedule_changes_at = changes_at
             .into_iter()
-            .chain(self.waiting_facts_change_at(now))
+            .chain(self.window_facts_change_at(now))
             .min();
         let owned_window_facts;
         let window_facts = match precomputed_window_facts {

@@ -64,6 +64,22 @@ pub fn waiting_fact(until_ms: Option<u64>, back: bool, now_ms: u64) -> Fact {
     out_fact(words, None)
 }
 
+/// When [`waiting_fact`] next says something else of a wait that ends at
+/// `until_ms`, as does [`limit_fact`] of a limit that resets then. `None` once
+/// that has passed.
+pub fn changes_at(until_ms: u64, now_ms: u64) -> Option<u64> {
+    if until_ms <= now_ms {
+        return None;
+    }
+    // Read to the second, as the words are, but over to the millisecond.
+    let end = i64::try_from(until_ms.div_ceil(1_000)).ok()?;
+    let end = jiff::Timestamp::from_second(end).ok()?;
+    let next = Calendar::at_unix_ms(now_ms)
+        .until_changes(end)
+        .and_then(|next| u64::try_from(next.as_millisecond()).ok());
+    Some(next.map_or(until_ms, |next| next.min(until_ms)))
+}
+
 fn out_fact(words: String, detail: Option<String>) -> Fact {
     Fact {
         kind: crate::sidebar::OUT_OF_USAGE.to_owned(),
@@ -109,5 +125,27 @@ mod tests {
             Some("Ran out of usage. Claude Code said it resets 6pm.")
         );
         assert_eq!(says(None, None, NOW).as_deref(), Some("Out of usage"));
+    }
+
+    /// A row that isn't said again at midnight puts the reset a day late.
+    #[test]
+    fn what_a_row_says_of_a_wait_holds_until_it_is_due_to_change() {
+        const NOW: u64 = 1_772_442_000_000;
+        const HOUR: u64 = 3_600_000;
+        let words = |until, now| waiting_fact(Some(until), false, now).words;
+        for hours in [1, 11, 13, 24, 40, 100, 24 * 9] {
+            let until = NOW + hours * HOUR + 1;
+            let mut now = NOW;
+            let mut said = vec![words(until, now)];
+            while let Some(next) = changes_at(until, now) {
+                assert!(now < next && next <= until, "{hours} hours");
+                // Not said again between, whatever the computer's zone.
+                assert_eq!(words(until, now), words(until, next - 1), "{hours} hours");
+                now = next;
+                said.push(words(until, now));
+            }
+            assert_eq!(now, until, "{hours} hours");
+            assert_eq!(said.last().unwrap(), "Usage is due back");
+        }
     }
 }

@@ -188,7 +188,7 @@ impl Cagents {
     /// When a row of [`Self::waiting_facts`] next says something else.
     pub(in crate::app) fn waiting_facts_change_at(&self, now: u64) -> Option<u64> {
         self.waiting_cards()
-            .filter_map(|(_, wait)| wait.until_ms.filter(|until| *until > now))
+            .filter_map(|(_, wait)| crate::usage_limit::changes_at(wait.until_ms?, now))
             .min()
     }
 
