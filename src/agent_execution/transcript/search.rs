@@ -654,11 +654,13 @@ fn is_from(item: &Item, from: &Sender, tools: bool) -> bool {
             Sender::Agent => false,
             Sender::Session(_) if *kind == DeliveryKind::Notice => false,
             // Several messages delivered as one come from nobody by
-            // themselves.
+            // themselves. A bold line of their own text names nobody: a
+            // session's name has its ID beside it.
             Sender::Session(session) if name.is_empty() && sender.is_empty() => {
                 let literal = markdown_literal(session);
                 batch_senders(body).any(|(name, id, elsewhere)| {
-                    name.eq_ignore_ascii_case(&literal) || names(id, elsewhere, session)
+                    (!id.is_empty() && name.eq_ignore_ascii_case(&literal))
+                        || names(id, elsewhere, session)
                 })
             }
             Sender::Session(session) => {
@@ -937,7 +939,7 @@ mod tests {
             "",
             "",
             "**agent 1a2b3c4d** (on desk)\n\nOne\n\n---\n\n\
-             **Fix \\(ui\\)\\: tabs** (5e6f7a8b) · Asks\n\nTwo\n\n---\n\n\
+             **Fix \\(ui\\)\\: tabs** (5e6f7a8b) · Asks\n\n**Two**\n\n---\n\n\
              **Reviewer** (9c0d1e2f on desk)\n\nThree",
         );
         for (session, sent) in [
@@ -948,6 +950,7 @@ mod tests {
             ("reviewer", true),
             ("fix (ui): tabs", true),
             ("Fix", false),
+            ("two", false),
             ("9999", false),
             // As a listing names one on another computer, and only one there.
             ("desk:1a2b", true),
