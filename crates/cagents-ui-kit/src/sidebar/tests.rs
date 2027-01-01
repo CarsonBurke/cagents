@@ -28047,3 +28047,64 @@ fn hovering_actions_row_relays_base_locally_without_invalidating_layout() {
     );
     assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
 }
+
+#[test]
+fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_terminal() {
+    use super::project_list::MARK_READ_LABEL;
+    let menu_for = |unread: usize| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = unread;
+        let id = channel.id;
+        let build = || {
+            channel_view(
+                &project(),
+                &channel,
+                Listing::Live,
+                channel.attention,
+                false,
+                false,
+                Some(1),
+                "",
+                ChannelOffers::default(),
+            )
+        };
+        (
+            id,
+            chosen_in_menu(build(), MARK_READ_LABEL),
+            chosen_in_menu(build(), "New chat"),
+            chosen_in_menu(build(), "New terminal"),
+        )
+    };
+
+    let (read_channel, read_mark, read_chat, read_terminal) = menu_for(0);
+    assert_eq!(
+        read_mark, None,
+        "Mark as read must be hidden when channel has no unread items"
+    );
+    assert_eq!(
+        read_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(read_channel))
+    );
+    assert_eq!(
+        read_terminal.expect("New terminal in channel menu").last(),
+        Some(&SidebarAction::NewChannelTerminal(read_channel))
+    );
+
+    let (unread_channel, unread_mark, unread_chat, unread_terminal) = menu_for(2);
+    assert_eq!(
+        unread_mark
+            .expect("Mark as read when channel is unread")
+            .last(),
+        Some(&SidebarAction::MarkChannelRead(unread_channel))
+    );
+    assert_eq!(
+        unread_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(unread_channel))
+    );
+    assert_eq!(
+        unread_terminal
+            .expect("New terminal in channel menu")
+            .last(),
+        Some(&SidebarAction::NewChannelTerminal(unread_channel))
+    );
+}

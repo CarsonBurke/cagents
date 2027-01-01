@@ -543,6 +543,7 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
     matches!(
         message,
         Message::NewTerminal
+            | Message::TerminalFind(terminal_ui::Action::NewTerminal(_))
             | Message::NewEditor
             | Message::InspectorToolbar(
                 inspector_toolbar::Action::NewTerminal(_)
@@ -596,6 +597,8 @@ pub(super) fn workspace_navigation_blocked_during_save(message: &Message) -> boo
                         ..
                     }
                     | SidebarAction::NewChannel { .. }
+                    | SidebarAction::NewChannelChat(_)
+                    | SidebarAction::NewChannelTerminal(_)
                     | SidebarAction::OpenChannel { .. }
                     | SidebarAction::OpenCard { .. }
                     | SidebarAction::OpenInNewSlot(_)

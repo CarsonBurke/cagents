@@ -5000,6 +5000,8 @@ pub enum SidebarAction {
     /// Folds the pane to its rail or unfolds it, as dragging its edge does.
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
+    NewChannelChat(ChannelId),
+    NewChannelTerminal(ChannelId),
     MarkChannelRead(ChannelId),
     /// Puts back the tabs of the channel's chats that go on without one.
     ReopenTabs(ChannelId),
