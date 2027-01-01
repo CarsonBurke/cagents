@@ -317,6 +317,37 @@ fn an_agents_page_stays_behind_what_its_window_shows_in_its_place() {
     assert_eq!(moves(&one), None, "it is on screen in the other now");
 }
 
+/// Another window may open it before the one that has it says more.
+#[test]
+fn an_agents_page_that_opens_behind_something_stays_there() {
+    let url = format!("{}counted", counted());
+    let page = BrowserId::new();
+    let one = Host::start("shared-host-opens-covered");
+    one.open_agents_behind(url.clone(), agent(), page, false, true);
+    let two = one.beside();
+    two.open_agents(url, agent(), page, true);
+    assert!(is_elsewhere(&two));
+    let moved = two.within(A_WHILE, |event| {
+        matches!(event, Event::Elsewhere { .. }).then_some(())
+    });
+    assert_eq!(moved, None, "the person has it on screen in the other");
+}
+
+/// The first page of the person's brings the offer to import their logins, and
+/// not an agent's page or the window that started the host.
+#[test]
+fn the_window_with_the_persons_first_page_offers_their_logins() {
+    let base = pages();
+    let offers = |event: &Event| matches!(event, Event::OfferImport { .. }).then_some(());
+    let one = Host::start("shared-host-offer");
+    one.open(format!("{base}agents"), Some(agent()));
+    one.until(|event| titled(event, "/agents"));
+    let two = one.beside();
+    two.open(format!("{base}persons"), None);
+    two.until(offers);
+    assert_eq!(one.within(A_WHILE, offers), None);
+}
+
 #[test]
 fn an_agents_page_stays_when_its_window_lets_go() {
     let (one, two, url) = agents_page("shared-host-hand-over", [true, true]);

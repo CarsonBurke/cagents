@@ -165,6 +165,24 @@ fn many(site: &str, name: &str, same_site: SameSite, expires: Option<i64>) -> Co
 }
 
 impl Host {
+    /// Opens the person's page at `url`.
+    fn open(&self, url: String) {
+        self.send(&Request::Open {
+            pane: PaneId(1),
+            url,
+            size: Size::new(800, 600),
+            scale: 1.0,
+            hidden: false,
+            covered: false,
+            focused: true,
+            profile: None,
+            browser: None,
+            driven: false,
+            software: true,
+            scroll: None,
+        });
+    }
+
     fn import(&self, job: u64, cookies: &[Cookie]) {
         let fd = cookies::attachment(cookies).unwrap();
         self.channel
@@ -232,19 +250,7 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
         + 365 * 24 * 3600;
 
     let host = Host::start(&profile);
-    // Hosts without a desktop keyring also emit a one-time CookiesWithoutKeyring
-    // notice on the profile's first launch; either way OfferImport is sent once.
-    let startup: Vec<_> = host
-        .until_pong()
-        .into_iter()
-        .filter(|event| !matches!(event, Event::CookiesWithoutKeyring))
-        .collect();
-    assert_eq!(
-        startup,
-        [Event::OfferImport {
-            reason: ImportOffer::New
-        }]
-    );
+    assert_eq!(host.until_pong(), [], "no page is open to offer it over");
     let imported = [
         cookie("strict", SECRET, SameSite::Strict, Some(in_a_year)),
         cookie("lax", "lax-value", SameSite::Lax, Some(in_a_year)),
@@ -315,6 +321,13 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
             cancelled: false,
         }
     );
+    host.open("about:blank".into());
+    let offered = loop {
+        if let Event::OfferImport { reason } = host.next(Duration::from_secs(30)) {
+            break reason;
+        }
+    };
+    assert_eq!(offered, ImportOffer::New);
     host.send(&Request::ImportOffered);
     let first = host.stop();
 
@@ -323,23 +336,17 @@ fn a_lax_or_strict_login_survives_a_restart_and_the_offer_is_made_once() {
     let port = listener.local_addr().unwrap().port();
     let headers = serve(listener);
     let host = Host::start(&profile);
-    assert_eq!(host.until_pong(), []);
-    host.send(&Request::Open {
-        pane: PaneId(1),
-        url: format!("http://127.0.0.1:{port}/account"),
-        size: Size::new(800, 600),
-        scale: 1.0,
-        hidden: false,
-        focused: true,
-        profile: None,
-        browser: None,
-        driven: false,
-        software: true,
-        scroll: None,
-    });
+    host.open(format!("http://127.0.0.1:{port}/account"));
     let sent = headers
         .recv_timeout(Duration::from_secs(30))
         .unwrap_or_else(|_| panic!("the page wasn't requested: {}", host.stderr()));
+    let again = host.until_pong();
+    assert!(
+        !again
+            .iter()
+            .any(|event| matches!(event, Event::OfferImport { .. })),
+        "{again:?}"
+    );
     let mut sent: Vec<_> = sent.split("; ").collect();
     sent.sort_unstable();
     assert_eq!(

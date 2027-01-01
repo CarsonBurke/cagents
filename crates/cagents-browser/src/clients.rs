@@ -307,6 +307,7 @@ mod tests {
             size: Size::new(1, 1),
             scale: 1.0,
             hidden: false,
+            covered: false,
             focused: false,
             profile: None,
             browser: None,

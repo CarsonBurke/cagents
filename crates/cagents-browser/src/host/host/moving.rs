@@ -18,7 +18,7 @@ use cef::{CefString, ImplBrowser, ImplBrowserHost, ImplFrame};
 use super::{
     Host, Input, Pane, browser, browser_host, cancel_drag, cancel_touches, dismiss_dialog,
     drag_files, finish_read, forget_menu, links, open, refit_popup, release_targets, send,
-    set_driven, set_hidden, stop_dropping, stop_finding, with_host,
+    set_covered, set_driven, set_hidden, stop_dropping, stop_finding, with_host,
 };
 
 /// A window's pane for an agent's page that another window has.
@@ -255,11 +255,7 @@ fn open_anew(pane: PaneId) {
         apart.software,
         None,
     );
-    with_host(|host| {
-        if let Some(state) = host.panes.get_mut(&pane) {
-            state.covered = apart.covered;
-        }
-    });
+    set_covered(pane, apart.covered);
 }
 
 /// The agent's page `id` is at `url` now.

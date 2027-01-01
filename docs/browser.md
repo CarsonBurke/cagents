@@ -211,8 +211,9 @@ Chromium's subprocesses.
   a sealed memfd attached to the request. The host sets them a chunk at a
   time, writes them to disk, and reports how many Chromium accepted and
   skipped. The profile's state records when the person was offered the
-  import: the host asks the UI to offer it once for a new profile, and
-  again each time a launch can't use the pinned keyring.
+  import: the host asks the window where the person's first page opens to offer
+  it once for a new profile, and again each time a launch can't use the pinned
+  keyring.
 - When the host exits, every open CEF pane shows that the browser stopped,
   and why when the host can tell: it couldn't start, its CEF runtime is
   missing, or it speaks another version's protocol. The next pane to open

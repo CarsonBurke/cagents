@@ -740,7 +740,11 @@ fn running_agent_page() -> (Cagents, CardId, BrowserId) {
 
 /// Runs `card`'s page in `profile`, or the person's.
 #[cfg(target_os = "linux")]
-fn run_page(app: &mut Cagents, card: CardId, profile: Option<crate::browser::Profile>) {
+pub(in crate::app) fn run_page(
+    app: &mut Cagents,
+    card: CardId,
+    profile: Option<crate::browser::Profile>,
+) {
     let page = Url::parse("https://example.test/").unwrap();
     app.cards.insert(
         card,

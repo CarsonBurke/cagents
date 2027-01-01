@@ -394,6 +394,11 @@ pub enum Request {
         size: Size,
         scale: f32,
         hidden: bool,
+        /// As in [`Request::SetHidden`]. An agent's page that several windows have
+        /// open stays in this one for it. A host that doesn't know this field
+        /// learns it from that request, which another window's may come before.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        covered: bool,
         focused: bool,
         /// The agent profile the browser runs in, or `None` for the
         /// person's. See [`crate::agent`].
@@ -1358,16 +1363,17 @@ pub enum Event {
         job: u64,
         outcome: ImportOutcome,
     },
-    /// Sent once after [`Event::Ready`] by a pane host whose profile should
-    /// offer the person an import of their sign-ins from another browser,
-    /// until the UI says it did with [`Request::ImportOffered`].
+    /// Sent once by a pane host whose profile should offer the person an import
+    /// of their sign-ins from another browser, to the window where the first
+    /// page of theirs opens, until it says it did with
+    /// [`Request::ImportOffered`].
     OfferImport {
         reason: ImportOffer,
     },
-    /// Sent once after [`Event::Ready`] by a pane host whose profile stores
-    /// cookies without the system keyring (`basic`) and has not yet told the
-    /// person. Never sent by the snapshot host or for agents' in-memory
-    /// profiles.
+    /// Sent once by a pane host whose profile stores cookies without the system
+    /// keyring (`basic`) and has not yet told the person, to the window
+    /// [`Event::OfferImport`] goes to. Never sent by the snapshot host or for
+    /// agents' in-memory profiles.
     CookiesWithoutKeyring,
     /// Download `id` of the person's pane, by Chromium's numbering, which no
     /// other download of the host's life shares.
@@ -1794,7 +1800,8 @@ mod tests {
             url: "https://example.test/".into(),
             size: Size::new(1280, 720),
             scale: 1.5,
-            hidden: false,
+            hidden: true,
+            covered: true,
             focused: true,
             browser: None,
             profile: Some(
@@ -1808,6 +1815,13 @@ mod tests {
         assert!(text.starts_with(r#"{"type":"open""#), "{text}");
         assert!(text.contains(r#""software":true"#), "{text}");
         assert_eq!(serde_json::from_str::<Request>(&text).unwrap(), request);
+        // A window that started before it was said doesn't say it.
+        let before = text.replace(r#""covered":true,"#, "");
+        assert_ne!(before, text);
+        assert!(matches!(
+            serde_json::from_str::<Request>(&before).unwrap(),
+            Request::Open { covered: false, .. }
+        ));
 
         // A buffer in shared memory says so, where a DMA-BUF names its
         // layout and planes.
@@ -2472,6 +2486,7 @@ mod tests {
             size: Size::new(10, 10),
             scale: 1.0,
             hidden: false,
+            covered: false,
             focused: false,
             profile: None,
             browser: None,

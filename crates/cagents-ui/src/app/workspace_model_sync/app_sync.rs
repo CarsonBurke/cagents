@@ -1200,6 +1200,8 @@ impl Cagents {
                 let chats = self.resume_workspace_chat_transitions();
                 self.sweep_empty_channels();
                 self.retire_settled_empty_channels();
+                #[cfg(target_os = "linux")]
+                self.send_held_pages();
                 // Publish any view changes unlocked by the resumed writes now
                 // that reopening has finished and writes are admitted.
                 self.publish_view_changes();

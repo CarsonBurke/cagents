@@ -81,9 +81,9 @@ pub fn set_profile(
     });
 }
 
-/// Asks `client`'s window to offer the import and/or show the one-time
-/// no-keyring notice, if the profile wants either and no other window was
-/// asked.
+/// Asks `client`'s window, where a page of the person's opens, to offer the
+/// import and/or show the one-time no-keyring notice, if the profile wants
+/// either and no other window was asked.
 pub fn offer(client: ClientId) {
     let Some(profile) = PROFILE.get() else { return };
     let mut offer = profile.offer();
@@ -113,7 +113,8 @@ pub fn left(client: ClientId) {
         }
         dropped
     };
-    if dropped && let Some(next) = links::first() {
+    // With no page of the person's open, the next to open brings it.
+    if dropped && let Some(next) = crate::host::persons_window() {
         self::offer(next);
     }
 }

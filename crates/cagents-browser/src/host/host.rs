@@ -754,6 +754,28 @@ pub fn browser(pane: PaneId) -> Option<Browser> {
     with_host(|host| host.panes.get(&pane)?.browser.clone())
 }
 
+/// Notes whether `pane`'s window has it on screen behind something of its own.
+fn set_covered(pane: PaneId, covered: bool) {
+    with_host(|host| {
+        if let Some(state) = host.panes.get_mut(&pane) {
+            state.covered = covered;
+        }
+    });
+}
+
+/// The window that has the oldest of the person's pages, if one has any.
+pub fn persons_window() -> Option<ClientId> {
+    let mut pages: Vec<_> = with_host(|host| {
+        let persons = host
+            .panes
+            .iter()
+            .filter(|(_, state)| state.profile.is_none() && !state.closing && !state.retiring);
+        persons.map(|(pane, _)| *pane).collect()
+    });
+    pages.sort_unstable();
+    pages.into_iter().find_map(links::client_of)
+}
+
 /// Whether `pane` has been retired from its UI card while its downloads finish.
 pub fn is_retiring(pane: PaneId) -> bool {
     with_host(|host| host.panes.get(&pane).is_some_and(|state| state.retiring))
@@ -990,7 +1012,6 @@ fn handle(client: ClientId, request: Request) {
                 end_if_idle();
                 return;
             }
-            crate::import::offer(client);
             if relays {
                 crate::devtools::joined(client);
             }
@@ -1007,6 +1028,7 @@ fn handle(client: ClientId, request: Request) {
             size,
             scale,
             hidden,
+            covered,
             focused,
             profile,
             browser,
@@ -1014,8 +1036,11 @@ fn handle(client: ClientId, request: Request) {
             software,
             scroll,
         } => {
-            if let Some(profile) = &profile {
-                links::hold(client, profile);
+            match &profile {
+                Some(profile) => links::hold(client, profile),
+                // The person's: the window where their first page opens makes
+                // the offer.
+                None => crate::import::offer(client),
             }
             let software = software || with_host(|host| host.frames_apart.contains(&client));
             let (profile, url) = match (profile, browser) {
@@ -1027,7 +1052,7 @@ fn handle(client: ClientId, request: Request) {
                         size,
                         scale,
                         shown: !hidden,
-                        covered: false,
+                        covered,
                         focused,
                         driven,
                         software,
@@ -1043,6 +1068,7 @@ fn handle(client: ClientId, request: Request) {
                 pane, url, size, scale, !hidden, focused, profile, browser, driven, software,
                 scroll,
             );
+            set_covered(pane, covered);
         }
         Request::Navigate { pane, url, fresh } => {
             let frame = browser(pane).and_then(|browser| browser.main_frame());
@@ -6761,6 +6787,7 @@ mod tests {
                 size,
                 scale: 1.0,
                 hidden: false,
+                covered: false,
                 focused: false,
                 profile: None,
                 browser: None,

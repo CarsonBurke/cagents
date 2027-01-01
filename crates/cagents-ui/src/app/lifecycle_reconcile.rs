@@ -1256,6 +1256,12 @@ impl Cagents {
                 if let Some(CardRuntime::Browser(browser)) = self.cards.get_mut(&id) {
                     browser.address.report_location(&url);
                 }
+                if self
+                    .browser_session(id)
+                    .is_some_and(|session| session.current_url != url)
+                {
+                    self.note_held_page(id);
+                }
                 if let Some(session) = self.browser_session_mut(id)
                     && session.current_url != url
                 {
@@ -1283,6 +1289,11 @@ impl Cagents {
                 self.browser_history_moved(id, &entries, current);
                 // The engine reports its history again with each address
                 // and load; only a change is saved.
+                if self.browser_session(id).is_some_and(|session| {
+                    session.history != entries || session.history_index != current
+                }) {
+                    self.note_held_page(id);
+                }
                 if let Some(session) = self.browser_session_mut(id)
                     && (session.history != entries || session.history_index != current)
                 {
