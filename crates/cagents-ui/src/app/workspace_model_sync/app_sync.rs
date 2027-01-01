@@ -3909,6 +3909,7 @@ impl Cagents {
                 .map_err(|error| CheckoutRefusal::Failed {
                     error,
                     present: false,
+                    registered: false,
                 })
                 .and_then(|repository| {
                     crate::workspace_model::canonical_channel_checkout(&repository, &checkout)
@@ -3961,6 +3962,7 @@ impl Cagents {
                         CheckoutRefusal::Failed {
                             error: "the workspace service's request queue is closed".into(),
                             present: false,
+                            registered: false,
                         },
                     );
                 }

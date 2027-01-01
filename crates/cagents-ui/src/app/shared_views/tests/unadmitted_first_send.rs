@@ -291,6 +291,7 @@ fn a_refused_saved_checkout_returns_the_first_message_to_the_composer() {
                 refusal: CheckoutRefusal::Failed {
                     error: "The saved checkout belongs to another repository".into(),
                     present: false,
+                    registered: false,
                 },
             }),
     );

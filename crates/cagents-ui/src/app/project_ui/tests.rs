@@ -1790,6 +1790,7 @@ fn sharing_that_works_again_hands_the_keyboard_to_the_pane() {
         CheckoutRefusal::Failed {
             error: "the daemon didn't answer".into(),
             present: true,
+            registered: true,
         },
     );
     let mut window = super::super::tests::Keyboard::new(&mut app);

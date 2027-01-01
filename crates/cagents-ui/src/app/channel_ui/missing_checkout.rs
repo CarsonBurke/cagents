@@ -61,6 +61,9 @@ pub(in crate::app) struct Missing {
     pub(in crate::app) retry_failed: bool,
     /// Whether a Retry sharing is in progress, or was chosen a moment ago.
     pub(in crate::app) retrying: bool,
+    /// Whether the window is asking again by itself, as after a reload, which
+    /// answers before a retry could.
+    pub(in crate::app) checking: bool,
     /// Why the checkout couldn't be confirmed, in technical terms, when no
     /// plainer explanation covers it.
     pub(in crate::app) detail: Option<String>,
@@ -214,14 +217,22 @@ impl Cagents {
             return None;
         }
         let listed = listed_worktree(project, &self.known_worktree_roots, path).is_some();
-        let present = matches!(refusal, Some(CheckoutRefusal::Failed { present: true, .. }));
+        let (present, registered) = match refusal {
+            Some(CheckoutRefusal::Failed {
+                present,
+                registered,
+                ..
+            }) => (*present, *registered),
+            _ => (false, false),
+        };
         let absence = if refusal == Some(&CheckoutRefusal::Occupied) {
             Absence::Occupied
         } else if listed && refused {
             Absence::Unverified
         } else if present {
-            // Only a listing can say that Git forgot the folder.
-            if unread {
+            // Only a listing can say that Git forgot the folder, and one that
+            // is behind what Git records can't.
+            if unread || registered {
                 Absence::Unverified
             } else {
                 Absence::Forgotten
@@ -251,8 +262,13 @@ impl Cagents {
                     self.shared_views.awaiting_saved_checkouts.get(&scope),
                     Some(SavedCheckoutWait::Publication { retry: true, .. })
                 ),
+            checking: matches!(
+                self.shared_views.awaiting_saved_checkouts.get(&scope),
+                Some(SavedCheckoutWait::Publication { retry: false, .. })
+            ),
             detail: match refusal {
-                Some(CheckoutRefusal::Failed { error, .. }) => Some(error.clone()),
+                // It quotes paths as a log does.
+                Some(CheckoutRefusal::Failed { error, .. }) => Some(error.replace('`', "")),
                 _ => None,
             },
         })
@@ -427,24 +443,18 @@ impl Cagents {
             ));
         }
         if refused {
-            // Any publication under way, the person's or a reload's, answers
-            // for this channel before another retry could.
-            let publishing = matches!(
-                self.shared_views
-                    .awaiting_saved_checkouts
-                    .get(&crate::workspace_model::views::Scope::Channel(id)),
-                Some(SavedCheckoutWait::Publication { .. })
-            );
             actions.push(explained(
                 widget::button::text(if missing.retrying {
                     "Retrying…"
+                } else if missing.checking {
+                    "Checking…"
                 } else {
                     "Retry sharing"
                 })
                 .id(widget::Id::new(RETRY_SHARING_ID))
                 .class(notice_surface_button())
                 .on_press_maybe(
-                    (acts && !missing.retrying && !publishing)
+                    (acts && !missing.retrying && !missing.checking)
                         .then_some(Message::MissingCheckout(Action::RetrySharing(id))),
                 )
                 .into(),
@@ -528,6 +538,7 @@ mod tests {
             refused,
             retry_failed: false,
             retrying: false,
+            checking: false,
             detail: None,
         }
     }

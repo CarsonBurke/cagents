@@ -3443,6 +3443,7 @@ mod tests {
             crate::app::shared_views::CheckoutRefusal::Failed {
                 error: "not confirmed".into(),
                 present: true,
+                registered: true,
             },
         );
         fixture.app.workspace = Cagents::rebuild_workspace(&fixture.app.durable);

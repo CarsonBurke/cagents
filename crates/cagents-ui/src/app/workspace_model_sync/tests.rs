@@ -10262,15 +10262,42 @@ fn a_refused_checkout_says_what_is_there_and_why_a_retry_cannot_start() {
     assert!(!held.recreatable());
     // The project lists nothing yet, which can't say Git forgot a folder that
     // still claims to be the worktree.
-    app.shared_views.refused_saved_checkouts.insert(
-        crate::workspace_model::views::Scope::Channel(id),
-        CheckoutRefusal::Failed {
-            error: "not confirmed".into(),
-            present: true,
-        },
-    );
+    let refuse = |app: &mut Cagents, registered| {
+        app.shared_views.refused_saved_checkouts.insert(
+            crate::workspace_model::views::Scope::Channel(id),
+            CheckoutRefusal::Failed {
+                error: "the checkout `/saved` isn't one of `/repo`'s".into(),
+                present: true,
+                registered,
+            },
+        );
+    };
+    refuse(&mut app, false);
     let held = app.missing_checkout(id).expect("still held");
     assert_eq!(held.absence, Absence::Unverified);
+    assert_eq!(
+        held.detail.as_deref(),
+        Some("the checkout /saved isn't one of /repo's")
+    );
+    // Once it lists other worktrees but not this one, what Git records says
+    // whether it forgot the folder or the listing is out of date.
+    let unlisted = app.sidebar_model.projects[0].worktrees.clone();
+    app.sidebar_model.projects[0].worktrees = vec![crate::sidebar::SidebarWorktree::from_durable(
+        crate::model::WorktreeId::new(),
+        "/repo".into(),
+        Some("main".into()),
+    )]
+    .into();
+    let held = app.missing_checkout(id).expect("still held");
+    assert_eq!(held.absence, Absence::Forgotten);
+    refuse(&mut app, true);
+    let held = app.missing_checkout(id).expect("still held");
+    assert_eq!(
+        held.absence,
+        Absence::Unverified,
+        "the listing is behind Git"
+    );
+    app.sidebar_model.projects[0].worktrees = unlisted;
 
     let registry = std::mem::replace(&mut app.workspace_model.identity, NO_REGISTRY);
     drop(app.update(Message::MissingCheckout(Action::RetrySharing(id))));
@@ -10354,6 +10381,7 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
             refusal: CheckoutRefusal::Failed {
                 error: "The saved checkout is still unavailable".into(),
                 present: false,
+                registered: false,
             },
         }),
     );
@@ -10371,6 +10399,17 @@ fn a_daemon_checkout_refusal_releases_startup_without_seeding_the_channel() {
         Some("The saved checkout is still unavailable")
     );
     assert!(held.notice().starts_with("Still blocked: "));
+
+    // The window asking again by itself holds the button too, and says so.
+    app.shared_views.awaiting_saved_checkouts.insert(
+        scope,
+        SavedCheckoutWait::Publication {
+            attempt: uuid::Uuid::new_v4(),
+            retry: false,
+        },
+    );
+    let held = app.missing_checkout(id).expect("still held");
+    assert!(held.checking && !held.retrying);
 }
 
 fn published_channel(app: &Cagents, row: &ModelChannel) -> ModelUpdate {
