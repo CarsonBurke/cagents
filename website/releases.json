@@ -2,18 +2,18 @@
   {
     "tag": "v0.2.27",
     "date": "2027-01-01",
-    "headline": "Chat with OpenCode, and chats whose agent is still working no longer look stopped after an update.",
+    "headline": "Chat with OpenCode and Mistral Vibe, and open a page for each project with its agent instructions.",
     "new": [
-      "Chat with OpenCode, once it is installed, beside Claude, Codex, Antigravity, Muse and Oh My Pi.",
-      "Select candidates and write to an agent about them; it gets each one's branch, pull request and comments.",
-      "Formulas are drawn in Markdown files and pull request descriptions, as they are in chats.",
-      "In Settings, under Keyboard, click a shortcut and press the new keys to change it.",
-      "The folder button in the inspector now lists the files in cagents; Show in file manager is in its ⋯ menu."
+      "Chat with OpenCode or Mistral Vibe, once it is installed and signed in, beside your other agents.",
+      "Click a project in the sidebar to rename it, edit its agent instructions or change whether you trust it; only its arrow folds it now. Its bots are listed under it.",
+      "Move a started Claude or Codex chat to another account from under the message box; your next message takes it there.",
+      "Turn on the new PR merger bot, which runs on Codex, and it gets pull requests you mark Steward ready to merge. Steward and merge also merges them.",
+      "Panes side by side are now tiles with a gap and rounded corners, and the inspector is part of its pane. Change their look in Settings, under Appearance."
     ],
     "fixed": [
       "After an update or a restart, a chat whose agent is still working no longer looks stopped until you write.",
       "Scroll and search through every message of a paused Claude, Codex or Antigravity chat, without starting its agent.",
-      "In longer fields, such as a bot's instructions, Ctrl+Backspace and Ctrl+Delete (Option on macOS) remove a whole word, not one letter.",
+      "The buttons for commands and candidates stay in the title bar in smaller windows too, while there is room.",
       "Before you merge a pull request in the desktop app, it tells you if an agent is still at work on it or if commits aren't pushed."
     ],
     "install": [

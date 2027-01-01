@@ -128,6 +128,66 @@ fn bot_end(bot: &SidebarBot, modal_open: bool) -> Option<Element<'static, Sideba
     }
 }
 
+/// Room for what [`bot_end`] says of `bot`, laid out as that is, with nothing
+/// to see or press.
+fn bot_end_room(bot: &SidebarBot) -> Option<Element<'static, SidebarAction>> {
+    let says = |text: &'static str| -> Element<'static, SidebarAction> {
+        design::caption(text)
+            .class(theme::Text::Color(Color::TRANSPARENT))
+            .into()
+    };
+    let mark = || widget::Space::new().width(f32::from(design::ROW_ICON_SIZE));
+    let news = bot_rail_badges(bot).news;
+    match bot.end {
+        Some(End::WaitsForInput) => Some(says("Waiting")),
+        Some(End::Failed) => Some(says("Failed")),
+        Some(end @ (End::Paused | End::Off)) => {
+            let label = widget::container(says(end.off_label().unwrap_or_default()))
+                .padding([0.0, space::XS]);
+            Some(
+                widget::row::with_capacity(2)
+                    .push_maybe(news.map(|_| mark()))
+                    .push(label)
+                    .spacing(space::XXS)
+                    .into(),
+            )
+        }
+        _ if bot.working || news.is_some() => Some(mark().into()),
+        Some(End::WaitsItsTurn) => Some(says("Waiting")),
+        None => None,
+    }
+}
+
+/// Focus ID of the button in a bot's row that pins or unpins it.
+pub(super) fn pin_focus_id(id: uuid::Uuid) -> Id {
+    entity_id("bot.pin", id)
+}
+
+/// Lists a bot over the projects, or no longer.
+fn pin(bot: &SidebarBot, modal_open: bool) -> Element<'static, SidebarAction> {
+    let does = pin_label(bot.pinned);
+    let toggle = SidebarAction::TogglePinBot {
+        id: bot.id,
+        pinned: !bot.pinned,
+    };
+    let button = centered_icon_button(Icon::Pin, ICON_CONTROL_SIZE, WORKTREE_ROW_HEIGHT)
+        .class(sidebar_button_style(false))
+        .id(pin_focus_id(bot.id))
+        .name(format!("{does} {}", bot.name))
+        .on_press_maybe(gated(toggle, modal_open));
+    // The row goes to the other group, and another bot's comes under the
+    // pointer: the rest of a double click or a held Enter isn't for that one.
+    crate::interaction::space_presses(crate::interaction::closes_whole(
+        entity_id("bot.pin.press", format!("{}.{}", bot.id, bot.pinned)),
+        crate::interaction::presses_once(crate::interaction::tooltip(button, does)),
+    ))
+}
+
+/// What pressing the pin of a bot does.
+const fn pin_label(pinned: bool) -> &'static str {
+    if pinned { "Unpin" } else { "Pin" }
+}
+
 /// Focus ID of a bot's row.
 pub fn bot_row_focus_id(id: uuid::Uuid) -> Id {
     entity_id("bot.open", id)
@@ -364,7 +424,7 @@ pub(super) fn bot_menu(bot: &SidebarBot) -> Vec<Item<BotMenuAction, &'static str
                 entries.push(Item::Divider);
                 if bot.project.is_none() {
                     entries.push(Item::Button(
-                        if pinned { "Unpin" } else { "Pin" },
+                        pin_label(pinned),
                         Some(Icon::Pin.handle()),
                         BotMenuAction::TogglePin {
                             id,
@@ -406,7 +466,8 @@ fn with_bot_context_menu(
     crate::interaction::context_menu_lazy(content, move || items(&HashMap::new(), bot_menu(&bot)))
 }
 
-/// A bot's row, which is the same under its project and among the bots.
+/// A bot's row, which is the same under its project and among the bots. Unless
+/// `compact`, it shows its pin on hover and focus where a bot can be pinned.
 pub(super) fn bot_row(
     bot: &SidebarBot,
     query: &str,
@@ -469,17 +530,24 @@ pub(super) fn bot_row(
         .name(tip.clone())
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
         .acts_on_press(true);
-    with_bot_context_menu(
-        mount(beyond_name(
-            control,
-            shown,
-            bot.name.clone(),
-            bot_tooltip(bot, bot.end.and_then(End::off_label)),
-            String::new(),
-        )),
-        bot,
-        modal_open,
-    )
+    let mut row = mount(beyond_name(
+        control,
+        shown,
+        bot.name.clone(),
+        bot_tooltip(bot, bot.end.and_then(End::off_label)),
+        String::new(),
+    ));
+    // One with its row under a project is always listed there.
+    if bot.project.is_none() {
+        // What the row says at its end is why a person looks at it, and turns
+        // the bot on: the pin stands before that.
+        let controls = vec![pin(bot, modal_open)];
+        row = match bot_end_room(bot) {
+            Some(room) => with_controls_before_end(row, controls, grid, bot.selected, room),
+            None => with_end_controls(row, controls, grid, bot.selected, false, 0.0),
+        };
+    }
+    with_bot_context_menu(row, bot, modal_open)
 }
 
 /// Focus ID for the expanded Bots section heading.

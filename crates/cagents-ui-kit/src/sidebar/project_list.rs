@@ -1808,14 +1808,7 @@ impl RowGrid {
             );
         match (label, self.kind) {
             (Some(label), RowKind::Child) => {
-                // The indicator's column is laid out only while it has
-                // something in it, so an idle row's label reaches its end.
-                let width = if status.is_some() {
-                    ROW_STATUS_WIDTH
-                } else {
-                    0.0
-                };
-                let status = at_least(slot(status), width, Alignment::Center);
+                let status = Self::status_slot(status);
                 content = content.push(
                     widget::container(
                         crate::ui_controls::row_end(label, Some(status)).gap(self.gutter()),
@@ -1828,6 +1821,17 @@ impl RowGrid {
             (None, _) => {}
         }
         content
+    }
+
+    /// The column at a row's end that its indicator is in. It is laid out only
+    /// while it has something in it, so an idle row's label reaches its end.
+    fn status_slot<'a>(status: Option<Element<'a, SidebarAction>>) -> Element<'a, SidebarAction> {
+        let width = if status.is_some() {
+            ROW_STATUS_WIDTH
+        } else {
+            0.0
+        };
+        at_least(slot(status), width, Alignment::Center)
     }
 
     /// A rail row's content: its glyph and corner badges, and nothing else.
@@ -4255,6 +4259,8 @@ pub(super) struct WorktreeRowState {
     pub(super) background: Option<Arc<str>>,
     /// When its chats were last at work, once none is.
     pub(super) last_active: Option<u64>,
+    /// It is one of the rows picked with Ctrl or Shift.
+    pub(super) picked: bool,
 }
 
 impl WorktreeRowState {
@@ -5194,6 +5200,7 @@ fn channel_view_with_open(
         controls,
         grid,
         channel.selected,
+        offers.picked,
         indicator_width,
     );
     crate::reorder::channel_target(
@@ -5859,20 +5866,21 @@ fn end_control(
 
 /// Keep the row's primary button and its quick actions separate.
 /// An expanded row shows the actions on hover or focus, over the end of the
-/// row on the row's own hovered fill, `selected` saying whether that is the
-/// selected row's. The content keeps its whole width either way, so nothing
-/// in the row moves when the pointer enters it. The rail has no room for the
-/// actions at all.
+/// row on the row's own fill, `selected` and `picked` saying whether that is
+/// the open row's and one of several picked. The content keeps its whole width
+/// either way, so nothing in the row moves when the pointer enters it. The rail
+/// has no room for the actions at all.
 ///
 /// The fill reaches `covers` in from the row's content edge where that is
 /// further than the buttons, so a status wider than its reserved slot, such
 /// as a long chat count, is hidden whole rather than peeking out beside
 /// them.
-fn with_end_controls(
+pub(super) fn with_end_controls(
     content: Element<'static, SidebarAction>,
     controls: Vec<Element<'static, SidebarAction>>,
     grid: RowGrid,
     selected: bool,
+    picked: bool,
     covers: f32,
 ) -> Element<'static, SidebarAction> {
     // A rail cell is one glyph wide: a hover-revealed control would land on
@@ -5882,16 +5890,66 @@ fn with_end_controls(
         return content;
     }
     let width = end_controls_width(controls.len(), covers) + END_CONTROLS_LEAD;
-    let ground = widget::container(widget::row::with_children(controls))
-        .align_right(width)
-        .height(grid.height())
-        .align_y(Alignment::Center)
-        .class(hovered_row_end(selected, width, END_CONTROLS_LEAD));
+    let look = row_interaction::RowLook::default();
+    let ground = end_controls_ground(controls, grid, selected, picked, width, true, look.clone());
     let controls = widget::container(ground)
         .align_right(Length::Fill)
         .height(grid.height())
         .into();
-    RowInteraction::actions(content, controls, 0.0)
+    RowInteraction::actions_on_ground(content, controls, look)
+}
+
+/// [`with_end_controls`] for a row whose end has to stay in sight, such as one
+/// with a button there: the controls stand before it, over the title alone.
+/// `room` lays out as wide as what `content` has at its end, and draws nothing.
+pub(super) fn with_controls_before_end(
+    content: Element<'static, SidebarAction>,
+    controls: Vec<Element<'static, SidebarAction>>,
+    grid: RowGrid,
+    selected: bool,
+    room: Element<'static, SidebarAction>,
+) -> Element<'static, SidebarAction> {
+    if grid.compact {
+        return content;
+    }
+    let width = controls.len() as f32 * ICON_CONTROL_SIZE + END_CONTROLS_LEAD;
+    let look = row_interaction::RowLook::default();
+    let ground = end_controls_ground(controls, grid, selected, false, width, false, look.clone());
+    let room = crate::ui_controls::decorative(RowGrid::status_slot(Some(room)));
+    let controls = widget::container(
+        widget::row::with_children(vec![ground, room]).align_y(Alignment::Center),
+    )
+    .padding(Padding::ZERO.right(grid.gutter()))
+    .align_right(Length::Fill)
+    .height(grid.height())
+    .into();
+    RowInteraction::actions_on_ground(content, controls, look)
+}
+
+/// `controls` at the end of `width` of a hovered row's fill, which rounds as
+/// the row does where it `ends_row`.
+fn end_controls_ground(
+    controls: Vec<Element<'static, SidebarAction>>,
+    grid: RowGrid,
+    selected: bool,
+    picked: bool,
+    width: f32,
+    ends_row: bool,
+    look: row_interaction::RowLook,
+) -> Element<'static, SidebarAction> {
+    widget::container(widget::row::with_children(controls))
+        .align_right(width)
+        .height(grid.height())
+        .align_y(Alignment::Center)
+        .class(hovered_row_end(
+            selected,
+            picked,
+            width,
+            END_CONTROLS_LEAD,
+            ends_row,
+            look,
+        ))
+        .into()
 }
 
 /// How far [`with_end_controls`]'s fill fades in over the title before the
@@ -5907,15 +5965,31 @@ pub(super) fn end_controls_width(count: usize, covers: f32) -> f32 {
         .ceil()
 }
 
-/// The opaque fill of a hovered row's trailing end: the row's hovered fill
-/// laid over the sidebar's ground, rounded on the right as the row is. Its
-/// first `lead` pixels of `width` fade in over the title beneath, so the
+/// The opaque fill of a row's trailing end under its controls: the row's own
+/// fill, as `look` has it, laid over the sidebar's ground and what a `picked`
+/// row has under it, rounded on the right as the row is where it `ends_row`.
+/// Its first `lead` pixels of `width` fade in over the title beneath, so the
 /// title gives way to the control rather than being cut at its edge.
-fn hovered_row_end(selected: bool, width: f32, lead: f32) -> theme::Container<'static> {
+fn hovered_row_end(
+    selected: bool,
+    picked: bool,
+    width: f32,
+    lead: f32,
+    ends_row: bool,
+    look: row_interaction::RowLook,
+) -> theme::Container<'static> {
     theme::Container::custom(move |theme| {
-        let ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
-        let fill = opaque_row_fill(theme, ground, design::Pointer::Over, selected);
-        let radius = theme.cosmic().corner_radii.radius_s;
+        let mut ground: cosmic::iced::Color = theme.cosmic().primary(false).base.into();
+        if picked {
+            let under = row_interaction::picked_fill(theme);
+            ground = design::mix(ground, under, under.a);
+        }
+        let fill = look.fill(theme, ground, selected);
+        let radius = if ends_row {
+            theme.cosmic().corner_radii.radius_s
+        } else {
+            [0.0; 4]
+        };
         let opaque = (lead / width).clamp(0.0, 1.0);
         cosmic::iced::widget::container::Style {
             // iced points 0 rad upwards; a quarter turn runs the fill from
@@ -5952,14 +6026,16 @@ pub fn opaque_row_fill(
         .map_or(ground, |fill| design::mix(ground, fill, fill.a))
 }
 
-/// What a channel's row offers besides what every channel's does, from what
-/// the window shows now.
+/// What a channel's row shows and offers besides what every channel's does,
+/// from what the window shows now.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct ChannelOffers {
     /// It can be opened in a new slot of the workspace.
     pub(super) new_slot: bool,
     /// Some of its chats go on without the tab the person closed.
     pub(super) closed_tabs: bool,
+    /// It is one of the rows picked with Ctrl or Shift.
+    pub(super) picked: bool,
 }
 
 /// The commands a channel row offers on right-click.
@@ -6464,7 +6540,14 @@ pub(super) fn worktree_view(
         })
     });
     let action = match controls {
-        Some(controls) => with_end_controls(action, controls, grid, selected, status_width),
+        Some(controls) => with_end_controls(
+            action,
+            controls,
+            grid,
+            selected,
+            row_state.picked,
+            status_width,
+        ),
         None => action,
     };
     grid.mount(context_controls(

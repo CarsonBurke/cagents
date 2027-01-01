@@ -293,22 +293,20 @@ impl Cagents {
     /// The run opened in the place on screen, and its bot, while the page
     /// hasn't read it and so can't say whose it is.
     fn unread_run_here(&self) -> Option<(crate::model::RunId, Uuid)> {
-        self.bot_places.unread_run.filter(|&(_, bot)| {
-            self.automation_ui.page_bot().is_none()
+        self.bot_places.unread_run.filter(|&(run, bot)| {
+            self.automation_ui.unread_run() == Some(run)
+                && self.automation_ui.page_bot().is_none()
                 && self.shown_bot_place() == Some(BotPlace::Bot(bot))
         })
     }
 
     /// Does what the person chose on the page. A run that couldn't be read is
-    /// tried again where it was opened; anything else leaves it.
+    /// tried again where it was opened, unless the page went on to something
+    /// else since.
     pub(super) fn act_on_bots_page(&mut self, action: Action) -> Task<Message> {
-        if !action.background() {
-            let unread = self.unread_run_here();
-            self.bot_places.unread_run = None;
-            if let Action::InspectRun(run) = action {
-                let bot = unread.filter(|&(unread, _)| unread == run);
-                return self.open_bot_run(run, bot.map(|(_, bot)| bot));
-            }
+        if let Action::InspectRun(run) = action {
+            let unread = self.unread_run_here().filter(|&(unread, _)| unread == run);
+            return self.open_bot_run(run, unread.map(|(_, bot)| bot));
         }
         self.update_automation_ui(action)
     }
@@ -378,6 +376,12 @@ impl Cagents {
     fn page_is_here(&self) -> bool {
         self.utility_card(&CardKind::Automations)
             .is_some_and(|page| self.workspace.order().any(|card| card == page))
+    }
+
+    /// Whether the keyboard's pane is the page.
+    pub(super) fn bots_page_is_focused(&self) -> bool {
+        self.workspace.focused().is_some()
+            && self.workspace.focused() == self.utility_card(&CardKind::Automations)
     }
 
     /// Whether the page has a form open, or a file of bots to choose from.
