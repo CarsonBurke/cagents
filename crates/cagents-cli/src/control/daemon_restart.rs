@@ -4,11 +4,16 @@
 use super::*;
 use cagents::daemon::restart::Review;
 
+/// How long `--check` asks a daemon that is still reconnecting chats and
+/// terminals. A window checks another computer this way over SSH and gives
+/// that thirty seconds, of which connecting can take fifteen.
+const CHECK_PATIENCE: Duration = Duration::from_secs(5);
+
 pub(super) fn execute(check: bool, confirm: Option<String>) -> Result<CommandOutput, AppError> {
     let target = cagents::daemon::restart_target()
         .map_err(|error| AppError::new("daemon_process", error))?;
     if check {
-        let review = review(target.as_ref());
+        let review = review(target.as_ref(), CHECK_PATIENCE);
         return Ok(CommandOutput {
             command: "daemon.restart",
             human: describe(&review),
@@ -34,7 +39,7 @@ pub(super) fn execute(check: bool, confirm: Option<String>) -> Result<CommandOut
                     "interactive confirmation requires a terminal; pass the `daemon` that `cagents --json daemon restart --check` names to --confirm",
                 ));
             }
-            if !confirmed(&review(target.as_ref()))? {
+            if !confirmed(&review(target.as_ref(), DAEMON_STOP_TIMEOUT))? {
                 return Ok(CommandOutput {
                     command: "daemon.restart",
                     data: json!({ "outcome": "cancelled", "stopped": false }),
@@ -67,22 +72,35 @@ fn name(target: &cagents::daemon::RestartTarget) -> &str {
 
 /// What stopping `target` ends, asked of the daemon itself. One that refuses,
 /// or doesn't answer within an ordinary request's wait, leaves the counts
-/// unknown.
-fn review(target: Option<&cagents::daemon::RestartTarget>) -> Review {
+/// unknown. One that refuses only because it is still reconnecting chats and
+/// terminals is asked again for up to `patience`.
+fn review(target: Option<&cagents::daemon::RestartTarget>, patience: Duration) -> Review {
     let Some(target) = target else {
         return Review::default();
     };
-    let counted = daemon_socket_path()
-        .ok()
-        .and_then(|socket| ControlClient::connect(&socket).ok())
-        .filter(|client| client.proof() == target.proof())
-        .and_then(|mut client| client.shutdown_preflight().ok())
-        .map(|preflight| preflight.capability);
+    let counted = daemon_socket_path().ok().and_then(|socket| {
+        counted(patience, || {
+            let mut client = ControlClient::connect(&socket)?;
+            if client.proof() != target.proof() {
+                return Ok(None);
+            }
+            Ok(Some(client.shutdown_preflight()?.capability))
+        })
+    });
     Review {
         daemon: Some(name(target).to_owned()),
         sessions: counted.as_ref().map(|counted| counted.live_terminals),
         background_subagents: counted.as_ref().map(|counted| counted.background_subagents),
     }
+}
+
+/// The count `ask` gets, if any: it answers `None` where another daemon has
+/// taken over from the one to restart.
+fn counted(
+    patience: Duration,
+    ask: impl FnMut() -> Result<Option<ShutdownCapability>, ControlError>,
+) -> Option<ShutdownCapability> {
+    patience::until_taken_up(patience, ask).ok().flatten()
 }
 
 fn describe(review: &Review) -> String {
@@ -171,6 +189,62 @@ mod tests {
             describe(&review),
             "Restarting closes 4 chats and terminals and stops their agents, with 2 background subagents at work. Agents given a task by another agent, the command line or a phone may go on by themselves afterwards. You can resume a chat afterwards if its agent saved it. Files and drafts are kept"
         );
+    }
+
+    fn refused(message: &str) -> ControlError {
+        ControlError::Remote {
+            code: ProtocolErrorCode::TerminalUnavailable,
+            message: message.into(),
+            retryable: true,
+        }
+    }
+
+    /// The daemon can't count while it is still reconnecting what an earlier
+    /// one left. Any other refusal is its answer.
+    #[test]
+    fn a_count_waits_for_chats_and_terminals_to_be_reconnected() {
+        use cagents::terminal::ipc::{DAEMON_STOPPING, DAEMON_TAKING_OVER};
+        let mut asked = 0;
+        let found = counted(Duration::from_secs(30), || {
+            asked += 1;
+            if asked < 3 {
+                return Err(refused(DAEMON_TAKING_OVER));
+            }
+            Ok(Some(capability(4)))
+        });
+        assert_eq!(found, Some(capability(4)));
+        assert_eq!(asked, 3);
+
+        let mut asked = 0;
+        let found = counted(Duration::from_secs(30), || {
+            asked += 1;
+            Err(refused(DAEMON_STOPPING))
+        });
+        assert_eq!((found, asked), (None, 1));
+
+        let mut asked = 0;
+        let found = counted(Duration::from_millis(60), || {
+            asked += 1;
+            Err(refused(DAEMON_TAKING_OVER))
+        });
+        assert_eq!(found, None);
+        assert!(asked > 1);
+    }
+
+    fn capability(live_terminals: u64) -> ShutdownCapability {
+        ShutdownCapability {
+            proof: HostSessionProof {
+                host_session_id: cagents::model::HostSessionId::new("host"),
+                boot_id: cagents::model::BootId::new("boot"),
+                host_incarnation: cagents::model::HostIncarnation::new("incarnation"),
+            },
+            token: "token".into(),
+            inventory_generation: 1,
+            live_terminals,
+            background_subagents: 0,
+            background_identity: String::new(),
+            expires_at_unix_ms: i64::MAX,
+        }
     }
 
     #[test]

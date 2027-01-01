@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     chat::running_commands::will_stop,
     control::{
-        ControlClient, Refusal, RequestError, StopReport, chats_and_terminals,
+        ControlClient, ControlError, RequestError, StopReport, chats_and_terminals,
         shutdown_outcome_summary,
     },
     terminal::ipc::{ShutdownCapability, ShutdownOutcome},
@@ -17,10 +17,30 @@ pub enum StopMessage {
     Cancel,
     Finished(Result<ShutdownOutcome, RequestError>),
     Refreshed(Result<(ShutdownCapability, Vec<String>), RequestError>),
+    /// The daemon turned the request down, before it did anything, because it
+    /// is still reconnecting what an earlier one left.
+    Reconnecting(Request),
+    /// The pause after that refusal is over.
+    AskAgain(Request),
     /// The commands agents run in the background, read as the dialog opens.
     Commands(Vec<String>),
     Key(keyboard::Event),
 }
+
+/// What the dialog asks of the daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Stop,
+    Count,
+}
+
+/// How long the dialog goes on asking a daemon that is still reconnecting
+/// chats and terminals, as `cagents daemon stop` does, and how often.
+const RECONNECTING_PATIENCE: Duration = Duration::from_secs(30);
+const RECONNECTING_PAUSE: Duration = Duration::from_millis(500);
+
+/// Why such a daemon refused, as [`crate::control::Refusal::cause`] words it.
+const RECONNECTING: &str = "The background service is still reconnecting chats and terminals";
 
 /// What a stop confirmation does, which the dialog keeps saying whenever
 /// Confirm is offered.
@@ -28,20 +48,14 @@ const CONSEQUENCE: &str = "Open chats and terminals close, and what their agents
 
 /// What the dialog says when the daemon refused to count again; the earlier
 /// result and its Refresh stay as they were.
-fn refresh_refused(refusal: Refusal) -> String {
-    format!(
-        "{}, so the count was not refreshed. Try again in a moment.",
-        refusal.cause()
-    )
+fn refresh_refused(cause: &str) -> String {
+    format!("{cause}, so the count was not refreshed. Try again in a moment.")
 }
 
 /// What the dialog says after a refused stop: nothing was stopped, the count
 /// and its capability still stand, and Confirm still does what it did.
-fn refused_detail(refusal: Refusal) -> String {
-    format!(
-        "{}, so nothing was stopped. Try again in a moment.\n\n{CONSEQUENCE}",
-        refusal.cause()
-    )
+fn refused_detail(cause: &str) -> String {
+    format!("{cause}, so nothing was stopped. Try again in a moment.\n\n{CONSEQUENCE}")
 }
 
 pub struct DaemonStop {
@@ -51,6 +65,12 @@ pub struct DaemonStop {
     /// stop loses. Consent stays with the capability's count.
     commands: Vec<String>,
     pending: bool,
+    /// While the daemon only says that it is still reconnecting, until when
+    /// it is asked again. Nothing is under way then, so the dialog can close.
+    asking_until: Option<Instant>,
+    /// The person closed the dialog while it was asking again. A request that
+    /// is out is the last, and a stop it brings about is still reported.
+    closing: bool,
     settled: bool,
     detail: String,
     /// What the dialog said before the refresh in flight, which it says
@@ -78,6 +98,94 @@ impl DaemonStop {
             .filter(|_| !self.settled)
             .map(|commands| format!("{commands}."))
     }
+
+    /// Whether Cancel does something: nothing is asked of the daemon, or it is
+    /// asked again and again and has done nothing yet.
+    fn can_cancel(&self) -> bool {
+        !self.pending || self.asking_until.is_some() && !self.closing
+    }
+
+    fn ask(&self, request: Request) -> Task<StopMessage> {
+        let capability = self.capability.clone();
+        cosmic::task::future(async move {
+            tokio::task::spawn_blocking(move || match request {
+                Request::Stop => answer(request, stop(capability), StopMessage::Finished),
+                Request::Count => answer(request, count(), StopMessage::Refreshed),
+            })
+            .await
+            .unwrap_or_else(|error| {
+                let error = RequestError::Failed(error.to_string());
+                match request {
+                    Request::Stop => StopMessage::Finished(Err(error)),
+                    Request::Count => StopMessage::Refreshed(Err(error)),
+                }
+            })
+        })
+    }
+
+    /// The request is over, however it ended.
+    fn answered(&mut self) {
+        self.pending = false;
+        self.asking_until = None;
+        self.closing = false;
+    }
+
+    /// Reports to the tray and closes.
+    fn close(&self) -> Task<StopMessage> {
+        let report = self.report.clone().unwrap_or(StopReport::Cancelled);
+        if let Ok(line) = serde_json::to_string(&report) {
+            let _ = writeln!(std::io::stdout(), "{line}");
+        }
+        iced::exit().map(cosmic::Action::App)
+    }
+
+    /// Refused before anything was stopped: the reviewed count and its
+    /// capability still stand, so Confirm stays available. A capability that
+    /// expires meanwhile is answered as Expired.
+    fn stop_refused(&mut self, cause: &str) -> Task<StopMessage> {
+        self.detail = refused_detail(cause);
+        // Focus stays on the safe choice, as when the dialog opened; Confirm
+        // is one press away.
+        focus_cancel()
+    }
+
+    /// The refresh issued nothing, so the dialog stays as it was, Refresh and
+    /// the earlier result's text included; the refusal follows that text once.
+    fn count_refused(&mut self, cause: &str) -> Task<StopMessage> {
+        let before = self.before_refresh.take().unwrap_or_default();
+        let refused = format!("\n\n{}", refresh_refused(cause));
+        let earlier = before.strip_suffix(&refused).unwrap_or(&before);
+        self.detail = format!("{earlier}{refused}");
+        focus_cancel()
+    }
+}
+
+fn focus_cancel() -> Task<StopMessage> {
+    iced::widget::operation::focus(widget::Id::new("daemon-stop.cancel")).map(cosmic::Action::App)
+}
+
+/// What became of `request`. Only the refusal of a daemon that is still
+/// reconnecting is asked about again: it comes before the daemon does
+/// anything, while after any other failure a stop may be under way.
+fn answer<T>(
+    request: Request,
+    result: Result<T, ControlError>,
+    done: impl FnOnce(Result<T, RequestError>) -> StopMessage,
+) -> StopMessage {
+    match result {
+        Err(error) if error.is_taking_over() => StopMessage::Reconnecting(request),
+        result => done(result.map_err(RequestError::from)),
+    }
+}
+
+fn stop(capability: ShutdownCapability) -> Result<ShutdownOutcome, ControlError> {
+    client()?.confirm_shutdown(capability)
+}
+
+fn count() -> Result<(ShutdownCapability, Vec<String>), ControlError> {
+    let mut client = client()?;
+    let capability = client.shutdown_preflight()?.capability;
+    Ok((capability, running_commands(&mut client)))
 }
 
 impl Application for DaemonStop {
@@ -92,14 +200,15 @@ impl Application for DaemonStop {
                 capability,
                 commands,
                 pending: false,
+                asking_until: None,
+                closing: false,
                 settled: false,
                 detail: CONSEQUENCE.into(),
                 before_refresh: None,
                 report: None,
                 failed,
             },
-            iced::widget::operation::focus(widget::Id::new("daemon-stop.cancel"))
-                .map(cosmic::Action::App),
+            focus_cancel(),
         )
     }
     fn core(&self) -> &Core {
@@ -119,27 +228,15 @@ impl Application for DaemonStop {
     fn update(&mut self, message: StopMessage) -> Task<StopMessage> {
         match message {
             StopMessage::Key(event) if is_escape_press(&event) => self.update(StopMessage::Cancel),
-            StopMessage::Cancel if !self.pending => {
-                let report = self.report.clone().unwrap_or(StopReport::Cancelled);
-                if let Ok(line) = serde_json::to_string(&report) {
-                    let _ = writeln!(std::io::stdout(), "{line}");
-                }
-                iced::exit().map(cosmic::Action::App)
+            StopMessage::Cancel if !self.pending => self.close(),
+            StopMessage::Cancel if self.can_cancel() => {
+                self.closing = true;
+                Task::none()
             }
             StopMessage::Confirm if !self.pending && !self.settled => {
                 self.pending = true;
                 self.detail = "Stopping the background service…".into();
-                let capability = self.capability.clone();
-                cosmic::task::future(async move {
-                    StopMessage::Finished(
-                        tokio::task::spawn_blocking(move || {
-                            Ok(client()?.confirm_shutdown(capability)?)
-                        })
-                        .await
-                        .map_err(|error| RequestError::Failed(error.to_string()))
-                        .and_then(|result| result),
-                    )
-                })
+                self.ask(Request::Stop)
             }
             StopMessage::Refresh if !self.pending => {
                 self.pending = true;
@@ -147,34 +244,53 @@ impl Application for DaemonStop {
                     &mut self.detail,
                     "Counting again…".into(),
                 ));
-                cosmic::task::future(async {
-                    StopMessage::Refreshed(
-                        tokio::task::spawn_blocking(|| {
-                            let mut client = client()?;
-                            let capability = client.shutdown_preflight()?.capability;
-                            Ok((capability, running_commands(&mut client)))
-                        })
-                        .await
-                        .map_err(|error| RequestError::Failed(error.to_string()))
-                        .and_then(|result| result),
-                    )
-                })
+                self.ask(Request::Count)
             }
+            // Nothing was stopped, and nothing more is asked.
+            StopMessage::Reconnecting(_)
+            | StopMessage::AskAgain(_)
+            | StopMessage::Refreshed(_)
+            | StopMessage::Finished(Err(RequestError::Refused(_)))
+                if self.pending && self.closing =>
+            {
+                self.close()
+            }
+            StopMessage::Reconnecting(request) if self.pending => {
+                let first = self.asking_until.is_none();
+                let until = *self
+                    .asking_until
+                    .get_or_insert_with(|| Instant::now() + RECONNECTING_PATIENCE);
+                if Instant::now() >= until {
+                    self.answered();
+                    return match request {
+                        Request::Stop => self.stop_refused(RECONNECTING),
+                        Request::Count => self.count_refused(RECONNECTING),
+                    };
+                }
+                self.detail = format!(
+                    "{RECONNECTING}. {} as soon as it has finished.",
+                    match request {
+                        Request::Stop => "It will stop",
+                        Request::Count => "They will be counted",
+                    }
+                );
+                let again = cosmic::task::future(async move {
+                    tokio::time::sleep(RECONNECTING_PAUSE).await;
+                    StopMessage::AskAgain(request)
+                });
+                // Cancel can be pressed again from here on.
+                if first {
+                    Task::batch([again, focus_cancel()])
+                } else {
+                    again
+                }
+            }
+            StopMessage::AskAgain(request) if self.pending => self.ask(request),
             StopMessage::Finished(result) if self.pending => {
-                self.pending = false;
+                self.answered();
                 let report = match result {
                     Err(RequestError::Refused(refusal)) => {
-                        // Refused before anything was stopped: the reviewed
-                        // count and its capability still stand, so Confirm
-                        // stays available. A capability that expires
-                        // meanwhile is answered as Expired.
-                        // Focus stays on the safe choice, as when the
-                        // dialog opened; Confirm is one press away.
-                        self.detail = refused_detail(refusal);
-                        return iced::widget::operation::focus(widget::Id::new(
-                            "daemon-stop.cancel",
-                        ))
-                        .map(cosmic::Action::App);
+                        return self.stop_refused(refusal.cause());
                     }
                     Ok(outcome) => {
                         self.failed.store(
@@ -194,12 +310,10 @@ impl Application for DaemonStop {
                 };
                 self.settled = true;
                 self.report = Some(report);
-                iced::widget::operation::focus(widget::Id::new("daemon-stop.cancel"))
-                    .map(cosmic::Action::App)
+                focus_cancel()
             }
             StopMessage::Refreshed(result) if self.pending => {
-                self.pending = false;
-                let before = self.before_refresh.take().unwrap_or_default();
+                self.answered();
                 match result {
                     Ok((capability, commands)) => {
                         self.capability = capability;
@@ -208,13 +322,8 @@ impl Application for DaemonStop {
                         self.report = None;
                         self.detail = CONSEQUENCE.into();
                     }
-                    // The refresh issued nothing, so the dialog stays as it
-                    // was, Refresh and the earlier result's text included;
-                    // the refusal follows that text once.
                     Err(RequestError::Refused(refusal)) => {
-                        let refused = format!("\n\n{}", refresh_refused(refusal));
-                        let earlier = before.strip_suffix(&refused).unwrap_or(&before);
-                        self.detail = format!("{earlier}{refused}");
+                        return self.count_refused(refusal.cause());
                     }
                     Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.settled = true;
@@ -225,8 +334,8 @@ impl Application for DaemonStop {
                         self.report = Some(StopReport::Failed { error });
                     }
                 }
-                iced::widget::operation::focus(widget::Id::new("daemon-stop.cancel"))
-                    .map(cosmic::Action::App)
+                self.before_refresh = None;
+                focus_cancel()
             }
             StopMessage::Commands(commands) => {
                 self.commands = commands;
@@ -258,7 +367,7 @@ impl Application for DaemonStop {
                 crate::ui_controls::button::secondary("Cancel")
                     .instead("Close", self.settled)
                     .id(widget::Id::new("daemon-stop.cancel"))
-                    .on_press_maybe((!self.pending).then_some(StopMessage::Cancel)),
+                    .on_press_maybe(self.can_cancel().then_some(StopMessage::Cancel)),
                 widget::row::with_children(vec![
                     crate::ui_controls::button::secondary("Refresh count")
                         .on_press_maybe(
@@ -300,10 +409,9 @@ fn commands_at_opening() -> Option<Vec<String>> {
     receive.recv_timeout(COMMANDS_WAIT).ok()
 }
 
-fn client() -> Result<ControlClient, RequestError> {
-    let socket = crate::terminal::ipc::daemon_socket_path()
-        .map_err(|error| RequestError::Failed(error.to_string()))?;
-    Ok(ControlClient::connect(&socket)?)
+fn client() -> Result<ControlClient, ControlError> {
+    let socket = crate::terminal::ipc::daemon_socket_path().map_err(ControlError::Connect)?;
+    ControlClient::connect(&socket)
 }
 
 /// Every chat's background commands. Naming them must not stand in the way of
@@ -381,6 +489,8 @@ pub fn run_daemon_stop_confirmation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{control::Refusal, terminal::ipc::ProtocolErrorCode};
+    use cosmic::iced::futures::{StreamExt as _, executor::block_on};
 
     fn confirmation(count: u64) -> DaemonStop {
         let capability = ShutdownCapability {
@@ -540,7 +650,7 @@ mod tests {
         assert!(!app.failed.load(Ordering::Acquire));
         assert_eq!(app.report, None, "closing now reports a cancellation");
         assert_eq!(app.capability, capability);
-        assert_eq!(app.detail, refused_detail(Refusal::Busy));
+        assert_eq!(app.detail, refused_detail(Refusal::Busy.cause()));
         // The tray says the same of the same refusal.
         assert!(app.detail.starts_with(crate::control::STOP_REFUSED_BUSY));
         let _unpolled = app.update(StopMessage::Confirm);
@@ -570,6 +680,108 @@ mod tests {
         }
         let _unpolled = app.update(StopMessage::Refresh);
         assert!(app.pending, "Refresh can be asked again");
+    }
+
+    fn closes(task: Task<StopMessage>) -> bool {
+        let mut actions = iced::runtime::task::into_stream(task).expect("something to do");
+        matches!(block_on(actions.next()), Some(iced::runtime::Action::Exit))
+    }
+
+    /// A daemon that took over from another can't stop or count until it has
+    /// reconnected what that one left. The dialog asks again for a while, and
+    /// then says why nothing was stopped.
+    #[test]
+    fn a_daemon_still_reconnecting_is_asked_again_for_a_while() {
+        let mut app = confirmation(3);
+        let capability = app.capability.clone();
+        let _unpolled = app.update(StopMessage::Confirm);
+        assert!(!app.can_cancel(), "the first request may be stopping it");
+        for _ in 0..3 {
+            let _unpolled = app.update(StopMessage::Reconnecting(Request::Stop));
+            assert!(app.pending && app.can_cancel());
+            assert!(app.detail.starts_with(RECONNECTING), "{}", app.detail);
+            let asked = app.update(StopMessage::AskAgain(Request::Stop));
+            assert_eq!(asked.units(), 1);
+        }
+        app.asking_until = Some(Instant::now());
+        let _ = app.update(StopMessage::Reconnecting(Request::Stop));
+        assert!(!app.pending && !app.settled, "Confirm is still available");
+        assert!(!app.failed.load(Ordering::Acquire));
+        assert_eq!(app.report, None);
+        assert_eq!(app.capability, capability);
+        assert_eq!(app.detail, refused_detail(RECONNECTING));
+
+        // A count asks again the same way, and a later one has its own wait.
+        let _unpolled = app.update(StopMessage::Confirm);
+        let _ = app.update(StopMessage::Finished(Ok(ShutdownOutcome::DaemonRestarted)));
+        let failure = app.detail.clone();
+        let _unpolled = app.update(StopMessage::Refresh);
+        let _unpolled = app.update(StopMessage::Reconnecting(Request::Count));
+        app.asking_until = Some(Instant::now());
+        let _ = app.update(StopMessage::Reconnecting(Request::Count));
+        assert!(!app.pending && app.settled);
+        assert_eq!(
+            app.detail,
+            format!("{failure}\n\n{}", refresh_refused(RECONNECTING))
+        );
+        let _unpolled = app.update(StopMessage::Refresh);
+        assert_eq!(app.asking_until, None);
+        let _ = app.update(StopMessage::Refreshed(Ok((capability, Vec::new()))));
+        assert!(!app.pending && !app.settled);
+    }
+
+    /// While the daemon has only refused, closing the dialog ends the asking
+    /// and no stop is sent any more. One it already took is still reported.
+    #[test]
+    fn closing_while_the_daemon_reconnects_asks_for_nothing_more() {
+        let waiting = || {
+            let mut app = confirmation(3);
+            let _unpolled = app.update(StopMessage::Confirm);
+            let _unpolled = app.update(StopMessage::Reconnecting(Request::Stop));
+            let _ = app.update(StopMessage::Cancel);
+            assert!(!app.can_cancel());
+            app
+        };
+        assert!(closes(
+            waiting().update(StopMessage::AskAgain(Request::Stop))
+        ));
+        assert!(closes(
+            waiting().update(StopMessage::Reconnecting(Request::Stop))
+        ));
+        let mut app = waiting();
+        let accepted = ShutdownOutcome::Accepted {
+            live_terminals_before: 3,
+            termination_requested: true,
+        };
+        let _ = app.update(StopMessage::Finished(Ok(accepted.clone())));
+        assert_eq!(app.report, Some(StopReport::Finished { outcome: accepted }));
+        assert!(app.can_cancel());
+    }
+
+    /// Only the refusal that comes before the daemon does anything is asked
+    /// about again. Without an answer the stop may have been accepted.
+    #[test]
+    fn a_stop_that_may_be_under_way_is_not_asked_for_again() {
+        let refused = |message: &str, retryable| {
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::TerminalUnavailable,
+                message: message.into(),
+                retryable,
+            })
+        };
+        let after = |result| answer(Request::Stop, result, StopMessage::Finished);
+        use crate::terminal::ipc::{DAEMON_STOPPING, DAEMON_TAKING_OVER};
+        assert!(matches!(
+            after(refused(DAEMON_TAKING_OVER, true)),
+            StopMessage::Reconnecting(Request::Stop)
+        ));
+        for result in [
+            refused(DAEMON_TAKING_OVER, false),
+            refused(DAEMON_STOPPING, true),
+            Err(ControlError::ConnectionClosed),
+        ] {
+            assert!(matches!(after(result), StopMessage::Finished(Err(_))));
+        }
     }
 
     #[test]
