@@ -64,92 +64,42 @@ enum Member {
     Card(Option<WorktreeId>),
 }
 
-/// A row activation can open a workspace or take the action its project
-/// heading offered. Resolve both the row and the heading action on delivery.
+/// A row activation opens a workspace, or does what its project's heading
+/// offered. Resolve both the row and the heading's offer on delivery.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Activation {
     destination: Arc<Destination>,
-    heading: Option<Heading>,
-}
-
-/// What a project's heading does, and what the list drew under it when that
-/// was decided.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Heading {
-    primary: ProjectPrimary,
-    listed: Listed,
-}
-
-/// Which of the project's rows the list draws under its heading, where the
-/// project has them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Listed {
-    /// A search shows its matches there, folded or not.
-    pub search: bool,
-    /// Its channels have rows.
-    pub channels: bool,
-    /// Its checkouts have rows.
-    pub checkouts: bool,
-    /// An open pane has a row: its own, or its checkout's.
-    pub panes: bool,
-    /// It has a bot with a row.
-    pub bots: bool,
+    heading: Option<ProjectPrimary>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProjectPrimary {
-    OpenFolder,
-    Fold,
+    OpenPage,
     Retry,
 }
 
 impl ProjectPrimary {
-    fn of(project: &SidebarProject, listed: Listed) -> Option<Self> {
+    fn of(project: &SidebarProject) -> Option<Self> {
         match project.stand_in() {
-            Some(super::StandIn::Unreadable(_)) => {
-                return (!project.reloading).then_some(Self::Retry);
-            }
-            // Nothing to open or fold until the device answers, and a read
-            // now could only fail as the last one did.
-            Some(super::StandIn::Waiting(_)) => return None,
-            // What it last listed folds as any project's does.
-            None => {}
+            Some(super::StandIn::Unreadable(_)) => (!project.reloading).then_some(Self::Retry),
+            // Nothing to open until the device answers, and a read now could
+            // only fail as the last one did.
+            Some(super::StandIn::Waiting(_)) => None,
+            // Its page opens though its folder can't be read, since the rows
+            // it last listed still stand. Both offer to read it again.
+            None => Some(Self::OpenPage),
         }
-        let channels = listed.channels && !project.channels.is_empty();
-        let panes = listed.panes && !project.panes.is_empty();
-        // The heading stands for the project's own checkout, so with no other
-        // row under it there is nothing to fold. Nor is there in a search,
-        // where folding would show only once the search ends.
-        let empty = !channels
-            && !panes
-            && !listed.bots
-            && project.operations.is_empty()
-            && (!listed.checkouts || project.linked_worktrees() == 0);
-        if !empty && !listed.search {
-            return Some(Self::Fold);
-        }
-        if project.read_failure().is_some() {
-            return (!project.reloading).then_some(Self::Retry);
-        }
-        Some(Self::OpenFolder)
     }
 
     fn action(self, project: &SidebarProject) -> SidebarAction {
         match self {
-            Self::OpenFolder => Current::Project(project).open_action(),
-            Self::Fold => SidebarAction::ToggleProject(project.id),
+            Self::OpenPage => SidebarAction::OpenProjectPage(project.id),
             Self::Retry => SidebarAction::RefreshProject {
                 project_id: project.id,
                 repository: project.repository.clone(),
             },
         }
     }
-}
-
-/// Whether pressing a project's heading folds or unfolds what is under it,
-/// rather than opening the project or reading it again.
-pub(super) fn heading_folds(project: &SidebarProject, listed: Listed) -> bool {
-    ProjectPrimary::of(project, listed) == Some(ProjectPrimary::Fold)
 }
 
 impl Activation {
@@ -160,15 +110,16 @@ impl Activation {
         }
     }
 
-    /// `listed` says what the list draws under the heading; see
-    /// [`super::SidebarState::listed_under`].
-    pub fn project_heading(project: &SidebarProject, listed: Listed) -> Option<Self> {
+    pub fn project_heading(project: &SidebarProject) -> Option<Self> {
+        Self::heading_at(Current::Project(project))
+    }
+
+    /// Does what the heading of `current`'s project does, as the way to the
+    /// workspace that `current` names.
+    pub fn heading_at(current: Current<'_>) -> Option<Self> {
         Some(Self {
-            destination: Arc::new(Current::Project(project).destination()),
-            heading: Some(Heading {
-                primary: ProjectPrimary::of(project, listed)?,
-                listed,
-            }),
+            destination: Arc::new(current.destination()),
+            heading: Some(ProjectPrimary::of(current.project()?)?),
         })
     }
 
@@ -176,26 +127,25 @@ impl Activation {
         self.destination.row
     }
 
-    pub fn opens_workspace(&self) -> bool {
-        self.heading
-            .is_none_or(|heading| heading.primary == ProjectPrimary::OpenFolder)
+    /// Whether this goes somewhere: to a workspace, or to a project's page.
+    pub fn navigates(&self) -> bool {
+        self.heading != Some(ProjectPrimary::Retry)
     }
 
     pub fn resolve<'a>(&self, model: &'a SidebarModel) -> Option<Current<'a>> {
         let current = self.destination.resolve(model)?;
         if let Some(heading) = self.heading
-            && current
-                .project()
-                .and_then(|project| ProjectPrimary::of(project, heading.listed))
-                != Some(heading.primary)
+            && current.project().and_then(ProjectPrimary::of) != Some(heading)
         {
             return None;
         }
         Some(current)
     }
 
+    /// What a project's heading does; `None` for a row that opens its own
+    /// workspace.
     pub fn heading_action(&self, current: &Current<'_>) -> Option<SidebarAction> {
-        Some(self.heading?.primary.action(current.project()?))
+        Some(self.heading?.action(current.project()?))
     }
 }
 

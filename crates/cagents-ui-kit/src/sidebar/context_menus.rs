@@ -38,6 +38,7 @@ pub(super) enum ContextCommand<'a> {
     ShowCheckouts(ProjectId, crate::settings::SidebarWorktrees),
     MarkRead(ProjectId, WorktreeId),
     MarkDone(SelectionRow),
+    Fold(ProjectId),
 }
 
 /// What a worktree's chats leave its row to offer.
@@ -68,6 +69,7 @@ impl widget::menu::Action for ContextCommand<'_> {
                 SidebarAction::MarkWorktreeRead(*project, *worktree)
             }
             Self::MarkDone(row) => SidebarAction::MarkDone(*row),
+            Self::Fold(project) => SidebarAction::ToggleProject(*project),
             Self::ShowCheckouts(_, global) if !global.shows_checkouts() => {
                 SidebarAction::ToggleCheckouts
             }
@@ -153,6 +155,9 @@ pub(super) struct ProjectMenus<'a> {
     /// How many of the project's pull requests wait for the person's review,
     /// or `None` where the project has no list of them to open.
     pub(super) pull_requests: Option<usize>,
+    /// Whether the project is unfolded, where its row has no chevron to fold
+    /// it with.
+    pub(super) fold: Option<bool>,
 }
 
 /// How many rows Delete in a row's menu deletes, or `None` where it has
@@ -354,6 +359,7 @@ pub(super) fn context_controls_with_display<'a>(
     let offers_nothing = selection_count
         .is_none_or(|count| count > 1 && deletion_count(worktree_id, &menus, count).is_none());
     let pull_requests = menus.pull_requests;
+    let fold = menus.fold.filter(|_| selection_count == Some(1));
     if modal_open || offers_nothing {
         return content.into();
     }
@@ -373,6 +379,7 @@ pub(super) fn context_controls_with_display<'a>(
                 unborn,
                 steward,
                 pull_requests,
+                fold,
             },
             selection_count,
         );
@@ -397,6 +404,19 @@ pub(super) fn context_controls_with_display<'a>(
                     ContextCommand::MarkDone(SelectionRow::Worktree(project_id, worktree)),
                 ));
             }
+            entries.push(Item::Divider);
+        }
+        if let Some(expanded) = fold {
+            let (label, icon) = if expanded {
+                ("Collapse", Icon::ChevronDown)
+            } else {
+                ("Expand", Icon::ChevronRight)
+            };
+            entries.push(Item::Button(
+                label.into(),
+                Some(icon.handle()),
+                ContextCommand::Fold(project_id),
+            ));
             entries.push(Item::Divider);
         }
         for (label, icon, command) in &commands {

@@ -20124,6 +20124,7 @@ pub(super) fn context_inspector_test_app(with_focused_card: bool) -> Cagents {
     Cagents {
         bot_chat_sought: None,
         bot_places: bot_place::State::default(),
+        project_page: project_page::State::default(),
         startup_gate: startup_gate::State::default(),
         decision_inbox: decision_inbox::State::default(),
         workspace,
