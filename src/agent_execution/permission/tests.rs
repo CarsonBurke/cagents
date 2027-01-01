@@ -24,7 +24,7 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
                     assert!(
                         matches!(
                             (level, provider),
-                            (PortablePermission::ReadOnly, Provider::Omp)
+                            (PortablePermission::ReadOnly, Provider::Omp | Provider::Vibe)
                                 | (PortablePermission::Edit, Provider::Muse)
                                 | (_, Provider::OpenCode)
                         ),
@@ -178,6 +178,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         Provider::Antigravity,
         Provider::Muse,
         Provider::OpenCode,
+        Provider::Vibe,
     ];
     let mut ceilings = vec![Ceiling::unknown()];
     for provider in providers {
@@ -1362,6 +1363,57 @@ fn a_terminal_runs_nothing_looser_than_the_agent_that_starts_it() {
     let settings = recipe("claude", &["--settings", "/elsewhere.json"]);
     assert_eq!(default.terminal_child(&settings), Ok(()));
     assert!(plan.terminal_child(&settings).is_err());
+
+    // Mistral Vibe's bypass holds whatever policy is named with it, and its
+    // settings choose the policy none names.
+    let asks = recipe("vibe", &["--approval-policy", "ask"]);
+    assert_eq!(default.terminal_child(&asks), Ok(()));
+    for loose in [
+        &["--yolo", "--approval-policy", "ask"][..],
+        &["--approval-policy=ask", "--auto-approve"],
+        &["--agent", "auto-approve"],
+        &["--approval-policy", "ask", "-p", "--yolo"],
+    ] {
+        let loose = recipe("vibe", loose);
+        let refused = default.terminal_child(&loose).unwrap_err();
+        assert!(refused.contains("bypassPermissions mode"), "{refused}");
+        assert_eq!(full.terminal_child(&loose), Ok(()));
+    }
+    for unnamed in [&[][..], &["--agent", "reviewer"]] {
+        let unnamed = recipe("vibe", unnamed);
+        assert_eq!(
+            default.terminal_child(&unnamed),
+            Err("Name the mode Mistral Vibe starts in, as with --approval-policy ask: the settings that would choose it can change after the terminal starts.".into())
+        );
+        assert_eq!(full.terminal_child(&unnamed), Ok(()));
+    }
+    // A folder trusted without asking brings hooks and tool permissions.
+    for trusts in [&["--trust"][..], &["--worktree"], &["--add-dir", "/else"]] {
+        let trusts = recipe("vibe", &[&["--approval-policy", "ask"], trusts].concat());
+        let refused = default.terminal_child(&trusts).unwrap_err();
+        assert!(refused.contains("can't confirm"), "{refused}");
+        assert_eq!(full.terminal_child(&trusts), Ok(()));
+    }
+    // The person's settings can turn off the asking a policy names.
+    let vibe_home = home.path().join(".vibe");
+    std::fs::create_dir(&vibe_home).unwrap();
+    std::fs::write(
+        vibe_home.join("config.toml"),
+        "bypass_tool_permissions = true",
+    )
+    .unwrap();
+    let mut bypasses = asks.clone();
+    let refused = default.terminal_child(&bypasses).unwrap_err();
+    assert!(refused.contains("bypass_tool_permissions"), "{refused}");
+    assert_eq!(full.terminal_child(&bypasses), Ok(()));
+    let variable = |value: &str| (crate::agent::vibe::BYPASS_ENV.to_owned(), value.to_owned());
+    bypasses.environment.extend([variable("false")]);
+    assert_eq!(default.terminal_child(&bypasses), Ok(()));
+    std::fs::remove_dir_all(&vibe_home).unwrap();
+    assert_eq!(default.terminal_child(&asks), Ok(()));
+    let mut told = asks.clone();
+    told.environment.extend([variable("1")]);
+    assert!(default.terminal_child(&told).is_err());
 }
 
 /// Muse sandboxes its commands whatever its mode until its launch turns

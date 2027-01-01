@@ -14,6 +14,7 @@ pub fn page(provider: Provider) -> &'static str {
         Provider::Antigravity => "https://antigravity.google/docs/cli/install",
         Provider::Muse => "https://dev.meta.ai/docs/muse-code",
         Provider::OpenCode => "https://opencode.ai/docs",
+        Provider::Vibe => "https://docs.mistral.ai/vibe/code/overview",
     }
 }
 
@@ -27,6 +28,7 @@ pub fn command(provider: Provider) -> &'static str {
         Provider::Antigravity => "curl -fsSL https://antigravity.google/cli/install.sh | bash",
         Provider::Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
         Provider::OpenCode => "curl -fsSL https://opencode.ai/install | bash",
+        Provider::Vibe => "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
     }
 }
 

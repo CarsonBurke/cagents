@@ -98,7 +98,7 @@ impl State {
 }
 
 impl Cagents {
-    fn bot_summary(&self, id: Uuid) -> Option<&crate::automations::Summary> {
+    pub(super) fn bot_summary(&self, id: Uuid) -> Option<&crate::automations::Summary> {
         self.automation_ui
             .summaries()
             .iter()
@@ -341,12 +341,12 @@ impl Cagents {
         {
             return None;
         }
-        self.leave_bot_place()
+        self.leave_workspace()
     }
 
     /// Goes back to where the person was before the place on screen, which
     /// they are done with: `None` where there is nowhere to go.
-    fn leave_bot_place(&mut self) -> Option<Task<Message>> {
+    pub(super) fn leave_workspace(&mut self) -> Option<Task<Message>> {
         let here = self.active_workspace_destination();
         let action = self.workspace_before(here)?;
         let left = self.dispatch(Message::Sidebar(action));
@@ -363,7 +363,7 @@ impl Cagents {
             Some(page) if self.page_is_here() => self.take_page_away(page),
             _ => Task::none(),
         };
-        let left = match self.leave_bot_place() {
+        let left = match self.leave_workspace() {
             Some(left) => {
                 if let Some(said) = self.automation_ui.take_notice() {
                     self.status = Some(TransientNotice::success(Raised::Asked, said));
@@ -430,15 +430,13 @@ impl Cagents {
 
     /// Takes the page out of the strip on screen. It keeps what it shows.
     fn take_page_away(&mut self, page: CardId) -> Task<Message> {
-        self.file_page_apart(page);
+        self.file_utility_apart(page, BotPlace::Shared.strip());
         let removed = self.workspace.remove_cards(&HashSet::from([page]));
         self.apply_viewport(removed, true, DurableChange::Navigation)
     }
 
-    /// Files the bots' page with what concerns every bot, out of any other
-    /// strip.
-    fn file_page_apart(&mut self, page: CardId) {
-        let strip = BotPlace::Shared.strip();
+    /// Files utility pane `page` in `strip` alone, out of every other.
+    pub(super) fn file_utility_apart(&mut self, page: CardId, strip: PathBuf) {
         let durable = Arc::make_mut(&mut self.durable);
         for channel in &mut durable.channels {
             channel.cards.retain(|card| *card != page);
@@ -514,7 +512,7 @@ impl Cagents {
             }
         }
         if let Some(page) = page {
-            self.file_page_apart(page);
+            self.file_utility_apart(page, BotPlace::Shared.strip());
         }
         for (card, strip, unstarted) in moves {
             // One kept in this window alone could no longer be started.
@@ -671,7 +669,7 @@ impl Cagents {
             return match empty {
                 true if arrived => self.open_utility_card(CardKind::Automations),
                 true => self
-                    .leave_bot_place()
+                    .leave_workspace()
                     .unwrap_or_else(|| self.open_utility_card(CardKind::Automations)),
                 false => Task::none(),
             };
@@ -700,7 +698,7 @@ impl Cagents {
             let elsewhere =
                 self.automation_ui.holds_unsaved() && self.page_place() != BotPlace::Bot(id);
             if (left_page || elsewhere && !arrived)
-                && let Some(left) = self.leave_bot_place()
+                && let Some(left) = self.leave_workspace()
             {
                 return left;
             }

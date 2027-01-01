@@ -118,6 +118,7 @@ impl From<UsageSnapshot> for UsageReading {
 pub struct Report {
     pub sampled_at: u64,
     pub caller: Option<Caller>,
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub accounts: Vec<AccountInfo>,
     pub diagnostics: Vec<String>,
 }

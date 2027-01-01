@@ -405,6 +405,7 @@ pub enum Action {
     /// a neighbour can deliver the neighbour's entry first.
     UnhoverTab(CardId),
     RenameChannel(crate::model::ChannelId),
+    RenameProject(crate::model::ProjectId),
     Rename(CardId),
     RenameChanged(String),
     RenameSubmit,
@@ -413,6 +414,9 @@ pub enum Action {
     /// registry's edge renames the pane or channel, so only a refusal says
     /// anything.
     AgentNameRemoved(Result<(), super::request_failure::Failure>),
+    /// The daemon answered a rename of a project, whose name the registry's
+    /// edge changes too.
+    ProjectRenamed(Result<(), super::request_failure::Failure>),
     CloseOthers(CardId),
     CloseToRight(CardId),
     Clone(CardId),
@@ -447,6 +451,7 @@ pub enum Action {
 enum RenameTarget {
     Pane(CardId),
     Channel(crate::model::ChannelId),
+    Project(crate::model::ProjectId),
 }
 
 /// What submitting a rename's draft does.
@@ -1142,6 +1147,19 @@ impl Cagents {
                 return Some(row);
             }
         }
+        // A bot's panes are behind its row, which is the project's if it works
+        // in one.
+        if let Some(id) = self.card_bot_place(card)
+            && let Some(project) = self
+                .sidebar_model
+                .bots
+                .iter()
+                .find(|bot| bot.id == id)
+                .and_then(|bot| bot.project)
+        {
+            self.sidebar_state.reveal_project(project);
+            return Some(sidebar::SelectionRow::Bot(id));
+        }
         let destination = self.active_workspace_destination()?;
         let (project, row) = self.sidebar_model.projects.iter().find_map(|project| {
             let row = match destination {
@@ -1267,6 +1285,13 @@ impl Cagents {
                 self.chrome_ui.rename = Some((RenameTarget::Channel(id), channel.title.clone()));
                 self.enter_rename()
             }
+            Action::RenameProject(id) => {
+                let Some(project) = self.sidebar_model.project(id) else {
+                    return Task::none();
+                };
+                self.chrome_ui.rename = Some((RenameTarget::Project(id), project.name.clone()));
+                self.enter_rename()
+            }
             Action::Rename(id) => {
                 let Some(card) = self.card_state(id) else {
                     return Task::none();
@@ -1293,6 +1318,15 @@ impl Cagents {
                 }
                 Task::none()
             }
+            Action::ProjectRenamed(result) => {
+                if let Err(failure) = result {
+                    self.status = Some(
+                        TransientNotice::error(Raised::Asked, "Couldn't rename the project.")
+                            .with_details(failure.cause()),
+                    );
+                }
+                Task::none()
+            }
             Action::RenameSubmit => {
                 if self.chrome_ui.rename.is_some() && self.refuse_workspace_write() {
                     return Task::none();
@@ -1313,9 +1347,16 @@ impl Cagents {
                         target if self.agent_name(target).is_some() => {
                             self.remove_agent_name(target)
                         }
+                        RenameTarget::Project(id) => match self.project_folder_name(id) {
+                            Some(folder) => self.rename_project(id, folder),
+                            None => Task::none(),
+                        },
                         RenameTarget::Channel(_) | RenameTarget::Pane(_) => Task::none(),
                     };
                 };
+                if let RenameTarget::Project(id) = target {
+                    return self.rename_project(id, title);
+                }
                 // Submitting the agent's name as the field opened with it
                 // makes it the person's, which no agent then changes.
                 let restore = self.dismiss_rename();
@@ -1337,6 +1378,7 @@ impl Cagents {
                         self.persist();
                         return restore;
                     }
+                    RenameTarget::Project(_) => unreachable!("asked of the daemon above"),
                 };
                 // The card keeps its own title, which clearing the name shows.
                 self.chrome_ui.user_titles.insert(id, title.clone());
@@ -2985,6 +3027,8 @@ impl Cagents {
         match target {
             RenameTarget::Pane(id) => self.chrome_ui.agent_names.get(&id),
             RenameTarget::Channel(id) => self.channel_ui.agent_names.get(&id),
+            // No agent names a project.
+            RenameTarget::Project(_) => None,
         }
         .map(String::as_str)
     }
@@ -2994,7 +3038,7 @@ impl Cagents {
     fn rename_draft(&self, target: RenameTarget, draft: &str) -> RenameDraft {
         // The daemon stores a channel's name shortened, as the agent's was.
         let name = match target {
-            RenameTarget::Pane(_) => normalize_card_name(draft),
+            RenameTarget::Pane(_) | RenameTarget::Project(_) => normalize_card_name(draft),
             RenameTarget::Channel(_) => crate::workspace_model::channel_title(draft),
         };
         let Some(name) = name else {
@@ -3003,6 +3047,7 @@ impl Cagents {
         let given = match target {
             RenameTarget::Pane(id) => self.chrome_ui.user_titles.contains_key(&id),
             RenameTarget::Channel(id) => self.channel_has_given_name(id),
+            RenameTarget::Project(id) => self.project_folder_name(id).is_some(),
         };
         if !given && self.agent_name(target) == Some(name.as_str()) {
             RenameDraft::AgentsName
@@ -3021,6 +3066,7 @@ impl Cagents {
         let target = match target {
             RenameTarget::Pane(id) => RemoveAgentName::Pane(id),
             RenameTarget::Channel(id) => RemoveAgentName::Channel(id),
+            RenameTarget::Project(_) => return restore,
         };
         let context = transport::Context::capture();
         let removal = cosmic::task::future(async move {
@@ -3050,6 +3096,58 @@ impl Cagents {
             Message::ChromeUi(Action::AgentNameRemoved(result))
         });
         Task::batch([restore, removal])
+    }
+
+    /// The name of the project's folder, where the project is called something
+    /// else.
+    fn project_folder_name(&self, id: crate::model::ProjectId) -> Option<String> {
+        let project = self.sidebar_model.project(id)?;
+        let folder = crate::workspace_model::repository_display_name(
+            &project.repository,
+            project.primary.as_deref(),
+        );
+        (folder != project.name).then_some(folder)
+    }
+
+    /// Asks the daemon, as the person, to name project `id`. Every window, this
+    /// one too, then shows the name as the registry's edge arrives.
+    fn rename_project(&mut self, id: crate::model::ProjectId, name: String) -> Task<Message> {
+        use super::{
+            request_failure::{Activity, Failure},
+            work_ui::transport,
+        };
+        let restore = self.dismiss_rename();
+        let Some(project) = self.sidebar_model.project(id) else {
+            return restore;
+        };
+        if project.name == name {
+            return restore;
+        }
+        let request = crate::terminal_ipc::named::RenameProject {
+            repository: project.repository.clone(),
+            name,
+        };
+        let context = transport::Context::capture();
+        let rename = cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                let activity = Activity::RenameProject;
+                let scoped = context.is_scoped();
+                let mut client =
+                    context.connect_for(false, transport::Purpose::Mutation, activity)?;
+                match client.rename_project(request) {
+                    Ok(Some(_)) => Ok(()),
+                    Ok(None) => Err(crate::device_service::selected_outdated(
+                        "can't rename projects",
+                    )
+                    .into()),
+                    Err(error) => Err(Failure::control(error, activity, scoped)),
+                }
+            })
+            .await
+            .unwrap_or_else(|error| Err(Failure::of(Activity::RenameProject, error)));
+            Message::ChromeUi(Action::ProjectRenamed(result))
+        });
+        Task::batch([restore, rename])
     }
 
     /// Gives channel `id` back the name its conversation gives it, which an
@@ -3274,6 +3372,32 @@ impl Cagents {
         )
     }
 
+    fn project_rename_copy(
+        &self,
+        id: crate::model::ProjectId,
+        draft: RenameDraft,
+    ) -> (Cow<'_, str>, &'static str, Option<&'static str>) {
+        let folder = self.project_folder_name(id);
+        let (caption, submit) = match draft {
+            RenameDraft::Blank => (
+                "The project takes its folder's name.",
+                folder.is_some().then_some("Use folder's name"),
+            ),
+            RenameDraft::AgentsName | RenameDraft::Named => {
+                ("The folder itself keeps its name.", Some("Rename"))
+            }
+        };
+        let placeholder = folder.map_or_else(
+            || {
+                (self.sidebar_model.project(id)).map_or("Project name".into(), |project| {
+                    project.name.as_str().into()
+                })
+            },
+            Cow::Owned,
+        );
+        (placeholder, caption, submit)
+    }
+
     pub(super) fn pane_rename_surface(&self) -> Option<Element<'_, Message>> {
         let (target, draft) = self.chrome_ui.rename.as_ref()?;
         let kind = self.rename_draft(*target, draft);
@@ -3282,6 +3406,7 @@ impl Cagents {
         let (placeholder, caption, submit) = match target {
             RenameTarget::Pane(id) => self.pane_rename_copy(*id, kind),
             RenameTarget::Channel(id) => self.channel_rename_copy(*id, kind),
+            RenameTarget::Project(id) => self.project_rename_copy(*id, kind),
         };
         let hold = self.workspace_write_hold_reason();
         let caption = hold.unwrap_or(caption);
@@ -3294,6 +3419,7 @@ impl Cagents {
                     design::heading(match target {
                         RenameTarget::Pane(_) => "Rename pane",
                         RenameTarget::Channel(_) => "Rename channel",
+                        RenameTarget::Project(_) => "Rename project",
                     })
                     .into(),
                     crate::ui_controls::field::text(placeholder, draft)

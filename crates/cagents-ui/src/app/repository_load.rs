@@ -280,7 +280,9 @@ pub(super) fn load_project(
             kind: ProjectKind::Folder,
             existence: Existence::Open,
         },
-        name_from_checkout: true,
+        // A folder is known by its path, so one that is called something
+        // else was given that name.
+        name_from_checkout: false,
         repository: None,
         primary: None,
         missing_checkout: None,

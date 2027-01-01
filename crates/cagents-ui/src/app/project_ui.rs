@@ -151,6 +151,9 @@ pub struct State {
     /// Repositories a load has opened in this window: those whose open the
     /// window has published, or found the registry already holding.
     pub(super) opened: HashSet<PathBuf>,
+    /// Projects the registry calls something else than their checkouts do. The
+    /// person named them, so a later read of the checkout doesn't.
+    pub(super) given_names: HashSet<PathBuf>,
     pub(super) held_repository_opens: HashMap<ProjectId, super::repository_loaded::HeldOpen>,
     pub(super) held_repository_publications: HashMap<ProjectId, (uuid::Uuid, PathBuf)>,
     /// Deletions the user has confirmed, by worktree, until each resolves. A
@@ -1715,6 +1718,7 @@ impl Cagents {
         };
         self.refresh_sidebar_channels();
         let worktree_owners = self.refresh_sidebar_worktree_panes();
+        let page = self.close_page_of_gone(id);
         self.persist();
         // The heading had the keyboard while the project's sessions closed.
         // Where that brought another pane to the front, the pane takes it.
@@ -1731,6 +1735,7 @@ impl Cagents {
         Task::batch([
             select,
             keyboard,
+            page,
             worktree_owners,
             self.lifecycle_sweep(),
             self.sync_chrome(),
@@ -1859,7 +1864,8 @@ impl Cagents {
                 | Action::ConfirmDelete
                 | Action::RetryDelete(_)
                 | Action::Command {
-                    command: ProjectCommand::ResetSidebarOrder
+                    command: ProjectCommand::Rename
+                        | ProjectCommand::ResetSidebarOrder
                         | ProjectCommand::MoveUp
                         | ProjectCommand::MoveDown
                         | ProjectCommand::NewTerminal
@@ -2085,6 +2091,10 @@ impl Cagents {
                             None,
                         );
                     }
+                    ProjectCommand::Rename => {
+                        return self
+                            .update_chrome(super::chrome_ui::Action::RenameProject(project_id));
+                    }
                     ProjectCommand::ResetSidebarOrder => {
                         self.publish_model_edit(
                             crate::workspace_model::ModelEdit::ResetNavigation {
@@ -2174,6 +2184,12 @@ impl Cagents {
                         return cosmic::task::message(Message::Sidebar(
                             SidebarAction::NewChannel { project_id },
                         ));
+                    }
+                    ProjectCommand::NewBot => {
+                        self.project_ui.dialog = None;
+                        return cosmic::task::message(Message::Sidebar(SidebarAction::NewBot {
+                            project: Some(project_id),
+                        }));
                     }
                     ProjectCommand::NewWorktree => {
                         self.project_ui.dialog = None;

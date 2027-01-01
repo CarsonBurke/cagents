@@ -1,10 +1,16 @@
 package dev.cagents.mobile
 
+import dev.cagents.mobile.client.Conversation
+import dev.cagents.mobile.client.firstMessage
+import dev.cagents.mobile.protocol.ConversationState
 import dev.cagents.mobile.protocol.DeliveryKind
+import dev.cagents.mobile.protocol.Item
 import dev.cagents.mobile.protocol.ItemBody
+import dev.cagents.mobile.protocol.Role
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /** The headings the desktop's rows give (`Runtime::delivery_heading`), so phone and desktop agree. */
@@ -69,6 +75,25 @@ class DeliveryHeadingTest {
         assertFalse(fails("Agent \"Review\" failed", DeliveryKind.Report, from = "Teammate"))
         assertFalse(fails("Run the tests · failed", DeliveryKind.Report))
         assertFalse(fails("Monitor event: the tests · failed"))
+    }
+
+    private val task = ItemBody.Delivery(DeliveryKind.Message, from = "Tidy the release notes and links", sender = "a3d7ff73", body = "Check every link.")
+
+    private fun chat(vararg bodies: ItemBody, state: ConversationState = ConversationState()) = Conversation(
+        "s", state,
+        bodies.mapIndexed { at, body -> Item("$at", if (at % 2 == 0) Role.User else Role.Assistant, body) },
+        loaded = true,
+    )
+
+    @Test
+    fun aChatBeginsOnlyWhereNothingComesBefore() {
+        val asked = ItemBody.Text("Look here")
+        assertEquals("0", chat(asked, ItemBody.Text("Done")).firstMessage?.id)
+        assertEquals("0", chat(task, ItemBody.Text("Done")).firstMessage?.id)
+        assertNull(chat(task, state = ConversationState(hasEarlier = true)).firstMessage)
+        assertNull(chat(task, state = ConversationState(loadingEarlier = true)).firstMessage)
+        // The computer says itself that it left some out.
+        assertNull(chat(ItemBody.Delivery(DeliveryKind.Notice, summary = "Earlier messages are not shown"), task).firstMessage)
     }
 
     @Test

@@ -550,6 +550,27 @@ impl Cagents {
         }
     }
 
+    /// Keeps `id`, just filed in a strip beside `source`, in this window
+    /// alone where `source` is too, such as a project's page. A strip takes
+    /// no new shared pane, and beside one of these nothing needs to say so.
+    /// One filed in a channel is shared with it instead.
+    pub(in crate::app) fn retain_beside_local(&mut self, id: CardId, source: Option<CardId>) {
+        let in_channel = self
+            .durable
+            .channels
+            .iter()
+            .any(|channel| channel.cards.contains(&id));
+        let beside_local = source.is_some_and(|source| {
+            self.durable.local_only_cards.contains(&source)
+                || self
+                    .card_state(source)
+                    .is_some_and(|source| source.kind.is_utility())
+        });
+        if beside_local && !in_channel {
+            self.retain_local_pane(id);
+        }
+    }
+
     pub(in crate::app) fn reserve_terminal_creation(&mut self, id: CardId) {
         // Reserve in the selected, registered view. A directory under a
         // folder project may belong to a shared child not yet loaded locally;

@@ -799,6 +799,25 @@ impl Cagents {
             // panes when it changes them.
             self.browser_agents.known_through(*sequence);
         }
+        if let ModelUpdate::Committed {
+            receipt,
+            edit:
+                ModelEdit::OpenProject {
+                    repository, name, ..
+                }
+                | ModelEdit::ReopenProject {
+                    repository, name, ..
+                },
+            ..
+        } = &update
+            && receipt
+                .effects
+                .projects
+                .iter()
+                .any(|held| held.repository == *repository && held.name != *name)
+        {
+            self.project_ui.given_names.insert(repository.clone());
+        }
         let update = match update {
             ModelUpdate::Committed {
                 receipt,
@@ -887,6 +906,9 @@ impl Cagents {
             && &project.repository == repository
             && self.workspace_model.project(repository) == Some(project)
             && !self.workspace_model.closed_projects.contains(repository)
+            && !self.sidebar_model.projects.iter().any(|shown| {
+                shown.repository == *repository && shared_project_name(shown, project).is_some()
+            })
     }
 
     pub(super) fn presentation_scope_for_update(
@@ -3344,6 +3366,7 @@ impl Cagents {
             return Adoption::Retained;
         }
         if let Some(project_id) = self.project_for_repository(&shared.repository) {
+            let renamed = self.show_shared_project_name(project_id, shared);
             if crate::device::is_remote()
                 && !self
                     .device_ui
@@ -3357,37 +3380,58 @@ impl Cagents {
                     Some(shared.kind),
                 ));
             }
-            if let Some(name) = self
-                .sidebar_model
-                .project(project_id)
-                .and_then(|project| learned_project_name(project, shared))
-            {
-                let project = self
-                    .sidebar_model
-                    .projects
-                    .iter_mut()
-                    .find(|project| project.id == project_id)
-                    .expect("the project was just matched");
-                project.set_name(name.to_owned());
-                if let Some(session) = &self.session {
-                    session.save_project(ProjectState {
-                        id: project_id,
-                        generation: 0,
-                        repository: shared.repository.clone(),
-                        name: name.to_owned(),
-                        kind: shared.kind,
-                        existence: Existence::Open,
-                    });
-                }
-                return Adoption::Applied;
-            }
-            return Adoption::Retained;
+            return if renamed {
+                Adoption::Applied
+            } else {
+                Adoption::Retained
+            };
         }
         if crate::device::is_remote() {
             return self.adopt_device_project(shared);
         }
         self.start_shared_checkout(&shared.repository, Some(shared), None)
             .map_or(Adoption::Retained, Adoption::Opening)
+    }
+
+    /// Whether this window showed another name for the project than the others.
+    fn show_shared_project_name(&mut self, project_id: ProjectId, shared: &ModelProject) -> bool {
+        // Looked at first: borrowing the projects to change them counts as a
+        // change of the sidebar.
+        let Some(name) = self
+            .sidebar_model
+            .project(project_id)
+            .and_then(|project| shared_project_name(project, shared))
+        else {
+            return false;
+        };
+        let project = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .expect("the project was just matched");
+        // No read of the checkout replaces a name that it didn't give.
+        let of_checkout = crate::workspace_model::repository_display_name(
+            &shared.repository,
+            project.primary.as_deref(),
+        );
+        if name == of_checkout {
+            self.project_ui.given_names.remove(&shared.repository);
+        } else {
+            (self.project_ui.given_names).insert(shared.repository.clone());
+        }
+        project.set_name(name.to_owned());
+        if let Some(session) = &self.session {
+            session.save_project(ProjectState {
+                id: project_id,
+                generation: 0,
+                repository: shared.repository.clone(),
+                name: name.to_owned(),
+                kind: project.kind,
+                existence: Existence::Open,
+            });
+        }
+        true
     }
 
     /// A device's model is already authoritative about its repository. Loading
@@ -3793,7 +3837,7 @@ impl Cagents {
         let name = self
             .workspace_model
             .project(&repository)
-            .and_then(|known| learned_project_name(project, known))
+            .and_then(|known| shared_project_name(project, known))
             .unwrap_or(&project.name)
             .to_owned();
         self.publish_model_edit(ModelEdit::OpenProject {

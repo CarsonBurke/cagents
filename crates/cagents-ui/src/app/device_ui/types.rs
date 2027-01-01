@@ -43,6 +43,8 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::OpenFirstSearchResult
         | SidebarAction::FocusFirstSearchResult
         | SidebarAction::FocusProjectGrip(_)
+        // Its files are read on the device.
+        | SidebarAction::OpenProjectPage(_)
         | SidebarAction::Resize { .. }
         | SidebarAction::ResizeFinished
         | SidebarAction::ScrollProjects(_)
@@ -82,7 +84,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::BotSearchChanged(_)
         | SidebarAction::OpenBot(_)
         | SidebarAction::TogglePinBot { .. }
-        | SidebarAction::NewBot
+        | SidebarAction::NewBot { .. }
         | SidebarAction::AddBuiltinBot(_)
         | SidebarAction::Bots(_)
         | SidebarAction::NextDecision
@@ -187,8 +189,10 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         } => match command {
             ProjectCommand::NewTerminal
             | ProjectCommand::NewChannel
+            | ProjectCommand::NewBot
             | ProjectCommand::CopyPath
             | ProjectCommand::CopyBranch
+            | ProjectCommand::Rename
             | ProjectCommand::MoveUp
             | ProjectCommand::MoveDown
             | ProjectCommand::ResetSidebarOrder

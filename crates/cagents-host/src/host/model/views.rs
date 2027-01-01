@@ -1960,6 +1960,46 @@ fn rehome_shown_agents(
     Ok(())
 }
 
+/// Refuses to delete a channel or project that holds a pane a client of
+/// `protocol` is not shown, because it predates the pane's provider. Its
+/// window counted only the chats it knows when it asked the person, or saw
+/// none and didn't ask.
+pub(in crate::host) fn require_shown(
+    db: &Connection,
+    edit: &ModelEdit,
+    protocol: u16,
+) -> Result<(), EditError> {
+    use crate::agent::for_older;
+
+    if protocol == crate::terminal_ipc::PROTOCOL_VERSION {
+        return Ok(());
+    }
+    let (holder, scopes) = match edit {
+        ModelEdit::DeleteChannel { id } => ("channel", vec![Scope::Channel(*id)]),
+        ModelEdit::CloseProject { repository }
+        | ModelEdit::CloseConfirmedProject { repository, .. } => (
+            "project",
+            store::project_scopes(db, repository_key(repository)?)?,
+        ),
+        _ => return Ok(()),
+    };
+    for scope in scopes {
+        let view = store::read(db, &scope)?;
+        if let Some(pane) = view
+            .panes
+            .iter()
+            .find(|pane| !for_older::is_known(protocol, *pane))
+        {
+            return Err(EditError::ChangeRefused(format!(
+                "This {holder} holds \"{}\", a chat that only a newer cagents can show. \
+                 Update cagents here, or close the {holder} from a newer one.",
+                pane.shown_title()
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn record_project_removal(
     db: &Connection,
     repository: &Path,

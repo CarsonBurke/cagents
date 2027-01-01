@@ -27,6 +27,7 @@ pub enum Scope {
 pub struct StoppedSessions {
     /// The conversations [`super::Operation::Resume`] may reopen, one for
     /// each lineage, the most recently active first.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub sessions: Vec<Stopped>,
     /// Stopped chats in scope that only their pane in the app can reopen,
     /// such as one whose provider never recorded a conversation.

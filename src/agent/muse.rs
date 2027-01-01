@@ -94,6 +94,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--approval-judge",
         "--sandbox-network",
     ],
+    new_conversation_options: &[],
     switches: &[
         "--parallel-tool-calls",
         "--no-parallel-tool-calls",
@@ -127,6 +128,9 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         // Contributor mode stays off for cagents' ACP sessions.
         acp_args: &["acp", "--contributor-mode", "off"],
         mode_option: "--approval-mode",
+        unassured_modes: &[],
+        mode_switches: &[],
+        mode_fallback_option: None,
         effort_option: "--reasoning-effort",
         // Its terminal's approval modes, which its sessions call "Ask before
         // unmatched actions", "Ask on request" and "Allow all". The session's
@@ -136,7 +140,8 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
             ("on-request", "auto"),
             ("never", "bypassPermissions"),
         ],
-        default_mode: "on-request",
+        default_mode: Some("on-request"),
+        names_default_mode: true,
     }),
     chat_title: "Muse chat",
     family_label: "Muse",

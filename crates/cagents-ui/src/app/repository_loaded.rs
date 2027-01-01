@@ -318,9 +318,11 @@ impl Cagents {
                     return ControlFlow::Break(Task::none());
                 }
                 self.forget_shared_checkout(repository);
+                loaded.name_from_checkout &= !self.project_ui.given_names.contains(repository);
                 if !loaded.name_from_checkout {
                     // A read from a linked worktree can lack a backlink to a
-                    // separate primary. Keep the name already learned for it.
+                    // separate primary, and the person can have named the
+                    // project. Keep the name it already has.
                     let learned = self
                         .workspace_model
                         .project(repository)

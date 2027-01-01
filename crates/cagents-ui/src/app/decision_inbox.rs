@@ -506,7 +506,8 @@ impl Cagents {
     /// row leads to come last.
     fn cards_in_sidebar_order(&self) -> Vec<CardId> {
         use crate::sidebar::SelectionRow;
-        // The bots stand over the projects.
+        // The bots that work in no one project stand over the projects, and
+        // each other over the channels of its own.
         let mut theirs: HashMap<_, Vec<_>> = HashMap::new();
         if !self.sidebar_model.bots.is_empty() {
             for card in &self.durable.cards {
@@ -519,6 +520,7 @@ impl Cagents {
             .sidebar_model
             .bots
             .iter()
+            .filter(|bot| bot.project.is_none())
             .filter_map(|bot| theirs.remove(&bot.id))
             .flatten()
             .collect();
@@ -533,6 +535,7 @@ impl Cagents {
                             .flat_map(|channel| &channel.cards),
                     ),
                     SelectionRow::Card(card) => order.push(card),
+                    SelectionRow::Bot(id) => order.extend(theirs.remove(&id).unwrap_or_default()),
                     SelectionRow::Project(_) | SelectionRow::Worktree(..) => {}
                 }
             }
