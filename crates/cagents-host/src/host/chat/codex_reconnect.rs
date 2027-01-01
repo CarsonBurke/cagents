@@ -128,7 +128,7 @@ fn is_old_durable_codex(source: &Session, live: &HostSessionProof) -> bool {
 /// How the retained server of a saved Codex chat stopped.
 pub(super) enum Stopped {
     /// Its holder parked it, and recorded the settings it ran with.
-    Parked(CodexParkedProof),
+    Parked(Box<CodexParkedProof>),
     /// It ended in another way, such as by itself or by being killed. That
     /// leaves no record, so the processes there are have to show it.
     Ended,
@@ -155,7 +155,7 @@ fn stopped(
         return Ok(None);
     }
     if let Some(parked) = parked_proof(source, live)? {
-        return Ok(Some(Stopped::Parked(parked)));
+        return Ok(Some(Stopped::Parked(Box::new(parked))));
     }
     // Only a look: the start proves it again once nothing else can start.
     match require_ended_codex_execution(host, source, &live.boot_id) {
