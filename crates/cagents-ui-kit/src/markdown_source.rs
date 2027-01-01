@@ -414,7 +414,7 @@ struct Blocks {
 }
 
 /// What a paragraph's dollar signs so far leave for the text after them.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 struct Dollars {
     /// Whether one is left that may yet pair with another.
     open: bool,
@@ -423,13 +423,32 @@ struct Dollars {
     /// Whether one was escaped. Those after it that open nothing are too, so
     /// that none of them pairs with math after it in their place.
     escaped: bool,
+    /// When only math is rewritten, where those that open nothing were written.
+    /// They stay as they are unless math is handed over after them.
+    text: Vec<usize>,
 }
 
 impl Dollars {
     /// Whether math written in TeX's delimiters, handed over in dollar signs,
     /// could pair with one of them.
-    fn pair(self) -> bool {
+    fn pair(&self) -> bool {
         self.open || self.within > 0
+    }
+
+    /// Escapes those in `out` that open nothing, so that none of them pairs
+    /// with the dollar sign that math is about to be handed over in.
+    fn escape(&mut self, out: &mut String) {
+        let Some(&first) = self.text.first() else {
+            return;
+        };
+        let rest = out.split_off(first);
+        let mut copied = 0;
+        for sign in self.text.drain(..).map(|sign| sign - first) {
+            out.push_str(&rest[copied..sign]);
+            out.push('\\');
+            copied = sign;
+        }
+        out.push_str(&rest[copied..]);
     }
 }
 
@@ -616,7 +635,11 @@ impl Blocks {
         }
         if !continues(text) {
             self.span = 0;
-            self.dollars = Dollars::default();
+            // A quote's next line may go on with its paragraph all the same.
+            self.dollars = Dollars {
+                text: std::mem::take(&mut self.dollars.text),
+                ..Dollars::default()
+            };
         }
         let trailing_indent = if quoted > 0 && text.as_bytes().get(content) == Some(&b'\t') {
             // A quote marker can consume the first column of a tab, with
@@ -1087,15 +1110,17 @@ fn inline(
                     Math::Inline(end) => {
                         // `$\(…\)$` or `$$\[…\]$$`: math, which the parser
                         // knows was written in TeX's delimiters.
-                        let dollars = if closer == Closer::Bracket { "$$" } else { "$" };
+                        let signs = if closer == Closer::Bracket { "$$" } else { "$" };
                         out.push_str(&text[copied..at]);
-                        out.push_str(dollars);
+                        dollars.escape(out);
+                        out.push_str(signs);
                         out.push_str(&text[at..end]);
-                        out.push_str(dollars);
+                        out.push_str(signs);
                         (at, copied) = (end, end);
                     }
                     Math::Lines => {
                         out.push_str(&text[copied..at]);
+                        dollars.escape(out);
                         out.push_str("$$");
                         out.push_str(&text[at..]);
                         *display = Some(Display {
@@ -1152,10 +1177,13 @@ fn inline(
                         Math::Inline(_) | Math::Not => {}
                     }
                 }
-                if prose.math_only {
-                    dollars.open = !dollars.open;
-                } else if dollars.within > 0 {
+                if dollars.within > 0 {
                     dollars.within -= 1;
+                } else if prose.math_only {
+                    match dollar(text, at, prose) {
+                        (Dollar::Opens(signs), _) => dollars.within = signs,
+                        _ => dollars.text.push(out.len() + at - copied),
+                    }
                 } else if !prose.code {
                     let (sign, known) = dollar(text, at, prose);
                     if !known {
