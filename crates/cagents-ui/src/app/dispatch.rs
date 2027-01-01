@@ -1938,7 +1938,7 @@ impl Cagents {
                 self.give_up_unsent_changes(LeavingBy::Update);
                 keyboard.chain(self.update_update_ui(update))
             }
-            // A tab whose chat still has something going is only put away.
+            // A tab whose chat goes on without the person is only put away.
             Message::CloseCard(id) => self
                 .put_away(id)
                 .unwrap_or_else(|| self.end_chat_asking(id)),

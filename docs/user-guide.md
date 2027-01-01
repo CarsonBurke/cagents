@@ -1889,7 +1889,8 @@ next run goes on in it. Where each run has a chat
 of its own, writing a message in one, or opening an earlier run again, makes that
 chat yours: it stays, and the next run starts a new one. So does selecting a run
 that works in a terminal.
-Closing the tab while the run waits only puts the tab away; **End chat** ends it.
+Closing the tab while the run works only puts the tab away; **End chat** ends it.
+Closing it while the run waits for you ends the run, and asks first.
 
 ### When runs start, wait or are skipped
 
@@ -3640,7 +3641,7 @@ path.
 Chat work keeps running in the background when you switch worktrees or close
 the window.
 
-Closing a tab never stops a chat. One that is working, waiting for you,
+Closing a tab never stops a chat that is working. One that is working,
 scheduled, or has something you haven't seen only loses its tab: it stays in
 the sidebar and carries on, and nothing of it is deleted. The tab stays closed
 until the chat asks you something or has something you haven't seen; then
@@ -3656,6 +3657,12 @@ from every project. **Delete**, or the bin on the chosen row, throws a message
 away; **Undo** beneath the list brings it back until you close it or open a
 chat. Queued messages can't be thrown away there.
 
+A chat that waits for you, with a question, a plan or something to allow, ends
+with its tab. cagents asks first, and says so if another chat gave it the work.
+What it waited for is withdrawn without an answer, so nothing it asked to do is
+allowed, and **Next decision** no longer counts it. **Ctrl+Shift+Z** or
+**Resume chat** opens it again.
+
 **End chat**, in a tab's menu and the command palette, stops a chat that is
 still working. It asks first. If the background service doesn't answer, cagents
 says so and stops the chat once it does; **Keep it running** in that notice, or
@@ -3665,7 +3672,7 @@ that went on meanwhile, with a new message or on another account, isn't stopped,
 and neither is one whose window closed first, on this computer or another: the
 notice then offers **Stop it** and **Open**. If the chat runs somewhere else by
 then, the notice says so and offers **Open**, to end it there. A terminal that
-runs an agent follows the same rule while the agent is known to be working or
+runs an agent follows the same rules while the agent is known to be working or
 waiting for you.
 
 A chat whose agent isn't running looks like any other, whether it had been idle, you had closed
@@ -3755,8 +3762,8 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 
 ### Close a terminal
 
-- Closing the tab of an agent known to be working or waiting for you keeps the
-  terminal: see
+- Closing the tab of an agent known to be working keeps the terminal, while an
+  agent that waits for you ends with it: see
   [Chats in the background](#chats-in-the-background-closing-and-reconnecting).
 - Closing an idle shell needs no confirmation, nor does one that runs only a command
   built into the shell. One that is running a program, in front or in the

@@ -1,5 +1,6 @@
 use super::*;
-use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat, working_chat, write};
+use crate::app::chat_ui::tests::{chat_runtime_mut, live_chat, texts, working_chat, write};
+use crate::app::decision_inbox::tests::sample_request;
 use crate::app::tests::context_inspector_test_app;
 use workspace_widget::GlobalShortcut as Command;
 
@@ -95,6 +96,205 @@ fn closing_a_working_chats_tab_leaves_the_chat_and_undo_brings_it_back() {
     press(&mut app, Command::ReopenPane);
     assert!(has_tab(&app, working));
     assert_eq!(app.workspace.focused(), Some(working));
+}
+
+/// Holds the turn of the chat `card` up until the person answers, for what
+/// the chat then says it waits for.
+fn hold_up(app: &mut Cagents, card: CardId, kind: Option<crate::chat::RequestKind>) {
+    let handle = chat_runtime_mut(app, card).handle().unwrap().clone();
+    let mut snapshot = (*handle.snapshot()).clone();
+    snapshot.generation += 1;
+    snapshot.ready = true;
+    snapshot.busy = true;
+    snapshot.waiting = kind.is_none();
+    snapshot.requests = kind
+        .map(|kind| sample_request(kind, "asked", "Which one?", ""))
+        .into_iter()
+        .collect();
+    let activity = snapshot.activity();
+    assert!(activity.waits_on_user());
+    handle.publish_snapshot_for_test(snapshot);
+    app.sidebar_state.set_card_activity(
+        card,
+        crate::agent::Activity::new(crate::agent::Provider::Claude, activity),
+    );
+}
+
+/// How many agents Next decision counts as waiting for the person.
+fn awaited(app: &Cagents) -> usize {
+    let queue = app.decision_queue();
+    queue.pending_count() + queue.needs_refresh_count()
+}
+
+/// Closing the tab of a chat that waits for the person ends it, whatever it
+/// waits for, in front or not. Hidden with its tab, it still counted as
+/// waiting, and Next decision brought back what the person had closed.
+#[test]
+fn closing_a_chat_that_waits_for_the_person_ends_it() {
+    use crate::chat::RequestKind::{Approval, Consent, Plan, Question};
+    let kinds = [
+        Some(Question),
+        Some(Approval),
+        Some(Plan),
+        Some(Consent),
+        None,
+    ];
+    for (kind, in_front) in kinds
+        .into_iter()
+        .flat_map(|kind| [(kind, true), (kind, false)])
+    {
+        let mut app = context_inspector_test_app(false);
+        let asking = working_chat(&mut app, "asking");
+        let other = live_chat(&mut app, Some("other"));
+        in_channels(&mut app, &[asking, other], &[]);
+        hold_up(&mut app, asking, kind);
+        drop(app.focus_workspace_card(if in_front { asking } else { other }));
+        assert_eq!(awaited(&app), 1, "{kind:?}");
+
+        drop(app.update(Message::CloseCard(asking)));
+        assert!(app.chat_close_asked(asking), "{kind:?}");
+        assert!(has_tab(&app, asking) && !app.put_away.holds(asking));
+        drop(app.update(Message::CancelChatClose));
+        assert!(is_open(&app, asking) && has_tab(&app, asking));
+        assert_eq!(awaited(&app), 1, "{kind:?}");
+
+        drop(app.update(Message::CloseCard(asking)));
+        drop(app.update(Message::ConfirmChatClose));
+        assert!(!is_open(&app, asking), "{kind:?}");
+        assert!(app.put_away.cards.is_empty());
+        assert_eq!(awaited(&app), 0, "{kind:?}");
+        drop(app.focus_workspace_card(other));
+        press(&mut app, Command::NextDecision);
+        assert_eq!(app.workspace.focused(), Some(other), "{kind:?}");
+    }
+}
+
+/// A chat whose tab closed while it worked comes back once it asks something.
+/// Closing it then ends it.
+#[test]
+fn a_chat_next_decision_brings_back_ends_when_closed_again() {
+    let mut app = context_inspector_test_app(false);
+    let card = working_chat(&mut app, "asks later");
+    let other = live_chat(&mut app, Some("other"));
+    in_channels(&mut app, &[card, other], &[]);
+    drop(app.update(Message::CloseCard(card)));
+    assert!(app.is_put_away(card));
+
+    hold_up(&mut app, card, Some(crate::chat::RequestKind::Question));
+    press(&mut app, Command::NextDecision);
+    assert!(has_tab(&app, card));
+    drop(app.update(Message::CloseCard(card)));
+    drop(app.update(Message::ConfirmChatClose));
+    assert!(!is_open(&app, card));
+    assert_eq!(awaited(&app), 0);
+}
+
+/// Of several tabs closed together, the chats that wait end, each asked
+/// about, and the ones at work go on.
+#[test]
+fn closing_other_panes_ends_the_chats_that_wait() {
+    let mut app = context_inspector_test_app(false);
+    let kept = live_chat(&mut app, Some("kept"));
+    let working = working_chat(&mut app, "working");
+    let asking = working_chat(&mut app, "asking");
+    in_channels(&mut app, &[kept, working, asking], &[]);
+    hold_up(&mut app, asking, Some(crate::chat::RequestKind::Approval));
+    drop(app.focus_workspace_card(kept));
+
+    drop(app.update(Message::ChromeUi(chrome_ui::Action::CloseOthers(kept))));
+    assert!(app.is_put_away(working));
+    assert!(app.chat_close_asked(asking));
+    drop(app.update(Message::ConfirmChatClose));
+    assert!(!is_open(&app, asking) && is_open(&app, working));
+}
+
+/// A chat this window isn't attached to waits when the daemon says so, or
+/// said so before the connection was lost, as Next decision counts it.
+#[test]
+fn a_chat_last_heard_to_wait_ends_when_closed() {
+    use crate::chat::client::Wake;
+    for lost in [false, true] {
+        let mut app = context_inspector_test_app(false);
+        let card = working_chat(&mut app, "asking");
+        let other = live_chat(&mut app, Some("other"));
+        in_channels(&mut app, &[card, other], &[]);
+        hold_up(&mut app, card, Some(crate::chat::RequestKind::Question));
+        if lost {
+            let target = chat_runtime_mut(&mut app, card).target;
+            drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+                target,
+                Wake::Disconnected("fixture: the daemon went away".into()),
+            ))));
+            assert_eq!(app.sidebar_state.card_activity(card), None);
+        } else {
+            app.cards.insert(card, CardRuntime::Loading);
+        }
+        assert_eq!(awaited(&app), 1, "lost: {lost}");
+
+        drop(app.update(Message::CloseCard(card)));
+        assert!(!app.is_put_away(card), "lost: {lost}");
+        assert!(app.chat_close_asked(card), "lost: {lost}");
+    }
+}
+
+/// An agent's terminal goes by the same rule.
+#[test]
+fn closing_an_agents_terminal_keeps_it_only_while_it_works() {
+    let mut app = context_inspector_test_app(false);
+    let launch = LaunchRecipe {
+        unset_environment: Default::default(),
+        program: "/bin/sh".into(),
+        arguments: Vec::new(),
+        working_directory: PathBuf::from("/"),
+        environment: BTreeMap::new(),
+    };
+    drop(app.insert_terminal_card(fresh_terminal_session(launch), None));
+    let terminal = app.workspace.focused().unwrap();
+    in_channels(&mut app, &[terminal], &[]);
+    for (state, keeps) in [
+        (ActivityState::Working, true),
+        (ActivityState::Waiting, false),
+        (ActivityState::Approval, false),
+        (ActivityState::Question, false),
+    ] {
+        app.sidebar_state.set_card_activity(
+            terminal,
+            crate::agent::Activity::new(crate::agent::Provider::Claude, state),
+        );
+        assert_eq!(app.keeps_going(terminal), keeps, "{state:?}");
+    }
+}
+
+/// The question before a close says that another chat may be waiting for what
+/// the chat was to do, and its dismissal leaves the chat open, not at work.
+#[test]
+fn ending_another_chats_agent_says_who_may_wait_for_it() {
+    use crate::agent_execution::{Agent, Lineage, Origin};
+    const HANDED_OUT: &str = "Another chat gave it this work";
+    for (origin, says) in [
+        (Origin::User, false),
+        (
+            Origin::Child {
+                parent: Lineage(TerminalId::new()),
+            },
+            true,
+        ),
+    ] {
+        let mut app = context_inspector_test_app(false);
+        let card = working_chat(&mut app, "asking");
+        in_channels(&mut app, &[card], &[]);
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.id = crate::model::AgentId::from_uuid(card.as_uuid());
+        agent.origin = origin;
+        app.workspace_model.agents.push(agent);
+        hold_up(&mut app, card, Some(crate::chat::RequestKind::Approval));
+
+        drop(app.update(Message::CloseCard(card)));
+        let lines = texts(app.chat_close_dialog(), iced::Size::new(900.0, 980.0)).join("\n");
+        assert!(lines.contains("It is waiting for your answer"), "{lines}");
+        assert!(lines.contains("Keep open"), "{lines}");
+        assert_eq!(lines.contains(HANDED_OUT), says, "{lines}");
+    }
 }
 
 /// A notice about a chat without a tab, in another channel, leads to it and

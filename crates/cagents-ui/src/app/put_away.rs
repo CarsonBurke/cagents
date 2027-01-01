@@ -1,6 +1,6 @@
 //! Tabs closed while their chat carries on.
 //!
-//! Closing a tab never stops an agent. A chat that is running, asking,
+//! Closing a tab never stops an agent at work. A chat that is running,
 //! scheduled, or has news the person hasn't seen only loses its tab: it keeps
 //! its place in the channel and still marks its row in the sidebar as at work
 //! or asking, while the row's icon and number are the tabs'. The tab stays
@@ -12,6 +12,11 @@
 //! action, End chat. One this window can't ask about for now, as while its
 //! connection is lost or its projects load, may be at work, so it only loses
 //! its tab too.
+//!
+//! A chat that waits for the person does nothing until they answer, and
+//! closing its tab is their answer: it ends as by End chat, which asks first.
+//! Without a tab it would go on counting as waiting for them, and Next
+//! decision would bring back what they just closed.
 //!
 //! Which tabs are away belongs to this window and is saved with it. The strip
 //! still holds the pane, hidden as a closing one is, so everything that counts
@@ -34,7 +39,7 @@ struct Away {
     closed_before: Vec<CardId>,
 }
 
-/// Whether an agent in `state` still has something running or waiting.
+/// Whether an agent in `state` still has something running or to come.
 const fn goes_on(state: ActivityState) -> bool {
     !matches!(state, ActivityState::Idle | ActivityState::Unknown)
 }
@@ -90,13 +95,16 @@ impl Cagents {
         {
             return false;
         }
+        if self.agent_waits_on_person(card) {
+            return false;
+        }
         let activity = self
             .sidebar_state
             .card_activity(card)
             .map(|activity| activity.state);
         match &state.kind {
-            // A terminal stays only while its agent is known to be at work
-            // or asking; any other one ends or asks as it always did.
+            // A terminal stays only while its agent is known to be at work;
+            // any other one ends or asks as it always did.
             CardKind::Terminal(_) if !self.chat_has_parked_runtime(card) => {
                 activity.is_some_and(|state| {
                     goes_on(state)

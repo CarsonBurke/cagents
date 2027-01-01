@@ -3720,18 +3720,32 @@ impl Cagents {
             Some(CardRuntime::Chat(_)) => false,
             Some(CardRuntime::Loading) if pending => false,
             Some(CardRuntime::Failed(_)) if self.chat_ui.peer_started.contains_key(&card) => false,
+            // Not attached yet, though the daemon says it asks something.
+            _ if self.agent_waits_on_person(card) => false,
             _ => return None,
         };
         Some((session.id, certain))
     }
 
-    /// Whether `card`'s agent is held up until the person answers it.
-    pub(in crate::app) fn chat_waits_on_person(&self, card: CardId) -> bool {
-        matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
-            if runtime.connected()
-                && runtime
-                    .handle()
-                    .is_some_and(|handle| handle.snapshot().activity().waits_on_user()))
+    /// Whether `card`'s agent, in a chat or a terminal, is held up until the
+    /// person answers it. A chat this window follows says so itself; of any
+    /// other, this is the last the window heard.
+    pub(in crate::app) fn agent_waits_on_person(&self, card: CardId) -> bool {
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card)
+            && runtime.connected()
+            && let Some(handle) = runtime.handle()
+        {
+            return handle.snapshot().activity().waits_on_user();
+        }
+        let before_disconnect = match self.card_state(card).map(|state| &state.kind) {
+            Some(CardKind::Chat(session)) => self.decision_inbox.disconnected_activity(session.id),
+            _ => None,
+        };
+        self.sidebar_state
+            .card_activity(card)
+            .map(|activity| activity.state)
+            .or(before_disconnect)
+            .is_some_and(crate::agent::ActivityState::waits_on_user)
     }
 
     /// What `card`'s agent has going in the background while it does nothing

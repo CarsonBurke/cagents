@@ -362,7 +362,7 @@ impl Cagents {
         // Read as the dialog is drawn, since the turn may end, or stop on a
         // question, while the person decides.
         let working = intent.and_then(|intent| self.chat_working_session(intent.card));
-        let asks_person = intent.is_some_and(|intent| self.chat_waits_on_person(intent.card));
+        let asks_person = intent.is_some_and(|intent| self.agent_waits_on_person(intent.card));
         let background = intent
             .filter(|_| question == dialog_ui::Question::StopWorkingChat)
             .and_then(|intent| self.chat_background_sentence(intent.card));
@@ -400,6 +400,11 @@ impl Cagents {
             }
             .into()
         };
+        let handed_out = (question == dialog_ui::Question::StopWorkingChat && working.is_some())
+            .then_some(intent)
+            .flatten()
+            .filter(|intent| self.chat_works_for_another(intent.card))
+            .map(|_| "Another chat gave it this work and may be waiting for the result.");
         // What isn't lost, the reader should know where to find.
         let kept = intent
             .filter(|intent| intent.keeps_unsent)
@@ -419,6 +424,7 @@ impl Cagents {
                     [
                         Some(crate::design::title(title).into()),
                         Some(crate::design::body(body).into()),
+                        handed_out.map(|handed_out| crate::design::body(handed_out).into()),
                         kept.map(|kept| crate::design::body(kept).into()),
                     ]
                     .into_iter()
@@ -432,7 +438,7 @@ impl Cagents {
                         .map(|confirmation| self.dont_ask_again_control(confirmation, true)),
                     crate::ui_controls::button::secondary(if discard_draft {
                         "Cancel"
-                    } else if finished {
+                    } else if finished || asks_person {
                         "Keep open"
                     } else {
                         "Keep working"
@@ -454,6 +460,17 @@ impl Cagents {
             Some(Message::CancelChatClose),
             1.0,
         )
+    }
+
+    /// Whether another chat started the one in `card`, to have it do
+    /// something.
+    fn chat_works_for_another(&self, card: CardId) -> bool {
+        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
+            return false;
+        };
+        self.open_agent(card, session).is_some_and(|agent| {
+            matches!(agent.origin, crate::agent_execution::Origin::Child { .. })
+        })
     }
 
     fn chat_switch_dialog(&self, intent: &ChatCloseConfirm) -> Element<'_, Message> {
@@ -491,7 +508,7 @@ impl Cagents {
             (
                 self.chat_working_session(intent.card),
                 self.chat_background_sentence(intent.card),
-                self.chat_waits_on_person(intent.card),
+                self.agent_waits_on_person(intent.card),
             )
         };
         let finished = background.as_ref().is_some_and(|(_, finished)| *finished);
