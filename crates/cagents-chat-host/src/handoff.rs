@@ -68,6 +68,38 @@ pub fn stage(source: &Session, replacement: &Session) -> Result<Staged, String> 
         })
 }
 
+/// Prepares history from a removed, at-rest account for `replacement`.
+/// In addition to everything [`stage`] copies, this handles a Codex thread
+/// whose rollout was compressed (including one already copied or materialized
+/// on `replacement` during an earlier account removal).
+pub fn stage_removed(source: &Session, replacement: &Session) -> Result<Staged, String> {
+    if source.launch.provider == Provider::Codex {
+        let (id, original, target) = homes(source, replacement)?;
+        if let Some((src, dst)) =
+            rollouts::compressed_removed(&original, &target, id).map_err(rollouts::stays)?
+        {
+            let staged = if dst.extension().is_some_and(|ext| ext == "zst") {
+                stage_transcript(
+                    src,
+                    dst,
+                    Staging::Idle {
+                        clean: false,
+                        accept_extension: false,
+                    },
+                )
+            } else {
+                verify_existing_transcript(src, dst, inventory::codex::decoded)
+            };
+            return staged.map_err(|error| {
+                format!(
+                    "The conversation history could not be prepared on the alternate account: {error}"
+                )
+            });
+        }
+    }
+    stage(source, replacement)
+}
+
 enum Publication {
     Synced,
     Visible(io::Error),

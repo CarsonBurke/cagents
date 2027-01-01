@@ -742,7 +742,7 @@ fn bring_history(
     if folder_is_gone {
         return Ok(());
     }
-    crate::account::handoff::stage(source, replacement)
+    crate::account::handoff::stage_removed(source, replacement)
         .and_then(crate::account::handoff::Staged::commit_after_close)
         .map_err(|failure| unavailable(failure).not_admitted())
 }
