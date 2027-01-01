@@ -1657,10 +1657,30 @@ pub struct StartAccount {
     /// It needs signing in again on the computer before it can work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
+    /// Why no allowance is shown, when the account is neither limited nor
+    /// signed out. Absent when an allowance is shown, when the account is
+    /// limited or signed out, or from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_state: Option<UsageState>,
     /// What an agent on it can start with. Absent when that is the same as
     /// the provider's own [`StartProvider::offer`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<StartOffer>,
+}
+
+/// Why a [`StartAccount`] has no allowance figure to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageState {
+    /// The computer hasn't read its usage yet.
+    Unread,
+    /// The computer couldn't read its usage.
+    Unavailable,
+    /// Its provider doesn't report usage limits.
+    Unreported,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The limit an account is closest to.

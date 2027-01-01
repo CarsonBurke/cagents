@@ -112,7 +112,7 @@ pub(in crate::app::chat_ui) enum NoteTone {
     /// earlier messages).
     Progress,
     /// Calm informational state (already stopping, returning to composer,
-    /// new-chat defaults).
+    /// waiting to reopen, new-chat defaults).
     Info,
     /// Genuine refusal, missing tool, or condition the reader should watch.
     Warning,
@@ -129,6 +129,8 @@ pub(super) enum Cause {
     Recalling,
     /// The held follow-up with this id is being sent.
     Sending(u64),
+    /// An earlier command must settle before the chat can reconnect.
+    Reopening(u64),
     /// The provider isn't running.
     ProviderStopped,
     /// Earlier messages are being loaded to find the reader's own in.
@@ -145,7 +147,7 @@ impl Cause {
             Self::FindingOwnMessage | Self::StartingEdited | Self::StartingAnother => {
                 NoteTone::Progress
             }
-            Self::Stopping | Self::Returning => NoteTone::Info,
+            Self::Stopping | Self::Returning | Self::Reopening(_) => NoteTone::Info,
             Self::Recalling | Self::Sending(_) | Self::ProviderStopped => NoteTone::Warning,
         }
     }
@@ -820,6 +822,10 @@ impl Runtime {
             }
             Cause::Returning | Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
+            Cause::Reopening(id) => self
+                .commands
+                .pending_change()
+                .is_some_and(|pending| pending.id == id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
             Cause::StartingEdited => self.starting_edited(),

@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     automation_ui::{AUTO, Fact, facts_card},
-    launch_form::effort_label,
+    launch_form::{DEFAULT, effort_label},
 };
 
 /// A command as it would be saved, each row with what it was where a change
@@ -196,10 +196,12 @@ fn variant_facts(variant: &Variant, former: Option<&Variant>, models: &Models) -
         .by(variant.provider),
     ];
     let mut choice = |name, of: &dyn Fn(&Variant) -> Option<String>, changed: bool| {
+        let said = |variant: &Variant| of(variant).unwrap_or_else(|| DEFAULT.to_owned());
+        let was = former.map(said);
+        // Two agents can give one model different names.
+        let changed = changed || was.as_ref().is_some_and(|was| *was != said(variant));
         // An agent's own default goes without saying, unless it is a change.
         if changed || of(variant).is_some() {
-            let said = |variant: &Variant| of(variant).unwrap_or_else(|| "Default".to_owned());
-            let was = former.map(said);
             facts.push(replacing(name, said(variant), was.as_deref(), changed));
         }
     };
@@ -403,6 +405,40 @@ mod tests {
         assert!(
             said.ends_with("Permissions: Ask on request (Was Auto)"),
             "{said}"
+        );
+    }
+
+    /// A model is called what the agent running it calls it.
+    #[test]
+    fn a_review_names_models_as_their_agents_do() {
+        let named = |provider, label: &str| {
+            let model = crate::chat::Model {
+                id: "offline".into(),
+                label: label.into(),
+                reasoning: Vec::new(),
+            };
+            (provider, vec![model])
+        };
+        let models = Models {
+            latest: [
+                named(Provider::Codex, "GPT-6 Luna"),
+                named(Provider::Claude, "Opus"),
+            ]
+            .into(),
+            accounts: Default::default(),
+        };
+        let (former, mut asked) = (definition(), definition());
+        let review = CommandReview::new(&asked.name, &asked, None, &[], &models);
+        assert!(review.lines().contains(&"Model: GPT-6 Luna".to_owned()));
+        // One ID under two agents is two models when they name it apart.
+        asked.variants = vec![variant(Provider::Claude)];
+        let review = CommandReview::new(&former.name, &asked, Some(&former), &[], &models);
+        assert!(
+            review
+                .lines()
+                .contains(&"Model: Opus (Was GPT-6 Luna)".to_owned()),
+            "{:?}",
+            review.lines()
         );
     }
 

@@ -120,6 +120,7 @@ pub enum Capability {
     SearchFiles,
     ChatWaitingWork,
     SendOnce,
+    SendAsking,
     ChatTaskStop,
     ProjectTrust,
     ChatReopens,
@@ -154,6 +155,7 @@ pub enum Capability {
     PromptDevices,
     DeviceDraftCommands,
     DeviceAnswerers,
+    WorktreeCleanup,
 }
 
 impl Capability {
@@ -246,6 +248,7 @@ impl Capability {
         Self::SearchFiles,
         Self::ChatWaitingWork,
         Self::SendOnce,
+        Self::SendAsking,
         Self::ChatTaskStop,
         Self::ProjectTrust,
         Self::ChatReopens,
@@ -273,6 +276,7 @@ impl Capability {
         Self::PromptDevices,
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
+        Self::WorktreeCleanup,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -367,6 +371,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::ChatWaitingWork => "chat.waiting_work.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::SendAsking => "agent.send_asking.v1",
             Self::ChatTaskStop => "chat.stop_task.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
@@ -396,6 +401,7 @@ impl Capability {
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
+            Self::WorktreeCleanup => "worktree.cleanup.v1",
         }
     }
 

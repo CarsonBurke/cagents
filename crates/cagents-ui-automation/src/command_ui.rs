@@ -51,6 +51,8 @@ const LAST_RUN_WIDTH: f32 = 88.0;
 const NAME_MIN_WIDTH: f32 = 160.0;
 /// The runs a command's page lists.
 const HISTORY: u32 = 10;
+/// The longest command name the daemon accepts, in bytes.
+const MAX_NAME_BYTES: usize = 160;
 /// The most of the pane that what is told above its body takes; the rest of
 /// it scrolls.
 const TOLD_SHARE: f32 = 0.4;
@@ -83,10 +85,12 @@ pub enum Action {
     /// How far down the list is scrolled, to return to.
     Scrolled(f32),
     Reload,
+    ReloadHistory,
     Select(Uuid),
     SelectProposal(Uuid),
     New,
     Edit,
+    Duplicate,
     /// Opens a command's editor, reading the command first.
     EditSaved(Uuid),
     CancelEdit,
@@ -240,6 +244,8 @@ struct Values {
 pub struct Draft {
     /// The command and revision an edit changes; none for a new one.
     base: Option<(Uuid, u64)>,
+    /// Whether this draft started from Duplicate rather than New command.
+    duplicated: bool,
     /// The newer revision found saved elsewhere. Until the reader chooses to
     /// replace it, nothing is saved.
     changed: Option<u64>,
@@ -271,6 +277,7 @@ impl Draft {
             .unwrap_or_default();
         let mut draft = Self {
             base: None,
+            duplicated: false,
             changed: None,
             request: Uuid::new_v4(),
             attempted: None,
@@ -331,6 +338,17 @@ impl Draft {
             };
             draft.background = definition.session == Session::Background;
         }
+        draft.baseline = draft.values();
+        draft
+    }
+
+    fn duplicate(existing: &Command, rows: &[Summary], turned_off: &BTreeSet<Provider>) -> Self {
+        let mut draft = Self::new(Some(existing), turned_off);
+        draft.base = None;
+        draft.duplicated = true;
+        draft.name = copy_name(&existing.definition.name, |name| {
+            rows.iter().any(|row| row.name == name)
+        });
         draft.baseline = draft.values();
         draft
     }
@@ -795,6 +813,14 @@ impl State {
         }
         match action {
             Action::Reload => Some(Effect::Reload),
+            Action::ReloadHistory => {
+                if !matches!(self.open, Open::Command(_)) {
+                    return None;
+                }
+                self.history = History::Unread;
+                self.history_stale = true;
+                self.reread_history()
+            }
             Action::Browse => {
                 if let Some(ask) = self.ask_before_leaving(&action) {
                     return ask;
@@ -846,6 +872,15 @@ impl State {
                     return None;
                 };
                 self.open_draft(Draft::new(Some(command), &self.turned_off));
+                self.removing = false;
+                Some(Effect::Focus(name_id()))
+            }
+            Action::Duplicate => {
+                let Open::Command(command) = &self.open else {
+                    return None;
+                };
+                // What was left in a form of a new one isn't this one's.
+                self.draft = Some(Draft::duplicate(command, &self.rows, &self.turned_off));
                 self.removing = false;
                 Some(Effect::Focus(name_id()))
             }
@@ -1175,6 +1210,33 @@ fn optional(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| value.to_owned())
 }
 
+/// `name` as the first copy of it that isn't `taken` is called: "Review copy",
+/// then "Review copy 2". A copy is copied under the name it was copied from.
+fn copy_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let base = match name.rsplit_once(" copy") {
+        Some((base, "")) => base,
+        Some((base, number))
+            if number
+                .strip_prefix(' ')
+                .is_some_and(|number| number.parse::<u32>().is_ok()) =>
+        {
+            base
+        }
+        _ => name,
+    };
+    (1_u32..)
+        .map(|number| {
+            let suffix = match number {
+                1 => " copy".to_owned(),
+                _ => format!(" copy {number}"),
+            };
+            let room = base.floor_char_boundary(MAX_NAME_BYTES - suffix.len());
+            format!("{}{suffix}", base[..room].trim_end())
+        })
+        .find(|name| !taken(name))
+        .expect("fewer commands than numbers")
+}
+
 pub fn name_id() -> widget::Id {
     widget::Id::new("commands.draft.name")
 }
@@ -1193,6 +1255,9 @@ fn row_id(command: Uuid) -> widget::Id {
 }
 fn edit_id() -> widget::Id {
     widget::Id::new("commands.edit")
+}
+fn duplicate_id() -> widget::Id {
+    widget::Id::new("commands.duplicate")
 }
 fn remove_id() -> widget::Id {
     widget::Id::new("commands.remove")
@@ -1214,11 +1279,16 @@ pub const fn accepts_label(accepts: Accepts) -> &'static str {
 }
 
 /// Where a run went and why, as `Claude · Work — most usage to spare …`.
-pub fn routing_line(decision: &RoutingDecision, account: &str) -> String {
+pub fn routing_line(decision: &RoutingDecision, account: &str, models: &Models) -> String {
     let mut line = format!("{} · {account}", decision.provider.label());
     if let Some(model) = &decision.model {
         line.push_str(" · ");
-        line.push_str(model);
+        line.push_str(&models.label(decision.provider, model));
+    }
+    if let Some(effort) = &decision.effort {
+        line.push_str(" · ");
+        line.push_str(&crate::launch_form::effort_label(effort));
+        line.push_str(" effort");
     }
     format!("{line} — {}", decision.reason.describe())
 }
@@ -1356,6 +1426,8 @@ impl State {
         }
         let opener = if draft.base.is_some() {
             edit_id()
+        } else if draft.duplicated {
+            duplicate_id()
         } else {
             back_id()
         };
@@ -1367,7 +1439,7 @@ impl State {
     fn header(&self, width: f32) -> Element<'_, Action> {
         use crate::ui_controls::{Icon, button, icon_button};
         let busy = self.busy();
-        let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(4);
+        let mut controls: Vec<Element<'_, Action>> = Vec::with_capacity(5);
         if busy {
             controls.push(crate::ui_controls::activity_spinner(
                 14.0,
@@ -1411,6 +1483,12 @@ impl State {
                     icon_button(Icon::Edit, "Edit")
                         .id(edit_id())
                         .on_press_maybe((!busy).then_some(Action::Edit))
+                        .into(),
+                );
+                controls.push(
+                    icon_button(Icon::Copy, "Duplicate")
+                        .id(duplicate_id())
+                        .on_press_maybe((!busy).then_some(Action::Duplicate))
                         .into(),
                 );
                 controls.push(
@@ -1735,10 +1813,17 @@ impl State {
         let calendar = Calendar::now();
         let rows: Element<'_, Action> = match &self.history {
             History::Unread => crate::design::caption("Loading runs…").into(),
-            History::Failed(error) => error_text(format!(
-                "Runs couldn't be loaded. {}",
-                crate::design::failure_cause(error)
-            )),
+            History::Failed(error) => widget::column::with_children(vec![
+                error_text(format!(
+                    "Runs couldn't be loaded. {}",
+                    crate::design::failure_cause(error)
+                )),
+                crate::ui_controls::button::secondary("Try again")
+                    .on_press_maybe((!self.busy()).then_some(Action::ReloadHistory))
+                    .into(),
+            ])
+            .spacing(space::S)
+            .into(),
             History::Read(runs) if runs.is_empty() => crate::design::caption("Not run yet.").into(),
             History::Read(runs) => widget::column::with_children(
                 runs.iter()

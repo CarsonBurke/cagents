@@ -1091,8 +1091,22 @@ impl Commands {
     /// Whether all that is on its way, if anything, moves the reader through
     /// the conversation. Nothing is lost by connecting without its answer.
     pub(super) fn only_reads_history(&self) -> bool {
+        self.pending_change().is_none()
+    }
+
+    /// The first request we must hear back about before replacing this connection.
+    pub(super) fn pending_change(&self) -> Option<&PendingCommand> {
         self.iter()
-            .all(|pending| pending.page.is_some() || pending.seeks())
+            .find(|pending| pending.page.is_none() && !pending.seeks())
+    }
+
+    /// The first live request already sent to the actor that must settle
+    /// before resuming it, ignoring history reads and put-off commands.
+    pub(super) fn live_pending_change(&self) -> Option<&PendingCommand> {
+        self.in_flight
+            .iter()
+            .chain(&self.ahead)
+            .find(|pending| !pending.is_put_off() && pending.page.is_none() && !pending.seeks())
     }
 
     /// Whether a draft's first message is with the daemon, which has yet to

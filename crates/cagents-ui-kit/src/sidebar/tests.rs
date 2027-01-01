@@ -35,6 +35,20 @@ fn in_progress_rows<'a>(
     super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
+fn in_progress_section_of(
+    rows: &[InProgressRow<'_>],
+    state: &SidebarState,
+) -> Element<'static, SidebarAction> {
+    in_progress_section(
+        rows,
+        &state.nav,
+        &BTreeSet::new(),
+        state.drawn_followed_card(),
+        false,
+        false,
+    )
+}
+
 fn header_selection(
     project: &SidebarProject,
     state: &SidebarState,
@@ -14417,10 +14431,9 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each Working row
-/// names the project and the checkout its pane runs in, and is drawn as
-/// every other row is, its kind first and its work in the indicator slot,
-/// where the header keeps its count too.
+/// Two working panes in one project read apart: each Working row names the
+/// checkout its pane runs in, under the project's name, and is drawn as every
+/// other row is, its kind first and its work in the indicator slot.
 #[test]
 fn in_progress_rows_say_where_they_are() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -14455,8 +14468,7 @@ fn in_progress_rows_say_where_they_are() {
     }
 
     let rows = in_progress_rows(&model, &state, false);
-    let section =
-        || in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = || in_progress_section_of(&rows, &state);
     let mut element = section();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -14466,33 +14478,27 @@ fn in_progress_rows_say_where_they_are() {
     );
     let mut grid = Vec::new();
     navigation_rows(Layout::new(&node), &mut grid);
-    assert_eq!(grid.len(), 3, "the header and two rows");
-    let status = grid[0].1[2];
-    let chevron = grid[0].1[3];
-    let count = drawn_texts(section(), 260.0)
-        .into_iter()
-        .find(|(text, _)| text == "2")
-        .expect("the header's count")
-        .1;
-    let label = grid[0].1[1];
+    assert_eq!(grid.len(), 2, "the two rows");
+    let drawn = drawn_texts(section(), 260.0);
+    let text = |wanted: &str| {
+        let found: Vec<_> = drawn.iter().filter(|(text, _)| text == wanted).collect();
+        assert_eq!(found.len(), 1, "{wanted}: {drawn:?}");
+        found[0].1
+    };
+    // The project is named once, above its rows, which say only their checkout.
+    let (header, count, heading) = (text("Working"), text("2"), text("Cagents"));
     assert!(
-        label.contains(count.center()) && count.x + count.width <= status.x,
-        "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
+        header.x + header.width <= count.x,
+        "the count follows the label"
     );
-    assert!(
-        chevron.x >= status.x + status.width,
-        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
-    );
-    // The header's disclosure chevron sits at the trailing edge where its
-    // rows' spinners end.
-    for (_, slots) in &grid[1..] {
-        assert_eq!(
-            slots[2].x + slots[2].width,
-            chevron.x + chevron.width,
-            "one trailing column"
-        );
-        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
+    assert!(header.y < heading.y && heading.y < grid[0].0.y);
+    assert!((header.x - heading.x).abs() < 0.5, "one leading edge");
+    for checkout in [main.label(), feature.label()] {
+        text(&format!(" · {checkout}"));
     }
+    // Every row's spinner is in one trailing column.
+    assert_eq!(grid[0].1[2].width, ROW_STATUS_WIDTH);
+    assert_eq!(grid[0].1[2].x, grid[1].1[2].x);
     assert!(draws_work_spinner(&section()));
 
     state.set_agent_activity(root, project, main.id, activity(ActivityState::Idle));
@@ -14502,6 +14508,62 @@ fn in_progress_rows_say_where_they_are() {
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
+}
+
+/// Working rows of several projects stand under each project's name, in the
+/// list's order, and a pane outside them under Other folders. Folded, none of
+/// them is named, and the header's spinner speaks for them.
+#[test]
+fn in_progress_rows_stand_under_their_project() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut checkout = worktree(40, "main", false);
+    checkout.path = "/repo/santa".into();
+    let other = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Santa".into(),
+        "/repo/santa".into(),
+        vec![checkout],
+        Vec::new(),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project(), other]);
+    let cards = [201, 202, 203, 204].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let first = model.projects[0].worktrees[0].clone();
+    let second = model.projects[1].worktrees[0].clone();
+    let durable = pane_workspace(&[
+        (cards[0], &first.path),
+        (cards[1], &second.path),
+        (cards[2], &first.path),
+        (cards[3], Path::new("/srv/notes")),
+    ]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let working = || Activity::new(Provider::Codex, ActivityState::Working);
+    for (card, project, worktree) in [
+        (cards[0], project_id(1), first.id),
+        (cards[1], project_id(2), second.id),
+        (cards[2], project_id(1), first.id),
+    ] {
+        state.set_agent_activity(card, project, worktree, working());
+    }
+    state.set_card_activity(cards[3], working());
+    refresh_attention(&mut state, &mut model, &durable);
+
+    let headings = |state: &SidebarState| {
+        let rows = in_progress_rows(&model, state, false);
+        assert_eq!(rows.len(), 4);
+        drawn_texts(in_progress_section_of(&rows, state), 260.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| ["Cagents", "Santa", OTHER_FOLDERS].contains(&text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headings(&state), ["Cagents", "Santa", OTHER_FOLDERS]);
+
+    state.apply(&SidebarAction::ToggleInProgress);
+    assert!(headings(&state).is_empty());
+    let rows = in_progress_rows(&model, &state, false);
+    assert!(draws_work_spinner(&in_progress_section_of(&rows, &state)));
 }
 
 #[test]
@@ -14559,7 +14621,7 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
     // Working channel row renders its members' counted mark rather than a
     // generic channel icon.
     let rows = in_progress_rows(&model, &state, false);
-    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = in_progress_section_of(&rows, &state);
     let texts: Vec<String> = drawn_texts(section, 260.0)
         .into_iter()
         .map(|(text, _)| text)
@@ -15687,7 +15749,8 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
 
     // Keyboard focus onto a project header reveals its commands too. The
     // window moves focus with an operation, which has no shell, and then
-    // redraws: that redraw must ask for the layout that reveals them.
+    // redraws: that redraw narrows the base row locally without invalidating
+    // the surrounding retained subtree layout.
     let focus = selection_row_focus_id(SelectionRow::Project(project_id(1)));
     for (element, tree, node) in [
         (&mut cached, &mut cached_tree, &cached_node),
@@ -15710,8 +15773,20 @@ fn cached_project_list_layout_matches_a_fresh_layout_through_hover_and_focus() {
             &mut shell,
             &viewport,
         );
-        assert!(shell.is_layout_invalid(), "the redraw after focus relays");
+        assert!(
+            !shell.is_layout_invalid(),
+            "focus reveal updates the header base layout locally without full-list relayout"
+        );
     }
+    let focused_local = header(&mut cached, &mut cached_tree, &cached_node);
+    assert_eq!(
+        focused_local,
+        header(&mut fresh, &mut fresh_tree, &fresh_node)
+    );
+    assert!(
+        focused_local.width < resting.width,
+        "focus reveals the header's commands locally: {resting:?} {focused_local:?}"
+    );
     cached_node = cached
         .as_widget_mut()
         .layout(&mut cached_tree, &renderer, &limits);
@@ -27803,4 +27878,233 @@ fn abort_confirmation_reports_extra_changed_files_and_snapshot() {
         "{many}"
     );
     assert!(many.contains("saved first"), "{many}");
+}
+
+/// The single-pass ranked search merge produces the exact same visible row
+/// order as `ordered_members` across rank ties, primary checkouts, grouped vs
+/// expanded worktree display, and worktrees whose branch differs from their
+/// label.
+#[test]
+fn ranked_search_merge_matches_ordered_members_across_ties_and_grouping() {
+    let mut entity = project();
+    entity.primary = Some(entity.worktrees[0].path.clone());
+    // Add a worktree whose branch differs from its path-derived label and a
+    // channel that ties on search rank with a worktree.
+    let mut branch_diff = worktree(4, "wt-label", false);
+    branch_diff.branch = Some("alpha-special".into());
+    branch_diff.chrome.folded_branch = Some(fold("alpha-special"));
+    entity.worktrees.push(branch_diff);
+    let tied_channel = SidebarChannel::new(
+        ChannelId::new(),
+        "fix-sidebar".into(),
+        false,
+        None,
+        false,
+        1,
+        true,
+        99,
+    );
+    entity.channels.push(tied_channel);
+    let model = SidebarModel::ready(SidebarMode::Expanded, vec![entity]);
+
+    for display in [
+        crate::settings::SidebarWorktrees::Expanded,
+        crate::settings::SidebarWorktrees::Grouped,
+    ] {
+        for query in ["fix", "alpha", "main"] {
+            let mut state = SidebarState::default();
+            state.nav.sidebar_worktrees = display;
+            state.nav.controls_expanded = true;
+            state.nav.query = query.into();
+
+            let merged = visible_selection_rows(&model, &state, false);
+
+            // Reference order using `ordered_members` directly on the filtered rows.
+            let filtered = filtered_projects(&model, &state, false);
+            let mut expected = Vec::new();
+            for listed in filtered {
+                expected.push(SelectionRow::Project(listed.project.id));
+                let first = expected.len();
+                expected.extend(
+                    listed
+                        .channels
+                        .iter()
+                        .map(|channel| SelectionRow::Channel(channel.id)),
+                );
+                expected.extend(
+                    listed
+                        .worktrees
+                        .iter()
+                        .map(|worktree| SelectionRow::Worktree(listed.project.id, worktree.id)),
+                );
+                expected.extend(listed.cards.iter().map(|card| SelectionRow::Card(card.id)));
+                ordered_members(
+                    &mut expected[first..],
+                    listed.project,
+                    &state.nav,
+                    false,
+                    |row| *row,
+                );
+            }
+            assert_eq!(merged, expected, "display={display:?}, query={query:?}");
+        }
+    }
+}
+
+/// Hovering a row with reserved action width re-lays out its base row locally
+/// without invalidating the surrounding layout tree.
+#[test]
+fn hovering_actions_row_relays_base_locally_without_invalidating_layout() {
+    use cosmic::iced::{
+        Event, Point, Rectangle, Size,
+        advanced::{
+            Layout, Shell, clipboard, layout, mouse,
+            widget::{Id, Operation, Tree},
+        },
+    };
+
+    let base_id = Id::new("hover-local-base");
+    let mut row = RowInteraction::actions(
+        widget::button::custom(design::body("Channel"))
+            .id(base_id.clone())
+            .width(Length::Fill)
+            .height(Length::Fixed(WORKTREE_ROW_HEIGHT))
+            .into(),
+        widget::Space::new()
+            .width(Length::Fixed(48.0))
+            .height(Length::Fixed(WORKTREE_ROW_HEIGHT))
+            .into(),
+        48.0,
+    );
+    let mut tree = Tree::new(row.as_widget());
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(240.0, WORKTREE_ROW_HEIGHT));
+    let node = row.as_widget_mut().layout(&mut tree, &renderer, &limits);
+    let viewport = Rectangle::new(Point::ORIGIN, Size::new(240.0, 200.0));
+
+    let base_width = |row: &mut Element<'_, SidebarAction>, tree: &mut Tree| -> f32 {
+        struct WidthOf(Id, Option<f32>);
+        impl Operation for WidthOf {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                id: Option<&Id>,
+                bounds: Rectangle,
+                _: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+            ) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds.width);
+                }
+            }
+        }
+        let mut op = WidthOf(base_id.clone(), None);
+        row.as_widget_mut()
+            .operate(tree, Layout::new(&node), &renderer, &mut op);
+        op.1.expect("base button bounds")
+    };
+
+    assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+
+    // Move pointer over the row: base narrows by 48px without layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let over = Point::new(40.0, 12.0);
+    row.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::CursorMoved { position: over }),
+        Layout::new(&node),
+        mouse::Cursor::Available(over),
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !shell.is_layout_invalid(),
+        "hover reveal must not invalidate surrounding layout"
+    );
+    assert!((base_width(&mut row, &mut tree) - 192.0).abs() < 0.5);
+
+    // Move pointer away: base returns to full 240px without layout invalidation.
+    let mut messages = Vec::new();
+    let mut shell = Shell::new(&mut messages);
+    let away = Point::new(40.0, 120.0);
+    row.as_widget_mut().update(
+        &mut tree,
+        &Event::Mouse(mouse::Event::CursorMoved { position: away }),
+        Layout::new(&node),
+        mouse::Cursor::Available(away),
+        &renderer,
+        &mut clipboard::Null,
+        &mut shell,
+        &viewport,
+    );
+    assert!(
+        !shell.is_layout_invalid(),
+        "hover leave must not invalidate surrounding layout"
+    );
+    assert!((base_width(&mut row, &mut tree) - 240.0).abs() < 0.5);
+}
+
+#[test]
+fn channel_context_menu_gates_mark_as_read_on_unread_and_offers_new_chat_and_terminal() {
+    use super::project_list::MARK_READ_LABEL;
+    let menu_for = |unread: usize| {
+        let mut channel = channel_with("Release prep", &[], 1);
+        channel.attention.unread = unread;
+        let id = channel.id;
+        let build = || {
+            channel_view(
+                &project(),
+                &channel,
+                Listing::Live,
+                channel.attention,
+                false,
+                false,
+                Some(1),
+                "",
+                ChannelOffers::default(),
+            )
+        };
+        (
+            id,
+            chosen_in_menu(build(), MARK_READ_LABEL),
+            chosen_in_menu(build(), "New chat"),
+            chosen_in_menu(build(), "New terminal"),
+        )
+    };
+
+    let (read_channel, read_mark, read_chat, read_terminal) = menu_for(0);
+    assert_eq!(
+        read_mark, None,
+        "Mark as read must be hidden when channel has no unread items"
+    );
+    assert_eq!(
+        read_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(read_channel))
+    );
+    assert_eq!(
+        read_terminal.expect("New terminal in channel menu").last(),
+        Some(&SidebarAction::NewChannelTerminal(read_channel))
+    );
+
+    let (unread_channel, unread_mark, unread_chat, unread_terminal) = menu_for(2);
+    assert_eq!(
+        unread_mark
+            .expect("Mark as read when channel is unread")
+            .last(),
+        Some(&SidebarAction::MarkChannelRead(unread_channel))
+    );
+    assert_eq!(
+        unread_chat.expect("New chat in channel menu").last(),
+        Some(&SidebarAction::NewChannelChat(unread_channel))
+    );
+    assert_eq!(
+        unread_terminal
+            .expect("New terminal in channel menu")
+            .last(),
+        Some(&SidebarAction::NewChannelTerminal(unread_channel))
+    );
 }

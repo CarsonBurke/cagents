@@ -481,6 +481,31 @@ impl Cagents {
                     .1,
                 );
             }
+            SidebarAction::NewChannelChat(id) => {
+                let (opened, scope) =
+                    self.open_sidebar_row_target(OpenRow::Channel { id, linked: None });
+                if !opened {
+                    return ControlFlow::Continue(scope);
+                }
+                let chat = match self.channel_directory(id) {
+                    Some(directory) => self.new_native_thread_at(directory),
+                    None => self.new_native_thread(),
+                };
+                return ControlFlow::Continue(Task::batch([scope, chat]));
+            }
+            SidebarAction::NewChannelTerminal(id) => {
+                let (opened, scope) =
+                    self.open_sidebar_row_target(OpenRow::Channel { id, linked: None });
+                if !opened {
+                    return ControlFlow::Continue(scope);
+                }
+                let directory = self
+                    .channel_directory(id)
+                    .or_else(|| self.terminal_directory())
+                    .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+                let terminal = self.add_terminal(directory);
+                return ControlFlow::Continue(Task::batch([scope, terminal]));
+            }
             SidebarAction::OpenCard { card } => {
                 return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
@@ -655,6 +680,8 @@ impl Cagents {
             | SidebarAction::OpenRepository { .. }
             | SidebarAction::OpenWorktree { .. }
             | SidebarAction::OpenChannel { .. }
+            | SidebarAction::NewChannelChat(_)
+            | SidebarAction::NewChannelTerminal(_)
             | SidebarAction::OpenCard { .. }
             | SidebarAction::OpenInNewSlot(_)
             | SidebarAction::OpenPaletteResultInNewSlot(_) => unreachable!("row activations are handled above"),
@@ -1411,11 +1438,14 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(query) => Task::batch([
-                self.save_window_view_soon(),
-                self.settle_device_statuses_search(&query),
-                self.load_searched_bots(),
-            ]),
+            SidebarAction::SearchChanged(query) => {
+                self.prune_sidebar_row_selection();
+                Task::batch([
+                    self.save_window_view_soon(),
+                    self.settle_device_statuses_search(&query),
+                    self.load_searched_bots(),
+                ])
+            }
             SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),

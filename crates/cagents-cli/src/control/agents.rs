@@ -19,7 +19,7 @@ use cagents::{
 mod console;
 
 /// The providers an agent can be spawned with: those with native chat.
-const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
+const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse, opencode or omp";
 
 /// Resolves `--model` on `agent spawn` against the daemon's cached model
 /// catalog, inferring the provider when unambiguous. Falls back cleanly when
@@ -2656,16 +2656,12 @@ pub(super) fn execute_with_context(
             let member = member_of(&members, agent);
             let limit = member.and_then(|member| member.limit.clone());
             let read_at = super::sessions::now_ms();
-            // One a usage limit stops reads nothing until the limit lifts.
-            let cold = member
-                .filter(|member| member.limit.is_none())
-                .and_then(|member| {
-                    let tokens = member.cold_context(read_at)?;
-                    Some((
-                        tokens,
-                        super::sessions::cache_json(member, read_at, Detail::Sparse),
-                    ))
-                });
+            let cold = member.and_then(|member| {
+                Some((
+                    member.wake_cost(read_at)?,
+                    super::sessions::cache_json(member, read_at, Detail::Sparse),
+                ))
+            });
             let cut_off = session
                 .summaries()?
                 .iter()
@@ -2702,12 +2698,12 @@ pub(super) fn execute_with_context(
                 output.human = format!("{}\n{notice}", output.human);
                 output.data["notice"] = json!(notice);
             }
-            if let Some((tokens, cache)) =
+            if let Some((cost, cache)) =
                 cold.filter(|(_, cache)| woke(waited.then_some(&output.data), cache))
             {
                 // After the first line, which names the agent, rather than
                 // after whatever the run printed.
-                let line = super::sessions::cold_wake("Its", tokens);
+                let line = super::sessions::cold_wake("It", cost);
                 output.human = match output.human.split_once('\n') {
                     Some((head, rest)) => format!("{head}\n{line}\n{rest}"),
                     None => format!("{}\n{line}", output.human),

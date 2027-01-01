@@ -272,6 +272,8 @@ pub fn label(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "auto") => "Ask on request",
         (Provider::Muse, "dontAsk") => "Deny unmatched",
         (Provider::Muse, "bypassPermissions") => "Allow all",
+        (Provider::OpenCode, "default") => "Build",
+        (Provider::OpenCode, "plan") => "Plan",
         // Antigravity's own name for its bypass, `always-proceed`.
         (Provider::Antigravity, "bypassPermissions") => "Always proceed",
         _ => generic_label(mode),
@@ -370,6 +372,13 @@ pub fn description(provider: Provider, mode: &str) -> &str {
         (Provider::Muse, "auto") => "Ask for approval only when the action requires it",
         (Provider::Muse, "bypassPermissions") => "Run every action without asking for approval",
         (Provider::Muse, "dontAsk") => "Refuse any action no permission rule covers",
+        // OpenCode's modes.
+        (Provider::OpenCode, "default") => {
+            "Edit files and run commands; ask where your OpenCode permissions say to"
+        }
+        (Provider::OpenCode, "plan") => {
+            "Explore and plan without the editing tools; commands can still run"
+        }
         _ => generic_description(mode),
     }
 }

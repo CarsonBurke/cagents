@@ -920,11 +920,11 @@ impl PromptCache {
         self.0.lock().unwrap_or_else(|p| p.into_inner()).activity()
     }
 
-    fn model(&self, model: Option<&str>) {
+    fn model(&self, model: Option<&str>) -> bool {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .model(model);
+            .model(model)
     }
 }
 

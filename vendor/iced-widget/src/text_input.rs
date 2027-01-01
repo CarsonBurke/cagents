@@ -943,13 +943,17 @@ where
                 text,
                 modified_key,
                 physical_key,
+                modifiers,
                 repeat,
                 ..
             }) => {
                 let state = state::<Renderer>(tree);
+                state.keyboard_modifiers = *modifiers;
 
                 if let Some(focus) = &mut state.is_focused {
-                    let modifiers = state.keyboard_modifiers;
+                    let modifiers = *modifiers;
+                    let held =
+                        modifiers.difference(keyboard::Modifiers::CAPS_LOCK);
 
                     match key.to_latin(*physical_key) {
                         Some('c')
@@ -983,18 +987,20 @@ where
                                     clipboard::Kind::Standard,
                                     self.value.select(start, end).to_string(),
                                 );
+
+                                let mut editor = Editor::new(
+                                    &mut self.value,
+                                    &mut state.cursor,
+                                );
+                                editor.delete();
+
+                                let message = (on_input)(editor.contents());
+                                shell.publish(message);
+                                focus.updated_at = Instant::now();
+                                update_cache(state, &self.value);
                             }
 
-                            let mut editor =
-                                Editor::new(&mut self.value, &mut state.cursor);
-                            editor.delete();
-
-                            let message = (on_input)(editor.contents());
-                            shell.publish(message);
                             shell.capture_event();
-
-                            focus.updated_at = Instant::now();
-                            update_cache(state, &self.value);
                             return;
                         }
                         Some('v')
@@ -1048,7 +1054,11 @@ where
                         _ => {}
                     }
 
-                    if let Some(text) = text {
+                    if !modifiers.command()
+                        && !modifiers.control()
+                        && !modifiers.logo()
+                        && let Some(text) = text
+                    {
                         let Some(on_input) = &self.on_input else {
                             return;
                         };
@@ -1056,13 +1066,19 @@ where
                         state.is_pasting = None;
                         state.paste_held = false;
 
-                        if let Some(c) =
-                            text.chars().next().filter(|c| !c.is_control())
-                        {
+                        let filtered: String = text
+                            .chars()
+                            .filter(|c| !c.is_control())
+                            .collect();
+                        if !filtered.is_empty() {
                             let mut editor =
                                 Editor::new(&mut self.value, &mut state.cursor);
 
-                            editor.insert(c);
+                            let mut chars = filtered.chars();
+                            match (chars.next(), chars.next()) {
+                                (Some(c), None) => editor.insert(c),
+                                _ => editor.paste(Value::new(&filtered)),
+                            }
 
                             let message = (on_input)(editor.contents());
                             shell.publish(message);
@@ -1079,14 +1095,18 @@ where
                         crate::text_editor::convert_macos_shortcut(
                             key, modifiers,
                         );
+                    #[cfg(not(target_os = "macos"))]
+                    let macos_shortcut: Option<keyboard::Key> = None;
 
-                    #[cfg(target_os = "macos")]
+                    let is_macos_shortcut = macos_shortcut.is_some();
                     let modified_key =
                         macos_shortcut.as_ref().unwrap_or(modified_key);
 
                     match modified_key.as_ref() {
                         keyboard::Key::Named(key::Named::Enter) => {
-                            if let Some(on_submit) = self.on_submit.clone() {
+                            if held.is_empty()
+                                && let Some(on_submit) = self.on_submit.clone()
+                            {
                                 shell.publish(on_submit);
                                 shell.capture_event();
                             }
@@ -1096,62 +1116,96 @@ where
                                 return;
                             };
 
+                            let word_delete =
+                                crate::text_editor::word_delete_modifiers(
+                                    modifiers,
+                                );
+                            let line_delete =
+                                crate::text_editor::line_delete_modifiers(
+                                    modifiers,
+                                );
+                            let plain = is_macos_shortcut
+                                || held.is_empty()
+                                || held == keyboard::Modifiers::SHIFT;
+                            if !plain && !word_delete && !line_delete {
+                                return;
+                            }
+
                             if state.cursor.selection(&self.value).is_none() {
-                                if (self.is_secure && modifiers.jump())
-                                    || modifiers.macos_command()
+                                if (self.is_secure && word_delete)
+                                    || line_delete
                                 {
                                     state.cursor.select_range(
                                         state.cursor.start(&self.value),
                                         0,
                                     );
-                                } else if modifiers.jump() {
+                                } else if word_delete {
                                     state
                                         .cursor
                                         .select_left_by_words(&self.value);
                                 }
                             }
 
+                            let before = self.value.to_string();
                             let mut editor =
                                 Editor::new(&mut self.value, &mut state.cursor);
                             editor.backspace();
 
-                            let message = (on_input)(editor.contents());
-                            shell.publish(message);
+                            let contents = editor.contents();
+                            if contents != before {
+                                let message = (on_input)(contents);
+                                shell.publish(message);
+                                focus.updated_at = Instant::now();
+                                update_cache(state, &self.value);
+                            }
                             shell.capture_event();
-
-                            focus.updated_at = Instant::now();
-                            update_cache(state, &self.value);
                         }
                         keyboard::Key::Named(key::Named::Delete) => {
                             let Some(on_input) = &self.on_input else {
                                 return;
                             };
 
+                            let word_delete =
+                                crate::text_editor::word_delete_modifiers(
+                                    modifiers,
+                                );
+                            let line_delete =
+                                crate::text_editor::line_delete_modifiers(
+                                    modifiers,
+                                );
+                            let plain = is_macos_shortcut || held.is_empty();
+                            if !plain && !word_delete && !line_delete {
+                                return;
+                            }
+
                             if state.cursor.selection(&self.value).is_none() {
-                                if (self.is_secure && modifiers.jump())
-                                    || modifiers.macos_command()
+                                if (self.is_secure && word_delete)
+                                    || line_delete
                                 {
                                     state.cursor.select_range(
                                         state.cursor.start(&self.value),
                                         self.value.len(),
                                     );
-                                } else if modifiers.jump() {
+                                } else if word_delete {
                                     state
                                         .cursor
                                         .select_right_by_words(&self.value);
                                 }
                             }
 
+                            let before = self.value.to_string();
                             let mut editor =
                                 Editor::new(&mut self.value, &mut state.cursor);
                             editor.delete();
 
-                            let message = (on_input)(editor.contents());
-                            shell.publish(message);
+                            let contents = editor.contents();
+                            if contents != before {
+                                let message = (on_input)(contents);
+                                shell.publish(message);
+                                focus.updated_at = Instant::now();
+                                update_cache(state, &self.value);
+                            }
                             shell.capture_event();
-
-                            focus.updated_at = Instant::now();
-                            update_cache(state, &self.value);
                         }
                         keyboard::Key::Named(key::Named::Home) => {
                             let cursor_before = state.cursor;
@@ -1280,13 +1334,15 @@ where
                             shell.capture_event();
                         }
                         keyboard::Key::Named(key::Named::Escape) => {
-                            state.unfocus();
-                            state.is_dragging = None;
+                            if held.is_empty() {
+                                state.unfocus();
+                                state.is_dragging = None;
 
-                            state.keyboard_modifiers =
-                                keyboard::Modifiers::default();
+                                state.keyboard_modifiers =
+                                    keyboard::Modifiers::default();
 
-                            shell.capture_event();
+                                shell.capture_event();
+                            }
                         }
                         _ => {}
                     }

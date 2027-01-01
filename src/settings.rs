@@ -477,23 +477,81 @@ pub fn send_problems_back(path: &Path) -> Result<bool, String> {
     boolean_preference(path, "send_problems_back", default_send_problems_back())
 }
 
+/// Default hours a finished worktree must stay untouched before automatic
+/// deletion removes it.
+pub const DEFAULT_DELETE_FINISHED_WORKTREES_AFTER_HOURS: u16 = 24;
+/// Minimum hours a finished worktree must stay untouched. Matches the 3-hour
+/// recent-activity window (`ACTIVE_WINDOW_MS`) so the setting never silently
+/// disagrees with recent-use checks.
+pub const MIN_DELETE_FINISHED_WORKTREES_AFTER_HOURS: u16 = 3;
+/// Maximum hours a finished worktree may wait (30 days).
+pub const MAX_DELETE_FINISHED_WORKTREES_AFTER_HOURS: u16 = 720;
+
+const fn default_delete_finished_worktrees_after_hours() -> u16 {
+    DEFAULT_DELETE_FINISHED_WORKTREES_AFTER_HOURS
+}
+
+/// What the daemon needs when automatic deletion of finished worktrees is on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishedWorktreesPolicy {
+    pub managed_directory: String,
+    pub after_hours: u16,
+}
+
+/// Where worktrees go and how long they must stay untouched, if the settings
+/// file at `path` says that finished ones may be deleted. They may not unless
+/// the file says so, and never while it or any of these keys can't be read.
+pub fn finished_worktrees_policy(path: &Path) -> Result<Option<FinishedWorktreesPolicy>, String> {
+    let failed = |error: &dyn std::fmt::Display| format!("cannot read {}: {error}", path.display());
+    let document = match std::fs::read_to_string(path) {
+        Ok(document) => document,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(&error)),
+    };
+    let table = toml::from_str::<toml::Table>(&document).map_err(|error| failed(&error))?;
+    match table.get("delete_finished_worktrees") {
+        None | Some(toml::Value::Boolean(false)) => return Ok(None),
+        Some(toml::Value::Boolean(true)) => {}
+        Some(_) => {
+            return Err(failed(&"`delete_finished_worktrees` is not true or false"));
+        }
+    }
+    let managed_directory = match table.get("managed_worktree_directory") {
+        None => default_managed_worktree_directory(),
+        Some(toml::Value::String(directory)) if !directory.trim().is_empty() => directory.clone(),
+        Some(_) => return Err(failed(&"`managed_worktree_directory` is not a path")),
+    };
+    let after_hours = match table.get("delete_finished_worktrees_after_hours") {
+        None => DEFAULT_DELETE_FINISHED_WORKTREES_AFTER_HOURS,
+        Some(toml::Value::Integer(hours)) => {
+            let valid = i64::from(MIN_DELETE_FINISHED_WORKTREES_AFTER_HOURS)
+                ..=i64::from(MAX_DELETE_FINISHED_WORKTREES_AFTER_HOURS);
+            if !valid.contains(hours) {
+                return Err(failed(&format_args!(
+                    "`delete_finished_worktrees_after_hours` must be between \
+                     {MIN_DELETE_FINISHED_WORKTREES_AFTER_HOURS} and \
+                     {MAX_DELETE_FINISHED_WORKTREES_AFTER_HOURS}"
+                )));
+            }
+            u16::try_from(*hours).map_err(|error| failed(&error))?
+        }
+        Some(_) => {
+            return Err(failed(
+                &"`delete_finished_worktrees_after_hours` is not a number of hours",
+            ));
+        }
+    };
+    Ok(Some(FinishedWorktreesPolicy {
+        managed_directory,
+        after_hours,
+    }))
+}
+
 /// Where worktrees go, `managed_worktree_directory`, if the settings file at
 /// `path` says that finished ones may be deleted. They may not unless the file
 /// says so, and never while it can't be read.
 pub fn finished_worktrees_deleted_in(path: &Path) -> Result<Option<String>, String> {
-    if !boolean_preference(path, "delete_finished_worktrees", false)? {
-        return Ok(None);
-    }
-    let failed = |error: &dyn std::fmt::Display| format!("cannot read {}: {error}", path.display());
-    let document = std::fs::read_to_string(path).map_err(|error| failed(&error))?;
-    let table = toml::from_str::<toml::Table>(&document).map_err(|error| failed(&error))?;
-    match table.get("managed_worktree_directory") {
-        None => Ok(Some(default_managed_worktree_directory())),
-        Some(toml::Value::String(directory)) if !directory.trim().is_empty() => {
-            Ok(Some(directory.clone()))
-        }
-        Some(_) => Err(failed(&"`managed_worktree_directory` is not a path")),
-    }
+    finished_worktrees_policy(path).map(|policy| policy.map(|policy| policy.managed_directory))
 }
 
 /// Sets `resume_sessions_after_reboot` in the settings file at `path` and
@@ -886,21 +944,15 @@ pub enum Confirmation {
     StopWorkingChat,
     /// Closing a terminal whose processes are still running.
     CloseActiveTerminal,
-    /// Deleting a channel, which closes its conversations and terminals.
-    DeleteChannel,
     /// Removing a project from cagents; its files stay.
     RemoveProject,
-    /// Deleting several channels, or removing several projects, at once.
-    DeleteSidebarSelection,
 }
 
 impl Confirmation {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 3] = [
         Self::StopWorkingChat,
         Self::CloseActiveTerminal,
-        Self::DeleteChannel,
         Self::RemoveProject,
-        Self::DeleteSidebarSelection,
     ];
 
     /// The question's stable name: its key under `[confirmations]`, and in
@@ -911,9 +963,7 @@ impl Confirmation {
         match self {
             Self::StopWorkingChat => "stop_working_chat",
             Self::CloseActiveTerminal => "close_active_terminal",
-            Self::DeleteChannel => "delete_channel",
             Self::RemoveProject => "remove_project",
-            Self::DeleteSidebarSelection => "delete_sidebar_selection",
         }
     }
 }
@@ -1120,9 +1170,14 @@ pub struct AppSettings {
     pub notify_merged_worktrees: bool,
     /// Whether the daemon deletes worktrees whose work was merged and that
     /// nobody has used since. It reads this through
-    /// [`finished_worktrees_deleted_in`].
+    /// [`finished_worktrees_policy`].
     #[serde(default)]
     pub delete_finished_worktrees: bool,
+    /// Hours a finished worktree must stay untouched before automatic deletion
+    /// removes it. Read with [`Self::delete_finished_worktrees`] through
+    /// [`finished_worktrees_policy`].
+    #[serde(default = "default_delete_finished_worktrees_after_hours")]
+    pub delete_finished_worktrees_after_hours: u16,
     #[serde(default)]
     pub worktree_sort: WorktreeSort,
     #[serde(default = "default_sidebar_worktrees")]
@@ -1615,6 +1670,7 @@ impl Default for AppSettings {
             managed_worktree_directory: default_managed_worktree_directory(),
             notify_merged_worktrees: false,
             delete_finished_worktrees: false,
+            delete_finished_worktrees_after_hours: default_delete_finished_worktrees_after_hours(),
             worktree_sort: WorktreeSort::default(),
             sidebar_worktrees: default_sidebar_worktrees(),
             sidebar_worktree_overrides: BTreeMap::new(),
@@ -3010,6 +3066,13 @@ impl AppSettings {
         if !(1..=crate::work::MAX_STALE_AFTER_DAYS).contains(&self.work_stale_after_days) {
             return Err(SettingsError::Invalid(
                 "work_stale_after_days must be between 1 and 365",
+            ));
+        }
+        if !(MIN_DELETE_FINISHED_WORKTREES_AFTER_HOURS..=MAX_DELETE_FINISHED_WORKTREES_AFTER_HOURS)
+            .contains(&self.delete_finished_worktrees_after_hours)
+        {
+            return Err(SettingsError::Invalid(
+                "delete_finished_worktrees_after_hours must be between 3 and 720",
             ));
         }
         if !(0.8..=1.5).contains(&self.ui_scale) {

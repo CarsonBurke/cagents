@@ -299,6 +299,6 @@ await 'Bot requested|Scheduled work requested' 90
 # read it as two words.
 evidence drive click 'Review request' >/dev/null 2>&1 || evidence drive click 'Review' >/dev/null
 # The dialog's buttons read whole where its heading may not.
-await 'Not now|Approve and|Approve scheduled' 15
+await 'Not now|Approve and|Approve bot|Approve scheduled' 15
 shot approval-dialog
 evidence drive key Escape >/dev/null

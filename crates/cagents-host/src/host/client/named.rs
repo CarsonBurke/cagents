@@ -27,12 +27,12 @@ use crate::terminal_ipc::named::{
     PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
     RecoverTerminal, RemoveAgentName, ReopenObservedProject, ReopenObservedProjectReply,
     ResolveExistingChat, RestartHostedChat, RestartHostedChatReply, RoutingUsage, SearchFiles,
-    SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices, ShowDeviceNoticesReply,
-    StartAgent, StartAgentReply, StartAttached, StartAttachedReply, StartUpdate, StartUpdateReply,
-    StewardQueue, StewardQueueReply, TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus,
-    UpdateStatusReply, UsageReport, UsageReportReply, WatchFiles, WorkFetch, WorkHolders,
-    WorkHoldersReply, WorkSentBack, WorkSentBackReply, WorkShow, WorkShowReply, WorkspaceSequence,
-    WorkspaceSequenceReply, WorktreeCreation,
+    SendAsking, SendOnce, SessionListing, SessionListingV2, ShowDeviceNotices,
+    ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached, StartAttachedReply,
+    StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply, TerminalHookActivity,
+    UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport, UsageReportReply,
+    WatchFiles, WorkFetch, WorkHolders, WorkHoldersReply, WorkSentBack, WorkSentBackReply,
+    WorkShow, WorkShowReply, WorkspaceSequence, WorkspaceSequenceReply, WorktreeCreation,
 };
 
 mod accounts;
@@ -47,6 +47,7 @@ mod update;
 mod usage;
 mod work;
 mod workspace;
+mod worktree_cleanup;
 mod worktrees;
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -371,6 +372,7 @@ fn dispatch(
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(SendOnce::CAPABILITY) => agents::send_once(host, client_id, stream, frame, proof),
+        Some(SendAsking::CAPABILITY) => agents::send_asking(host, client_id, stream, frame, proof),
         Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
@@ -510,6 +512,9 @@ fn dispatch(
         }
         Some(crate::device_service::project_trust::v1::Request::CAPABILITY) => {
             project_trust::answer_v1(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::worktree_cleanup::Request::CAPABILITY) => {
+            worktree_cleanup::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

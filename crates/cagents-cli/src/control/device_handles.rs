@@ -16,7 +16,7 @@ use super::{AppError, TopCommand};
 pub(super) fn handles(command: &mut TopCommand) -> &mut [String] {
     use std::slice::from_mut;
     match command {
-        TopCommand::Send(arguments) => from_mut(&mut arguments.to),
+        TopCommand::Send(arguments) => from_mut(&mut arguments.send.to),
         TopCommand::Ask(arguments) => from_mut(&mut arguments.send.to),
         TopCommand::Transcript(arguments) => from_mut(&mut arguments.session),
         TopCommand::Compact(arguments) => &mut arguments.sessions,

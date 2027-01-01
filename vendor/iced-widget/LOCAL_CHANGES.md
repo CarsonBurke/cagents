@@ -307,3 +307,20 @@ Measuring parses an image the renderer doesn't hold, and iced_wgpu lets go of
 those it didn't draw, so the icons of controls that only show under the pointer
 were parsed again at every layout. Coverage: `ui_controls::icon::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream skips it.
+
+## Native word and line deletion in `TextEditor` and `TextInput` fixes
+
+`text_editor::Binding` gains `DeleteWordBackward`, `DeleteWordForward`,
+`DeleteLineBackward`, `DeleteLineForward`, and `Binding::is_edit()`.
+`Binding::from_key_press` binds the platform's word/line deletion chords
+(`Ctrl+Backspace`/`Ctrl+Delete` on Linux/Windows; `Option`/`Command` on macOS)
+and requires exact modifiers for Enter, Backspace, Delete, Escape, and alternate
+clipboard chords so every `TextEditor` gets consistent editing without custom
+per-field wiring. `apply_binding` checks live `content.selection()` and uses
+logical `Motion::PreviousWord`/`NextWord` so RTL lines and batched events behave
+correctly.
+
+`text_input` uses the event's live modifiers, only deletes on `Ctrl+X` when text
+is selected, guards text insertion against control/command chords while
+preserving multi-character compose/emoji text, and shares the same word-boundary
+rule as `cosmic-text`.

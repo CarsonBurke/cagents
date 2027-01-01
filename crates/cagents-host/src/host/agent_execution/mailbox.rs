@@ -312,7 +312,7 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let (delivery, _, exact_target) = leave(host, authority, outgoing, None)?;
+    let (delivery, _, exact_target) = leave(host, authority, outgoing, None, false)?;
     if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
         && delivery.sent.message.state == State::Pending
     {
@@ -399,7 +399,7 @@ pub(in crate::host) fn hand(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    hand_left(host, leave(host, authority, outgoing, None)?)
+    hand_left(host, leave(host, authority, outgoing, None, false)?)
 }
 
 /// [`hand`] for a sender that names the message itself, so that asking again
@@ -410,7 +410,18 @@ pub(in crate::host) fn hand_once(
     id: MessageId,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    hand_left(host, leave(host, authority, outgoing, Some(id))?)
+    hand_left(host, leave(host, authority, outgoing, Some(id), false)?)
+}
+
+/// [`hand_once`], refused with [`AcceptanceError::WakesCold`] where the
+/// message would wake its recipient at a cost worth asking its sender about.
+pub(in crate::host) fn hand_asking(
+    host: &SharedHost,
+    authority: &Authority,
+    id: MessageId,
+    outgoing: Outgoing,
+) -> Result<Handed, AcceptanceError> {
+    hand_left(host, leave(host, authority, outgoing, Some(id), true)?)
 }
 
 fn hand_left(
@@ -1280,6 +1291,7 @@ fn leave(
     authority: &Authority,
     outgoing: Outgoing,
     id: Option<MessageId>,
+    asks: bool,
 ) -> Result<(Delivery, Option<Vec<Member>>, Option<TerminalId>), AcceptanceError> {
     if let Some(reply) = device_reply(host, authority, &outgoing, id)? {
         return Ok((reply.send()?.record()?, None, None));
@@ -1294,6 +1306,7 @@ fn leave(
             title: None,
             device: None,
             id,
+            asks,
         },
         outgoing,
     )?;
@@ -1478,6 +1491,9 @@ struct Sender {
     /// The ID its sender, or the linked computer that relays it, gave the
     /// message, which is kept once however often it arrives.
     id: Option<MessageId>,
+    /// Whether nothing is left where the message would wake its recipient at
+    /// a cost worth asking about.
+    asks: bool,
 }
 
 fn leave_as(
@@ -1489,6 +1505,7 @@ fn leave_as(
         title: stated_title,
         device,
         id,
+        asks,
     }: Sender,
     outgoing: Outgoing,
 ) -> Result<(Delivery, Vec<Member>, Option<TerminalId>), AcceptanceError> {
@@ -1650,6 +1667,17 @@ fn leave_as(
             preferred_session,
         )
     };
+    // One kept already was left before its sender asks again.
+    if asks
+        && kept.is_none()
+        && let Some(member) = &recipient
+        && let Some(cost) = member.asked_about(now)
+    {
+        return Err(AcceptanceError::WakesCold {
+            session: member.session.id,
+            cost,
+        });
+    }
     // No one can answer before a session of it starts, or before its usage
     // limit resets, so the asker does not wait and a later reply is not held
     // for it.
@@ -3410,9 +3438,10 @@ impl Handle {
             std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
         // A window lists what waits without attaching to it, and reads the list
-        // when it is told that something changed.
+        // when it is told that something changed; phones read it with sessions.
         if !replanned.is_empty() {
             watchers.notifications_changed();
+            watchers.mobile_sessions_changed();
         }
         for (id, subscribers) in streams {
             let limit = limits.get(&id).cloned().map(|mut limit| {

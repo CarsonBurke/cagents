@@ -139,6 +139,7 @@ pub(in crate::host) fn serve_at(
                     title: title.map(|title| title.chars().take(TITLE_CHARS).collect()),
                     device: Some(trust::computer_at(trust, peer)),
                     id: Some(id),
+                    asks: false,
                 },
                 outgoing,
             )
