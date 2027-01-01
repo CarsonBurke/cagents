@@ -151,6 +151,9 @@ pub struct State {
     /// Repositories a load has opened in this window: those whose open the
     /// window has published, or found the registry already holding.
     pub(super) opened: HashSet<PathBuf>,
+    /// Projects the registry calls something else than their checkouts do. The
+    /// person named them, so a later read of the checkout doesn't.
+    pub(super) given_names: HashSet<PathBuf>,
     pub(super) held_repository_opens: HashMap<ProjectId, super::repository_loaded::HeldOpen>,
     pub(super) held_repository_publications: HashMap<ProjectId, (uuid::Uuid, PathBuf)>,
     /// Deletions the user has confirmed, by worktree, until each resolves. A
@@ -1861,7 +1864,8 @@ impl Cagents {
                 | Action::ConfirmDelete
                 | Action::RetryDelete(_)
                 | Action::Command {
-                    command: ProjectCommand::ResetSidebarOrder
+                    command: ProjectCommand::Rename
+                        | ProjectCommand::ResetSidebarOrder
                         | ProjectCommand::MoveUp
                         | ProjectCommand::MoveDown
                         | ProjectCommand::NewTerminal
@@ -2086,6 +2090,10 @@ impl Cagents {
                             },
                             None,
                         );
+                    }
+                    ProjectCommand::Rename => {
+                        return self
+                            .update_chrome(super::chrome_ui::Action::RenameProject(project_id));
                     }
                     ProjectCommand::ResetSidebarOrder => {
                         self.publish_model_edit(

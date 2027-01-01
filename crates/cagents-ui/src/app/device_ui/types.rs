@@ -192,6 +192,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
             | ProjectCommand::NewBot
             | ProjectCommand::CopyPath
             | ProjectCommand::CopyBranch
+            | ProjectCommand::Rename
             | ProjectCommand::MoveUp
             | ProjectCommand::MoveDown
             | ProjectCommand::ResetSidebarOrder

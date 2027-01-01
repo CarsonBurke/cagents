@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn a_killed_window_opens_with_what_was_open_in_it() {
-        let opens: [(&str, fn(&mut Cagents)); 8] = [
+        let opens: [(&str, fn(&mut Cagents)); 9] = [
             ("clone", |app| {
                 let form = json!({ "address": "owner/repository", "parent": "/repo" });
                 app.reopen_clone(serde_json::from_value(form).unwrap());
@@ -257,6 +257,11 @@ mod tests {
                 let channel = app.durable.channels[0].id;
                 drop(app.update_chrome(chrome_ui::Action::RenameChannel(channel)));
                 drop(app.update_chrome(chrome_ui::Action::RenameChanged(String::new())));
+            }),
+            ("rename", |app| {
+                let project = app.sidebar_model.projects[0].id;
+                drop(app.update_chrome(chrome_ui::Action::RenameProject(project)));
+                drop(app.update_chrome(chrome_ui::Action::RenameChanged("Notes".into())));
             }),
             ("files", |app| {
                 drop(app.update_device(device_ui::Action::OpenIn {

@@ -224,6 +224,9 @@ under it. In the compact sidebar, right-click the project and choose
 **Collapse** or **Expand**. Clicking a project that couldn't be read and has
 nothing under it reads it again instead.
 
+- **Rename** changes what every window calls the project. Its folder keeps its
+  name. If you remove the project from cagents and open it again later, it has
+  the name you gave it. Clear the name to go back to the folder's.
 - **Agent instructions** shows the `AGENTS.md` and `CLAUDE.md` of the project's
   main folder as they are there now, including changes you haven't committed.
   **Edit** opens a file in an editor pane. If one only links to the other,

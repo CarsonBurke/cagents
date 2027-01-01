@@ -15,6 +15,7 @@ use super::{device_trust, *};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     NewChannel,
+    Rename,
     /// Opens an instruction file, by its path in the project.
     Edit(PathBuf),
     Add(PathBuf),
@@ -106,12 +107,19 @@ fn layout<'a>(page: &Page<'a>, width: f32) -> Element<'a, Action> {
         design::display(page.name)
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
             .width(Length::Fill),
-        [ui_controls::button::primary("New channel")
-            .id(focus())
-            .on_press(press(Command::NewChannel))
-            .into()],
+        [
+            ui_controls::button::secondary("Rename")
+                .name("Rename project")
+                .on_press(press(Command::Rename))
+                .into(),
+            ui_controls::button::primary("New channel")
+                .id(focus())
+                .on_press(press(Command::NewChannel))
+                .into(),
+        ],
     )
     .min_label(TITLE_MIN_WIDTH)
+    .spacing(space::S)
     .label_gap(space::S);
     let header = ui_controls::page_column(
         title,

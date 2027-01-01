@@ -1,0 +1,34 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::RenameProject"
+  },
+  "server": {
+    "Container": "cagents::terminal::ipc::named::RenameProjectReply"
+  },
+  "containers": {
+    "cagents::terminal::ipc::named::RenameProject": {
+      "Struct": [
+        [
+          "repository",
+          "Str"
+        ],
+        [
+          "name",
+          "Str"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::RenameProjectReply": {
+      "Struct": [
+        [
+          "name",
+          "Str"
+        ],
+        [
+          "sequence",
+          "U64"
+        ]
+      ]
+    }
+  }
+}

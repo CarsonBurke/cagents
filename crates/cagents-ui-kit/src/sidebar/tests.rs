@@ -10497,6 +10497,46 @@ fn a_projects_menu_opens_its_pull_requests_and_counts_those_to_review() {
     assert_eq!(offered(None, Some(2), 2), None, "several");
 }
 
+#[test]
+fn a_projects_menu_renames_it_even_where_its_folder_cannot_be_read() {
+    let rename = |entry: &SidebarProject| {
+        let model = SidebarModel::ready(SidebarMode::Expanded, vec![entry.clone()]);
+        let state = SidebarState::default();
+        let projects = filtered_projects(&model, &state, true);
+        let row = widget::Space::new().width(900).height(900).into();
+        chosen_in_menu(
+            super::project_list::project_menu(row, &projects[0], None, false),
+            "Rename project",
+        )
+    };
+    let mut entry = display_project();
+    let renames = Some(vec![SidebarAction::ProjectCommand {
+        project_id: entry.id,
+        worktree_id: None,
+        command: ProjectCommand::Rename,
+    }]);
+    assert_eq!(rename(&entry), renames);
+    entry.unreachable = Some("fatal: not a git repository".into());
+    assert_eq!(rename(&entry), renames);
+
+    let worktree = Some(WorktreeId::from_uuid(Uuid::from_u128(2)));
+    for (worktree, selected) in [(None, 2), (worktree, 1)] {
+        let commands = project_menu_commands(
+            project_id(1),
+            worktree,
+            true,
+            GitHubOffer::Absent,
+            ProjectMenus::default(),
+            Some(selected),
+        );
+        assert!(
+            commands
+                .iter()
+                .all(|(_, _, command)| *command != ProjectCommand::Rename)
+        );
+    }
+}
+
 /// The row's menu follows the reviews the project waits for, though the row
 /// itself shows none of them.
 #[test]

@@ -2472,6 +2472,7 @@ fn unreachable_project<'a>(
                 project_id: project.id,
             }),
             close_panes_id: Some(chrome.close_panes_id.clone()),
+            rename: (!waiting).then(|| rename_project(project)),
             remove: (!waiting).then(|| remove_project(project)),
             detail,
             details_open: nav.project_error_details_open(project.id),
@@ -2535,6 +2536,7 @@ fn unavailable_project(
             show_close_panes: false,
             close_panes: None,
             close_panes_id: None,
+            rename: None,
             remove: Some(SidebarAction::RemoveUnavailableProject(
                 project.repository.clone(),
             )),
@@ -2571,6 +2573,7 @@ struct StandInRow<'a> {
     show_close_panes: bool,
     close_panes: Option<SidebarAction>,
     close_panes_id: Option<Id>,
+    rename: Option<SidebarAction>,
     remove: Option<SidebarAction>,
     detail: Option<&'a str>,
     details_open: bool,
@@ -2590,7 +2593,7 @@ struct StandInRow<'a> {
 /// warning, the reason beneath it, aligned with the name, and the two ways
 /// out of the state, Try again and Remove. Pressing the header tries again,
 /// and its context menu offers both, which is how the compact rail, with no
-/// room for buttons, reaches Remove.
+/// room for buttons, reaches Remove. A listed project can be renamed there.
 fn stand_in_row(
     row: StandInRow<'_>,
     nav: &NavigationListState,
@@ -2602,6 +2605,7 @@ fn stand_in_row(
     let waiting = matches!(row.stand_in, StandIn::Waiting(_));
     let retry = row.retry.and_then(|action| gated(action, modal_open));
     let close_panes = row.close_panes.and_then(|action| gated(action, modal_open));
+    let rename = row.rename.and_then(|action| gated(action, modal_open));
     let remove = row.remove.and_then(|action| gated(action, modal_open));
     let toggle_details = row
         .toggle_details
@@ -2657,6 +2661,7 @@ fn stand_in_row(
         control,
         [
             ("Try again", Icon::Refresh, retry.clone()),
+            ("Rename project", Icon::Rename, rename),
             ("Close panes", Icon::Close, close_panes.clone()),
             ("Remove project", Icon::Delete, remove.clone()),
         ],
@@ -2855,6 +2860,14 @@ fn retry_project(project: &SidebarProject) -> Option<SidebarAction> {
         project_id: project.id,
         repository: project.repository.clone(),
     })
+}
+
+fn rename_project(project: &SidebarProject) -> SidebarAction {
+    SidebarAction::ProjectCommand {
+        project_id: project.id,
+        worktree_id: None,
+        command: ProjectCommand::Rename,
+    }
 }
 
 fn remove_project(project: &SidebarProject) -> SidebarAction {
@@ -3692,6 +3705,7 @@ pub(super) fn project_menu(
             [
                 (fold_label, fold_icon, folds),
                 ("Try again", Icon::Refresh, retry_project(entity)),
+                ("Rename project", Icon::Rename, Some(rename_project(entity))),
                 ("Close panes", Icon::Close, close_panes),
                 ("Remove project", Icon::Delete, Some(remove_project(entity))),
             ]

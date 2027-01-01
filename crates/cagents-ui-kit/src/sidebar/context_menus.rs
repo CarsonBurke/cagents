@@ -11,6 +11,7 @@ pub enum ProjectCommand {
     /// The project's open pull requests, to review.
     PullRequests,
     NewWorktreeFromBranch,
+    Rename,
     MoveUp,
     MoveDown,
     ResetSidebarOrder,
@@ -102,7 +103,10 @@ fn project_menu_group(command: &ProjectCommand) -> u8 {
         | ProjectCommand::RepositoryUrl
         | ProjectCommand::PullRequest
         | ProjectCommand::PullRequests => 2,
-        ProjectCommand::MoveUp | ProjectCommand::MoveDown | ProjectCommand::ResetSidebarOrder => 3,
+        ProjectCommand::Rename
+        | ProjectCommand::MoveUp
+        | ProjectCommand::MoveDown
+        | ProjectCommand::ResetSidebarOrder => 3,
         ProjectCommand::Steward(_) => 4,
         ProjectCommand::Delete | ProjectCommand::Remove => 5,
     }
@@ -121,6 +125,7 @@ fn project_menu_icon(command: &ProjectCommand) -> Icon {
         ProjectCommand::RepositoryUrl => Icon::Browser,
         ProjectCommand::PullRequest => Icon::Changes,
         ProjectCommand::PullRequests => Icon::PullRequest,
+        ProjectCommand::Rename => Icon::Rename,
         ProjectCommand::MoveUp => Icon::ChevronUp,
         ProjectCommand::MoveDown => Icon::ChevronDown,
         ProjectCommand::ResetSidebarOrder => Icon::History,
@@ -236,6 +241,7 @@ pub(super) fn project_menu_commands(
             }
         }
     } else {
+        commands.push(("Rename project".into(), None, ProjectCommand::Rename));
         commands.push(("Move project up".into(), None, ProjectCommand::MoveUp));
         commands.push(("Move project down".into(), None, ProjectCommand::MoveDown));
         commands.push((
