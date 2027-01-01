@@ -63,6 +63,16 @@ impl ControlClient {
             .map(|reply| reply.0))
     }
 
+    /// Reads or changes whether a Codex account has settings of its own; see
+    /// [`crate::terminal_ipc::named::AccountOwnSettings`]. `Ok(None)` from a
+    /// daemon that predates it.
+    pub fn account_own_settings(
+        &mut self,
+        request: crate::terminal_ipc::named::AccountOwnSettings,
+    ) -> Result<Option<crate::account::home::OwnSettings>, ControlError> {
+        self.request_named_until(request, Instant::now() + super::DEVICE_OPERATION_DEADLINE)
+    }
+
     /// Reviews or deletes one worktree for the person; see
     /// [`crate::worktree_deletion`]. `Ok(None)` from a daemon that predates it.
     pub fn worktree_deletion(
@@ -123,6 +133,18 @@ impl ControlClient {
         request: crate::device_service::project_trust::Request,
         timeout: Duration,
     ) -> Result<Option<crate::device_service::project_trust::Reply>, ControlError> {
+        self.request_named_until(request, Instant::now() + timeout)
+    }
+
+    /// Reads or changes automatic finished-worktree deletion on the daemon's
+    /// computer; see [`crate::device_service::worktree_cleanup`]. `Ok(None)`
+    /// from a daemon that predates it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn worktree_cleanup(
+        &mut self,
+        request: crate::device_service::worktree_cleanup::Request,
+        timeout: Duration,
+    ) -> Result<Option<crate::device_service::worktree_cleanup::Reply>, ControlError> {
         self.request_named_until(request, Instant::now() + timeout)
     }
 
@@ -464,6 +486,22 @@ impl ControlClient {
         )
     }
 
+    /// Allows the daemon to start an ended agent for the exact conversation
+    /// the person is looking at. Older daemons are sent nothing.
+    pub fn restart_hosted_chat(
+        &mut self,
+        chat: crate::model::TerminalId,
+        conversation: &str,
+    ) -> Result<Option<crate::terminal_ipc::named::RestartHostedChatReply>, ControlError> {
+        self.request_named_until(
+            crate::terminal_ipc::named::RestartHostedChat {
+                chat,
+                conversation: conversation.to_owned(),
+            },
+            Instant::now() + RESUME_CHAT_TIMEOUT,
+        )
+    }
+
     /// Changes the model, reasoning effort or fast mode of an agent the
     /// caller owns; see [`crate::terminal_ipc::named::AgentSettings`].
     /// `Ok(None)` from a daemon that predates the change, which a caller
@@ -514,6 +552,32 @@ impl ControlClient {
             Instant::now() + super::AGENT_RESUME_TIMEOUT,
         )?;
         Ok(handed.map(|handed| handed.0))
+    }
+
+    /// [`Self::send_once`] that leaves nothing, and says why, where the
+    /// message would wake a session at a cost worth asking about; see
+    /// [`crate::terminal_ipc::named::SendAsking`]. A daemon that predates it
+    /// asks nothing.
+    pub fn send_asking(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        id: crate::model::MessageId,
+        outgoing: crate::agent_execution::mailbox::Outgoing,
+    ) -> Result<Option<crate::terminal_ipc::named::SendAskingReply>, ControlError> {
+        use crate::terminal_ipc::named::{Recorded, SendAsking, SendAskingReply, SendOnce};
+        if !self.supports(SendAsking::CAPABILITY) {
+            let handed = self.send_once(authority, id, outgoing)?;
+            return Ok(handed.map(|handed| SendAskingReply::Handed(Box::new(Recorded(handed)))));
+        }
+        let authority = self.device_authority(authority)?;
+        self.request_named_until(
+            SendAsking(SendOnce {
+                authority,
+                id,
+                outgoing,
+            }),
+            Instant::now() + super::AGENT_RESUME_TIMEOUT,
+        )
     }
 
     /// Interrupts an agent the caller owns; see
@@ -784,6 +848,26 @@ impl ControlClient {
         } else {
             self.request_named(request)?.map(|reply| reply.0)
         })
+    }
+
+    /// The part of a conversation that `wanted` asks for; see
+    /// [`crate::terminal_ipc::named::FindInTranscript`]. `Ok(None)` from a
+    /// daemon that predates it, which is sent nothing.
+    pub fn find_in_transcript(
+        &mut self,
+        authority: crate::agent_execution::Authority,
+        wanted: crate::agent_execution::transcript::search::Wanted,
+    ) -> Result<Option<crate::agent_execution::transcript::search::Found>, ControlError> {
+        use crate::terminal_ipc::named::FindInTranscript;
+        if !self.supports(FindInTranscript::CAPABILITY) {
+            return Ok(None);
+        }
+        let authority = self.device_authority(authority)?;
+        let found = self.request_named_until(
+            FindInTranscript { authority, wanted },
+            Instant::now() + super::TRANSCRIPT_TIMEOUT,
+        )?;
+        Ok(found.map(|found| found.0))
     }
 
     /// The sessions on the devices agents on the daemon's computer may use;

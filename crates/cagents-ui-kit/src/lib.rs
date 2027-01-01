@@ -57,6 +57,7 @@ pub mod image_clipboard;
 pub mod image_surface;
 pub mod input_trace;
 pub mod inspector;
+pub mod installed_fonts;
 pub mod interaction;
 #[cfg(feature = "latency-harness")]
 pub mod latency_fixture;
@@ -65,6 +66,8 @@ pub mod line_target;
 pub mod live_read;
 pub mod lsp;
 pub mod markdown_links;
+pub mod markdown_source;
+pub mod math;
 pub mod operation_recovery;
 pub mod pdf_viewer;
 pub mod picture_grid;

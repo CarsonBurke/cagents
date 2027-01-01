@@ -75,8 +75,12 @@ Usage: scripts/rehearse-update --root DIR COMMAND [ARGS...]
 
 DIR holds one private user. Its path must be short (sockets live below it).
 
-  init                 Create the private user: directories, a Git project,
+  init [--runtime-in-memory]
+                       Create the private user: directories, a Git project,
                        fake `claude`, `codex`, `gh` and `curl` first on PATH.
+                       Its XDG_RUNTIME_DIR is DIR/rt, or with the option a
+                       directory of its own in /dev/shm, as a real user's is
+                       in memory. Linux only; `cleanup` removes it too.
   install DIR VERSION INSTALLER [INSTALLER-ARGS...]
                        Run INSTALLER (an install.sh) for the archive and
                        SHA256SUMS in DIR, as the private user.
@@ -90,6 +94,9 @@ DIR holds one private user. Its path must be short (sockets live below it).
                        published service asks github.com without curl: through
                        PROXY, whose CERTIFICATES it then trusts (see
                        scripts/prove_update_github.py).
+  feed --https-only DIR PROXY CERTIFICATES
+                       Use the same private proxy for all services, including
+                       rehearsal builds. Leave CAGENTS_UPDATE_FEED unset.
   feed --github [REPO] Allow the private user's curl to reach published
                        GitHub Releases under REPO (default CarsonBurke/cagents)
                        directly, with no file feed override. Refuses other URLs.
@@ -162,6 +169,17 @@ case $root in /var/tmp/cr) die 'root must be a dedicated child directory' 2 ;; e
 
 user_home=$root/home
 runtime=$root/rt
+# Beside this file, the runtime directory is in memory. It can't be a link in
+# the root, since cagents refuses one on the way to its sockets. The same rule
+# is runtime_directory() in scripts/torture-restart. After a reboot emptied the
+# memory, a root of the same name elsewhere may have taken it, and names itself.
+runtime_in_memory=$root/runtime-in-memory
+if [ -f "$runtime_in_memory" ]; then
+    runtime=/dev/shm/${root##*/}-rt
+    if [ -s "$runtime/.rehearse-update" ] && [ "$(cat -- "$runtime/.rehearse-update")" != "$root" ]; then
+        runtime=$root/rt
+    fi
+fi
 bin=$root/bin
 logs=$root/logs
 desktop=$root/desktop
@@ -296,7 +314,26 @@ require_init() {
     mark_fixture_root "$root"
 }
 
+prepare_runtime() {
+    if [ -L "$runtime" ] || { [ -e "$runtime" ] && { [ ! -d "$runtime" ] || [ ! -O "$runtime" ]; }; }; then
+        die "the runtime directory is not a private directory: $runtime" 2
+    fi
+    [ -d "$runtime" ] || mkdir -m 700 -- "$runtime"
+    if [ -f "$runtime_in_memory" ]; then
+        printf '%s\n' "$root" >"$runtime/.rehearse-update"
+        mark_fixture_root "$runtime"
+    fi
+}
+
 cmd_init() {
+    local in_memory=0
+    if [ "${1:-}" = --runtime-in-memory ]; then
+        [ "$is_darwin" -eq 0 ] || die '--runtime-in-memory requires Linux' 2
+        [ "$(stat -f -c %T /dev/shm 2>/dev/null)" = tmpfs ] || die '/dev/shm is not in memory' 2
+        in_memory=1
+        shift
+    fi
+    [ "$#" -eq 0 ] || die "init: unknown argument: $1" 2
     if [ -e "$root" ] && [ ! -e "$root/.rehearse-update" ]; then
         [ -z "$(ls -A -- "$root")" ] || die "not a rehearsal root, and not empty: $root" 2
     fi
@@ -312,6 +349,18 @@ cmd_init() {
     chmod 700 "$root"
     printf '%s\n' "$root" >"$root/.rehearse-update"
     mark_fixture_root "$root"
+    if [ "$in_memory" -eq 1 ] && [ ! -f "$runtime_in_memory" ]; then
+        [ ! -e "$runtime" ] || die 'this user already has a runtime directory in its root' 2
+        runtime=/dev/shm/${root##*/}-rt
+        # A root of the same name elsewhere may use it.
+        [ ! -e "$runtime" ] && [ ! -L "$runtime" ] || die "already in use: $runtime" 2
+        # Noted before it is made, so that a cleanup after a kill finds it.
+        : >"$runtime_in_memory"
+        mkdir -m 700 -- "$runtime"
+    elif [ -f "$runtime_in_memory" ] && [ "$runtime" = "$root/rt" ]; then
+        die "another root has taken this one's runtime directory since: /dev/shm/${root##*/}-rt" 2
+    fi
+    prepare_runtime
     require_fixture_environment
     local path
     for path in "$bin/lib" "$bin/curl" "$logs" "$root/shots" "$root/scripts" \
@@ -322,7 +371,6 @@ cmd_init() {
     mkdir -p -- "$bin/lib" "$root/scripts"
     install -m 644 "$tool_root/tests/fixtures/lib/fixture-home.sh" "$bin/lib/fixture-home.sh"
     install -m 644 "$tool_root/scripts/fixture_home.py" "$root/scripts/fixture_home.py"
-    mkdir -m 700 -p -- "$runtime"
     # The fixture ignores probes in this counter; real chat starts append once.
     [ ! -L "$user_home/.claude/fixture-launches" ] \
         && { [ ! -e "$user_home/.claude/fixture-launches" ] || [ -f "$user_home/.claude/fixture-launches" ]; } \
@@ -398,7 +446,12 @@ CURL
         printf 'updates now come from https://github.com/%s/releases\n' "$repo"
         return 0
     fi
-    local feed
+    local feed https_only=false
+    if [ "${1:-}" = --https-only ]; then
+        [ "$#" -eq 4 ] || die 'feed --https-only takes a directory, a proxy and its certificates' 2
+        https_only=true
+        shift
+    fi
     feed=$(resolve_path -e "${1:?feed needs a directory}") || die 'feed directory not found' 2
     [ "$#" -eq 1 ] || [ "$#" -eq 3 ] || die 'feed takes a directory, or one with a proxy and its certificates' 2
     [ -d "$feed/latest/download" ] || die "not a release feed (no latest/download): $feed" 2
@@ -426,10 +479,14 @@ CURL
     require_fixture_home 'rehearsal feed' "$root/feed"
     require_fixture_home 'rehearsal curl' "$bin/curl"
     local tmp_feed tmp_curl
-    tmp_feed=$(mktemp "$root/.feed.XXXXXX")
-    printf '%s\n' "$feed" >"$tmp_feed"
-    chmod 600 "$tmp_feed"
-    mv -f -- "$tmp_feed" "$root/feed"
+    if [ "$https_only" = true ]; then
+        rm -f -- "$root/feed"
+    else
+        tmp_feed=$(mktemp "$root/.feed.XXXXXX")
+        printf '%s\n' "$feed" >"$tmp_feed"
+        chmod 600 "$tmp_feed"
+        mv -f -- "$tmp_feed" "$root/feed"
+    fi
     require_fixture_home 'rehearsal web' "$root/web"
     if [ "$#" -eq 3 ]; then
         printf '%s\n' "$2" "$3" >"$root/web"
@@ -922,14 +979,14 @@ cmd_status() {
 command=${1:-}
 [ "$#" -eq 0 ] || shift
 case $command in
-    init) cmd_init ;;
+    init) cmd_init "$@" ;;
     install) cmd_install "$@" ;;
     feed) cmd_feed "$@" ;;
     update) cmd_update "$@" ;;
     launch) cmd_launch "$@" ;;
     ceditor) cmd_ceditor "$@" ;;
     wm) require_linux_desktop wm; cmd_app "$(command -v niri)" msg "$@" ;;
-    cleanup) require_init; cmd_stop; rm -rf -- "$root" ;;
+    cleanup) require_init; cmd_stop; rm -rf -- "$runtime"; rm -rf -- "$root" ;;
     desktop) cmd_desktop "$@" ;;
     env) require_init; user_env "$@" ;;
     app) cmd_app "$@" ;;

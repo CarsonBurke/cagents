@@ -374,7 +374,7 @@ INITIAL_START_STEPS_TIMEOUT = 15.0
 MAX_SLOW_LOG_ENTRY_BYTES = 256 * 1024
 MAX_SLOW_LOG_TOTAL_BYTES = 4 * 1024 * 1024
 _START_STEPS_PARTS_RE = re.compile(r'parts_ms="([^"]+)"')
-_START_STEPS_INT_RE = re.compile(r"\b(answering_ms|ready_ms)=(\d+)\b")
+_START_STEPS_INT_RE = re.compile(r"\b(answering_ms|ready_ms|helpers|slowest_helper_ms)=(\d+)\b")
 
 
 def _format_head_tail_bytes(head_buf, tail_buf, total_bytes, max_bytes):
@@ -986,6 +986,29 @@ def _run_cagents_no_start_retry(args, *, deadline_sec=60.0):
         time.sleep(0.3)
 
 
+BACKGROUND_AGENTS = ("Map the affected files", "Check the build steps")
+
+
+def background_frames(turn, *, finished):
+    """Claude starts each Agent as a task and later reports how that task ended."""
+    for number, description in enumerate(BACKGROUND_AGENTS, 1):
+        tool = f"agent-{turn}-{number}"
+        task = f"task-{tool}"
+        if finished:
+            yield {"type": "system", "subtype": "task_notification", "uuid": f"{tool}-done",
+                   "task_id": task, "tool_use_id": tool, "status": "completed", "summary": f"{description} done"}
+            continue
+        call = {"type": "tool_use", "id": tool, "name": "Agent",
+                "input": {"description": description, "subagent_type": "Explore", "run_in_background": True}}
+        yield {"type": "assistant", "uuid": f"{tool}-call",
+               "message": {"id": tool, "role": "assistant", "content": [call]}}
+        yield {"type": "system", "subtype": "task_started", "uuid": f"{tool}-started",
+               "task_id": task, "tool_use_id": tool, "task_type": "local_agent", "description": description}
+        yield {"type": "user", "uuid": f"{tool}-ack", "tool_use_result": {"status": "async_launched", "agentId": task},
+               "message": {"role": "user", "content": [
+                   {"type": "tool_result", "tool_use_id": tool, "content": "Launched"}]}}
+
+
 def run_provider_work(history, turn_str, step_str):
     """Fake Claude fixture-work hook executed inside chat-composer-claude.sh."""
     config = require_fixture_home("CLAUDE_CONFIG_DIR")
@@ -1072,6 +1095,7 @@ def run_provider_work(history, turn_str, step_str):
             print(json.dumps({"type": "system", "subtype": "status", "status": None,
                               "permissionMode": chosen_mode, "session_id": session}))
 
+    done_event = {"prompt": "prompt_done", "sched": "sched_done", "chat_cron": "chat_cron_done"}.get(kind, "other_done")
     if approve_kind in ("question", "bash"):
         answer_raw = os.environ.get("FIXTURE_ANSWER", "").strip()
         req_id = f"req-{approve_kind}-{token}-{turn}"
@@ -1168,7 +1192,7 @@ def run_provider_work(history, turn_str, step_str):
         reply = f"Approval {approve_kind} answered ({resp_inner.get('behavior')}) for {token}."
         append_ledger(
             root,
-            event="prompt_done",
+            event=done_event,
             token=token,
             session=session,
             turn=turn,
@@ -1479,6 +1503,10 @@ def run_provider_work(history, turn_str, step_str):
         print(json.dumps({"_sleep": sleep_sec}))
         return 0
 
+    if kind == "prompt" and opts.get("agents") == "yes" and step in (1, steps_total + 1):
+        for frame in background_frames(turn, finished=step > steps_total):
+            print(json.dumps(frame))
+
     if step <= steps_total:
         call_id = f"work-{turn}-{step}"
         print(json.dumps({
@@ -1522,11 +1550,6 @@ def run_provider_work(history, turn_str, step_str):
                 pid=os.getpid(),
             )
     else:
-        done_event = {
-            "prompt": "prompt_done",
-            "sched": "sched_done",
-            "chat_cron": "chat_cron_done",
-        }.get(kind, "other_done")
         append_ledger(
             root,
             event=done_event,
@@ -2104,10 +2127,31 @@ def is_daemon_program_process(proc, daemon_programs, runtime_dir=None):
     return False
 
 
+def runtime_directory(root):
+    """The root's XDG_RUNTIME_DIR, which `scripts/rehearse-update init --runtime-in-memory` puts in memory."""
+    root = Path(root)
+    if not (root / "runtime-in-memory").is_file():
+        return root / "rt"
+    runtime = Path("/dev/shm", f"{root.name}-rt")
+    try:
+        taken = (runtime / ".rehearse-update").read_text(encoding="utf-8") not in ("", f"{root}\n")
+    except FileNotFoundError:
+        taken = False
+    return root / "rt" if taken else runtime
+
+
+def filesystem_type(path):
+    """What kind of file system holds `path`, such as `tmpfs`, where this system's `stat` tells."""
+    if is_darwin():
+        return None
+    said = subprocess.run(["stat", "-f", "-c", "%T", "--", str(path)], capture_output=True, text=True, timeout=10.0)
+    return said.stdout.strip() or None
+
+
 def discover_root_processes(root):
     """Find every process carrying our private HOME or XDG_RUNTIME_DIR, plus descendants."""
     home_marker = f"HOME={root}/home".encode()
-    rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+    rt_marker = f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode()
     matched = {}
     all_ppids = {}
     cached_meta = {}
@@ -2206,7 +2250,7 @@ def verify_owned_daemon(root, runtime_subdir, expected_daemon_exe):
         if (
             env_parts is None
             or f"HOME={root}/home".encode() not in env_parts
-            or f"XDG_RUNTIME_DIR={root}/rt".encode() not in env_parts
+            or f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode() not in env_parts
         ):
             raise RuntimeError("socket peer does not belong to this torture root")
         lock_data = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -2257,7 +2301,7 @@ def signal_owned_process(proc, sig, root):
         if env_parts is None:
             return False
         home_marker = f"HOME={root}/home".encode()
-        rt_marker = f"XDG_RUNTIME_DIR={root}/rt".encode()
+        rt_marker = f"XDG_RUNTIME_DIR={runtime_directory(root)}".encode()
         if home_marker not in env_parts and rt_marker not in env_parts:
             return False
         if isinstance(pin, int):
@@ -2328,7 +2372,8 @@ class TortureRun:
             self._created_root = True
 
         self.home = self.root / "home"
-        self.runtime = self.root / "rt"
+        self.runtime = runtime_directory(self.root)
+        self.runtime_filesystem = None
         self.project = self.home / "proj"
         self.work_dir = self.root / "work"
         self.daemon_log_path = self.root / "daemon.log"
@@ -2545,7 +2590,7 @@ class TortureRun:
         marker = self.root / FIXTURE_ROOT_MARKER
         marker.touch(mode=0o600, exist_ok=self.root_is_prepared)
         for rel in (
-            "rt",
+            self.runtime,
             "data",
             "config",
             "cache",
@@ -2562,6 +2607,7 @@ class TortureRun:
             target.mkdir(parents=True, exist_ok=True)
         os.chmod(self.root, 0o700)
         os.chmod(self.runtime, 0o700)
+        self.runtime_filesystem = filesystem_type(self.runtime)
         os.chmod(self.home / ".claude", 0o700)
         os.chmod(self.home / ".codex", 0o700)
 
@@ -3210,7 +3256,8 @@ class TortureRun:
     def before_chats(self):
         """What has to be there when the first chat starts."""
 
-    def create_automation(self, name, prompt, cron="* * * * *", session_mode="fresh", visibility="headless"):
+    def create_automation(self, name, prompt, cron="* * * * *", session_mode="fresh", visibility="headless",
+                          permission_mode="bypassPermissions"):
         """Returns what `cli` does."""
         def_path = self.work_dir / "automation.json"
         definition = {
@@ -3220,7 +3267,7 @@ class TortureRun:
                 "provider": "claude",
                 "surface": "chat",
                 "model": "haiku",
-                "permission_mode": "bypassPermissions",
+                "permission_mode": permission_mode,
                 "target": {
                     "repository": str(self.project),
                     "directory": str(self.project),
@@ -3890,37 +3937,41 @@ class TortureRun:
                 continue
             matched_req = matching[0]
             if matched_req.get("id") != req_id:
-                req_id = matched_req["id"]
                 self.renamed_approvals.append(cname)
-            allow_action = resolve_allow_action(matched_req)
-            ans_args = ["agent", "answer", cname, req_id, allow_action]
-            if pending.get("kind") == "Question" and pending.get("field_id") and pending.get("choice_label"):
-                ans_args.extend(["--field", f"{pending['field_id']}={pending['choice_label']}"])
-            rc_a, ans_out, _, err_a = self.cli(*ans_args, check=False, timeout=30.0)
-            if rc_a != 0 or not ans_out or not ans_out.get("ok"):
-                self.record_failure(
-                    "approval_answer_after_restart_failed",
-                    "approvals",
-                    f"{cname} answer {req_id} failed: rc={rc_a} err={err_a.strip()}",
-                    kill_index=kill_index,
-                )
-                continue
-            self.answered_approvals.append({
-                "agent": cname,
-                "request_id": req_id,
-                "kind": pending.get("kind"),
-                "token": pending.get("token"),
-            })
-            # Verify answering the same request a second time is rejected (answered once).
-            rc_2, _, _, err_2 = self.cli(*ans_args, check=False, timeout=20.0)
-            gone_ok, gone_reason = is_prompt_gone_error(rc_2, err_2)
-            if not gone_ok:
-                self.record_failure(
-                    "approval_double_answer_not_rejected",
-                    "approvals",
-                    f"{cname} 2nd answer to {req_id} unexpected: {gone_reason}",
-                    kill_index=kill_index,
-                )
+            self._answer_once(cname, matched_req, pending, kill_index=kill_index)
+
+    def _answer_once(self, cname, matched_req, pending, *, kill_index):
+        req_id = matched_req["id"]
+        allow_action = resolve_allow_action(matched_req)
+        ans_args = ["agent", "answer", cname, req_id, allow_action]
+        if pending.get("kind") == "Question" and pending.get("field_id") and pending.get("choice_label"):
+            ans_args.extend(["--field", f"{pending['field_id']}={pending['choice_label']}"])
+        rc_a, ans_out, _, err_a = self.cli(*ans_args, check=False, timeout=30.0)
+        if rc_a != 0 or not ans_out or not ans_out.get("ok"):
+            self.record_failure(
+                "approval_answer_after_restart_failed",
+                "approvals",
+                f"{cname} answer {req_id} failed: rc={rc_a} err={err_a.strip()}",
+                kill_index=kill_index,
+            )
+            return False
+        self.answered_approvals.append({
+            "agent": cname,
+            "request_id": req_id,
+            "kind": pending.get("kind"),
+            "token": pending.get("token"),
+        })
+        # Verify answering the same request a second time is rejected (answered once).
+        rc_2, _, _, err_2 = self.cli(*ans_args, check=False, timeout=20.0)
+        gone_ok, gone_reason = is_prompt_gone_error(rc_2, err_2)
+        if not gone_ok:
+            self.record_failure(
+                "approval_double_answer_not_rejected",
+                "approvals",
+                f"{cname} 2nd answer to {req_id} unexpected: {gone_reason}",
+                kill_index=kill_index,
+            )
+        return True
 
     def _verify_full_features_post_restart(self, kill_index):
         # 1. Verify pending approvals survived SIGKILL, answer them, and verify 2nd answer fails.
@@ -5653,6 +5704,7 @@ class TortureRun:
         self._persist_slow_start_logs(announce_if_outside=sys.exc_info()[0] is not None)
 
         if not self.options.keep and self._created_root:
+            shutil.rmtree(self.runtime, ignore_errors=True)
             shutil.rmtree(self.root, ignore_errors=True)
 
     def report(self):
@@ -5662,6 +5714,8 @@ class TortureRun:
             "instance": self.instance,
             "binaries": str(self.binaries),
             "root": str(self.root),
+            # Each start syncs files there, which costs nothing in memory and can cost much on a busy disk.
+            "runtime_filesystem": self.runtime_filesystem,
             "kills_requested": 1 if self.options.kill_at else self.options.kills,
             "kills_completed": len(self.kill_records),
             "restart_via": self.options.restart_via,

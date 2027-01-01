@@ -92,9 +92,12 @@ pub fn hairline(theme: &Theme) -> Color {
     mix(
         base(theme),
         theme.current_container().on.into(),
-        0.12 * rule_strength(theme),
+        HAIRLINE * rule_strength(theme),
     )
 }
+
+/// How far a [`hairline`] leans from its surface toward the ink.
+const HAIRLINE: f32 = 0.12;
 
 /// How strongly shell rules paint relative to the theme's own divider. The
 /// theme's divider is tuned for cosmic's boxed widgets; between panes that
@@ -146,73 +149,6 @@ pub fn elevated_border(theme: &Theme) -> Color {
     let on: Color = theme.current_container().component.on.into();
     let strength = if theme.cosmic().is_dark { 0.14 } else { 0.13 };
     mix(surface, on, strength)
-}
-
-/// Resting background of a selected option row in a picker, menu, or select
-/// dropdown: a subtle accent-tinted wash blended with ink so the chosen item
-/// reads unmistakably at rest without shouting, across both dark and light
-/// themes. Automatically dials back its opacity on low-headroom palettes (such
-/// as Nord) so primary text over the selected row always meets WCAG AA (4.5:1).
-pub fn selected_option_fill(theme: &Theme) -> Color {
-    let accent = accent_color(theme);
-    let on: Color = theme.current_container().on.into();
-    let (accent_alpha, ink_alpha) = if theme.cosmic().is_dark {
-        (0.14, 0.04)
-    } else {
-        (0.10, 0.03)
-    };
-    let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
-    let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
-    let rgb = Color {
-        r: blend(on.r, accent.r),
-        g: blend(on.g, accent.g),
-        b: blend(on.b, accent.b),
-        a: 1.0,
-    };
-    let floating = super::floating_fill(theme);
-    let legible = |a: f32| contrast(on, mix(floating, rgb, a)) >= TEXT_CONTRAST;
-    let safe_alpha = if legible(alpha) {
-        alpha
-    } else {
-        let (mut lo, mut hi) = (0.0_f32, alpha);
-        for _ in 0..10 {
-            let mid = (lo + hi) / 2.0;
-            if legible(mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        lo
-    };
-    Color {
-        a: safe_alpha,
-        ..rgb
-    }
-}
-
-/// Hover background over an already-selected option row.
-pub fn selected_option_hover_fill(theme: &Theme) -> Color {
-    let accent = accent_color(theme);
-    let on: Color = theme.current_container().on.into();
-    let (accent_alpha, ink_alpha) = if theme.cosmic().is_dark {
-        (0.20, 0.06)
-    } else {
-        (0.15, 0.05)
-    };
-    let alpha = 1.0 - (1.0 - ink_alpha) * (1.0 - accent_alpha);
-    let blend = |u: f32, o: f32| (u * ink_alpha * (1.0 - accent_alpha) + o * accent_alpha) / alpha;
-    Color {
-        r: blend(on.r, accent.r),
-        g: blend(on.g, accent.g),
-        b: blend(on.b, accent.b),
-        a: alpha,
-    }
-}
-
-/// Hover background for an unselected option row.
-pub fn option_hover_fill(theme: &Theme) -> Color {
-    ink_tint(theme, if theme.cosmic().is_dark { 0.075 } else { 0.055 })
 }
 
 /// Recessed track behind a segmented control or segmented filter strip.
@@ -299,17 +235,22 @@ pub fn control_surface_border(theme: &Theme) -> Color {
     })
 }
 
-/// Resting 1px border of a field a person types in.
+/// Resting 1px border of a field a person types in: a [`hairline`] that, as
+/// the field's own fill, stands off whichever surface the field is on.
 pub fn field_edge(theme: &Theme) -> Color {
-    control_edge(theme).unwrap_or_else(|| hairline(theme))
+    control_edge(theme).unwrap_or_else(|| field_edge_disabled(theme))
+}
+
+/// [`field_edge`] of a field that can't be typed in now.
+pub fn field_edge_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, HAIRLINE * rule_strength(theme))
 }
 
 /// [`field_edge`] under the pointer.
 pub fn field_edge_hovered(theme: &Theme) -> Color {
-    let on: Color = theme.current_container().on.into();
     match control_edge(theme) {
-        Some(edge) => mix(edge, on, 0.3),
-        None => mix(base(theme), on, 0.24),
+        Some(edge) => mix(edge, theme.current_container().on.into(), 0.3),
+        None => ink_tint(theme, 0.24),
     }
 }
 
@@ -457,14 +398,104 @@ fn softened(surface: Color, divider: Color, strength: f32) -> Color {
     mix(surface, painted, strength)
 }
 
-/// How strongly the selected control in a group is tinted with its surface's
-/// ink. A hovered peer takes half of it, keyboard focus on a quiet control
-/// takes a step beyond selection, and a pressed control takes more, so each
-/// state reads distinctly at a glance without an accent outline.
-pub const SELECTED_TINT: f32 = 0.12;
-pub const HOVERED_TINT: f32 = SELECTED_TINT / 2.0;
+/// What the pointer is doing to a row or a control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pointer {
+    Away,
+    Over,
+    Down,
+}
+
+/// How strongly the highlights of rows, tabs and quiet controls are tinted
+/// with their surface's ink. One ink share is a bigger step on a dark surface
+/// than on a light one to the eye that looks for it, so each has its own.
+struct Highlights {
+    pointed: f32,
+    chosen: f32,
+    pressed: f32,
+}
+
+fn highlights(is_dark: bool) -> Highlights {
+    if is_dark {
+        Highlights {
+            pointed: 0.07,
+            chosen: 0.115,
+            pressed: 0.2,
+        }
+    } else {
+        Highlights {
+            pointed: 0.055,
+            chosen: 0.105,
+            pressed: 0.18,
+        }
+    }
+}
+
+/// How strongly what the pointer is over is tinted with its surface's ink.
+pub fn pointed_tint(theme: &Theme) -> f32 {
+    highlights(theme.cosmic().is_dark).pointed
+}
+
+/// How strongly what is chosen is tinted with its surface's ink.
+pub fn chosen_tint(theme: &Theme) -> f32 {
+    chosen_tint_where(theme.cosmic().is_dark)
+}
+
+/// [`chosen_tint`] of a theme still being made, by whether it is dark.
+pub(crate) fn chosen_tint_where(is_dark: bool) -> f32 {
+    highlights(is_dark).chosen
+}
+
+/// How strongly a control held down is tinted with its surface's ink.
+pub fn pressed_tint(theme: &Theme) -> f32 {
+    highlights(theme.cosmic().is_dark).pressed
+}
+
+/// The one highlight of a row, a tab or a quiet control: the surface's ink,
+/// neutral and translucent, in two strengths. What the pointer is over takes
+/// the lighter one, and what is chosen the stronger: the open chat in the
+/// sidebar, the shown settings page, the row of a menu or a list Enter takes.
+/// `None` where there is nothing to draw.
+///
+/// The two are told apart by strength alone, so a list never shows both at
+/// once for the same question. In a menu or a list steered by the keyboard
+/// the pointer moves the chosen row, or draws nothing of its own; a menu's
+/// current choice has a check mark and no fill, so its only fill is the row
+/// Enter takes. A high-contrast theme draws an edge around what is chosen as
+/// well: see [`chosen_edge`].
+pub fn highlight(theme: &Theme, chosen: bool, pointer: Pointer) -> Option<Color> {
+    let share = match (chosen, pointer) {
+        (false, Pointer::Away) => return None,
+        (false, Pointer::Over) => pointed_tint(theme),
+        // Pressed, it shows what it is about to be.
+        (false, Pointer::Down) | (true, Pointer::Away) => chosen_tint(theme),
+        (true, Pointer::Over) => (chosen_tint(theme) + pressed_tint(theme)) / 2.0,
+        (true, Pointer::Down) => pressed_tint(theme),
+    };
+    Some(ink_tint(theme, share))
+}
+
+/// The fill of what is chosen, at rest: see [`highlight`].
+pub fn chosen_fill(theme: &Theme) -> Color {
+    ink_tint(theme, chosen_tint(theme))
+}
+
+/// The line around a chosen row where the theme asks for edges at full
+/// strength, quieter than the keyboard's [`focus_edge`].
+pub fn chosen_edge(theme: &Theme) -> Option<Color> {
+    theme.cosmic().is_high_contrast.then(|| {
+        mix(
+            base(theme),
+            theme.current_container().on.into(),
+            CHOSEN_EDGE,
+        )
+    })
+}
+
+/// How far a [`chosen_edge`] leans from the surface toward the ink.
+const CHOSEN_EDGE: f32 = 0.6;
+
 pub const FOCUS_FILL_TINT: f32 = 0.18;
-pub const PRESSED_TINT: f32 = 0.2;
 
 /// The soft neutral fill that shows keyboard focus on a quiet control: clearly
 /// distinct from both hover and selection, with no accent outline.
@@ -491,9 +522,7 @@ pub fn focus_edge(theme: &Theme) -> Color {
 /// light surface and lightens a dark one by the same share whichever surface
 /// it is laid over.
 pub fn ink_tint(theme: &Theme, share: f32) -> Color {
-    let mut ink: Color = theme.current_container().on.into();
-    ink.a *= share;
-    ink
+    tint(theme.current_container().on.into(), share)
 }
 
 /// How far a [`raised`] surface leans from its own toward the ink.
@@ -504,42 +533,36 @@ pub fn raised(theme: &Theme) -> Color {
     mix(base(theme), theme.current_container().on.into(), RAISED)
 }
 
-/// How far a [`soft_lift`] leans from the composer's surface toward the ink.
-const SOFT_LIFT: f32 = 0.07;
-/// A [`soft_lift`] under the pointer.
-const SOFT_LIFT_HOVERED: f32 = 0.11;
-/// A [`soft_lift`] held down by the pointer.
-const SOFT_LIFT_PRESSED: f32 = 0.15;
+/// How strongly an ordinary control is tinted with its surface's ink.
+const LIFT: f32 = 0.07;
+/// A [`lift`] under the pointer.
+const LIFT_HOVERED: f32 = 0.11;
+/// A [`lift`] held down by the pointer.
+const LIFT_PRESSED: f32 = 0.15;
+/// A [`lift`] that can't be used now: still there, but flatter.
+const LIFT_DISABLED: f32 = 0.05;
 
-/// The soft neutral fill that lifts a borderless control or chip off the
-/// [`raised`] surface it sits on, such as the composer's: its Send, the
-/// queue's Send now and the images in the draft share it, so they read as
-/// one family without an edge each. A tint toward the ink, it reads the same
-/// way on light and dark themes.
-pub fn soft_lift(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT,
-    )
+/// The fill of an ordinary control without an edge, such as a button, a
+/// select, the composer's Send or an image in its draft. Translucent, so a
+/// control stands off a pane, a card, a dialog or a popover by the same step
+/// without being told which it is on.
+pub fn lift(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT)
 }
 
-/// [`soft_lift`] under the pointer.
-pub fn soft_lift_hovered(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT_HOVERED,
-    )
+/// [`lift`] under the pointer.
+pub fn lift_hovered(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_HOVERED)
 }
 
-/// [`soft_lift`] held down by the pointer.
-pub fn soft_lift_pressed(theme: &Theme) -> Color {
-    mix(
-        raised(theme),
-        theme.current_container().on.into(),
-        SOFT_LIFT_PRESSED,
-    )
+/// [`lift`] held down by the pointer.
+pub fn lift_pressed(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_PRESSED)
+}
+
+/// [`lift`] on a control that can't be used now.
+pub fn lift_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, LIFT_DISABLED)
 }
 
 /// How strongly a checkbox's empty tile is tinted with its surface's ink. The
@@ -558,7 +581,7 @@ const TILE_TINT_DISABLED: f32 = 0.07;
 /// whichever surface it lies on by the same step.
 ///
 /// A high-contrast theme asks for controls no one can miss, so its tint is
-/// raised until the tile stands off a list's current row, the surface it is
+/// raised until the tile stands off a chosen row, the surface it is
 /// hardest to tell from, by the 3:1 of a control's edge, and the hovered and
 /// pressed ones with it.
 pub fn tile_fill(theme: &Theme) -> Color {
@@ -584,7 +607,7 @@ fn tile_tint(theme: &Theme, share: f32) -> Color {
     if !theme.cosmic().is_high_contrast {
         return ink_tint(theme, share);
     }
-    let row = current_row_fill(theme, 0.0);
+    let row = chosen_fill(theme);
     let ground = mix(base(theme), Color { a: 1.0, ..row }, row.a);
     let ink = theme.current_container().on.into();
     let (mut short, mut enough) = (0.0, 1.0);
@@ -652,33 +675,28 @@ pub fn accent_wash(theme: &Theme) -> Color {
     mix(base(theme), theme.cosmic().accent.base.into(), 0.14)
 }
 
-/// How strongly the current row of a list or menu, the one Enter or a click
-/// takes, is tinted with the accent, over the neutral [`SELECTED_TINT`] of
-/// its surface's ink that it had before. A hovered row the pointer is only
-/// over keeps the neutral [`HOVERED_TINT`], so the two differ in hue as well
-/// as in strength, and can't be taken for each other in a light theme, where
-/// neutral shades sit close together, or in one whose accent is near its
-/// surfaces' lightness, such as Gruvbox, where an accent tint alone would
-/// barely show. See [`current_row_fill`].
-pub const CURRENT_ROW_ACCENT: f32 = 0.12;
-
-/// The fill of the current row of a list or menu: the surface's ink at
-/// [`SELECTED_TINT`] and `more` besides, as for the pointer pressing it,
-/// under the accent at [`CURRENT_ROW_ACCENT`]. Translucent, the two layers
-/// as one, so it reads the same over whichever surface the row is on.
-pub fn current_row_fill(theme: &Theme, more: f32) -> Color {
-    let ink: Color = theme.current_container().on.into();
-    let accent = accent_color(theme);
-    let (under, over) = (
-        ink.a * (SELECTED_TINT + more),
-        accent.a * CURRENT_ROW_ACCENT,
-    );
-    let alpha = 1.0 - (1.0 - under) * (1.0 - over);
-    let blend = |ink: f32, accent: f32| (ink * under * (1.0 - over) + accent * over) / alpha;
+/// `color` at `share` of its strength.
+fn tint(color: Color, share: f32) -> Color {
     Color {
-        r: blend(ink.r, accent.r),
-        g: blend(ink.g, accent.g),
-        b: blend(ink.b, accent.b),
+        a: color.a * share,
+        ..color
+    }
+}
+
+/// Two translucent fills as one: what `over` on `under` looks like, whichever
+/// surface they are laid on.
+pub(crate) fn layered(under: Color, over: Color) -> Color {
+    let alpha = over.a + under.a * (1.0 - over.a);
+    if alpha == 0.0 {
+        return Color::TRANSPARENT;
+    }
+    let blend = |under_part: f32, over_part: f32| {
+        (under_part * under.a * (1.0 - over.a) + over_part * over.a) / alpha
+    };
+    Color {
+        r: blend(under.r, over.r),
+        g: blend(under.g, over.g),
+        b: blend(under.b, over.b),
         a: alpha,
     }
 }
@@ -723,11 +741,14 @@ pub fn activity_color(theme: &Theme) -> Color {
 }
 
 /// Something needs the user before it can go on: an agent waiting for
-/// permission, an answer or input, or stopped by a usage limit; or a caution
-/// the user should weigh. A failure is [`destructive_color`]. Never a count,
-/// routine progress or a durable fact such as uncommitted changes. The stock
-/// themes paint it yellow, an amber on a light theme
+/// permission, an answer or input, or stopped by a usage limit; or a loss
+/// the user should weigh before they confirm. A failure is
+/// [`destructive_color`]. Never a count, routine progress, a budget running
+/// low, a setting that is off or a durable fact such as uncommitted changes.
+/// The stock themes paint it yellow, an amber on a light theme
 /// (`settings::shell_palette`).
+///
+/// It appears once for one thing: on its mark or on its words, not both.
 ///
 /// This is the tone at the strength of a mark: a glyph, a frame or a gauge.
 /// Text in it takes [`warning_text`], which keeps it legible.
@@ -739,6 +760,10 @@ pub fn success_color(theme: &Theme) -> Color {
     theme.cosmic().success.base.into()
 }
 
+/// A failure the user needs to know about, or what a press destroys. Never an
+/// ordinary end, such as a closed pull request, a deleted file or a budget
+/// that is used up; a removed line of a diff has its own [`removed_text`]. Like
+/// [`warning_color`], it is on the mark or on the words, not both.
 pub fn destructive_color(theme: &Theme) -> Color {
     theme.cosmic().destructive.base.into()
 }
@@ -868,7 +893,8 @@ pub fn timeline_text(theme: &Theme) -> text::Style {
     ink(timeline_color(theme))
 }
 
-/// Text that reports a failure the reader is expected to act on.
+/// Text that says what waits for the reader, or what they would lose, where no
+/// mark beside it has [`warning_color`].
 pub fn warning_text(theme: &Theme) -> text::Style {
     ink(tone_text_color(theme, warning_color(theme)))
 }
@@ -968,7 +994,8 @@ fn luminance(color: Color) -> f32 {
     0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
-/// Text that reports an error the reader has to correct.
+/// Text that reports a failure, where no mark beside it has
+/// [`destructive_color`].
 pub fn destructive_text(theme: &Theme) -> text::Style {
     ink(destructive_color(theme))
 }
@@ -1043,29 +1070,10 @@ pub fn added_line_wash(theme: &Theme) -> Color {
     }
 }
 
-/// Where a budget stops being a detail and becomes a decision.
-///
-/// Below the first threshold the figure is background. Above the second the
-/// reader has to compact or lose the thread, so detailed budget bars use the
-/// tone the shell uses for everything else that is about to go wrong.
+/// How full a budget is once it is low, and once it is nearly gone. Being low is
+/// ordinary, so it is said in quiet text.
 pub const BUDGET_WARNING: f32 = 0.75;
 pub const BUDGET_CRITICAL: f32 = 0.9;
-
-/// The tone a budget that is `used` full is drawn in.
-///
-/// Detailed usage bars carry this urgency at every level. Compact radial
-/// gauges stay neutral while healthy, so a row of accounts does not become a
-/// row of competing colors, and take the warning or destructive tone only
-/// once their budget is in trouble.
-pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
-    if used > BUDGET_CRITICAL {
-        destructive_color
-    } else if used > BUDGET_WARNING {
-        warning_color
-    } else {
-        accent_color
-    }
-}
 
 /// Every theme the shell can be given, by name: the desktop's own, those it
 /// makes from its high-contrast ones, and each the settings offer.
@@ -1149,29 +1157,50 @@ mod tests {
         }
     }
 
-    /// The current row of a list or menu is the neutral selected fill with
-    /// the accent over it: laid on any surface, it is the surface's ink at
-    /// [`SELECTED_TINT`], then the accent at [`CURRENT_ROW_ACCENT`].
+    /// What the pointer is over and what is chosen are seen on every surface
+    /// a list lies on, in every theme, and told apart by strength; text reads
+    /// on each, and a high-contrast theme draws a line around the chosen one
+    /// that is found at the 3:1 of a control's.
     #[test]
-    fn the_current_row_is_the_selected_fill_under_the_accent() {
-        for theme in [Theme::dark(), Theme::light()] {
+    fn a_pointed_at_row_and_a_chosen_one_show_on_every_surface() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
             let ink: Color = theme.current_container().on.into();
-            for ground in [base(&theme), component_base(&theme)] {
-                let fill = current_row_fill(&theme, 0.0);
-                let drawn = mix(ground, Color { a: 1.0, ..fill }, fill.a);
-                let layered = mix(
-                    mix(ground, ink, SELECTED_TINT),
-                    accent_color(&theme),
-                    CURRENT_ROW_ACCENT,
+            let fill = |chosen, pointer| highlight(&theme, chosen, pointer).expect("a fill");
+            assert_eq!(highlight(&theme, false, Pointer::Away), None);
+            for (place, surface) in [
+                ("the pane", base(&theme)),
+                ("the sidebar", rail_tray(&theme)),
+                ("a card", raised(&theme)),
+                ("a popover", crate::design::floating_fill(&theme)),
+            ] {
+                let shades = [
+                    fill(false, Pointer::Over),
+                    fill(true, Pointer::Away),
+                    fill(true, Pointer::Over),
+                    fill(true, Pointer::Down),
+                ]
+                .map(|fill| over(surface, fill));
+                let shown = shades.map(|shade| contrast(shade, surface));
+                let [pointed, chosen, chosen_pointed, pressed] = shown;
+                assert!(pointed >= 1.08, "{name} on {place}: {shown:?}");
+                assert!(chosen >= 1.17, "{name} on {place}: {shown:?}");
+                assert!(
+                    pointed * 1.05 < chosen && chosen < chosen_pointed && chosen_pointed < pressed,
+                    "{name} on {place}: {shown:?}"
                 );
-                for (drawn, layered) in [
-                    (drawn.r, layered.r),
-                    (drawn.g, layered.g),
-                    (drawn.b, layered.b),
-                ] {
-                    assert!((drawn - layered).abs() < 1e-5, "{drawn} against {layered}");
+                let text = contrast(ink, shades[1]);
+                assert!(text >= 4.5, "{name} on {place}: text at {text}");
+                if let Some(edge) = chosen_edge(&theme) {
+                    let found = contrast(edge, surface);
+                    assert!(found >= CONTROL_CONTRAST, "{name} on {place}: {found}");
                 }
             }
+            assert_eq!(
+                chosen_edge(&theme).is_some(),
+                theme.cosmic().is_high_contrast,
+                "{name}"
+            );
         }
     }
 
@@ -1253,13 +1282,6 @@ mod tests {
                     "{name}: light floating_fill should lift above base canvas"
                 );
             }
-            let sel_opt = selected_option_fill(&theme);
-            let sel_ground = mix(floating, Color { a: 1.0, ..sel_opt }, sel_opt.a);
-            assert!(
-                contrast(ink, sel_ground) >= 4.5,
-                "{name}: primary text on selected_option_fill: {}",
-                contrast(ink, sel_ground)
-            );
             let thumb = segment_thumb_fill(&theme);
             assert!(
                 contrast(ink, thumb) >= 4.5,
@@ -1291,6 +1313,93 @@ mod tests {
         }
     }
 
+    /// An ordinary control has no edge, so its fill alone has to show it, by
+    /// the same step on whatever it lies on: on a card as on the pane (#12058).
+    #[test]
+    fn a_control_stands_off_every_surface_by_the_same_step() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let shown = [
+                    lift_disabled(&theme),
+                    lift(&theme),
+                    lift_hovered(&theme),
+                    lift_pressed(&theme),
+                ]
+                .map(|fill| contrast(over(surface, fill), surface));
+                let [disabled, rest, hovered, pressed] = shown;
+                assert!(rest >= 1.12, "{name} on {place}: {shown:?}");
+                assert!(
+                    disabled < rest && rest < hovered && hovered < pressed,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    /// Each surface a control can stand on, by name, and the theme it is drawn
+    /// with there: the sidebar is a layer of its own.
+    fn surfaces(theme: &Theme) -> [(&'static str, Theme, Color); 7] {
+        let mut sidebar = theme.clone();
+        sidebar.layer = cosmic::cosmic_theme::Layer::Primary;
+        let on_pane = |place, surface| (place, theme.clone(), surface);
+        [
+            on_pane("the pane", base(theme)),
+            on_pane("a card", raised(theme)),
+            on_pane("a sunken surface", sunken(theme)),
+            on_pane("a component", component_base(theme)),
+            on_pane("a dialog", dialog_base(theme)),
+            on_pane("a popover", crate::design::floating_fill(theme)),
+            ("the sidebar", sidebar.clone(), base(&sidebar)),
+        ]
+    }
+
+    /// A field is a shallower well than a control's lift, so its edge shows
+    /// where it is on every surface, and more so under the pointer.
+    #[test]
+    fn a_field_shows_on_every_surface() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let shown = [
+                    crate::ui_controls::field::well(&theme),
+                    field_edge(&theme),
+                    field_edge_hovered(&theme),
+                ]
+                .map(|color| contrast(over(surface, color), surface));
+                let [fill, edge, hovered] = shown;
+                assert!(
+                    1.04 <= fill && fill < edge && edge < hovered,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    /// What a button says reads on its fill in every state, on whichever
+    /// surface it stands, in a theme with as little room as Nord too.
+    #[test]
+    fn a_controls_label_reads_on_its_fill() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        let mut faint = Vec::new();
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let ink: Color = theme.current_container().on.into();
+                for (state, fill) in [
+                    ("at rest", lift(&theme)),
+                    ("under the pointer", lift_hovered(&theme)),
+                    ("held down", lift_pressed(&theme)),
+                ] {
+                    let ratio = contrast(ink, over(surface, fill));
+                    if ratio < TEXT_CONTRAST {
+                        faint.push(format!("{name} on {place} {state}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+        assert!(faint.is_empty(), "{}", faint.join("\n"));
+    }
+
     /// A checkbox's empty tile has no outline, so its fill alone has to show
     /// it on whatever it lies on, and show the pointer on it.
     #[test]
@@ -1306,10 +1415,7 @@ mod tests {
                 ("a raised surface", raised(&theme)),
                 ("a sunken surface", sunken(&theme)),
                 ("a wash of the accent", accent_wash(&theme)),
-                (
-                    "the current row",
-                    over(ground, current_row_fill(&theme, 0.0)),
-                ),
+                ("a chosen row", over(ground, chosen_fill(&theme))),
             ];
             let floor = if theme.cosmic().is_high_contrast {
                 CONTROL_CONTRAST
@@ -1345,7 +1451,7 @@ mod tests {
             let ring = faint_color(&theme);
             for (place, ground) in [
                 ("a card", card),
-                ("a hovered row", mix(card, ink, HOVERED_TINT)),
+                ("a hovered row", mix(card, ink, pointed_tint(&theme))),
             ] {
                 let ratio = contrast(ring, ground);
                 assert!(ratio >= CONTROL_CONTRAST, "{name} on {place}: {ratio}");
@@ -1384,41 +1490,33 @@ mod tests {
             let popup = crate::design::floating_fill(&theme);
             let fills = [
                 ("rest on bar", plain),
-                ("hover on bar", over(plain, ink_tint(&theme, HOVERED_TINT))),
-                ("open on bar", over(plain, ink_tint(&theme, SELECTED_TINT))),
+                (
+                    "hover on bar",
+                    over(plain, ink_tint(&theme, pointed_tint(&theme))),
+                ),
+                ("open on bar", over(plain, chosen_fill(&theme))),
                 ("focus on bar", over(plain, focus_fill(&theme))),
                 (
                     "pressed on bar",
-                    over(plain, ink_tint(&theme, PRESSED_TINT)),
+                    over(plain, ink_tint(&theme, pressed_tint(&theme))),
                 ),
                 ("rest on card", card),
-                ("hover on card", over(card, ink_tint(&theme, HOVERED_TINT))),
-                ("open on card", over(card, ink_tint(&theme, SELECTED_TINT))),
+                (
+                    "hover on card",
+                    over(card, ink_tint(&theme, pointed_tint(&theme))),
+                ),
+                ("open on card", over(card, chosen_fill(&theme))),
                 ("focus on card", over(card, focus_fill(&theme))),
                 (
                     "pressed on card",
-                    over(card, ink_tint(&theme, PRESSED_TINT)),
+                    over(card, ink_tint(&theme, pressed_tint(&theme))),
                 ),
                 ("rest in popup", popup),
                 (
                     "hover in popup",
-                    over(popup, ink_tint(&theme, HOVERED_TINT)),
+                    over(popup, ink_tint(&theme, pointed_tint(&theme))),
                 ),
-                (
-                    "open in popup",
-                    over(popup, ink_tint(&theme, SELECTED_TINT)),
-                ),
-                (
-                    "current row in popup",
-                    over(popup, current_row_fill(&theme, 0.0)),
-                ),
-                (
-                    "pressed row in popup",
-                    over(
-                        popup,
-                        current_row_fill(&theme, crate::sidebar::PRESSED_ROW_ALPHA),
-                    ),
-                ),
+                ("open in popup", over(popup, chosen_fill(&theme))),
             ];
             for (state, ground) in fills {
                 let ratio = contrast(over(ground, empty), ground);
@@ -1428,23 +1526,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Detailed budget bars share these thresholds, so a budget that has
-    /// crossed one must not still be drawn as background.
-    #[test]
-    fn a_budget_changes_tone_where_it_becomes_a_decision() {
-        // Resolvers are compared by address, because the tone is a function of
-        // the fraction and a theme is not available in a unit test.
-        let tone = |used: f32| budget_tone(used) as *const () as usize;
-        let accent = accent_color as fn(&Theme) -> Color as *const () as usize;
-        let warning = warning_color as fn(&Theme) -> Color as *const () as usize;
-        let destructive = destructive_color as fn(&Theme) -> Color as *const () as usize;
-        assert_eq!(tone(0.0), accent);
-        assert_eq!(tone(BUDGET_WARNING), accent);
-        assert_eq!(tone(BUDGET_WARNING + 0.01), warning);
-        assert_eq!(tone(BUDGET_CRITICAL), warning);
-        assert_eq!(tone(BUDGET_CRITICAL + 0.01), destructive);
-        assert_eq!(tone(1.0), destructive);
     }
 }

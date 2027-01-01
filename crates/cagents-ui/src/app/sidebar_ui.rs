@@ -361,13 +361,14 @@ impl Cagents {
                 | SidebarAction::OpenBranchFile { key, .. }
                 | SidebarAction::OpenCommit { key, .. }
                 | SidebarAction::OpenCommitFile { key, .. }
+                | SidebarAction::ToggleStash { key, .. }
+                | SidebarAction::OpenStashFile { key, .. }
                 | SidebarAction::CloseCommit { key, .. }
                 | SidebarAction::ShowMoreCommitFiles { key, .. }
                 | SidebarAction::SetChangesTab { key, .. }
                 | SidebarAction::ToggleSection { key, .. }
                 | SidebarAction::SetChangeListMode { key, .. }
                 | SidebarAction::ToggleChangeDirectory { key, .. }
-                | SidebarAction::ChangePage { key, .. }
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
@@ -482,6 +483,31 @@ impl Cagents {
                     .1,
                 );
             }
+            SidebarAction::NewChannelChat(id) => {
+                let (opened, scope) =
+                    self.open_sidebar_row_target(OpenRow::Channel { id, linked: None });
+                if !opened {
+                    return ControlFlow::Continue(scope);
+                }
+                let chat = match self.channel_directory(id) {
+                    Some(directory) => self.new_native_thread_at(directory),
+                    None => self.new_native_thread(),
+                };
+                return ControlFlow::Continue(Task::batch([scope, chat]));
+            }
+            SidebarAction::NewChannelTerminal(id) => {
+                let (opened, scope) =
+                    self.open_sidebar_row_target(OpenRow::Channel { id, linked: None });
+                if !opened {
+                    return ControlFlow::Continue(scope);
+                }
+                let directory = self
+                    .channel_directory(id)
+                    .or_else(|| self.terminal_directory())
+                    .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+                let terminal = self.add_terminal(directory);
+                return ControlFlow::Continue(Task::batch([scope, terminal]));
+            }
             SidebarAction::OpenCard { card } => {
                 return ControlFlow::Continue(self.open_sidebar_row(OpenRow::Card(card)).1);
             }
@@ -552,6 +578,9 @@ impl Cagents {
                 Task::none,
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
             ),
+            SidebarAction::FocusProjectGrip(project) => {
+                sidebar::focus_and_reveal(sidebar::project_grip_id(project)).map(cosmic::Action::App)
+            }
             SidebarAction::NavigateRow { row, key } => {
                 use keyboard::key::Named;
                 if matches!(key, Named::Enter | Named::ArrowLeft | Named::ArrowRight)
@@ -656,6 +685,8 @@ impl Cagents {
             | SidebarAction::OpenRepository { .. }
             | SidebarAction::OpenWorktree { .. }
             | SidebarAction::OpenChannel { .. }
+            | SidebarAction::NewChannelChat(_)
+            | SidebarAction::NewChannelTerminal(_)
             | SidebarAction::OpenCard { .. }
             | SidebarAction::OpenInNewSlot(_)
             | SidebarAction::OpenPaletteResultInNewSlot(_) => unreachable!("row activations are handled above"),
@@ -668,7 +699,7 @@ impl Cagents {
                 if self.reviews_pull_request(project_id, number) {
                     self.review_pull_request(project_id, number, false)
                 } else {
-                    self.open_pull_request_on_github(url)
+                    self.open_clicked_link(url)
                 }
             }
             SidebarAction::NewWorktree {
@@ -952,7 +983,6 @@ impl Cagents {
             | SidebarAction::SetChangesTab { .. }
             | SidebarAction::ToggleSourceControlPanel { .. }
             | SidebarAction::SetChangeListMode { .. }
-            | SidebarAction::ChangePage { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::SelectChanges { .. }
             | SidebarAction::ClearPickedChanges { .. }
@@ -1060,6 +1090,83 @@ impl Cagents {
                     message,
                 };
                 self.stash_task(key, MutationKind::Stash, MutationOperation::Stash, request)
+            }
+            SidebarAction::ToggleStash { key, stash } => {
+                let Some(open) = self.sidebar_state.expanded_stash(&key) else {
+                    return ControlFlow::Break(Task::none());
+                };
+                if open.oid != stash.oid || open.result.is_some() {
+                    return ControlFlow::Break(Task::none());
+                }
+                let Some(parent) = stash.parent.clone() else {
+                    return ControlFlow::Break(Task::none());
+                };
+                let oid = stash.oid.clone();
+                let untracked = stash.untracked.clone();
+                cosmic::task::future(async move {
+                    let worktree = key.canonical_path.clone();
+                    let cancel = CancellationToken::default();
+                    let tracked_oid = oid.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        let mut files = Vec::new();
+                        let tracked = cagents_source_control::answer_repository(
+                            RepositoryRequest::CommitFiles {
+                                worktree: worktree.clone(),
+                                oid: tracked_oid.clone(),
+                                parent: Some(parent.clone()),
+                            },
+                            &cancel,
+                        )?
+                        .into_files()?;
+                        for entry in tracked {
+                            files.push(sidebar::StashFileEntry {
+                                entry,
+                                basis_oid: tracked_oid.clone(),
+                                basis_parent: Some(parent.clone()),
+                            });
+                        }
+                        if let Some(untracked_oid) = untracked {
+                            let untracked_files = cagents_source_control::answer_repository(
+                                RepositoryRequest::CommitFiles {
+                                    worktree,
+                                    oid: untracked_oid.clone(),
+                                    parent: None,
+                                },
+                                &cancel,
+                            )?
+                            .into_files()?;
+                            for entry in untracked_files {
+                                files.push(sidebar::StashFileEntry {
+                                    entry,
+                                    basis_oid: untracked_oid.clone(),
+                                    basis_parent: None,
+                                });
+                            }
+                        }
+                        Ok::<_, String>(files)
+                    })
+                    .await
+                    .map_err(|error| format!("Stash reader failed: {error}"))
+                    .and_then(|result| result);
+                    Message::Sidebar(SidebarAction::StashFilesRead { key, oid, result })
+                })
+            }
+            SidebarAction::StashFilesRead { .. } => Task::none(),
+            SidebarAction::OpenStashFile {
+                key,
+                path,
+                old_path,
+                oid,
+                parent,
+            } => {
+                let opener = self.panel_opener();
+                self.open_committed_file(
+                    key,
+                    path,
+                    old_path,
+                    DiffBasis::CommitToParent { oid, parent },
+                    opener,
+                )
             }
             SidebarAction::RestoreStash { key, stash } => {
                 let request = RepositoryRequest::RestoreStash {
@@ -1413,11 +1520,14 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(query) => Task::batch([
-                self.save_window_view_soon(),
-                self.settle_device_statuses_search(&query),
-                self.load_searched_bots(),
-            ]),
+            SidebarAction::SearchChanged(query) => {
+                self.prune_sidebar_row_selection();
+                Task::batch([
+                    self.save_window_view_soon(),
+                    self.settle_device_statuses_search(&query),
+                    self.load_searched_bots(),
+                ])
+            }
             SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),

@@ -104,7 +104,7 @@ pub(super) fn restart_refusal(
     (source == *session).then(|| refusal.error.clone())
 }
 
-pub(super) fn expects_parked_prepare(
+pub(super) fn expects_stopped_prepare(
     state: &HostState,
     client: ClientId,
     source: &Session,
@@ -175,6 +175,7 @@ pub(in crate::host) fn resolve(
     source: &Session,
 ) -> Result<Session, ProtocolError> {
     resolve_with_policy(host, client, source, MissingProvider::Reconnect)
+        .inspect_err(|refusal| log_refusal(source, refusal))
 }
 
 pub(in crate::host) fn resolve_existing(
@@ -183,6 +184,19 @@ pub(in crate::host) fn resolve_existing(
     source: &Session,
 ) -> Result<Session, ProtocolError> {
     resolve_with_policy(host, client, source, MissingProvider::LeaveStopped)
+        .inspect_err(|refusal| log_refusal(source, refusal))
+}
+
+/// Logs the kind of refusal: its words can name a folder or an account.
+fn log_refusal(source: &Session, refusal: &ProtocolError) {
+    tracing::warn!(
+        name: "chat_resolve_refused",
+        chat = %source.id,
+        provider = ?source.launch.provider,
+        code = ?refusal.code,
+        retryable = refusal.retryable,
+        "a chat from before the daemon started was not found again"
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -328,18 +342,18 @@ fn resolve_with_policy(
         if let Err(native_error) =
             super::native_recovery::restore_without_snapshot_for_start(host, source)
         {
-            let parked = matches!(
+            let stopped = matches!(
                 source.native_continuity,
                 chat::NativeContinuity::Durable { .. }
             ) && super::codex_reconnect::can_reopen_saved_chat(host, source);
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
-            } else if parked
+            } else if stopped
                 || (missing_provider == MissingProvider::LeaveStopped && native_error.retryable)
             {
                 // A holder's record can survive its process. Offer Reopen
                 // only once the saved binding and absence are both proven.
-                if parked
+                if stopped
                     || (native_error.code == ProtocolErrorCode::TerminalUnavailable
                         && (super::codex_reconnect::can_reopen_saved_chat(host, source)
                             || super::retained_resume::ended_saved_chat(host, source)))
@@ -349,7 +363,7 @@ fn resolve_with_policy(
                         "This conversation stopped when the background service disconnected. Nothing was resent.",
                         true,
                     );
-                    if parked {
+                    if stopped {
                         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                         if matches!(state.chat_resolutions.get(&client), Some(Attempt::Spent(id)) if *id == attempt)
                         {
@@ -429,6 +443,14 @@ fn resolve_with_policy(
             } else {
                 state.chat_resolutions.remove(&client);
             }
+            return Ok(resolved);
+        }
+        if super::keeps_ended(&record.handle()) {
+            // Its helper vouches only for a live attachment, so asking it would
+            // refuse this chat for as long as the helper stays. The source was
+            // matched above and there is no agent to reach: the chat opens like
+            // any other ended one, and a message continues it.
+            state.chat_resolutions.remove(&client);
             return Ok(resolved);
         }
         let session = record.session();

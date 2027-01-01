@@ -5,8 +5,10 @@ mod asked;
 mod edits;
 mod file_changes;
 mod find;
+mod gathering;
 #[cfg(test)]
 pub(crate) mod history_test;
+pub(super) mod saved;
 mod text_copy;
 mod unread;
 use super::observed_at;
@@ -16,6 +18,7 @@ use crate::chat::{
 };
 use crate::digest::sha256_hex;
 use base64::Engine as _;
+pub(super) use gathering::SharedCache;
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     collections::{HashMap, HashSet},
@@ -23,10 +26,6 @@ use std::{
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
 };
 pub use unread::Unread;
 
@@ -144,12 +143,12 @@ const ORDINAL_STRIDE: i64 = 1 << 32;
 const ORDINAL_LIMIT: i64 = i64::MAX / 2;
 /// Matches `journal_size_limit`: the WAL bytes retained between writes.
 const WAL_LIMIT: u64 = 1024 * 1024;
-/// The heap page cache. The file lives in the runtime directory, normally
-/// memory, so every cached page is a second copy of one. Writes fill the
-/// cache to this size and it stays full until the turn finishes; long text is
-/// read straight from overflow pages and barely uses it. The bundled SQLite
-/// manages memory, so every connection in the process shares one cache whose
-/// limit is the sum of the open connections' sizes.
+/// The heap page cache, which holds the pages that gathered changes touched
+/// until they are committed or their room is needed. Writes fill the cache to
+/// this size and it stays full until the turn finishes; long text is read
+/// straight from overflow pages and barely uses it. The bundled SQLite manages
+/// memory, so every connection in the process shares one cache whose limit is
+/// the sum of the open connections' sizes.
 const PAGE_CACHE_BYTES: i64 = 1024 * 1024;
 /// The serialized item carries identity only, so it is not pageable and must stay small.
 const METADATA_LIMIT: usize = 64 * 1024;
@@ -254,6 +253,7 @@ struct HistoryRank(Option<(i64, u64)>);
 enum AppendKind {
     Text { role: Role, thinking: bool },
     ToolInput { offset: usize },
+    Output { field: i64, offset: usize },
 }
 
 /// What a streaming row still lacks in the database. Each write costs several
@@ -312,6 +312,13 @@ impl PendingAppend {
                 (AppendKind::ToolInput { offset }, AppendKind::ToolInput { offset: next }) => {
                     offset + self.body.len() == next
                 }
+                (
+                    AppendKind::Output { field, offset },
+                    AppendKind::Output {
+                        field: next_field,
+                        offset: next_offset,
+                    },
+                ) => field == next_field && offset + self.body.len() == next_offset,
                 _ => false,
             }
     }
@@ -398,6 +405,15 @@ enum Place {
 const OWN_WINDOW_ITEMS: usize = 1024;
 const OWN_WINDOW_BYTES: usize = 4 * 1024 * 1024;
 
+/// A row of the presented window, and what it took to build.
+#[derive(Clone, Copy)]
+struct PresentedCursor {
+    cursor: Cursor,
+    size: usize,
+    /// How many parts its item had.
+    parts: usize,
+}
+
 /// Everything about the window readers share that building one reads or
 /// changes. A window built for one reader sets all of it aside, so a field
 /// of [`Store`] that a build uses belongs here too.
@@ -418,7 +434,7 @@ struct SharedWindow {
     window_rank: HistoryRank,
     changed: Option<HashSet<String>>,
     copy_projection: Vec<Option<crate::chat::TextCopySource>>,
-    presented_cursors: Vec<Cursor>,
+    presented_cursors: Vec<PresentedCursor>,
 }
 
 /// Where the earlier page that [`Store::fill`] asks for, which no reader
@@ -466,12 +482,19 @@ impl Drop for CacheDirectory {
 pub struct Store {
     // Close SQLite before removing its directory and releasing the lease.
     db: Connection,
-    reader: CacheReader,
+    shared: SharedCache,
+    /// Whether changes are gathered in one transaction, as [`gathering`]
+    /// says, rather than each committed by itself.
+    gathers: bool,
+    /// That transaction is open.
+    gathered: bool,
+    /// It is one of [`Self::by_itself`].
+    by_itself: bool,
     pub(super) diagnostics: super::child_diagnostics::Backing,
     copy_cache: uuid::Uuid,
     copy_revision: u64,
     copy_projection: Vec<Option<crate::chat::TextCopySource>>,
-    presented_cursors: Vec<Cursor>,
+    presented_cursors: Vec<PresentedCursor>,
     file_revision: u64,
     child_file_ordinal: i64,
     child_files_seen: bool,
@@ -565,23 +588,20 @@ pub struct Store {
     /// these when it starts.
     pub(super) startup_receipt_retries: HashSet<String>,
     #[cfg(test)]
-    after_history_item_commit: Option<Box<dyn FnOnce() + Send>>,
+    after_history_item: Option<Box<dyn FnMut() + Send>>,
 }
 
-/// A reader of the live cache. Each request sees one committed WAL snapshot,
-/// including its cursor authority and the chunks it names.
+/// A reader of the live cache with a connection of its own. Each request sees
+/// one committed WAL snapshot, including its cursor authority and the chunks it
+/// names. One comes from [`Store::reader`] or [`SharedCache::reader`], which see
+/// to it that what was written so far is in the file.
 #[derive(Clone)]
 pub(super) struct CacheReader {
     path: PathBuf,
-    epoch: Arc<AtomicU64>,
     #[cfg(test)]
-    pub(super) receipt_reads: Arc<std::sync::atomic::AtomicUsize>,
+    pub(super) receipt_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 impl CacheReader {
-    pub(super) fn epoch(&self) -> u64 {
-        self.epoch.load(Ordering::Acquire)
-    }
-
     pub(super) fn file_query(
         &self,
         command: &Command,
@@ -615,7 +635,8 @@ impl CacheReader {
         checked: &mut Vec<String>,
     ) -> Result<Vec<Item>, StoreError> {
         #[cfg(test)]
-        self.receipt_reads.fetch_add(1, Ordering::Relaxed);
+        self.receipt_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.read(|db| {
             let mut query = db.prepare_cached("SELECT metadata,len0 FROM items WHERE id=?1")?;
             let mut items = Vec::new();
@@ -720,11 +741,7 @@ fn prefer_opening(
 
 impl Store {
     pub(super) fn invalidate_presentations(&self) {
-        self.reader.epoch.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(super) fn reader(&self) -> CacheReader {
-        self.reader.clone()
+        self.shared.advance_epoch();
     }
 
     #[cfg(test)]
@@ -991,7 +1008,10 @@ impl Store {
                 if mode != "wal" {
                     return Err("Transcript cache requires SQLite WAL mode".into());
                 }
-                db.execute_batch(&format!("PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
+                // Inside a transaction SQLite keeps what a savepoint would
+                // have to restore, by default in a temporary file. For long
+                // tool output that would write more than gathering saves.
+                db.execute_batch(&format!("PRAGMA cache_size=-{}; PRAGMA wal_autocheckpoint=256; PRAGMA journal_size_limit=1048576; PRAGMA busy_timeout=0; PRAGMA temp_store=MEMORY; PRAGMA foreign_keys=ON;", PAGE_CACHE_BYTES / 1024)).map_err(|error| error.to_string())?;
                 // A drop discards the files, so there is no reason to copy the
                 // last WAL pages into the soon-to-be-deleted database.
                 db.set_db_config(
@@ -1028,12 +1048,14 @@ impl Store {
                 file_cwd: None,
                 presented_file_changes: None,
                 db,
-                reader: CacheReader {
+                shared: SharedCache::new(CacheReader {
                     path,
-                    epoch: Arc::default(),
                     #[cfg(test)]
-                    receipt_reads: Arc::default(),
-                },
+                    receipt_reads: std::sync::Arc::default(),
+                }),
+                gathers: !diagnostic,
+                gathered: false,
+                by_itself: false,
                 directory,
                 retained_directory: None,
                 end: None,
@@ -1081,21 +1103,22 @@ impl Store {
                 opening_history_complete: false,
                 history_opening: None,
                 #[cfg(test)]
-                after_history_item_commit: None,
+                after_history_item: None,
             })
         }
     }
-    /// A single large transaction can grow the WAL past the autocheckpoint
-    /// size; truncate it now rather than at the next write. Best-effort: the
-    /// writer has no busy timeout, so a
-    /// checkpoint blocked by a reader returns at once and the next write
-    /// retries it.
-    fn trim_wal(&self) {
+    /// The WAL grows by the pages of an open transaction that the page cache
+    /// has no room for. Commit and truncate it once it is long. The truncation
+    /// is best-effort: the writer has no busy timeout, so a checkpoint blocked
+    /// by a reader returns at once and the next write retries it.
+    fn trim_wal(&mut self) -> Result<(), StoreError> {
         if fs::metadata(self.directory.path.join("transcript.sqlite-wal"))
             .is_ok_and(|wal| wal.len() > WAL_LIMIT)
         {
+            self.commit()?;
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
+        Ok(())
     }
     /// Checkpoints and empties the WAL. Best-effort, like [`Self::trim_wal`]:
     /// a reader holding a snapshot makes it return at once, and the next
@@ -1107,13 +1130,16 @@ impl Store {
             let _ = self.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
     }
-    /// Returns what an idle chat holds in memory besides the file itself: the
-    /// WAL, and the page cache, whose pages are copies of the file's. The
-    /// cache is shared by the process, so this also drops other connections'
-    /// unused pages; they reload cheaply from the file when next needed.
-    fn settle(&self) {
+    /// Commits what was gathered and returns what an idle chat holds in memory
+    /// besides the file itself: the WAL, and the page cache, whose pages are
+    /// copies of the file's. The cache is shared by the process, so this also
+    /// drops other connections' unused pages; they reload cheaply from the file
+    /// when next needed.
+    fn settle(&mut self) -> Result<(), StoreError> {
+        self.commit()?;
         self.release_wal();
         let _ = self.db.execute_batch("PRAGMA shrink_memory");
+        Ok(())
     }
     /// Whether the transcript holds the item `id`; on a failed read, that it
     /// does not.
@@ -1161,7 +1187,7 @@ impl Store {
             self.dirty = true;
             #[cfg(test)]
             if !matches!(origin, ItemOrigin::Live { .. })
-                && let Some(observe) = self.after_history_item_commit.take()
+                && let Some(observe) = &mut self.after_history_item
             {
                 observe();
             }
@@ -1170,7 +1196,7 @@ impl Store {
     }
 
     /// Writes the row, body and indexes. The caller publishes the resident
-    /// changes after its transaction commits.
+    /// changes once its savepoint is released.
     fn write_item_at(
         &mut self,
         mut item: Item,
@@ -1643,7 +1669,8 @@ impl Store {
     /// The temporary range is disjoint from every normally allocated ordinal,
     /// so UNIQUE stays enforced through both phases of the atomic update.
     fn rebalance(&mut self) -> Result<(), StoreError> {
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         transaction.execute_batch("CREATE TEMP TABLE ordinal_remap(old INTEGER PRIMARY KEY, temporary INTEGER UNIQUE NOT NULL, new INTEGER UNIQUE NOT NULL);")?;
         let count: i64 =
             transaction.query_row("SELECT COUNT(*) FROM items", [], |row| row.get(0))?;
@@ -1761,18 +1788,14 @@ impl Store {
                         let ordinals =
                             self.history_ordinals(Some(&stored_id), after.as_deref(), run.len())?;
                         for (item, ordinal) in run.drain(..).zip(ordinals) {
-                            if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                                warnings.push(warning);
-                            }
+                            warnings.extend(self.merge_item(item, origin, ordinal)?);
                         }
                     }
                     after = Some(stored_id);
                 }
                 // Keep the existing ordinal even when the recovered tail
                 // settles a tool or replay classifies a fallback row.
-                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                    warnings.push(warning);
-                }
+                warnings.extend(self.merge_item(item, origin, ordinal)?);
             } else {
                 run.push(item);
             }
@@ -1788,12 +1811,22 @@ impl Store {
                 self.history_ordinals(None, after.as_deref(), run.len())?
             };
             for (item, ordinal) in run.into_iter().zip(ordinals) {
-                if let (Some(warning), _) = self.put_at(item, origin, Some(ordinal))? {
-                    warnings.push(warning);
-                }
+                warnings.extend(self.merge_item(item, origin, ordinal)?);
             }
         }
         Ok(warnings)
+    }
+
+    /// A page too long for the WAL is committed in parts.
+    fn merge_item(
+        &mut self,
+        item: Item,
+        origin: ItemOrigin,
+        ordinal: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let (warning, _) = self.put_at(item, origin, Some(ordinal))?;
+        self.trim_wal()?;
+        Ok(warning)
     }
 
     pub(super) fn append_history(
@@ -1842,7 +1875,7 @@ impl Store {
         let warnings = self.merge_history(append.items, true, after.clone(), origin)?;
         self.relocate_tail_rows(after.as_deref(), order)?;
         self.explain_stops(&stops)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warnings)
     }
 
@@ -1857,6 +1890,7 @@ impl Store {
             };
             // Only what the row says changes, so it keeps its place and time.
             if crate::chat::explain_stop(&mut marker, notice) {
+                self.gather()?;
                 self.db.execute(
                     "UPDATE items SET metadata=?2 WHERE id=?1",
                     params![marker.id, postcard::to_stdvec(&marker)?],
@@ -1937,7 +1971,8 @@ impl Store {
             return Ok(());
         }
         let ordinals = self.history_ordinals(None, after, rows.len())?;
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         let mut moved = HashMap::new();
         let revision = self.file_revision.saturating_add(1);
         let mut files_moved = false;
@@ -2010,7 +2045,7 @@ impl Store {
     pub(super) fn replace_recognized_receipt(&mut self, item: Item) -> Result<bool, String> {
         let (_, changed) = self.put_at(item, ItemOrigin::RecognizedReceipt, None)?;
         if changed {
-            self.trim_wal();
+            self.trim_wal()?;
         }
         Ok(changed)
     }
@@ -2053,7 +2088,7 @@ impl Store {
             .iter()
             .filter(|event| matches!(event, Event::Item(_)))
             .count();
-        // Rebalancing has its own transaction and cursor updates.
+        // Rebalancing has its own savepoint and cursor updates.
         let mut ordinals = self.edge_ordinals(false, count)?.into_iter();
         let opening_title = self.opening_title.clone();
         let history_opening = self.history_opening.clone();
@@ -2117,7 +2152,7 @@ impl Store {
         if let Some(warning) = self.pending_warning.take() {
             projected.insert(0, nonfatal(warning));
         }
-        self.trim_wal();
+        self.trim_wal()?;
         Ok((queue, projected, item_ids))
     }
 
@@ -2214,7 +2249,12 @@ impl Store {
     }
 
     fn apply_inner(&mut self, event: Event) -> Result<Vec<Event>, StoreError> {
-        let mut events = self.apply_event(event)?;
+        let mut events = match event {
+            Event::History { .. } | Event::LatestHistory { .. } => {
+                self.by_itself(|store| store.apply_event(event))?
+            }
+            _ => self.apply_event(event)?,
+        };
         if let Some(warning) = self.pending_warning.take() {
             events.insert(0, nonfatal(warning));
         }
@@ -2254,7 +2294,9 @@ impl Store {
         }
         let mut out = Vec::new();
         let can_keep_appending = match &event {
-            Event::TextDelta { .. } | Event::ToolInputDelta { .. } => true,
+            Event::TextDelta { .. } | Event::ToolInputDelta { .. } | Event::OutputDelta { .. } => {
+                true
+            }
             Event::Item(item) => {
                 repeats_whole(item)
                     && matches!(&self.pending, Some(Pending::Row(row)) if row.item.id == item.id)
@@ -2288,13 +2330,37 @@ impl Store {
         }
         match event {
             Event::OutputDelta { id, offset, delta } => {
+                let now = observed_at();
+                // What follows the output that waits belongs to its field.
+                // Other output names a step whose row says where it goes.
+                let waiting = match &self.pending {
+                    Some(Pending::Append(PendingAppend {
+                        id: waiting,
+                        kind:
+                            AppendKind::Output {
+                                field,
+                                offset: base,
+                            },
+                        body,
+                        ..
+                    })) if *waiting == id && base + body.len() == offset => Some(*field),
+                    _ => None,
+                };
+                if let Some(field) = waiting {
+                    self.buffer_append(PendingAppend {
+                        id,
+                        kind: AppendKind::Output { field, offset },
+                        body: delta,
+                        began: now,
+                        at: now,
+                    })?;
+                    return Ok(out);
+                }
+                self.flush_pending()?;
                 let cached: Option<(Vec<u8>, usize, usize)> = self
                     .db
-                    .query_row(
-                        "SELECT metadata,len0,len1 FROM items WHERE id=?1",
-                        [&id],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
+                    .prepare_cached("SELECT metadata,len0,len1 FROM items WHERE id=?1")?
+                    .query_row([&id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
                     .optional()?;
                 let Some((metadata, len0, len1)) = cached else {
                     // Oversized identities are replaced with a notice by
@@ -2306,7 +2372,7 @@ impl Store {
                     );
                     return Ok(out);
                 };
-                let mut item: Item = postcard::from_bytes(&metadata)?;
+                let item: Item = postcard::from_bytes(&metadata)?;
                 let (field, length) = match item.content {
                     ItemContent::Command { .. } => (0, len0),
                     ItemContent::Tool { .. } => (1, len1),
@@ -2315,22 +2381,14 @@ impl Store {
                 if length != offset {
                     return Err("Output delta does not follow the cached output".into());
                 }
-                let at = observed_at();
-                item.grew(at, at);
-                let metadata = postcard::to_stdvec(&item)?;
-                let transaction = self.db.transaction()?;
-                insert_body(&transaction, &id, field, offset as i64, &delta)?;
-                let update = if field == 0 {
-                    "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1"
-                } else {
-                    "UPDATE items SET len1=len1+?2,metadata=?3 WHERE id=?1"
-                };
-                transaction.execute(update, params![id, delta.len(), metadata])?;
-                // The output is what Copy reads of a step, and grows in place.
-                Self::copy_parent_append(&transaction, &id, delta.len())?;
-                transaction.commit()?;
-                self.changed(&id);
-                self.dirty = true;
+                self.buffer_append(PendingAppend {
+                    id,
+                    kind: AppendKind::Output { field, offset },
+                    body: delta,
+                    began: now,
+                    at: now,
+                })?;
+                return Ok(out);
             }
             Event::Item(item) => {
                 // The first fragment is written, which gives the row its place.
@@ -2451,9 +2509,10 @@ impl Store {
                     self.pending_earlier = None;
                     self.pending_pivot = None;
                 }
-                // Retained readers can see each committed item during the
-                // merge. Publish partial coverage before the first write and
-                // keep it through a failed merge. Paging follows the provider.
+                // A merge that fails keeps the items it finished, and one
+                // too long for the WAL is committed in parts. Publish partial
+                // coverage before the first write, for readers that find the
+                // cache like that. Paging follows the provider.
                 if has_earlier || !items.is_empty() {
                     self.set_file_history_incomplete(true)?;
                 }
@@ -2591,6 +2650,7 @@ impl Store {
                 self.copy_cache = copy_cache;
                 self.copy_revision = self.copy_revision.wrapping_add(1);
                 self.copy_projection.clear();
+                self.presented_cursors.clear();
                 self.end = None;
                 self.first = None;
                 self.newest = None;
@@ -2617,7 +2677,7 @@ impl Store {
                 self.opening_history_end = None;
                 self.dirty = true;
                 out.push(Event::Reset { reason });
-                self.trim_wal();
+                self.trim_wal()?;
                 return Ok(out);
             }
             Event::HistoryLoading(false) => {
@@ -2667,7 +2727,7 @@ impl Store {
                 // An idle chat rarely writes, so the WAL's retained megabyte
                 // and the page cache would otherwise sit in memory until its
                 // next turn.
-                self.settle();
+                self.settle()?;
                 out.push(event);
                 return Ok(out);
             }
@@ -2677,7 +2737,7 @@ impl Store {
             }
         }
         self.explain_stops(&stops)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(out)
     }
     fn buffer_append(&mut self, next: PendingAppend) -> Result<Option<String>, StoreError> {
@@ -2725,7 +2785,7 @@ impl Store {
     fn write_row(&mut self, row: &PendingRow) -> Result<Option<String>, StoreError> {
         let origin = ItemOrigin::Live { at: row.at };
         let (warning, _) = self.put_at(row.item.clone(), origin, None)?;
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warning)
     }
 
@@ -2736,7 +2796,56 @@ impl Store {
                 self.append_tool_input(append, offset)?;
                 Ok(None)
             }
+            AppendKind::Output { field, offset } => {
+                self.append_output(append, field, offset)?;
+                Ok(None)
+            }
         }
+    }
+
+    fn append_output(
+        &mut self,
+        append: &PendingAppend,
+        field: i64,
+        offset: usize,
+    ) -> Result<(), StoreError> {
+        let (id, delta) = (append.id.as_str(), append.body.as_str());
+        let cached: Option<(Vec<u8>, usize, usize)> = self
+            .db
+            .prepare_cached("SELECT metadata,len0,len1 FROM items WHERE id=?1")?
+            .query_row([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        let Some((metadata, len0, len1)) = cached else {
+            return Ok(());
+        };
+        let mut item: Item = postcard::from_bytes(&metadata)?;
+        let (expected_field, length) = match item.content {
+            ItemContent::Command { .. } => (0, len0),
+            ItemContent::Tool { .. } => (1, len1),
+            _ => return Err("Output delta names a non-tool item".into()),
+        };
+        if expected_field != field || length != offset {
+            return Err("Output delta does not follow the cached output".into());
+        }
+        item.grew(append.began, append.at);
+        let metadata = postcard::to_stdvec(&item)?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
+        insert_body(&transaction, id, field, offset as i64, delta)?;
+        let update = if field == 0 {
+            "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1"
+        } else {
+            "UPDATE items SET len1=len1+?2,metadata=?3 WHERE id=?1"
+        };
+        transaction
+            .prepare_cached(update)?
+            .execute(params![id, delta.len(), metadata])?;
+        // The output is what Copy reads of a step, and grows in place.
+        Self::copy_parent_append(&transaction, id, delta.len())?;
+        transaction.commit()?;
+        self.changed(id);
+        self.trim_wal()?;
+        Ok(())
     }
 
     fn append_tool_input(
@@ -2772,7 +2881,8 @@ impl Store {
         }
         item.grew(append.began, append.at);
         let metadata = postcard::to_stdvec(&item)?;
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         if offset == 0 && length != 0 && !delta.is_empty() {
             // A restarted block with the same ID can inherit the previous
             // input from its empty opening Item. Replace it on the first bytes.
@@ -2790,7 +2900,7 @@ impl Store {
         )?;
         transaction.commit()?;
         self.changed(id);
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(())
     }
 
@@ -2833,7 +2943,7 @@ impl Store {
             if !self.exists(id)? {
                 // The item could not be cached. Removing its copy source can
                 // still leave a checkpoint due.
-                self.trim_wal();
+                self.trim_wal()?;
                 return Ok(warning);
             }
         }
@@ -2851,7 +2961,8 @@ impl Store {
             // finished item carries is the moment its last delta arrived.
             item.grew(append.began, append.at);
             let stamped = postcard::to_stdvec(&item)?;
-            let transaction = self.db.transaction()?;
+            self.gather()?;
+            let transaction = self.db.savepoint()?;
             insert_body(&transaction, id, 0, length, delta)?;
             transaction.execute(
                 "UPDATE items SET len0=len0+?2,metadata=?3 WHERE id=?1",
@@ -2861,7 +2972,7 @@ impl Store {
             transaction.commit()?;
             self.changed(id);
         }
-        self.trim_wal();
+        self.trim_wal()?;
         Ok(warning)
     }
     /// Slide the window toward earlier history. It keeps the older half of
@@ -3288,7 +3399,8 @@ impl Store {
         }
         drop(rows);
         drop(statement);
-        let transaction = self.db.transaction().map_err(|e| e.to_string())?;
+        self.gather()?;
+        let transaction = self.db.savepoint().map_err(|e| e.to_string())?;
         for (id, metadata) in &stopped {
             transaction
                 .execute(
@@ -3327,12 +3439,11 @@ impl Store {
             }
         }
     }
-    #[cfg(test)]
     pub(super) fn window(&mut self) -> Result<Window, String> {
         self.window_reusing(&mut Vec::new())
     }
     #[cfg(test)]
-    pub(crate) fn items_for_test(&mut self) -> Vec<Arc<Item>> {
+    pub(crate) fn items_for_test(&mut self) -> Vec<std::sync::Arc<Item>> {
         self.window().unwrap().items
     }
     /// Fills `snapshot` with the newest window of the conversation, as a
@@ -3550,17 +3661,31 @@ impl Store {
         let old: std::collections::HashMap<_, _> = self
             .presented_cursors
             .iter()
-            .copied()
             .zip(previous.iter().zip(&self.copy_projection))
+            .map(|(row, (item, source))| (row.cursor, (*row, item, source)))
+            .collect();
+        let old_parts: std::collections::HashMap<_, _> = self
+            .presented_cursors
+            .iter()
+            .map(|row| (row.cursor.0, row.parts))
             .collect();
         let mut reused = std::collections::HashSet::new();
+        let copy_cache = self.copy_cache;
         let records = {
             let query = if self.forward.is_some() {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal>=?1 ORDER BY ordinal ASC LIMIT ?2"
+                "SELECT items.id,items.ordinal,items.metadata,items.len0,items.len1,items.len2,items.spans,
+                        copy_sources.token,copy_sources.revision,copy_sources.bytes
+                 FROM items
+                 LEFT JOIN copy_sources ON copy_sources.item=items.id
+                 WHERE items.ordinal>=?1 ORDER BY items.ordinal ASC LIMIT ?2"
             } else {
-                "SELECT id,ordinal,metadata,len0,len1,len2,spans FROM items WHERE ordinal<=?1 ORDER BY ordinal DESC LIMIT ?2"
+                "SELECT items.id,items.ordinal,items.metadata,items.len0,items.len1,items.len2,items.spans,
+                        copy_sources.token,copy_sources.revision,copy_sources.bytes
+                 FROM items
+                 LEFT JOIN copy_sources ON copy_sources.item=items.id
+                 WHERE items.ordinal<=?1 ORDER BY items.ordinal DESC LIMIT ?2"
             };
-            let mut statement = self.db.prepare(query).map_err(|e| e.to_string())?;
+            let mut statement = self.db.prepare_cached(query).map_err(|e| e.to_string())?;
             let rows = statement
                 .query_map(
                     [
@@ -3571,6 +3696,16 @@ impl Store {
                         extent.rows as i64 + 1,
                     ],
                     |row| {
+                        let copy_source = match row.get::<_, Option<u64>>(7)? {
+                            Some(token) => Some(crate::chat::TextCopySource {
+                                cache: copy_cache,
+                                scope: crate::chat::TextCopyScope::Conversation,
+                                token,
+                                revision: row.get(8)?,
+                                bytes: row.get(9)?,
+                            }),
+                            None => None,
+                        };
                         Ok((
                             row.get::<_, String>(0)?,
                             row.get::<_, i64>(1)?,
@@ -3579,6 +3714,7 @@ impl Store {
                             row.get::<_, i64>(4)? as usize,
                             row.get::<_, i64>(5)? as usize,
                             row.get::<_, Vec<u8>>(6)?,
+                            copy_source,
                         ))
                     },
                 )
@@ -3587,7 +3723,7 @@ impl Store {
                 .map_err(|e| e.to_string())?
         };
         let mut items = Vec::new();
-        let mut cursors = Vec::new();
+        let mut cursors: Vec<PresentedCursor> = Vec::new();
         let mut bytes = 0;
         let mut first = None;
         let mut newest = None;
@@ -3598,29 +3734,26 @@ impl Store {
         let mut full = false;
         // Whether that was the budget for bytes, which more rows don't help.
         let mut heavy = false;
-        'records: for (id, ordinal, metadata, len0, len1, len2, spans) in records {
-            let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
-            let spans: Vec<usize> = postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
-            let patch = matches!(base.content, ItemContent::Changes { .. });
-            let cut = |target: usize| {
-                if patch {
-                    self.line_boundary(&id, 0, target)
-                } else {
-                    self.boundary(&id, 0, target)
+        'records: for (id, ordinal, metadata, len0, len1, len2, spans, joined_copy_source) in
+            records
+        {
+            let unchanged = self
+                .changed
+                .as_ref()
+                .is_some_and(|changed| !changed.contains(&id));
+            let mut decoded: Option<Item> = None;
+            let parts = match old_parts.get(&ordinal) {
+                Some(parts) if unchanged => *parts,
+                _ => {
+                    let base: Item = postcard::from_bytes(&metadata).map_err(|e| e.to_string())?;
+                    let parts = if excerpted(&base.content) {
+                        1
+                    } else {
+                        len0.max(1).div_ceil(PART_BYTES)
+                    };
+                    decoded = Some(base);
+                    parts
                 }
-            };
-            // A step is one row whatever it printed; a long input or output
-            // is shown as an excerpt. Everything else pages its one body.
-            let excerpted = matches!(
-                base.content,
-                ItemContent::Command { .. } | ItemContent::Tool { .. }
-            );
-            let total = if excerpted { len0 + len1 } else { len0 };
-            let kind = layout(&base.content);
-            let parts = if excerpted {
-                1
-            } else {
-                total.max(1).div_ceil(PART_BYTES)
             };
             let until =
                 if self.forward.is_none() && self.end.is_some_and(|cursor| cursor.0 == ordinal) {
@@ -3638,6 +3771,50 @@ impl Store {
                 } else {
                     until - index - 1
                 };
+                // A row that stands as it was presented is kept without
+                // decoding it or looking up where its part is cut.
+                if unchanged
+                    && let Some(&(row, item, source)) = old.get(&(ordinal, part))
+                    && presents(item, &id, part)
+                    // An item without a copy source gains one only by changing.
+                    && (source.is_none() || *source == joined_copy_source)
+                {
+                    if !items.is_empty()
+                        && (bytes + row.size > extent.bytes || items.len() >= extent.rows)
+                    {
+                        full = true;
+                        heavy = bytes + row.size > extent.bytes;
+                        break 'records;
+                    }
+                    reused.insert(row.cursor);
+                    newest = Some(newest.map_or(row.cursor, |old: Cursor| old.max(row.cursor)));
+                    if newest == Some(row.cursor) {
+                        newest_parts = parts;
+                    }
+                    first = Some(first.map_or(row.cursor, |old: Cursor| old.min(row.cursor)));
+                    bytes += row.size;
+                    copy_projection.push(source.clone());
+                    cursors.push(row);
+                    items.push(std::sync::Arc::clone(item));
+                    continue;
+                }
+                let base: &Item = match &mut decoded {
+                    Some(base) => &*base,
+                    none => {
+                        none.insert(postcard::from_bytes(&metadata).map_err(|e| e.to_string())?)
+                    }
+                };
+                let patch = matches!(base.content, ItemContent::Changes { .. });
+                let cut = |target: usize| {
+                    if patch {
+                        self.line_boundary(&id, 0, target)
+                    } else {
+                        self.boundary(&id, 0, target)
+                    }
+                };
+                let excerpted = excerpted(&base.content);
+                let total = if excerpted { len0 + len1 } else { len0 };
+                let kind = layout(&base.content);
                 let (start, end) = if excerpted {
                     (0, total)
                 } else {
@@ -3685,34 +3862,11 @@ impl Store {
                     heavy = bytes + size > extent.bytes;
                     break 'records;
                 }
-                let copy_source = if text_copy::copy_field(&base).is_some() {
-                    self.copy_parent_source(&id)?
+                let copy_source = if text_copy::copy_field(base).is_some() {
+                    joined_copy_source.clone()
                 } else {
                     None
                 };
-                if self
-                    .changed
-                    .as_ref()
-                    .is_some_and(|changed| !changed.contains(&id))
-                    && let Some((previous, source)) = old.get(&(ordinal, part))
-                    && previous.id == item_id
-                    && *source == &copy_source
-                {
-                    reused.insert((ordinal, part));
-                    newest = Some(
-                        newest.map_or((ordinal, part), |old: Cursor| old.max((ordinal, part))),
-                    );
-                    if newest == Some((ordinal, part)) {
-                        newest_parts = parts;
-                    }
-                    first =
-                        Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
-                    bytes += size;
-                    copy_projection.push(copy_source);
-                    cursors.push((ordinal, part));
-                    items.push(std::sync::Arc::clone(previous));
-                    continue;
-                }
                 let mut item = base.clone();
                 if part > 0 {
                     item.id = item_id.into_owned();
@@ -3748,6 +3902,8 @@ impl Store {
                     // unlike a command's label it does not say which part
                     // this is.
                     ItemContent::Changes { changes, .. } => {
+                        let spans: Vec<usize> =
+                            postcard::from_bytes(&spans).map_err(|e| e.to_string())?;
                         let mut lengths = spans.iter();
                         let mut from = 0;
                         changes.retain_mut(|change| {
@@ -3813,7 +3969,11 @@ impl Store {
                 bytes += size;
                 first = Some(first.map_or((ordinal, part), |old: Cursor| old.min((ordinal, part))));
                 copy_projection.push(copy_source);
-                cursors.push((ordinal, part));
+                cursors.push(PresentedCursor {
+                    cursor: (ordinal, part),
+                    size,
+                    parts,
+                });
                 items.push(std::sync::Arc::new(item));
             }
         }
@@ -3885,18 +4045,15 @@ impl Store {
         }
         // The UI measures the kept halves around the item at the same index
         // of the window (`scroll::Pivot`), so the two must agree.
-        self.middle = cursors.get(cursors.len() / 2).copied();
+        self.middle = cursors.get(cursors.len() / 2).map(|entry| entry.cursor);
         self.room = !full && items.len() < extent.rows && self.forward.is_none();
         self.cached_earlier = match first {
             Some((ordinal, part)) => {
                 part > 0
                     || self
                         .db
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)",
-                            [ordinal],
-                            |row| row.get::<_, bool>(0),
-                        )
+                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE ordinal<?1)")
+                        .and_then(|mut stmt| stmt.query_row([ordinal], |row| row.get::<_, bool>(0)))
                         .map_err(|e| e.to_string())?
             }
             None => false,
@@ -3912,17 +4069,13 @@ impl Store {
             part + 1 < newest_parts
                 || self
                     .db
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM items WHERE ordinal>?1)",
-                        [ordinal],
-                        |row| row.get::<_, bool>(0),
-                    )
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE ordinal>?1)")
+                    .and_then(|mut stmt| stmt.query_row([ordinal], |row| row.get::<_, bool>(0)))
                     .map_err(|e| e.to_string())?
         } else {
             self.db
-                .query_row("SELECT EXISTS(SELECT 1 FROM items)", [], |row| {
-                    row.get::<_, bool>(0)
-                })
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM items)")
+                .and_then(|mut stmt| stmt.query_row([], |row| row.get::<_, bool>(0)))
                 .map_err(|e| e.to_string())?
         };
         // The next live update may now use the regular trailing window. The
@@ -3947,7 +4100,9 @@ impl Store {
         let history = crate::chat::HistoryExtent {
             before,
             after: if has_later && newest.is_some() {
-                let shown = cursors.chunk_by(|left, right| left.0 == right.0).count() as u64;
+                let shown = cursors
+                    .chunk_by(|left, right| left.cursor.0 == right.cursor.0)
+                    .count() as u64;
                 self.item_count - before - shown
             } else {
                 0
@@ -3966,11 +4121,11 @@ impl Store {
         let changes = items
             .iter()
             .zip(&cursors)
-            .filter(|(_, cursor)| !reused.contains(cursor))
-            .map(|(item, cursor)| {
+            .filter(|(_, entry)| !reused.contains(&entry.cursor))
+            .map(|(item, entry)| {
                 let previous = old
-                    .get(cursor)
-                    .map(|(item, _)| item.as_ref())
+                    .get(&entry.cursor)
+                    .map(|(_, item, _)| item.as_ref())
                     .filter(|previous| previous.id == item.id);
                 crate::chat::presentation::ItemChange::between(previous, item)
             })
@@ -4150,6 +4305,23 @@ fn excerpt_bytes(length: usize) -> usize {
     } else {
         EXCERPT_HEAD_BYTES + EXCERPT_TAIL_BYTES + EXCERPT_GAP_BYTES
     }
+}
+/// Whether an item is one row however long its bodies are, each shown as an
+/// excerpt. Any other item pages its one body.
+fn excerpted(content: &ItemContent) -> bool {
+    matches!(
+        content,
+        ItemContent::Command { .. } | ItemContent::Tool { .. }
+    )
+}
+/// Whether `item` is the `part` of the item `id` that a window presented. A
+/// provider can choose a part's ID for an item of its own.
+fn presents(item: &Item, id: &str, part: usize) -> bool {
+    if part == 0 {
+        return item.id == id;
+    }
+    crate::chat::TranscriptPart::parse(&item.id)
+        .is_some_and(|shown| shown.item == id && shown.index == part)
 }
 /// Names how a variant's payload is spread across the chunk fields, for the
 /// part IDs of a paged item. Which field a byte offset belongs to is decided by

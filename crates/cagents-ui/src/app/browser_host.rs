@@ -301,11 +301,13 @@ impl Cagents {
         }
     }
 
+    pub(super) fn browser_is_external_only(&self) -> bool {
+        BrowserCapability::current() == BrowserCapability::ExternalOnly
+            || self.browser_unavailable_reason().is_some()
+    }
+
     pub(super) fn browser_host_load(&self, card: CardId) -> LoadState {
-        if BrowserCapability::current() == BrowserCapability::ExternalOnly {
-            return LoadState::Unavailable;
-        }
-        if self.browser_unavailable_reason().is_some() {
+        if self.browser_is_external_only() {
             return LoadState::Unavailable;
         }
         match self.cards.get(&card) {
@@ -368,19 +370,15 @@ impl Cagents {
         {
             return;
         }
-        self.status = Some(match opened {
-            Ok(file_manager::Opened::WithApplication) => {
-                TransientNotice::success(Raised::Asked, "Opened in the system browser")
-            }
-            Ok(file_manager::Opened::ShownInFolder(held)) => {
-                TransientNotice::warning(Raised::Asked, held.notice("This file"))
-            }
-            // The person closed the desktop's chooser: nothing to report.
-            Ok(file_manager::Opened::Dismissed) => return,
+        match opened {
+            Ok(opened) => self.note_system_open(opened, None),
             Err(()) => {
-                TransientNotice::error(Raised::Asked, "Could not open in the system browser")
+                self.status = Some(TransientNotice::error(
+                    Raised::Asked,
+                    "Could not open in the system browser",
+                ));
             }
-        });
+        }
     }
 }
 

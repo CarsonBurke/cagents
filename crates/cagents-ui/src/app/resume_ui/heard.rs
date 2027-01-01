@@ -9,7 +9,7 @@ use super::*;
 use cagents_conversation_history::{
     remote::{self, Unheard},
     search::Told,
-    wire::{Heard, Messages, Passage, much_left},
+    wire::{Messages, Passage, much_left},
 };
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -30,6 +30,13 @@ const LATER: Duration = Duration::from_secs(60);
 
 pub type Answer = Result<Messages, Unheard>;
 
+struct HeardConversation {
+    provider: Provider,
+    told: Told,
+    passages: Vec<Passage>,
+    lower_passages: std::sync::OnceLock<Vec<String>>,
+}
+
 #[derive(Default)]
 pub(super) struct Listening {
     /// Numbers each question; only the answer to the latest is taken.
@@ -47,7 +54,7 @@ pub(super) struct Listening {
     failures: u32,
     /// The search the answer is to, as [`Query::text`] has it.
     answered: String,
-    conversations: HashMap<String, Heard>,
+    conversations: HashMap<String, HeardConversation>,
     /// Transcripts read so far and how many there are, while some are left.
     reading: Option<(usize, usize)>,
     /// Whether some of what was said wasn't looked through, or why none was.
@@ -111,7 +118,7 @@ impl Listening {
     }
 
     /// What was heard of `row`'s conversation.
-    pub(super) fn of(&self, row: &Row) -> Option<&Heard> {
+    fn of(&self, row: &Row) -> Option<&HeardConversation> {
         self.conversations
             .get(row.conversation()?)
             .filter(|heard| heard.provider == row.provider)
@@ -119,9 +126,21 @@ impl Listening {
 
     /// What `row`'s conversation has of `query` beyond what the row keeps.
     pub(super) fn told(&self, row: &Row, query: &Query) -> Told {
+        if self.conversations.is_empty() {
+            return Told::default();
+        }
         match self.of(row) {
-            Some(heard) if self.answered == query.text() => heard.into(),
-            Some(heard) => query.told(heard.passages.iter().map(|passage| passage.text.as_str())),
+            Some(heard) if self.answered == query.text() => heard.told,
+            Some(heard) => {
+                let lower = heard.lower_passages.get_or_init(|| {
+                    heard
+                        .passages
+                        .iter()
+                        .map(|passage| history::search::lowercase(&passage.text))
+                        .collect()
+                });
+                query.told_lower(lower.iter().map(String::as_str))
+            }
             None => Told::default(),
         }
     }
@@ -131,7 +150,7 @@ impl Listening {
         self.of(row).map_or(&[], |heard| heard.passages.as_slice())
     }
 
-    fn take(&mut self, query: &Query, answer: Answer) {
+    fn take(&mut self, query_text: &str, answer: Answer) {
         self.waiting = false;
         self.failures = match answer {
             Err(Unheard::Failed) => self.failures.saturating_add(1),
@@ -139,15 +158,24 @@ impl Listening {
         };
         match answer {
             Ok(messages) => {
-                self.answered = query.text().to_owned();
+                self.answered = query_text.to_owned();
                 self.reading = messages.reading.then_some((messages.read, messages.total));
                 self.partly = messages.failed;
                 self.unheard = None;
-                self.conversations = messages
-                    .heard
-                    .into_iter()
-                    .map(|heard| (heard.conversation.clone(), heard))
-                    .collect();
+                self.conversations.clear();
+                self.conversations.reserve(messages.heard.len());
+                for heard in messages.heard {
+                    let told = Told::from(&heard);
+                    self.conversations.insert(
+                        heard.conversation,
+                        HeardConversation {
+                            provider: heard.provider,
+                            told,
+                            passages: heard.passages,
+                            lower_passages: std::sync::OnceLock::new(),
+                        },
+                    );
+                }
             }
             // It is asked again, and what it said before still holds.
             Err(Unheard::Failed) => {
@@ -195,17 +223,20 @@ impl State {
     /// opens, unless it only has the letters of what they typed, or they chose
     /// another in the window's last process. Until then the best is on top.
     pub(super) fn keep_highlight(&mut self) {
-        let query = Query::new(&self.query);
-        if self.selected.is_some() || self.awaits_returning() || query.text().is_empty() {
+        if self.selected.is_some() || self.awaits_returning() || self.query.trim().is_empty() {
             return;
         }
+        let _ = self.sync_compiled_query();
+        let Some((_, query)) = self.compiled_query.as_ref() else {
+            return;
+        };
         let listening = &self.listening;
         let recent = |since: Instant| since.elapsed() < UNREAD;
         let unread = self.top.is_some_and(|(_, since)| recent(since))
             || listening.answered != query.text() && listening.typed.is_some_and(recent);
         if !unread
             && self.selected_row().is_some_and(|row| {
-                query.fit_told(&row.keys, listening.told(row, &query)) != Some(Fit::Loose)
+                query.fit_with(&row.keys, || listening.told(row, query)) != Some(Fit::Loose)
             })
         {
             self.selected = self.selected_index();
@@ -217,21 +248,25 @@ impl Cagents {
     /// Asks the daemon what was said of the search once the reader pauses. An
     /// empty one has it read what is new, to be ready for the first.
     pub(super) fn listen(&mut self) -> Task<Message> {
-        let query = Query::new(&self.resume_ui.query);
+        let text = self
+            .resume_ui
+            .sync_compiled_query()
+            .map(|query| query.text().to_owned())
+            .unwrap_or_default();
         let listening = &mut self.resume_ui.listening;
         // One letter is in nearly every conversation. In other scripts one
         // character, of more bytes, can be a word.
-        if query.text().len() == 1 {
+        if text.len() == 1 {
             listening.clear();
             listening.typed = Some(Instant::now());
             return Task::none();
         }
-        listening.waiting = !query.text().is_empty();
+        listening.waiting = !text.is_empty();
         listening.typed = Some(Instant::now());
-        self.ask_what_was_said(&query, PAUSE)
+        self.ask_what_was_said(text, PAUSE)
     }
 
-    fn ask_what_was_said(&mut self, query: &Query, after: Duration) -> Task<Message> {
+    fn ask_what_was_said(&mut self, query: String, after: Duration) -> Task<Message> {
         let listening = &mut self.resume_ui.listening;
         let question = listening.next();
         listening.asked = Some(Instant::now() + after);
@@ -240,7 +275,6 @@ impl Cagents {
             return Task::none();
         }
         let (latest, turn) = (Arc::clone(&listening.latest), Arc::clone(&listening.turn));
-        let query = query.text().to_owned();
         cosmic::task::future(async move {
             let past = || latest.load(Ordering::Relaxed) != question;
             tokio::time::sleep(after).await;
@@ -262,15 +296,28 @@ impl Cagents {
         if !state.open || state.listening.latest.load(Ordering::Relaxed) != question {
             return Task::none();
         }
-        let query = Query::new(&state.query);
-        let searching = !query.text().is_empty();
+        let query_text = state
+            .sync_compiled_query()
+            .map(|query| query.text().to_owned())
+            .unwrap_or_default();
+        let searching = !query_text.is_empty();
+        let had_heard = !state.listening.conversations.is_empty();
         state.keep_highlight();
         let selected = state.selection_to_keep();
-        state.listening.take(&query, answer);
+        state.listening.take(&query_text, answer);
         let again = state.listening.again();
-        let revealed = self.resume_rows_changed(selected);
+        let revealed = if !searching
+            && !had_heard
+            && state.listening.conversations.is_empty()
+            && state.returning.is_none()
+        {
+            state.note_top();
+            false
+        } else {
+            self.resume_rows_changed_sorted(selected, false)
+        };
         let next = match again.filter(|_| searching) {
-            Some(after) => self.ask_what_was_said(&query, after),
+            Some(after) => self.ask_what_was_said(query_text, after),
             None => Task::none(),
         };
         if revealed {

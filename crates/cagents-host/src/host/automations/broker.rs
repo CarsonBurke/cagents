@@ -149,9 +149,53 @@ const WAITS_FOR_RUN: &str = "What it found waits for the run under way to end.";
 const WAITS_FOR_DAEMON: &str = "What it found waits until cagents has finished updating.";
 const WAITS_FOR_BOT: &str = "It holds what its command found before it was paused, and starts a run with it when turned on.";
 
+/// A command's intervals and waits count time the computer spends asleep.
+/// Read the boot clock alongside an ordinary instant. The latter keeps the
+/// checks going even when the boot clock can't be read on either occasion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TriggerTime {
+    boot: Option<Duration>,
+    awake: Instant,
+}
+
+impl TriggerTime {
+    fn now() -> Self {
+        Self {
+            boot: crate::process::clock::since_boot().ok(),
+            awake: Instant::now(),
+        }
+    }
+
+    fn after(self, wait: Duration) -> Self {
+        let Some(awake) = self.awake.checked_add(wait) else {
+            // A wait from a damaged file is due now.
+            return self;
+        };
+        Self {
+            boot: self.boot.and_then(|up| up.checked_add(wait)),
+            awake,
+        }
+    }
+
+    fn since(self, earlier: Self) -> Duration {
+        match (self.boot, earlier.boot) {
+            (Some(now), Some(then)) => now.saturating_sub(then),
+            _ => self.awake.saturating_duration_since(earlier.awake),
+        }
+    }
+
+    fn later(self, other: Self) -> Self {
+        if self.since(other).is_zero() {
+            other
+        } else {
+            self
+        }
+    }
+}
+
 /// A shell command trigger between its checks.
 struct CommandTrigger {
-    due: Instant,
+    due: TriggerTime,
     /// What `due` is the time of, once its bot was seen to have it.
     checks: Option<Checks>,
     started: Option<StartedRun>,
@@ -160,12 +204,14 @@ struct CommandTrigger {
     /// that ends meanwhile leaves that check to the next one.
     checking: bool,
     /// Since when no run of its own has counted against `in_a_row`.
-    quiet_since: Option<Instant>,
+    quiet_since: Option<TriggerTime>,
     /// Why it starts nothing, for its bot to say.
     note: Option<String>,
     /// What its command found, until a run takes it up: the command may have
     /// taken it from where it was, so it isn't run again before that.
     held: Option<Held>,
+    /// While the same command still prints exactly what the person gave up.
+    discarded: Option<Discarded>,
 }
 
 /// A trigger command with its times, and where it runs. It stays due when it was
@@ -185,9 +231,25 @@ struct TriggerCommand {
     directory: PathBuf,
 }
 
+/// Remember the command and the digest of its full output, never the text
+/// the person discarded. A fault or a nonzero exit says nothing new.
+struct Discarded {
+    from: TriggerCommand,
+    digest: blake3::Hash,
+}
+
+impl Discarded {
+    fn matches(&self, from: &TriggerCommand, output: &TriggerOutput) -> bool {
+        self.from == *from && self.digest == output.digest
+    }
+}
+
 /// Output of a trigger command that no run has taken up.
 #[derive(Clone)]
 struct Held {
+    /// Which item the person can discard. Two commands may print the same
+    /// thing, and asking again for a run may change its request.
+    found: Uuid,
     /// What its run is asked for with, so that asking again starts no second.
     request: Uuid,
     /// The run claimed with that, until it is known whether it took this up.
@@ -196,16 +258,18 @@ struct Held {
     from: TriggerCommand,
     source: String,
     refusals: u32,
-    retry: Instant,
+    retry: TriggerTime,
 }
 
 impl Held {
     const FIRST: Duration = Duration::from_secs(5);
     const LONGEST: Duration = Duration::from_secs(5 * 60);
 
-    fn new(output: TriggerOutput, from: TriggerCommand, source: String, now: Instant) -> Self {
+    fn new(output: TriggerOutput, from: TriggerCommand, source: String, now: TriggerTime) -> Self {
+        let request = Uuid::new_v4();
         Self {
-            request: Uuid::new_v4(),
+            found: request,
+            request,
             run: None,
             output,
             from,
@@ -215,23 +279,39 @@ impl Held {
         }
     }
 
-    fn refused(&mut self, now: Instant) {
-        self.retry = now
-            + Self::FIRST
+    fn refused(&mut self, now: TriggerTime) {
+        self.retry = now.after(
+            Self::FIRST
                 .saturating_mul(1 << self.refusals.min(16))
-                .min(Self::LONGEST);
+                .min(Self::LONGEST),
+        );
         self.refusals = self.refusals.saturating_add(1);
     }
 
     /// As [`Self::refused`], where asking left a failed run in the history, so
     /// it is asked for as seldom as output that hasn't changed.
-    fn failed(&mut self, now: Instant) {
-        self.retry = now
-            + UNCHANGED_WAIT
+    fn failed(&mut self, now: TriggerTime) {
+        self.retry = now.after(
+            UNCHANGED_WAIT
                 .saturating_mul(1 << self.refusals.min(16))
-                .min(UNCHANGED_WAIT_MOST);
+                .min(UNCHANGED_WAIT_MOST),
+        );
         self.refusals = self.refusals.saturating_add(1);
     }
+}
+
+/// A worker can claim only the item it started with, under that very
+/// trigger and revision. A retry or an edit may have replaced it.
+fn still_held(
+    timers: &mut CommandTriggers,
+    key: CommandTriggerKey,
+    request: Uuid,
+) -> Option<&mut Held> {
+    timers
+        .get_mut(&key)?
+        .held
+        .as_mut()
+        .filter(|held| held.request == request)
 }
 
 /// The trigger whose output is asked for with `request`, wherever it is now.
@@ -269,22 +349,21 @@ struct StartedRun {
     /// How many runs before it the same output started.
     repeats: u32,
     /// When it was first seen to be over.
-    ended: Option<Instant>,
+    ended: Option<TriggerTime>,
 }
 
 impl StartedRun {
     /// Whether its output may start another run, though it hasn't changed.
-    fn may_repeat(&self, now: Instant) -> bool {
+    fn may_repeat(&self, now: TriggerTime) -> bool {
         let wait = UNCHANGED_WAIT
             .saturating_mul(2_u32.saturating_pow(self.repeats))
             .min(UNCHANGED_WAIT_MOST);
-        self.ended
-            .is_some_and(|ended| now.saturating_duration_since(ended) >= wait)
+        self.ended.is_some_and(|ended| now.since(ended) >= wait)
     }
 }
 
 impl CommandTrigger {
-    fn new(due: Instant) -> Self {
+    fn new(due: TriggerTime) -> Self {
         Self {
             due,
             checks: None,
@@ -294,11 +373,38 @@ impl CommandTrigger {
             quiet_since: None,
             note: None,
             held: None,
+            discarded: None,
         }
     }
 
+    /// An earlier revision or a late file read mustn't restore output
+    /// the person has since discarded.
+    fn gave_up(&self, held: &Held) -> bool {
+        self.discarded
+            .as_ref()
+            .is_some_and(|discarded| discarded.matches(&held.from, &held.output))
+    }
+
+    /// A discard read late still applies unless something else has taken
+    /// its place. A run that has already claimed the item gets to keep it.
+    fn carry_discard(&mut self, discarded: Discarded) {
+        if self.discarded.is_some() {
+            return;
+        }
+        if let Some(held) = &self.held {
+            if held.run.is_some() || !discarded.matches(&held.from, &held.output) {
+                return;
+            }
+            self.held = None;
+            self.note = None;
+        } else if self.started.is_some() {
+            return;
+        }
+        self.discarded = Some(discarded);
+    }
+
     /// Takes up which run its bot has under way, if any.
-    fn seen_with(&mut self, active: Option<Uuid>, now: Instant) {
+    fn seen_with(&mut self, active: Option<Uuid>, now: TriggerTime) {
         if let Some(started) = &mut self.started {
             if active == Some(started.run) {
                 // Its bot was read before it began.
@@ -312,16 +418,16 @@ impl CommandTrigger {
                 // The command isn't even run while it rests, so that one that
                 // takes what it prints from somewhere loses nothing.
                 if self.in_a_row >= RUNS_IN_A_ROW {
-                    self.due = self.due.max(now + REST);
+                    self.due = self.due.later(now.after(REST));
                     self.note = Some(RESTS.into());
                 }
             }
         }
         while self.in_a_row > 0
             && let Some(since) = &mut self.quiet_since
-            && now.saturating_duration_since(*since) >= REST
+            && now.since(*since) >= REST
         {
-            *since += REST;
+            *since = since.after(REST);
             self.in_a_row -= 1;
         }
     }
@@ -339,9 +445,10 @@ impl CommandTrigger {
     /// leaves the output as new as it was.
     fn checked(
         &mut self,
+        from: &TriggerCommand,
         found: &Result<TriggerOutput, TriggerFailure>,
         skipped: bool,
-        now: Instant,
+        now: TriggerTime,
     ) -> bool {
         let lost = self.note.take().filter(|note| note == MAY_BE_LOST);
         if skipped {
@@ -351,6 +458,14 @@ impl CommandTrigger {
         }
         match found {
             Ok(output) => {
+                if self
+                    .discarded
+                    .as_ref()
+                    .is_some_and(|discarded| discarded.matches(from, output))
+                {
+                    return false;
+                }
+                self.discarded = None;
                 let waits = self.started.as_ref().is_some_and(|started| {
                     started.digest == output.digest && !started.may_repeat(now)
                 });
@@ -376,7 +491,7 @@ impl CommandTrigger {
     }
 
     /// Settles what it holds by what became of the run asked for with it.
-    fn settle(&mut self, asked: Asked, now: Instant) {
+    fn settle(&mut self, asked: Asked, now: TriggerTime) {
         let Some(held) = &mut self.held else {
             return;
         };
@@ -639,6 +754,9 @@ fn tell_windows(host: &SharedHost) {
 /// precheck worker, whose retries no other event announces.
 const OWNED_WORK_RECHECK: Duration = Duration::from_secs(60);
 
+/// How often to check for a sleep or a clock change while waiting on a timer.
+const RECHECK_CLOCK: Duration = Duration::from_secs(60);
+
 fn warn_slot_retry(firing: Uuid, error: &str) {
     let diagnostic: String = error
         .chars()
@@ -683,7 +801,8 @@ impl Broker {
             warn_history_maintenance(&error);
         }
         let trigger_file = root.with_file_name(trigger_file::NAME);
-        let (trigger_file, command_triggers) = TriggerFile::open(trigger_file, Instant::now(), now);
+        let (trigger_file, command_triggers) =
+            TriggerFile::open(trigger_file, TriggerTime::now(), service::now()?);
         let handle = Handle(Arc::new(Inner {
             host: Arc::downgrade(host),
             registry,
@@ -962,7 +1081,7 @@ impl Handle {
             automation.next,
             confirmed,
             shown_command,
-            own_trigger.is_none(),
+            own_trigger.map(|by| (by, request)),
             trigger_input.as_deref(),
             trigger_source.as_deref(),
             require_enabled,
@@ -1270,7 +1389,7 @@ impl Handle {
             next,
             confirmed,
             shown_command,
-            true,
+            None,
             input,
             trigger_source,
             false,
@@ -1288,7 +1407,7 @@ impl Handle {
         next: Option<crate::automations::Occurrence>,
         confirmed: bool,
         shown_command: Option<u64>,
-        check_shown_command: bool,
+        command_request: Option<(TriggerId, Uuid)>,
         input: Option<&str>,
         trigger_source: Option<&str>,
         require_enabled: bool,
@@ -1296,10 +1415,21 @@ impl Handle {
         now: u64,
     ) -> Result<(Claimed, Option<PendingLaunch<'_>>), String> {
         self.claim_off_schedule(|registry| {
-            if check_shown_command {
+            // Discard takes the registry first too. A worker may have
+            // copied the output long before it reached this claim.
+            if let Some((by, request)) = command_request {
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if still_held(&mut timers, (id, revision, by), request).is_none() {
+                    return Err("The trigger no longer holds that output.".into());
+                }
+            } else {
                 registry.require_shown_command(id, shown_command)?;
             }
-            registry.claim_automation_triggered(
+            let claim = registry.claim_automation_triggered(
                 id,
                 revision,
                 None,
@@ -1311,7 +1441,20 @@ impl Handle {
                 require_enabled,
                 route,
                 now,
-            )
+            )?;
+            // Publish the claim before releasing the registry, without
+            // holding the timers over the database write.
+            if let Some((by, request)) = command_request {
+                let mut timers = self
+                    .0
+                    .command_triggers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some(held) = still_held(&mut timers, (id, revision, by), request) {
+                    held.run = Some(claim.firing.id);
+                }
+            }
+            Ok(claim)
         })
     }
 
@@ -1324,7 +1467,7 @@ impl Handle {
     fn poll_command_triggers(&self, host: &SharedHost) -> Option<Duration> {
         struct DueTrigger {
             key: CommandTriggerKey,
-            due: Instant,
+            overdue: Duration,
             interval: Duration,
             /// Whether its last output still waits for a run.
             holds: bool,
@@ -1351,7 +1494,7 @@ impl Handle {
         self.read_triggers_again();
         let mut told = self.settle_held();
         self.carry_triggers();
-        let now = Instant::now();
+        let now = TriggerTime::now();
         let mut live_keys = BTreeSet::new();
         let mut due_candidates = Vec::new();
         let mut next_delay: Option<Duration> = None;
@@ -1397,23 +1540,18 @@ impl Handle {
                     told |= timer.note != noted;
                     let holds = timer.held.is_some();
                     let due = timer.held.as_ref().map_or(timer.due, |held| held.retry);
-                    if bot.active_firing.is_some() {
-                        // Keep the timer entry alive while a firing is in progress
-                        // so completing a run does not cause an immediate re-poll.
-                        if due > now {
-                            let rem = due.saturating_duration_since(now);
-                            next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
-                        }
+                    let wait = due.since(now);
+                    if !wait.is_zero() {
+                        next_delay = Some(next_delay.map_or(wait, |d| d.min(wait)));
                         continue;
                     }
-                    if due > now {
-                        let rem = due.saturating_duration_since(now);
-                        next_delay = Some(next_delay.map_or(rem, |d| d.min(rem)));
+                    // An active run's end will wake the scheduler.
+                    if bot.active_firing.is_some() {
                         continue;
                     }
                     due_candidates.push(DueTrigger {
                         key,
-                        due,
+                        overdue: now.since(due),
                         interval,
                         holds,
                         timeout: Duration::from_secs(u64::from(*timeout_seconds)),
@@ -1443,12 +1581,13 @@ impl Handle {
 
         // Sort oldest due triggers first so more than MAX_CONCURRENT_PRECHECKS
         // triggers do not starve later bots.
-        due_candidates.sort_by_key(|candidate| (candidate.due, candidate.key));
+        due_candidates
+            .sort_by_key(|candidate| (std::cmp::Reverse(candidate.overdue), candidate.key));
 
         for candidate in due_candidates {
             let DueTrigger {
                 key,
-                due: _,
+                overdue: _,
                 interval,
                 holds,
                 timeout,
@@ -1484,7 +1623,7 @@ impl Handle {
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
                 if let Some(trigger) = timers.get_mut(&key) {
-                    trigger.due = now + interval;
+                    trigger.due = now.after(interval);
                     trigger.checking = true;
                 }
             }
@@ -1538,7 +1677,9 @@ impl Handle {
                 }
             }
         }
-        next_delay
+        // The condition variable counts only awake time. Recheck a long
+        // wait within a minute of waking, as for a calendar schedule.
+        next_delay.map(|delay| delay.min(RECHECK_CLOCK))
     }
 
     fn is_stopping(&self) -> bool {
@@ -1623,7 +1764,7 @@ impl Handle {
                 };
                 settled |= !matches!(asked, Asked::UnderWay(_));
                 let noted = trigger.note.clone();
-                trigger.settle(asked, Instant::now());
+                trigger.settle(asked, TriggerTime::now());
                 told |= trigger.note != noted;
             }
         }
@@ -1647,8 +1788,17 @@ impl Handle {
             .unwrap_or_else(|p| p.into_inner())
             .iter()
             .map(|(key, trigger)| {
-                let from = trigger.held.as_ref().map(|held| held.from.clone());
-                (*key, trigger.checks.clone(), from)
+                let from = trigger
+                    .held
+                    .as_ref()
+                    .map(|held| held.from.clone())
+                    .or_else(|| {
+                        trigger
+                            .discarded
+                            .as_ref()
+                            .map(|discarded| discarded.from.clone())
+                    });
+                (*key, trigger.checks.clone(), from, trigger.held.is_some())
             })
             .collect();
         if known.is_empty() {
@@ -1663,7 +1813,7 @@ impl Handle {
             let registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
             known
                 .into_iter()
-                .filter_map(|(key, checks, from)| {
+                .filter_map(|(key, checks, from, holds)| {
                     let (id, revision, trigger) = key;
                     let bot = match registry.automation(id) {
                         Ok(bot) => bot,
@@ -1673,7 +1823,7 @@ impl Handle {
                         // One that can't be read may still be there.
                         Err(_) => return None,
                     };
-                    if bot.execution_revision == revision && from.is_none() {
+                    if bot.execution_revision == revision && !holds {
                         return None;
                     }
                     let now = &bot.definition;
@@ -1694,7 +1844,13 @@ impl Handle {
                             // what brought this.
                             let same = now.trigger(trigger).is_some_and(is_it);
                             same.then_some(trigger)
-                                .or_else(|| Some(now.triggers().find(|(_, when)| is_it(when))?.0))
+                                .or_else(|| {
+                                    // A discard belongs only to this trigger.
+                                    if !holds {
+                                        return None;
+                                    }
+                                    Some(now.triggers().find(|(_, when)| is_it(when))?.0)
+                                })
                                 .filter(|_| *directory == from.directory)
                         }
                     };
@@ -1713,7 +1869,7 @@ impl Handle {
                 .command_triggers
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let now = Instant::now();
+            let now = TriggerTime::now();
             for (key, place) in moved {
                 let Some(place) = place else {
                     changed |= timers.remove(&key).is_some();
@@ -1723,6 +1879,9 @@ impl Handle {
                 if timers
                     .get(&place.key)
                     .is_some_and(|there| there.held.is_some() || there.checking)
+                    && timers
+                        .get(&key)
+                        .is_none_or(|trigger| trigger.discarded.is_none() || trigger.held.is_some())
                 {
                     continue;
                 }
@@ -1730,6 +1889,12 @@ impl Handle {
                     continue;
                 };
                 changed = true;
+                // We may have chosen another trigger for what it held, then
+                // seen the discard before applying that move. A discard
+                // never belongs to a different trigger of the same command.
+                if key.2 != place.key.2 {
+                    trigger.discarded = None;
+                }
                 // Its bot may be another now, so it is asked at once.
                 if let Some(held) = &mut trigger.held {
                     held.retry = now;
@@ -1740,15 +1905,22 @@ impl Handle {
                         trigger.due = now;
                     }
                     timers.insert(place.key, trigger);
-                } else if trigger.held.is_some() {
+                } else if trigger.held.is_some() || trigger.discarded.is_some() {
                     let there = timers
                         .entry(place.key)
                         .or_insert_with(|| CommandTrigger::new(now));
-                    there.held = trigger.held;
+                    if let Some(discarded) = trigger.discarded {
+                        there.carry_discard(discarded);
+                    }
+                    let Some(held) = trigger.held else { continue };
+                    if there.gave_up(&held) {
+                        continue;
+                    }
+                    there.held = Some(held);
                     there.note = trigger.note;
                     if place.unchanged {
                         // What found this was its latest check.
-                        there.due = there.due.max(trigger.due);
+                        there.due = there.due.later(trigger.due);
                     }
                 }
             }
@@ -1777,7 +1949,7 @@ impl Handle {
                 .unwrap_or_else(|p| p.into_inner())
                 .get_mut(&key)
             {
-                trigger.due = Instant::now();
+                trigger.due = TriggerTime::now();
                 trigger.checking = false;
             }
             self.save_triggers();
@@ -1794,8 +1966,8 @@ impl Handle {
                 .started_by(output)
         });
         let skipped = before.is_some_and(|run| self.was_skipped(run));
-        let now = Instant::now();
-        let (told, holds) = {
+        let now = TriggerTime::now();
+        let (told, save) = {
             let mut timers = self
                 .0
                 .command_triggers
@@ -1812,9 +1984,10 @@ impl Handle {
                 return;
             };
             trigger.checking = false;
-            trigger.due = trigger.due.max(now + interval);
+            trigger.due = trigger.due.later(now.after(interval));
             let noted = trigger.note.clone();
-            if trigger.checked(&found, skipped, now)
+            let discarded = trigger.discarded.is_some();
+            if trigger.checked(&from, &found, skipped, now)
                 && let Ok(output) = found
             {
                 let preview: String = from
@@ -1829,9 +2002,12 @@ impl Handle {
                 let source = format_command_trigger_source(&preview);
                 trigger.held = Some(Held::new(output, from, source, now));
             }
-            (trigger.note != noted, trigger.held.is_some())
+            (
+                trigger.note != noted,
+                trigger.held.is_some() || discarded != trigger.discarded.is_some(),
+            )
         };
-        if told || holds || interval >= REMEMBERED_INTERVAL {
+        if told || save || interval >= REMEMBERED_INTERVAL {
             self.save_triggers();
         }
         if told {
@@ -1892,7 +2068,7 @@ impl Handle {
                 return;
             };
             let noted = trigger.note.clone();
-            let now = Instant::now();
+            let now = TriggerTime::now();
             if let Some(settled) = settled {
                 trigger.settle(settled, now);
             } else {
@@ -1945,10 +2121,10 @@ impl Handle {
             // During an update the daemon of the other version writes it too.
             let lock = crate::secure_file::open_private_append_file(&path.with_extension("lock"))?;
             let _lock = crate::instance::owned_file_lock(lock, libc::LOCK_EX)?;
-            let now = service::now().map_err(std::io::Error::other)?;
             // What it has is taken up before it is written over.
             if let Some(give_up) = file.unread {
-                let read = match trigger_file::read_or_set_aside(path, Instant::now(), now) {
+                let now = service::now().map_err(std::io::Error::other)?;
+                let read = match trigger_file::read_or_set_aside(path, TriggerTime::now(), now) {
                     Ok(read) => read,
                     // Said once, when it was opened.
                     Err(_) if Instant::now() < give_up => return Ok(()),
@@ -1975,7 +2151,9 @@ impl Handle {
                     .command_triggers
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
-                trigger_file::encode(&timers, Instant::now(), now)?
+                // Sample both clocks together after any wait for the file.
+                let now = service::now().map_err(std::io::Error::other)?;
+                trigger_file::encode(&timers, TriggerTime::now(), now)?
             };
             crate::secure_file::replace_private_file(path, &bytes).map(drop)
         };
@@ -2031,7 +2209,7 @@ impl Handle {
                         Some(_) if !enabled => WAITS_FOR_BOT.into(),
                         _ => trigger.note.clone()?,
                     },
-                    holds: holds.map(|held| held.output.digest.to_hex().to_string()),
+                    holds: holds.map(|held| held.found.to_string()),
                 })
             })
             .collect()
@@ -2040,28 +2218,42 @@ impl Handle {
     /// Gives up the output `found`, as [`crate::automations::TriggerNote`]
     /// names it, that `bot` holds. One that a run has is left to that run.
     pub(super) fn discard_found(&self, host: &SharedHost, bot: Uuid, found: &str) {
-        let mut discarded = false;
-        for ((id, ..), trigger) in self
-            .0
-            .command_triggers
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .iter_mut()
         {
-            if *id == bot
-                && trigger.held.as_ref().is_some_and(|held| {
-                    held.run.is_none() && held.output.digest.to_hex().as_str() == found
-                })
-            {
-                trigger.held = None;
-                trigger.note = None;
-                discarded = true;
+            // Serialize with claim_manual_with, including the moment it
+            // records which run has this. Neither lock is held over saving.
+            let _registry = self.0.registry.lock().unwrap_or_else(|p| p.into_inner());
+            let mut timers = self
+                .0
+                .command_triggers
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let item = Uuid::parse_str(found).ok();
+            let legacy = blake3::Hash::from_hex(found).ok();
+            let mut matches = timers.iter_mut().filter_map(|((id, ..), trigger)| {
+                if *id != bot {
+                    return None;
+                }
+                let held = trigger.held.as_ref()?;
+                // A window opened on an earlier daemon has only a digest.
+                // It can name an item only if the match is unambiguous.
+                let named = item == Some(held.found) || legacy == Some(held.output.digest);
+                (held.run.is_none() && named).then_some(trigger)
+            });
+            let Some(trigger) = matches.next() else {
+                return;
+            };
+            if matches.next().is_some() {
+                return;
             }
+            let held = trigger.held.take().expect("matched held output");
+            trigger.discarded = Some(Discarded {
+                from: held.from,
+                digest: held.output.digest,
+            });
+            trigger.note = None;
         }
-        if discarded {
-            self.save_triggers();
-            tell_windows(host);
-        }
+        self.save_triggers();
+        tell_windows(host);
     }
 
     /// Makes a claim on a thread other than the scheduler's, whose tick can
@@ -2639,9 +2831,8 @@ impl Handle {
         // A real calendar schedule is rechecked at least once a minute, so a
         // wall-clock change or a suspend is noticed. With nothing scheduled
         // there is no clock wake at all.
-        let automation_delay = automation_deadline.map(|due| {
-            Duration::from_millis(due.saturating_sub(now).max(50)).min(Duration::from_secs(60))
-        });
+        let automation_delay = automation_deadline
+            .map(|due| Duration::from_millis(due.saturating_sub(now).max(50)).min(RECHECK_CLOCK));
         let history_delay = match history_deadline {
             Ok(None) => None,
             Ok(Some(deadline)) if deadline > now => {

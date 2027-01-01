@@ -75,9 +75,6 @@ pub enum Action {
     /// `blocked_recovery::Reopen::reopens`).
     ReopenStopped(CardId),
     FlowAvailable,
-    /// Formulas have been rasterized, which drawing the visible
-    /// conversations again shows; see [`math`].
-    MathRendered,
     /// A large patch has been read for its edit card, which drawing the
     /// visible conversations again shows; see [`edit_card::Slot`].
     EditPreviewsRead,
@@ -357,8 +354,9 @@ pub enum Action {
     /// Opens or closes a finished exchange's fold, the work between its
     /// prompt and its answer, by the fold's key.
     ToggleFold(Target, String),
-    /// Folds or unfolds the pinned Plan card above the transcript.
-    TogglePlan(Target),
+    /// Lists the Plan section's finished steps, or folds them back behind
+    /// their count.
+    PlanFinished(Target, bool),
     /// Opens a child agent's transcript, or returns to the main conversation.
     SelectSubagent(Target, Option<String>),
     /// The pointer came over the inspector's Agents rows, or left them, so
@@ -621,6 +619,9 @@ pub enum Action {
     /// Down or, when true, Up in the `+` menu's search: marks another row for
     /// Enter to take.
     ComposerActionsStep(Target, bool),
+    /// The pointer came over a row of the `+` menu while its search has the
+    /// keyboard: marks that row for Enter to take.
+    ComposerActionsPoint(Target, widget::Id),
     /// Enter in the `+` menu's search: the row it marks.
     ComposerActionsSubmit(Target),
     /// The `+` menu's search took the keyboard or lost it.
@@ -858,6 +859,8 @@ pub enum Action {
     FocusRequest(Target),
     /// Refuses the request on this card, as its own refusing answer does.
     RefuseRequest(Target, u64),
+    /// Shows the other answers of a request's card, or puts them away.
+    RequestChoices(Target, Option<super::request_card::OpenChoices>),
     /// What on this card's answers has the keyboard, if anything.
     RequestKeyboard(Target, u64, Option<super::request_keys::CardFocus>),
     /// Scrolls the answer with the keyboard into view.
@@ -966,7 +969,9 @@ pub enum Action {
     /// A collapsed page can fit at both edges; geometry cannot choose its next page.
     Scrolled(Target, Option<String>, view::Scroll, Option<view::Page>),
     HistoryViewportChanged(Target),
-    RetryEarlierHistory(Target),
+    /// The page for space on screen has had its time to arrive.
+    HistorySpaceDue(Target, revised::Stamp),
+    RetryHistory(Target),
     /// Opens or closes the model search.
     ModelPicker(Target, bool),
     PermissionPicker(Target, bool),
@@ -1041,6 +1046,7 @@ impl Action {
             | Self::Files(target, ..)
             | Self::Scrolled(target, ..)
             | Self::HistoryViewportChanged(target)
+            | Self::HistorySpaceDue(target, _)
             | Self::CompletionMove(target, ..)
             | Self::DropHover(target, ..)
             | Self::ClearCopied(target, ..)
@@ -1055,7 +1061,6 @@ impl Action {
             // panes waiting on it say; releasing them is its own action.
             Self::PreparationAvailable
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FindAvailable
             | Self::RefreshDraftPermissions
@@ -1096,7 +1101,6 @@ impl Action {
             Self::SendAgain(..) => "SendAgain",
             Self::ReopenStopped(..) => "ReopenStopped",
             Self::FlowAvailable => "FlowAvailable",
-            Self::MathRendered => "MathRendered",
             Self::EditPreviewsRead => "EditPreviewsRead",
             Self::FlowRequest(..) => "FlowRequest",
             Self::FlowReady(..) => "FlowReady",
@@ -1218,7 +1222,7 @@ impl Action {
             Self::ToggleTurn(..) => "ToggleTurn",
             Self::OpenTurn(..) => "OpenTurn",
             Self::ToggleFold(..) => "ToggleFold",
-            Self::TogglePlan(..) => "TogglePlan",
+            Self::PlanFinished(..) => "PlanFinished",
             Self::SelectSubagent(..) => "SelectSubagent",
             Self::AgentsHover(..) => "AgentsHover",
             Self::AgentsFinished(..) => "AgentsFinished",
@@ -1327,6 +1331,7 @@ impl Action {
             Self::ComposerActions(..) => "ComposerActions",
             Self::ComposerActionsQuery(..) => "ComposerActionsQuery",
             Self::ComposerActionsStep(..) => "ComposerActionsStep",
+            Self::ComposerActionsPoint(..) => "ComposerActionsPoint",
             Self::ComposerActionsSubmit(..) => "ComposerActionsSubmit",
             Self::ComposerSearchFocus(..) => "ComposerSearchFocus",
             Self::ComposerName(..) => "ComposerName",
@@ -1427,6 +1432,7 @@ impl Action {
             Self::CloseDenialNote(..) => "CloseDenialNote",
             Self::FocusRequest(..) => "FocusRequest",
             Self::RefuseRequest(..) => "RefuseRequest",
+            Self::RequestChoices(..) => "RequestChoices",
             Self::RequestKeyboard(..) => "RequestKeyboard",
             Self::RevealRequestAnswer(..) => "RevealRequestAnswer",
             Self::LinkCardClosed(..) => "LinkCardClosed",
@@ -1458,7 +1464,8 @@ impl Action {
             Self::DismissParkedStop(..) => "DismissParkedStop",
             Self::Scrolled(..) => "Scrolled",
             Self::HistoryViewportChanged(..) => "HistoryViewportChanged",
-            Self::RetryEarlierHistory(..) => "RetryEarlierHistory",
+            Self::HistorySpaceDue(..) => "HistorySpaceDue",
+            Self::RetryHistory(..) => "RetryHistory",
             Self::ModelPicker(..) => "ModelPicker",
             Self::PermissionPicker(..) => "PermissionPicker",
             Self::ResolvePermissions(..) => "ResolvePermissions",
@@ -1549,7 +1556,7 @@ impl Action {
             | Self::ToggleTurn(..)
             | Self::OpenTurn(..)
             | Self::ToggleFold(..)
-            | Self::TogglePlan(..)
+            | Self::PlanFinished(..)
             | Self::SelectSubagent(..)
             | Self::AgentsFinished(..)
             | Self::AgentsMore(..)
@@ -1616,6 +1623,7 @@ impl Action {
             | Self::ComposerActions(..)
             | Self::ComposerActionsQuery(..)
             | Self::ComposerActionsStep(..)
+            | Self::ComposerActionsPoint(..)
             | Self::ComposerActionsSubmit(..)
             | Self::ComposerName(..)
             | Self::BranchPicker(..)
@@ -1678,6 +1686,7 @@ impl Action {
             | Self::CloseDenialNote(..)
             | Self::FocusRequest(..)
             | Self::RefuseRequest(..)
+            | Self::RequestChoices(..)
             | Self::RevealRequestAnswer(..)
             | Self::LinkCardClosed(..)
             | Self::RequestKeyIgnored
@@ -1701,7 +1710,7 @@ impl Action {
             | Self::DismissCloseFailure(..)
             | Self::KeepRunningParkedStop(..)
             | Self::DismissParkedStop(..)
-            | Self::RetryEarlierHistory(..)
+            | Self::RetryHistory(..)
             | Self::ModelPicker(..)
             | Self::PermissionPicker(..)
             | Self::ResolvePermissions(..)
@@ -1716,7 +1725,6 @@ impl Action {
             | Self::ReattachDue(..)
             | Self::UpdateRecoveryReady
             | Self::FlowAvailable
-            | Self::MathRendered
             | Self::EditPreviewsRead
             | Self::FlowRequest(..)
             | Self::FlowReady(..)
@@ -1878,6 +1886,7 @@ impl Action {
             | Self::CloseHoldersEnded(..)
             | Self::RetryParkedStop(..)
             | Self::HistoryViewportChanged(..)
+            | Self::HistorySpaceDue(..)
             // The person pressed the edit earlier; this is its wait ending.
             | Self::OpenHeldEdit
             // Closing what is open is never refused.
@@ -1914,6 +1923,16 @@ impl Action {
         }
     }
 
+    /// The draft this sends, and how.
+    pub(super) fn submission(&self) -> Option<(Target, PromptMode)> {
+        match self {
+            Self::Submit(target, mode)
+            | Self::SubmitControl(target, mode)
+            | Self::SubmitDraftWithPermission(target, mode, ..) => Some((*target, *mode)),
+            _ => None,
+        }
+    }
+
     /// Whether this only reads the conversation or answers what it asks, of
     /// the actions [`Self::mutation_target`] names. The chat of an
     /// automation's run stays the automation's through them.
@@ -1933,7 +1952,7 @@ impl Action {
                     | Self::CloseDenialNote(..)
                     | Self::AskForChangesWithDraft(..)
                     | Self::Scrolled(..)
-                    | Self::RetryEarlierHistory(..)
+                    | Self::RetryHistory(..)
                     | Self::ToggleQueue(..)
                     | Self::ModelPicker(..)
                     | Self::ModelQuery(..)
@@ -1977,7 +1996,7 @@ impl Action {
             | Self::DiscardClosedDraft(target, _)
             | Self::AppendProviderDraft(target)
             | Self::Command(target, _)
-            | Self::RetryEarlierHistory(target)
+            | Self::RetryHistory(target)
             | Self::Interrupt(target)
             | Self::ChangeLimitWait(target, _)
             | Self::ContinueOn(target, _)
@@ -2031,7 +2050,7 @@ impl Action {
     /// its saved page does.
     pub(super) fn reads_page(&self) -> bool {
         match self {
-            Self::Scrolled(..) | Self::RetryEarlierHistory(_) => true,
+            Self::Scrolled(..) | Self::RetryHistory(_) => true,
             Self::Command(_, command) => saved_view::reads_history(command),
             _ => false,
         }

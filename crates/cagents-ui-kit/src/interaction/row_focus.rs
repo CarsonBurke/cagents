@@ -231,6 +231,18 @@ impl Place {
     }
 }
 
+/// Query handed to [`Operation::custom`] by a virtualized list so focus and
+/// keyboard-navigation operations can locate unmounted rows without walking
+/// every unmounted row on routine redraws.
+#[derive(Default)]
+pub(crate) struct RowLookup {
+    /// Specific [`RowMark`]s an operation is searching for or focusing.
+    pub(crate) wanted: Vec<RowMark>,
+    /// True when a `keyboard_list` step (`ListFocus` / `MoveListFocus`) needs
+    /// every row in display order.
+    pub(crate) list_step: bool,
+}
+
 /// Reads the marked controls, and with `target` moves the keyboard to it.
 #[derive(Default)]
 struct Walk {
@@ -278,6 +290,12 @@ impl Operation for Walk {
     }
 
     fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            if let Some(Target::Row(mark)) = self.target {
+                lookup.wanted.push(mark);
+            }
+            return;
+        }
         if let Some(mark) = state.downcast_ref::<RowMark>() {
             self.rows.push(*mark);
             let place = self.view.map(|view| Place {
@@ -426,6 +444,12 @@ impl<T: 'static> Operation<T> for FindRow {
     }
 
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            if self.within.inside {
+                lookup.wanted.extend_from_slice(&self.wanted[..self.found]);
+            }
+            return;
+        }
         if self.within.inside
             && let Some(mark) = state.downcast_ref::<RowMark>()
             && let Some(at) = self.wanted[..self.found]
@@ -479,6 +503,12 @@ impl<T: 'static> Operation<T> for FocusRow {
     }
 
     fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        if let Some(lookup) = state.downcast_mut::<RowLookup>() {
+            if !self.found && self.within.inside {
+                lookup.wanted.push(self.target);
+            }
+            return;
+        }
         if let Some(mark) = state.downcast_ref::<RowMark>() {
             self.next = !self.found && self.within.inside && *mark == self.target;
             self.found |= self.next;

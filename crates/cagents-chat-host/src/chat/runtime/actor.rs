@@ -73,7 +73,7 @@ impl Actor {
             .store
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .reader();
+            .reader()?;
         let mut checked = Vec::new();
         let mut items = match reader.receipt_candidates(&self.receipt_retries.pending, &mut checked)
         {
@@ -3081,8 +3081,12 @@ impl Actor {
                 continue;
             }
             if let Event::ActiveModel(model) = event {
-                self.prompt_cache
-                    .model(model.as_ref().map(|model| model.id.as_str()));
+                if self
+                    .prompt_cache
+                    .model(model.as_ref().map(|model| model.id.as_str()))
+                {
+                    self.resident_dirty = true;
+                }
                 let changed = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     if state.active_model != model {

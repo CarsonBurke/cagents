@@ -121,12 +121,12 @@ if found:
 ' "$1"
 }
 
-# Where the composer's placeholder reads that sending steers. Only the screen
+# Where the composer says it sends while the agent works. Only the screen
 # shows it, and reading that can miss the first letters.
 steering_composer() {
     local at
     for _ in 1 2 3 4 5; do
-        at=$(find_text 'er this turn')
+        at=$(find_text 'while it works')
         [ -z "$at" ] || { printf '%s\n' "$at"; return 0; }
         sleep 1
     done

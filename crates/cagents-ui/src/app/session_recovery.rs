@@ -134,7 +134,7 @@ impl Cagents {
         };
         Some(crate::ui_controls::owned(
             intent.clone(),
-            crate::ui_controls::button::secondary("Move terminal to this pane…")
+            crate::ui_controls::button::secondary("Move terminal to this pane")
                 .id(widget::Id::new("session-recovery.open"))
                 .name("Move the terminal here from its closed pane")
                 .on_press_maybe(
@@ -863,6 +863,7 @@ mod tests {
             app.save_health.as_ref().unwrap(),
             |card| app.card_state(card).map(|card| card.title.as_str()),
             app.session_recovery_action(),
+            false,
         )
         .pop()
         .unwrap();

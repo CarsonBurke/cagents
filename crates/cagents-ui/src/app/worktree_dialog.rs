@@ -1753,11 +1753,7 @@ fn outcome_row<'a>(
         .size(design::text_caption())
         .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
         .width(Length::Fill)
-        .class(cosmic::theme::Text::Custom(if offer.is_some() {
-            design::warning_text
-        } else {
-            design::muted_text
-        }));
+        .class(cosmic::theme::Text::Custom(design::muted_text));
     widget::row::with_capacity(2)
         .push(text)
         .push_maybe(offer.map(|(label, base)| {
@@ -2043,7 +2039,6 @@ fn worktree_setup_section<'a>(
                 })
                 .size(design::text_caption())
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into()
             } else if plan.requires_trust() {
                 widget::text::caption("Trusted — runs in a setup terminal after creation.")

@@ -14,6 +14,7 @@ impl Claude {
     pub(super) fn task_ended(&mut self, task: &str, status: ToolStatus) {
         if status != ToolStatus::Waiting {
             self.started_tasks.retain(|known| known != task);
+            self.moved_commands.retain(|known| known != task);
         }
     }
 
@@ -25,7 +26,7 @@ impl Claude {
             .started_tasks
             .iter()
             .chain(&self.tasks)
-            .filter(|task| !self.foreground_tasks.contains(task))
+            .filter(|task| !self.in_foreground(task))
             .collect::<HashSet<_>>();
         self.launches.len() + tasks.len()
     }
@@ -58,7 +59,7 @@ impl Claude {
             compact_limit: self.usage.compact_limit,
             ..Usage::default()
         };
-        self.context_usage_stale = true;
+        self.mark_context_usage_stale();
 
         // Reconcile process-scoped background work before clearing conversation
         // state: dead, superseded, and foreground entries leave with the cleared
@@ -92,7 +93,11 @@ impl Claude {
             .retain(|id| self.background_agents.contains(id));
         self.stranded_agents
             .retain(|id, _| self.background_agents.contains(id));
-        let foreground: HashSet<String> = self.foreground_tasks.iter().cloned().collect();
+        let foreground: HashSet<String> = self
+            .foreground_tasks
+            .iter()
+            .map(|command| command.task.clone())
+            .collect();
         let dead_task = |task: &String| -> bool {
             if foreground.contains(task) {
                 return true;
@@ -255,6 +260,7 @@ impl Claude {
                 async_input,
                 side_questions,
                 spares_background,
+                moves_commands,
                 send_now_advertised,
                 saved_root,
                 saved_source,
@@ -417,6 +423,7 @@ impl Claude {
                 agent_order,
                 report_tasks,
                 foreground_tasks,
+                moved_commands,
                 task_outcomes,
                 history_outcomes,
                 evicted_launches,
@@ -446,6 +453,8 @@ impl Claude {
                 capabilities_dirty,
                 autonomous_turn,
                 turn_error_items,
+                context_usage_retry_at,
+                context_usage_retries,
             ],
         );
         self.login.forget_refusal();
@@ -890,6 +899,38 @@ impl Claude {
                         step.writes.extend(retry.writes);
                         return Ok(step);
                     }
+                    if string(&request, "subtype") == "get_context_usage"
+                        && request["_cagents_automatic"] == true
+                        && request.get("detail").is_some()
+                    {
+                        // Older CLIs may reject the optional `detail` field.
+                        // Retry once without it while the reading is current.
+                        if self.usage.context_budget() > 0 {
+                            self.clear_context_usage_retry();
+                        } else if !self.context_usage_stale {
+                            if self.activity.is_busy() {
+                                self.schedule_context_usage_retry();
+                            } else {
+                                tracing::debug!(
+                                    error = %string(response, "error"),
+                                    "Claude rejected automatic get_context_usage with detail; retrying without detail"
+                                );
+                                let mut request = request.clone();
+                                request.as_object_mut().unwrap().remove("detail");
+                                match self.control(request) {
+                                    Ok(retry) => step.writes.extend(retry.writes),
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            %error,
+                                            "could not queue fallback automatic get_context_usage"
+                                        );
+                                        self.schedule_context_usage_retry();
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(step);
+                    }
                     // A context figure asked for unprompted is display data a
                     // CLI may not offer; its absence leaves the figure the
                     // turns report, which is nothing the reader has to act
@@ -927,6 +968,15 @@ impl Claude {
                             message,
                             fatal: string(&request, "subtype") == "initialize",
                         });
+                    } else if string(&request, "subtype") == "get_context_usage"
+                        && !self.context_usage_stale
+                    {
+                        tracing::debug!(
+                            error = %string(response, "error"),
+                            retry = self.context_usage_retries,
+                            "Claude automatic get_context_usage failed"
+                        );
+                        self.schedule_context_usage_retry();
                     }
                     if string(&request, "subtype") == "set_permission_mode" {
                         self.chosen_mode_answered(true, &mut step)?;
@@ -960,7 +1010,7 @@ impl Claude {
                             // the mode and the models it shows then.
                             step.events.extend(ready);
                             self.status(self.activity.is_busy(), "Claude connected", &mut step);
-                            self.context_usage_stale = true;
+                            self.mark_context_usage_stale();
                             for key in [
                                 "pending_permission_requests",
                                 "pending_user_dialog_requests",
@@ -991,7 +1041,7 @@ impl Claude {
                                 let next = self.control(json!({"subtype":"apply_flag_settings", "settings":{"effortLevel":request["_cagents_reasoning"]}}))?;
                                 step.writes.extend(next.writes);
                             }
-                            self.context_usage_stale = true;
+                            self.mark_context_usage_stale();
                         }
                         "get_settings" => {
                             match super::super::claude_permissions::Snapshot::parse(
@@ -1136,8 +1186,18 @@ impl Claude {
                         "get_context_usage" => {
                             // A model change, reset or compaction after an
                             // automatic request makes its answer stale.
-                            if request["_cagents_automatic"] != true || !self.context_usage_stale {
+                            let automatic = request["_cagents_automatic"] == true;
+                            if !automatic || !self.context_usage_stale {
                                 self.context_report(&response["response"]);
+                                if self.usage.context_budget() > 0 {
+                                    self.clear_context_usage_retry();
+                                } else if automatic {
+                                    tracing::debug!(
+                                        retry = self.context_usage_retries,
+                                        "Claude automatic get_context_usage returned no positive maxTokens"
+                                    );
+                                    self.schedule_context_usage_retry();
+                                }
                                 step.events.push(Event::Usage(self.usage.clone()));
                             }
                         }
@@ -1681,7 +1741,9 @@ impl Claude {
                         }
                         if previous.is_some_and(|previous| previous != window) {
                             self.usage.compact_limit = None;
-                            self.context_usage_stale = true;
+                            self.mark_context_usage_stale();
+                        } else if self.usage.context_budget() > 0 {
+                            self.clear_context_usage_retry();
                         }
                     }
                 }
@@ -1777,11 +1839,11 @@ impl Claude {
                         // Claude Code holds the courier's message from here
                         // on: it runs in this turn, or after it if none is
                         // left. The courier hears as it starts.
-                        message.admitted = true;
+                        message.admit();
                     }
                     if state == "queued" {
                         if let Some(message) = self.submissions.get_mut(id) {
-                            message.admitted = true;
+                            message.admit();
                             if !message.courier
                                 && message.deferred.is_some()
                                 && !self.queued.iter().any(|queued| queued.id == id)

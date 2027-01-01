@@ -27,8 +27,11 @@
 //! What people say is on disk before anything is done or answered on it: a
 //! Stop, a close, that they settled something, or wrote to a chat they had
 //! stopped. Whoever carries it out waits for that with [`Handle::keep`]. What
-//! chats report by themselves is written soon after, and nothing waits for it:
-//! a daemon killed in between asks the helpers that outlived it.
+//! chats report by themselves is written [soon after](GATHER), and nothing
+//! waits for it. If the daemon is killed in between, the next asks the helpers
+//! that outlived it what their chats do and what was said last. They don't say
+//! whether the last turn failed, so that can be missing, or stand for a turn
+//! longer.
 //!
 //! # Lock order
 //!
@@ -699,6 +702,11 @@ struct Inner {
     modes: picked::Modes,
     /// Something changed since the writer last looked.
     pending: bool,
+    /// Some of it is someone's word or is waited for, so the writer doesn't
+    /// wait for more.
+    at_once: bool,
+    /// The daemon leaves for another, and the writer no longer waits for more.
+    leaving: bool,
     /// How many batches of changes the writer took, and how many of them it
     /// wrote or failed to.
     taken: u64,
@@ -734,6 +742,13 @@ const WRITE_AGAIN: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(10)
 };
+
+/// How long the writer waits for more after a change that nobody waits for. A
+/// chat that takes up its work says so in several, one right after the other,
+/// and again once it is done, and a write costs the disk far more than what is
+/// in it. A power cut takes the last half second of a conversation anyway; see
+/// [`transcript_flush`](super::chat::transcript_flush).
+const GATHER: Duration = Duration::from_millis(500);
 
 /// How long someone's word waits to be on disk before it is acted on anyway: a
 /// Stop has to work on a disk that hangs, too.
@@ -842,6 +857,10 @@ impl Handle {
     }
 
     pub(super) fn at(path: &Path) -> Result<(Self, Writer), String> {
+        Self::gathering(path, GATHER)
+    }
+
+    fn gathering(path: &Path, gather: Duration) -> Result<(Self, Writer), String> {
         let (store, entries, halted, stopped, latest, picks) = super::damaged::open_or_repair(
             path,
             |_, _| Ok(()),
@@ -883,7 +902,7 @@ impl Handle {
         let writes = handle.clone();
         let thread = std::thread::Builder::new()
             .name("chat-record".into())
-            .spawn(move || writes.write_loop(store))
+            .spawn(move || writes.write_loop(store, gather))
             .map_err(|error| error.to_string())?;
         Ok((
             handle.clone(),
@@ -918,7 +937,7 @@ impl Handle {
         known
     }
 
-    fn write_loop(&self, mut store: store::Store) {
+    fn write_loop(&self, mut store: store::Store, gather: Duration) {
         // The next start does it if this one can't.
         if let Err(error) = store.forget_old(now()) {
             tracing::warn!(%error, "could not forget what old chats were doing");
@@ -929,7 +948,7 @@ impl Handle {
             let (changes, halts, stopped, latest, picks, closed) = {
                 let idle = |inner: &mut Inner| !inner.pending && !inner.closed;
                 let changed = &self.0.changed;
-                let mut inner = if failing {
+                let inner = if failing {
                     changed
                         .wait_timeout_while(self.lock(), WRITE_AGAIN, idle)
                         .unwrap_or_else(PoisonError::into_inner)
@@ -939,7 +958,13 @@ impl Handle {
                         .wait_while(self.lock(), idle)
                         .unwrap_or_else(PoisonError::into_inner)
                 };
-                inner.pending = false;
+                let mut inner = changed
+                    .wait_timeout_while(inner, gather, |inner| {
+                        inner.pending && !inner.at_once && !inner.leaving && !inner.closed
+                    })
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                (inner.pending, inner.at_once) = (false, false);
                 inner.taken += 1;
                 let record = &mut inner.record;
                 let changes: Vec<_> = std::mem::take(&mut record.unwritten)
@@ -1002,6 +1027,13 @@ impl Handle {
         }
     }
 
+    /// From now on every change is written at once, and so is what was
+    /// gathered: the daemon ends soon, and may have no time to wait for it.
+    pub(super) fn stop_gathering(&self) {
+        self.lock().leaving = true;
+        self.0.changed.notify_one();
+    }
+
     /// Returns once what changed so far is on disk, or couldn't be written. The
     /// writer takes all there is at once, so however many wait, each waits for
     /// two writes at most. The caller doesn't hold the host.
@@ -1013,8 +1045,12 @@ impl Handle {
 
     /// [`Self::keep`], but only until `deadline`. Whether it was in time.
     pub(super) fn written_by(&self, deadline: Instant) -> bool {
-        let inner = self.lock();
+        let mut inner = self.lock();
         let batch = inner.taken + u64::from(inner.pending);
+        if inner.pending {
+            inner.at_once = true;
+            self.0.changed.notify_one();
+        }
         !self
             .0
             .written
@@ -1613,6 +1649,9 @@ pub(super) fn stops(host: &HostLock) -> Stops {
 /// they wrote, and a Stop pressed meanwhile is for that too. The caller holds
 /// neither the host nor the registry.
 pub(super) fn wrote(host: &HostLock, chat: TerminalId, who: Who, before: Stops) {
+    if who == Who::Person {
+        super::chat::transcript_flush::person_wrote(host, chat);
+    }
     if let Some(record) = lift_stop(host, chat, who, before) {
         record.keep();
     }

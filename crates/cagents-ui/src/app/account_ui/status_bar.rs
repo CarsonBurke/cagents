@@ -3,11 +3,14 @@
 //! The bar leads with an accounts icon, then shows one quiet preview (icon,
 //! weekly ring, and figure) for every enabled agent that has an account with
 //! figures, in [`Account::REPORTED`] order: the chat in front's account for
-//! its agent, and the account new chats use for every other agent, unless the
+//! its agent, as its composer names it, and for every other agent the account new chats start on, or
+//! where cagents picks that, the one with the most to spare, unless the
 //! reader chose different rows or "Only when low" for that agent. A low main
-//! week takes its warning color and says when it resets; any other account in
-//! use whose main week is low (and which no chat in view already says is out)
-//! is named after the previews, most urgent first.
+//! week says when it resets; any other account in use whose main week is low
+//! (and which no chat in view already says is out) is named after the
+//! previews, most urgent first. All of it stays in quiet ink: the bar takes
+//! color only where the chat in front can't go on by itself, its account
+//! taking no work and no other one stepping in.
 //!
 //! Each of them opens its own popup ([`PopupScope`]): the icon on every
 //! account and every figure, a preview on its agent's accounts, and the
@@ -20,6 +23,18 @@ use crate::app::chat_ui::limit_wait::SaidOut;
 const RULE_HEIGHT: f32 = 12.0;
 /// How many agent panes the bar remembers having been in front.
 const RECENT_AGENTS: usize = 8;
+
+/// The popup list's column of what each account has left, its ring and its
+/// percent under `Weekly limit left`, and the one after it of when that
+/// resets: `23h 59m` at its widest. Both at the default text size.
+const AMOUNT_WIDTH: f32 = 96.0;
+const RESETS_WIDTH: f32 = 56.0;
+
+/// [`AMOUNT_WIDTH`] and [`RESETS_WIDTH`] at the reader's text size.
+fn column_widths() -> (f32, f32) {
+    let scale = design::text_body() / design::TEXT_BODY;
+    ((AMOUNT_WIDTH * scale).ceil(), (RESETS_WIDTH * scale).ceil())
+}
 
 /// The accounts the bar shows.
 struct BarAccounts<'a> {
@@ -43,6 +58,9 @@ struct Segment {
     figures: Vec<Chip>,
     /// Whether this preview speaks for the chat in front.
     in_front: bool,
+    /// Whether the chat in front waits for the reader: this is its account,
+    /// which takes no work, and nothing takes over from it.
+    waits: bool,
     /// Whether this account's main week warns (or it is an extra low account).
     low: bool,
     /// How many more accounts run low than the one an extra low segment names.
@@ -151,17 +169,6 @@ const DETAILS: [Detail; 9] = [
     },
 ];
 
-/// The bar's words are quiet: a low figure's ring already carries the warning,
-/// and "Signed out" says what is wrong. Only a spent allowance is colored.
-fn bar_figure_class(tone: ChipTone) -> cosmic::theme::Text {
-    match tone {
-        ChipTone::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
-        ChipTone::Current | ChipTone::Stale | ChipTone::Low | ChipTone::Attention => {
-            cosmic::theme::Text::Custom(design::muted_text)
-        }
-    }
-}
-
 fn strip_display_word(text: &str) -> &str {
     for suffix in [" left", " used"] {
         if let Some(prefix) = text.strip_suffix(suffix)
@@ -263,6 +270,16 @@ impl Segment {
         Some(parts)
     }
 
+    /// The ink of a figure of `tone`: quiet, unless it is why the chat in
+    /// front waits for the reader.
+    fn ink(&self, tone: ChipTone) -> fn(&cosmic::Theme) -> cosmic::iced::widget::text::Style {
+        if self.waits && tone.warns() {
+            design::warning_text
+        } else {
+            design::muted_text
+        }
+    }
+
     fn view<'a>(&self, detail: Detail) -> Option<Element<'a, Message>> {
         let parts = self.visible_parts(detail)?;
         let mut items: Vec<Element<'a, Message>> = vec![
@@ -284,7 +301,11 @@ impl Segment {
                 items.push(crate::ui_controls::budget_radial_toned(fraction, tone));
             }
             if let Some((words, tone)) = part.text {
-                items.push(one_line(words).class(bar_figure_class(tone)).into());
+                items.push(
+                    one_line(words)
+                        .class(cosmic::theme::Text::Custom(self.ink(tone)))
+                        .into(),
+                );
             }
         }
         if self.more > 0 && detail.more {
@@ -476,16 +497,28 @@ impl Cagents {
         Some(task)
     }
 
-    /// The accounts a bar popup on `scope` is about.
+    /// The accounts a bar popup on `scope` is about, each agent's together
+    /// and by name.
     pub(super) fn scope_accounts(&self, scope: PopupScope) -> Vec<&AccountState> {
-        match scope {
-            PopupScope::All => self.popup_accounts().collect(),
-            PopupScope::Provider(provider) => self
-                .popup_accounts()
-                .filter(|account| account.account.provider == provider)
-                .collect(),
+        let low = match scope {
             PopupScope::RunningLow => self.bar_accounts().low,
-        }
+            _ => Vec::new(),
+        };
+        Account::REPORTED
+            .into_iter()
+            .filter(|provider| match scope {
+                PopupScope::Provider(only) => only == *provider,
+                _ => true,
+            })
+            .flat_map(|provider| {
+                self.account_ui
+                    .by_name(self.popup_accounts().filter(|account| {
+                        account.account.provider == provider
+                            && (scope != PopupScope::RunningLow
+                                || low.iter().any(|known| known.id == account.id))
+                    }))
+            })
+            .collect()
     }
 
     /// The bar control whose popup is about `account`: its agent's preview,
@@ -632,11 +665,24 @@ impl Cagents {
     fn starts_chats_on(&self, account: &AccountState) -> bool {
         let provider = account.account.provider;
         (self.chat_open_on(provider) || self.default_chat_provider() == Some(provider))
-            && self.default_account(provider).id() == account.id
+            && self.next_chat_account(provider, now_ms()) == account.id
+    }
+
+    /// The account the next chat of `provider` is likeliest to start on.
+    /// The project's own choice comes first. Where cagents picks it, that is
+    /// the one it would put first rather than the one the registry holds as
+    /// the default, which only terminals start on then.
+    fn next_chat_account(&self, provider: Provider, now: Millis) -> AccountId {
+        if let Some(chosen) = self.pane_project_account(provider) {
+            return chosen.id();
+        }
+        self.automatic_lead(provider)
+            .cloned()
+            .unwrap_or_else(|| self.account_ui.new_work_account(provider, now).id())
     }
 
     /// The account a provider's bar preview speaks for when no chat of that
-    /// agent is in front: the one new chats use, falling back to the registry
+    /// agent is in front: the one the next chat likely starts on, falling back to the registry
     /// default or first listed account (as 0.2.19's `chip_lead` did).
     fn provider_lead(&self, provider: Provider, now: Millis) -> Option<&AccountState> {
         let state = &self.account_ui;
@@ -647,7 +693,7 @@ impl Cagents {
             .of(provider)
             .filter(|account| state.shown_in_switcher(account))
             .collect();
-        let used = state.new_work_account(provider, now).id();
+        let used = self.next_chat_account(provider, now);
         present
             .iter()
             .find(|account| account.id == used)
@@ -821,12 +867,25 @@ impl Cagents {
             name,
             figures,
             in_front,
+            waits: self.chat_in_front_waits_on(account),
             low,
             more: 0,
             scope,
             open: self.accounts_popup_scope() == Some(scope) && !self.modal_is_open(),
             tip: self.account_tip(account, now),
         }
+    }
+
+    /// Whether the chat in front runs on `account`, which takes no work now,
+    /// and stays there until the reader does something about it.
+    fn chat_in_front_waits_on(&self, account: &AccountState) -> bool {
+        let state = &self.account_ui;
+        state.routing_blocked(&account.account, state.now_ms)
+            && self.agent_in_front().is_some_and(|card| {
+                self.agent_account(card)
+                    .is_some_and(|front| front.id == account.id)
+                    && !self.another_account_takes_over(card)
+            })
     }
 
     /// What the bar calls `account`, with its agent's name where its own
@@ -867,9 +926,7 @@ impl Cagents {
             (when, None) => when,
         };
         let row = TipRow::new(self.agent_and_name(account), chip.text).detail_maybe(detail);
-        if chip.tone.warns() {
-            row.warning()
-        } else if chip.tone == ChipTone::Stale {
+        if chip.tone == ChipTone::Stale {
             row.secondary()
         } else {
             row
@@ -1199,225 +1256,344 @@ impl Cagents {
         )
     }
 
-    /// The accounts of `scope`. Every account: those in use that are nearly
-    /// out first, then the rest under their agents; one agent's; or those
-    /// running low, each saying whose it is.
+    /// The accounts of `scope`: every account under its agent, one agent's,
+    /// or those running low, each saying whose it is; and beneath each
+    /// agent's, where its new chats start.
     pub(super) fn account_popover_list(&self, scope: PopupScope) -> Vec<Element<'_, Message>> {
-        let current = self
-            .agent_in_front()
-            .and_then(|card| self.agent_account(card))
-            .map(|account| &account.id);
-        let mut rows: Vec<Element<'_, Message>> = Vec::new();
+        let accounts = self.scope_accounts(scope);
+        let mut rows: Vec<Element<'_, Message>> = vec![match scope {
+            PopupScope::All => popover_heading(None, "Accounts"),
+            PopupScope::Provider(provider) => popover_heading(Some(provider), provider.label()),
+            PopupScope::RunningLow => popover_heading(None, running_low_heading(&accounts)),
+        }];
+        if accounts.iter().any(|account| {
+            let stopped = self.account_ui.stopped(account, self.account_ui.now_ms);
+            self.ring_fraction(account, stopped.as_ref()).is_some()
+        }) {
+            rows.push(column_headings(self.settings.account_usage_display));
+        }
+        let mut footer = None;
         match scope {
             PopupScope::All => {
-                rows.push(popover_heading("Accounts", None));
-                let low = self.low_accounts_in_use();
-                if !low.is_empty() {
-                    rows.push(list_heading(None, running_low_heading(&low), None));
-                    rows.extend(
-                        low.iter()
-                            .copied()
-                            .map(|account| self.account_row(account, true, current)),
-                    );
-                }
                 for provider in Account::REPORTED {
-                    let mut rest = self
-                        .popup_accounts()
+                    let mut own = accounts
+                        .iter()
+                        .copied()
                         .filter(|account| account.account.provider == provider)
-                        .filter(|account| !low.iter().any(|known| known.id == account.id))
                         .peekable();
-                    if rest.peek().is_none() {
+                    if own.peek().is_none() {
                         continue;
                     }
-                    rows.push(list_heading(
-                        Some(provider),
-                        provider.label(),
-                        self.automatic_note(provider),
-                    ));
-                    rows.extend(rest.map(|account| self.account_row(account, false, current)));
+                    rows.push(list_heading(provider));
+                    rows.extend(own.map(|account| self.account_row(account, false)));
+                    rows.extend(self.new_chats_line(provider));
                 }
             }
             PopupScope::Provider(provider) => {
-                rows.push(popover_heading(
-                    provider.label(),
-                    self.automatic_note(provider),
-                ));
                 rows.extend(
-                    self.scope_accounts(scope)
+                    accounts
                         .into_iter()
-                        .map(|account| self.account_row(account, false, current)),
+                        .map(|account| self.account_row(account, false)),
                 );
+                footer = self.new_chats_line(provider);
             }
-            PopupScope::RunningLow => {
-                let low = self.scope_accounts(scope);
-                rows.push(popover_heading(running_low_heading(&low), None));
-                rows.extend(
-                    low.into_iter()
-                        .map(|account| self.account_row(account, true, current)),
-                );
-            }
+            PopupScope::RunningLow => rows.extend(
+                accounts
+                    .into_iter()
+                    .map(|account| self.account_row(account, true)),
+            ),
         }
-        vec![crate::ui_controls::pointer_moves_focus(
+        let mut sections = vec![crate::ui_controls::pointer_moves_focus(
             widget::column::with_children(rows)
                 .spacing(space::XXS)
                 .width(Length::Fill),
-        )]
+        )];
+        if let Some(footer) = footer {
+            sections.extend([design::horizontal_rule(), footer]);
+        }
+        sections
     }
 
-    /// `Auto` on an agent's heading where cagents picks the account for
-    /// each of its new chats, with why in its tooltip.
-    fn automatic_note(&self, provider: Provider) -> Option<(&'static str, &'static str)> {
-        self.starts_new_work(provider)
-            .is_some_and(|starts| starts.default.is_none())
-            .then_some((
-                "Auto",
-                "cagents picks the account for each new chat by what every account has left.",
-            ))
+    /// Where new chats of `provider` start, and the choice of it: cagents'
+    /// pick for each, or one account. None where there is nothing to choose
+    /// between.
+    fn new_chats_line(&self, provider: Provider) -> Option<Element<'_, Message>> {
+        let state = &self.account_ui;
+        let starts = state.starts_new_work(provider, now_ms())?;
+        let accounts = state.by_name(state.of(provider).filter(|account| {
+            starts.default.as_ref() == Some(&account.id)
+                || (state.shown_in_switcher(account)
+                    && !account.account.is_brokered()
+                    && state.login_conflict(account).is_none())
+        }));
+        let (options, choices): (Vec<String>, Vec<Action>) =
+            std::iter::once(("Auto".to_owned(), Action::SetAutomatic(provider)))
+                .chain(accounts.iter().map(|account| {
+                    (
+                        state.short_name(account),
+                        Action::SetDefault(account.id.clone()),
+                    )
+                }))
+                .unzip();
+        let selected = match &starts.default {
+            None => Some(0),
+            Some(default) => accounts
+                .iter()
+                .position(|account| account.id == *default)
+                .map(|index| index + 1),
+        };
+        let label = "New chats start on";
+        let choice = crate::ui_controls::field::select(options, selected, move |index| {
+            Message::AccountUi(choices[index].clone())
+        })
+        .quiet()
+        .in_list()
+        .id(new_chats_id(provider))
+        .name(format!("{label}, {}", provider.label()));
+        // Always wrapped, so choosing keeps the keyboard on the control.
+        let choice = crate::interaction::tooltip(
+            choice,
+            if starts.default.is_none() {
+                "cagents picks the account for each new chat by what every account has left."
+            } else {
+                "While this account is out, new chats start on another."
+            },
+        );
+        let mut lines: Vec<Element<'_, Message>> = vec![
+            widget::row::with_children(vec![
+                design::body(label)
+                    .class(cosmic::theme::Text::Custom(design::secondary_text))
+                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
+                    .into(),
+                iced::widget::Space::new().width(Length::Fill).into(),
+                choice,
+            ])
+            .align_y(Alignment::Center)
+            .into(),
+        ];
+        // The chosen account is still the choice while another stands in.
+        if let Some(default) = starts
+            .default
+            .as_ref()
+            .filter(|default| **default != starts.account)
+            && let (Some(default), Some(instead)) =
+                (state.account(default), state.account(&starts.account))
+        {
+            lines.push(
+                design::caption(format!(
+                    "{} is {}, so they start on {} for now.",
+                    state.short_name(default),
+                    if starts.default_signed_out {
+                        "signed out"
+                    } else {
+                        "out"
+                    },
+                    state.short_name(instead),
+                ))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+            );
+        }
+        // A project's own choice comes before this one.
+        if let Some(own) = self
+            .pane_project_account(provider)
+            .and_then(|own| state.account(&own.id()))
+        {
+            lines.push(
+                design::caption(format!(
+                    "New chats in this project start on {}.",
+                    state.short_name(own)
+                ))
+                .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+                .into(),
+            );
+        }
+        // The control's own padding ends the line where the rows end theirs.
+        Some(
+            widget::container(widget::column::with_children(lines).width(Length::Fill))
+                .padding(Padding {
+                    left: design::list::INSET,
+                    ..Padding::ZERO
+                })
+                .into(),
+        )
     }
 
-    /// One account of the popup's list, which opens its details.
-    /// `names_agent` says which agent's it is, where no heading does.
+    /// How much of its ring `account` fills, where anything is read of it.
+    /// Out of usage, it has none left, whichever of its limits ran out.
+    fn ring_fraction(&self, account: &AccountState, stopped: Option<&Stopped>) -> Option<f32> {
+        let state = &self.account_ui;
+        let mode = self.settings.account_usage_display;
+        match stopped {
+            Some(stopped) => stopped.out.then(|| usage_figure(1.0, mode).fraction),
+            None => choice_figure(account, state.now_ms, mode)
+                .1
+                .usage_fraction
+                .filter(|_| reads(state, account)),
+        }
+    }
+
+    /// One account of the popup's list, which opens its details: its name,
+    /// what is left beside its ring, and when that resets, each in a column
+    /// of its own down the list. One that is stopped says why in place of a
+    /// figure. `names_agent` says which agent's it is, where no heading does.
     fn account_row<'a>(
         &'a self,
         account: &'a AccountState,
         names_agent: bool,
-        current: Option<&AccountId>,
     ) -> Element<'a, Message> {
         let state = &self.account_ui;
         let now = state.now_ms;
         let mode = self.settings.account_usage_display;
         let provider = account.account.provider;
+        let stopped = state.stopped(account, now);
         let (window, summary) = choice_figure(account, now, mode);
-        let conflict = state.login_conflict(account);
-        let shorter = (conflict.is_none() && account.usage().present)
-            .then(|| shorter_summary(account, now, mode))
-            .flatten();
-        let ring: Element<'a, Message> = match summary
-            .usage_fraction
-            .filter(|_| conflict.is_none() && account.usage().present)
-        {
-            Some(fraction) => {
-                crate::ui_controls::budget_radial_toned(fraction, summary.tone.ring_tone())
-            }
-            None => iced::widget::Space::new().into(),
-        };
-        let (window, figure, tone) = match &conflict {
-            Some(conflict) => (None, conflict.label().to_owned(), ChipTone::Attention),
-            // Figures for a home that has gone are stale.
-            None if !account.usage().present => (None, "Unavailable".to_owned(), ChipTone::Stale),
-            None => (window, summary.words().into_owned(), summary.tone),
-        };
+        let read = reads(state, account);
+        let shorter = read.then(|| shorter_summary(account, now, mode)).flatten();
         let name = state.short_name(account);
         let mut spoken = vec![
             name.clone(),
-            match window {
-                Some(window) => format!("{window}: {figure}"),
-                None => figure.clone(),
+            match window.filter(|_| read) {
+                Some(window) => format!("{window}: {}", summary.words()),
+                None if read => summary.words().into_owned(),
+                None => stopped
+                    .as_ref()
+                    .map_or_else(String::new, |stopped| stopped.words.to_owned()),
             },
         ];
         if let Some(shorter) = &shorter {
             spoken.push(shorter.text.clone());
         }
-        let mut line: Vec<Element<'a, Message>> = Vec::new();
         if names_agent && !name.starts_with(provider.label()) {
             spoken.insert(0, provider.label().to_owned());
-            line.push(
-                design::body(provider.label())
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::None)
-                    .into(),
-            );
         }
-        line.push(
-            crate::ui_controls::fade_text(name.clone())
-                .width(Length::Fill)
-                .into(),
-        );
-        let mut tags: Vec<Element<'a, Message>> = Vec::new();
-        if current == Some(&account.id) {
-            spoken.push("this chat".to_owned());
-            tags.push(one_line("This chat").into());
-        }
-        // In the list, say the one thing that matters: which single account
-        // new chats will start on when a default is set (whether the default
-        // itself or the fallback while it is out). Automatic mode is shown on
-        // the provider heading, and default/origin details live in the account
-        // details view.
-        if let Some(starts) = self.starts_new_work(provider)
-            && starts.default.is_some()
-            && starts.account == account.id
-        {
-            let why = starts
-                .why(&account.id)
-                .unwrap_or("New chats start on this account.");
-            spoken.push("New chats".to_owned());
-            tags.push(crate::interaction::tooltip(one_line("New chats"), why));
-        }
-        let caption =
-            |text: String| crate::ui_controls::FadeText::caption(text).class(tone.alert_class());
-        let lead_caption: Element<'a, Message> = match (window, &shorter) {
-            (Some(window), Some(_)) => caption(format!("{window}: {figure}")).into(),
-            // A limit's long name gives way before what is left of it and
-            // when it resets.
-            (Some(window), None) => crate::ui_controls::split_line(
-                caption(format!("{window}:")),
-                caption(format!(" {figure}")),
-            )
-            .whole_qualifier()
-            .into(),
-            (None, Some(_)) => caption(figure).into(),
-            (None, None) => caption(figure).width(Length::Fill).into(),
+        let quiet = || cosmic::theme::Text::Custom(design::secondary_text);
+        let figure =
+            |text: String| design::body(text).wrapping(cosmic::iced::widget::text::Wrapping::None);
+
+        let lead = account.headline(now).filter(|_| read);
+        let (amount, resets) = match &stopped {
+            Some(stopped) => (
+                stopped.words.to_owned(),
+                stopped
+                    .back
+                    .map(|back| account::format_remaining(unix_seconds(back) - unix_seconds(now))),
+            ),
+            None => (
+                match lead.filter(|_| summary.usage_fraction.is_some()) {
+                    Some(window) => usage_figure(window.used, mode).text,
+                    None => summary.text.clone(),
+                },
+                lead.filter(|window| {
+                    window
+                        .resets_at
+                        .is_some_and(|resets_at| resets_at > unix_seconds(now))
+                })
+                .and_then(|window| reset_countdown(window, now)),
+            ),
         };
-        let under: Vec<Element<'a, Message>> = vec![match shorter {
-            Some(shorter) => {
-                let secondary = widget::container(
-                    crate::ui_controls::FadeText::caption(shorter.text)
-                        .class(shorter.tone.alert_class()),
+        let fraction = self.ring_fraction(account, stopped.as_ref());
+        // The column's heading says which it is.
+        let amount = match fraction {
+            Some(_) => amount
+                .strip_suffix(match mode {
+                    AccountUsageDisplay::Left => " left",
+                    AccountUsageDisplay::Used => " used",
+                })
+                .map(str::to_owned)
+                .unwrap_or(amount),
+            None => amount,
+        };
+        let amount: Element<'a, Message> = figure(amount)
+            .class(if stopped.is_none() && !summary.known {
+                quiet()
+            } else {
+                match summary.tone.text_class() {
+                    // As strong as the name it is read with.
+                    cosmic::theme::Text::Default => full_ink(),
+                    class => class,
+                }
+            })
+            .into();
+        let (amount_width, resets_width) = column_widths();
+        let figures: Element<'a, Message> = match fraction {
+            Some(fraction) => widget::row::with_children(vec![
+                widget::container(
+                    widget::row::with_children(vec![
+                        crate::ui_controls::budget_radial_toned(fraction, summary.tone.ring_tone()),
+                        amount,
+                    ])
+                    .spacing(space::S)
+                    .align_y(Alignment::Center),
                 )
-                .padding(Padding {
-                    left: space::M,
-                    ..Padding::ZERO
-                });
-                let split = crate::ui_controls::split_line(lead_caption, secondary);
-                if shorter.warns {
-                    split.whole_qualifier().into()
-                } else {
-                    split.into()
-                }
-            }
-            None => lead_caption,
-        }];
-        if !tags.is_empty() {
-            let mut separated: Vec<Element<'a, Message>> = Vec::with_capacity(tags.len() * 2 - 1);
-            for (index, tag) in tags.into_iter().enumerate() {
-                if index > 0 {
-                    separated.push(
-                        one_line("·")
-                            .class(cosmic::theme::Text::Custom(design::muted_text))
-                            .into(),
-                    );
-                }
-                separated.push(tag);
-            }
-            line.push(
-                widget::row::with_children(separated)
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center)
+                .width(amount_width)
+                .into(),
+                widget::container(figure(resets.unwrap_or_default()).class(quiet()))
+                    .width(resets_width)
                     .into(),
-            );
-        }
-        let columns = |items: Vec<Element<'a, Message>>| {
-            widget::row::with_children(items)
-                .spacing(space::S)
-                .align_y(Alignment::Center)
+            ])
+            .spacing(design::list::GAP)
+            .align_y(Alignment::Center)
+            .into(),
+            // Words in place of a figure run on into the empty column.
+            None => widget::container(amount)
+                .width(amount_width + design::list::GAP + resets_width)
+                .into(),
         };
+
+        // What the columns leave out: which limit it is where it isn't the
+        // week, a shorter one next to its end, and how old the figures are.
+        let mut notes: Vec<String> = Vec::new();
+        if stopped.is_none() {
+            notes.extend(
+                window
+                    .filter(|window| *window != "Weekly")
+                    .map(str::to_owned),
+            );
+            notes.extend(
+                shorter
+                    .filter(|shorter| shorter.warns)
+                    .map(|shorter| shorter.text),
+            );
+        } else if let Some(lead) = lead.filter(|lead| lead.used < 1.0)
+            && let Some((spent, account::ShorterState::Out)) = account
+                .usage()
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.summary(now).shorter)
+        {
+            // Out for hours, under a heading that says the week.
+            notes.push(format!("{} limit is out", account::window_name(spent)));
+            notes.push(format!(
+                "{}: {}",
+                account::summary_label(lead),
+                usage_figure(lead.used, mode).text
+            ));
+        }
+        if read
+            && let Some(age) = lead
+                .zip(account.usage().snapshot.as_ref())
+                .and_then(|(window, snapshot)| updated(snapshot, window, now))
+        {
+            notes.push(age);
+        }
         let tip = self.account_tip(account, now);
+        let mut row = crate::ui_controls::list_row(None, name.clone())
+            .label(account_name(name).width(Length::Fill))
+            .trailing(figures);
+        if names_agent {
+            row = row.icon_element(agent_icon(provider));
+        }
+        if !notes.is_empty() {
+            let mut note = notes.join(" · ");
+            // It starts the line, whichever part does.
+            if let Some(first) = note.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            row = row.caption(note);
+        }
         crate::interaction::tooltip(
-            crate::ui_controls::list_row(None, name)
-                .icon_element(ring)
-                .label(columns(line))
-                .caption_element(columns(under))
-                .menu()
+            row.menu()
                 .name(spoken.join(", "))
                 .description(tip.plain())
                 .on_press(Message::AccountUi(Action::Popover(Some(
@@ -1426,6 +1602,17 @@ impl Cagents {
             tip,
         )
     }
+}
+
+/// Whether `account`'s figures say anything of it: those for a home that has
+/// gone, or another login's, don't.
+fn reads(state: &State, account: &AccountState) -> bool {
+    account.usage().present && state.login_conflict(account).is_none()
+}
+
+/// The control in the popup that says where new chats of `provider` start.
+fn new_chats_id(provider: Provider) -> widget::Id {
+    widget::Id::from(format!("accounts.new-chats.{}", provider.executable()))
 }
 
 /// Whether `account`'s latest snapshot reports at least one row in `selected`.
@@ -1484,62 +1671,93 @@ fn running_low_heading(accounts: &[&AccountState]) -> &'static str {
     }
 }
 
-/// The popup list's heading, with an optional note (such as `Automatic`) and
-/// the way to the Accounts pane.
-fn popover_heading<'a>(
-    title: &'static str,
-    note: Option<(&'static str, &'static str)>,
-) -> Element<'a, Message> {
-    let mut items: Vec<Element<'a, Message>> = vec![
-        widget::container(design::heading(title))
-            .width(Length::Fill)
-            .into(),
-    ];
-    if let Some((tag, tip)) = note {
-        items.push(crate::interaction::tooltip(one_line(tag), tip));
-    }
+/// The popup list's heading, with the icon of the agent it is about and the
+/// way to the Accounts pane.
+fn popover_heading<'a>(provider: Option<Provider>, title: &'static str) -> Element<'a, Message> {
+    let mut items: Vec<Element<'a, Message>> = Vec::new();
+    items.extend(provider.map(agent_icon));
     items.push(
-        crate::ui_controls::button::quiet("Manage")
-            .compact()
-            .name("Manage accounts")
+        widget::container(
+            design::heading(title)
+                .font(design::section_heading_font())
+                .class(full_ink()),
+        )
+        .width(Length::Fill)
+        .into(),
+    );
+    items.push(
+        crate::ui_controls::icon_button(Icon::PopOut, "Manage accounts")
             .on_press(Message::AccountUi(Action::OpenPane))
             .into(),
     );
     widget::container(
         widget::row::with_children(items)
-            .spacing(space::S)
+            .spacing(design::list::GAP)
             .align_y(Alignment::Center),
     )
     .padding(Padding {
         left: design::list::INSET,
+        // The glyph, not the target around it, ends where the rows' content
+        // does.
+        right: design::list::INSET
+            - (design::PRIMARY_CONTROL_SIZE - f32::from(design::ROW_ICON_SIZE)) / 2.0,
         ..Padding::ZERO
     })
     .into()
 }
 
-/// Names the rows beneath it in the popup's list, with the agent's icon in
-/// the rows' icon column and an optional trailing note (such as `Automatic`).
-fn list_heading<'a>(
-    provider: Option<Provider>,
-    label: &'static str,
-    note: Option<(&'static str, &'static str)>,
-) -> Element<'a, Message> {
-    let icon: Option<Element<'a, Message>> = provider.map(|provider| {
-        widget::icon(crate::ui_controls::provider_icon(provider))
-            .size(CHIP_ICON_SIZE)
-            .into()
-    });
-    let mut items: Vec<Element<'a, Message>> = icon
-        .into_iter()
-        .chain([design::section_heading(label).width(Length::Fill).into()])
-        .collect();
-    if let Some((tag, tip)) = note {
-        items.push(crate::interaction::tooltip(one_line(tag), tip));
-    }
+/// The ink of a row's name, for the text that is read with it.
+fn full_ink() -> cosmic::theme::Text {
+    cosmic::theme::Text::Custom(|theme| cosmic::iced::widget::text::Style {
+        color: Some(theme.current_container().on.into()),
+        ..Default::default()
+    })
+}
+
+fn quiet_line<'a>(text: &'static str) -> Element<'a, Message> {
+    one_line(text)
+        .class(cosmic::theme::Text::Custom(design::secondary_text))
+        .into()
+}
+
+/// What the rows' columns are, over where each starts.
+fn column_headings<'a>(mode: AccountUsageDisplay) -> Element<'a, Message> {
+    let (amount_width, resets_width) = column_widths();
     widget::container(
-        widget::row::with_children(items)
-            .spacing(space::S)
-            .align_y(Alignment::Center),
+        widget::row::with_children(vec![
+            iced::widget::Space::new().width(Length::Fill).into(),
+            widget::container(quiet_line(match mode {
+                AccountUsageDisplay::Left => "Weekly limit left",
+                AccountUsageDisplay::Used => "Weekly limit used",
+            }))
+            .width(amount_width)
+            .into(),
+            widget::container(quiet_line("Resets in"))
+                .width(resets_width)
+                .into(),
+        ])
+        .spacing(design::list::GAP),
+    )
+    .padding(Padding {
+        top: 0.0,
+        right: design::list::INSET,
+        bottom: space::XXS,
+        left: design::list::INSET,
+    })
+    .into()
+}
+
+/// Names the agent of the rows beneath it in the popup's list.
+fn list_heading<'a>(provider: Provider) -> Element<'a, Message> {
+    widget::container(
+        widget::row::with_children(vec![
+            agent_icon(provider),
+            design::section_heading(provider.label())
+                .width(Length::Fill)
+                .into(),
+        ])
+        .spacing(design::list::GAP)
+        .align_y(Alignment::Center),
     )
     .padding(Padding {
         top: space::S,
@@ -1547,6 +1765,15 @@ fn list_heading<'a>(
         bottom: space::XXS,
         left: design::list::INSET,
     })
+    .into()
+}
+
+/// An agent's icon in the column rows have theirs in.
+fn agent_icon<'a>(provider: Provider) -> Element<'a, Message> {
+    widget::container(
+        widget::icon(crate::ui_controls::provider_icon(provider)).size(design::ROW_ICON_SIZE),
+    )
+    .center_x(Length::Fixed(design::list::ICON))
     .into()
 }
 

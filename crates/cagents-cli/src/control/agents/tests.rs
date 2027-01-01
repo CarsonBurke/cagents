@@ -2810,7 +2810,7 @@ fn a_partial_close_names_what_closed_and_what_did_not() {
 #[test]
 fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() {
     assert_eq!(
-        list_human(&[], &[], &[], &[], &[], "cagents"),
+        list_human(&[], &[], &[], &[], &[], "cagents", None, 200),
         "No open agents"
     );
     let mut entry = summary(
@@ -2819,7 +2819,16 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
     );
     entry.agent.name = Some("reviewer\nnext".into());
     entry.state = cagents::agent_execution::State::Waiting;
-    let human = list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents");
+    let human = list_human(
+        std::slice::from_ref(&entry),
+        &[],
+        &[],
+        &[],
+        &[],
+        "cagents",
+        None,
+        200,
+    );
     assert_eq!(
         human,
         "AGENT     NAME           PROVIDER  STATE              RUN\n\
@@ -2829,7 +2838,9 @@ fn readable_agent_list_labels_waiting_and_unknown_results_with_an_empty_state() 
              `cagents agent requests abcdef00` lists what it asks"
     );
     entry.state = cagents::agent_execution::State::Interrupted;
-    assert!(list_human(&[entry], &[], &[], &[], &[], "cagents").contains("Outcome unknown"));
+    assert!(
+        list_human(&[entry], &[], &[], &[], &[], "cagents", None, 200).contains("Outcome unknown")
+    );
 }
 
 /// A listing says how a provider ended that failed its agent's run, as
@@ -2854,6 +2865,8 @@ fn an_agent_whose_provider_crashed_says_how_it_ended() {
         &[],
         &[],
         "cagents",
+        None,
+        200,
     );
     assert!(human.contains("Failed (signal 9)"), "{human}");
     let row = summary_row(&entry, &[], &stopped, &[], &[], false, Detail::Sparse);
@@ -2871,6 +2884,8 @@ fn an_agent_whose_provider_crashed_says_how_it_ended() {
         &[],
         &exits,
         "cagents",
+        None,
+        200,
     );
     assert!(human.contains("Failed (exit 2)"), "{human}");
     assert!(!human.contains("STOPPED"), "{human}");
@@ -2889,6 +2904,8 @@ fn an_agent_whose_provider_crashed_says_how_it_ended() {
             &[],
             &exits,
             "cagents",
+            None,
+            200,
         );
         assert!(
             !human.contains("signal 9") && !human.contains("exit 2"),
@@ -2946,6 +2963,8 @@ fn an_agent_cut_off_after_its_run_says_so() {
         &[],
         &[],
         "cagents",
+        None,
+        200,
     );
     assert_eq!(
         human,
@@ -2959,11 +2978,22 @@ fn an_agent_cut_off_after_its_run_says_so() {
     assert_eq!(row["stopped"], why);
     entry.state = cagents::agent_execution::State::Interrupted;
     assert!(
-        list_human(std::slice::from_ref(&entry), &[], &[], &[], &[], "cagents")
-            .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
+        list_human(
+            std::slice::from_ref(&entry),
+            &[],
+            &[],
+            &[],
+            &[],
+            "cagents",
+            None,
+            200,
+        )
+        .contains("`cagents agent send abcdef00 PROMPT` goes on with one that stopped")
     );
     entry.state = cagents::agent_execution::State::Running;
-    assert!(!list_human(&[entry], &[], &stopped, &[], &[], "cagents").contains("STOPPED"));
+    assert!(
+        !list_human(&[entry], &[], &stopped, &[], &[], "cagents", None, 200).contains("STOPPED")
+    );
     assert_eq!(
         with_second_line("Agent a: Succeeded\nDone", "Stopped"),
         "Agent a: Succeeded\nStopped\nDone"
@@ -2982,7 +3012,16 @@ fn an_agent_cut_off_after_its_run_says_so() {
     // One the caller didn't start has no row of its own to say it in.
     let other = "00000000-0000-4000-8000-000000000009".parse().unwrap();
     assert_eq!(
-        list_human(&[], &[], &[lost(other, Some("fixer"))], &[], &[], "cagents"),
+        list_human(
+            &[],
+            &[],
+            &[lost(other, Some("fixer"))],
+            &[],
+            &[],
+            "cagents",
+            None,
+            200,
+        ),
         format!(
             "No open agents started from here\n\nOther agents that stopped:\n\
              AGENT                                 NAME   STOPPED\n\
@@ -3047,6 +3086,8 @@ fn agent_rows_are_placed_by_project() {
         &[],
         &[],
         "cagents",
+        None,
+        200,
     );
     assert_eq!(
         human,
@@ -3061,7 +3102,16 @@ fn agent_rows_are_placed_by_project() {
     let mut elsewhere = second;
     elsewhere.agent.spec.target.repository = "/other".into();
     elsewhere.agent.spec.target.directory = "/other/sub".into();
-    let human = list_human(&[first, elsewhere], &projects, &[], &[], &[], "cagents");
+    let human = list_human(
+        &[first, elsewhere],
+        &projects,
+        &[],
+        &[],
+        &[],
+        "cagents",
+        None,
+        200,
+    );
     assert!(
         human.starts_with("AGENT       PROVIDER  STATE      RUN         PROJECT  DIRECTORY\n"),
         "{human}"
@@ -3072,6 +3122,71 @@ fn agent_rows_are_placed_by_project() {
     );
     assert!(human.contains("  other    /other/sub\n"), "{human}");
     assert!(!human.contains("(project"), "{human}");
+}
+
+#[test]
+fn agent_list_respects_limit_and_fits_narrow_widths() {
+    let entries: Vec<Summary> = (0..25)
+        .map(|index| {
+            let mut item = summary(
+                &format!("aa{index:06}-0000-4000-8000-000000000001"),
+                &format!("bb{index:06}-0000-4000-8000-000000000001"),
+            );
+            item.agent.spec.target.directory =
+                format!("/repo/{}deep/worktree-{index}", "nested/".repeat(12)).into();
+            item
+        })
+        .collect();
+    // Default page shows 20 and reports the rest.
+    let default_page = list_human(&entries, &[], &[], &[], &[], "cagents", None, 100);
+    assert!(
+        default_page.contains("\n+5 more agents\n"),
+        "{default_page}"
+    );
+    assert!(
+        default_page.contains("`cagents agent list --limit 0` lists them all"),
+        "{default_page}"
+    );
+    // Every table line fits within the requested width (100 columns).
+    for line in default_page.lines().take(21) {
+        assert!(
+            unicode_width::UnicodeWidthStr::width(line) <= 100,
+            "line exceeded 100 columns ({}): {line}",
+            unicode_width::UnicodeWidthStr::width(line)
+        );
+    }
+    assert!(default_page.contains("…/"), "{default_page}");
+
+    // `--limit 3` shows 3 and counts 22 omitted; `--limit 0` shows all 25.
+    let small = list_human(&entries, &[], &[], &[], &[], "cagents", Some(3), 120);
+    assert!(small.contains("\n+22 more agents\n"), "{small}");
+    assert!(
+        small.contains("aa000002") && !small.contains("aa000003"),
+        "{small}"
+    );
+
+    let all = list_human(&entries, &[], &[], &[], &[], "cagents", Some(0), 120);
+    assert!(!all.contains("more agent"), "{all}");
+    assert!(all.contains("aa000024"), "{all}");
+
+    // Long stopped notes clip from the end to fit within width.
+    let stopped = [AgentLost {
+        agent: entries[0].agent.id,
+        why: "cut off while executing a very long background command that would otherwise overflow the terminal line".into(),
+        name: None,
+        exit: None,
+    }];
+    let mut ended = entries[0].clone();
+    ended.state = State::Succeeded;
+    let fitted = list_human(&[ended], &[], &stopped, &[], &[], "cagents", None, 90);
+    for line in fitted.lines().take(2) {
+        assert!(
+            unicode_width::UnicodeWidthStr::width(line) <= 90,
+            "line exceeded 90 columns ({}): {line}",
+            unicode_width::UnicodeWidthStr::width(line)
+        );
+    }
+    assert!(fitted.contains('…'), "{fitted}");
 }
 
 #[test]

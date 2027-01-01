@@ -30,12 +30,20 @@ use crate::{
 };
 
 /// ACP's `auth_required` error code.
-const AUTH_REQUIRED: i64 = -32000;
-const METHOD_NOT_FOUND: i64 = -32601;
+pub(super) const AUTH_REQUIRED: i64 = -32000;
+pub(super) const METHOD_NOT_FOUND: i64 = -32601;
+const PROBE_REFUSAL: &str = "cagents is only probing";
 /// Where Antigravity keeps the probe's sessions: apart from the conversations
 /// `agy` lists, beside the sign-in they share. `agy acp --app-data-dir` takes
 /// only a path relative to the account's home, `~/.gemini`.
 const ANTIGRAVITY_PROBE_DATA: &str = "antigravity-cli/cagents-probe";
+
+/// What an ACP server's `initialize` reply reported.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Initialized {
+    pub capabilities: Value,
+    pub version: Option<String>,
+}
 
 /// What a session opened for the probe said.
 #[derive(Debug, Default, PartialEq)]
@@ -228,7 +236,7 @@ async fn probe_antigravity_in(
 /// Shared scratch-session exchange. No prompt or quota request goes here.
 async fn open_antigravity_in(
     data: PathBuf,
-    mut command: Command,
+    command: Command,
     scoped_home: Option<&Path>,
     revalidate_launch: impl Fn() -> Result<(), String> + Clone + Send + 'static,
 ) -> Result<Observed<Opened>, String> {
@@ -265,13 +273,10 @@ async fn open_antigravity_in(
             Err(_) => return Err("Antigravity's probe directory could not be prepared".to_owned()),
         }
     };
-    command.current_dir(&workspace);
     // Declared before the session, so it is dropped after the session's
     // process group is killed.
     let mut claim = Claim(Some(claimed));
-    let mut session = Session::spawn_waiting_for_account(command).await?;
-    let result = open(&mut session, &workspace).await;
-    let result = super::after_close(result, session.close()).await;
+    let result = probe_session(command, &workspace).await;
     if let Some(claimed) = claim.0.take() {
         tokio::task::spawn_blocking(move || {
             let unchanged = same_probe_directory(&claimed.0, &data);
@@ -638,13 +643,25 @@ fn probed(opened: Opened, observed_at: u64, quota: Result<Observed<Quota>, ReadE
     }
 }
 
-/// `initialize`, then `session/new` in `cwd`, then `session/close` where the
-/// agent offers it.
-async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, String> {
-    let cwd = cwd
-        .to_str()
-        .ok_or("The probe's directory is not text")?
-        .to_owned();
+/// Spawns `command` in `cwd`, performs the generic ACP `initialize` ->
+/// `session/new` (-> optional `session/close`) probe, and cleanly closes the
+/// process group.
+pub(super) async fn probe_session(
+    mut command: Command,
+    cwd: &Path,
+) -> Result<Observed<Opened>, String> {
+    command.current_dir(cwd);
+    let mut session = Session::spawn_waiting_for_account(command).await?;
+    let result = open_session(&mut session, cwd).await;
+    super::after_close(result, session.close()).await
+}
+
+/// Sends ACP v1 `initialize` and waits for the reply, refusing any
+/// server-initiated requests with `refusal_message`.
+pub(super) async fn initialize(
+    session: &mut Session,
+    refusal_message: &str,
+) -> Result<Result<Initialized, Observed<Value>>, String> {
     session
         .send(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": 1,
@@ -652,19 +669,44 @@ async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, Str
             "clientInfo": {"name": "cagents", "title": "cagents", "version": env!("CARGO_PKG_VERSION")},
         }}))
         .await?;
-    let initialized = response(session, 1).await?;
-    let (capabilities, version) = match initialized.value {
-        Ok(result) => (
-            result["agentCapabilities"].clone(),
-            result["agentInfo"]["version"]
+    let initialized = response(session, 1, refusal_message).await?;
+    Ok(match initialized.value {
+        Ok(result) => Ok(Initialized {
+            capabilities: result["agentCapabilities"].clone(),
+            version: result["agentInfo"]["version"]
                 .as_str()
                 .filter(|version| version.len() <= 64)
                 .map(str::to_owned),
-        ),
-        Err(error) if error["code"].as_i64() == Some(AUTH_REQUIRED) => {
+        }),
+        Err(error) => Err(Observed {
+            value: error,
+            observed_at: initialized.observed_at,
+        }),
+    })
+}
+
+/// `initialize`, then `session/new` in `cwd`, then `session/close` where the
+/// agent offers it.
+pub(super) async fn open_session(
+    session: &mut Session,
+    cwd: &Path,
+) -> Result<Observed<Opened>, String> {
+    let cwd = cwd
+        .to_str()
+        .ok_or("The probe's directory is not text")?
+        .to_owned();
+    let Initialized {
+        capabilities,
+        version,
+    } = match initialize(session, PROBE_REFUSAL).await? {
+        Ok(initialized) => initialized,
+        Err(Observed {
+            value: error,
+            observed_at,
+        }) if error["code"].as_i64() == Some(AUTH_REQUIRED) => {
             return Ok(Observed {
                 value: Opened::default(),
-                observed_at: initialized.observed_at,
+                observed_at,
             });
         }
         Err(_) => return Err("The agent refused to start".into()),
@@ -676,7 +718,7 @@ async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, Str
             }}),
         )
         .await?;
-    let created = response(session, 2).await?;
+    let created = response(session, 2, PROBE_REFUSAL).await?;
     let opened = match created.value {
         Ok(result) => opened(&result, created.observed_at),
         Err(error) if error["code"].as_i64() == Some(AUTH_REQUIRED) => Opened::default(),
@@ -693,7 +735,7 @@ async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, Str
                 }}),
             )
             .await?;
-        let _ = response(session, 3).await;
+        let _ = response(session, 3, PROBE_REFUSAL).await;
     }
     Ok(Observed {
         value: opened,
@@ -703,9 +745,10 @@ async fn open(session: &mut Session, cwd: &Path) -> Result<Observed<Opened>, Str
 
 /// The reply to request `id`, refusing any request of the agent's own,
 /// which a probe offers nothing for, and passing over its notifications.
-async fn response(
+pub(super) async fn response(
     session: &mut Session,
     id: u64,
+    refusal_message: &str,
 ) -> Result<Observed<Result<Value, Value>>, String> {
     loop {
         let frame = session.next().await?;
@@ -713,7 +756,7 @@ async fn response(
             if let Some(request) = frame.get("id") {
                 session
                     .send(&json!({"jsonrpc": "2.0", "id": request, "error": {
-                        "code": METHOD_NOT_FOUND, "message": "cagents is only probing",
+                        "code": METHOD_NOT_FOUND, "message": refusal_message,
                     }}))
                     .await?;
             }
@@ -731,16 +774,35 @@ async fn response(
     }
 }
 
+/// Selects a `select` configOption by standard ACP `category` first, falling
+/// back to `id` when no option claims that `category`.
+fn select_config_option<'a>(
+    options: Option<&'a [Value]>,
+    category: &str,
+    fallback_ids: &[&str],
+) -> Option<&'a Value> {
+    let options = options?;
+    options
+        .iter()
+        .find(|option| option["type"] == "select" && option["category"].as_str() == Some(category))
+        .or_else(|| {
+            options.iter().find(|option| {
+                option["type"] == "select"
+                    && !matches!(
+                        option["category"].as_str(),
+                        Some("model" | "thought_level" | "mode")
+                    )
+                    && option["id"]
+                        .as_str()
+                        .is_some_and(|id| fallback_ids.contains(&id))
+            })
+        })
+}
+
 /// What a `session/new` reply offers: its config options' models, each with
 /// its own reasoning levels, and the defaults it opened with.
-fn opened(result: &Value, observed_at: u64) -> Opened {
-    let options = result["configOptions"].as_array();
-    let select = |category: &str| {
-        options
-            .into_iter()
-            .flatten()
-            .find(|option| option["category"] == category && option["type"] == "select")
-    };
+pub(super) fn opened(result: &Value, observed_at: u64) -> Opened {
+    let options = result["configOptions"].as_array().map(Vec::as_slice);
     let values = |option: &Value| -> Vec<(String, String)> {
         option["options"]
             .as_array()
@@ -760,7 +822,11 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
             .take(256)
             .collect()
     };
-    let reasoning = select("thought_level");
+    let reasoning = select_config_option(
+        options,
+        "thought_level",
+        &["thought_level", "effort", "thinking"],
+    );
     let levels: Vec<String> = reasoning
         .map(|option| values(option).into_iter().map(|(value, _)| value).collect())
         .unwrap_or_default();
@@ -772,9 +838,43 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
         .filter_map(|model| model["modelId"].as_str().map(str::to_owned))
         .take(256)
         .collect();
-    let catalog = select("model").and_then(|option| {
-        let current = option["currentValue"].as_str().unwrap_or_default();
-        let offered = values(option);
+    let model_source = select_config_option(options, "model", &["model"])
+        .map(|option| {
+            (
+                option["currentValue"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                values(option),
+            )
+        })
+        .or_else(|| {
+            let models = result.get("models")?.as_object()?;
+            let offered: Vec<(String, String)> = models
+                .get("availableModels")?
+                .as_array()?
+                .iter()
+                .filter_map(|model| {
+                    let id = model["modelId"].as_str()?;
+                    Some((
+                        id.to_owned(),
+                        model["name"].as_str().unwrap_or(id).to_owned(),
+                    ))
+                })
+                .take(256)
+                .collect();
+            (!offered.is_empty()).then(|| {
+                (
+                    models
+                        .get("currentModelId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    offered,
+                )
+            })
+        });
+    let catalog = model_source.and_then(|(current, offered)| {
         let named = acp_levels::names_levels(&combined, &levels, |model| {
             offered.iter().any(|(id, _)| id == model)
         });
@@ -795,7 +895,7 @@ fn opened(result: &Value, observed_at: u64) -> Opened {
             })
             .collect::<Vec<_>>();
         let mut catalog = super::observed_catalog(models, observed_at)?;
-        catalog.catalog.default_model = option["currentValue"].as_str().map(str::to_owned);
+        catalog.catalog.default_model = (!current.is_empty()).then(|| current.clone());
         catalog.reasoning_observed_at = Some(
             catalog
                 .models
@@ -1385,5 +1485,80 @@ mod tests {
             .unwrap();
         assert_eq!(probed.snapshot.status, UsageStatus::Warning);
         assert_eq!(agent.sessions(), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn generic_opened_parses_category_and_id_fallback_config_options() {
+        // Provider with `id: "effort"` and `category: "thought_level"` (OpenCode)
+        // and `id: "thinking"` without `category` (fallback).
+        for (reasoning_option, expected_default) in [
+            (
+                json!({"id": "effort", "category": "thought_level", "type": "select",
+                       "currentValue": "medium",
+                       "options": [{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}]}),
+                "medium",
+            ),
+            (
+                json!({"id": "thinking", "type": "select",
+                       "currentValue": "high",
+                       "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]}),
+                "high",
+            ),
+        ] {
+            let result = opened(
+                &json!({
+                    "sessionId": "session-1",
+                    "configOptions": [
+                        {"id": "model", "category": "model", "type": "select", "currentValue": "prov/a",
+                         "options": [
+                             {"value": "prov/a", "name": "Model A"},
+                             {"value": "prov/b", "name": "Model B"}
+                         ]},
+                        reasoning_option,
+                    ]
+                }),
+                100,
+            );
+            assert!(result.signed_in);
+            let catalog = result.catalog.unwrap();
+            assert_eq!(catalog.default_model.as_deref(), Some("prov/a"));
+            assert_eq!(catalog.default_effort(None), Some(expected_default));
+            assert_eq!(catalog.models[0].reasoning.len(), 2);
+            assert!(catalog.models[1].reasoning.is_empty());
+        }
+
+        // Legacy `models` fallback when `configOptions` omits a model select.
+        let legacy = opened(
+            &json!({
+                "sessionId": "session-legacy",
+                "models": {
+                    "currentModelId": "m-default",
+                    "availableModels": [
+                        {"modelId": "m-default", "name": "Default Model"},
+                        {"modelId": "m-other", "name": "Other Model"}
+                    ]
+                }
+            }),
+            200,
+        );
+        let catalog = legacy.catalog.unwrap();
+        assert_eq!(catalog.default_model.as_deref(), Some("m-default"));
+        assert_eq!(catalog.models.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn generic_probe_session_opens_and_closes_an_acp_agent() {
+        let agent = Agent::new();
+        let mut command = agent.command();
+        command.args(["acp", "--disable-telemetry"]);
+        let opened = probe_session(command, agent.directory.path())
+            .await
+            .unwrap()
+            .value;
+        assert!(opened.signed_in);
+        assert_eq!(opened.version.as_deref(), Some("1.5.18"));
+        assert!(opened.session.is_some());
+        let catalog = opened.catalog.unwrap();
+        assert!(!catalog.models.is_empty());
     }
 }

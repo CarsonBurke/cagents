@@ -280,7 +280,7 @@ impl Cagents {
     ) -> Element<'a, Message> {
         let buttons = widget::row::with_children(vec![
             open_folder,
-            button::secondary("Clone a repository…")
+            button::secondary("Clone a repository")
                 .icon(Icon::Download)
                 .id(widget::Id::new(OPEN_ID))
                 .on_press(send(Action::Open))
@@ -350,7 +350,7 @@ fn form(form: &Form) -> Element<'_, Message> {
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .width(Length::Fill)
                 .into(),
-            button::quiet("Change…")
+            button::quiet("Change")
                 .name("Change where it goes")
                 .on_press(send(Action::ChooseFolder))
                 .into(),

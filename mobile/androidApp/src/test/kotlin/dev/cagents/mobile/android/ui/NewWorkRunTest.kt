@@ -616,4 +616,82 @@ class NewWorkRunTest {
         advanceUntilIdle()
         assertEquals("https://example.com/pull/7\n\nIs it safe?", open("two").prompt)
     }
+
+    @Test
+    fun recoveryUnifiesStartAndOptionsFailuresWithoutDuplicateTryAgain() {
+        assertNull(
+            newWorkRecovery(
+                startError = null,
+                optionsError = null,
+                canStart = true,
+                canReload = true,
+                canStartOver = false,
+                canUseMainCheckout = false,
+            ),
+        )
+        val startOnly = assertNotNull(
+            newWorkRecovery(
+                startError = "That model is no longer offered.",
+                optionsError = null,
+                canStart = true,
+                canReload = true,
+                canStartOver = true,
+                canUseMainCheckout = true,
+            ),
+        )
+        assertEquals("Try again", startOnly.actionLabel)
+        assertFalse(startOnly.refreshesOptions)
+        assertNull(startOnly.secondary)
+        assertTrue(startOnly.canStartOver)
+        assertFalse(startOnly.canUseMainCheckout)
+        assertTrue(startOnly.actionEnabled)
+
+        val optionsOnly = assertNotNull(
+            newWorkRecovery(
+                startError = null,
+                optionsError = "Worktree not found.",
+                canStart = false,
+                canReload = true,
+                canStartOver = false,
+                canUseMainCheckout = true,
+            ),
+        )
+        assertEquals("Refresh options", optionsOnly.actionLabel)
+        assertTrue(optionsOnly.refreshesOptions)
+        assertNull(optionsOnly.secondary)
+        assertTrue(optionsOnly.canUseMainCheckout)
+        assertTrue(optionsOnly.actionEnabled)
+
+        val bothDifferent = assertNotNull(
+            newWorkRecovery(
+                startError = "That model is no longer offered.",
+                optionsError = "Connection lost.",
+                canStart = false,
+                canReload = true,
+                canStartOver = true,
+                canUseMainCheckout = true,
+            ),
+        )
+        assertEquals("That model is no longer offered.", bothDifferent.primary)
+        assertEquals("Couldn't refresh options: Connection lost.", bothDifferent.secondary)
+        assertEquals("Refresh options", bothDifferent.actionLabel)
+        assertTrue(bothDifferent.refreshesOptions)
+        assertTrue(bothDifferent.canStartOver)
+        assertTrue(bothDifferent.canUseMainCheckout)
+        assertTrue(bothDifferent.actionEnabled)
+
+        val bothSame = assertNotNull(
+            newWorkRecovery(
+                startError = "Connection lost.",
+                optionsError = "Connection lost.",
+                canStart = false,
+                canReload = true,
+                canStartOver = false,
+                canUseMainCheckout = false,
+            ),
+        )
+        assertEquals("Connection lost.", bothSame.primary)
+        assertEquals("Couldn't refresh options.", bothSame.secondary)
+        assertEquals("Refresh options", bothSame.actionLabel)
+    }
 }

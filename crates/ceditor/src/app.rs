@@ -616,6 +616,8 @@ pub type Launched = Vec<(Option<LineTarget>, Result<Opened, String>)>;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Formulas in a preview have been rasterized, which drawing it again shows.
+    FormulasDrawn,
     Checkout(checkout::Action),
     Choose(bool),
     Chosen(u64, Result<Option<PathBuf>, String>),
@@ -717,6 +719,8 @@ pub enum Message {
     GoToLine,
     QuickOpenQueryChanged(String),
     QuickOpenStep(cagents_ui_kit::interaction::ListStep),
+    /// The pointer came over a result.
+    QuickOpenPointed(usize),
     QuickOpenActivate,
     /// A row of the palette was chosen: the file it names, or the line
     /// typed when it names none.

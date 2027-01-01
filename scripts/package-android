@@ -182,9 +182,13 @@ def build(ref: str, output: Path, signing_dir: Path):
         git("archive", "--output", str(archive), commit, "mobile", "scripts/gradle-remote",
             "crates/mobile-api/fixtures")
         subprocess.run(["tar", "-xf", archive, "-C", source], check=True)
+        # Gradle enables dependency verification only when this file exists.
+        # Require the copy from the commit we are about to sign.
+        plain_file(source / "mobile/gradle/verification-metadata.xml")
         environment = dict(os.environ, CAGENTS_BUILD_REMOTE=host)
         environment.pop("CAGENTS_GRADLE_LOCAL", None)
-        subprocess.run([source / "scripts/gradle-remote", "--", ":androidApp:assembleRelease",
+        subprocess.run([source / "scripts/gradle-remote", "--", "--dependency-verification=strict",
+                        ":androidApp:assembleRelease",
                         f"-Pcagents.releaseVersion={version}", f"-Pcagents.releaseVersionCode={code}"],
                        cwd=source, env=environment, stdin=subprocess.DEVNULL, check=True)
         unsigned = source / UNSIGNED

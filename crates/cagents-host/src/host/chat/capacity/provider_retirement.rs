@@ -12,6 +12,10 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(60);
 const IMMEDIATE_REPLACEMENT_INTERVAL: Duration = Duration::from_secs(1);
 const RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const UNKNOWN_CACHE_IDLE: Duration = Duration::from_secs(30 * 60);
+/// How long after its latest request an idle Codex stops. Its cache doesn't
+/// matter here: OpenAI keeps it, and a resumed thread sends the same
+/// instructions, history and cache key, so it still reads it.
+const CODEX_IDLE: Duration = Duration::from_secs(5 * 60);
 
 #[cfg(target_os = "macos")]
 static WAKE: std::sync::LazyLock<(Mutex<u64>, Condvar)> =
@@ -114,11 +118,17 @@ pub(in crate::host) fn start(host: &SharedHost) -> std::io::Result<()> {
     Ok(())
 }
 
-fn deadline(finished_at: u64, cache_expires_at: Option<u64>) -> u64 {
-    cache_expires_at.map_or_else(
+/// When a provider idle since `finished_at` stops: at `due_at`, where its
+/// latest request says, but never before it finished.
+fn deadline(finished_at: u64, due_at: Option<u64>) -> u64 {
+    due_at.map_or_else(
         || finished_at.saturating_add(UNKNOWN_CACHE_IDLE.as_millis() as u64),
-        |expiry| expiry.max(finished_at),
+        |due_at| due_at.max(finished_at),
     )
+}
+
+fn codex_due_at(requested_at: Option<u64>) -> Option<u64> {
+    requested_at.map(|at| at.saturating_add(CODEX_IDLE.as_millis() as u64))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,7 +241,8 @@ fn exited_outdated_candidate(
 }
 
 impl Candidate {
-    /// Whether the provider has been idle past its prompt cache. A helper from
+    /// Whether the provider has been idle past its prompt cache, or Codex for
+    /// [`CODEX_IDLE`]. A helper from
     /// another version waits as long as any other: after an update every helper
     /// is one, and stopping them all then would have every chat start its
     /// provider again for its next prompt.
@@ -239,20 +250,19 @@ impl Candidate {
         if self.replace_immediately {
             return true;
         }
-        let cache_expires_at = if matches!(self.provider, Provider::Claude | Provider::Codex) {
-            let (activity, context_tokens) = self.handle.prompt_cache();
-            state
-                .services
-                .prompt_cache()
-                .estimate(self.provider, None, activity, context_tokens)
-                .map(|cache| cache.expires_at())
-        } else {
-            None
+        let due_at = match self.provider {
+            Provider::Claude => {
+                let (activity, context_tokens) = self.handle.prompt_cache();
+                state
+                    .services
+                    .prompt_cache()
+                    .estimate(self.provider, None, None, activity, context_tokens)
+                    .map(|cache| cache.expires_at())
+            }
+            Provider::Codex => codex_due_at(self.handle.prompt_cache().0.requested_at),
+            Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
         };
-        now >= deadline(
-            self.finished_at.unwrap_or(observed_idle_at),
-            cache_expires_at,
-        )
+        now >= deadline(self.finished_at.unwrap_or(observed_idle_at), due_at)
     }
 }
 
@@ -847,6 +857,12 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_codex_stops_five_minutes_after_its_latest_request() {
+        assert_eq!(codex_due_at(Some(60_000)), Some(360_000));
+        assert_eq!(codex_due_at(None), None);
+    }
+
+    #[test]
     fn completion_wait_ends_promptly_when_stopped_or_finished() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1135,6 +1151,65 @@ mod tests {
             std::fs::read_to_string(path.parent().unwrap().join("prompts")).unwrap(),
             "prompt\nprompt\n",
         );
+
+        // The next time this ordinary pane stops, a failed phone start leaves
+        // its watch in place. A window can then resume it without leaving the
+        // stopped record behind.
+        send(successor, "EXIT_NOW").unwrap();
+        agent_execution::tests::eventually(
+            || replacement.is_completed(),
+            "the ordinary pane's agent never ended",
+        );
+        let ended = host.lock().unwrap().chats[&successor].current_session();
+        let phone = 21;
+        let _watcher = host.lock().unwrap().register_client(phone);
+        crate::host::chat::process(
+            &host,
+            phone,
+            ClientRequest::ChatAttach {
+                session: ended.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(
+                phone,
+                crate::terminal_ipc::MobileWatch::Conversation(successor),
+            )
+            .unwrap();
+        let refusal = path.parent().unwrap().join("refuse-start-once");
+        std::fs::write(&refusal, "").unwrap();
+        assert!(
+            agent_execution::resume_ended(
+                &host,
+                successor,
+                ended.launch.session_id.as_deref().unwrap()
+            )
+            .is_err()
+        );
+        assert!(
+            !refusal.exists(),
+            "the start must have reached the provider"
+        );
+        assert!(host.watchers().mobile_follows(successor));
+        let ServerResponse::ChatResumePrepared { session } =
+            call(ClientRequest::ChatPrepareResume { source: ended }).unwrap()
+        else {
+            panic!("the window could not prepare the stopped chat");
+        };
+        let ServerResponse::ChatAttached { session, .. } = call(ClientRequest::ChatStart {
+            session,
+            source: None,
+            terminate_source: false,
+            execution_environment: Default::default(),
+        })
+        .unwrap() else {
+            panic!("the window could not reopen the stopped chat");
+        };
+        assert_ne!(session.id, successor);
+        assert!(!host.lock().unwrap().chats.contains_key(&successor));
+        assert!(!host.watchers().mobile_follows(successor));
         crate::host::finish_chat_shutdown(&host).unwrap();
     }
 
@@ -1483,6 +1558,24 @@ mod tests {
         codex_agent_of(host, &Authority::default(), request, root)
     }
 
+    /// A Codex whose turns end at once with "Done.".
+    #[cfg(target_os = "linux")]
+    fn install_idle_codex(root: &std::path::Path) {
+        let home = root.join("home/.codex");
+        agent_execution::tests::install_codex(root);
+        std::fs::write(
+            home.join("fixture-turn.json"),
+            serde_json::json!({
+                "threadId": codex_thread(), "name": "Idle Codex", "items": [], "answer": "Done.",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(home.join("fixture-idle-goal.json"), "null").unwrap();
+        std::fs::write(home.join("fixture-rollouts"), "").unwrap();
+        std::fs::write(home.join("fixture-resume-audit"), "").unwrap();
+    }
+
     /// The same, started by whoever `owner` stands for.
     #[cfg(target_os = "linux")]
     fn codex_agent_of(
@@ -1493,18 +1586,8 @@ mod tests {
     ) -> (crate::model::AgentId, chat::Session, Handle) {
         use crate::agent_execution::HostedSession;
 
-        let home = root.join("home/.codex");
-        agent_execution::tests::install_codex(root);
+        install_idle_codex(root);
         let thread = codex_thread();
-        std::fs::write(
-            home.join("fixture-turn.json"),
-            serde_json::json!({"threadId":thread,"name":"Idle Codex","items":[],"answer":"Done."})
-                .to_string(),
-        )
-        .unwrap();
-        std::fs::write(home.join("fixture-idle-goal.json"), "null").unwrap();
-        std::fs::write(home.join("fixture-rollouts"), "").unwrap();
-        std::fs::write(home.join("fixture-resume-audit"), "").unwrap();
         let Destination::New(spec) = &mut request.destination else {
             unreachable!();
         };
@@ -1637,6 +1720,8 @@ mod tests {
             Some(codex_thread())
         );
         assert_eq!(resumed(), format!("{}\n", codex_thread()));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -1686,12 +1771,15 @@ mod tests {
                 chat::NativeContinuity::Durable { .. }
             )
         };
+        // Codex is ready before it has opened the conversation.
         agent_execution::tests::eventually(
-            || handle.is_ready(),
-            "the chat that was never used did not become ready",
+            || {
+                handle.is_ready()
+                    && handle.confirmed_session_id().as_deref() == Some(UNUSED)
+                    && handle.permission_mode().as_deref() == Some("yolo")
+            },
+            "the chat that was never used did not open under its own ID and mode",
         );
-        assert_eq!(handle.confirmed_session_id().as_deref(), Some(UNUSED));
-        assert_eq!(handle.permission_mode().as_deref(), Some("yolo"));
         assert!(!durable());
 
         handle
@@ -1850,6 +1938,8 @@ mod tests {
         };
         assert!(!snapshot.exited);
         assert_eq!(snapshot.permission_mode.as_deref(), Some("workspaceWrite"));
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2056,6 +2146,8 @@ mod tests {
         assert!(!home.join("fixture-queue-ran.json").exists());
         // The window may end before it has saved its draft.
         assert_eq!(kept_messages(&host, source.id), ["Then update the docs"]);
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
@@ -2165,9 +2257,40 @@ mod tests {
             ""
         );
 
+        // A window still open on the stopped provider loses its old
+        // subscription. It must learn this without sending a command.
+        let reader = 23;
+        let read = |request| crate::host::chat::process(&host, reader, request);
+        read(ClientRequest::ChatAttach {
+            session: source.clone(),
+        })
+        .unwrap();
+        let updates = {
+            let mut state = host.lock().unwrap();
+            state.chats[&source.id]
+                .stream()
+                .set_visibility(reader, true)
+                .unwrap();
+            state.register_client(reader)
+        };
         let runtime = root.join("receipts");
         keep_receipts(&host, &runtime);
         let resumed = resume().unwrap();
+        updates.close_after_drain();
+        assert!(std::iter::from_fn(|| updates.pop()).any(|frame| matches!(
+            frame.into_message(),
+            ServerMessage::ChatChanged { chat_id } if chat_id == source.id
+        )));
+        let denied = read(ClientRequest::ChatRead {
+            chat_id: source.id,
+            after_generation: None,
+        })
+        .unwrap_err();
+        assert_eq!(
+            denied.code,
+            crate::terminal_ipc::ProtocolErrorCode::PermissionDenied
+        );
+        assert_eq!(denied.message, chat::failure::NOT_ATTACHED);
         assert!(!resumed.already_running);
         assert_eq!(
             resumed.note.as_deref(),
@@ -2184,6 +2307,7 @@ mod tests {
         }
 
         // No window has shown it when it crashes again with others queued.
+        drop(handle);
         let handle = host.lock().unwrap().chats[&source.id].handle();
         let later = ["Then update the changelog"];
         queue_messages(&handle, root, &later);
@@ -2203,9 +2327,491 @@ mod tests {
                 .count(),
             1
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);
+    }
+
+    /// The daemon that follows the one that ran `source`, on the same store
+    /// and boot, with `client` connected. The one before must be gone.
+    #[cfg(target_os = "linux")]
+    fn replacement_daemon(
+        path: &std::path::Path,
+        source: &chat::Session,
+        client: ClientId,
+    ) -> SharedHost {
+        use crate::{
+            host::state::{HostLock, HostState},
+            model::{HostIncarnation, HostSessionId},
+        };
+
+        let mut state = HostState::new(HostSessionProof {
+            host_session_id: HostSessionId::new("replacement-fixture"),
+            host_incarnation: HostIncarnation::new("replacement-fixture"),
+            boot_id: source.proof.as_ref().unwrap().boot_id.clone(),
+        });
+        state.install_model(crate::host::model::Registry::at(path).unwrap());
+        state.register_client(client);
+        Arc::new(HostLock::new(state))
+    }
+
+    /// What a window asks of the daemon for a saved chat: as it opens, and
+    /// once the person writes in one that has stopped.
+    #[cfg(target_os = "linux")]
+    struct SavedWindow<'a> {
+        host: &'a SharedHost,
+        source: &'a chat::Session,
+        home: &'a std::path::Path,
+        /// The pane of a chat without an agent.
+        pane: Option<crate::terminal_ipc::PaneResumeOrigin>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SavedWindow<'_> {
+        const CLIENT: ClientId = 17;
+
+        fn prepare(&self) -> Result<chat::Session, ProtocolError> {
+            let source = self.source.clone();
+            let request = match self.pane.clone() {
+                Some(origin) => ClientRequest::ChatPreparePaneResume {
+                    origin: Box::new(origin),
+                    source,
+                    with_queue: false,
+                },
+                None => ClientRequest::ChatPrepareResume { source },
+            };
+            crate::host::chat::process(self.host, Self::CLIENT, request).map(|response| {
+                let ServerResponse::ChatResumePrepared { session } = response else {
+                    panic!("Codex did not prepare its stopped conversation");
+                };
+                session
+            })
+        }
+
+        fn started(&self) -> String {
+            std::fs::read_to_string(self.home.join("fixture-resume-audit")).unwrap()
+        }
+
+        /// Neither opening the chat nor writing in it starts another Codex,
+        /// and nothing says that this one stopped.
+        fn assert_may_still_run(&self) {
+            use crate::host::chat::upgrade_resolution::{resolve, resolve_existing};
+
+            for refused in [
+                resolve_existing(self.host, Self::CLIENT, self.source).map(drop),
+                resolve(self.host, Self::CLIENT, self.source).map(drop),
+            ] {
+                let refused = refused.unwrap_err();
+                assert_ne!(refused.code, ProtocolErrorCode::TerminalNotFound);
+                assert!(refused.retryable, "{refused:?}");
+            }
+            // A chat whose helper is there is to be joined, not replaced.
+            match self.prepare() {
+                Ok(same) => assert_eq!(&same, self.source),
+                Err(refused) => assert!(refused.retryable, "{refused:?}"),
+            }
+            assert_eq!(self.started(), "");
+            assert!(
+                !self
+                    .host
+                    .lock()
+                    .unwrap()
+                    .chats
+                    .contains_key(&self.source.id)
+            );
+        }
+
+        /// The chat opens as one that stopped, which starts nothing, and what
+        /// the person writes then starts one Codex on the same conversation.
+        fn assert_continues_when_asked(&self) -> Handle {
+            use crate::host::chat::upgrade_resolution::{resolve, resolve_existing};
+
+            for opened in [
+                resolve_existing(self.host, Self::CLIENT, self.source),
+                resolve(self.host, Self::CLIENT, self.source),
+            ] {
+                let stopped = opened.unwrap_err();
+                assert_eq!(
+                    stopped.code,
+                    ProtocolErrorCode::TerminalNotFound,
+                    "{stopped:?}"
+                );
+                assert!(stopped.retryable);
+            }
+            assert_eq!(self.started(), "");
+            let reopened = self.prepare().unwrap();
+            assert_eq!(reopened.id, self.source.id);
+            assert_ne!(reopened.proof, self.source.proof);
+            assert_eq!(
+                self.prepare().unwrap(),
+                reopened,
+                "asking again starts another Codex"
+            );
+            assert_eq!(self.started(), format!("{}\n", codex_thread()));
+            let handle = self.host.lock().unwrap().chats[&reopened.id].handle();
+            assert_eq!(
+                handle.confirmed_session_id().as_deref(),
+                Some(codex_thread())
+            );
+            handle
+        }
+    }
+
+    /// Its helper goes with it and leaves no record, so only the processes
+    /// there are can show the next daemon that it ended (#12246).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_chat_that_ended_before_its_daemon_was_replaced_continues_when_asked() {
+        use crate::{
+            daemon::holder_registry::{self as registry, Kind},
+            host::chat::{CrashResume, lost_codex_owner_close_tests::CodexProcess},
+        };
+
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_that_ended_before_its_daemon_was_replaced_continues_when_asked").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let (_, source, handle) = codex_agent(&host, request, root);
+        assert!(source.native_continuity.retains_provider());
+        let mode = handle.permission_mode();
+        crash_codex(&host, &source, &handle, &CrashResume::Ready);
+        drop((handle, broker, host_lease, host));
+        let control = registry::socket(&registry::directory(Kind::Native).unwrap(), source.id);
+        assert_eq!(registry::execution_record(&control).unwrap(), None);
+
+        let host = replacement_daemon(&path, &source, SavedWindow::CLIENT);
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let window = SavedWindow {
+            host: &host,
+            source: &source,
+            home: &root.join("home/.codex"),
+            pane: None,
+        };
+        // Somebody has the conversation open in a terminal.
+        let elsewhere = CodexProcess::new(root, &["resume", codex_thread()]);
+        window.assert_may_still_run();
+        drop(elsewhere);
+        // Codex was installed again since, in a folder of its new version.
+        let moved = move_codex(root);
+        let successor = window.assert_continues_when_asked();
+        let environment = successor.execution_environment();
+        assert_eq!(
+            crate::account::probe::find_executable(
+                "codex",
+                environment.0.get("PATH").map(std::ffi::OsStr::new)
+            ),
+            Some(moved)
+        );
+        assert_eq!(successor.permission_mode(), mode);
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop((broker, host_lease));
+    }
+
+    /// A helper that can't be reached may still run its Codex. Once both are
+    /// gone the chat continues, without the work they were at.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_chat_whose_helper_cannot_be_reached_waits_until_that_has_ended() {
+        use crate::daemon::holder_registry::{self as registry, Kind, Process};
+
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_whose_helper_cannot_be_reached_waits_until_that_has_ended").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        let (agent, source, handle) = codex_agent(&host, request, root);
+        std::fs::write(home.join("fixture-turn-pause"), "60").unwrap();
+        let turns = home.join("fixture-turn-audit.json");
+        std::fs::write(&turns, "[]").unwrap();
+        let turns = || {
+            let turns = std::fs::read_to_string(&turns).unwrap();
+            serde_json::from_str::<Vec<serde_json::Value>>(&turns).unwrap()
+        };
+        let (cut_off, _) = agent_execution::prompt(
+            &host,
+            &Authority::default(),
+            Submit {
+                name: None,
+                destination: Destination::Existing(agent),
+                prompt: "Fix the test".into(),
+                idempotency_key: "cut-off".into(),
+            },
+            false,
+        )
+        .unwrap();
+        agent_execution::tests::eventually(
+            || turns().len() == 1 && handle.finished_at().is_none(),
+            "the second turn never began",
+        );
+        handle.preserve_for_restart().unwrap();
+        drop((handle, broker, host_lease, host));
+
+        let control = registry::socket(&registry::directory(Kind::Native).unwrap(), source.id);
+        let owner = registry::execution_record(&control).unwrap().unwrap();
+        std::fs::remove_file(&control).unwrap();
+        let host = replacement_daemon(&path, &source, SavedWindow::CLIENT);
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let window = SavedWindow {
+            host: &host,
+            source: &source,
+            home: &home,
+            pane: None,
+        };
+        let gone = |process: &Process| {
+            // This test started them, so they wait for it to notice.
+            unsafe { libc::waitpid(process.pid, std::ptr::null_mut(), libc::WNOHANG) };
+            Process::read(process.pid).is_err()
+        };
+        assert!(owner.holder.is_current() && owner.root.is_current());
+        window.assert_may_still_run();
+        // Codex has ended, but not the helper that could start more of it.
+        unsafe {
+            libc::kill(owner.holder.pid, libc::SIGSTOP);
+            libc::kill(-owner.root.pid, libc::SIGKILL);
+        }
+        window.assert_may_still_run();
+        unsafe { libc::kill(owner.holder.pid, libc::SIGKILL) };
+        agent_execution::tests::eventually(
+            || gone(&owner.holder) && gone(&owner.root),
+            "the helper and its Codex did not end",
+        );
+
+        cut_off_last_turn(&home);
+        let successor = window.assert_continues_when_asked();
+        assert_says_interrupted(&successor);
+        let run = settled(&host, cut_off.run.id);
+        assert_eq!(run.state, State::Cancelled, "{run:?}");
+        assert_eq!(turns().len(), 1, "the unfinished work was sent again");
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop((broker, host_lease));
+    }
+
+    /// Moves Codex to a folder that only the shell knows of, as a version
+    /// manager does with an update. The test runs with its own programs only.
+    #[cfg(target_os = "linux")]
+    fn move_codex(root: &std::path::Path) -> std::path::PathBuf {
+        use crate::account::probe::find_executable;
+
+        let moved = root.join("next-version/codex");
+        std::fs::create_dir(moved.parent().unwrap()).unwrap();
+        std::fs::rename(root.join("bin/codex"), &moved).unwrap();
+        agent_execution::tests::set_shell_path(root, &["bin", "tools", "next-version"]);
+        let own = std::env::var_os("PATH").unwrap();
+        let shell = crate::host::chat::daemon_shell_search_path(None, true).unwrap();
+        for folder in std::env::split_paths(&own).chain(std::env::split_paths(&shell)) {
+            assert!(
+                folder.starts_with(root),
+                "a Codex outside the fixture could start: {folder:?}"
+            );
+        }
+        assert_eq!(find_executable("codex", Some(own.as_os_str())), None);
+        assert_eq!(
+            find_executable("codex", Some(shell.as_os_str())),
+            Some(moved.clone())
+        );
+        moved
+    }
+
+    /// The fixture saves only the turns it finished. Codex also has the one it
+    /// was cut off in.
+    #[cfg(target_os = "linux")]
+    fn cut_off_last_turn(home: &std::path::Path) {
+        let rollouts = crate::account::handoff::codex_histories(home, codex_thread()).unwrap();
+        let saved = rollouts[0].with_file_name(format!("turn-{}.json", codex_thread()));
+        let mut state: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&saved).unwrap()).unwrap();
+        state["latest"]["status"] = "inProgress".into();
+        std::fs::write(&saved, state.to_string()).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn assert_says_interrupted(handle: &Handle) {
+        agent_execution::tests::eventually(
+            || {
+                handle
+                    .snapshot(None)
+                    .is_some_and(|snapshot| snapshot.detail == chat::TURN_INTERRUPTED)
+            },
+            "the chat doesn't say that its last turn was cut off",
+        );
+    }
+
+    /// A chat somebody started in a pane has no agent, and so no run that
+    /// could say that its work was cut off. It has the settings it was started
+    /// with, whatever the daemon's own are.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_codex_chat_without_an_agent_that_was_killed_continues_from_its_pane() {
+        use crate::{
+            host::chat::CrashResume,
+            model::{CardId, CardKind},
+            terminal_ipc::{PaneChatStart, PaneResumeOrigin},
+            workspace_model::{
+                ModelEdit,
+                views::{Change, Pane, Scope},
+            },
+        };
+        const GATEWAY: (&str, &str) = ("OPENAI_BASE_URL", "https://example.invalid");
+
+        if agent_execution::tests::isolated_with_own_programs("host::chat::capacity::provider_retirement::tests::a_codex_chat_without_an_agent_that_was_killed_continues_from_its_pane").is_some() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let root = path.parent().unwrap();
+        let home = root.join("home/.codex");
+        install_idle_codex(root);
+        let turns = home.join("fixture-turn-audit.json");
+        std::fs::write(&turns, "[]").unwrap();
+        let turns = || {
+            let turns = std::fs::read_to_string(&turns).unwrap();
+            serde_json::from_str::<Vec<serde_json::Value>>(&turns)
+                .unwrap()
+                .len()
+        };
+        host.lock().unwrap().register_client(SavedWindow::CLIENT);
+        let Destination::New(spec) = request.destination else {
+            unreachable!();
+        };
+        let mut draft = chat::fresh_session(
+            Provider::Codex,
+            TerminalId::new(),
+            spec.target.directory.clone(),
+            &crate::account::Account::system(Provider::Codex),
+        )
+        .unwrap();
+        let (name, value) = GATEWAY;
+        assert!(std::env::var_os(name).is_none());
+        let settings = &mut draft.launch.recipe.environment;
+        settings.insert(name.into(), value.into());
+        let card = CardId::new();
+        let scope = Scope::Worktree {
+            repository: spec.target.repository,
+            path: spec.target.directory,
+        };
+        let registry = agent_execution::registry(&host).unwrap();
+        let identity = {
+            let mut store = registry.lock().unwrap();
+            store
+                .apply(&ModelEdit::SeedView {
+                    scope: scope.clone(),
+                    panes: vec![Pane {
+                        id: card,
+                        title: "Codex".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        kind: CardKind::Chat(draft.clone()),
+                        scope: None,
+                    }],
+                    closed: vec![],
+                })
+                .unwrap();
+            store.model().unwrap().identity
+        };
+        let started = crate::host::chat::process(
+            &host,
+            SavedWindow::CLIENT,
+            ClientRequest::ChatStartInPane {
+                pane: PaneChatStart {
+                    registry: identity,
+                    card,
+                    source: draft.clone(),
+                    allow_local: false,
+                },
+                session: chat::Session {
+                    id: TerminalId::new(),
+                    ..draft
+                },
+                execution_environment: Default::default(),
+            },
+        );
+        let ServerResponse::ChatAttached { session, .. } = started.unwrap() else {
+            panic!("the pane did not start its chat");
+        };
+        let handle = host.lock().unwrap().chats[&session.id].handle();
+        agent_execution::tests::eventually(|| handle.is_ready(), "Codex did not become ready");
+        handle
+            .command(chat::Command::Prompt {
+                text: "Read the test".into(),
+                attachments: Vec::new(),
+                mode: chat::PromptMode::Send,
+            })
+            .unwrap();
+        let current = || host.lock().unwrap().chats[&session.id].current_session();
+        agent_execution::tests::eventually(
+            || handle.finished_at().is_some() && current().native_continuity.retains_provider(),
+            "the first turn did not finish",
+        );
+        long_turn(&handle, root);
+        assert_eq!(turns(), 2);
+        let source = current();
+        // The window saves what it is attached to.
+        let view = registry
+            .lock()
+            .unwrap()
+            .view_snapshot(&scope)
+            .unwrap()
+            .0
+            .unwrap();
+        let before = view.panes[0].clone();
+        let mut pane = before.clone();
+        pane.kind = CardKind::Chat(source.clone());
+        crate::host::workspace::edit(
+            &host,
+            SavedWindow::CLIENT,
+            ModelEdit::ChangeView {
+                scope,
+                expected_revision: view.revision,
+                operation: uuid::Uuid::new_v4(),
+                change: Change::Update { before, pane },
+            },
+        )
+        .unwrap();
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .agent_for_session(source.id)
+                .unwrap()
+                .is_none()
+        );
+        crash_codex(&host, &source, &handle, &CrashResume::Ready);
+        drop((handle, registry, broker, host_lease, host));
+        cut_off_last_turn(&home);
+
+        let host = replacement_daemon(&path, &source, SavedWindow::CLIENT);
+        let host_lease = lease(&host);
+        let broker = notifications(&host);
+        let window = SavedWindow {
+            host: &host,
+            source: &source,
+            home: &home,
+            pane: Some(PaneResumeOrigin {
+                registry: identity,
+                card,
+                source: source.clone(),
+            }),
+        };
+        let successor = window.assert_continues_when_asked();
+        assert_says_interrupted(&successor);
+        assert_eq!(turns(), 2, "the unfinished work was sent again");
+        let settings = successor.recovery_environment();
+        assert_eq!(settings.get(name).map(String::as_str), Some(value));
+        crate::host::finish_chat_shutdown(&host).unwrap();
+        drop((broker, host_lease));
     }
 
     /// Parks a Codex chat and opens it again, on another daemon with
@@ -2217,7 +2823,7 @@ mod tests {
         let network = meanwhile == Meanwhile::ProjectWithNetworkOff;
         let turn_off = network || meanwhile == Meanwhile::ProjectOff;
         let exact = format!("host::chat::capacity::provider_retirement::tests::{test_name}");
-        if agent_execution::tests::isolated(&exact).is_some() {
+        if agent_execution::tests::isolated_with_own_programs(&exact).is_some() {
             return;
         }
         let (mut host, request, path) = fixture();
@@ -2374,24 +2980,11 @@ mod tests {
             return;
         }
         if replace_daemon {
-            use crate::{
-                host::state::{HostLock, HostState},
-                model::{HostIncarnation, HostSessionId},
-            };
-            let old_proof = source.proof.clone().unwrap();
             assert!(source.native_continuity.retains_provider());
             drop(broker);
             drop(host_lease);
             drop(host);
-            let fresh = HostSessionProof {
-                host_session_id: HostSessionId::new("replacement-fixture"),
-                host_incarnation: HostIncarnation::new("replacement-fixture"),
-                boot_id: old_proof.boot_id,
-            };
-            let mut state = HostState::new(fresh.clone());
-            state.install_model(crate::host::model::Registry::at(&path).unwrap());
-            state.register_client(client);
-            host = std::sync::Arc::new(HostLock::new(state));
+            host = replacement_daemon(&path, &source, client);
             host_lease = lease(&host);
             broker = notifications(&host);
 
@@ -2414,6 +3007,7 @@ mod tests {
                 host::chat::codex_reconnect::CONFIRMING,
                 upgrade::handoff::CODEX_RECONNECT_CONFIRMATION,
             };
+            move_codex(root);
             let prepare = || -> chat::Session {
                 let ServerResponse::ChatResumePrepared { session } = crate::host::chat::process(
                     &host,
@@ -3091,6 +3685,9 @@ mod tests {
         assert!(running.is_ready() && running.provider_running());
         assert_ne!(resumed.id, source.id);
         assert!(ended(control.hosted_chat(source.id, false)));
+        // A message that was on its way as it was resumed goes there too.
+        let late = control.hosted_chat(source.id, true).unwrap().unwrap();
+        assert_eq!(late.id, resumed.id);
         // Asked again, it answers with what already runs.
         let again = control.hosted_chat(resumed.id, true).unwrap().unwrap();
         assert_eq!(again.id, resumed.id);
@@ -3104,6 +3701,189 @@ mod tests {
                 "{file}"
             );
         }
+        drop(control);
+        server.join().unwrap();
+        crate::host::finish_chat_shutdown(&host).unwrap();
+    }
+
+    #[test]
+    #[cfg_attr(
+        target_os = "macos",
+        ignore = "the retained fixture adopts escaped descendants as a subreaper, which Darwin lacks (#4045)"
+    )]
+    fn a_phone_lists_an_ended_chat_while_a_pane_shows_it_and_resumes_it_by_name() {
+        use crate::{
+            agent_execution::Placement,
+            control::{ControlClient, ControlError},
+            model::{CardId, CardKind, ChannelId},
+            terminal_ipc::MobileWatch,
+            workspace_model::{ModelEdit, views::Pane},
+        };
+
+        if isolated_retained() {
+            return;
+        }
+        let (host, request, path) = fixture();
+        let _lease = lease(&host);
+        let _notifications = notifications(&host);
+        let project = path.parent().unwrap().join("project");
+        let accepted =
+            agent_execution::submit(&host, &Authority::default(), request.clone()).unwrap();
+        assert_eq!(settled(&host, accepted.run.id).state, State::Succeeded);
+        let (source, conversation) = confirmed_conversation(&host, &path, &accepted);
+        let handle = host.lock().unwrap().chats[&source.id].handle();
+        let exiting = agent_execution::submit(
+            &host,
+            &Authority::default(),
+            Submit {
+                destination: Destination::Existing(accepted.agent.id),
+                prompt: "EXIT_NOW".into(),
+                idempotency_key: "exit".into(),
+                ..request
+            },
+        )
+        .unwrap();
+        settled(&host, exiting.run.id);
+        agent_execution::tests::eventually(|| handle.is_completed(), "the provider never exited");
+        assert!(!handle.provider_parked());
+
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = Arc::clone(&host);
+        let server =
+            std::thread::spawn(move || crate::host::client::serve_fixture_user(peer, 19, shared));
+        let mut control = ControlClient::from_stream(stream).unwrap();
+        let listed = || {
+            agent_execution::sessions_for_phone(&host, &Authority::default())
+                .unwrap()
+                .into_iter()
+                .find(|member| member.session.id == source.id)
+        };
+
+        // No pane shows it, so it has ended for the phone too.
+        assert_eq!(listed(), None);
+        for resume in [false, true] {
+            assert!(matches!(
+                control.hosted_chat(source.id, resume),
+                Err(ControlError::Remote {
+                    code: ProtocolErrorCode::TerminalNotFound,
+                    ..
+                })
+            ));
+        }
+
+        let channel = ChannelId::new();
+        {
+            let model = agent_execution::registry(&host).unwrap();
+            let mut model = model.lock().unwrap();
+            model
+                .apply(&ModelEdit::CreateChannel {
+                    id: channel,
+                    repository: project.clone(),
+                    title: "Login".into(),
+                    title_source: Default::default(),
+                    checkout: None,
+                })
+                .unwrap();
+            model
+                .apply(&ModelEdit::SeedView {
+                    scope: Placement::Channel(channel),
+                    closed: vec![],
+                    panes: vec![Pane {
+                        id: CardId::from_uuid(accepted.agent.id.as_uuid()),
+                        title: "Worker".into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 1.0,
+                        kind: CardKind::Chat(source.clone()),
+                        scope: Some(project),
+                    }],
+                })
+                .unwrap();
+        }
+        let member = listed().expect("a pane shows the ended chat");
+        assert!(!member.exited, "a message goes on with it: {member:?}");
+        let found = control.hosted_chat(source.id, false).unwrap().unwrap();
+        assert_eq!(found.id, source.id);
+        let watching = 17;
+        let _phone = host.lock().unwrap().register_client(watching);
+        crate::host::chat::process(
+            &host,
+            watching,
+            ClientRequest::ChatAttach {
+                session: source.clone(),
+            },
+        )
+        .unwrap();
+        host.lock()
+            .unwrap()
+            .watch_mobile(watching, MobileWatch::Conversation(source.id))
+            .expect("an ended chat can be opened on the phone");
+        assert!(
+            handle.is_completed(),
+            "listing and opening a chat must not start its agent"
+        );
+
+        // A stale view of a parked chat cannot authorize a fresh start.
+        assert!(matches!(
+            control.hosted_chat(source.id, true),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+        assert!(matches!(
+            control.restart_hosted_chat(source.id, "unrelated"),
+            Err(ControlError::Remote {
+                code: ProtocolErrorCode::NotAdmitted,
+                ..
+            })
+        ));
+
+        // The first replacement exits before confirming the conversation.
+        // The watch still names the original chat and can send again.
+        std::fs::write(path.parent().unwrap().join("refuse-start-once"), "").unwrap();
+        let refusal = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap_err();
+        assert!(
+            matches!(
+                refusal,
+                ControlError::Remote {
+                    code: ProtocolErrorCode::NotAdmitted,
+                    ..
+                }
+            ),
+            "{refusal:?}"
+        );
+        assert!(listed().is_some_and(|member| !member.exited));
+        assert!(host.watchers().mobile_follows(source.id));
+        assert_eq!(
+            control.hosted_chat(source.id, false).unwrap().unwrap().id,
+            source.id
+        );
+        let resumed = control
+            .restart_hosted_chat(source.id, &conversation)
+            .unwrap()
+            .unwrap()
+            .session;
+        assert_ne!(resumed.id, source.id);
+        assert!(!host.lock().unwrap().chats.contains_key(&source.id));
+        assert!(!host.watchers().mobile_follows(source.id));
+        assert_eq!(listed(), None);
+        assert_eq!(
+            resumed.launch.session_id.as_deref(),
+            Some(conversation.as_str())
+        );
+        let running = host.lock().unwrap().chats[&resumed.id].handle();
+        assert!(running.is_ready() && running.provider_running());
+        assert_eq!(
+            std::fs::read_to_string(path.parent().unwrap().join("spawns"))
+                .unwrap()
+                .lines()
+                .count(),
+            3
+        );
         drop(control);
         server.join().unwrap();
         crate::host::finish_chat_shutdown(&host).unwrap();
@@ -3736,6 +4516,9 @@ mod tests {
             || reopened_after_stop.permission_mode().as_deref() == Some("readOnly"),
             "resumed stopped Codex chat did not keep settings changed while running",
         );
+        // The daemon waits for chats that somebody still holds.
+        drop(handle);
+        drop(reopened);
         crate::host::finish_chat_shutdown(&host).unwrap();
         drop(broker);
         drop(host_lease);

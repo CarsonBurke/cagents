@@ -619,6 +619,7 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
             .0
             .borrow()
             .held
+            .is_some()
     };
     assert!(held(&tree), "a press over the transcript holds it");
     element.as_widget_mut().update(
@@ -3568,72 +3569,6 @@ fn native_geometry_updates_the_reader_without_echoing_a_model_message() {
 }
 
 #[test]
-fn wheeling_out_of_failed_unfetched_history_reports_the_retry_visibility_change() {
-    let renderer = crate::app::tests::headless_renderer();
-    let observations: Observations = Default::default();
-    let target = Target {
-        card: CardId::new(),
-        generation: 0,
-    };
-    let history = crate::chat::HistoryExtent {
-        unfetched: Some(60),
-        ..Default::default()
-    };
-    let mut element = Observed {
-        observations: observations.clone(),
-        history: History {
-            unloaded: view::Unloaded {
-                before: 600.0,
-                after: 0.0,
-            },
-            earlier_failure: Some(history),
-            ..History::default()
-        },
-        ..Observed::new(target)
-    }
-    .view(widget::Space::new().height(1_400.0).width(Length::Fill));
-    let bounds = Rectangle::with_size(Size::new(400.0, 400.0));
-    let limits = layout::Limits::new(Size::ZERO, bounds.size());
-    let mut tree = Tree::new(&element);
-    let node = element
-        .as_widget_mut()
-        .layout(&mut tree, &renderer, &limits);
-    operated(&mut element, &mut tree, &node, &renderer, SetBottom(650.0));
-    let mut report = |event, messages: &mut Vec<Message>| {
-        element.as_widget_mut().update(
-            &mut tree,
-            &event,
-            Layout::new(&node),
-            mouse::Cursor::Available(iced::Point::new(50.0, 50.0)),
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut Shell::new(messages),
-            &bounds,
-        );
-    };
-    report(
-        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
-        &mut Vec::new(),
-    );
-    assert_eq!(
-        observations.borrow()[&None].unfetched_target(history),
-        Some(view::Sought::Unfetched)
-    );
-    let mut messages = Vec::new();
-    report(
-        Event::Mouse(mouse::Event::WheelScrolled {
-            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -100.0 },
-        }),
-        &mut messages,
-    );
-    assert!(matches!(
-        messages.as_slice(),
-        [Message::ChatUi(Action::HistoryViewportChanged(found))] if *found == target
-    ));
-    assert_eq!(observations.borrow()[&None].unfetched_target(history), None);
-}
-
-#[test]
 fn a_replaced_history_window_wakes_deferred_navigation_once_without_a_scroll() {
     use iced::runtime::{UserInterface, user_interface::Cache};
 
@@ -4180,7 +4115,7 @@ fn the_kept_halves_end_at_the_rows_of_the_items_a_slide_drops() {
     );
     // A held thumb asks only at the edge: a page landing mid-drag would
     // move the view under it.
-    anchor.held = true;
+    anchor.held = Some(Press::begin(mouse::Button::Left));
     assert!(
         anchor
             .kept(None, &items, Pivot { index: 2, items: 5 })

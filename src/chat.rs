@@ -457,8 +457,8 @@ pub enum Recovery {
     /// socket could not be found or connected, the connection closed before
     /// its handshake, or the daemon speaks another protocol. Nothing was
     /// requested, so the conversation it would have moved is untouched.
-    /// An attach-only restore that reached no daemon says so too: what it
-    /// waits on is the daemon, or the device that hosts it.
+    /// A restore that reached no daemon says so too: what it waits on is the
+    /// daemon, or the device that hosts it, and it is still to be made.
     Unreached,
     /// An attach-only restore reached the device, but no cagents daemon runs
     /// there, as after the device restarted or was updated. Nothing was
@@ -478,6 +478,10 @@ pub enum Recovery {
     /// The daemon refused this start and reported that repeating it cannot help.
     /// Keep the saved conversation and diagnostic without offering a retry.
     Blocked,
+    /// The daemon couldn't rule out an earlier owner. It can check again
+    /// after that process ends. Older daemons also report this when they
+    /// cannot check until the computer restarts.
+    RecheckOwner,
     /// A [`Self::Blocked`] refusal that a restart of this computer lifts: the
     /// daemon cannot prove that an earlier process of this boot no longer
     /// holds the conversation, and a new boot proves every such process gone.
@@ -526,6 +530,7 @@ impl Recovery {
         matches!(
             self,
             Self::Blocked
+                | Self::RecheckOwner
                 | Self::AfterRestart
                 | Self::UpdateRecovery
                 | Self::UpdateStopped
@@ -706,6 +711,16 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Whether `other` is this very picture or file, whatever else is known
+    /// of either.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+            (None, None) => self.path == other.path,
+            _ => false,
+        }
+    }
+
     pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -1647,6 +1662,13 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
     )]
     pub fork_made: Option<ForkMade>,
+    /// Which work keeps an earlier grant, even while full access covers it.
+    /// An older connection cannot identify the holder.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_granted_access"
+    )]
+    pub granted_access: Option<permission_mode::GrantedAccess>,
 }
 
 impl Snapshot {
@@ -1656,6 +1678,19 @@ impl Snapshot {
         self.next_permission_mode
             .as_deref()
             .or(self.permission_mode.as_deref())
+    }
+
+    /// A grant can outlast the parent turn. After reconnecting, the daemon
+    /// remembers it before the provider reports any running subagents.
+    pub fn waiting_on_subagent_access(&self) -> bool {
+        self.granted_access.as_ref().map_or_else(
+            || {
+                self.permission_mode.is_none()
+                    && self.next_permission_mode.is_some()
+                    && self.a_subagent_runs()
+            },
+            |access| access.holder != permission_mode::GrantHolder::Turn,
+        )
     }
 
     /// Whether an agent that the conversation started runs, as far as is known.
@@ -1675,43 +1710,48 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
-            RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, GRANTED_ACCESS,
+            HISTORY_EXTENTS, NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING,
+            READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing,
+            decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 15));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(BACKGROUND_WORK) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(RETURNED_DRAFTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(NEXT_PERMISSION_MODE) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+        }
+        if decoding_before(GRANTED_ACCESS) {
+            // chat.open_history.v1 recorded this snapshot as a named struct.
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1).keeping_names());
         }
         Self::deserialize(deserializer)
     }
@@ -2954,10 +2994,7 @@ impl SideQuestion {
     /// [capabilities](Capabilities::side_questions).
     pub fn native(provider: crate::agent::Provider) -> bool {
         use crate::agent::Provider;
-        match provider {
-            Provider::Claude | Provider::Codex => true,
-            Provider::Antigravity | Provider::Muse | Provider::Omp => false,
-        }
+        matches!(provider, Provider::Claude | Provider::Codex)
     }
 
     /// Why `provider` can't answer one here, for a person who asked.
@@ -5564,6 +5601,10 @@ pub enum Event {
     #[cfg(feature = "host")]
     #[serde(skip)]
     UnknownTurnRestored(UnknownTurnOutcome),
+    /// A change to the scope of an earlier grant, even if the next mode is unchanged.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    GrantedAccess(Option<permission_mode::GrantedAccess>),
     /// Append bytes to a running tool's input in the daemon's transcript store.
     #[cfg(feature = "host")]
     #[serde(skip)]

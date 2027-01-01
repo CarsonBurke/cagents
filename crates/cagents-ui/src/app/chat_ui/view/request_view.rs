@@ -9,10 +9,13 @@
 //! scrolls.
 
 use super::*;
-use crate::app::chat_ui::request_card::{Card, Drawn, FileEvent, FileView, refusal};
+use crate::app::chat_ui::request_card::{
+    Card, Drawn, Face, FileEvent, FileView, OpenChoices, leading_button, refusal, set_out,
+};
 use crate::app::chat_ui::request_keys::CardFocus;
-use crate::chat::subject::{says_more, spelled_out};
+use crate::chat::subject::{Answered, says_more, spelled_out};
 use crate::text_selection::document::CLEARS_SELECTION;
+use crate::ui_controls::keyboard_scroll::scroll_with_controls;
 
 /// The column that holds the names of a request's details, so that their
 /// values line up beside them.
@@ -55,10 +58,24 @@ pub(in crate::app::chat_ui) struct RequestCard<'a> {
     /// Whether the composer holds what should change about this plan.
     pub(in crate::app::chat_ui) revising: bool,
     pub(in crate::app::chat_ui) available: bool,
+    /// Whether stopping the turn is currently available (matching the
+    /// composer's Stop control).
+    pub(in crate::app::chat_ui) stop_available: bool,
+    /// Why Stop cannot be pressed right now when `!stop_available && !stopping`.
+    pub(in crate::app::chat_ui) stop_disabled_reason: Option<Cow<'static, str>>,
+    /// Whether the conversation's turn is currently running and can be stopped
+    /// from an unanswerable request card.
+    pub(in crate::app::chat_ui) stoppable: bool,
+    /// Whether a stop for this turn is already under way.
+    pub(in crate::app::chat_ui) stopping: bool,
     /// Whether the cards just moved, and a press may not be meant for them.
     pub(in crate::app::chat_ui) settling: bool,
     pub(in crate::app::chat_ui) surface: RequestSurface,
     pub(in crate::app::chat_ui) keys: CardKeys<'a>,
+    /// The other answers this card shows.
+    pub(in crate::app::chat_ui) open: Option<OpenChoices>,
+    /// Since when the step it asks about waits, where that is known.
+    pub(in crate::app::chat_ui) since: Option<disclosure::Elapsed>,
     pub(in crate::app::chat_ui) prompt_answering: Option<crate::prompt_answering_ui::PromptNote>,
     /// The conversation's directory, which paths are shown relative to.
     pub(in crate::app::chat_ui) directory: &'a std::path::Path,
@@ -88,6 +105,9 @@ const DETAIL_STACK_WIDTH: f32 = 360.0;
 const PRESSES: &str = "press";
 const OPENS_LINK: &str = "open the link";
 
+/// What Escape does while other answers are shown.
+const CLOSES_CHOICES: &str = "hide the other answers";
+
 /// What Escape does while a note is written.
 const CLOSES_NOTE: &str = "close the note";
 
@@ -111,9 +131,15 @@ impl<'a> RequestCard<'a> {
             noting: false,
             revising: false,
             available: true,
+            stop_available: true,
+            stop_disabled_reason: None,
+            stoppable: false,
+            stopping: false,
             settling: false,
             surface: RequestSurface::Transcript,
             keys: CardKeys::None,
+            open: None,
+            since: None,
             prompt_answering: None,
             directory: std::path::Path::new(""),
             files: patch_view::Place::default(),
@@ -136,22 +162,44 @@ impl<'a> RequestCard<'a> {
                         .into(),
                     );
                 }
-                top.push(match (&card.plan, &card.subject) {
+                let body = match (&card.plan, &card.subject) {
                     (Some(plan), _) => self.plan(plan),
                     (None, Some(_)) => self.asked(card),
                     (None, None) => self.question_fields(),
-                });
-                crate::interaction::footed(
-                    widget::column::with_children(top)
+                };
+                let stack = |rows| {
+                    widget::column::with_children(rows)
                         .spacing(step::GAP_M)
-                        .width(Length::Fill),
-                    widget::container(
-                        widget::column::with_children(self.foot())
-                            .spacing(step::GAP_M)
-                            .width(Length::Fill),
-                    )
-                    .padding(iced::Padding::ZERO.top(step::GAP_M)),
-                )
+                        .width(Length::Fill)
+                };
+                if self.request.kind == chat::RequestKind::Approval {
+                    // Measure the heading first: it can wrap too. Keep
+                    // non-scrollable notices/notes visible under `body`, and
+                    // reserve room for that upper region against the scrollable
+                    // answers so neither can crush the other to zero height.
+                    let pre = self.pre_answers();
+                    let upper = if pre.is_empty() {
+                        body
+                    } else {
+                        let pre_foot = widget::container(stack(pre))
+                            .padding(iced::Padding::ZERO.top(step::GAP_M));
+                        crate::interaction::footed(body, pre_foot)
+                    };
+                    let answers_foot = widget::container(stack(self.answers()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    let room = 6.0 * design::line_body() + 2.0 * FOCUS_RING_ROOM;
+                    top.push(crate::interaction::footed_reserving(
+                        upper,
+                        answers_foot,
+                        room,
+                    ));
+                    stack(top).into()
+                } else {
+                    let foot = widget::container(stack(self.foot()))
+                        .padding(iced::Padding::ZERO.top(step::GAP_M));
+                    top.push(body);
+                    crate::interaction::footed(stack(top), foot)
+                }
             }
             _ => {
                 let mut rows = self.heading();
@@ -193,7 +241,7 @@ impl<'a> RequestCard<'a> {
             return card;
         };
         let card = self.reports_keyboard(kept, card);
-        if !self.available || refusal(self.request).is_none() {
+        if self.open.is_none() && (!self.available || refusal(self.request).is_none()) {
             return card;
         }
         // Escape with the keyboard on one of the card's controls refuses,
@@ -286,6 +334,7 @@ impl<'a> RequestCard<'a> {
                     .width(Length::Fill)
                     .into(),
             ])
+            .push_maybe(self.since.clone().map(disclosure::Elapsed::view))
             .spacing(step::GAP_S)
             .align_y(Alignment::Center)
             .into(),
@@ -501,7 +550,6 @@ impl<'a> RequestCard<'a> {
                 } else {
                     "This change can’t be shown here."
                 })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             );
         }
@@ -643,6 +691,12 @@ impl<'a> RequestCard<'a> {
 
     /// Everything that stays in view under what the request is about.
     fn foot(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = self.pre_answers();
+        rows.extend(self.answers());
+        rows
+    }
+
+    fn pre_answers(&self) -> Vec<Element<'a, Message>> {
         let mut rows = Vec::new();
         rows.extend(self.card.and_then(|card| self.unshown(card)));
         let fields_scrolled_above = self.card.is_some_and(|card| {
@@ -684,7 +738,11 @@ impl<'a> RequestCard<'a> {
                 uri,
             ));
         }
-        rows.push(self.answered_by());
+        rows
+    }
+
+    fn answers(&self) -> Vec<Element<'a, Message>> {
+        let mut rows = vec![self.answered_by()];
         if let Some(note) = self.prompt_answering.clone() {
             rows.extend(prompt_answering_view(self.target, self.request, note));
         }
@@ -760,7 +818,7 @@ impl<'a> RequestCard<'a> {
     }
 
     fn answerable(&self) -> bool {
-        self.available && !self.settling
+        self.available && !self.settling && self.card.is_none_or(|card| card.read().is_some())
     }
 
     /// The note a refusal carries: why, or what to do instead. Enter refuses
@@ -845,31 +903,45 @@ impl<'a> RequestCard<'a> {
             // A provider can ask something this surface has no answer for -
             // a consent dialog it wants to draw itself. Saying so is the
             // difference between a panel with no controls and a panel whose
-            // controls failed to appear.
-            return design::caption(
-                "This request cannot be answered here. Interrupt the turn to cancel it.",
-            )
-            .class(cosmic::theme::Text::Custom(design::muted_text))
-            .into();
+            // controls failed to appear; when a turn is running, offer Stop
+            // directly instead of telling the reader to hunt for it.
+            let note = design::caption("This request can't be answered here.")
+                .class(cosmic::theme::Text::Custom(design::muted_text));
+            if !self.stoppable && !self.stopping {
+                return note.into();
+            }
+            let can_stop = self.stop_available && !self.stopping && !self.settling;
+            let mut stop = crate::ui_controls::button::secondary("Stop turn")
+                .instead("Stopping…", self.stopping)
+                .on_press_maybe(can_stop.then(|| action(Action::Interrupt(self.target))));
+            if !self.stopping && !self.stop_available {
+                stop = stop.disabled_reason(
+                    self.stop_disabled_reason
+                        .clone()
+                        .unwrap_or(Cow::Borrowed("This chat isn't ready to stop right now.")),
+                );
+            }
+            return widget::row::with_children(vec![note.width(Length::Fill).into(), stop.into()])
+                .spacing(step::GAP_S)
+                .align_y(Alignment::Center)
+                .into();
         }
         let main = self.main_answer().map(|choice| &choice.id);
-        let ordered: Vec<_> = ordered_answers(request)
+        let faces: Vec<_> = set_out(request, self.card)
             .into_iter()
-            .map(|choice| {
-                self.card
-                    .and_then(|card| card.answer(&choice.id))
-                    .unwrap_or(choice)
+            .map(|face| {
+                let shown = |choice| self.shown(choice);
+                Face {
+                    choice: shown(face.choice),
+                    others: face
+                        .others
+                        .map(|(way, others)| (way, others.into_iter().map(shown).collect())),
+                }
             })
             .collect();
-        let mut terms: Vec<Element<'a, Message>> = ordered
+        let mut terms: Vec<Element<'a, Message>> = faces
             .iter()
-            .filter(|choice| lists_terms(request, choice))
-            .map(|choice| {
-                design::caption(format!("{}: {}", choice.label, choice.description))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill)
-                    .into()
-            })
+            .filter_map(|face| self.terms(face.choice))
             .collect();
         if self.revising {
             terms.push(
@@ -882,50 +954,88 @@ impl<'a> RequestCard<'a> {
         let submit = submit_answer(request).map(|choice| choice.id.as_str());
         let requires_answers = requires_all_answers(request);
         let submittable = question_submittable(request, self.answers);
-        let mut controls: Vec<Element<'a, Message>> = ordered
-            .into_iter()
-            .map(|choice| {
-                let is_submit = submit == Some(choice.id.as_str());
-                let incomplete = is_submit && !submittable;
-                let mut control = if main == Some(&choice.id) {
-                    crate::ui_controls::button::primary(choice.label.as_str())
-                } else {
-                    crate::ui_controls::button::secondary(choice.label.as_str())
-                }
-                .lines(ANSWER_LINES)
-                .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
-                if is_submit && requires_answers && self.answerable() {
-                    control = control.disabled_reason(incomplete_answer_reason(request));
-                }
-                let control: Element<'a, Message> = match with_keys {
-                    Some(card) => control
-                        .id(card_answer_id(self.target, card.serial, &choice.id))
-                        .into(),
-                    None => control.into(),
-                };
-                if choice.description.is_empty() || lists_terms(request, choice) {
-                    control
-                } else {
-                    crate::interaction::tooltip(control, choice.description.as_str())
-                }
-            })
-            .collect();
+        // Where Shift+Tab goes from the message box.
+        let from_composer = (self.keys == CardKeys::FromComposer && with_keys.is_some())
+            .then(|| self.main_answer().or_else(|| refusal(request)))
+            .flatten()
+            .map(|choice| choice.id.as_str());
+        let mut width = 0.0;
+        let mut open: Option<Element<'a, Message>> = None;
+        let mut controls: Vec<Element<'a, Message>> = Vec::with_capacity(faces.len() + 2);
+        for Face { choice, others } in faces {
+            width += answer_width(&choice.label) + step::GAP_S;
+            let is_submit = submit == Some(choice.id.as_str());
+            let incomplete = is_submit && !submittable;
+            let mut control = if main == Some(&choice.id) {
+                crate::ui_controls::button::primary(choice.label.as_str())
+            } else {
+                crate::ui_controls::button::secondary(choice.label.as_str())
+            }
+            .wrap()
+            .on_press_maybe((self.answerable() && !incomplete).then(|| self.answer(choice)));
+            if is_submit && requires_answers && self.answerable() {
+                control = control.disabled_reason(incomplete_answer_reason(request));
+            }
+            if let Some(card) = with_keys {
+                control = control.id(card_answer_id(self.target, card.serial, &choice.id));
+            }
+            let chord = (from_composer == Some(choice.id.as_str()))
+                .then(|| crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST))
+                .flatten();
+            let split = others.zip(self.card);
+            let Some(((answered, others), card)) = split else {
+                controls.push(self.with_tip(control, choice, chord));
+                continue;
+            };
+            width += OTHERS_WIDTH;
+            let this = OpenChoices {
+                serial: card.serial,
+                answered,
+            };
+            let shown = self.open == Some(this);
+            if shown {
+                open = Some(self.others(card.serial, others));
+            }
+            let name = match (answered, shown) {
+                (Answered::Allowed, false) => "Other ways to allow",
+                (Answered::Allowed, true) => "Hide other ways to allow",
+                (Answered::Refused, false) => "Other ways to deny",
+                (Answered::Refused, true) => "Hide other ways to deny",
+            };
+            let (control, chevron) = control.with_others(name, shown);
+            let chevron = chevron
+                .id(others_id(self.target, card.serial, answered))
+                .focus_stop(true)
+                .on_press_maybe(self.answerable().then(|| {
+                    action(Action::RequestChoices(
+                        self.target,
+                        (!shown).then_some(this),
+                    ))
+                }));
+            controls.push(crate::ui_controls::button::split(
+                self.with_tip(control, choice, chord),
+                crate::interaction::tooltip(chevron, name),
+            ));
+        }
         if !self.noting && noted_refusal(request).is_some() {
+            width += design::DENSE_ROW_HEIGHT + step::GAP_S;
             // Escape puts a note away with what was written in it.
-            let opener =
-                crate::ui_controls::button::quiet(if denial_noted(request, self.answers) {
+            let mut opener = crate::ui_controls::icon_button(
+                Icon::Comment,
+                if denial_noted(request, self.answers) {
                     "Return to your note"
                 } else {
                     "Deny with a note"
-                })
-                .on_press_maybe(
-                    self.available
-                        .then(|| action(Action::DenialNote(self.target, request.id.clone(), true))),
-                );
-            controls.push(match with_keys {
-                Some(card) => opener.id(note_opener_id(self.target, card.serial)).into(),
-                None => opener.into(),
-            });
+                },
+            )
+            .on_press_maybe(
+                self.available
+                    .then(|| action(Action::DenialNote(self.target, request.id.clone(), true))),
+            );
+            if let Some(card) = with_keys {
+                opener = opener.id(note_opener_id(self.target, card.serial));
+            }
+            controls.push(opener.into());
         }
         if requires_answers && !submittable && request.fields.len() > 1 {
             let answered = request
@@ -953,14 +1063,30 @@ impl<'a> RequestCard<'a> {
             // answer a reader cannot see is an answer they do not have.
             .wrap()
             .into();
-        let mut rows = vec![match with_keys {
-            // Only a plain Enter presses one: a key held down may have been
-            // held since before the reader saw what it would answer. Nor does
-            // one that isn't all in view: see
-            // [`Runtime::shown_before_answered`].
-            Some(_) => crate::interaction::focused_key(answers, ignored_enter),
-            None => answers,
-        }];
+        // A request with no narrow yes can put even the longest rule on a
+        // button of its own. Keep the same scroll around pinned approvals
+        // at every width so resizing never drops the keyboard from a button.
+        let pinned = request.kind == chat::RequestKind::Approval
+            && self.card.is_some_and(Card::keeps_answers_in_view);
+        let padding = if pinned {
+            design::with_vertical_rail(iced::Padding::new(FOCUS_RING_ROOM))
+        } else {
+            iced::Padding::ZERO
+        };
+        // The keys stand beside the answers, once one of those has the
+        // keyboard and where there is room, so that nothing moves for them.
+        let answers = if with_keys.is_some() {
+            widget::row::with_children(vec![
+                widget::container(answers).width(Length::Fill).into(),
+                self.key_hints(self.inner_width() - padding.x() - width)
+                    .unwrap_or_else(|| widget::Space::new().into()),
+            ])
+            .align_y(Alignment::Center)
+            .into()
+        } else {
+            answers
+        };
+        let mut rows = vec![answers];
         if !terms.is_empty() {
             rows.push(
                 widget::column::with_children(terms)
@@ -968,23 +1094,187 @@ impl<'a> RequestCard<'a> {
                     .into(),
             );
         }
-        if with_keys.is_some() || self.asks_with_keys() {
+        if self.asks_with_keys() {
             // Its room is kept before the keyboard reaches the card, so the
             // answers do not jump from under the pointer the moment a click
             // lands on one.
             rows.push(
                 widget::container(
-                    self.key_hints()
+                    self.question_hints()
                         .unwrap_or_else(|| widget::Space::new().into()),
                 )
-                .height(self.key_hints_height())
+                .height(self.question_hints_height())
                 .clip(true)
                 .into(),
             );
         }
-        widget::column::with_children(rows)
-            .spacing(step::GAP_S)
+        let rows = widget::column::with_children(rows).spacing(step::GAP_S);
+        if with_keys.is_none() {
+            return rows.into();
+        }
+        // Keep the same two children when a chevron opens and closes, so
+        // that its button keeps the keyboard and stays where it was pressed.
+        let menu_room = if open.is_some() {
+            // Two lines of a long alternative, with its padding and focus ring.
+            2.0 * (design::line_body() + space::S + FOCUS_RING_ROOM) + step::GAP_S
+        } else {
+            0.0
+        };
+        let open = open.unwrap_or_else(|| widget::Space::new().into());
+        let answers: Element<'a, Message> = if pinned {
+            let controls = rows.padding(padding).width(Length::Fill);
+            let scroll = scroll_with_controls(crate::interaction::overflow_fade_y(
+                widget::scrollable(controls)
+                    .direction(iced::widget::scrollable::Direction::Vertical(
+                        design::scrollbar(),
+                    ))
+                    .height(Length::Shrink),
+                design::raised,
+            ));
+            let controls = widget::container(crate::interaction::more_below(scroll, |_| {
+                "Scroll for more answers and terms.".into()
+            }))
+            .max_height(self.ceiling / 2.0);
+            widget::container(crate::interaction::footed_reserving(
+                open, controls, menu_room,
+            ))
+            .max_height(self.ceiling * 2.0 / 3.0)
             .into()
+        } else {
+            widget::column::with_children(vec![open, rows.into()]).into()
+        };
+        // Only a plain Enter presses one, and only where the reader can
+        // see it. See Runtime::shown_before_answered.
+        crate::interaction::focused_key(answers, ignored_enter)
+    }
+
+    /// `choice` as the card writes it, with hidden characters written out.
+    fn shown(&self, choice: &'a chat::Choice) -> &'a chat::Choice {
+        self.card
+            .and_then(|card| card.answer(&choice.id))
+            .unwrap_or(choice)
+    }
+
+    /// What the button of `choice` does that its label doesn't say, in the
+    /// words under the buttons. The line of a card's leading yes needs no name
+    /// to go by.
+    fn terms(&self, choice: &'a chat::Choice) -> Option<Element<'a, Message>> {
+        let line = |terms: Cow<'a, str>| {
+            design::caption(terms)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+        };
+        let muted = |terms| {
+            line(terms)
+                .class(cosmic::theme::Text::Custom(design::muted_text))
+                .into()
+        };
+        let first = leading_button(self.request, self.card);
+        let alone = first.is_some_and(|yes| yes.id == choice.id);
+        if alone
+            && self.request.kind == chat::RequestKind::Plan
+            && let Some(mode) = chat::plan_approval_mode(&choice.id)
+        {
+            // Only Claude's plans name one.
+            let mode = chat::permission_mode::label(Provider::Claude, mode);
+            return Some(muted(format!("Then: {mode}").into()));
+        }
+        // Our own refusal buttons say enough. An ACP agent names its own,
+        // and can give a one-time refusal a name that says the opposite.
+        if first.is_some()
+            && choice.description != chat::ACP_REJECT_ONCE_DESCRIPTION
+            && refusal(self.request).is_some_and(|no| no.id == choice.id)
+        {
+            return None;
+        }
+        if !lists_terms(self.request, choice) {
+            return None;
+        }
+        Some(if alone {
+            muted(choice.description.as_str().into())
+        } else {
+            line(format!("{}: {}", choice.label, choice.description).into()).into()
+        })
+    }
+
+    /// `control`, the button of `choice`, with a tooltip that says all of what
+    /// it does and the key that goes to it. It has the wrapper of one without
+    /// either too, so that it keeps the keyboard as those change.
+    fn with_tip(
+        &self,
+        control: crate::ui_controls::button::Button<'a, Message>,
+        choice: &'a chat::Choice,
+        chord: Option<&'static str>,
+    ) -> Element<'a, Message> {
+        let says = choice.description.as_str();
+        let Some(chord) = chord else {
+            return if says.is_empty() {
+                crate::interaction::tipless_tooltip(control)
+            } else {
+                crate::interaction::tooltip(control, says)
+            };
+        };
+        let mut tip = crate::interaction::RichTip::new(choice.label.as_str()).shortcut(chord);
+        if !says.is_empty() {
+            tip = tip.note(says);
+        }
+        crate::interaction::tooltip(control, tip)
+    }
+
+    /// The answers a chevron shows, each with all that its terms say.
+    fn others(&self, serial: u64, others: Vec<&'a chat::Choice>) -> Element<'a, Message> {
+        let rows = others.into_iter().map(|choice| {
+            let says = (!choice.description.is_empty()).then(|| {
+                design::caption(choice.description.as_str())
+                    .class(cosmic::theme::Text::Custom(design::muted_text))
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill)
+            });
+            let label = design::body(choice.label.as_str())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill);
+            widget::button::custom(
+                widget::column::with_capacity(2)
+                    .push(label)
+                    .push_maybe(says)
+                    .spacing(space::XXS)
+                    .width(Length::Fill),
+            )
+            .class(crate::ui_controls::option_row_style(None))
+            .padding([space::S, space::M])
+            .width(Length::Fill)
+            .id(card_answer_id(self.target, serial, &choice.id))
+            .name(choice.label.as_str())
+            .description(choice.description.as_str())
+            .focus_stop(true)
+            .on_press_maybe(self.answerable().then(|| self.answer(choice)))
+            .into()
+        });
+        let list = widget::column::with_children(rows)
+            .padding(design::with_vertical_rail(iced::Padding::new(
+                FOCUS_RING_ROOM,
+            )))
+            .width(Length::Fill);
+        let list = scroll_with_controls(crate::interaction::overflow_fade_y(
+            widget::scrollable(list)
+                .direction(iced::widget::scrollable::Direction::Vertical(
+                    design::scrollbar(),
+                ))
+                .height(Length::Shrink),
+            design::base,
+        ));
+        widget::container(
+            widget::container(list)
+                .class(design::surface(
+                    Some(design::base),
+                    [design::RADIUS_S; 4],
+                    true,
+                ))
+                .max_height(self.ceiling / 2.0)
+                .width(Length::Fill),
+        )
+        .padding(iced::Padding::ZERO.bottom(step::GAP_S))
+        .into()
     }
 
     /// `content`, all of `card`, which says what on it has the keyboard. Only
@@ -1051,6 +1341,9 @@ impl<'a> RequestCard<'a> {
         if *focus == CardFocus::Selection {
             return Some(CLEARS_SELECTION);
         }
+        if self.open.is_some() {
+            return Some(CLOSES_CHOICES);
+        }
         if self.noting {
             return Some(CLOSES_NOTE);
         }
@@ -1059,71 +1352,71 @@ impl<'a> RequestCard<'a> {
             .and_then(|choice| self.answer_label(&choice.id))
     }
 
-    /// Room for the most [`Self::key_hints`] says, wherever the keyboard is: a
-    /// line, or more in a card too narrow for it.
-    fn key_hints_height(&self) -> f32 {
-        let width = self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH);
-        let height = |hints: &[(&str, &str)]| crate::interaction::key_hints_height(hints, width);
-        let from_composer =
-            crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)
-                .map_or(0.0, |chord| height(&[(chord, KEYS_FROM_COMPOSER)]));
-        if self.asks_with_keys() {
-            return height(&[("Escape", LEAVES_QUESTION)])
-                .max(from_composer)
-                .max(design::line_caption());
-        }
-        let label = |choice: &chat::Choice| self.answer_label(&choice.id).map(short_hint_label);
-        let refuses = refusal(self.request).and_then(label);
-        self.request
-            .actions
-            .iter()
-            .filter_map(label)
-            .chain([PRESSES, OPENS_LINK])
-            .flat_map(|enter| {
-                [Some(CLOSES_NOTE), refuses]
-                    .into_iter()
-                    .flatten()
-                    .map(move |escape| [("Enter", enter), ("Escape", escape)])
-            })
-            .map(|hints| height(&hints))
-            .chain([height(&[("Escape", CLEARS_SELECTION)])])
-            .fold(from_composer.max(design::line_caption()), f32::max)
+    /// The room inside the card, across.
+    fn inner_width(&self) -> f32 {
+        self.width - 2.0 * (step::GAP_M + design::BORDER_WIDTH)
     }
 
-    /// The keys that answer this card from where the keyboard is.
-    fn key_hints(&self) -> Option<Element<'a, Message>> {
-        match self.keys {
-            _ if !self.available => None,
-            CardKeys::None => None,
-            CardKeys::FromComposer => {
-                let chord =
-                    crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)?;
-                Some(crate::interaction::key_hints([(
-                    &[chord][..],
-                    KEYS_FROM_COMPOSER,
-                )]))
-            }
-            CardKeys::On(_) if self.asks_with_keys() => Some(crate::interaction::key_hints([(
-                &["Escape"][..],
-                LEAVES_QUESTION,
-            )])),
-            CardKeys::On(focus) => {
-                let hint = |key: &'static [&'static str], does: Option<&'a str>| {
-                    does.map(|does| (key, short_hint_label(does)))
-                };
-                let enter = hint(&["Enter"], self.enter_does(focus));
-                let escape = hint(&["Escape"], self.escape_does(focus));
-                Some(crate::interaction::key_hints(
-                    enter.into_iter().chain(escape),
-                ))
-            }
+    /// The keys that answer this card with the keyboard on it, if they fit
+    /// beside its answers in `room`.
+    fn key_hints(&self, room: f32) -> Option<Element<'a, Message>> {
+        let CardKeys::On(focus) = self.keys else {
+            return None;
+        };
+        if !self.available {
+            return None;
         }
+        let hints: Vec<_> = [
+            ("Enter", self.enter_does(focus)),
+            ("Escape", self.escape_does(focus)),
+        ]
+        .into_iter()
+        .filter_map(|(key, does)| Some((key, short_hint_label(does?))))
+        .collect();
+        if hints.is_empty() || crate::interaction::key_hints_width(&hints) > room {
+            return None;
+        }
+        let keys: Vec<_> = hints.iter().map(|(key, _)| [*key]).collect();
+        Some(crate::interaction::key_hints(
+            keys.iter()
+                .zip(&hints)
+                .map(|(key, (_, does))| (&key[..], *does)),
+        ))
+    }
+
+    /// Room for what [`Self::question_hints`] says, wherever the keyboard is: a
+    /// line, or more in a card too narrow for it.
+    fn question_hints_height(&self) -> f32 {
+        let height = |hint| crate::interaction::key_hints_height(&[hint], self.inner_width());
+        crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)
+            .map_or(0.0, |chord| height((chord, KEYS_FROM_COMPOSER)))
+            .max(height(("Escape", LEAVES_QUESTION)))
+            .max(design::line_caption())
+    }
+
+    /// The key that comes to this question or goes back from it.
+    fn question_hints(&self) -> Option<Element<'a, Message>> {
+        let (key, does) = match self.keys {
+            _ if !self.available => return None,
+            CardKeys::None => return None,
+            CardKeys::FromComposer => (
+                crate::shortcut_hints::fixed_chord(crate::shortcut_hints::ANSWER_REQUEST)?,
+                KEYS_FROM_COMPOSER,
+            ),
+            CardKeys::On(_) => ("Escape", LEAVES_QUESTION),
+        };
+        Some(crate::interaction::key_hints([(&[key][..], does)]))
     }
 }
 
-/// The most lines an answer's label takes on its button. The longest rule a
-/// daemon names on one fits in a narrow pane, so it is read whole there too.
-const ANSWER_LINES: usize = 8;
+/// About the most room an answer's button takes with its label on one line.
+fn answer_width(label: &str) -> f32 {
+    design::caption_width_bound(label) * design::text_body() / design::text_caption()
+        + 2.0 * space::M
+}
+
+/// The room of the chevron beside an answer.
+const OTHERS_WIDTH: f32 = design::COMPACT_ICON_SIZE as f32 + 2.0 * space::XS + design::BORDER_WIDTH;
 
 /// Shortens long dynamic approval labels with quoted targets (such as
 /// `"Always allow “npm install …”"` or `"Always deny “example.com”"`) to their
@@ -1211,6 +1504,7 @@ impl Runtime {
     pub(super) fn requests_view<'a>(
         &'a self,
         available: bool,
+        stop_available: bool,
         content_width: f32,
         pane_height: f32,
         prompt_answering: Option<&crate::prompt_answering_ui::SessionReview>,
@@ -1249,9 +1543,19 @@ impl Runtime {
                     noting: self.denial_notes.contains(&request.id),
                     revising: card.is_some_and(|card| self.revises(card)),
                     available,
+                    stop_available,
+                    stop_disabled_reason: (!stop_available && !self.stopping())
+                        .then(|| self.stop_disabled_reason()),
+                    stoppable: self.turn_under_way() && !self.provider_stopped(),
+                    stopping: self.stopping(),
                     settling: self.request_cards.settling(),
                     surface,
                     keys,
+                    open: self
+                        .request_cards
+                        .open_choices()
+                        .filter(|open| Some(open.serial) == serial),
+                    since: self.asked_since(&request.id),
                     prompt_answering: prompt_answering.and_then(|review| review.note(&request.id)),
                     directory: self.working_directory(),
                     files: self.patch_place(),
@@ -1306,6 +1610,10 @@ impl Runtime {
                     .iter()
                     .map(move |choice| card_answer_id(target, card.serial, &choice.id))
                     .chain([note_opener_id(target, card.serial)])
+                    .chain(
+                        [Answered::Allowed, Answered::Refused]
+                            .map(|answered| others_id(target, card.serial, answered)),
+                    )
             })
             .collect();
         crate::interaction::key_out_of_view(cards, answers, move |event| {
@@ -1796,6 +2104,344 @@ mod tests {
         );
     }
 
+    const RULE: &str = "Allows every command that starts with npm install left-pad --save-dev, \
+         outside Codex’s sandbox too. Codex adds the rule to its settings, which your other \
+         accounts share. Remove it there to be asked again.";
+
+    /// A command with a wider yes and a wider no of Codex's own beside the
+    /// narrowest, and one this version doesn't know.
+    fn widened() -> chat::Request {
+        let mut request = asks(vec![edit("a.rs", 3)]);
+        request.actions.extend([
+            choice("decision-1", "Always allow “npm install …”", RULE),
+            choice("decision-2", chat::subject::DENY_AND_STOP, ""),
+            choice(
+                "decision-9",
+                "Accept for the day",
+                chat::subject::UNKNOWN_ANSWER,
+            ),
+        ]);
+        request
+    }
+
+    /// The wider answers stand behind the one they widen, and the terms of
+    /// each are there whole. One this version doesn't know keeps a button.
+    #[test]
+    fn wider_answers_are_behind_a_chevron_with_all_of_their_terms() {
+        let answers = Answers::new();
+        let cards = cards(&widened());
+        let serial = cards.get("ask").unwrap().serial;
+        let with = |open: Option<Answered>| {
+            read(RequestCard {
+                open: open.map(|answered| OpenChoices { serial, answered }),
+                ..on(&cards, &answers)
+            })
+        };
+        let (said, buttons) = with(None);
+        assert_eq!(
+            buttons,
+            [
+                "Allow once",
+                "Other ways to allow",
+                "Deny",
+                "Other ways to deny",
+                "Accept for the day"
+            ]
+        );
+        assert!(!said.iter().any(|text| text == RULE), "{said:?}");
+        let unknown = format!("Accept for the day: {}", chat::subject::UNKNOWN_ANSWER);
+        assert!(said.contains(&unknown), "{said:?}");
+
+        let (said, buttons) = with(Some(Answered::Allowed));
+        assert!(buttons.contains(&"Always allow “npm install …”".into()));
+        assert!(buttons.contains(&"Hide other ways to allow".into()));
+        assert!(said.iter().any(|text| text == RULE), "{said:?}");
+        let refused = with(Some(Answered::Refused)).1;
+        assert!(refused.contains(&chat::subject::DENY_AND_STOP.into()));
+    }
+
+    /// No answer but the narrowest yes is ever the main one, and while the
+    /// card can't show all it would allow, none is and none is put away.
+    #[test]
+    fn nothing_wider_is_recommended_or_put_away_without_a_narrow_yes() {
+        let answers = Answers::new();
+        let mut request = widened();
+        let known = cards(&request);
+        assert_eq!(on(&known, &answers).main_answer().unwrap().id, "yes");
+        let mut reading = Cards::default();
+        reading.follow(std::slice::from_ref(&request), SyntaxTheme::default());
+        let pending = on(&reading, &answers);
+        assert!(pending.main_answer().is_none());
+        assert!(!pending.answerable());
+        let (said, buttons) = read(pending);
+        assert_eq!(buttons, read(on(&known, &answers)).1);
+        assert!(!said.iter().any(|line| line.ends_with(RULE)));
+        // Even a patch the request says is complete can fail to load.
+        let serial = reading.get("ask").unwrap().serial;
+        reading.take(serial, vec![Drawn::Unseen].into(), SyntaxTheme::default());
+        assert!(on(&reading, &answers).answerable());
+        assert!(
+            set_out(&request, None)
+                .iter()
+                .all(|face| face.others.is_none())
+        );
+        request.subject.as_mut().unwrap().allows = None;
+        let unnamed = cards(&request);
+        let mut request = widened();
+        request.subject.as_mut().unwrap().changes = vec![too_large("a.rs")];
+        let unseen = cards(&request);
+        for cards in [&reading, &unnamed, &unseen] {
+            assert!(on(cards, &answers).main_answer().is_none());
+            let (said, buttons) = read(on(cards, &answers));
+            assert!(
+                buttons.contains(&"Always allow “npm install …”".into()),
+                "{buttons:?}"
+            );
+            assert!(
+                !buttons.iter().any(|name| name.starts_with("Other ways")),
+                "{buttons:?}"
+            );
+            assert!(said.iter().any(|text| text.ends_with(RULE)), "{said:?}");
+        }
+    }
+
+    #[test]
+    fn an_agents_option_names_neither_a_plan_mode_nor_how_long_a_refusal_lasts() {
+        let mut request = asks(Vec::new());
+        request.actions = vec![
+            choice(
+                "approve:default",
+                "Run it",
+                chat::ACP_ALLOW_ONCE_DESCRIPTION,
+            ),
+            choice("no", "Always refuse", chat::ACP_REJECT_ONCE_DESCRIPTION),
+        ];
+        request.subject.as_mut().unwrap().allows = Some("approve:default".into());
+        let (said, _) = read(on(&cards(&request), &Answers::new()));
+        assert!(
+            !said.iter().any(|line| line.starts_with("Then:")),
+            "{said:?}"
+        );
+        assert!(
+            said.iter()
+                .any(|line| line == chat::ACP_ALLOW_ONCE_DESCRIPTION),
+            "{said:?}"
+        );
+        assert!(
+            said.contains(&"Always refuse: Refuse this time".into()),
+            "{said:?}"
+        );
+    }
+
+    /// A button that does more than answer this once says so under itself, in
+    /// one line without its own name.
+    #[test]
+    fn a_leading_yes_says_what_follows_it() {
+        let answers = Answers::new();
+        let muted = |request: &chat::Request| read(on(&cards(request), &answers)).0;
+        let mut request = plan(1);
+        request.actions[2].description = "Claude stays in plan mode and revises the plan.".into();
+        let said = muted(&request);
+        assert!(said.contains(&"Then: Ask before edits".into()));
+        assert!(
+            !said
+                .iter()
+                .any(|line| line.contains("Claude stays in plan mode")),
+            "{said:?}"
+        );
+        // It is said of a plan with no other way to approve it too.
+        request.actions.remove(0);
+        assert!(muted(&request).contains(&"Then: Ask before edits".into()));
+
+        let mut turn = asks(vec![edit("a.rs", 3)]);
+        turn.actions[0] = choice(
+            "yes",
+            "Allow for this turn",
+            "Allows it until the turn ends.",
+        );
+        assert!(muted(&turn).contains(&"Allows it until the turn ends.".into()));
+        let once = muted(&asks(vec![edit("a.rs", 3)]));
+        assert!(
+            !once.iter().any(|text| text.starts_with("Then")),
+            "{once:?}"
+        );
+    }
+
+    /// The longest rule a daemon names wraps in the narrowest pane and in the
+    /// popover, rather than being cut.
+    #[test]
+    fn a_long_rule_is_read_whole_in_a_narrow_card() {
+        let renderer = crate::app::tests::headless_renderer();
+        let answers = Answers::new();
+        let mut request = widened();
+        let label = format!("Always allow “{}”", "npm-install ".repeat(20).trim());
+        request.actions[2].label.clone_from(&label);
+        let cards = cards(&request);
+        let serial = cards.get("ask").unwrap().serial;
+        for width in [300.0, 365.0] {
+            let mut element = RequestCard {
+                width,
+                open: Some(OpenChoices {
+                    serial,
+                    answered: Answered::Allowed,
+                }),
+                ..on(&cards, &answers)
+            }
+            .view();
+            let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 2000.0));
+            let nodes = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let rule = button_bounds(&nodes, &label).expect("the rule");
+            assert!(rule.x0 >= 0.0 && rule.x1 <= f64::from(width), "{rule:?}");
+            let lines = (rule.y1 - rule.y0) / f64::from(design::line_body());
+            assert!(lines > 7.0, "{width}: {lines} lines");
+        }
+    }
+
+    /// A provider may offer a lasting rule without offering a one-time yes.
+    /// It stays on its own button. Even when that button is taller than the
+    /// space for the answers, its terms and the command both remain readable.
+    #[test]
+    fn a_long_standalone_rule_pages_without_covering_the_command() {
+        use crate::app::chat_ui::test_support::coded_key;
+        use iced::advanced::widget::{Operation, operation};
+
+        #[derive(Default)]
+        struct Scrolls(Vec<(iced::Rectangle, iced::Rectangle, f32)>);
+
+        impl Operation for Scrolls {
+            fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+                visit(self);
+            }
+
+            fn scrollable(
+                &mut self,
+                _: Option<&widget::Id>,
+                bounds: iced::Rectangle,
+                content: iced::Rectangle,
+                translation: iced::Vector,
+                _: &mut dyn operation::Scrollable,
+            ) {
+                self.0.push((bounds, content, translation.y));
+            }
+        }
+
+        let host = format!(
+            "registry.{}external.example.test",
+            "packages-replica-01.".repeat(11)
+        );
+        assert_eq!(host.len(), 250);
+        let label = format!("Always allow {host}");
+        let terms = format!("Allows network access to {host} in this chat and every new one.");
+        let mut request = asks(Vec::new());
+        let subject = request.subject.as_mut().unwrap();
+        subject.heading = "Codex wants to use the network".into();
+        subject.literal = "npm ci".into();
+        subject.allows = None;
+        request.actions[0] = choice("decision-0", &label, &terms);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let renderer = crate::app::tests::headless_renderer();
+        let size = iced::Size::new(236.0, DECISION_FLOOR);
+        let card = RequestCard {
+            width: size.width,
+            ceiling: size.height,
+            ..on(&cards, &answers)
+        };
+        let id = card_answer_id(card.target, cards.get("ask").unwrap().serial, "decision-0");
+        let mut element = card.view();
+        let (mut tree, node) = laid_out(&mut element, &renderer, size);
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let rule = button_bounds(&nodes, &label).expect("the entire rule");
+        assert!(
+            rule.y1 - rule.y0 > f64::from(9.0 * design::line_body()),
+            "{rule:?}"
+        );
+        assert!(node.size().height <= size.height);
+        let before = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        let (body, _, _) = before[0];
+        let (foot, content, offset) = *before.last().unwrap();
+        assert!(body.height >= design::line_body() && body.y + body.height <= foot.y);
+        assert!(foot.height > 0.0 && content.height > foot.height);
+        assert_eq!(offset, 0.0);
+
+        operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            operation::focusable::focus::<()>(id),
+        );
+        let mut messages = Vec::new();
+        element.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(coded_key(
+                keyboard::key::Named::End,
+                keyboard::key::Code::End,
+            )),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut iced::advanced::Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        let after = operated(
+            &mut element,
+            &mut tree,
+            &node,
+            &renderer,
+            Scrolls::default(),
+        )
+        .0;
+        assert_eq!(
+            before[0], after[0],
+            "paging the rule leaves the command alone"
+        );
+        assert!((after.last().unwrap().2 - (content.height - foot.height)).abs() < 1.0);
+        assert!(
+            !messages
+                .iter()
+                .any(|m| matches!(m, Message::ChatUi(Action::Answer(_))))
+        );
+    }
+
+    #[test]
+    fn a_wrapped_agent_label_leaves_its_chevron_in_reach() {
+        let mut request = widened();
+        request.actions[0].label = "Approve the following command in this folder ".repeat(6);
+        let cards = cards(&request);
+        let answers = Answers::new();
+        let width = 260.0;
+        let renderer = crate::app::tests::headless_renderer();
+        let mut element = RequestCard {
+            width,
+            ..on(&cards, &answers)
+        }
+        .view();
+        let (tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 480.0));
+        let nodes =
+            element
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let chevron = button_bounds(&nodes, "Other ways to allow").expect("the alternatives");
+        assert!(chevron.x1 <= f64::from(width));
+        assert!(chevron.x1 - chevron.x0 >= f64::from(OTHERS_WIDTH - design::BORDER_WIDTH));
+    }
+
     #[test]
     fn a_change_that_comes_with_a_folder_says_how_long_accepting_it_lasts() {
         let answers = Answers::new();
@@ -1829,7 +2475,7 @@ mod tests {
         let renderer = crate::app::tests::headless_renderer();
         let answers = Answers::new();
         for (request, last) in [
-            (plan(200), "Approve and accept edits automatically"),
+            (plan(200), "Keep planning"),
             (asks(vec![edit("a.rs", 250)]), "Deny"),
         ] {
             let cards = cards(&request);
@@ -1902,14 +2548,7 @@ mod tests {
             said.contains(&"Approving doesn’t send what you wrote; it stays in the box.".into()),
             "{said:?}"
         );
-        assert_eq!(
-            buttons,
-            [
-                "Approve",
-                "Keep planning",
-                "Approve and accept edits automatically"
-            ]
-        );
+        assert_eq!(buttons, ["Approve", "Other ways to allow", "Keep planning"]);
     }
 
     /// A press lands on the request it began on: not on one that took its
@@ -2182,11 +2821,16 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
-        let refuses = Some("Escape: Keep planning".to_owned());
+        let refuses = "Escape: Keep planning";
+        let approves = format!("{}\n{refuses}", request.actions[1].description);
+        let refuses = Some(refuses.to_owned());
         assert_eq!(
             described(true),
-            [vec![refuses.clone()], vec![refuses; 3]],
-            "the link and the three answers"
+            [
+                vec![refuses.clone()],
+                vec![Some(approves), refuses.clone(), refuses]
+            ],
+            "the link, both answers and the chevron between them"
         );
         let [links, answers] = described(false);
         assert_eq!(links, [None], "no key answers it now");
@@ -2590,5 +3234,172 @@ mod tests {
             "Approve and accept edits automatically"
         );
         assert_eq!(short_hint_label("Allow once"), "Allow once");
+    }
+
+    #[test]
+    fn unanswerable_request_offers_stop_turn_button_while_running() {
+        let target = Target {
+            card: CardId::new(),
+            generation: 1,
+        };
+        let request = chat::Request {
+            kind: chat::RequestKind::Consent,
+            id: "consent-1".into(),
+            title: "External approval".into(),
+            description: String::new(),
+            fields: vec![],
+            actions: vec![],
+            subject: None,
+        };
+        let answers = Answers::new();
+
+        // While a turn is running, offers a direct Stop turn button.
+        let renderer = crate::app::tests::headless_renderer();
+        let viewport = iced::Rectangle::with_size(PANE);
+        let mut running = RequestCard {
+            stoppable: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut running, &renderer, PANE);
+        let shown = operated(
+            &mut running,
+            &mut tree,
+            &node,
+            &renderer,
+            TextsAndProse::default(),
+        )
+        .0;
+        assert!(
+            shown
+                .iter()
+                .any(|t| t == "This request can't be answered here."),
+            "plain unanswerable copy shown: {shown:?}"
+        );
+        let a11y =
+            running
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut running,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            matches!(messages.as_slice(), [Message::ChatUi(Action::Interrupt(found))] if *found == target),
+            "clicking Stop turn interrupts the turn: {messages:?}"
+        );
+
+        // When stop is unavailable (e.g. disconnected/transitioning), Stop turn
+        // stays visible but disabled with an explanation and dispatches nothing.
+        let mut unavailable = RequestCard {
+            stoppable: true,
+            stop_available: false,
+            stop_disabled_reason: Some("Stop is available once this chat is reached again.".into()),
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut unavailable, &renderer, PANE);
+        let a11y = unavailable.as_widget().a11y_nodes(
+            Layout::new(&node),
+            &tree,
+            mouse::Cursor::Unavailable,
+        );
+        let stop = button_bounds(&a11y, "Stop turn").expect("disabled Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut unavailable,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "disabled Stop turn must not interrupt: {messages:?}"
+        );
+        drop(unavailable);
+
+        // While the request card is settling, Stop turn does not fire on click.
+        let mut settling = RequestCard {
+            stoppable: true,
+            stop_available: true,
+            settling: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        }
+        .view();
+        let (mut tree, node) = laid_out(&mut settling, &renderer, PANE);
+        let a11y =
+            settling
+                .as_widget()
+                .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+        let stop = button_bounds(&a11y, "Stop turn").expect("settling Stop turn button present");
+        let mut messages = vec![];
+        click(
+            &mut settling,
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            mouse::Cursor::Available(centre(stop)),
+            &viewport,
+            &mut messages,
+        );
+        assert!(
+            messages.is_empty(),
+            "settling Stop turn must not interrupt: {messages:?}"
+        );
+        drop(settling);
+
+        // While stopping, shows Stopping… and dispatches nothing on click.
+        let (stopping_texts, stopping_buttons) = read(RequestCard {
+            stoppable: true,
+            stopping: true,
+            ..RequestCard::new(
+                target,
+                AnswerContext::fixture(TerminalId::new()),
+                &request,
+                &answers,
+            )
+        });
+        assert!(
+            stopping_texts.iter().any(|t| t == "Stopping…")
+                || stopping_buttons.iter().any(|b| b == "Stopping…"),
+            "stopping state labels button Stopping…: texts={stopping_texts:?}, buttons={stopping_buttons:?}"
+        );
+
+        // When no turn is running, omits the Stop turn button.
+        let (_, idle_buttons) = read(RequestCard::new(
+            target,
+            AnswerContext::fixture(TerminalId::new()),
+            &request,
+            &answers,
+        ));
+        assert!(
+            !idle_buttons.iter().any(|b| b == "Stop turn"),
+            "idle card omits Stop turn button: {idle_buttons:?}"
+        );
     }
 }

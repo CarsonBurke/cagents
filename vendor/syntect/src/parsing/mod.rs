@@ -11,6 +11,8 @@ mod parser;
 #[cfg(feature = "parsing")]
 mod plan;
 #[cfg(feature = "parsing")]
+mod spaces;
+#[cfg(feature = "parsing")]
 mod spelling;
 #[cfg(feature = "parsing")]
 pub mod syntax_definition;

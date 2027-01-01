@@ -1042,6 +1042,51 @@ impl Cagents {
         }
     }
 
+    /// The checkout whose files hold `folder`: the listed one it is in, else
+    /// the folder itself, as one outside Projects.
+    pub(super) fn files_holding(&self, folder: &Path) -> ActiveWorktreeKey {
+        self.listed_checkout_holding(folder)
+            .unwrap_or_else(|| ActiveWorktreeKey::outside_projects(folder.to_path_buf()))
+    }
+
+    /// Whether `card`'s own inspector lists the files of `checkout`, so they
+    /// are shown there rather than in an editor beside it.
+    pub(super) fn lists_files_of(&self, card: CardId, checkout: &ActiveWorktreeKey) -> bool {
+        self.inspects_checkout(card)
+            && self
+                .pane_worktree_key(card, &self.work_summary(card).scope)
+                .as_ref()
+                == Some(checkout)
+    }
+
+    /// Shows `folder` among the files of the checkout holding it, opened down
+    /// to it: in `card`'s own inspector where that lists them, else in an
+    /// editor beside `card`, so what `card` shows stays in view.
+    pub(super) fn show_folder_files(&mut self, card: CardId, folder: &Path) -> Task<Message> {
+        let checkout = self.files_holding(folder);
+        let within = folder
+            .strip_prefix(&checkout.canonical_path)
+            .ok()
+            .and_then(|within| crate::repository::RepoPath::parse(within).ok());
+        let view = context_sections::WorkspaceView::Files;
+        let show = if self.lists_files_of(card, &checkout) {
+            self.handle_context_section(context_sections::Action::ShowIn { card, view })
+        } else {
+            self.show_worktree_beside(card, &checkout, view)
+        };
+        // A folder's rows are read as each opens; a worktree's all at once.
+        let opened = within.is_some_and(|path| {
+            self.sidebar_state
+                .expand_directories_to(&checkout.canonical_path, &path)
+        });
+        let read = if opened && self.folder_scope(&checkout) {
+            self.reload_source_control(&checkout)
+        } else {
+            Task::none()
+        };
+        Task::batch([show, read])
+    }
+
     /// Shows `worktree` in an editor beside `card`, the one already in the
     /// strip on it or a new one, with its inspector on `view`: source control,
     /// where a worktree with nothing to review is still pulled, pushed and
@@ -1063,7 +1108,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.add_repository_card(
-                    worktree.project_id,
+                    self.editor_project(worktree, Some(card)),
                     worktree.canonical_path.clone(),
                     worktree.canonical_path.clone(),
                     Some(card),
@@ -2647,6 +2692,185 @@ pub(super) mod tests {
             Some(context_sections::WorkspaceView::Files)
         );
         assert!(app.pane_inspectors.is_open(editor));
+    }
+
+    /// An app whose Projects lists `/repo/main` and `/repo/fix-sidebar`, with
+    /// a chat and a terminal, each in its own of `folders`.
+    fn panes_in(folders: [&str; 2]) -> (Cagents, Panes) {
+        let (mut app, panes) = conversation_app();
+        app.sidebar_model = crate::sidebar::test_support::panel_model();
+        for (card, folder) in [panes.chat, panes.terminal].into_iter().zip(folders) {
+            match &mut app.card_state_mut(card).unwrap().kind {
+                CardKind::Chat(session) => {
+                    session.launch.recipe.working_directory = folder.into();
+                }
+                CardKind::Terminal(session) => session.launch.working_directory = folder.into(),
+                _ => unreachable!("the panes are a chat and a terminal"),
+            }
+        }
+        drop(app.refresh_sidebar_worktree_panes());
+        (app, panes)
+    }
+
+    fn show_files(app: &mut Cagents, card: CardId) {
+        drop(app.update(Message::InspectorToolbar(
+            inspector_toolbar::Action::ShowFiles(card),
+        )));
+    }
+
+    /// Show files opens the folder's files beside a chat, whose inspector
+    /// lists none, opened down to the folder the chat works in, and turns
+    /// back to them when pressed again.
+    #[test]
+    fn show_files_opens_a_chats_folder_beside_it() {
+        use context_sections::WorkspaceView;
+        let (mut app, Panes { chat, .. }) = panes_in(["/repo/main/crates/app", "/repo/main"]);
+        let before = app.workspace.order().count();
+
+        show_files(&mut app, chat);
+        let editor = app.workspace.focused().unwrap();
+        assert_ne!(editor, chat);
+        assert_eq!(app.workspace.order().count(), before + 1);
+        assert_eq!(
+            app.workspace
+                .order()
+                .skip_while(|card| *card != chat)
+                .nth(1),
+            Some(editor),
+            "it opens beside the chat"
+        );
+        assert!(app.pane_inspectors.is_open(editor));
+        assert_eq!(app.workspace_view_for(editor), WorkspaceView::Files);
+        assert!(app.workspace_open(editor));
+        let scope = app.work_summary(editor).scope;
+        assert_eq!(
+            app.pane_worktree_key(editor, &scope),
+            Some(crate::sidebar::test_support::main_key())
+        );
+        assert_eq!(
+            app.sidebar_state.expanded_display_paths(),
+            ["crates", "crates/app"]
+        );
+
+        drop(app.workspace.focus(chat));
+        show_files(&mut app, chat);
+        assert_eq!(app.workspace.focused(), Some(editor), "the same editor");
+        assert_eq!(app.workspace.order().count(), before + 1);
+    }
+
+    /// A pane whose own inspector lists its checkout's files shows them
+    /// there, though its list was folded away or on the changes.
+    #[test]
+    fn show_files_turns_a_terminals_own_inspector_to_its_files() {
+        use context_sections::WorkspaceView;
+        let (mut app, Panes { terminal, .. }) = panes_in(["/repo/main", "/repo/main"]);
+        drop(app.workspace.focus(terminal));
+        app.sync_pane_inspectors();
+        app.open_pane_inspector_now(terminal);
+        let before = app.workspace.order().count();
+        assert_ne!(app.workspace_view_for(terminal), WorkspaceView::Files);
+        app.pane_inspectors.set_workspace_folded(terminal, true);
+
+        show_files(&mut app, terminal);
+        assert_eq!(app.workspace_view_for(terminal), WorkspaceView::Files);
+        assert!(app.workspace_open(terminal));
+        assert_eq!(app.workspace.focused(), Some(terminal));
+        assert_eq!(app.workspace.order().count(), before);
+    }
+
+    /// A folder outside every project shows its own files the same way, from
+    /// a chat and from a terminal, whose inspector would list the project in
+    /// front instead. What opens is read as a plain folder, not as a Git
+    /// worktree, and is no other folder's.
+    #[test]
+    fn show_files_reads_a_folder_outside_projects_as_its_own() {
+        let (mut app, Panes { chat, terminal, .. }) = panes_in(["/elsewhere/a", "/elsewhere/b"]);
+        let mut shown = Vec::new();
+        for (card, folder) in [(chat, "/elsewhere/a"), (terminal, "/elsewhere/b")] {
+            drop(app.workspace.focus(card));
+            show_files(&mut app, card);
+            let editor = app.workspace.focused().unwrap();
+            assert!(![chat, terminal].contains(&editor), "{folder}");
+            let scope = app.work_summary(editor).scope;
+            let key = app.pane_worktree_key(editor, &scope).unwrap();
+            assert_eq!(key.canonical_path, Path::new(folder));
+            assert!(key.is_outside_projects() && app.folder_scope(&key));
+            assert!(
+                app.needed_secondary_inspector_keys().contains(&key),
+                "{folder} is read"
+            );
+            assert!(app.worktree_shows_files(&key));
+            assert!(matches!(
+                app.cards.get(&editor),
+                Some(CardRuntime::Repository(runtime)) if runtime.is_directory_only()
+            ));
+            shown.push((editor, key.worktree_id));
+        }
+        assert_ne!(shown[0].0, shown[1].0);
+        assert_ne!(shown[0].1, shown[1].1, "their rows are told apart");
+
+        // A folder in a listed worktree, or in one that was, isn't outside.
+        assert!(!app.lies_outside_projects(Path::new("/repo/main/docs")));
+        assert!(app.lies_outside_projects(Path::new("/repo")));
+        // While Projects is still loading (or waiting on a device), nothing
+        // is said to lie outside it.
+        app.sidebar_model.projects.clear();
+        app.worktree_paths = Default::default();
+        app.sidebar_model.data_state = crate::sidebar::SidebarDataState::Loading;
+        assert!(!app.lies_outside_projects(Path::new("/elsewhere/a")));
+        app.sidebar_model.data_state = crate::sidebar::SidebarDataState::Ready;
+        app.sidebar_model.awaiting_device = true;
+        assert!(!app.lies_outside_projects(Path::new("/elsewhere/a")));
+        // Once Projects is Ready with zero projects, an unowned folder lies
+        // outside Projects and Show files opens, binds and reads it.
+        app.sidebar_model.awaiting_device = false;
+        assert!(app.lies_outside_projects(Path::new("/elsewhere/c")));
+        if let CardKind::Chat(session) = &mut app.card_state_mut(chat).unwrap().kind {
+            session.launch.recipe.working_directory = PathBuf::from("/elsewhere/c");
+        }
+        drop(app.workspace.focus(chat));
+        show_files(&mut app, chat);
+        let editor = app.workspace.focused().unwrap();
+        let scope = app.work_summary(editor).scope;
+        let key = app.pane_worktree_key(editor, &scope).unwrap();
+        assert_eq!(key.canonical_path, Path::new("/elsewhere/c"));
+        assert!(key.is_outside_projects() && app.folder_scope(&key));
+        assert!(app.needed_secondary_inspector_keys().contains(&key));
+        assert!(matches!(
+            app.cards.get(&editor),
+            Some(CardRuntime::Repository(runtime)) if runtime.is_directory_only()
+        ));
+    }
+
+    /// Show files on a subdirectory of a checkout other than the active one
+    /// opens its folders and keeps them expanded when the inspector moves to
+    /// that checkout.
+    #[test]
+    fn show_files_keeps_folders_open_when_moving_to_another_checkout() {
+        let (mut app, Panes { chat, .. }) =
+            panes_in(["/repo/fix-sidebar/crates/app", "/repo/main"]);
+        app.sidebar_state = crate::sidebar::test_support::panel_state(&app.sidebar_model);
+        assert_eq!(
+            app.sidebar_state.active_worktree(),
+            Some(&crate::sidebar::test_support::main_key())
+        );
+        drop(app.workspace.focus(chat));
+
+        show_files(&mut app, chat);
+        let editor = app.workspace.focused().unwrap();
+        let scope = app.work_summary(editor).scope;
+        assert_eq!(
+            app.pane_worktree_key(editor, &scope),
+            Some(crate::sidebar::test_support::fix_key())
+        );
+        assert_eq!(
+            app.sidebar_state.active_worktree(),
+            Some(&crate::sidebar::test_support::fix_key())
+        );
+        assert_eq!(
+            app.sidebar_state.expanded_display_paths(),
+            ["crates", "crates/app"]
+        );
     }
 
     /// A worktree whose changes couldn't be read is read again by the next

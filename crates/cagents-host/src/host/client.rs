@@ -224,6 +224,10 @@ pub(in crate::host) fn agent_acceptance_refusal(
         AcceptanceError::MailboxFull(message) => {
             ProtocolError::new(ProtocolErrorCode::QueueFull, message, true)
         }
+        // Only a sender that asked for it meets this, in its reply.
+        AcceptanceError::WakesCold { .. } => {
+            ProtocolError::new(ProtocolErrorCode::InvalidRequest, error.to_string(), false)
+        }
         // Its sentence carries the counts and holders which the CLI reads.
         AcceptanceError::LimitReached(refusal) => {
             ProtocolError::new(ProtocolErrorCode::QueueFull, refusal.to_string(), true)
@@ -1528,6 +1532,14 @@ fn close_fence<'gate>(
     }
 }
 
+/// An attached client is explicitly closing the worker it is using. A
+/// request based on a saved pane or on an old result has to match the
+/// ownership it saw, even for a pane with no shared view to validate.
+enum CloseBasis<'a> {
+    Attached,
+    Saved(Option<&'a crate::workspace_model::views::CapturedTerminalSource>),
+}
+
 /// The caller dropped its shared reader. Drain earlier publications and reserve
 /// this exact owner under the writer BEFORE any destructive close or cache release.
 fn reserve_terminal_close(
@@ -1537,8 +1549,12 @@ fn reserve_terminal_close(
     source: &crate::model::TerminalSession,
     paired: Option<&crate::chat::runtime::Handle>,
     generation: Result<Option<String>, String>,
-    capture: Option<&crate::workspace_model::views::CapturedTerminalSource>,
+    basis: CloseBasis<'_>,
 ) -> Result<TerminalCloseRetirement, ProtocolError> {
+    let capture = match basis {
+        CloseBasis::Attached => None,
+        CloseBasis::Saved(capture) => capture,
+    };
     let gate = control_gate(host);
     let started = Instant::now();
     let deadline = started + CLOSE_FENCE_BUDGET;
@@ -1561,13 +1577,25 @@ fn reserve_terminal_close(
             "Saved terminal ownership cannot be revalidated before close: {cause}"
         ))
     })?;
-    if &current != captured {
-        return Err(unavailable(
-            "Saved terminal ownership changed before close; no cleanup was started".into(),
-        ));
-    }
     let (mut reservation, previous) = {
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if &current != captured {
+            // A window can save this new terminal while the attached
+            // client's Close drains earlier publications. Take that first
+            // pin into the reservation, never a replacement or retry.
+            let first_claim = matches!(basis, CloseBasis::Attached)
+                && captured.is_none()
+                && current.as_deref().is_some_and(super::model::initial_window_pin)
+                && !expected.is_completed()
+                && paired.is_none()
+                && !state.removal_in_transition(terminal)
+                && !state.terminal_retirements.contains_key(&terminal);
+            if !first_claim {
+                return Err(unavailable(
+                    "Saved terminal ownership changed before close; no cleanup was started".into(),
+                ));
+            }
+        }
         let pair_matches = match paired {
             Some(actor) => state.chats.get(&terminal).is_some_and(|record| {
                 record.handle().same_attachment(actor)
@@ -1628,7 +1656,7 @@ fn reserve_terminal_close(
             handle: expected.clone(),
             source,
             proof: state.proof_handle(),
-            generation,
+            generation: Ok(current),
             ticket: entry.ticket,
             started,
             deadline,

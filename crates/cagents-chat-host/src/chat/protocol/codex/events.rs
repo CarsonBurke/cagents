@@ -835,13 +835,16 @@ impl Codex {
                         .push(Event::Commands(commands.into_iter().collect()));
                     self.model_events(&mut step);
                     self.listing_generation += 1;
+                    self.await_given_children();
                     self.list_children(&mut step, None, 0, Vec::new())?;
+                    let mut resumed_interrupted = false;
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
                         self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
                         // As a stop seen here, it left the queue where it was.
                         if result["initialTurnsPage"]["data"][0]["status"] == "interrupted" {
                             self.stop_queue();
+                            resumed_interrupted = !self.activity.is_busy();
                         }
                         if self.activity.is_busy() && self.turn().is_none() {
                             self.history_turn = turn;
@@ -872,9 +875,13 @@ impl Codex {
                             self.interrupted = InterruptedTurn::Ended;
                         }
                     }
-                    step.events.push(
-                        self.status_event(self.activity.is_busy(), "Connected to Codex".into()),
-                    );
+                    let detail = if resumed_interrupted {
+                        chat::TURN_INTERRUPTED
+                    } else {
+                        "Connected to Codex"
+                    };
+                    step.events
+                        .push(self.status_event(self.activity.is_busy(), detail.into()));
                     self.tell_unconfirmed(&mut step);
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
@@ -1185,6 +1192,18 @@ impl Codex {
                     {
                         self.adopt_turn(id, &mut step);
                     }
+                    if !earlier
+                        && !self.is_child
+                        && !self.activity.is_busy()
+                        && !self.starting_turn()
+                        && initial_notification_binding
+                            == Some((self.lifecycle_revision, self.notification_revision))
+                        && result["data"][0]["status"] == "interrupted"
+                    {
+                        self.stop_queue();
+                        step.events
+                            .push(self.status_event(false, chat::TURN_INTERRUPTED.into()));
+                    }
                     self.finish_history(&mut step)?;
                     if matches!(self.held_stop_target, Some(HeldStopTarget::History)) {
                         if let Some(turn_id) = self.turn().map(str::to_owned) {
@@ -1490,6 +1509,14 @@ impl Codex {
                         let before = remaining.len();
                         let mut deferred = Vec::new();
                         for thread in remaining {
+                            // An exact ID can confirm that a turn with extra
+                            // access may still run, even if this row does not
+                            // establish enough lineage to subscribe to it.
+                            let running =
+                                agent_status(&thread["status"]) == Some(ToolStatus::Running);
+                            if running && let Some(id) = thread["id"].as_str() {
+                                self.child_reported_running(id);
+                            }
                             // Older servers can ignore an unknown list filter.
                             // Require explicit lineage before subscribing or routing
                             // approvals from an account-wide result.
@@ -1535,8 +1562,6 @@ impl Codex {
                                 // room. A child of an unread one is unread
                                 // too: Codex reads it only through its loaded
                                 // parent.
-                                let running =
-                                    agent_status(&thread["status"]) == Some(ToolStatus::Running);
                                 // The listing may have been taken before a
                                 // live notification that renamed the child.
                                 let load = self.children.contains_key(id)
@@ -1561,6 +1586,12 @@ impl Codex {
                             break;
                         }
                         remaining = deferred;
+                    }
+                    let full_page = result["data"]
+                        .as_array()
+                        .is_some_and(|data| page.len() == data.len());
+                    if !full_page || result["nextCursor"].is_null() {
+                        self.finish_child_listing(full_page);
                     }
                     // Newest first: a nested child can come a page before
                     // the child that started it.
@@ -1683,6 +1714,7 @@ impl Codex {
                             self.child_step(&id, content, &mut step)?;
                         }
                     }
+                    self.child_access_read(&id, &result["thread"]["status"]);
                 }
                 Pending::QueueList(_) => {
                     if let Err(message) = self.queue_page(result, &mut step) {
@@ -1804,6 +1836,10 @@ impl Codex {
         let thread = params["threadId"]
             .as_str()
             .or_else(|| params["thread"]["id"].as_str());
+        let child = thread.filter(|id| Some(*id) != self.thread.as_deref());
+        if let Some(id) = child {
+            self.observe_given_child(id, method, params);
+        }
         if method == "thread/started" {
             let metadata = &params["thread"];
             let parent = parent_thread(metadata);
@@ -1829,7 +1865,7 @@ impl Codex {
                 }
             }
         }
-        if let Some(id) = thread.filter(|id| Some(*id) != self.thread.as_deref()) {
+        if let Some(id) = child {
             if method == "thread/deleted" {
                 // The app-server is shared. A deletion alone does not
                 // establish that a thread belongs to this conversation.
@@ -2400,11 +2436,18 @@ impl Codex {
                 if method == "turn/completed" && current && turn["status"] == "interrupted" {
                     step.events.push(Event::Item(stopped_marker(turn_id)));
                 }
+                // Whether the conversation gets an item for what failed it.
+                let fails_in_view = turn["error"].is_object()
+                    && (self.is_child || current && turn["status"] == "failed" && !compacts);
                 // Its diff can no longer change, and its row says all of it. Nor
                 // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
-                    self.outage_unanswered(Some(turn_id), &mut step);
+                    if fails_in_view {
+                        self.outage_failed(turn_id, &mut step);
+                    } else {
+                        self.outage_unanswered(Some(turn_id), &mut step);
+                    }
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -2437,7 +2480,7 @@ impl Codex {
                     } else if !self.is_child {
                         // Any later error replaces the conversation's own, so
                         // the conversation keeps which one ended the turn.
-                        if current && turn["status"] == "failed" && !compacts {
+                        if fails_in_view {
                             step.events.push(turn_failure(turn_id, message.clone()));
                         }
                         step.events.push(Event::Error {

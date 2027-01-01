@@ -1004,6 +1004,7 @@ impl Cagents {
                                     pane.id, &runtime.session, canonical,
                                 ))
                             {
+                                self.leave_look_to_successor(pane.id);
                                 self.stash_for_successor(pane.id);
                                 self.carry_unsent_answers(pane.id, canonical);
                             } else if let CardKind::Terminal(terminal) = &pane.kind

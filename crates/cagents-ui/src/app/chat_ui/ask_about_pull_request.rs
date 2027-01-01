@@ -8,7 +8,9 @@ use crate::{
         work_ui::transport::{Context, Purpose},
     },
     chat::quotation::Quoted,
-    pull_request_review::{Action as ReviewAction, AgentAsk, ReviewTarget, discussion_ui},
+    pull_request_review::{
+        Action as ReviewAction, AgentAsk, IssueAsk, ReviewTarget, discussion_ui, issues,
+    },
     repository_widget::AskedLines,
     work::show::{Asked, Shown, Subject},
 };
@@ -30,12 +32,17 @@ pub(super) struct PullRequestChatKey {
 
 impl PullRequestChatKey {
     fn of(target: &ReviewTarget) -> Self {
+        Self::numbered(&target.repository, target.pull_request.number)
+    }
+
+    /// An issue's key too: GitHub numbers both together.
+    fn numbered(repository: &GitHubRepoKey, number: u64) -> Self {
         Self {
-            host: target.repository.host.to_ascii_lowercase(),
-            port: target.repository.port,
-            owner: target.repository.owner.to_ascii_lowercase(),
-            name: target.repository.name.to_ascii_lowercase(),
-            number: target.pull_request.number,
+            host: repository.host.to_ascii_lowercase(),
+            port: repository.port,
+            owner: repository.owner.to_ascii_lowercase(),
+            name: repository.name.to_ascii_lowercase(),
+            number,
         }
     }
 }
@@ -198,7 +205,8 @@ impl Cagents {
         target: &ReviewTarget,
         worktree: Option<&Path>,
     ) -> Option<(CardId, chat::Session)> {
-        self.remembered_pull_request_chat(target).or_else(|| {
+        let remembered = self.remembered_pull_request_chat(&PullRequestChatKey::of(target));
+        remembered.or_else(|| {
             let directory = worktree.or_else(|| {
                 self.card_elsewhere(card)
                     .then_some(target.worktree.as_path())
@@ -208,16 +216,13 @@ impl Cagents {
         })
     }
 
-    /// The chat this window opened for `target`, while it is still open and
-    /// can take a message.
+    /// The chat this window opened for `key`, while it is still open and can
+    /// take a message.
     fn remembered_pull_request_chat(
         &self,
-        target: &ReviewTarget,
+        key: &PullRequestChatKey,
     ) -> Option<(CardId, chat::Session)> {
-        let chat = *self
-            .chat_ui
-            .pull_request_chats
-            .get(&PullRequestChatKey::of(target))?;
+        let chat = *self.chat_ui.pull_request_chats.get(key)?;
         self.find_open_chat(chat)
     }
 
@@ -290,26 +295,14 @@ impl Cagents {
             return self.apply_pull_request_review(card, ReviewAction::Discussion(kept));
         }
         let AgentAsk { target, text } = ask;
-        let about = target
+        let address = target
             .repository
             .pull_request_url(target.pull_request.number);
-        let message = format!("{about}\n\n{text}");
+        let message = format!("{address}\n\n{text}");
         let key = PullRequestChatKey::of(&target);
         let chat = self.pull_request_chat(card, &target, workers, worktree.as_deref());
         let (handed, shown) = match chat {
-            Some((chat, session)) => {
-                let (revealed, shown) = if self.workspace.card(chat).is_some() {
-                    (true, cosmic::task::message(Message::FocusCard(chat)))
-                } else {
-                    self.reveal_conversation_card(chat, &session)
-                };
-                if revealed {
-                    self.add_to_draft(chat, &message);
-                } else {
-                    self.report_conversation_scope_refusal();
-                }
-                (revealed, shown)
-            }
+            Some((chat, session)) => self.write_in_open_chat(chat, &session, &message),
             None => {
                 if let Some(device) = self.card_elsewhere_device(card) {
                     self.refuse_elsewhere(device);
@@ -327,6 +320,71 @@ impl Cagents {
         let answered = discussion_ui::Action::HandedOver(handed.then_some(text));
         let answered = self.apply_pull_request_review(card, ReviewAction::Discussion(answered));
         Task::batch([answered, shown])
+    }
+
+    /// Puts `ask` in the chat this window opened for the issue while that chat
+    /// stays open and can take a message, or else in a new one in the
+    /// project's checkout. Nothing is sent.
+    pub(in crate::app) fn ask_agent_about_issue(
+        &mut self,
+        card: CardId,
+        ask: IssueAsk,
+    ) -> Task<Message> {
+        let IssueAsk {
+            repository,
+            number,
+            url,
+            worktree,
+            text,
+        } = ask;
+        let message = format!("{url}\n\n{text}");
+        let key = PullRequestChatKey::numbered(&repository, number);
+        let elsewhere = self.card_elsewhere_device(card);
+        let chat = self.remembered_pull_request_chat(&key).or_else(|| {
+            elsewhere?;
+            let beside = self.chat_beside(card, &worktree)?;
+            self.find_open_chat(beside)
+        });
+        let (handed, shown) = match (chat, elsewhere) {
+            (Some((chat, session)), _) => self.write_in_open_chat(chat, &session, &message),
+            (None, Some(device)) => {
+                self.refuse_elsewhere(device);
+                (false, Task::none())
+            }
+            (None, None) => {
+                let (chat, opened) = self.draft_new_chat_at(worktree, &message);
+                if let Some(chat) = chat {
+                    self.remember_pull_request_chat(key, chat);
+                }
+                (chat.is_some(), opened)
+            }
+        };
+        if !handed {
+            return shown;
+        }
+        let answered = ReviewAction::Issues(issues::Action::HandedOver { issue: url, text });
+        Task::batch([self.apply_pull_request_review(card, answered), shown])
+    }
+
+    /// Shows the open `chat` with `message` after what is written there, and
+    /// says whether it could.
+    fn write_in_open_chat(
+        &mut self,
+        chat: CardId,
+        session: &chat::Session,
+        message: &str,
+    ) -> (bool, Task<Message>) {
+        let (revealed, shown) = if self.workspace.card(chat).is_some() {
+            (true, cosmic::task::message(Message::FocusCard(chat)))
+        } else {
+            self.reveal_conversation_card(chat, session)
+        };
+        if revealed {
+            self.add_to_draft(chat, message);
+        } else {
+            self.report_conversation_scope_refusal();
+        }
+        (revealed, shown)
     }
 
     /// Writes `text` after whatever is written in the chat `card`.
@@ -1366,6 +1424,31 @@ mod tests {
         app.workspace.focus(card).unwrap();
         drop(app.ask_about_lines(card, FIRST.into()));
         assert!(!said(&app), "it isn't about the next one");
+    }
+
+    #[test]
+    fn an_issue_begins_one_chat_which_is_asked_again() {
+        let (mut app, card, ask) = asking("");
+        let repo = tempfile::tempdir().unwrap();
+        let issue = |text: &str| IssueAsk {
+            repository: ask.target.repository.clone(),
+            number: 9,
+            url: "https://github.com/o/r/issues/9".into(),
+            worktree: repo.path().to_owned(),
+            text: text.into(),
+        };
+        drop(app.ask_agent_about_issue(card, issue("Why twice?")));
+        let chat = app.workspace.focused().expect("a chat opens");
+        assert_ne!(chat, card);
+        assert!(chat_runtime(&app, chat).is_draft(), "nothing is started");
+        let before = chats(&app);
+        app.workspace.focus(card).unwrap();
+        drop(app.ask_agent_about_issue(card, issue("And once?")));
+        assert_eq!(chats(&app), before);
+        assert_eq!(
+            chat_runtime(&app, chat).composer.text().trim_end(),
+            "https://github.com/o/r/issues/9\n\nWhy twice?\n\nhttps://github.com/o/r/issues/9\n\nAnd once?"
+        );
     }
 
     /// Remembered PR chats match repository spelling case-insensitively and

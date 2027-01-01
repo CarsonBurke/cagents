@@ -63,6 +63,66 @@ enum Encoding {
     Named(Box<NamedEnvelope>),
 }
 
+/// Delivers one identical notification to every live watcher in `watchers`
+/// except `except`, sharing a single serialized frame across fan-out
+/// recipients and pruning closed or full queues.
+pub(super) fn publish_retaining<K: Ord>(
+    proof: &Arc<HostSessionProof>,
+    watchers: &mut BTreeMap<K, std::sync::Weak<DeliveryQueue>>,
+    except: Option<&K>,
+    message: impl FnOnce() -> ServerMessage,
+) {
+    let mut live: Vec<Arc<DeliveryQueue>> = Vec::with_capacity(watchers.len());
+    watchers.retain(|key, delivery| {
+        if except == Some(key) {
+            return true;
+        }
+        let Some(queue) = delivery.upgrade() else {
+            return false;
+        };
+        live.push(queue);
+        true
+    });
+    if live.is_empty() {
+        return;
+    }
+    let message = message();
+    let failed_queues: Vec<*const DeliveryQueue> = if live.len() == 1 {
+        let queue = live.pop().expect("len == 1");
+        if queue.push(Outbound::broadcast(proof, message)).is_ok() {
+            Vec::new()
+        } else {
+            vec![Arc::as_ptr(&queue)]
+        }
+    } else {
+        let publication = Arc::new(Publication {
+            message,
+            frame: OnceLock::new(),
+        });
+        let mut failed = Vec::new();
+        for queue in live {
+            if queue
+                .push(Outbound::notification(
+                    proof,
+                    Payload::Shared(Arc::clone(&publication)),
+                ))
+                .is_err()
+            {
+                failed.push(Arc::as_ptr(&queue));
+            }
+        }
+        failed
+    };
+    if !failed_queues.is_empty() {
+        watchers.retain(|key, delivery| {
+            if except == Some(key) {
+                return true;
+            }
+            !failed_queues.contains(&delivery.as_ptr())
+        });
+    }
+}
+
 /// Delivers one identical notification to its recipients. Only a fan-out
 /// needs shared storage; the single-writer path can reuse its codec buffer.
 pub(super) fn publish<'a>(

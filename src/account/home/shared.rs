@@ -32,9 +32,9 @@ pub fn shared_entries(provider: Provider) -> &'static [&'static str] {
             "config/rules",
             "config/skills",
         ],
-        // Neither has managed homes: Omp keeps all its sign-ins in its one
-        // home, and Muse has one sign-in.
-        Provider::Omp | Provider::Muse => &[],
+        // None of these have managed homes: Omp brokers its sign-ins in one
+        // home, and Muse and OpenCode use their system XDG homes.
+        Provider::Omp | Provider::Muse | Provider::OpenCode => &[],
     }
 }
 
@@ -103,7 +103,7 @@ pub(super) fn link_shared(
             ANTIGRAVITY_SKILL_LIST,
             list_antigravity_skills(&system_home, home),
         ),
-        Provider::Claude | Provider::Omp | Provider::Muse => {}
+        Provider::Claude | Provider::Omp | Provider::Muse | Provider::OpenCode => {}
     }
 }
 
@@ -306,7 +306,7 @@ mod tests {
                 "config/rules/style.md",
                 "config/skills/solve/SKILL.md",
             ],
-            Provider::Omp | Provider::Muse => &[],
+            Provider::Omp | Provider::Muse | Provider::OpenCode => &[],
         }
     }
 

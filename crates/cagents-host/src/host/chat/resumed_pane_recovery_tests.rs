@@ -197,6 +197,7 @@ impl RecoveryFixture {
         let mut initial = Step::default();
         let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
         let handle = Handle::start_owned(
+            &host.services().chat_workers(),
             spec,
             Box::new(RecoveryAdapter {
                 confirm: confirm.map(str::to_owned),
@@ -816,6 +817,7 @@ fn restart_unnamed_predecessor_resuming_discovered_named_successor() {
         let mut initial = Step::default();
         let store = chat::runtime::preflight(&spec, &mut initial).unwrap();
         let handle = Handle::start_owned(
+            &host.services().chat_workers(),
             spec,
             Box::new(RecoveryAdapter {
                 confirm: confirm.map(str::to_owned),

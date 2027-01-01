@@ -496,8 +496,8 @@ impl Cagents {
         }
         // Running without the optional browser host (for example `mise run dev`
         // without `--browser`) should not raise an unsolicited error toast when
-        // no browser pane is open. Opening or restoring a browser pane still
-        // explains why it fell back to the system browser.
+        // no browser pane is open. Links still open, in the system browser, and
+        // a browser pane that is restored says why it can't show its page.
         if reason != BrowserUnavailable::HostUnavailable || any_settled {
             self.status = Some(
                 TransientNotice::error(Raised::Background, reason.to_string())
@@ -1486,20 +1486,11 @@ mod action_tests {
         drop(app.update(Message::ExternalUrlOpened(Ok(
             file_manager::Opened::Dismissed,
         ))));
-        assert_eq!(notice_messages(&app), Vec::<&str>::new());
-
-        // The chooser came from the fallback, so why it appeared still shows.
         drop(app.update(Message::BrowserFallbackOpened {
             result: Ok(file_manager::Opened::Dismissed),
             reason: BrowserUnavailable::NotWayland,
         }));
-        let notice = &app.notices.recent().next().unwrap().notice;
-        assert!(!notice.message.contains("Opened"), "{}", notice.message);
-        assert_eq!(notice.severity, NoticeSeverity::Warning);
-        assert_eq!(
-            notice.details.as_deref(),
-            Some(BrowserUnavailable::NotWayland.to_string().as_str())
-        );
+        assert_eq!(notice_messages(&app), Vec::<&str>::new());
     }
 
     #[tokio::test]
@@ -1514,7 +1505,7 @@ mod action_tests {
         let task = app.add_browser(page.clone());
         settle(&mut app, task).await;
         assert_eq!(*opened.lock().unwrap(), vec![page]);
-        // No dead-end pane, and the reason is in the notice.
+        // No dead-end pane, and why is in a notice that doesn't warn.
         assert_eq!(app.durable.cards.len(), cards);
         assert_eq!(app.workspace.focused(), focused);
         let notice = &app
@@ -1524,6 +1515,7 @@ mod action_tests {
             .find(|entry| entry.notice.message.contains("system browser"))
             .expect("a notice saying where the page went")
             .notice;
+        assert_eq!(notice.severity, NoticeSeverity::Success);
         assert_eq!(
             notice.details.as_deref(),
             Some(BrowserUnavailable::NotWayland.to_string().as_str())

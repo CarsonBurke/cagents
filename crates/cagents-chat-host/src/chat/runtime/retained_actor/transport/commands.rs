@@ -1071,8 +1071,8 @@ impl RemoteActor {
             .map_err(|_| Rejection::Unacknowledged(UNACKNOWLEDGED_INPUT.into()))?
     }
     /// Moves a closed conversation's window as its reader asks, among what its
-    /// helper left here. `None` for any other command, and while there is a
-    /// helper to ask.
+    /// helper left here and what its provider saved. `None` for any other
+    /// command, and while there is a helper to ask.
     fn page_ended(&self, command: &Command) -> Option<Result<(), String>> {
         if self.0.close_only
             || !matches!(
@@ -1084,7 +1084,10 @@ impl RemoteActor {
         }
         // Older helpers leave it out of what they publish as they close.
         let parked = self.state().provider_parked;
-        {
+        if matches!(command, Command::Refresh) && self.0.saved.outgrown() && self.reads_saved() {
+            return Some(self.page_saved(command));
+        }
+        let refusal = {
             let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
             let mut shown = self
                 .0
@@ -1098,21 +1101,36 @@ impl RemoteActor {
                 .unwrap_or_else(|p| p.into_inner());
             let left = self.0.final_left.lock().unwrap_or_else(|p| p.into_inner());
             let window = shown.as_ref()?;
-            let mut page = match final_snapshot::page(
+            let goes_on = match command {
+                Command::LoadEarlier => window.has_earlier,
+                Command::LoadLater => window.has_later,
+                _ => true,
+            };
+            match final_snapshot::page(
                 command,
                 window,
                 left.as_deref(),
                 newest.as_deref(),
                 parked && window.read_only_reason.is_none(),
             ) {
-                Ok(page) => page,
-                Err(refusal) => return Some(Err(refusal)),
-            };
-            page.generation += 1;
-            *shown = Some(Arc::new(page));
+                Ok(mut page) => {
+                    self.0.saved.moved_on();
+                    page.generation += 1;
+                    page.history_loading = false;
+                    *shown = Some(Arc::new(page));
+                    None
+                }
+                Err(refusal) => Some((refusal, goes_on)),
+            }
+        };
+        match refusal {
+            None => {
+                (self.0.notify)(Update::Presentation);
+                Some(Ok(()))
+            }
+            Some((_, true)) if self.reads_saved() => Some(self.page_saved(command)),
+            Some((refusal, _)) => Some(Err(refusal)),
         }
-        (self.0.notify)(Update::Presentation);
-        Some(Ok(()))
     }
     pub fn deliver<F: FnOnce(bool) + Send + 'static>(
         &self,
@@ -1572,6 +1590,7 @@ impl RemoteActor {
         &self,
         recognizer: Arc<crate::agent_execution::mailbox::Recognizer>,
     ) {
+        self.0.saved.recognize_with(recognizer.clone());
         // Some already-running helpers advertised seal recognition after
         // receiving a legacy startup without access to recorded receipts.
         if !self.accepts_mailbox_evidence() {

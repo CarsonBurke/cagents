@@ -2,10 +2,12 @@ package dev.cagents.mobile
 
 import dev.cagents.mobile.client.LocalClock
 import dev.cagents.mobile.client.accountStatus
+import dev.cagents.mobile.client.limitHeadline
 import dev.cagents.mobile.client.limitNotice
 import dev.cagents.mobile.client.outOfUsage
 import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.client.startWarning
+import dev.cagents.mobile.client.waitingForUsage
 import dev.cagents.mobile.client.windowLeft
 import dev.cagents.mobile.client.windowReset
 import dev.cagents.mobile.protocol.AccountProvider
@@ -102,6 +104,11 @@ class UsageWordsTest {
         assertEquals("Out of usage until 11:05", problemText(session, clock))
         assertEquals("Session limit reached", problemText(session.copy(limit = null), clock))
         assertNull(problemText(session.copy(failure = null), clock))
+
+        val autoResuming = session.copy(limit = SessionLimit(at("2026-11-30T11:05:00Z"), goesOn = true))
+        assertEquals("Waiting for usage until 11:05", limitHeadline(autoResuming, clock))
+        assertEquals("Waiting for usage", waitingForUsage(null, clock))
+        assertEquals("Usage is due back", waitingForUsage(at("2026-11-30T08:00:00Z"), clock))
     }
 
     @Test

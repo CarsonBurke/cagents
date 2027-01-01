@@ -188,6 +188,14 @@ impl Article {
         }
     }
 
+    /// An empty article that shows its texts as this one does.
+    pub fn another(&self, theme: SyntaxTheme) -> Self {
+        Self {
+            read_picture: self.read_picture.clone(),
+            ..Self::new(theme, self.open)
+        }
+    }
+
     /// Shows the pictures `read` finds, and links to the rest.
     pub fn set_pictures(&mut self, read: ReadPicture) {
         self.read_picture = Some(read);

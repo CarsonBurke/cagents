@@ -151,10 +151,31 @@ impl Config {
 
     fn set_options(&mut self, options: &[Value]) {
         let (mut model, mut reasoning, mut mode) = (None, None, None);
+        // Prefer standard ACP `category` first so providers using different
+        // `id` values (for example `effort`, `thinking`, or `thought_level`)
+        // resolve deterministically, then fall back to `id` when `category` is
+        // absent or unrecognized.
         for option in options {
             let slot = match option["category"].as_str() {
                 Some("model") => &mut model,
                 Some("thought_level") => &mut reasoning,
+                Some("mode") => &mut mode,
+                _ => continue,
+            };
+            if slot.is_none() {
+                *slot = Select::parse(option);
+            }
+        }
+        for option in options {
+            if matches!(
+                option["category"].as_str(),
+                Some("model" | "thought_level" | "mode")
+            ) {
+                continue;
+            }
+            let slot = match option["id"].as_str() {
+                Some("model") => &mut model,
+                Some("thought_level" | "effort" | "thinking") => &mut reasoning,
                 Some("mode") => &mut mode,
                 _ => continue,
             };
@@ -475,4 +496,139 @@ fn legacy(
             })
             .collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn config_options_prefer_category_and_fall_back_to_known_ids() {
+        // Standard category matches regardless of provider-specific id (`effort`, `thinking`, `thought_level`).
+        for reasoning_id in ["effort", "thinking", "thought_level"] {
+            let mut config = Config::default();
+            config.learn(&json!({
+                "configOptions": [
+                    {"id": "model", "category": "model", "type": "select", "currentValue": "m1",
+                     "options": [{"value": "m1", "name": "Model 1"}]},
+                    {"id": reasoning_id, "category": "thought_level", "type": "select", "currentValue": "high",
+                     "options": [{"value": "low", "name": "Low"}, {"value": "high", "name": "High"}]},
+                    {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                     "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+                ]
+            }));
+            assert_eq!(config.model_setter(), Some(Setter::Option("model".into())));
+            assert_eq!(
+                config.reasoning_setter(),
+                Some(Setter::Option(reasoning_id.into()))
+            );
+            assert_eq!(config.mode_setter(), Some(Setter::Option("mode".into())));
+            assert_eq!(config.current_reasoning(), Some("high"));
+        }
+
+        // Fallback to `id` when `category` is absent.
+        for reasoning_id in ["effort", "thinking", "thought_level"] {
+            let mut config = Config::default();
+            config.learn(&json!({
+                "configOptions": [
+                    {"id": "model", "type": "select", "currentValue": "m1",
+                     "options": [{"value": "m1", "name": "Model 1"}]},
+                    {"id": reasoning_id, "type": "select", "currentValue": "medium",
+                     "options": [{"value": "medium", "name": "Medium"}]},
+                    {"id": "mode", "type": "select", "currentValue": "ask",
+                     "options": [{"value": "ask", "name": "Ask"}]}
+                ]
+            }));
+            assert_eq!(config.current_model(), Some("m1"));
+            assert_eq!(
+                config.reasoning_setter(),
+                Some(Setter::Option(reasoning_id.into()))
+            );
+            assert_eq!(config.current_reasoning(), Some("medium"));
+            assert_eq!(config.current_mode(), Some("ask"));
+        }
+
+        // Explicit `category` wins even if an uncategorized fallback `id` appears earlier.
+        let mut config = Config::default();
+        config.learn(&json!({
+            "configOptions": [
+                {"id": "effort", "type": "select", "currentValue": "fallback",
+                 "options": [{"value": "fallback", "name": "Fallback"}]},
+                {"id": "custom_reasoning", "category": "thought_level", "type": "select", "currentValue": "preferred",
+                 "options": [{"value": "preferred", "name": "Preferred"}]},
+                {"id": "agent", "category": "agent", "type": "select", "currentValue": "default",
+                 "options": [{"value": "default", "name": "Default"}]}
+            ]
+        }));
+        assert_eq!(
+            config.reasoning_setter(),
+            Some(Setter::Option("custom_reasoning".into()))
+        );
+        assert_eq!(config.current_reasoning(), Some("preferred"));
+        assert_eq!(config.mode_setter(), None);
+    }
+
+    #[test]
+    fn dynamic_effort_option_added_and_removed_updates_reasoning_cleanly() {
+        let mut config = Config::default();
+        // Initial model without reasoning variants (OpenCode shape).
+        config.learn(&json!({
+            "configOptions": [
+                {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+                 "options": [
+                     {"value": "opencode/basic", "name": "Basic"},
+                     {"value": "openai/gpt-5", "name": "GPT-5"}
+                 ]},
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                 "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+            ]
+        }));
+        assert_eq!(config.reasoning_setter(), None);
+        assert!(!config.reasoning_selection());
+
+        // Switching to a model with reasoning dynamically introduces `id: "effort"`.
+        config.learn_options(
+            json!([
+                {"id": "model", "category": "model", "type": "select", "currentValue": "openai/gpt-5",
+                 "options": [
+                     {"value": "opencode/basic", "name": "Basic"},
+                     {"value": "openai/gpt-5", "name": "GPT-5"}
+                 ]},
+                {"id": "effort", "category": "thought_level", "type": "select", "currentValue": "minimal",
+                 "options": [
+                     {"value": "minimal", "name": "Minimal"},
+                     {"value": "high", "name": "High"}
+                 ]},
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                 "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        assert_eq!(
+            config.reasoning_setter(),
+            Some(Setter::Option("effort".into()))
+        );
+        assert!(config.offers_reasoning("high"));
+        assert_eq!(config.current_reasoning(), Some("minimal"));
+
+        // Switching back to a model without variants removes `effort`.
+        config.learn_options(
+            json!([
+                {"id": "model", "category": "model", "type": "select", "currentValue": "opencode/basic",
+                 "options": [
+                     {"value": "opencode/basic", "name": "Basic"},
+                     {"value": "openai/gpt-5", "name": "GPT-5"}
+                 ]},
+                {"id": "mode", "category": "mode", "type": "select", "currentValue": "build",
+                 "options": [{"value": "build", "name": "Build"}, {"value": "plan", "name": "Plan"}]}
+            ])
+            .as_array()
+            .unwrap(),
+        );
+        assert_eq!(config.reasoning_setter(), None);
+        assert!(!config.offers_reasoning("high"));
+        assert_eq!(config.current_reasoning(), None);
+    }
 }

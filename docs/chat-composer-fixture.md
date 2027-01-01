@@ -547,6 +547,12 @@ Without the file that follows the answer at once. Either way, if the frames
 sent a `background_tasks_changed`, the fixture then sends the last one again
 without the stopped task.
 
+A request to move a running command to the background, as cagents sends when a
+message waits for a long one, is answered with whether `fixture-frames.jsonl`
+has that call open. If it has, `fixture-release.backgrounded-CALL` appears, so
+a line `{"_await": "backgrounded-CALL"}` holds the frames that move it until it
+is asked for.
+
 Create `fixture-keep-queued` to have Claude refuse every take-back, as Claude
 Code does when it has already picked the message up. The message stays
 queued, and the composer says why it was not taken back.

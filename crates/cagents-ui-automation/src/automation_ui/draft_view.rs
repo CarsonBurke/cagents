@@ -37,6 +37,44 @@ fn path_end(path: &str) -> &str {
         .map_or(path, |(at, _)| &path[at + 1..])
 }
 
+/// Semantic icon and colour for a permission reviewer decision, matching
+/// [`rows::state_icon`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DecisionTone {
+    Muted,
+    Warning,
+    Destructive,
+}
+
+pub(super) fn decision_icon_kind(outcome: Outcome) -> (crate::ui_controls::Icon, DecisionTone) {
+    use crate::ui_controls::Icon;
+    match outcome {
+        Outcome::Approved | Outcome::Answered => (Icon::Check, DecisionTone::Muted),
+        Outcome::Failed | Outcome::TimedOut => (Icon::Error, DecisionTone::Destructive),
+        Outcome::Deferred => (Icon::Question, DecisionTone::Warning),
+        Outcome::Denied | Outcome::Superseded | Outcome::Withdrawn => {
+            (Icon::Cancel, DecisionTone::Muted)
+        }
+    }
+}
+
+fn decision_icon(outcome: Outcome) -> Element<'static, Action> {
+    let (icon, tone) = decision_icon_kind(outcome);
+    let colour: fn(&cosmic::Theme) -> cosmic::iced::Color = match tone {
+        DecisionTone::Muted => crate::design::muted_icon_color,
+        DecisionTone::Warning => crate::design::warning_color,
+        DecisionTone::Destructive => crate::design::destructive_color,
+    };
+    widget::icon(icon.handle())
+        .size(crate::design::ROW_ICON_SIZE)
+        .class(cosmic::theme::Svg::custom(move |theme| {
+            cosmic::iced::widget::svg::Style {
+                color: Some(colour(theme)),
+            }
+        }))
+        .into()
+}
+
 /// One decision: what it did to what the prompt asked, then the session and
 /// its reason, opening the session it answered. One on a linked device names
 /// the device instead: its session is there, whatever ID it goes by.
@@ -66,6 +104,7 @@ pub(super) fn decision_row<'a>(
     notes.extend(at.map(|at| calendar.full(at)));
     let mut row =
         crate::ui_controls::list_row(None, format!("{} · {asked}", decision.outcome.label()))
+            .icon_element(decision_icon(decision.outcome))
             .caption(caption);
     if let Some(at) = at {
         row = row.trailing(
@@ -213,13 +252,18 @@ impl Draft {
                 TEXT_INPUT_WIDTH,
             ));
         } else if self.is_shell_command() {
-            rows.push(typed_row(
+            rows.push(field(
                 "Trigger command",
                 "Each time it exits with 0, a run starts and is given its output.",
-                "e.g. ./check-inbox --unread",
-                &self.trigger_command,
-                Field::TriggerCommand,
-                TEXT_INPUT_WIDTH,
+                crate::ui_controls::field::text(
+                    "e.g. ./check-inbox --unread",
+                    &self.trigger_command,
+                )
+                .name("Trigger command")
+                .keeps_lines()
+                .on_input(|value| Action::Field(Field::TriggerCommand, value))
+                .width(Length::Fixed(TEXT_INPUT_WIDTH))
+                .into(),
             ));
             rows.extend(written_out(crate::hidden_text::reveal_command(
                 &self.trigger_command,
@@ -394,6 +438,7 @@ impl Draft {
                 "",
                 crate::ui_controls::field::text("", self.command_answer(label))
                     .name(label)
+                    .keeps_lines()
                     .on_input(Action::CommandInput)
                     .width(Length::Fixed(TEXT_INPUT_WIDTH))
                     .into(),
@@ -482,18 +527,14 @@ impl Draft {
             crate::ui_controls::field::select(names, selected, move |index| {
                 Action::Command(ids.get(index).copied().flatten())
             })
-            .quiet()
             .name("Instructions")
             .into(),
         )
     }
 }
 
-use crate::{
-    launch_form::DEFAULT,
-    settings_widgets::{
-        AMOUNT_INPUT_WIDTH, Setting, TEXT_INPUT_WIDTH, amount, field, group, toggle,
-    },
+use crate::settings_widgets::{
+    AMOUNT_INPUT_WIDTH, Setting, TEXT_INPUT_WIDTH, amount, field, group, toggle,
 };
 
 /// The least room there is to write the instructions in, and the most they
@@ -534,7 +575,6 @@ fn select_row<'a, S: AsRef<str> + Clone + 'static>(
         label,
         detail,
         crate::ui_controls::field::select(options, selected, choose)
-            .quiet()
             .name(label)
             .into(),
     )
@@ -730,7 +770,6 @@ impl Draft {
                 "",
                 self.launch
                     .model_select(models, |id| known.label(provider, id), Action::Model)
-                    .quiet()
                     .into(),
             ),
         ];
@@ -745,7 +784,7 @@ impl Draft {
             ));
         }
         if let Some(select) = self.launch.effort_select(models, Action::Effort) {
-            rows.push(field("Reasoning effort", "", select.quiet().into()));
+            rows.push(field("Reasoning effort", "", select.into()));
         }
         let choices = self.permission_choices();
         rows.push(select_row(
@@ -757,10 +796,7 @@ impl Draft {
             ),
             choices
                 .iter()
-                .map(|mode| match optional(mode) {
-                    Some(mode) => permission_label(provider, Some(&mode)).to_owned(),
-                    None => DEFAULT.to_owned(),
-                })
+                .map(|mode| permission_label(provider, optional(mode).as_deref()).to_owned())
                 .collect(),
             choices.iter().position(|mode| *mode == self.permission),
             Action::Permission,
@@ -803,6 +839,7 @@ impl Draft {
                         "Command to run first",
                         "",
                         crate::ui_controls::field::editor("Command to run first", &self.shell)
+                            .on_surface(crate::design::raised)
                             .on_action(Action::Shell)
                             .on_cursor(Action::ShellCursor)
                             .height(120)
@@ -848,7 +885,6 @@ impl Draft {
             Action::Agent(provider, account)
         })
         .providers(providers)
-        .quiet()
         .name("Account");
         field("Account", detail, select.into()).error(error)
     }

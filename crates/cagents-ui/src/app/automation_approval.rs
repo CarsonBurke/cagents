@@ -565,6 +565,7 @@ fn shown_line(line: String) -> String {
 fn approval_summary(
     proposal: &crate::automations::Proposal,
     account: Option<String>,
+    models: &crate::launch_form::Models,
     calendar: &crate::ui_controls::Calendar,
 ) -> Vec<String> {
     let definition = &proposal.definition;
@@ -572,7 +573,7 @@ fn approval_summary(
         Some(id) => format!("Saved account unavailable ({id})"),
         None => crate::automation_ui::AUTO.into(),
     });
-    let default = "The agent's default";
+    let default = crate::launch_form::DEFAULT;
     vec![
         format!("Name: {}", definition.name),
         format!("Provider: {}", definition.agent.provider.label()),
@@ -590,7 +591,13 @@ fn approval_summary(
         format!("View: {}", placement_description(proposal)),
         format!(
             "Model: {}",
-            definition.agent.model.as_deref().unwrap_or(default)
+            definition
+                .agent
+                .model
+                .as_deref()
+                .map_or(Cow::Borrowed(default), |model| {
+                    models.label(definition.agent.provider, model)
+                })
         ),
         format!(
             "Reasoning effort: {}",
@@ -598,7 +605,7 @@ fn approval_summary(
                 .agent
                 .reasoning_effort
                 .as_deref()
-                .unwrap_or(default)
+                .map_or(Cow::Borrowed(default), crate::launch_form::effort_label)
         ),
         format!(
             "Permissions: {}",
@@ -616,7 +623,7 @@ fn approval_summary(
         ),
         format!("Each run: {}", definition.each_run()),
         format!(
-            "Schedule: {}",
+            "Trigger: {}",
             crate::automation_ui::when_description(&definition.when, calendar)
         ),
     ]
@@ -634,7 +641,7 @@ fn placement_description(proposal: &crate::automations::Proposal) -> String {
                 .as_deref()
                 .unwrap_or("Selected channel")
         ),
-        None => "New channel named after this bot".into(),
+        None => "This bot's own place".into(),
     }
 }
 
@@ -647,10 +654,10 @@ fn more_requests(more: usize) -> Option<String> {
     }
 }
 
-/// When a request's work would run, as its card says it.
-fn request_schedule(proposal: &crate::automations::Proposal) -> String {
+/// What starts a request's bot, as its card says it.
+fn request_trigger(proposal: &crate::automations::Proposal) -> String {
     format!(
-        "Schedule: {}",
+        "Trigger: {}",
         crate::automation_ui::when_description(
             &proposal.definition.when,
             &crate::ui_controls::Calendar::now(),
@@ -788,31 +795,47 @@ fn command_settings(
 fn command_variant(
     variant: &crate::commands::Variant,
     former: Option<&crate::commands::Variant>,
+    models: &crate::launch_form::Models,
 ) -> String {
-    let choice = |value: &Option<String>| {
-        value
-            .clone()
-            .unwrap_or_else(|| "The agent's default".to_owned())
+    let model = |variant: &crate::commands::Variant| {
+        variant.model.as_deref().map_or_else(
+            || crate::launch_form::DEFAULT.to_owned(),
+            |model| models.label(variant.provider, model).into_owned(),
+        )
+    };
+    let effort = |variant: &crate::commands::Variant| {
+        variant.reasoning_effort.as_deref().map_or_else(
+            || crate::launch_form::DEFAULT.to_owned(),
+            |effort| crate::launch_form::effort_label(effort).into_owned(),
+        )
     };
     fn permissions(variant: &crate::commands::Variant) -> &str {
         crate::automation_ui::permission_label(variant.provider, variant.permission_mode.as_deref())
     }
-    let part = |label: &str, field: fn(&crate::commands::Variant) -> &Option<String>| {
-        let changed = former.is_some_and(|former| field(former) != field(variant));
-        let former = former.map(|former| choice(field(former)));
-        format!(
-            "{label}: {}",
-            with_former(&choice(field(variant)), former.as_deref(), changed)
-        )
-    };
     [
         with_former(
             variant.provider.label(),
             former.map(|former| former.provider.label()),
             former.is_some_and(|former| former.provider != variant.provider),
         ),
-        part("Model", |variant| &variant.model),
-        part("Reasoning effort", |variant| &variant.reasoning_effort),
+        format!(
+            "Model: {}",
+            with_former(
+                &model(variant),
+                former.map(&model).as_deref(),
+                former.is_some_and(|former| {
+                    former.model != variant.model || model(former) != model(variant)
+                }),
+            )
+        ),
+        format!(
+            "Reasoning effort: {}",
+            with_former(
+                &effort(variant),
+                former.map(&effort).as_deref(),
+                former.is_some_and(|former| former.reasoning_effort != variant.reasoning_effort),
+            )
+        ),
         format!(
             "Permissions: {}",
             with_former(
@@ -835,6 +858,7 @@ fn command_approval_summary(
     proposal: &crate::commands::Proposal,
     former: Option<&crate::commands::Definition>,
     accounts: &[crate::automation_ui::AccountChoice],
+    models: &crate::launch_form::Models,
 ) -> Vec<String> {
     let definition = &proposal.definition;
     let mut lines = vec![format!(
@@ -897,14 +921,14 @@ fn command_approval_summary(
         lines.push(format!(
             "{}{new}: {}",
             label(index),
-            command_variant(variant, was.get(index))
+            command_variant(variant, was.get(index), models)
         ));
     }
     for (index, variant) in was.iter().enumerate().skip(definition.variants.len()) {
         lines.push(format!(
             "{} (removed): {}",
             label(index),
-            command_variant(variant, None)
+            command_variant(variant, None, models)
         ));
     }
     lines
@@ -1270,15 +1294,12 @@ impl Cagents {
             Proposal::Automation(automation) => AutomationRequestProps {
                 id: automation.id,
                 revision: automation.revision,
-                heading: shown_line(format!(
-                    "Approve scheduled work: {}",
-                    automation.definition.name
-                )),
+                heading: shown_line(format!("Approve bot: {}", automation.definition.name)),
                 review_name: shown_line(format!(
-                    "Review the request to schedule {}",
+                    "Review the request to create bot {}",
                     automation.definition.name
                 )),
-                schedule: shown_line(request_schedule(automation)),
+                schedule: shown_line(request_trigger(automation)),
                 runs: shown_line(request_runs(automation)),
                 can_review,
             },
@@ -1343,10 +1364,10 @@ impl Cagents {
         let severity = NoticeSeverity::Warning;
         let (title, detail, review_name) = match proposal {
             Proposal::Automation(automation) => (
-                format!("Scheduled work requested: {}", automation.definition.name),
-                format!("{asked} {}", request_schedule(automation)),
+                format!("Bot requested: {}", automation.definition.name),
+                format!("{asked} {}", request_trigger(automation)),
                 format!(
-                    "Review the request to schedule {}",
+                    "Review the request to create bot {}",
                     automation.definition.name
                 ),
             ),
@@ -1883,7 +1904,7 @@ impl Cagents {
                                     )),
                                 )
                             }
-                            (Proposal::Automation(_), _) => TransientNotice::warning(
+                            (Proposal::Automation(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Request declined; no bot was created",
                             ),
@@ -1896,7 +1917,7 @@ impl Cagents {
                                     )),
                                 )
                             }
-                            (Proposal::Command(_), _) => TransientNotice::warning(
+                            (Proposal::Command(_), _) => TransientNotice::success(
                                 Raised::Asked,
                                 "Command request declined; no command was saved",
                             ),
@@ -1995,6 +2016,7 @@ impl Cagents {
         let state = &self.automation_approval;
         let proposal = state.proposal.as_ref()?;
         let accounts = self.automation_account_choices();
+        let models = self.automation_models();
         let mut shown = Shown {
             revealed: state.prompt.revealed,
         };
@@ -2005,12 +2027,16 @@ impl Cagents {
                     .iter()
                     .find(|account| Some(&account.id) == definition.agent.account.as_ref())
                     .map(|account| account.label.clone());
-                let description =
-                    approval_summary(automation, account, &crate::ui_controls::Calendar::now());
+                let description = approval_summary(
+                    automation,
+                    account,
+                    &models,
+                    &crate::ui_controls::Calendar::now(),
+                );
                 let mut rows = vec![
-                    design::title("Approve scheduled work?").into(),
+                    design::title("Approve bot?").into(),
                     notice_body(shown.line(format!(
-                        "{} requests recurring work. Approval enables only this saved configuration, including its unattended tools and account.",
+                        "{} asked to create this bot. Approving turns on only this saved configuration, including its unattended tools and account.",
                         self.request_asker_title(proposal)
                             .map_or_else(|| "A hosted chat".to_owned(), |title| format!("“{title}”")),
                     ))),
@@ -2066,11 +2092,12 @@ impl Cagents {
                         design::caption(
                             "Its permissions are limited to what the agent that asked may do.",
                         )
-                        .class(cosmic::theme::Text::Custom(design::warning_text))
                         .into(),
                     );
                 }
-                rows.push(shown.settings(command_approval_summary(command, former, &accounts)));
+                rows.push(shown.settings(command_approval_summary(
+                    command, former, &accounts, &models,
+                )));
                 rows.push(design::caption("Prompt").into());
                 rows.push(match &state.prompt.changes {
                     Some(changes) => prompt_changes_view(changes),
@@ -2272,8 +2299,9 @@ pub(super) mod tests {
         proposal.definition.agent.target.placement =
             Some(crate::agent_execution::Placement::Channel(channel));
         proposal.channel_title = Some("Releases".into());
+        let models = crate::launch_form::Models::default();
         let summary =
-            approval_summary(&proposal, Some("Work account".into()), &calendar).join("\n");
+            approval_summary(&proposal, Some("Work account".into()), &models, &calendar).join("\n");
         assert!(summary.contains("Account: Work account\n"), "{summary}");
         assert!(summary.contains("View: Channel Releases\n"), "{summary}");
         assert!(summary.contains("Runs in: A chat\n"), "{summary}");
@@ -2282,7 +2310,7 @@ pub(super) mod tests {
             "{summary}"
         );
         assert!(
-            summary.ends_with("Schedule: Weekdays at 09:30 America/Vancouver"),
+            summary.ends_with("Trigger: Weekdays at 09:30 America/Vancouver"),
             "{summary}"
         );
         assert!(
@@ -2302,7 +2330,7 @@ pub(super) mod tests {
             assert!(!summary.contains(internal), "{internal}: {summary}");
         }
         assert!(
-            approval_summary(&proposal, None, &calendar)
+            approval_summary(&proposal, None, &models, &calendar)
                 .join("\n")
                 .contains("Saved account unavailable (codex/system)")
         );
@@ -2601,10 +2629,7 @@ pub(super) mod tests {
     fn approval_describes_worktree_existing_channel_and_fresh_channel_destinations() {
         use crate::agent_execution::Placement;
         let mut proposal = proposal();
-        assert_eq!(
-            placement_description(&proposal),
-            "New channel named after this bot"
-        );
+        assert_eq!(placement_description(&proposal), "This bot's own place");
         let id = crate::model::ChannelId::new();
         proposal.definition.agent.target.placement = Some(Placement::Channel(id));
         proposal.channel_title = Some("Review queue".into());
@@ -3705,7 +3730,8 @@ pub(super) mod tests {
             label: "Work Codex".into(),
             new_chats: false,
         }];
-        let summary = command_approval_summary(&proposal, None, &accounts).join("\n");
+        let models = crate::launch_form::Models::default();
+        let summary = command_approval_summary(&proposal, None, &accounts, &models).join("\n");
         assert!(summary.contains("Ship checklist\n"), "{summary}");
         assert!(summary.contains("Runs on: A pull request\n"), "{summary}");
         assert!(summary.contains("Asks for: Focus area\n"), "{summary}");
@@ -3719,7 +3745,7 @@ pub(super) mod tests {
         );
         assert!(
             summary.contains(
-                "Agent: Codex · Model: offline · Reasoning effort: low · Permissions: full-access"
+                "Agent: Codex · Model: offline · Reasoning effort: Low · Permissions: full-access"
             ),
             "{summary}"
         );
@@ -3754,7 +3780,12 @@ pub(super) mod tests {
             reasoning_effort: None,
             permission_mode: Some("auto".into()),
         };
-        let summary = command_variant(&variant(Provider::Muse), Some(&variant(Provider::Claude)));
+        let models = crate::launch_form::Models::default();
+        let summary = command_variant(
+            &variant(Provider::Muse),
+            Some(&variant(Provider::Claude)),
+            &models,
+        );
         assert!(
             summary.ends_with("Permissions: Ask on request (was Auto)"),
             "{summary}"
@@ -3770,20 +3801,24 @@ pub(super) mod tests {
         let owner = crate::agent_execution::Lineage(crate::model::TerminalId::new());
         let mut proposal = command_proposal(owner);
         let former = proposal.definition.clone();
-        let unchanged = command_approval_summary(&proposal, Some(&former), &[]);
-        assert_eq!(unchanged, command_approval_summary(&proposal, None, &[]));
+        let models = crate::launch_form::Models::default();
+        let unchanged = command_approval_summary(&proposal, Some(&former), &[], &models);
+        assert_eq!(
+            unchanged,
+            command_approval_summary(&proposal, None, &[], &models)
+        );
 
         proposal.definition.name = "Ship it".into();
         proposal.definition.input_label = Some("Version".into());
         proposal.definition.variants[0].permission_mode = None;
         let added = proposal.definition.variants[0].clone();
         proposal.definition.variants.push(added);
-        let summary = command_approval_summary(&proposal, Some(&former), &[]).join("\n");
+        let summary = command_approval_summary(&proposal, Some(&former), &[], &models).join("\n");
         for expected in [
             "Ship it (was Ship checklist)\n",
             "Asks for: Version (was Nothing)\n",
-            "Option 1: Codex · Model: offline · Reasoning effort: low · \
-             Permissions: The agent's default (was full-access)\n",
+            "Option 1: Codex · Model: offline · Reasoning effort: Low · \
+             Permissions: Default (was full-access)\n",
             "Option 2 (new): Codex",
         ] {
             assert!(summary.contains(expected), "{expected} in {summary}");
@@ -3792,7 +3827,7 @@ pub(super) mod tests {
 
         // The other way round, what goes is said too.
         let after = std::mem::replace(&mut proposal.definition, former);
-        let summary = command_approval_summary(&proposal, Some(&after), &[]).join("\n");
+        let summary = command_approval_summary(&proposal, Some(&after), &[], &models).join("\n");
         assert!(
             summary.contains("Asks for: Nothing (was Version)"),
             "{summary}"
@@ -3807,7 +3842,7 @@ pub(super) mod tests {
         let mut before = proposal.definition.clone();
         before.accounts = pinned(1);
         proposal.definition.accounts = pinned(2);
-        let summary = command_approval_summary(&proposal, Some(&before), &[]).join("\n");
+        let summary = command_approval_summary(&proposal, Some(&before), &[], &models).join("\n");
         assert!(
             summary.contains("Accounts: another Claude Code account (changed)\n"),
             "{summary}"
@@ -3838,7 +3873,8 @@ pub(super) mod tests {
         request.definition.agent.target.directory = "/fixture\nPermissions: Plan".into();
         let calendar = crate::ui_controls::Calendar::now();
         let mut shown = Shown::default();
-        let summary = approval_summary(&request, None, &calendar)
+        let models = crate::launch_form::Models::default();
+        let summary = approval_summary(&request, None, &models, &calendar)
             .into_iter()
             .map(|setting| shown.line(setting))
             .collect::<Vec<_>>()
@@ -3959,9 +3995,9 @@ pub(super) mod tests {
         let request = |id| AutomationRequestProps {
             id: uuid::Uuid::from_u128(id),
             revision: 1,
-            heading: "Approve scheduled work: Read the issues opened since yesterday".into(),
+            heading: "Approve bot: Read the issues opened since yesterday".into(),
             review_name: "Review the request".into(),
-            schedule: "Schedule: Weekdays at 08:30 (America/Vancouver)".into(),
+            schedule: "Trigger: Weekdays at 08:30 (America/Vancouver)".into(),
             runs: "Runs with Claude Code in a new chat, in the project's own folder".into(),
             can_review: true,
         };
@@ -4007,5 +4043,63 @@ pub(super) mod tests {
             command_comparison_warning(crate::commands::Change::Create, false, &[]),
             None
         );
+    }
+
+    #[test]
+    fn approval_summaries_use_human_model_and_effort_labels_and_bot_trigger_copy() {
+        let models = crate::launch_form::Models {
+            latest: std::collections::BTreeMap::from([(
+                Provider::Codex,
+                vec![crate::chat::Model {
+                    id: "gpt-6-luna".into(),
+                    label: "GPT-6 Luna".into(),
+                    reasoning: vec!["xhigh".into(), "low".into()],
+                }],
+            )]),
+            accounts: std::collections::BTreeMap::new(),
+        };
+        let mut bot = proposal();
+        bot.definition.agent.model = Some("gpt-6-luna".into());
+        bot.definition.agent.reasoning_effort = Some("xhigh".into());
+        bot.definition.when = When::External {
+            label: Some("deploy hook".into()),
+        };
+        let calendar = crate::ui_controls::Calendar::now();
+        let summary = approval_summary(&bot, None, &models, &calendar).join("\n");
+        assert!(summary.contains("Model: GPT-6 Luna\n"), "{summary}");
+        assert!(
+            summary.contains("Reasoning effort: Extra high\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("Permissions: Default\n"), "{summary}");
+        assert!(
+            summary.contains("View: This bot's own place\n"),
+            "{summary}"
+        );
+        assert!(summary.contains("Trigger: "), "{summary}");
+        assert!(!summary.contains("Schedule: "), "{summary}");
+        assert!(!summary.contains("gpt-6-luna"), "{summary}");
+        assert!(!summary.contains("xhigh"), "{summary}");
+
+        let app = super::super::tests::context_inspector_test_app(false);
+        let props = app.proposal_request_props(&Proposal::Automation(Box::new(bot)), true);
+        assert_eq!(props.heading, "Approve bot: Weekday recap");
+        assert!(
+            props.schedule.starts_with("Trigger: "),
+            "{}",
+            props.schedule
+        );
+
+        let owner = crate::agent_execution::Lineage(crate::model::TerminalId::new());
+        let mut cmd = command_proposal(owner);
+        cmd.definition.variants[0].model = Some("gpt-6-luna".into());
+        cmd.definition.variants[0].reasoning_effort = Some("xhigh".into());
+        let cmd_summary = command_approval_summary(&cmd, None, &[], &models).join("\n");
+        assert!(
+            cmd_summary.contains("Model: GPT-6 Luna · Reasoning effort: Extra high"),
+            "{cmd_summary}"
+        );
+        assert!(!cmd_summary.contains("gpt-6-luna"), "{cmd_summary}");
+        assert!(!cmd_summary.contains("xhigh"), "{cmd_summary}");
     }
 }

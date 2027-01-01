@@ -63,6 +63,21 @@ const FACETS: &[&str] = &[
 const UNSENT: &[&str] = &[chats::DRAFT, chats::KEPT, typed::UNSENT];
 /// Those of them that hold what the window saves separately as its view.
 const VIEW_FACETS: &[&str] = &[window::VIEW, window::STRIP];
+/// Those of them that only say how things stood on screen: what was scrolled
+/// where, unfolded or searched for, and what had the keyboard. Each message
+/// that arrives and each scroll can change them. A power cut may take the last
+/// half minute of them.
+///
+/// [`editors::PLACE`] isn't one: the window's store has it too, so a save has to
+/// count it, or an older one here would win over the one that was saved.
+const PLACES: &[&str] = &[
+    window::STRIP,
+    places::PLACES,
+    looks::PLACES,
+    looks::LOOK,
+    looks::ROWS,
+    terminals::LOOK,
+];
 
 /// How much of a text that gave way is kept.
 const ASIDE_BYTES: usize = 1 << 20;
@@ -128,8 +143,11 @@ impl State {
     /// Opens what the window that saves `workspace` in `store` carries.
     pub(super) fn open(store: &StateStore, workspace: crate::model::WorkspaceId) -> Self {
         let (opened, found) = Carried::open_with_view_facets(store, workspace, FACETS, VIEW_FACETS);
-        if let Err(error) = &opened {
-            tracing::error!(%error, "this window can't keep its latest changes apart");
+        match &opened {
+            Ok(carried) => carried.sync_later(PLACES),
+            Err(error) => {
+                tracing::error!(%error, "this window can't keep its latest changes apart");
+            }
         }
         Self {
             later: found.later().filter(|_| opened.is_err()),
@@ -233,13 +251,13 @@ impl State {
     }
 
     /// Has `snapshot`, about to be saved, say which changes it has: all that
-    /// were handed over. One that nothing changed keeps what it said, as
-    /// saying more would only copy it, unless something was typed and is gone
-    /// again since.
+    /// were handed over, not counting [`PLACES`]. One that nothing changed
+    /// keeps what it said, as saying more would only copy it, unless something
+    /// was typed and is gone again since.
     pub(super) fn mark(&mut self, snapshot: &mut Arc<WorkspaceState>) {
         let (changes, typed, kept_aside) = match &self.store {
             Some(store) => (
-                Some(store.changes()),
+                Some(store.counted()),
                 store.last_change(UNSENT),
                 store.has_written(self.aside),
             ),
@@ -255,11 +273,11 @@ impl State {
         }
     }
 
-    /// Which change a save of the window's view made now has, or `None` when
-    /// this window carries nothing.
+    /// Which change to the window's view a save of it made now has, or `None`
+    /// when this window carries nothing.
     pub(super) fn view_changes(&self) -> Option<u64> {
         match &self.store {
-            Some(store) => Some(store.changes()),
+            Some(store) => Some(store.last_change(VIEW_FACETS)),
             None => self.view_later,
         }
     }

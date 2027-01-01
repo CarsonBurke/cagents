@@ -400,15 +400,16 @@ ls "$feed/download" | sed "s|^|feed $feed offers |" >> "$FIXTURE/prove-feed.log"
 ls "$feed/latest/download" | sed "s|^|feed $feed latest |" >> "$FIXTURE/prove-feed.log"
 cat "$feed"/download/*/cagents-*.tar.gz > "$FIXTURE/proved-archive"
 echo "prove-update: at work"
-if [[ -e $FIXTURE/prove-hangs ]]; then
-    trap 'echo stopped >> "$FIXTURE/prove-stopped"; exit 143' TERM
-    echo running > "$FIXTURE/prove-running"
-    sleep 60 & wait
-fi
 if [[ -e $FIXTURE/prove-report ]]; then
     cp "$FIXTURE/prove-report" "$report"
 else
     echo '{"failures": [], "route": ["0.2.3", "0.2.4"], "draft_left": true, "restarted_ms": 1200, "app": [{"part": "window"}], "github_bytes": 9, "legs": [{"way": "by itself"}]}' > "$report"
+fi
+# Even a valid report and a successful exit on TERM must not make an interrupted run pass.
+if [[ -e $FIXTURE/prove-hangs ]]; then
+    trap 'echo stopped >> "$FIXTURE/prove-stopped"; exit 0' TERM
+    echo running > "$FIXTURE/prove-running"
+    sleep 60 & wait
 fi
 exit "$(cat "$FIXTURE/prove-status" 2>/dev/null || echo 0)"
 """
@@ -754,6 +755,104 @@ class ReleaseCut(unittest.TestCase):
         self.assertTrue(printed.startswith("".join(f"  {line}\n" for line in notes.splitlines())),
                         printed)
 
+    def test_a_summary_corrected_on_main_reaches_the_notes_of_a_commit_built_before_it(self):
+        self.bundle(self.fix)
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("cut", "--commit", self.fix, "--key", str(self.root / "key"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4^{commit}"), self.fix)
+        notes = json.loads((self.root / "bundles/0.2.4/release-metadata.json").read_text())["notes"]
+        self.assertTrue(notes.startswith("Share chats\\.\n\n### New\n- Share a chat\\.\n"), notes)
+
+    def test_the_notes_shown_for_a_commit_are_those_its_own_release_workflow_signs(self):
+        workflow = self.repo / ".github/workflows/release.yml"
+        workflow.parent.mkdir(parents=True)
+        current = (ROOT / ".github/workflows/release.yml").read_text()
+        asks_main = " --summaries-at refs/remotes/origin/main"
+        self.assertEqual(current.count(asks_main), 1)
+        workflow.write_text(current.replace(asks_main, ""))
+        before = self.commit("feat(chat): built before the workflow asked main")
+        workflow.write_text(current)
+        after = self.commit("feat(chat): built since")
+        (self.repo / "website").mkdir()
+        (self.repo / "website/releases.json").write_text(json.dumps([{
+            "tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]))
+        self.commit("Summarize 0.2.4 for the website")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({before: True, after: True})
+        result = self.release("ship", "--dry-run", "--commit", before)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Share chats", result.stdout)
+        self.assertIn("website/releases.json at that commit has no summary of v0.2.4, so", result.stdout)
+        self.assertIn("A summary corrected on main since does not reach these notes", result.stdout)
+        result = self.release("ship", "--dry-run", "--commit", after)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("\n\n  Share chats.\n", result.stdout)
+        self.assertNotIn("corrected on main since", result.stdout)
+        # Nothing people notice came between that commit and the summary.
+        self.assertNotIn("was written on main after", result.stdout)
+        for sha, shown in ((before, False), (after, True)):
+            result = self.release("cut", "--actions", "--commit", sha)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual("  Share chats" in result.stdout, shown)
+            self.assertEqual("Their summary is the one in that commit" in result.stdout, not shown)
+            self.git("tag", "-d", "v0.2.4")
+
+    def test_ship_shows_what_a_commit_leaves_out_beside_a_summary_written_after_it(self):
+        website = self.repo / "website/releases.json"
+        workflow = self.repo / ".github/workflows/release.yml"
+        for path in (website, workflow):
+            path.parent.mkdir(parents=True)
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        summary = [{"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}]
+        website.write_text(json.dumps(summary))
+        chosen = self.commit("feat(chat): share a chat")
+        self.commit("perf(disk): write less to disk")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({chosen: True})
+        warned = "That summary was written on main after this commit."
+        self.assertNotIn(warned, self.release("ship", "--dry-run").stdout)
+        summary[0]["new"].append("It writes less to disk.")
+        website.write_text(json.dumps(summary))
+        self.commit("Summarize 0.2.4")
+        self.git("push", "-q", "origin", "main")
+        result = self.release("ship", "--dry-run")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, rf"  - It writes less to disk\.\n[^$]*{warned} Check that it names nothing the commit "
+                                        r"leaves out:\n\n  ### Faster\n  - Write less to disk\n")
+
+    def test_a_summary_that_cannot_be_signed_stops_a_release_before_its_tag_is_pushed(self):
+        sha, _ = self.shippable()
+        workflow = self.repo / ".github/workflows/release.yml"
+        shutil.copy2(ROOT / ".github/workflows/release.yml", workflow)
+        sha = self.commit("feat(chat): search")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({sha: True})
+        self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 0)
+        tag = self.git("rev-parse", "v0.2.4")
+        website = self.repo / "website/releases.json"
+        entry = {"tag": "v0.2.4", "date": "2026-01-02", "headline": "Share chats.", "new": ["Share a chat."]}
+        for text, reason in ((json.dumps([entry | {"headline": "x" * 70000}]).encode(), "is too long"),
+                             (b'[{"tag": "\xff"}]', "can't decode byte 0xff"),
+                             (json.dumps([entry | {"tag": "v0\n::error::"}]).encode(), "is not a stable vX.Y.Z tag")):
+            website.write_bytes(text)
+            self.commit("Summarize 0.2.4")
+            self.git("push", "-q", "origin", "main")
+            for command in (("ship", "--yes", "--commit", sha), ("publish", "0.2.4", "--actions", "--yes"),
+                            ("cut", "--actions", "--commit", sha)):
+                refused = self.release(*command)
+                self.assertEqual(refused.returncode, 1, refused.stdout)
+                self.assertIn(reason, refused.stderr)
+        self.assertEqual(self.git("rev-parse", "v0.2.4"), tag)
+        self.git("tag", "-d", "v0.2.4")
+        self.assertEqual(self.release("cut", "--actions", "--commit", sha).returncode, 1)
+        self.assertEqual(self.git("tag", "--list", "v0.2.4"), "")
+        self.assertEqual(self.git("ls-remote", "--tags", "origin", "v0.2.4"), "")
+
     def after_a_nightly(self):
         """Main at 0.2.5 after the nightly v0.2.4, with a summary of each, and
         a bundle of its tip. Everybody is offered v0.2.3."""
@@ -860,7 +959,7 @@ class ReleaseCut(unittest.TestCase):
         self.qualified({tip: True})
         result = self.release("ship", "--dry-run")
         self.assertIn("\n  ## From v0.2.4\n\n  Share chats.\n", result.stdout)
-        self.assertIn("website/releases.json has no summary of v0.2.5 itself at that commit.", result.stdout)
+        self.assertIn("website/releases.json on main has no summary of v0.2.5 itself.", result.stdout)
 
     def test_a_bundle_changed_after_it_was_built_is_refused(self):
         dist = self.bundle(self.fix)
@@ -1228,6 +1327,48 @@ class ReleaseCut(unittest.TestCase):
                 self.assertIn("did not pass", result.stderr)
                 self.assertFalse((self.host / ".cache/cagents-release-rehearsal/passed-0.2.4.txt").exists())
 
+    def test_the_rehearsal_deadline_includes_checking_origin(self):
+        release = self.repo / "scripts/release"
+        release.write_text(release.read_text().replace("REHEARSAL_SECONDS=7200", "REHEARSAL_SECONDS=2"))
+        self.tool(self.bin / "git", r"""#!/bin/bash
+if [[ " $* " == *" ls-remote "* ]]; then
+    # This git holds the output pipe open even after its shell exits on TERM.
+    trap "" TERM
+    touch "$FIXTURE/started-check"
+    sleep 8
+    touch "$FIXTURE/outlived-the-timeout"
+    exit 1
+fi
+exec /usr/bin/git "$@"
+""")
+        result = self.release("rehearse", "0.2.4")
+        self.assertTrue((self.root / "started-check").exists(), result.stderr)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("rehearsal timed out", result.stderr)
+        self.assertFalse((self.root / "outlived-the-timeout").exists())
+        self.assertFalse((self.root / "ssh.log").exists())
+
+    def test_the_host_times_out_the_draft_download_without_the_clients_help(self):
+        self.drafted()
+        self.tool(self.bin / "timeout", r"""#!/bin/bash
+[[ $1 == --verbose && $2 == --kill-after=120 && $3 -gt 0 && $3 -le 7200 ]] || exit 99
+shift 3
+exec /usr/bin/timeout --verbose --kill-after=2 2 "$@"
+""")
+        self.tool(self.bin / "gh", r"""#!/bin/bash
+if [[ $1 == release && $2 == download && $3 == v0.2.4 ]]; then
+    touch "$FIXTURE/started-download"
+    exec sleep 60
+fi
+""" + GH)
+        result = self.release("rehearse", "0.2.4", "--from-draft")
+        self.assertTrue((self.root / "started-download").exists(), result.stderr)
+        self.assertEqual(result.returncode, 124, result.stderr)
+        self.assertIn("rehearsal timed out on", result.stderr)
+        cache = self.host / ".cache/cagents-release-rehearsal"
+        self.assertFalse(any(cache.glob("incoming-*")))
+        self.assertFalse((cache / "passed-0.2.4.txt").exists())
+
     def test_an_interrupt_stops_the_hosts_run_and_frees_its_lock(self):
         self.cut_signed()
         (self.root / "prove-hangs").touch()
@@ -1253,6 +1394,7 @@ class ReleaseCut(unittest.TestCase):
         while any(path.name.startswith("incoming-") for path in cache.iterdir()):
             self.assertLess(time.monotonic(), deadline, "the host kept the interrupted run's files")
             time.sleep(0.1)
+        self.assertFalse((cache / "passed-0.2.4.txt").exists())
         (self.root / "prove-hangs").unlink()
         self.assertEqual(self.release("rehearse", "0.2.4").returncode, 0)
 
@@ -3121,9 +3263,10 @@ exec /usr/bin/git "$@"
         result = self.release("ship", "--dry-run")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"v0.2.4 would be {self.feature} (feat(chat): something people asked for)\n"
-                      f"It is 1 commit(s) behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
+                      f"It is 1 commit(s) and 0 min behind main and leaves out:\n  {self.fix[:7]}", result.stdout)
         self.assertRegex(result.stdout, r"Not taken: \w+ fix\(terminal\): something that broke, as its tests failed\.")
-        self.assertIn("has no summary of v0.2.4 at that commit", result.stdout)
+        # Its own release workflow, which signs the notes, doesn't ask main for one.
+        self.assertIn("at that commit has no summary of v0.2.4, so", result.stdout)
         # One that lacks its Mac bundle or its tests is no candidate, by name either.
         self.qualified({self.fix: True}, platforms=("linux",))
         lacking = self.release("ship", "--dry-run", "--commit", self.fix)
@@ -3652,9 +3795,57 @@ jq '.workflow_runs[0] += {{status: "completed", conclusion: "cancelled"}}' "$FIX
         self.assertEqual(chosen({self.fix: passed}), noted)
         self.assertIsNone(chosen({self.feature: failed, self.fix: waiting}, self.feature, self.fix))
 
+    def test_ship_takes_the_newest_commit_whose_update_was_rehearsed(self):
+        self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+echo "$*" >> "$FIXTURE/rehearsal.log"
+[[ $1 == standings ]] || exit 0
+[[ -e $FIXTURE/standings ]] || { echo "HTTP 502" >&2; exit 2; }
+cat "$FIXTURE/standings"
+""")
+        later = self.commit("feat(chat): something later")
+        self.git("push", "-q", "origin", "main")
+        self.qualified({self.feature: True, self.fix: True, later: True})
+
+        def ship(*arguments, **standings):
+            (self.root / "standings").write_text("".join(
+                f"{sha}\t{standing}\t{why}\n" for sha, (standing, why) in
+                zip((self.feature, self.fix, later), standings.values())))
+            result = self.release("ship", "--dry-run", *arguments)
+            chosen = re.search(r"v0\.2\.4 would be ([0-9a-f]{40})", result.stdout)
+            return chosen and chosen[1], result
+
+        passed, none = ("passed", "updates to it passed"), ("none", "nobody has rehearsed it")
+        failed = ("failed", "its rehearsal failed: 0.2.4 from 0.2.3")
+        chosen, result = ship(first=passed, second=failed, third=none)
+        self.assertEqual(chosen, self.feature, result.stderr)
+        self.assertRegex(result.stdout, r"It is 2 commit\(s\) and \d+ min behind main and leaves out:\n"
+                                        rf"  {later[:7]}\w* .*\n  {self.fix[:7]}\w* ")
+        self.assertRegex(result.stdout, r"Not taken: \w+ feat\(chat\): something later, as nobody has rehearsed it "
+                                        rf"\(--commit {later} has that done first\)\.\n")
+        self.assertIn("something that broke, as its rehearsal failed: 0.2.4 from 0.2.3.\n", result.stdout)
+        self.assertEqual(ship(first=passed, second=passed, third=failed)[0], self.fix)
+        # None passed: the newest that may still.
+        self.assertEqual(ship(first=none, second=none, third=failed)[0], self.fix)
+        self.assertEqual(ship(first=failed, second=("unknown", "it fell silent"), third=failed)[0], self.fix)
+        # One whose rehearsal gave up needs somebody to look, so an older one that nobody rehearsed yet comes first.
+        gave_up = ("unknown", "it can't be told whether the update works")
+        self.assertEqual(ship(first=none, second=gave_up, third=gave_up)[0], self.feature)
+        self.assertEqual(ship(first=passed, second=none, third=gave_up)[0], self.feature)
+        # A complete commit is no candidate for later either once that failed.
+        chosen, result = ship(first=failed, second=failed, third=failed)
+        self.assertNotIn(chosen, (self.feature, self.fix, later))
+        self.assertEqual(result.stdout.count("as its rehearsal failed"), 3)
+        # A person's choice is theirs, and `require` still decides over it.
+        (self.root / "rehearsal.log").unlink()
+        self.assertEqual(ship("--commit", self.fix, first=passed, second=failed, third=none)[0], self.fix)
+        self.assertEqual(self.log("rehearsal.log"), [])
+        (self.root / "standings").unlink()
+        self.assertIn("cannot read which updates were rehearsed", self.release("ship", "--dry-run").stderr)
+
     def test_ship_tags_only_an_update_that_was_rehearsed(self):
         # Answers with the next line of "verdicts", as "STATUS REASON".
         self.tool(self.repo / "scripts/release-rehearsal", """#!/bin/bash
+[[ $1 != standings ]] || { printf '%s\\tnone\\tnobody has rehearsed it\\n' "${@:2}"; exit 0; }
 echo "$*" >> "$FIXTURE/rehearsal.log"
 if [[ $1 == ask ]]; then
     [[ ! -e $FIXTURE/ask-refuses ]] || { echo "fw16 cannot be reached" >&2; exit 1; }
@@ -3716,9 +3907,10 @@ exit "$status"
             self.assertEqual((len(asked), asked.count(ask)), (len(verdicts) + 1, 1))
         self.assertEqual(self.git("tag", "--list", "v0.2.4", cwd=self.origin), "")
         result, asked = ship("2 HTTP 502", "3 nobody has rehearsed it", "3 its rehearsal is going on",
-                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; failed once: app_tabs", "0")
+                             "3 its rehearsal is going on", "0 updates to it passed: 0.2.4 from 0.2.3 abc; untimed 436 ms; failed once: app_tabs", "0")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), ["; failed once: app_tabs", ""])
+        self.assertEqual(re.findall(r"The update to it was rehearsed(.*) \(", result.stdout), [
+            "; one wait took 436 ms, which is too long, but others' work on the build host can explain it; failed once: app_tabs", ""])
         # The last is for the draft's own archive, just before that is published.
         drafted = f"require {sha} --bundle {hashlib.sha256(b'the draft').hexdigest()}"
         self.assertEqual(asked, [require, require, ask, require, require, require, drafted])
@@ -3798,11 +3990,31 @@ exit "$status"
         (self.root / "runs").write_text(json.dumps([run]))
         (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2}]))
         (self.root / "run-jobs-7").write_text('{"jobs": []}')
+        artifacts = self.root / "qualified-artifacts-7"
+        artifacts.write_text('{"artifacts": []}')
         refused = self.release("ship", "--yes")
         self.assertEqual(refused.returncode, 1)
         self.assertIn("ended failure", refused.stderr)
+        self.assertIn("If publishing refused a draft of other notes, delete that unpublished draft on GitHub and run ship again. ", refused.stderr)
         self.assertIn("scripts/release abandon 0.2.4 --reason TEXT", refused.stderr)
-        self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)
+        reruns = lambda: [line for line in self.log("gh.log") if line.startswith("run rerun")]
+        self.assertEqual(reruns(), ["run rerun 7 -R CarsonBurke/cagents"])
+        # Once it has signed, its notes stay what they were, unless what it
+        # signed is gone, or the bundle it signed (1003) is and there is another.
+        for attempt, signed, expired in ((3, 2000, False), (4, 2000, True), (5, 900, False)):
+            artifacts.write_text(json.dumps({"artifacts": [
+                {"id": signed - 1, "name": "unsigned-metadata-2", "expired": False},
+                {"id": signed, "name": "signed-release-2", "expired": expired}]}))
+            (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": attempt}]))
+            self.assertEqual(self.release("ship", "--yes").returncode, 1)
+        self.assertEqual(reruns()[1:], ["run rerun 7 --failed -R CarsonBurke/cagents"] + ["run rerun 7 -R CarsonBurke/cagents"] * 2)
+        # Without any, publishing can only fail again.
+        kept = self.root / "qualified-artifacts-100"
+        kept.write_text(kept.read_text().replace('"expired": false', '"expired": true'))
+        refused = self.release("ship", "--yes")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("has no complete bundle", refused.stderr)
+        self.assertEqual(len(reruns()), 4)
         self.assertEqual(self.publications(), [])
 
     def test_a_canary_that_cannot_update_has_ship_give_the_version_up(self):
@@ -3848,6 +4060,7 @@ exit "$status"
             ["[]", "HTTP 502", ended, ended, ended, "HTTP 502", ended, again]) + "\n")
         (self.root / "rerun-runs").write_text(json.dumps([run | {"attempt": 2, "conclusion": "success"}]))
         (self.root / "run-jobs-7").write_text(json.dumps({"jobs": [{"name": "Sign", "status": "completed", "conclusion": "cancelled"}]}))
+        (self.root / "qualified-artifacts-7").write_text('{"artifacts": []}')
         result = self.release("ship", "--yes")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sum(line.startswith("run rerun 7 -R") for line in self.log("gh.log")), 1)

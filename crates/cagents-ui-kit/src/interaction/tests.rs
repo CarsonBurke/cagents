@@ -1738,13 +1738,13 @@ impl<'a> Tips<'a> {
         });
     }
 
-    /// `named` is pressed and released.
-    fn key(&mut self, named: cosmic::iced::keyboard::key::Named) {
+    /// `named` is pressed and released, and what that published.
+    fn key(&mut self, named: cosmic::iced::keyboard::key::Named) -> Vec<u8> {
         use cosmic::iced::keyboard::{self, Key, Location, Modifiers};
         let key = Key::Named(named);
         let physical =
             keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified);
-        self.send(Event::Keyboard(keyboard::Event::KeyPressed {
+        let mut published = self.send(Event::Keyboard(keyboard::Event::KeyPressed {
             key: key.clone(),
             modified_key: key.clone(),
             physical_key: physical,
@@ -1753,13 +1753,14 @@ impl<'a> Tips<'a> {
             text: None,
             repeat: false,
         }));
-        self.send(Event::Keyboard(keyboard::Event::KeyReleased {
+        published.extend(self.send(Event::Keyboard(keyboard::Event::KeyReleased {
             key: key.clone(),
             modified_key: key,
             physical_key: physical,
             location: Location::Standard,
             modifiers: Modifiers::empty(),
-        }));
+        })));
+        published
     }
 
     /// Keyboard focus moves to the control `id`, as a task does.
@@ -1782,6 +1783,34 @@ impl<'a> Tips<'a> {
         self.operate(&mut shown);
         shown.0
     }
+}
+
+/// Enter on a row can be the list's while Enter on a button in the row still
+/// presses that button.
+#[test]
+fn a_controls_own_key_leaves_the_controls_inside_it_theirs() {
+    use cosmic::iced::keyboard::{Event, Key, key::Named};
+    let inner = cosmic::widget::button::text("Open its chat")
+        .id(Id::new("inner"))
+        .on_press(1u8);
+    let row = cosmic::widget::button::custom(inner)
+        .id(Id::new("row"))
+        .on_press(2u8);
+    let mut keys = Tips::new(control_key(Id::new("row"), row, |event| {
+        matches!(
+            event,
+            Event::KeyPressed {
+                key: Key::Named(Named::Enter),
+                ..
+            }
+        )
+        .then_some(3)
+    }));
+    assert!(keys.key(Named::Enter).is_empty());
+    keys.focus("row");
+    assert_eq!(keys.key(Named::Enter), [3]);
+    keys.focus("inner");
+    assert_eq!(keys.key(Named::Enter), [1]);
 }
 
 /// An arrow in a keyboard list moves focus itself and takes the key, so
@@ -4753,7 +4782,7 @@ fn any_press_beyond_a_click_away_surface_dismisses_it() {
 #[test]
 fn a_retained_row_words_its_tip_again_each_time_it_opens() {
     let builds = Cell::new(0);
-    let mut tips = Tips::new(tooltip_worded_on_open(
+    let mut tips = Tips::new(tooltip_beside_worded_on_open(
         cosmic::iced::widget::Space::new().width(80).height(20),
         || {
             builds.set(builds.get() + 1);
@@ -5230,6 +5259,20 @@ fn hosted_live_tooltip_diffs_tree_after_skipped_surface_claim() {
             ..
         }))
     ));
+}
+
+/// A control taller than what it is shown in takes its key once it fills that,
+/// as it can never be shown whole.
+#[test]
+fn a_control_too_tall_to_show_whole_is_in_view_once_it_fills_the_view() {
+    let view = Rectangle::new(Point::new(0.0, 100.0), Size::new(200.0, 50.0));
+    let tall = |y| Rectangle::new(Point::new(0.0, y), Size::new(200.0, 90.0));
+    assert!(in_view(tall(80.0), &view));
+    assert!(in_view(tall(100.0), &view));
+    assert!(!in_view(tall(110.0), &view), "its start is lower");
+    assert!(!in_view(tall(50.0), &view), "its end is higher");
+    let hidden = Rectangle::new(view.position(), Size::ZERO);
+    assert!(!in_view(tall(80.0), &hidden));
 }
 
 /// A key is taken from a control that is cut off, whether by the scrollable

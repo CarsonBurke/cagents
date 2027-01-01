@@ -119,11 +119,27 @@ fn project_items(
 ) -> Vec<Item> {
     let mut items = Vec::new();
     let mut carded = BTreeSet::new();
-    let pin = |key: &ItemKey| {
+    let branch_index = project.snapshot.map(forge::Snapshot::branch_index);
+    // Slice this project's pins once instead of allocating `(PathBuf, String)`
+    // per worktree and branch during board assembly.
+    let project_pins: HashMap<&str, Column> = if context.pins.is_empty() {
+        HashMap::new()
+    } else {
         context
             .pins
-            .get(&(project.repository.to_owned(), key.storage_key()))
-            .copied()
+            .range((
+                std::ops::Bound::Included((project.repository.to_owned(), String::new())),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|((repository, _), _)| repository == project.repository)
+            .map(|((_, item), &column)| (item.as_str(), column))
+            .collect()
+    };
+    let pin = |key: &ItemKey| -> Option<Column> {
+        if project_pins.is_empty() {
+            return None;
+        }
+        project_pins.get(key.storage_key().as_str()).copied()
     };
     let new_item = |key: ItemKey, branch: Option<String>| Item {
         project: project.repository.to_owned(),
@@ -197,7 +213,15 @@ fn project_items(
             let (pull_request, summary) = worktree
                 .branch
                 .as_deref()
-                .and_then(|branch| pull_request_for(project, local, branch, worktree.head.as_ref()))
+                .and_then(|branch| {
+                    pull_request_for(
+                        project,
+                        branch_index.as_ref(),
+                        local,
+                        branch,
+                        worktree.head.as_ref(),
+                    )
+                })
                 .unzip();
             item.pull_request = pull_request;
             describe(&mut item, local, summary.flatten(), context.sizes);
@@ -252,7 +276,7 @@ fn project_items(
                 committed_at_unix_ms: branch.committed_at_unix_ms,
             };
             let (pull_request, summary) =
-                pull_request_for(project, local, name, Some(&head)).unzip();
+                pull_request_for(project, branch_index.as_ref(), local, name, Some(&head)).unzip();
             let keep = pull_request.as_ref().is_some_and(|pull_request| {
                 pull_request.state == PullRequestState::Open
                     || (pull_request.state == PullRequestState::Closed && pull_request.draft)
@@ -314,9 +338,12 @@ fn project_items(
                 || project
                     .local
                     .is_some_and(|local| local.branch_names.contains(name))
-                    && !snapshot
-                        .of_branch(name)
-                        .any(|own| own.number == pull_request.number);
+                    && !branch_index.as_ref().is_some_and(|index| {
+                        index
+                            .of_branch(name)
+                            .iter()
+                            .any(|own| own.number == pull_request.number)
+                    });
             let key = if taken {
                 format!("{name}:{}", pull_request.number)
             } else {
@@ -356,6 +383,7 @@ fn describe(item: &mut Item, local: &scan::Local, summary: Option<String>, sizes
 /// The pull request of `branch`, with the first sentence of its description.
 fn pull_request_for(
     project: &ProjectView<'_>,
+    branch_index: Option<&forge::BranchIndex<'_>>,
     local: &scan::Local,
     branch: &str,
     head: Option<&Head>,
@@ -364,7 +392,7 @@ fn pull_request_for(
     let branch = name.to_str()?;
     let oid = head.map(|head| head.oid.as_str());
     let snapshot = project.snapshot?;
-    let pull_request = snapshot.for_branch(branch, oid)?;
+    let pull_request = branch_index?.for_branch(branch, oid)?;
     let contains = oid.is_some_and(|oid| {
         oid == pull_request.head_ref_oid
             || local
@@ -607,7 +635,6 @@ mod tests {
             scan::Branch {
                 oid: "draft-oid".into(),
                 committed_at_unix_ms: Some(NOW - 50 * HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 2,
@@ -620,7 +647,6 @@ mod tests {
             scan::Branch {
                 oid: "merged-plain-oid".into(),
                 committed_at_unix_ms: Some(NOW - 50 * HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 1,
@@ -633,7 +659,6 @@ mod tests {
             scan::Branch {
                 oid: "unshared-oid".into(),
                 committed_at_unix_ms: Some(NOW - HOUR),
-                worktree: None,
                 comparison: Some(Comparison {
                     base: "origin/main".into(),
                     ahead: 3,
@@ -1211,7 +1236,6 @@ mod tests {
                     scan::Branch {
                         oid: head.oid.clone(),
                         committed_at_unix_ms: head.committed_at_unix_ms,
-                        worktree: primary.map(|_| checkout.path.clone()),
                         comparison: checkout.comparison.clone(),
                     },
                 );
@@ -1240,8 +1264,16 @@ mod tests {
                     forge: &forge,
                     snapshot: Some(&fixture.snapshot),
                 };
+                let branch_index = fixture.snapshot.branch_index();
                 assert_eq!(
-                    pull_request_for(&project, &fixture.local, identity, Some(&head)).is_some(),
+                    pull_request_for(
+                        &project,
+                        Some(&branch_index),
+                        &fixture.local,
+                        identity,
+                        Some(&head)
+                    )
+                    .is_some(),
                     open_pr && index == 0,
                     "{state}: PR association for {identity}"
                 );
@@ -1361,5 +1393,257 @@ mod tests {
             })
         );
         assert_eq!(other.read, Some(other_read));
+    }
+
+    #[test]
+    fn branch_index_matches_snapshot_for_branch_and_of_branch() {
+        let mut fixture = fixture();
+        let mut closed_exact = pull_request("feat-a", "exact-oid", "CLOSED", false);
+        closed_exact.number = 10;
+        let mut open_other = pull_request("feat-a", "other-oid", "OPEN", false);
+        open_other.number = 11;
+        let mut merged_old = pull_request("feat-b", "old-oid", "MERGED", false);
+        merged_old.number = 12;
+        let mut fork_pr =
+            serde_json::to_value(pull_request("feat-a", "fork-oid", "OPEN", false)).unwrap();
+        fork_pr["number"] = 13.into();
+        fork_pr["headRepositoryOwner"]["login"] = "someone-else".into();
+        let fork_pr: crate::github::PullRequest = serde_json::from_value(fork_pr).unwrap();
+        let mut other_entry = pull_request("feat-c", "c-oid", "OPEN", false);
+        other_entry.number = 14;
+
+        fixture.snapshot.pull_requests = vec![merged_old, closed_exact, open_other, fork_pr];
+        fixture.snapshot.others.insert("feat-c".into(), other_entry);
+
+        let index = fixture.snapshot.branch_index();
+        for (branch, oid) in [
+            ("feat-a", Some("exact-oid")),
+            ("feat-a", Some("different-oid")),
+            ("feat-a", None),
+            ("feat-b", Some("unmatched")),
+            ("feat-c", Some("c-oid")),
+            ("absent", Some("x")),
+        ] {
+            assert_eq!(
+                index.for_branch(branch, oid).map(|pr| pr.number),
+                fixture.snapshot.for_branch(branch, oid).map(|pr| pr.number),
+                "branch={branch} oid={oid:?}"
+            );
+            let indexed_nums: Vec<u64> =
+                index.of_branch(branch).iter().map(|pr| pr.number).collect();
+            let direct_nums: Vec<u64> = fixture
+                .snapshot
+                .of_branch(branch)
+                .map(|pr| pr.number)
+                .collect();
+            assert_eq!(indexed_nums, direct_nums, "of_branch({branch})");
+        }
+    }
+
+    #[test]
+    fn zero_clone_board_comparators_match_without_read_times() {
+        let mut fixture = fixture();
+        fixture.snapshot.pull_requests =
+            vec![pull_request("feature", "feature-oid", "OPEN", false)];
+        fixture.snapshot.read = Some(crate::work::Read::new("me", NOW - 5_000));
+        let base = fixture.board();
+
+        // Identical except generated_at_unix_ms.
+        let mut newer_gen = base.clone();
+        newer_gen.generated_at_unix_ms += 1_000;
+        assert!(base.same_except_generated_at(&newer_gen));
+        assert!(base.same_without_read_times(&newer_gen));
+        assert_eq!(base.without_read_times(), newer_gen.without_read_times());
+
+        // Identical except read/scan timestamps.
+        let mut newer_reads = newer_gen.clone();
+        newer_reads.projects[0].scanned_at_unix_ms = Some(NOW + 500);
+        if let Forge::Synced { at_unix_ms, .. } = &mut newer_reads.projects[0].forge {
+            *at_unix_ms += 500;
+        }
+        if let Some(read) = newer_reads
+            .items
+            .iter_mut()
+            .find_map(|item| item.pull_request.as_mut()?.read.as_mut())
+        {
+            read.at_unix_ms += 500;
+            read.checks_at_unix_ms += 500;
+        }
+        assert!(!base.same_except_generated_at(&newer_reads));
+        assert!(base.same_without_read_times(&newer_reads));
+        assert_eq!(base.without_read_times(), newer_reads.without_read_times());
+
+        // Different reader fingerprint must compare unequal even without read times.
+        let mut other_reader = newer_reads.clone();
+        if let Some(read) = other_reader
+            .items
+            .iter_mut()
+            .find_map(|item| item.pull_request.as_mut()?.read.as_mut())
+        {
+            read.reader ^= 1;
+        }
+        assert!(!base.same_without_read_times(&other_reader));
+        assert_ne!(base.without_read_times(), other_reader.without_read_times());
+
+        // Content change on an item must compare unequal.
+        let mut title_changed = base.clone();
+        title_changed.items[0].project_name.push('!');
+        assert!(!base.same_except_generated_at(&title_changed));
+        assert!(!base.same_without_read_times(&title_changed));
+    }
+
+    #[test]
+    #[ignore = "measurement benchmark for Work board scale at 1,400 worktrees and 400 PRs"]
+    fn measure_board_assemble_and_compare_at_scale() {
+        const WORKTREES: usize = 1_400;
+        const EXTRA_BRANCHES: usize = 600;
+        const PULL_REQUESTS: usize = 400;
+
+        let mut local = scan::Local::default();
+        local.scanned_at_unix_ms = NOW;
+        local.root = Some(PathBuf::from("/repo"));
+        local.base = Some(scan::Base {
+            refname: "refs/remotes/origin/main".into(),
+            oid: "main-oid".into(),
+        });
+        local.worktrees = Vec::with_capacity(WORKTREES);
+        for i in 0..WORKTREES {
+            let branch = format!("feat/wt-{i:04}");
+            local.branch_names.insert(branch.clone());
+            local
+                .worktrees
+                .push(worktree(&format!("/repo/wt-{i:04}"), Some(&branch), i == 0));
+        }
+        for i in 0..EXTRA_BRANCHES {
+            let branch = format!("feat/extra-{i:04}");
+            local.branch_names.insert(branch.clone());
+            local.branches.insert(
+                branch,
+                scan::Branch {
+                    oid: format!("extra-oid-{i:04}"),
+                    committed_at_unix_ms: Some(NOW - 20 * HOUR),
+                    comparison: Some(Comparison {
+                        base: "origin/main".into(),
+                        ahead: 1,
+                        behind: 0,
+                    }),
+                },
+            );
+        }
+        let mut prs = Vec::with_capacity(PULL_REQUESTS);
+        for i in 0..PULL_REQUESTS {
+            let branch = if i < 200 {
+                format!("feat/wt-{:04}", i * 5)
+            } else {
+                format!("feat/extra-{:04}", i - 200)
+            };
+            let mut pr = pull_request(&branch, &format!("{branch}-oid"), "OPEN", false);
+            pr.number = (i + 1) as u64;
+            prs.push(pr);
+        }
+        let mut snap = snapshot(prs);
+        snap.read = Some(crate::work::Read::new("me", NOW));
+
+        // 1. Measure PR branch lookups: O(P) linear Snapshot::for_branch vs O(1) BranchIndex::for_branch.
+        let linear_start = std::time::Instant::now();
+        let mut linear_hits = 0usize;
+        for _ in 0..5 {
+            for wt in &local.worktrees {
+                if let Some(b) = wt.branch.as_deref()
+                    && snap
+                        .for_branch(b, wt.head.as_ref().map(|h| h.oid.as_str()))
+                        .is_some()
+                {
+                    linear_hits += 1;
+                }
+            }
+            for (b, br) in &local.branches {
+                if snap.for_branch(b, Some(&br.oid)).is_some() {
+                    linear_hits += 1;
+                }
+            }
+        }
+        let linear_ms = linear_start.elapsed().as_secs_f64() * 1000.0;
+
+        let indexed_start = std::time::Instant::now();
+        let mut indexed_hits = 0usize;
+        for _ in 0..5 {
+            let index = snap.branch_index();
+            for wt in &local.worktrees {
+                if let Some(b) = wt.branch.as_deref()
+                    && index
+                        .for_branch(b, wt.head.as_ref().map(|h| h.oid.as_str()))
+                        .is_some()
+                {
+                    indexed_hits += 1;
+                }
+            }
+            for (b, br) in &local.branches {
+                if index.for_branch(b, Some(&br.oid)).is_some() {
+                    indexed_hits += 1;
+                }
+            }
+        }
+        let indexed_ms = indexed_start.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(linear_hits, indexed_hits);
+
+        // 2. Measure Board comparison: 3x full Board deep clones vs zero-clone comparators.
+        let forge = Forge::Synced {
+            at_unix_ms: NOW,
+            error: None,
+        };
+        let pins = BTreeMap::new();
+        let session_activity = HashMap::new();
+        let sizes = Sizes::default();
+        let tickets = BTreeMap::new();
+        let view = ProjectView {
+            repository: Path::new("/repo/.git"),
+            name: "repo",
+            local: Some(&local),
+            scan_error: None,
+            forge: &forge,
+            snapshot: Some(&snap),
+        };
+        let context = Context {
+            now_unix_ms: NOW,
+            stale_after_days: 14,
+            pins: &pins,
+            session_activity: &session_activity,
+            sizes: &sizes,
+            sessions: &[],
+            tickets: &tickets,
+            linear_unavailable: None,
+        };
+        let board_a = assemble(&[view], &context);
+        let mut board_b = board_a.clone();
+        board_b.generated_at_unix_ms += 100;
+
+        let clone_cmp_start = std::time::Instant::now();
+        for _ in 0..20 {
+            let same_wo = board_a.without_read_times() == board_b.without_read_times();
+            let read_again = Board {
+                generated_at_unix_ms: board_b.generated_at_unix_ms,
+                ..board_a.clone()
+            } != board_b;
+            assert!(same_wo && !read_again);
+        }
+        let clone_cmp_ms = clone_cmp_start.elapsed().as_secs_f64() * 1000.0;
+
+        let zero_cmp_start = std::time::Instant::now();
+        for _ in 0..20 {
+            let same_wo = board_a.same_without_read_times(&board_b);
+            let read_again = !board_a.same_except_generated_at(&board_b);
+            assert!(same_wo && !read_again);
+        }
+        let zero_cmp_ms = zero_cmp_start.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "Work board scale ({WORKTREES} wt, {EXTRA_BRANCHES} branches, {PULL_REQUESTS} PRs, {} items):\n\
+             - PR branch lookup x5: linear={linear_ms:.1}ms | BranchIndex={indexed_ms:.1}ms ({:.1}x)\n\
+             - Publication::offer compare x20: 3x-clone={clone_cmp_ms:.1}ms | zero-clone={zero_cmp_ms:.1}ms ({:.1}x)",
+            board_a.items.len(),
+            linear_ms / indexed_ms,
+            clone_cmp_ms / zero_cmp_ms,
+        );
     }
 }

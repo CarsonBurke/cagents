@@ -6,12 +6,20 @@ use crate::{
     model::LaunchRecipe,
 };
 
-pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.";
+pub const BUSY: &str = "A Codex browser sign-in is already running. Finish or cancel it, or choose Use a code instead in Accounts.";
 /// Said of a new account whose browser sign-in can't start.
-pub const PORT_BUSY: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.";
+pub const PORT_BUSY: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose Use a code instead in Accounts.";
 /// [`PORT_BUSY`] for an account that is already listed, which signs in with a
 /// code from its own menu. Add account would only find it listed already.
 pub const PORT_BUSY_AGAIN: &str = "Codex's browser sign-in is busy. Finish the other sign-in, or choose Sign in again with a code in the account's menu.";
+
+/// How [`BUSY`], [`PORT_BUSY`] and [`PORT_BUSY_AGAIN`] begin, and began in
+/// earlier versions, whose words a saved failure may still hold.
+const SAID_BUSY: [&str; 3] = [
+    "Codex's browser callback port (1455) is busy",
+    "A Codex browser sign-in is already running",
+    "Codex's browser sign-in is busy",
+];
 
 pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
     std::path::Path::new(&recipe.program)
@@ -23,21 +31,8 @@ pub fn is_codex_browser(recipe: &LaunchRecipe) -> bool {
 /// How a provider's CLI signs in: through the browser by default, or, for
 /// Codex, with a device code a reader can finish on another machine.
 pub fn login_arguments(provider: Provider, device: bool) -> Option<&'static [&'static str]> {
-    Some(match (provider, device) {
-        (Provider::Claude, _) => &["auth", "login", "--claudeai"],
-        (Provider::Codex, false) => &["login"],
-        (Provider::Codex, true) => &["login", "--device-auth"],
-        (Provider::Antigravity, _) => ANTIGRAVITY_LOGIN,
-        // A device code shown in the terminal, approved in any browser.
-        (Provider::Muse, _) => &["login"],
-        (Provider::Omp, _) => return None,
-    })
+    provider.login_args(device)
 }
-
-/// Antigravity's sign-in, which its ACP server offers a client to run in a
-/// terminal: Google's, in the browser, after which `agy` exits. The account's
-/// home is bound into it as an option (see [`crate::account::Account::bind_home`]).
-const ANTIGRAVITY_LOGIN: &[&str] = &["acp", "--login", "--disable-telemetry"];
 
 /// Whether `recipe` runs a provider's sign-in, using the standard CLI arguments.
 pub fn is_sign_in(recipe: &LaunchRecipe) -> bool {
@@ -79,7 +74,7 @@ fn check_port(port: u16) -> Result<(), String> {
             if error.kind() == std::io::ErrorKind::AddrInUse {
                 PORT_BUSY.to_owned()
             } else {
-                format!("Codex's browser callback port could not be checked: {error}. Choose ChatGPT (Codex) with a code.")
+                format!("Codex's browser callback port could not be checked: {error}")
             }
         })
 }
@@ -91,11 +86,9 @@ pub fn callback_failed(text: &str) -> bool {
     text.contains("address already in use")
         || text.contains("port 127.0.0.1:1455 is already in use")
         || text.contains("port 127.0.0.1:1457 is already in use")
-        || text.contains(&PORT_BUSY.to_ascii_lowercase())
-        || text.contains(&PORT_BUSY_AGAIN.to_ascii_lowercase())
-        // What earlier versions said, which a saved failure may still hold.
-        || text.contains("browser callback port (1455) is busy")
-        || text.contains(&BUSY.to_ascii_lowercase())
+        || SAID_BUSY
+            .iter()
+            .any(|said| text.contains(&said.to_ascii_lowercase()))
 }
 
 #[cfg(test)]
@@ -141,6 +134,8 @@ mod tests {
             PORT_BUSY,
             PORT_BUSY_AGAIN,
             "Codex's browser callback port (1455) is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.",
+            "Codex's browser sign-in is busy. Finish the other sign-in, or choose ChatGPT (Codex) with a code.",
+            "A Codex browser sign-in is already running. Finish or cancel it, or choose ChatGPT (Codex) with a code.",
         ] {
             assert!(callback_failed(said), "{said}");
         }

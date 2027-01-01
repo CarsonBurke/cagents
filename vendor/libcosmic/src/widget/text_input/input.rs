@@ -214,6 +214,8 @@ pub struct TextInput<'a, Message> {
     always_active: bool,
     /// The text input tracks and manages the input value in its state.
     manage_value: bool,
+    /// Whether text of several lines is pasted as it is.
+    keeps_lines: bool,
     window_id: window::Id,
 }
 
@@ -261,6 +263,7 @@ where
             helper_text: None,
             always_active: false,
             manage_value: false,
+            keeps_lines: false,
             window_id: crate::widget::text_context_menu::current_window_id(),
         }
     }
@@ -479,6 +482,15 @@ where
         self
     }
 
+    /// Keeps the line breaks and tabs of text that is pasted or dropped here,
+    /// where running its lines together would change what it means. They are
+    /// left out otherwise, as this shows one line.
+    #[inline]
+    pub const fn keeps_lines(mut self) -> Self {
+        self.keeps_lines = true;
+        self
+    }
+
     /// Draws the [`TextInput`] with the given [`Renderer`], overriding its
     /// [`Value`] if provided.
     ///
@@ -594,10 +606,16 @@ where
         let state = tree.state.downcast_mut::<State>();
 
         if !self.manage_value || !self.value.is_empty() && state.tracked_value != self.value {
+            if state.tracked_value != self.value {
+                state.clear_history();
+            }
             state.tracked_value = self.value.clone();
         } else if self.value.is_empty() {
             self.value = state.tracked_value.clone();
             // std::mem::swap(&mut state.tracked_value, &mut self.value);
+        }
+        if state.is_secure != self.is_secure {
+            state.clear_history();
         }
         state.double_click_select_delimiter = self.double_click_select_delimiter;
         // Unfocus text input if it becomes disabled
@@ -610,13 +628,14 @@ where
             state.cancel_pastes();
             state.dragging_state = None;
         }
+        // With its line breaks, or the end of the text isn't where it is.
         let old_value = state
             .value
             .raw()
             .buffer()
             .lines
             .iter()
-            .map(|l| l.text())
+            .flat_map(|l| [l.text(), l.ending().as_str()])
             .collect::<String>();
         if state.is_secure != self.is_secure
             || old_value != self.value.to_string()
@@ -974,6 +993,7 @@ where
             line_height,
             layout,
             self.manage_value,
+            self.keeps_lines,
             self.always_active,
         );
 
@@ -1458,6 +1478,18 @@ pub fn layout<Message>(
     layout::Node::with_children(limits.resolve(width, size.height, size), nodes)
 }
 
+/// What of `text` goes in as it is pasted or dropped. One line copied with its
+/// line break goes in without it, or what is typed next would be on another
+/// line, which doesn't show.
+fn pasted_text(text: &str, keeps_lines: bool) -> String {
+    let line = text.trim_end_matches(['\r', '\n']);
+    let text = if line.contains('\n') { text } else { line };
+    let kept = |c| keeps_lines && matches!(c, '\n' | '\t');
+    text.chars()
+        .filter(|c| !c.is_control() || kept(*c))
+        .collect()
+}
+
 // TODO: Merge into widget method since iced has done the same.
 /// Processes an [`Event`] and updates the [`State`] of a [`TextInput`]
 /// accordingly.
@@ -1490,6 +1522,7 @@ pub fn update<'a, Message: Clone + 'static>(
     line_height: text::LineHeight,
     layout: Layout<'_>,
     manage_value: bool,
+    keeps_lines: bool,
     always_active: bool,
 ) {
     let update_cache = |state: &mut State, value: &Value| {
@@ -1514,14 +1547,18 @@ pub fn update<'a, Message: Clone + 'static>(
 
     let on_paste_complete = on_input.map(|on_input| on_paste.unwrap_or(on_input));
     let apply_paste = |value: &mut Value,
-                       cursor: &mut Cursor,
-                       tracked_value: &mut Value,
+                       state: &mut State,
                        paste: Value,
                        shell: &mut Shell<'_, Message>| {
-        let mut editor = Editor::new(value, cursor);
+        let before_str = value.to_string();
+        let before_cursor = state.cursor;
+        let mut editor = Editor::new(value, &mut state.cursor);
         editor.paste(paste);
         let contents = editor.contents();
-        *tracked_value = Value::new(&contents);
+        if contents != before_str {
+            state.record_edit(before_str, before_cursor, EditKind::Atomic, is_secure);
+        }
+        state.tracked_value = Value::new(&contents);
         if let Some(on_paste) = on_paste_complete {
             shell.publish(on_paste(contents));
         }
@@ -1871,26 +1908,49 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
                 let modifiers = state.keyboard_modifiers;
+                let held = modifiers.difference(keyboard::Modifiers::CAPS_LOCK);
                 focus.updated_at = Instant::now();
                 LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
 
-                // Ctrl/Command+A/C/V/X, plus the traditional alternate clipboard
-                let clip_key = match key.as_ref() {
-                    keyboard::Key::Named(keyboard::key::Named::Insert) if modifiers.shift() => {
-                        Some('v')
+                // Ctrl/Command+A/C/V/X/Z/Y, plus the traditional alternate clipboard
+                enum Chord {
+                    Copy,
+                    Cut,
+                    Paste,
+                    SelectAll,
+                    Undo,
+                    Redo,
+                }
+                let chord = match key.as_ref() {
+                    keyboard::Key::Named(keyboard::key::Named::Insert)
+                        if held == keyboard::Modifiers::SHIFT =>
+                    {
+                        Some(Chord::Paste)
                     }
-                    keyboard::Key::Named(keyboard::key::Named::Insert) if modifiers.command() => {
-                        Some('c')
+                    keyboard::Key::Named(keyboard::key::Named::Insert)
+                        if platform::command_only(modifiers) =>
+                    {
+                        Some(Chord::Copy)
                     }
-                    keyboard::Key::Named(keyboard::key::Named::Delete) if modifiers.shift() => {
-                        Some('x')
+                    keyboard::Key::Named(keyboard::key::Named::Delete)
+                        if held == keyboard::Modifiers::SHIFT && !is_secure =>
+                    {
+                        Some(Chord::Cut)
                     }
-                    _ if modifiers.command() => key.to_latin(*physical_key),
-                    _ => None,
+                    _ => match key.to_latin(*physical_key) {
+                        Some('c') if platform::command_only(modifiers) => Some(Chord::Copy),
+                        Some('x') if platform::command_only(modifiers) => Some(Chord::Cut),
+                        Some('v') if platform::paste_modifiers(modifiers) => Some(Chord::Paste),
+                        Some('a') if platform::command_only(modifiers) => Some(Chord::SelectAll),
+                        Some('z') if platform::command_only(modifiers) => Some(Chord::Undo),
+                        Some('z') if platform::command_shift_only(modifiers) => Some(Chord::Redo),
+                        Some('y') if platform::command_only(modifiers) => Some(Chord::Redo),
+                        _ => None,
+                    },
                 };
-                {
-                    match clip_key {
-                        Some('c') => {
+                if let Some(chord) = chord {
+                    match chord {
+                        Chord::Copy => {
                             if !is_secure {
                                 if let Some((start, end)) = state.cursor.selection(value) {
                                     clipboard.write(
@@ -1899,19 +1959,31 @@ pub fn update<'a, Message: Clone + 'static>(
                                     );
                                 }
                             }
+                            shell.capture_event();
+                            return;
                         }
                         // XXX if we want to allow cutting of secure text, we need to
                         // update the cache and decide which value to cut
-                        Some('x') if !is_secure => {
+                        Chord::Cut if !is_secure => {
                             if let Some((start, end)) = state.cursor.selection(value) {
                                 clipboard.write(
                                     iced_core::clipboard::Kind::Standard,
                                     value.select(start, end).to_string(),
                                 );
 
+                                let before_str = unsecured_value.to_string();
+                                let before_cursor = state.cursor;
                                 let mut editor = Editor::new(unsecured_value, &mut state.cursor);
                                 editor.delete();
                                 let contents = editor.contents();
+                                if contents != before_str {
+                                    state.record_edit(
+                                        before_str,
+                                        before_cursor,
+                                        EditKind::Atomic,
+                                        is_secure,
+                                    );
+                                }
                                 state.tracked_value = Value::new(&contents);
                                 if let Some(on_input) = on_input {
                                     shell.publish((on_input)(contents));
@@ -1923,54 +1995,98 @@ pub fn update<'a, Message: Clone + 'static>(
                             shell.capture_event();
                             return;
                         }
-                        Some('v') => {
+                        Chord::Cut => {
+                            shell.capture_event();
+                            return;
+                        }
+                        Chord::Paste => {
                             if !repeat {
                                 state.is_pasting = None;
                                 // Cache only when this key press is the sole reader.
                                 state.paste_held = state.pending_paste.is_empty();
                                 state.pending_paste.request(clipboard, Kind::Standard);
                             } else if let Some(content) = state.is_pasting.clone() {
-                                apply_paste(
-                                    unsecured_value,
-                                    &mut state.cursor,
-                                    &mut state.tracked_value,
-                                    content,
-                                    shell,
-                                );
+                                apply_paste(unsecured_value, state, content, shell);
                                 refresh_paste(state, Instant::now());
                             }
                             shell.capture_event();
                             return;
                         }
-
-                        Some('a') => {
+                        Chord::SelectAll => {
+                            state.last_edit_kind = None;
                             state.cursor.select_all(value);
+                            shell.request_redraw();
                             shell.capture_event();
                             return;
                         }
-
-                        _ => {}
+                        Chord::Undo => {
+                            if !is_secure
+                                && let Some(contents) = state.undo(unsecured_value)
+                            {
+                                let next_value = Value::new(&contents);
+                                *unsecured_value = next_value.clone();
+                                state.tracked_value = next_value.clone();
+                                if let Some(on_input) = on_input {
+                                    shell.publish((on_input)(contents));
+                                }
+                                update_cache(state, &next_value);
+                                shell.request_redraw();
+                            }
+                            shell.capture_event();
+                            return;
+                        }
+                        Chord::Redo => {
+                            if !is_secure
+                                && let Some(contents) = state.redo(unsecured_value)
+                            {
+                                let next_value = Value::new(&contents);
+                                *unsecured_value = next_value.clone();
+                                state.tracked_value = next_value.clone();
+                                if let Some(on_input) = on_input {
+                                    shell.publish((on_input)(contents));
+                                }
+                                update_cache(state, &next_value);
+                                shell.request_redraw();
+                            }
+                            shell.capture_event();
+                            return;
+                        }
                     }
                 }
 
                 // Capture keyboard inputs that should be submitted.
-                if let Some(c) = text
-                    .as_ref()
-                    .and_then(|t| t.chars().next().filter(|c| !c.is_control()))
+                if !state.keyboard_modifiers.command()
+                    && !modifiers.control()
+                    && !modifiers.logo()
+                    && let Some(text) = text.as_ref()
                 {
-                    if state.is_read_only || (!manage_value && on_input.is_none()) {
-                        return;
-                    };
+                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !filtered.is_empty() {
+                        state.is_pasting = None;
+                        state.paste_held = false;
 
-                    state.is_pasting = None;
-                    state.paste_held = false;
-
-                    if !state.keyboard_modifiers.command() && !modifiers.control() {
+                        let had_selection = state.cursor.selection(unsecured_value).is_some();
+                        let before_str = unsecured_value.to_string();
+                        let before_cursor = state.cursor;
                         let mut editor = Editor::new(unsecured_value, &mut state.cursor);
-
-                        editor.insert(c);
+                        let mut chars = filtered.chars();
+                        match (chars.next(), chars.next()) {
+                            (Some(c), None) => editor.insert(c),
+                            _ => editor.paste(Value::new(&filtered)),
+                        }
 
                         let contents = editor.contents();
+                        if contents != before_str {
+                            let kind = if had_selection {
+                                EditKind::Atomic
+                            } else if filtered.chars().all(char::is_whitespace) {
+                                EditKind::InsertSpace
+                            } else {
+                                EditKind::InsertText
+                            };
+                            state.record_edit(before_str, before_cursor, kind, is_secure);
+                        }
+
                         let unsecured_value = Value::new(&contents);
                         state.tracked_value = unsecured_value.clone();
 
@@ -1979,8 +2095,11 @@ pub fn update<'a, Message: Clone + 'static>(
                             shell.publish(message);
                         }
 
-                        focus.updated_at = Instant::now();
-                        LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
+                        let updated_at = Instant::now();
+                        if let Some(focus) = state.is_focused.as_mut() {
+                            focus.updated_at = updated_at;
+                        }
+                        LAST_FOCUS_UPDATE.with(|x| x.set(updated_at));
 
                         let value = if is_secure {
                             unsecured_value.secure()
@@ -1997,16 +2116,25 @@ pub fn update<'a, Message: Clone + 'static>(
 
                 match platform::line_key(key, modifiers).as_ref() {
                     keyboard::Key::Named(keyboard::key::Named::Enter) => {
+                        if !held.is_empty() {
+                            return;
+                        }
                         if let Some(on_submit) = on_submit {
                             shell.publish((on_submit)(unsecured_value.to_string()));
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Backspace) => {
-                        if (platform::is_jump_modifier_pressed(modifiers)
-                            || modifiers.macos_command())
-                            && state.cursor.selection(value).is_none()
-                        {
-                            if is_secure || modifiers.macos_command() {
+                        let word_delete = platform::is_word_delete_modifier(modifiers);
+                        let line_delete = platform::is_line_delete_modifier(modifiers);
+                        let plain = held.is_empty() || held == keyboard::Modifiers::SHIFT;
+                        if !plain && !word_delete && !line_delete {
+                            return;
+                        }
+                        let had_selection = state.cursor.selection(value).is_some();
+                        let before_str = unsecured_value.to_string();
+                        let before_cursor = state.cursor;
+                        if !had_selection && (word_delete || line_delete) {
+                            if is_secure || line_delete {
                                 let cursor_pos = state.cursor.end(value);
                                 state.cursor.select_range(0, cursor_pos);
                             } else {
@@ -2018,27 +2146,44 @@ pub fn update<'a, Message: Clone + 'static>(
                         editor.backspace();
 
                         let contents = editor.contents();
-                        let unsecured_value = Value::new(&contents);
-                        state.tracked_value = unsecured_value.clone();
-                        if let Some(on_input) = on_input {
-                            let message = (on_input)(editor.contents());
-                            shell.publish(message);
+                        if contents != before_str {
+                            let kind = if had_selection || word_delete || line_delete {
+                                EditKind::Atomic
+                            } else {
+                                EditKind::Backspace
+                            };
+                            state.record_edit(before_str, before_cursor, kind, is_secure);
+                            let unsecured_value = Value::new(&contents);
+                            state.tracked_value = unsecured_value.clone();
+                            if let Some(on_input) = on_input {
+                                let message = (on_input)(contents);
+                                shell.publish(message);
+                            }
+                            let value = if is_secure {
+                                unsecured_value.secure()
+                            } else {
+                                unsecured_value
+                            };
+                            update_cache(state, &value);
                         }
-                        let value = if is_secure {
-                            unsecured_value.secure()
-                        } else {
-                            unsecured_value
-                        };
-                        update_cache(state, &value);
                     }
                     keyboard::Key::Named(keyboard::key::Named::Delete) => {
-                        if (platform::is_jump_modifier_pressed(modifiers)
-                            || modifiers.macos_command())
-                            && state.cursor.selection(value).is_none()
-                        {
-                            if is_secure || modifiers.macos_command() {
+                        let word_delete = platform::is_word_delete_modifier(modifiers);
+                        let line_delete = platform::is_line_delete_modifier(modifiers);
+                        let plain =
+                            held.is_empty() || (is_secure && held == keyboard::Modifiers::SHIFT);
+                        if !plain && !word_delete && !line_delete {
+                            return;
+                        }
+                        let had_selection = state.cursor.selection(value).is_some();
+                        let before_str = unsecured_value.to_string();
+                        let before_cursor = state.cursor;
+                        if !had_selection && (word_delete || line_delete) {
+                            if is_secure || line_delete {
                                 let cursor_pos = state.cursor.end(unsecured_value);
-                                state.cursor.select_range(cursor_pos, unsecured_value.len());
+                                state
+                                    .cursor
+                                    .select_range(cursor_pos, unsecured_value.len());
                             } else {
                                 state.cursor.select_right_by_words(unsecured_value);
                             }
@@ -2046,43 +2191,65 @@ pub fn update<'a, Message: Clone + 'static>(
 
                         let mut editor = Editor::new(unsecured_value, &mut state.cursor);
                         editor.delete();
+
                         let contents = editor.contents();
-                        let unsecured_value = Value::new(&contents);
-                        if let Some(on_input) = on_input {
-                            let message = (on_input)(contents);
+                        if contents != before_str {
+                            let kind = if had_selection || word_delete || line_delete {
+                                EditKind::Atomic
+                            } else {
+                                EditKind::Delete
+                            };
+                            state.record_edit(before_str, before_cursor, kind, is_secure);
+                            let unsecured_value = Value::new(&contents);
                             state.tracked_value = unsecured_value.clone();
-                            shell.publish(message);
+                            if let Some(on_input) = on_input {
+                                let message = (on_input)(contents);
+                                shell.publish(message);
+                            }
+                            let value = if is_secure {
+                                unsecured_value.secure()
+                            } else {
+                                unsecured_value
+                            };
+                            update_cache(state, &value);
                         }
-
-                        let value = if is_secure {
-                            unsecured_value.secure()
-                        } else {
-                            unsecured_value
-                        };
-
-                        update_cache(state, &value);
                     }
                     keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                        state.last_edit_kind = None;
                         let rtl = state.value.raw().is_rtl(0).unwrap_or(false);
-                        let by_words = platform::is_jump_modifier_pressed(modifiers) && !is_secure;
-
-                        if modifiers.shift() {
-                            state.cursor.select_visual(false, by_words, rtl, value);
+                        let word_move = platform::is_word_move_modifier(modifiers);
+                        if is_secure && word_move {
+                            if modifiers.shift() {
+                                state.cursor.select_range(state.cursor.start(value), 0);
+                            } else {
+                                state.cursor.move_to(0);
+                            }
+                        } else if modifiers.shift() {
+                            state.cursor.select_visual(false, word_move, rtl, value);
                         } else {
-                            state.cursor.move_visual(false, by_words, rtl, value);
+                            state.cursor.move_visual(false, word_move, rtl, value);
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                        state.last_edit_kind = None;
                         let rtl = state.value.raw().is_rtl(0).unwrap_or(false);
-                        let by_words = platform::is_jump_modifier_pressed(modifiers) && !is_secure;
-
-                        if modifiers.shift() {
-                            state.cursor.select_visual(true, by_words, rtl, value);
+                        let word_move = platform::is_word_move_modifier(modifiers);
+                        if is_secure && word_move {
+                            if modifiers.shift() {
+                                state
+                                    .cursor
+                                    .select_range(state.cursor.start(value), value.len());
+                            } else {
+                                state.cursor.move_to(value.len());
+                            }
+                        } else if modifiers.shift() {
+                            state.cursor.select_visual(true, word_move, rtl, value);
                         } else {
-                            state.cursor.move_visual(true, by_words, rtl, value);
+                            state.cursor.move_visual(true, word_move, rtl, value);
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Home) => {
+                        state.last_edit_kind = None;
                         if modifiers.shift() {
                             state.cursor.select_range(state.cursor.start(value), 0);
                         } else {
@@ -2090,6 +2257,7 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::End) => {
+                        state.last_edit_kind = None;
                         if modifiers.shift() {
                             state
                                 .cursor
@@ -2099,8 +2267,13 @@ pub fn update<'a, Message: Clone + 'static>(
                         }
                     }
                     keyboard::Key::Named(keyboard::key::Named::Escape) => {
+                        if !held.is_empty() {
+                            return;
+                        }
                         state.unfocus();
-                        state.is_read_only = true;
+                        if is_editable_variant {
+                            state.is_read_only = true;
+                        }
 
                         if let Some(on_unfocus) = on_unfocus {
                             shell.publish(on_unfocus.clone());
@@ -2108,13 +2281,19 @@ pub fn update<'a, Message: Clone + 'static>(
                     }
 
                     keyboard::Key::Named(keyboard::key::Named::Tab) => {
+                        if modifiers.control() || modifiers.alt() || modifiers.logo() {
+                            return;
+                        }
                         if let Some(on_tab) = on_tab {
                             // Allow the application to decide how the event is handled.
                             // This could be to connect the text input to another text input.
                             // Or to connect the text input to a button.
                             shell.publish(on_tab.clone());
                         } else {
-                            state.is_read_only = true;
+                            if is_editable_variant {
+                                state.is_read_only = true;
+                                state.unfocus();
+                            }
 
                             if let Some(on_unfocus) = on_unfocus {
                                 shell.publish(on_unfocus.clone());
@@ -2192,11 +2371,17 @@ pub fn update<'a, Message: Clone + 'static>(
                 focus.updated_at = Instant::now();
                 LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
 
+                let before_str = unsecured_value.to_string();
+                let before_cursor = state.cursor;
                 let mut editor = Editor::new(unsecured_value, &mut state.cursor);
                 editor.paste(Value::new(&text));
 
                 let contents = editor.contents();
+                if contents != before_str {
+                    state.record_edit(before_str, before_cursor, EditKind::Atomic, is_secure);
+                }
                 let unsecured_value = Value::new(&contents);
+                state.tracked_value = unsecured_value.clone();
                 let message = if let Some(paste) = &on_paste {
                     (paste)(contents)
                 } else {
@@ -2237,19 +2422,14 @@ pub fn update<'a, Message: Clone + 'static>(
         Event::Window(window::Event::RedrawRequested(now)) => {
             if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
                 let mut pasted = false;
-                for text in state.pending_paste.drain_ready() {
-                    let filtered: String = text.chars().filter(|c| !c.is_control()).collect();
+                let ready: Vec<_> = state.pending_paste.drain_ready().collect();
+                for text in ready {
+                    let filtered = pasted_text(&text, keeps_lines);
                     let content = Value::new(&filtered);
                     if state.paste_held {
                         state.is_pasting = Some(content.clone());
                     }
-                    apply_paste(
-                        unsecured_value,
-                        &mut state.cursor,
-                        &mut state.tracked_value,
-                        content,
-                        shell,
-                    );
+                    apply_paste(unsecured_value, state, content, shell);
                     pasted = true;
                 }
                 if pasted {
@@ -2399,14 +2579,8 @@ pub fn update<'a, Message: Clone + 'static>(
                     return;
                 };
 
-                let filtered: String = content.chars().filter(|c| !c.is_control()).collect();
-                apply_paste(
-                    unsecured_value,
-                    &mut state.cursor,
-                    &mut state.tracked_value,
-                    Value::new(&filtered),
-                    shell,
-                );
+                let filtered = pasted_text(&content, keeps_lines);
+                apply_paste(unsecured_value, state, Value::new(&filtered), shell);
                 let value = if is_secure {
                     unsecured_value.secure()
                 } else {
@@ -2950,7 +3124,27 @@ pub struct State {
     pub(crate) menu_bar_state: crate::widget::menu::MenuBarState,
     pub(crate) pending_action: crate::widget::text_context_menu::PendingAction,
     held: keyboard::Held,
+    undo_stack: Vec<EditSnapshot>,
+    redo_stack: Vec<EditSnapshot>,
+    last_edit_kind: Option<EditKind>,
 }
+
+#[derive(Debug, Clone)]
+struct EditSnapshot {
+    value: String,
+    cursor: Cursor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    InsertText,
+    InsertSpace,
+    Backspace,
+    Delete,
+    Atomic,
+}
+
+const MAX_UNDO_STEPS: usize = 100;
 
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -3038,7 +3232,71 @@ impl State {
             menu_bar_state: crate::widget::menu::MenuBarState::default(),
             pending_action: crate::widget::text_context_menu::pending_action(),
             held: keyboard::Held::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_edit_kind: None,
         }
+    }
+
+    fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_edit_kind = None;
+    }
+
+    fn record_edit(
+        &mut self,
+        before_value: String,
+        before_cursor: Cursor,
+        kind: EditKind,
+        is_secure: bool,
+    ) {
+        if is_secure {
+            self.clear_history();
+            return;
+        }
+        self.redo_stack.clear();
+        let coalesce = kind != EditKind::Atomic
+            && self.last_edit_kind == Some(kind)
+            && !self.undo_stack.is_empty();
+        if !coalesce {
+            if self.undo_stack.len() >= MAX_UNDO_STEPS {
+                self.undo_stack.remove(0);
+            }
+            self.undo_stack.push(EditSnapshot {
+                value: before_value,
+                cursor: before_cursor,
+            });
+        }
+        self.last_edit_kind = Some(kind);
+    }
+
+    fn undo(&mut self, current: &Value) -> Option<String> {
+        let snapshot = self.undo_stack.pop()?;
+        if self.redo_stack.len() >= MAX_UNDO_STEPS {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(EditSnapshot {
+            value: current.to_string(),
+            cursor: self.cursor,
+        });
+        self.cursor = snapshot.cursor;
+        self.last_edit_kind = None;
+        Some(snapshot.value)
+    }
+
+    fn redo(&mut self, current: &Value) -> Option<String> {
+        let snapshot = self.redo_stack.pop()?;
+        if self.undo_stack.len() >= MAX_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(EditSnapshot {
+            value: current.to_string(),
+            cursor: self.cursor,
+        });
+        self.cursor = snapshot.cursor;
+        self.last_edit_kind = None;
+        Some(snapshot.value)
     }
 
     /// Returns whether the [`TextInput`] is currently focused or not.
@@ -3062,6 +3320,7 @@ impl State {
         LAST_FOCUS_UPDATE.with(|x| x.set(now));
         let was_focused = self.is_focused.is_some_and(|f| f.focused);
         self.is_read_only = false;
+        self.last_edit_kind = None;
         self.is_focused = Some(Focus {
             updated_at: now,
             now,
@@ -3084,6 +3343,7 @@ impl State {
     pub(super) fn unfocus(&mut self) {
         self.cursor.clear_selection();
         self.last_click = None;
+        self.last_edit_kind = None;
         self.is_focused = self.is_focused.map(|mut f| {
             f.focused = false;
             f.needs_update = false;
@@ -3103,30 +3363,35 @@ impl State {
     /// Moves the [`Cursor`] of the [`TextInput`] to the front of the input text.
     #[inline]
     pub fn move_cursor_to_front(&mut self) {
+        self.last_edit_kind = None;
         self.cursor.move_to(0);
     }
 
     /// Moves the [`Cursor`] of the [`TextInput`] to the end of the input text.
     #[inline]
     pub fn move_cursor_to_end(&mut self) {
+        self.last_edit_kind = None;
         self.cursor.move_to(usize::MAX);
     }
 
     /// Moves the [`Cursor`] of the [`TextInput`] to an arbitrary location.
     #[inline]
     pub fn move_cursor_to(&mut self, position: usize) {
+        self.last_edit_kind = None;
         self.cursor.move_to(position);
     }
 
     /// Selects all the content of the [`TextInput`].
     #[inline]
     pub fn select_all(&mut self) {
+        self.last_edit_kind = None;
         self.cursor.select_range(0, usize::MAX);
     }
 
     /// Selects a range of the content of the [`TextInput`].
     #[inline]
     pub fn select_range(&mut self, start: usize, end: usize) {
+        self.last_edit_kind = None;
         self.cursor.select_range(start, end);
     }
 
@@ -3142,22 +3407,37 @@ impl State {
 
     /// Deletes the current selection and returns the new text content.
     pub fn delete_selection(&mut self) -> String {
+        let before_str = self.tracked_value.to_string();
+        let before_cursor = self.cursor;
         let mut editor = super::editor::Editor::new(&mut self.tracked_value, &mut self.cursor);
         editor.delete();
-        editor.contents()
+        let contents = editor.contents();
+        if contents != before_str {
+            let is_secure = self.is_secure;
+            self.record_edit(before_str, before_cursor, EditKind::Atomic, is_secure);
+            self.tracked_value = super::value::Value::new(&contents);
+        }
+        contents
     }
 
     /// Pastes text at the current cursor position and returns the new text content.
     pub fn paste_text(&mut self, text: &str) -> String {
+        let before_str = self.tracked_value.to_string();
+        let before_cursor = self.cursor;
         let paste_value = super::value::Value::new(text);
         let mut editor = super::editor::Editor::new(&mut self.tracked_value, &mut self.cursor);
         editor.paste(paste_value);
         let contents = editor.contents();
+        if contents != before_str {
+            let is_secure = self.is_secure;
+            self.record_edit(before_str, before_cursor, EditKind::Atomic, is_secure);
+        }
         self.tracked_value = super::value::Value::new(&contents);
         contents
     }
 
     pub(super) fn setting_selection(&mut self, value: &Value, bounds: Rectangle<f32>, target: f32) {
+        self.last_edit_kind = None;
         let (position, affinity) = find_cursor_position(bounds, value, self, target)
             .unwrap_or((0, text::Affinity::Before));
 
@@ -3259,6 +3539,11 @@ fn measure_cursor_and_scroll_offset(
     let byte_index = value.byte_index_at_grapheme(cursor_index);
     let position = paragraph
         .cursor_position(0, byte_index, affinity)
+        .or_else(|| {
+            // Of several lines only the first shows, and what is past it is at its end.
+            let end = value.to_string().find(['\r', '\n'])?;
+            paragraph.cursor_position(0, end.min(byte_index), affinity)
+        })
         .unwrap_or(Point::ORIGIN);
 
     // The visible window in paragraph coordinates is:
@@ -3341,17 +3626,19 @@ fn replace_paragraph(
 }
 
 mod platform {
-    use iced_core::keyboard;
+    use iced_core::keyboard::{self, Modifiers};
 
     /// `key`, or on macOS the Home or End that Command and a sideways arrow
     /// stand for there.
-    pub fn line_key(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> keyboard::Key {
+    pub fn line_key(key: &keyboard::Key, modifiers: Modifiers) -> keyboard::Key {
         use keyboard::key::Named;
+        let held_no_shift = modifiers.difference(Modifiers::CAPS_LOCK | Modifiers::SHIFT);
+        let macos_line = cfg!(target_os = "macos") && held_no_shift == Modifiers::LOGO;
         match key {
-            keyboard::Key::Named(Named::ArrowLeft) if modifiers.macos_command() => {
+            keyboard::Key::Named(Named::ArrowLeft) if macos_line => {
                 keyboard::Key::Named(Named::Home)
             }
-            keyboard::Key::Named(Named::ArrowRight) if modifiers.macos_command() => {
+            keyboard::Key::Named(Named::ArrowRight) if macos_line => {
                 keyboard::Key::Named(Named::End)
             }
             key => key.clone(),
@@ -3359,12 +3646,43 @@ mod platform {
     }
 
     #[inline]
-    pub fn is_jump_modifier_pressed(modifiers: keyboard::Modifiers) -> bool {
+    pub fn command_only(modifiers: Modifiers) -> bool {
+        modifiers.difference(Modifiers::CAPS_LOCK) == Modifiers::COMMAND
+    }
+
+    #[inline]
+    pub fn command_shift_only(modifiers: Modifiers) -> bool {
+        modifiers.difference(Modifiers::CAPS_LOCK) == (Modifiers::COMMAND | Modifiers::SHIFT)
+    }
+
+    #[inline]
+    pub fn paste_modifiers(modifiers: Modifiers) -> bool {
+        modifiers.difference(Modifiers::CAPS_LOCK | Modifiers::SHIFT) == Modifiers::COMMAND
+    }
+
+    #[inline]
+    pub fn is_word_move_modifier(modifiers: Modifiers) -> bool {
+        let held = modifiers.difference(Modifiers::CAPS_LOCK | Modifiers::SHIFT);
         if cfg!(target_os = "macos") {
-            modifiers.alt()
+            held == Modifiers::ALT
         } else {
-            modifiers.control()
+            held == Modifiers::CTRL
         }
+    }
+
+    #[inline]
+    pub fn is_word_delete_modifier(modifiers: Modifiers) -> bool {
+        let held = modifiers.difference(Modifiers::CAPS_LOCK);
+        if cfg!(target_os = "macos") {
+            held == Modifiers::ALT
+        } else {
+            held == Modifiers::CTRL
+        }
+    }
+
+    #[inline]
+    pub fn is_line_delete_modifier(modifiers: Modifiers) -> bool {
+        cfg!(target_os = "macos") && modifiers.difference(Modifiers::CAPS_LOCK) == Modifiers::LOGO
     }
 }
 

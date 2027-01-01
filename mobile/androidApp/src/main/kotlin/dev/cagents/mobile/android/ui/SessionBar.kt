@@ -82,8 +82,10 @@ internal data class SessionHeading(
     val worktree: String? = null,
     /** Its last turn failed and the person hasn't dismissed that, which the desktop marks with its error. */
     val failed: Boolean = false,
-    /** A usage limit stopped it, which passes by itself: it hasn't failed. */
+    /** A usage limit stopped it and it won't go on by itself. */
     val limited: Boolean = false,
+    /** A usage limit stopped it, and it goes on by itself once there is usage again. */
+    val usageWait: Boolean = false,
     /** It does nothing itself while something it left running goes on. */
     val background: Boolean = false,
 ) {
@@ -103,6 +105,7 @@ internal data class SessionHeading(
             limit: String? = null,
             catalog: Catalog = Catalog(),
             listed: AgentStanding? = null,
+            usageWait: Boolean = view.limit?.goesOn == true,
         ): SessionHeading {
             val provider = view.provider
             // What the conversation asks itself comes first.
@@ -119,6 +122,7 @@ internal data class SessionHeading(
                 limited -> limit
                 stopped && failed -> wentWrong(listed)
                 state.busy && listed == AgentStanding.Stopping -> standingText(listed, null)
+                state.standing == AgentStanding.Failed && !stopped -> null
                 else -> standingText(state.standing, state.background)
             }
             return SessionHeading(
@@ -136,17 +140,26 @@ internal data class SessionHeading(
                     view.providerBeside(state.title).takeUnless { hasProviderMark(provider) },
                 ),
                 worktree = worktree,
-                failed = stopped && failed && !limited && !lost,
-                limited = limited && !lost,
+                failed = stopped && (failed || state.standing == AgentStanding.Failed) && !limited && !lost,
+                limited = limited && !lost && !usageWait,
+                usageWait = limited && !lost && usageWait,
                 background = !state.exited && !lost && saved == null && inBackground(state.activity, state.standing, state.background),
             )
         }
 
         /** A session's heading from the list alone, as for a terminal, or a conversation still loading. */
-        fun of(session: Session, worktree: String?, kind: String? = null, failed: Boolean = false, limit: String? = null): SessionHeading {
+        fun of(
+            session: Session,
+            worktree: String?,
+            kind: String? = null,
+            failed: Boolean = false,
+            limit: String? = null,
+            usageWait: Boolean = session.limit?.goesOn == true,
+        ): SessionHeading {
             val name = sessionName(session)
             val stopped = !session.atWork
             val said = (limit ?: wentWrong(session.standing).takeIf { failed }).takeIf { stopped && !session.exited }
+            val hasLimit = stopped && limit != null
             return SessionHeading(
                 title = name.text,
                 provider = session.provider,
@@ -161,7 +174,8 @@ internal data class SessionHeading(
                 ),
                 worktree = worktree,
                 failed = stopped && failed,
-                limited = stopped && limit != null,
+                limited = hasLimit && !usageWait,
+                usageWait = hasLimit && usageWait,
                 background = !session.exited && session.activity != Activity.Waiting && inBackground(session.activity, session.standing, session.background),
             )
         }
@@ -367,6 +381,8 @@ private fun StatusMark(heading: SessionHeading) {
         Icon(DesktopMark.Error, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.error)
     } else if (heading.limited) {
         Icon(DesktopMark.UsageLimit, null, Modifier.size(14.dp), tint = LocalStatusColors.current.attention)
+    } else if (heading.usageWait) {
+        Icon(DesktopMark.UsageWait, null, Modifier.size(14.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
     } else if (heading.background) {
         Icon(DesktopMark.Background, null, Modifier.size(14.dp), tint = LocalStatusColors.current.working)
     } else {

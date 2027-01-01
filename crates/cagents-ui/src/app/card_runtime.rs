@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cagents_terminal_client::TerminalSurface;
 use cosmic::widget;
+#[cfg(target_os = "linux")]
 use url::Url;
 
 #[cfg(target_os = "linux")]
@@ -404,11 +405,6 @@ pub(super) struct PullRequestPane {
     pub(super) pending_number: Option<u64>,
     pub(super) file_panel_width: f32,
     pub(super) file_panel_collapsed: Option<bool>,
-    /// The address and commit of the pull request last noted as read.
-    pub(super) read: Option<(String, String)>,
-    /// The person opened or acted on what is shown since it was last noted.
-    /// What a refresh brings under a pane left open waits for that.
-    pub(super) attended: bool,
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
@@ -439,6 +435,16 @@ impl PullRequestPane {
     /// where they need no reads. They catch up once the branch is gone.
     pub(super) fn shows_review(&self) -> bool {
         self.branch.is_none()
+    }
+
+    /// Where the pane is, as its tab says it.
+    pub(super) fn tab_title(&self) -> &str {
+        match &self.branch {
+            Some(branch) => branch.title(),
+            // What it was left on is still to be opened.
+            None if self.pending_number.is_some() => "Pull request",
+            None => self.review.tab_title(),
+        }
     }
 
     /// Forgets that a pull request came from the candidates once the pane
@@ -475,33 +481,14 @@ pub(super) fn narrow_review(width: f32) -> bool {
     width < 640.0
 }
 
-/// Whether a pull request card `width` wide hides its side panel: the
-/// person's choice, or else whether a narrow card needs the room for the
-/// pull request's description or a file's diff. Until one is chosen the panel
-/// holds the pull requests to choose from, and the rest of the card is empty,
-/// so it is never folded away unasked. One of the candidates is read on a
-/// single page, with its files beneath its description.
+/// Whether a pull request card `width` wide hides the list of a review's
+/// files: while none of them is open, and beside one by the person's choice,
+/// or else where a narrow card needs the room for its changes.
 pub(super) fn review_files_collapsed(pane: &PullRequestPane, width: f32) -> bool {
-    pane.file_panel_collapsed.unwrap_or(
-        pane.review.is_open()
-            && (narrow_review(width)
-                || (pane.from_candidates.is_some() && pane.review.shows_description())),
-    )
-}
-
-/// What a pull request pane with no review open says in place of one, and
-/// the page it offers. With `explain`, a pane that can't list pull requests
-/// says why here, since the side panel that says so is folded away. Without
-/// a stated reason (a restored pane whose source is still being found) it
-/// keeps the ordinary prompt.
-pub(super) fn review_placeholder(
-    review: &pull_request_review::State,
-    explain: bool,
-) -> (&str, Option<&Url>) {
-    match review.unavailable() {
-        (Some(reason), link) if explain && review.source().is_none() => (reason, link),
-        _ => ("Select a pull request", None),
-    }
+    pane.review.selected().is_none()
+        || pane
+            .file_panel_collapsed
+            .unwrap_or_else(|| narrow_review(width))
 }
 
 /// Static chrome strings for a card kind.

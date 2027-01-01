@@ -481,7 +481,100 @@ fn run_activation_supersedes_startup_reads_and_ignores_their_late_replies() {
         sequence: old,
         result: std::sync::Arc::new(Ok(Response::Listed(Vec::new()))),
     });
-    assert!(matches!(state.pending, Some((current, Pending::ViewRun)) if current == sequence));
+    assert!(matches!(state.pending, Some((current, Pending::ViewRun(_))) if current == sequence));
+}
+
+/// Fails the read in flight for `why`.
+fn fail_read(state: &mut State, why: &str) {
+    let (sequence, _) = state.pending.expect("something is read");
+    state.update(Action::Received {
+        sequence,
+        result: std::sync::Arc::new(Err(why.into())),
+    });
+}
+
+#[test]
+fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
+    use crate::ui_controls::accessibility_probe::press_control;
+
+    let names = |state: &State| {
+        let mut names = buttons(state, 900.0);
+        names.retain(|(name, _)| name == "Try again" || name == "Retry");
+        names
+    };
+    let once = [("Try again".to_owned(), true)];
+    let noticed = crate::model::RunId::new();
+    let listed = history_firing(100, crate::automations::FiringState::Succeeded);
+    for opens in [Action::InspectRun(noticed), Action::Run(listed.id)] {
+        // The history loads, or fails for the same reason or another.
+        for history in [
+            Ok(vec![listed.clone()]),
+            Err("offline"),
+            Err("history is locked"),
+        ] {
+            let mut state = State::default();
+            state.update(opens.clone());
+            assert!(names(&state).is_empty());
+            fail_read(&mut state, "offline");
+            assert_eq!(names(&state), once);
+
+            state.update(Action::Tick);
+            assert!(matches!(
+                state.pending,
+                Some((_, Pending::RefreshHistory { scope: None }))
+            ));
+            assert_eq!(names(&state), once);
+            match history {
+                Ok(firings) => {
+                    let (sequence, _) = state.pending.unwrap();
+                    state.update(Action::Received {
+                        sequence,
+                        result: std::sync::Arc::new(Ok(Response::History(
+                            crate::automations::HistoryPage {
+                                firings,
+                                next: None,
+                            },
+                        ))),
+                    });
+                    assert_eq!(state.history.len(), 1);
+                }
+                Err(why) => fail_read(&mut state, why),
+            }
+            assert_eq!(names(&state), once);
+
+            let pressed = press_control(|| state.view(), "Try again");
+            let [again] = &pressed[..] else {
+                panic!("one press, one action");
+            };
+            let Some(Effect::Request { request, .. }) = state.update(again.clone()) else {
+                panic!("the run is read again");
+            };
+            match (&opens, request) {
+                (Action::InspectRun(run), Request::ShowRun { run: asked }) => {
+                    assert_eq!(*run, asked);
+                }
+                (Action::Run(id), Request::ShowFiring { id: asked }) => assert_eq!(*id, asked),
+                _ => panic!("the same run is read"),
+            }
+            assert_eq!(state.error, None);
+            assert!(names(&state).is_empty());
+        }
+    }
+
+    // One that is no longer kept can't be read however often it is tried.
+    let mut state = State::default();
+    state.update(Action::InspectRun(noticed));
+    fail_read(&mut state, crate::automations::RUN_DETAILS_EXPIRED);
+    assert!(state.error.is_some());
+    assert!(names(&state).is_empty());
+
+    // What fails next is not the run, and doesn't offer it.
+    let mut state = State::default();
+    state.update(Action::InspectRun(noticed));
+    fail_read(&mut state, "offline");
+    state.update(Action::AllHistory);
+    fail_read(&mut state, "offline");
+    assert_eq!(names(&state), [("Retry".to_owned(), true)]);
 }
 
 #[test]
@@ -4117,7 +4210,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (mut state, existing) = editing(Some("luna"), Some("high"));
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "luna", "Another model…"]);
+    assert_eq!(offered, ["Default", "luna", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("luna", false));
     let effort = Outline::of(&state, 900.0, 2400.0);
     assert!(effort.says("Reasoning effort"));
@@ -4129,7 +4222,7 @@ fn the_model_is_a_select_before_its_list_is_known() {
     let (offered, chosen, typed) = model_row(&state);
     assert_eq!(
         offered,
-        ["Default", "LUNA", "SOL", "PLAIN", "Another model…"]
+        ["Default", "LUNA", "SOL", "PLAIN", "Another model"]
     );
     assert_eq!((chosen.as_str(), typed), ("LUNA", false));
     let draft = state.draft.as_ref().unwrap();
@@ -4138,13 +4231,13 @@ fn the_model_is_a_select_before_its_list_is_known() {
 
     state.update(Action::Model(ModelChoice::Custom));
     let (_, chosen, typed) = model_row(&state);
-    assert_eq!((chosen.as_str(), typed), ("Another model…", true));
+    assert_eq!((chosen.as_str(), typed), ("Another model", true));
 
     // One on the default has only that and a typed one until then.
     let (mut state, _) = editing(None, None);
     state.set_models(Models::default());
     let (offered, chosen, typed) = model_row(&state);
-    assert_eq!(offered, ["Default", "Another model…"]);
+    assert_eq!(offered, ["Default", "Another model"]);
     assert_eq!((chosen.as_str(), typed), ("Default", false));
 }
 
@@ -8443,7 +8536,7 @@ fn a_finished_run_says_what_came_of_it() {
     detail.run.as_mut().unwrap().result.text =
         "# Triage\n\nLabelled **4** issues, see [the board](https://example.com/board).".into();
     state.sequence = 7;
-    state.pending = Some((7, Pending::ViewRun));
+    state.pending = Some((7, Pending::ViewRun(AskedRun::Listed(detail.firing.id))));
     state.update(Action::Received {
         sequence: 7,
         result: std::sync::Arc::new(Ok(Response::Detail(Box::new(detail)))),
@@ -10730,7 +10823,7 @@ fn an_automations_menu_holds_what_is_done_now_and_then() {
             .iter()
             .any(|(button, _)| button == name)
     };
-    assert!(named(&state, "More actions") && !named(&state, "Remove…"));
+    assert!(named(&state, "More actions") && !named(&state, "Remove"));
     assert!(matches!(
         state.update(Action::Menu(true)),
         Some(Effect::EnterMenu(_))
@@ -10863,6 +10956,27 @@ fn shell_trigger(command: &str) -> When {
         interval_seconds: 10,
         timeout_seconds: 5,
     }
+}
+
+/// The form has one line for a command that may be a script.
+#[test]
+fn saving_another_field_keeps_every_line_of_a_command() {
+    let script = "set -eu\nif test -e inbox; then\n\tcat inbox\nfi\n";
+    let (mut state, mut existing) = editing(None, None);
+    state.update(Action::CancelEdit);
+    existing.definition.when = shell_trigger(script);
+    state.selected = Some(existing);
+    state.update(Action::Edit);
+    state.update(Action::Field(Field::Name, "Renamed".into()));
+    let Some(Effect::Request {
+        request: Request::Edit { definition, .. },
+        ..
+    }) = state.update(Action::Save)
+    else {
+        panic!("the change is saved");
+    };
+    assert_eq!(definition.name, "Renamed");
+    assert_eq!(definition.when, shell_trigger(script));
 }
 
 /// Whoever enables a bot agrees to all of what it runs, so its page has that
@@ -11620,4 +11734,192 @@ fn a_form_is_left_while_the_page_beneath_it_is_read() {
     assert!(state.update(Action::AllHistory).is_some());
     assert!(state.is_all_history());
     assert_eq!(state.page_bot(), None);
+}
+
+#[test]
+fn decisions_rows_use_semantic_icons_and_tones_matching_runs() {
+    use crate::ui_controls::Icon;
+    use draft_view::{DecisionTone, decision_icon_kind};
+
+    assert_eq!(
+        decision_icon_kind(Outcome::Approved),
+        (Icon::Check, DecisionTone::Muted)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Answered),
+        (Icon::Check, DecisionTone::Muted)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Failed),
+        (Icon::Error, DecisionTone::Destructive)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::TimedOut),
+        (Icon::Error, DecisionTone::Destructive)
+    );
+    assert_eq!(
+        decision_icon_kind(Outcome::Deferred),
+        (Icon::Question, DecisionTone::Warning)
+    );
+    for outcome in [Outcome::Denied, Outcome::Superseded, Outcome::Withdrawn] {
+        assert_eq!(
+            decision_icon_kind(outcome),
+            (Icon::Cancel, DecisionTone::Muted),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn decisions_section_shows_loading_and_retry_on_error() {
+    fn rendered_texts(state: &State, width: f32) -> Vec<String> {
+        use cosmic::iced::{
+            Rectangle, Size,
+            advanced::{Layout, layout, widget::Tree},
+        };
+        #[derive(Default)]
+        struct Collector(Vec<String>);
+        impl cosmic::iced::advanced::widget::Operation for Collector {
+            fn traverse(
+                &mut self,
+                visit: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::Operation),
+            ) {
+                visit(self);
+            }
+            fn text(&mut self, _: Option<&widget::Id>, _: Rectangle, text: &str) {
+                self.0.push(text.to_owned());
+            }
+        }
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let mut element = state.view();
+        let mut tree = Tree::new(element.as_widget());
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(width, 900.0)),
+        );
+        let mut out = Collector::default();
+        element
+            .as_widget_mut()
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut out);
+        out.0
+    }
+
+    let mut state = reviewing(Vec::new());
+    let id = state.selected.as_ref().unwrap().id;
+    state.decisions = Some(Decisions {
+        automation: id,
+        all: false,
+        list: None,
+        error: None,
+    });
+    let loading = rendered_texts(&state, 900.0);
+    assert!(
+        loading.iter().any(|text| text == "Loading decisions…"),
+        "loading decisions should show a quiet loading state: {loading:?}"
+    );
+
+    state.decisions.as_mut().unwrap().error = Some("Daemon unreachable".into());
+    let failed_buttons = buttons(&state, 900.0);
+    assert!(
+        failed_buttons
+            .iter()
+            .any(|(label, usable)| label == "Try again" && *usable),
+        "failed decisions read must offer Try again: {failed_buttons:?}"
+    );
+    let retry = state.update(Action::RetryDecisions);
+    assert!(
+        matches!(
+            retry,
+            Some(Effect::Request {
+                request: Request::PromptDecisions {
+                    automation: Some(asked),
+                    ..
+                },
+                ..
+            }) if asked == id
+        ),
+        "RetryDecisions should request PromptDecisions for the selected bot"
+    );
+    assert!(state.decisions.as_ref().unwrap().error.is_none());
+
+    // A refresh failure while older decisions are visible also offers Try again.
+    state.pending = None;
+    state.decisions = Some(Decisions {
+        automation: id,
+        all: false,
+        list: Some(vec![decision(Outcome::Approved, "Edit a.rs", "")]),
+        error: Some("Temporary timeout".into()),
+    });
+    let stale_buttons = buttons(&state, 900.0);
+    assert!(
+        stale_buttons
+            .iter()
+            .any(|(label, usable)| label == "Try again" && *usable),
+        "stale decisions with error must offer Try again: {stale_buttons:?}"
+    );
+}
+
+#[test]
+fn automation_ui_jargon_cleanup_progress_precheck_and_removal_question() {
+    assert_eq!(
+        progress_label(Pending::Lifecycle {
+            id: Uuid::nil(),
+            append: false,
+        }),
+        "Loading changes…"
+    );
+    assert_eq!(
+        progress_label(Pending::RefreshLifecycle { id: Uuid::nil() }),
+        "Loading changes…"
+    );
+    assert_eq!(permission_label(Provider::Claude, None), "Default");
+
+    // Precheck validation avoids leaking "Precheck" in UI error copy.
+    let (mut state, _) = editing(None, None);
+    state.update(Action::Precheck(true));
+    let empty_err = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap_err();
+    assert!(
+        !empty_err.to_lowercase().contains("precheck"),
+        "{empty_err}"
+    );
+    state.update(Action::Shell(text_editor::Action::Edit(
+        text_editor::Edit::Paste(Arc::new("test -f Cargo.toml".into())),
+    )));
+    state.update(Action::Field(Field::Timeout, "0".into()));
+    let timeout_err = state
+        .draft
+        .as_ref()
+        .unwrap()
+        .definition(&state.models, &state.commands)
+        .unwrap_err();
+    assert!(
+        !timeout_err.to_lowercase().contains("precheck"),
+        "{timeout_err}"
+    );
+    assert!(timeout_err.contains("first command"), "{timeout_err}");
+
+    // Removal confirmation omits the dead "Active or uncertain work" sentence.
+    let mut removing = State::default();
+    let bot = automation();
+    removing.selected = Some(bot);
+    removing.update(Action::Remove);
+    let shown = controls(&removing, 900.0);
+    assert!(
+        shown
+            .iter()
+            .any(|(_, label, ..)| label.contains("stay in history for")),
+        "{shown:?}"
+    );
+    assert!(
+        !shown
+            .iter()
+            .any(|(_, label, ..)| label.contains("Active or uncertain work")),
+        "{shown:?}"
+    );
 }

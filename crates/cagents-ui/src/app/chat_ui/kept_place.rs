@@ -55,6 +55,8 @@ pub(super) type Answer = Result<Option<Box<Found>>, String>;
 pub(super) struct KeptPlace {
     /// As the daemon sent them, before a long message's parts are joined.
     page: Arc<Snapshot>,
+    /// How many items came after them then, where that is known.
+    pub(super) after: Option<u64>,
     /// Whether these were the conversation's newest when they were read.
     pub(super) reached_end: bool,
     /// Whether the reader was at their end, and so has no place to be brought
@@ -77,10 +79,11 @@ pub(super) struct KeptPlace {
 }
 
 impl KeptPlace {
-    fn new(page: Arc<Snapshot>, reached_end: bool, from_end: bool) -> Self {
+    fn new(page: Arc<Snapshot>, after: Option<u64>, reached_end: bool, from_end: bool) -> Self {
         let opens = Instant::now() + OPENING;
         Self {
             page,
+            after,
             reached_end,
             from_end,
             shown: None,
@@ -152,6 +155,8 @@ struct Seen {
 /// Where the reader's place is in a page that holds it.
 struct Landing {
     item: usize,
+    /// The kept item it was found by.
+    kept: usize,
     at: f32,
     /// The row that keeps its place by itself, if the new page draws it.
     row: Option<String>,
@@ -199,6 +204,18 @@ fn nearest(
     (0..items.len())
         .filter(|index| wanted(*index, &items[*index]))
         .min_by_key(|index| index.abs_diff(from))
+}
+
+/// How many items the conversation has after `page`, where that is known.
+pub(super) fn later_items(page: &Snapshot) -> Option<u64> {
+    (!page.has_later || page.history.after > 0).then_some(page.history.after)
+}
+
+/// How many items of `page` come after the one at `index`, or after the last
+/// part of it.
+pub(super) fn items_after(page: &Snapshot, index: usize) -> u64 {
+    let items = page.items[index..].chunk_by(|one, next| canonical(&one.id) == canonical(&next.id));
+    items.skip(1).count() as u64
 }
 
 /// The nearest item to `from` that belongs to a turn.
@@ -280,16 +297,25 @@ impl Runtime {
         // Rows kept once already are shown as if more came after them.
         let reached_end =
             (self.kept_place.as_ref()).map_or(!page.has_later, |kept| kept.reached_end);
-        reads.then(|| KeptPlace::new(page, reached_end, from_end))
+        let after = match &self.kept_place {
+            Some(kept) => kept.after,
+            None => later_items(&page),
+        };
+        reads.then(|| KeptPlace::new(page, after, reached_end, from_end))
     }
 
-    /// Shows `page`, which the window's last process had, until the reader's
+    /// Shows the `carried` rows, which the window's last process had, until the reader's
     /// place in it is loaded here. They are on the way to that place already.
-    pub(super) fn keep_carried_place(&mut self, page: Arc<Snapshot>, reached_end: bool) {
+    pub(super) fn keep_carried_place(&mut self, carried: carried_look::Carried) {
         if self.retains_source_body() {
             return;
         }
-        self.kept_place = Some(KeptPlace::new(page, reached_end, false));
+        self.kept_place = Some(KeptPlace::new(
+            carried.page,
+            carried.after,
+            carried.reached_end,
+            false,
+        ));
         self.refresh();
         if self
             .kept_place
@@ -358,7 +384,16 @@ impl Runtime {
                 let from = self.passed_in(&read, &landing, side);
                 self.look_for_own_message_from(&read.items[from].id);
             }
-            let sent = self.kept_place.take().is_some_and(|kept| kept.held);
+            let kept = self.kept_place.take();
+            // They haven't seen what arrived while the chat changed hands.
+            let went_on = kept.as_ref().is_some_and(|kept| {
+                kept.after.is_some_and(|after| {
+                    items_after(&read, landing.item) + view::later_history(&read)
+                        > items_after(&kept.page, landing.kept) + after
+                })
+            });
+            self.unseen_activity |= went_on && !self.parent_scroll().at_bottom();
+            let sent = kept.is_some_and(|kept| kept.held);
             if !sent && !read.has_later {
                 // The new daemon follows the newest items, whatever the last
                 // one held for this reader, so it is told once more.
@@ -465,6 +500,7 @@ impl Runtime {
             if self.is_still(old, &read.items[item]) {
                 return Some(Landing {
                     item,
+                    kept: seen.item,
                     at: seen.at,
                     row: (!mistaken).then(|| seen.row.clone()),
                 });
@@ -476,11 +512,13 @@ impl Runtime {
         if !self.numbers_items_by_turn() {
             // Another item stands in for the rows they saw only where the
             // daemon has it and doesn't have those.
-            let sought = canonical(&page.items[kept.nearest_left(&seen)?].id);
+            let nearest = kept.nearest_left(&seen)?;
+            let sought = canonical(&page.items[nearest].id);
             let told = kept.told.as_ref()?.item.as_deref();
             let item = (told == Some(sought)).then(|| places.get(sought))?;
             return item.map(|item| Landing {
                 item: *item,
+                kept: nearest,
                 at: first.at,
                 row: None,
             });
@@ -518,6 +556,7 @@ impl Runtime {
         let item = twins.get(before).or(twins.last()).copied().unwrap_or(start);
         Some(Landing {
             item,
+            kept: known,
             at: first.at,
             row: None,
         })

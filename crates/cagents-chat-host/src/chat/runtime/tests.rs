@@ -5,6 +5,7 @@ mod claude_bypass_restart;
 mod claude_queue_lifecycle;
 #[cfg(target_os = "linux")]
 mod courier_receipts;
+mod joins;
 mod login_recovery;
 mod native_exit;
 mod streamed_prose;
@@ -11251,8 +11252,8 @@ fn a_reviewer_answers_with_a_decision_codex_lists() {
     }
 }
 
-/// `Request::declined_by` agrees with the Codex and ACP adapters on opaque
-/// decisions, including Codex `cancel` (stopping the turn) and ACP options
+/// `Request::declined_by` and `Request::answered_by` agree with the Codex and
+/// ACP adapters on opaque decisions, including Codex `cancel` (stopping the turn) and ACP options
 /// whose IDs or labels mislead by themselves.
 #[test]
 fn request_declined_by_matches_codex_and_acp_adapters() {
@@ -11346,6 +11347,9 @@ fn request_declined_by_matches_codex_and_acp_adapters() {
     assert_eq!(shown.declined_by(deny), Some(false));
     assert_eq!(shown.declined_by(always_refuse), Some(true));
     assert_eq!(shown.declined_by(reject_forever), None);
+    use crate::chat::subject::Answered;
+    assert_eq!(shown.answered_by(cancel), Some(Answered::Allowed));
+    assert_eq!(shown.answered_by(reject_forever), Some(Answered::Refused));
     assert!(crate::automations::prompts::outlasts_chat(cancel));
     assert!(!crate::automations::prompts::outlasts_chat(always_refuse));
     assert!(crate::automations::prompts::outlasts_chat(reject_forever));
@@ -11583,6 +11587,13 @@ fn a_reviewer_and_an_agent_answer_each_provider_by_the_id_shown() {
         };
         let (handle, shown) = ask();
         if let Some(lasting) = lasting {
+            // A card files it under the yes it widens.
+            let choice = shown.actions.iter().find(|choice| choice.id == lasting);
+            assert_eq!(
+                choice.and_then(|choice| shown.answered_by(choice)),
+                Some(crate::chat::subject::Answered::Allowed),
+                "{provider:?}"
+            );
             for refused in [
                 handle.answer_reviewed(reviewed_answer(&shown, Some(lasting), false)),
                 handle.answer_by_agent(pending_answer(&shown, lasting).answer),
@@ -12322,7 +12333,7 @@ fn a_panicked_join_cannot_be_retired_even_after_a_completion_publication() {
     handle.close().unwrap();
     // Model a panic after the worker published completion, such as a
     // teardown notification failing. Join outcome must take precedence.
-    *handle.0.worker.lock().unwrap() = Some(thread::spawn(|| panic!("fixture join failure")));
+    handle.0.worker.lock().unwrap().thread = Some(thread::spawn(|| panic!("fixture join failure")));
     assert!(handle.close().unwrap_err().contains("unconfirmed"));
     assert!(!handle.is_completed());
     assert!(
@@ -13398,6 +13409,7 @@ fn start_local(spec: ProcessSpec, mut adapter: Box<dyn Adapter>) -> LocalHandle 
     let mut initial = adapter.initialize().unwrap();
     let store = preflight(&spec, &mut initial).unwrap();
     LocalHandle::start_with_scope(
+        Some(&Default::default()),
         spec,
         adapter,
         initial,
@@ -13463,6 +13475,7 @@ fn a_runs_outcome_names_the_turn_it_ended() {
     let store = preflight(&spec, &mut initial).unwrap();
     let (publish, published) = crossbeam_channel::unbounded();
     let handle = LocalHandle::start_with_scope(
+        Some(&Default::default()),
         spec,
         adapter,
         initial,

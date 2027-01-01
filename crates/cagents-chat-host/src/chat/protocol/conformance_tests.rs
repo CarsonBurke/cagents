@@ -1,7 +1,7 @@
-//! 4-provider (5-profile) parameterized protocol conformance test suite.
+//! 5-provider (6-profile) parameterized protocol conformance test suite.
 //!
 //! Exercises real `Box<dyn Adapter>` instances for every supported provider
-//! profile (`Claude`, `Codex`, `Acp(Antigravity)`, `Acp(Muse)`, and `Omp`)
+//! profile (`Claude`, `Codex`, `Acp(Antigravity)`, `Acp(Muse)`, `Acp(OpenCode)`, and `Omp`)
 //! through a shared [`ProviderDriver`] abstraction across 7 canonical protocol
 //! invariants:
 //! 1. Init & readiness (`initialization_pending`, pre-ready command rejection)
@@ -30,6 +30,7 @@ enum Profile {
     Codex,
     AcpAntigravity,
     AcpMuse,
+    AcpOpenCode,
     Omp,
 }
 
@@ -132,6 +133,7 @@ fn new_driver(profile: Profile) -> Box<dyn ProviderDriver> {
         Profile::Codex => Box::new(CodexDriver::new()),
         Profile::AcpAntigravity => Box::new(AcpDriver::new(Profile::AcpAntigravity)),
         Profile::AcpMuse => Box::new(AcpDriver::new(Profile::AcpMuse)),
+        Profile::AcpOpenCode => Box::new(AcpDriver::new(Profile::AcpOpenCode)),
         Profile::Omp => Box::new(OmpDriver::new()),
     }
 }
@@ -916,10 +918,27 @@ impl AcpDriver {
                     session_id: None,
                     draft_model: None,
                 };
-                let (_, adapter) = super::acp::muse::create(&launch, true).unwrap();
+                let (_, adapter) = super::acp::create(&super::acp::muse::PROFILE, &launch).unwrap();
                 (adapter, "01a1f155-1f9e-7081-b35f-88ead0a9187d".into())
             }
-            _ => unreachable!("AcpDriver only serves Antigravity and Muse"),
+            Profile::AcpOpenCode => {
+                let launch = Launch {
+                    provider: Provider::OpenCode,
+                    recipe: LaunchRecipe {
+                        program: "opencode".into(),
+                        arguments: Vec::new(),
+                        working_directory: home.path().to_path_buf(),
+                        environment: env,
+                        unset_environment: Default::default(),
+                    },
+                    session_id: None,
+                    draft_model: None,
+                };
+                let (_, adapter) =
+                    super::acp::create(&super::acp::opencode::PROFILE, &launch).unwrap();
+                (adapter, "ses_0195f1a2b3c4d5e6f7a8b9c0".into())
+            }
+            _ => unreachable!("AcpDriver only serves Antigravity, Muse, and OpenCode"),
         };
         Self {
             _home: home,
@@ -946,9 +965,19 @@ impl AcpDriver {
                 "agentCapabilities": {
                     "loadSession": true,
                     "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
-                    "sessionCapabilities": {"list": {}, "resume": {}}
+                    "sessionCapabilities": {"list": {}, "resume": {}, "additionalDirectories": {}}
                 },
-                "agentInfo": {"name": "muse", "version": "1.4.23"}
+                "agentInfo": {"name": "muse", "version": "1.5.5"}
+            }),
+            Profile::AcpOpenCode => json!({
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": true,
+                    "mcpCapabilities": {"http": true, "sse": true},
+                    "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+                    "sessionCapabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}}
+                },
+                "agentInfo": {"name": "OpenCode", "version": "1.17.13"}
             }),
             _ => unreachable!(),
         }
@@ -998,7 +1027,9 @@ impl AcpDriver {
                 "modes": {
                     "currentModeId": "onRequest",
                     "availableModes": [
+                        {"id": "promptUnmatched", "name": "Ask before unmatched actions", "description": "Ask when no rule covers the action."},
                         {"id": "onRequest", "name": "Ask on request", "description": "Ask before actions."},
+                        {"id": "denyUnmatched", "name": "Deny unmatched actions", "description": "Refuse unmatched actions."},
                         {"id": "allowAll", "name": "Allow all", "description": "Run without asking."}
                     ]
                 },
@@ -1010,7 +1041,9 @@ impl AcpDriver {
                         "type": "select",
                         "currentValue": "onRequest",
                         "options": [
+                            {"value": "promptUnmatched", "name": "Ask before unmatched actions"},
                             {"value": "onRequest", "name": "Ask on request"},
+                            {"value": "denyUnmatched", "name": "Deny unmatched actions"},
                             {"value": "allowAll", "name": "Allow all"}
                         ]
                     },
@@ -1020,7 +1053,44 @@ impl AcpDriver {
                         "category": "model",
                         "type": "select",
                         "currentValue": "muse-wonder-full-1.0",
-                        "options": [{"value": "muse-wonder-full-1.0", "name": "muse-wonder-full-1.0"}]
+                        "options": [
+                            {"value": "muse-spark-1.2", "name": "muse-spark-1.2"},
+                            {"value": "muse-wonder-full-1.0", "name": "muse-wonder-full-1.0"}
+                        ]
+                    }
+                ]
+            }),
+            Profile::AcpOpenCode => json!({
+                "sessionId": self.session_id,
+                "modes": {
+                    "currentModeId": "build",
+                    "availableModes": [
+                        {"id": "build", "name": "Build", "description": "Default interactive coding agent."},
+                        {"id": "plan", "name": "Plan", "description": "Read-only exploration and planning mode."}
+                    ]
+                },
+                "configOptions": [
+                    {
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "build",
+                        "options": [
+                            {"value": "build", "name": "Build"},
+                            {"value": "plan", "name": "Plan"}
+                        ]
+                    },
+                    {
+                        "id": "model",
+                        "name": "Model",
+                        "category": "model",
+                        "type": "select",
+                        "currentValue": "opencode/big-pickle",
+                        "options": [
+                            {"value": "opencode/big-pickle", "name": "Big Pickle"},
+                            {"value": "openai/gpt-5", "name": "GPT-5"}
+                        ]
                     }
                 ]
             }),
@@ -1172,6 +1242,7 @@ impl ProviderDriver for AcpDriver {
         let error_message = match self.profile {
             Profile::AcpAntigravity => "Authentication required: please log in to Antigravity",
             Profile::AcpMuse => "Authentication required: please log in to Muse",
+            Profile::AcpOpenCode => "Authentication required: run `opencode auth login`",
             _ => unreachable!(),
         };
         self.adapter
@@ -2423,4 +2494,207 @@ profile_conformance_suite!(claude, Profile::Claude);
 profile_conformance_suite!(codex, Profile::Codex);
 profile_conformance_suite!(acp_antigravity, Profile::AcpAntigravity);
 profile_conformance_suite!(acp_muse, Profile::AcpMuse);
+profile_conformance_suite!(acp_opencode, Profile::AcpOpenCode);
 profile_conformance_suite!(omp, Profile::Omp);
+
+mod acp_muse_extensions {
+    use super::*;
+
+    #[test]
+    fn muse_read_only_launch_and_no_auto_update_env() {
+        let home = tempfile::tempdir().unwrap();
+        let launch = Launch {
+            provider: Provider::Muse,
+            recipe: LaunchRecipe {
+                program: "muse".into(),
+                arguments: crate::agent::muse::READ_ONLY_OPTIONS
+                    .map(str::to_owned)
+                    .to_vec(),
+                working_directory: home.path().to_path_buf(),
+                environment: BTreeMap::new(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        };
+        let (spec, mut adapter) =
+            super::super::acp::create(&super::super::acp::muse::PROFILE, &launch).unwrap();
+        assert_eq!(
+            spec.arguments,
+            [
+                "acp",
+                "--contributor-mode",
+                "off",
+                "--disable-write",
+                "--disable-shell"
+            ]
+        );
+        assert_eq!(
+            spec.environment
+                .get("MUSE_NO_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("1")
+        );
+        let init = adapter.initialize().unwrap();
+        let opened = adapter
+            .receive(json!({
+                "jsonrpc": "2.0",
+                "id": init.writes[0]["id"],
+                "result": {
+                    "protocolVersion": 1,
+                    "agentCapabilities": {"loadSession": true, "sessionCapabilities": {"list": {}, "resume": {}}},
+                    "agentInfo": {"name": "muse", "version": "1.5.5"}
+                }
+            }))
+            .unwrap();
+        let configured = adapter
+            .receive(json!({
+                "jsonrpc": "2.0",
+                "id": opened.writes[0]["id"],
+                "result": {
+                    "sessionId": "01a1f155-1f9e-7081-b35f-88ead0a9187d",
+                    "modes": {
+                        "currentModeId": "onRequest",
+                        "availableModes": [
+                            {"id": "onRequest", "name": "Ask on request"},
+                            {"id": "denyUnmatched", "name": "Deny unmatched actions"}
+                        ]
+                    },
+                    "configOptions": [{
+                        "id": "mode",
+                        "name": "Mode",
+                        "category": "mode",
+                        "type": "select",
+                        "currentValue": "onRequest",
+                        "options": [
+                            {"value": "onRequest", "name": "Ask on request"},
+                            {"value": "denyUnmatched", "name": "Deny unmatched actions"}
+                        ]
+                    }]
+                }
+            }))
+            .unwrap();
+        assert_eq!(configured.writes[0]["method"], "session/set_config_option");
+        assert_eq!(configured.writes[0]["params"]["configId"], "mode");
+        assert_eq!(configured.writes[0]["params"]["value"], "denyUnmatched");
+    }
+
+    #[test]
+    fn muse_handles_subagents_reports_usage_updates_and_dynamic_config_options() {
+        let mut driver = AcpDriver::new(Profile::AcpMuse);
+        let initial = driver.adapter_mut().initialize().unwrap();
+        driver.complete_handshake(initial);
+
+        // Dynamic configOption addition when switching to a model with thought_level.
+        let switch = driver
+            .adapter_mut()
+            .command(Command::SetModel {
+                model: "muse-spark-1.2".into(),
+                reasoning: None,
+            })
+            .unwrap();
+        let set_req = &switch.writes[0];
+        let switched = driver
+            .adapter_mut()
+            .receive(json!({
+                "jsonrpc": "2.0",
+                "id": set_req["id"],
+                "result": {
+                    "configOptions": [
+                        {
+                            "id": "mode",
+                            "name": "Mode",
+                            "category": "mode",
+                            "type": "select",
+                            "currentValue": "onRequest",
+                            "options": [{"value": "onRequest", "name": "Ask on request"}]
+                        },
+                        {
+                            "id": "model",
+                            "name": "Model",
+                            "category": "model",
+                            "type": "select",
+                            "currentValue": "muse-spark-1.2",
+                            "options": [{"value": "muse-spark-1.2", "name": "muse-spark-1.2"}]
+                        },
+                        {
+                            "id": "thought_level",
+                            "name": "Reasoning effort",
+                            "category": "thought_level",
+                            "type": "select",
+                            "currentValue": "xhigh",
+                            "options": [{"value": "xhigh", "name": "Deepest analysis"}]
+                        }
+                    ]
+                }
+            }))
+            .unwrap();
+        assert!(switched.events.iter().any(|event| matches!(
+            event,
+            Event::ActiveModel(Some(active))
+                if active.id == "muse-spark-1.2" && active.reasoning.as_deref() == Some("xhigh")
+        )));
+
+        // Start a turn, spawn a subagent, receive usage_update & pushed subagent_result.
+        let prompt_step = driver
+            .adapter_mut()
+            .command(prompt_command("Verify with a subagent", PromptMode::Send))
+            .unwrap();
+        let (turn, _) = driver.confirm_turn_started(&prompt_step);
+
+        let sub_id = "01a2c8e9-7777-7000-8000-000000000099";
+        let spawn_frame = driver.update_frame(json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "spawn-1",
+            "name": "subagent_spawn",
+            "status": "completed",
+            "rawInput": {"task_name": "checker", "objective": "Check build"},
+            "rawOutput": {"subagent_id": sub_id}
+        }));
+        let spawned = driver.adapter_mut().receive(spawn_frame).unwrap();
+        assert!(spawned.events.iter().any(|event| matches!(
+            event,
+            Event::Subagent { id, status: Some(chat::ToolStatus::Running), .. } if id == "tool:spawn-1"
+        )));
+
+        let usage_frame = driver.update_frame(json!({
+            "sessionUpdate": "usage_update",
+            "used": 4200,
+            "size": 128000
+        }));
+        let usage = driver.adapter_mut().receive(usage_frame).unwrap();
+        assert!(usage.events.iter().any(|event| matches!(
+            event,
+            Event::Usage(u) if u.context_tokens == 4200 && u.context_limit == 128000
+        )));
+
+        let report_frame = driver.update_frame(json!({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": format!("<subagent_result subagent_id=\"{sub_id}\" task_name=\"checker\"><result>Build is green.</result></subagent_result>")
+            },
+            "_meta": {"dev.muse": {"source": "subagent_result", "subagent_id": sub_id}}
+        }));
+        let report = driver.adapter_mut().receive(report_frame).unwrap();
+        assert!(report.events.iter().any(|event| matches!(
+            event,
+            Event::Item(item) if matches!(
+                &item.content,
+                ItemContent::Delivery {
+                    kind: chat::DeliveryKind::Report,
+                    sender,
+                    body,
+                    ..
+                } if sender == "tool:spawn-1" && body == "Build is green."
+            )
+        )));
+
+        let ended = driver.finish_turn(&turn);
+        assert!(
+            ended
+                .iter()
+                .any(|event| matches!(event, Event::TurnFinished { .. }))
+        );
+    }
+}

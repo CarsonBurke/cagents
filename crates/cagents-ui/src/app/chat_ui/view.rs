@@ -1,7 +1,9 @@
 use super::coordination::Coordinated;
+use super::hover::Room;
 use super::make_default::DefaultFooter;
 use super::*;
 use crate::chat::quotation::Quoted;
+use crate::chat::subject::Answered;
 use iced_accessibility::accesskit::Live;
 
 mod composer_view;
@@ -11,13 +13,14 @@ mod find_list;
 pub(super) use find_list::height as find_list_height;
 mod model_picker;
 mod new_chat_row;
-mod request_plan;
+mod plan;
 mod request_view;
 mod runtime_view;
 mod schedule;
 mod task_stops;
 mod transcript_memo;
 mod turn_view;
+use super::history_space::{Cause, HistoryNotice};
 pub(in crate::app) use crate::launch_form::effort_label;
 use composer_view::{SessionControls, send_changes_control};
 use model_picker::*;
@@ -25,7 +28,6 @@ pub(super) use model_picker::{
     MODEL_LIST, advertised_default, default_display_parts, model_choice_label,
 };
 pub(in crate::app) use model_picker::{ModelCatalogs, resolve_model_label};
-use request_plan::*;
 pub(super) use request_view::highlighted_answer;
 #[cfg(test)]
 pub(super) use request_view::{RequestCard, RequestSurface};
@@ -847,7 +849,7 @@ fn inline_chip_close<'a>(remove: Option<Message>) -> Element<'a, Message> {
             crate::ui_controls::focus_ring(
                 widget::button::Style {
                     background: (hovered && !keyboard_focused)
-                        .then(|| iced::Background::Color(design::soft_lift_pressed(theme))),
+                        .then(|| iced::Background::Color(design::lift_pressed(theme))),
                     icon_color: Some(if hovered || keyboard_focused {
                         component.on.into()
                     } else {
@@ -1026,8 +1028,8 @@ enum Rhythm {
         seam: logical_prose::Seam,
         answer: bool,
     },
-    /// What sets itself apart: the message that opens an exchange, or a part
-    /// of the transcript of its own, such as a failure or the closing line.
+    /// What sets itself apart: a message of the reader's, or a part of the
+    /// transcript of its own, such as a failure or the closing line.
     Opening,
 }
 
@@ -1270,7 +1272,6 @@ struct MainTranscriptKey {
     history_unloaded: (u32, u32),
     history_landing: Option<String>,
     history_answer: Option<String>,
-    history_earlier_failure: Option<crate::chat::HistoryExtent>,
     history_window_layout: Option<HistoryLayout>,
     history_awaiting_navigation: bool,
     history_covered_bits: u32,
@@ -1481,6 +1482,13 @@ fn user_bubble<'a>(
 }
 
 const MESSAGE_ACTION_PADDING: [f32; 2] = [2.0, 6.0];
+/// How far beneath a message its pill floats.
+const MESSAGE_ACTION_GAP: f32 = 2.0;
+/// How far from a message its pill reaches.
+const MESSAGE_ACTION_REACH: f32 =
+    MESSAGE_ACTION_GAP + 2.0 * MESSAGE_ACTION_PADDING[0] + design::COMPACT_CONTROL_SIZE;
+// Beneath an open row's detail, the pill stays within the row's card.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::DETAIL_FOOT);
 /// How far within the pill its first icon is drawn.
 pub(super) const MESSAGE_ACTION_INSET: f32 = MESSAGE_ACTION_PADDING[1]
     + (design::COMPACT_CONTROL_SIZE - design::COMPACT_ICON_SIZE as f32) / 2.0;
@@ -1494,7 +1502,58 @@ pub(super) fn message_actions<'a>(
     place: impl Into<super::hover::Place>,
     pinned: bool,
 ) -> Element<'a, Message> {
-    let floating = widget::container(actions)
+    super::hover::over_under(
+        message,
+        action_pill(actions),
+        pinned,
+        place.into(),
+        MESSAGE_ACTION_GAP,
+    )
+}
+
+/// Where the actions of the reader's own message go: before its bubble, or in
+/// a narrow pane over the blank middle of the "Show more" line of one that
+/// `folds`, and above any other. A step may follow the bubble closely, so with
+/// no room above it in view, they take no more than the blank between the two.
+fn prompt_actions(folds: bool) -> super::hover::Place {
+    use super::hover::{Otherwise, Place};
+    Place::Before {
+        foot: step::GAP_S,
+        otherwise: if folds {
+            Otherwise::Corner(step::GAP_M + ROW_CHEVRON_ROOM)
+        } else {
+            // The inspector toggle is above the end of a chat's first message.
+            Otherwise::Above(design::PRIMARY_CONTROL_SIZE + step::GAP_XS)
+        },
+    }
+}
+// Above a message of the reader's, the pill stays off what precedes it.
+const _: () = assert!(MESSAGE_ACTION_REACH <= step::GAP_L);
+/// What the line box of a transcript row leaves blank above its letters.
+const LEADING_BLANK: f32 = 4.0;
+// Over its lower edge, the pill stays off the words on either side of it.
+const _: () =
+    assert!(MESSAGE_ACTION_REACH - MESSAGE_ACTION_GAP - step::GAP_S <= step::GAP_M + LEADING_BLANK);
+
+/// What the chevron at the end of a row takes, with the space around it.
+const ROW_CHEVRON_ROOM: f32 = 2.0 * step::GAP_S + design::COMPACT_ICON_SIZE as f32;
+
+/// [`message_actions`] for a row of the timeline, which has no room beneath
+/// it: at the end of its words, in the `room` its heading has for them. The
+/// words fade before them, and its time and chevron stay put.
+fn row_actions<'a>(
+    row: Element<'a, Message>,
+    actions: Element<'a, Message>,
+    room: std::rc::Rc<Room>,
+    pinned: bool,
+) -> Element<'a, Message> {
+    let actions = widget::container(action_pill(actions))
+        .padding(iced::Padding::from([2.0, 0.0]).left(step::GAP_XS));
+    super::hover::over_room(row, actions, room, pinned)
+}
+
+fn action_pill(actions: Element<'_, Message>) -> widget::Container<'_, Message, cosmic::Theme> {
+    widget::container(actions)
         .padding(MESSAGE_ACTION_PADDING)
         .class(cosmic::theme::Container::custom(|theme| {
             widget::container::Style {
@@ -1511,17 +1570,8 @@ pub(super) fn message_actions<'a>(
                 },
                 ..Default::default()
             }
-        }));
-    super::hover::over_under(message, floating, pinned, place.into(), 2.0)
+        }))
 }
-
-/// How tall the pinned plan is allowed to grow.
-///
-/// The plan sits above the transcript, so it stays a reference a reader
-/// glances at rather than becoming the pane: past this height it scrolls, and
-/// a twenty-step plan therefore costs the conversation no more room than a
-/// three-step one.
-const PLAN_CEILING: f32 = 176.0;
 
 /// Waiting prompts stay within reach without taking over the conversation.
 const QUEUE_CEILING: f32 = 180.0;
@@ -3012,14 +3062,9 @@ fn turn_state_row<'a>(
     elapsed: Option<disclosure::Elapsed>,
     failure: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    let ink = if glyph == TurnStateGlyph::Icon(Icon::Error) {
-        design::destructive_text
-    } else {
-        design::timeline_text
-    };
     let text_cell = |text: String| -> Element<'a, Message> {
         design::transcript(text.replace(['\n', '\r'], " "))
-            .class(cosmic::theme::Text::Custom(ink))
+            .class(cosmic::theme::Text::Custom(design::timeline_text))
             .wrapping(iced::widget::text::Wrapping::None)
             .into()
     };
@@ -3091,11 +3136,12 @@ enum RowCurrent {
     /// it types in the draft: the row the arrow keys are on is filled.
     Highlighted(bool),
     /// A row of the `+` menu, which the keyboard moves through: filled
-    /// where the keyboard or the pointer is, as every menu's row is. While
-    /// the keyboard is in the menu's search instead, `enter` is the row the
-    /// arrows marked for Enter to take: it is filled as the command palette's
-    /// is, and shows the key.
-    Menu { enter: bool },
+    /// where the keyboard or the pointer is, as every menu's row is.
+    Menu,
+    /// A row of the `+` menu while the keyboard is in its search: the one the
+    /// arrows or the pointer marked for Enter to take is filled as the
+    /// command palette's is, and shows the key.
+    Searched { enter: bool },
 }
 
 /// A one-line row of a composer list: optional leading icon, a name, what it
@@ -3159,7 +3205,7 @@ fn menu_row_with_edges<'a>(
                 .into(),
         );
     }
-    if let RowCurrent::Menu { enter: true } = current {
+    if let RowCurrent::Searched { enter: true } = current {
         trail_cells.push(crate::interaction::key_caps(
             &crate::interaction::KeyChord::new("Enter"),
         ));
@@ -3176,13 +3222,10 @@ fn menu_row_with_edges<'a>(
     };
     widget::button::custom(content)
         .class(match current {
-            // The control surface rings keyboard focus, so a row Tab reached
-            // does not read as the highlighted one.
-            RowCurrent::Highlighted(highlighted) => {
-                crate::ui_controls::control_style(highlighted, None)
+            RowCurrent::Highlighted(current) | RowCurrent::Searched { enter: current } => {
+                crate::sidebar::navigation_row_style(current)
             }
-            RowCurrent::Menu { enter: true } => crate::sidebar::highlighted_row_style(true),
-            RowCurrent::Menu { enter: false } => crate::sidebar::menu_row_style(),
+            RowCurrent::Menu => crate::sidebar::menu_row_style(),
         })
         .padding(iced::Padding::from([0.0, design::list::INSET]))
         .height(Length::Fixed(COMPLETION_ROW))
@@ -3277,7 +3320,7 @@ pub(super) fn reveal_composer_row(
 /// newest after the reader has gone back - and the surface says which one it
 /// is waiting on at the edge the rows will appear at, so the direction has to
 /// travel with the request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Page {
     Earlier,
     Newer,
@@ -3321,6 +3364,12 @@ pub struct Scroll {
     kept: Option<Kept>,
     /// The space standing for history before and after the loaded window.
     unloaded: Unloaded,
+    /// Where the rows start, on the far side, that a page for the space on
+    /// screen leaves out. Known only while such space is on screen.
+    next_drops: Option<f32>,
+    /// The primary button is held over the transcript, as while its
+    /// scrollbar's thumb is dragged.
+    held: bool,
     /// The settled main transcript layout, absent during provisional restoration.
     history_layout: Option<HistoryLayout>,
 }
@@ -3417,6 +3466,8 @@ impl Scroll {
             window,
             kept: None,
             unloaded: Unloaded::default(),
+            next_drops: None,
+            held: false,
             history_layout: None,
         }
     }
@@ -3434,6 +3485,12 @@ impl Scroll {
     }
     pub(super) fn with_unloaded(self, unloaded: Unloaded) -> Self {
         Self { unloaded, ..self }
+    }
+    pub(super) fn with_next_drops(self, next_drops: Option<f32>) -> Self {
+        Self { next_drops, ..self }
+    }
+    pub(super) fn with_held(self, held: bool) -> Self {
+        Self { held, ..self }
     }
     /// The same geometry scrolled to `from_top`.
     pub(super) fn at(self, from_top: f32) -> Self {
@@ -3552,6 +3609,56 @@ impl Scroll {
         } else {
             None
         }
+    }
+
+    /// Whether the reader is at the conversation's newest messages. Space
+    /// before the window is only on screen there when what is loaded is too
+    /// short for the screen, and nothing is on its way to fill it.
+    pub(super) fn at_newest(self) -> bool {
+        self.unloaded.after <= 0.0 && self.at_bottom()
+    }
+
+    /// Whether any of the space that `page` would fill is on screen.
+    pub(super) fn shows_space(self, page: Page) -> bool {
+        match page {
+            Page::Earlier => self.unloaded.before > 0.0 && self.into_loaded() < 0.0,
+            Page::Newer | Page::Latest => {
+                self.unloaded.after > 0.0 && self.short_of_loaded_end() < 0.0
+            }
+        }
+    }
+
+    /// The page for the space on screen, the earlier one first.
+    pub(super) fn space_shown(self) -> Option<Page> {
+        [Page::Earlier, Page::Newer]
+            .into_iter()
+            .find(|page| self.shows_space(*page))
+    }
+
+    /// Whether any loaded row can be on screen.
+    pub(super) fn shows_loaded(self) -> bool {
+        self.from_top + self.window > self.unloaded.before
+            && self.from_top < self.content - self.unloaded.after
+    }
+
+    /// The page to load because the space standing for it is on screen,
+    /// however the reader came to it.
+    ///
+    /// There is none where loading it would only take away other rows they
+    /// see: at the conversation's newest messages, and where the loaded rows
+    /// are too few to cover the screen. Nor is there while they hold the
+    /// thumb, whose place in the conversation a page would change.
+    pub(super) fn unfilled(self) -> Option<Page> {
+        if self.held {
+            return None;
+        }
+        let page = self.space_shown()?;
+        let covers = !self.shows_loaded() || self.loaded() >= self.window;
+        let keeps = self.next_drops.is_none_or(|drops| match page {
+            Page::Earlier => self.from_top + self.window <= drops,
+            Page::Newer | Page::Latest => self.from_top >= drops,
+        });
+        (covers && keeps && !(page == Page::Earlier && self.at_newest())).then_some(page)
     }
 
     pub(super) fn unfetched_target(self, history: chat::HistoryExtent) -> Option<Sought> {
@@ -4136,11 +4243,14 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
-            fitted: self.quick_chat.card(card).is_some(),
-            works_in: self
-                .card_chrome
-                .get(&card)
-                .and_then(|chrome| chrome.works_in.clone()),
+            fitted: self.is_boxed_draft(card),
+            works_in: if self.page_boxes.card(card).is_some() {
+                self.page_box_works_in(card)
+            } else {
+                self.card_chrome
+                    .get(&card)
+                    .and_then(|chrome| chrome.works_in.clone())
+            },
             branch: self
                 .settings
                 .composer_status_bar
@@ -4218,6 +4328,8 @@ impl Cagents {
         if self.quick_chat.card(card).is_some() {
             return self.quick_chat_width();
         }
+        // A page's box is as wide as the page.
+        let card = self.hosting_pane(card);
         self.workspace
             .presentation_geometry()
             .card(card)
@@ -4226,7 +4338,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let in_box = self.quick_chat.card(card).is_some();
+        let in_box = self.is_boxed_draft(card);
         // The conversation starts clear of the inspector toggle, and scrolls
         // beneath it and the split-view controls, so its messages keep to the
         // composer's edge. The bars over it (Find bar, Image viewer toolbar)
@@ -4325,7 +4437,9 @@ impl Cagents {
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
                     self.chat_width(card),
-                    if in_box {
+                    if self.page_boxes.card(card).is_some() {
+                        self.page_box_height()
+                    } else if in_box {
                         self.quick_chat_height()
                     } else {
                         self.body_height()
@@ -4354,6 +4468,7 @@ impl Cagents {
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ),
+                    self.message_about(card),
                 );
                 match self
                     .account_recovery_controls(card)
@@ -4440,13 +4555,8 @@ fn reasoning_elapsed(
 /// The providers a draft offers, in the order its picker lists them after
 /// its own.
 /// A provider without native chat is never offered.
-pub(super) const MODEL_FAMILIES: [Provider; 5] = [
-    Provider::Codex,
-    Provider::Claude,
-    Provider::Antigravity,
-    Provider::Muse,
-    Provider::Omp,
-];
+pub(super) const MODEL_FAMILIES: [Provider; Provider::MODEL_FAMILY_ORDER.len()] =
+    Provider::MODEL_FAMILY_ORDER;
 
 /// One provider's models, as a draft's picker offers them.
 struct Offer<'a> {
@@ -4459,13 +4569,7 @@ struct Offer<'a> {
 
 /// What a provider is called where its models are listed.
 pub(super) fn family_label(provider: Provider) -> &'static str {
-    match provider {
-        Provider::Codex => "Codex",
-        Provider::Claude => "Claude",
-        Provider::Omp => "Other models",
-        Provider::Antigravity => "Antigravity",
-        Provider::Muse => "Muse",
-    }
+    provider.family_label()
 }
 
 /// Where a conversation runs, as its footer names it.
@@ -5221,6 +5325,37 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
     }
 }
 
+/// Visual urgency of the conversation's context ring. Healthy context stays
+/// in the neutral accent shared by every gauge; warning and critical tones
+/// match [`design::BUDGET_WARNING`] and [`design::BUDGET_CRITICAL`] so the
+/// context ring speaks the same visual language as the account ring beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTone {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl ContextTone {
+    fn of_used(used: f32) -> Self {
+        if used > design::BUDGET_CRITICAL {
+            Self::Critical
+        } else if used > design::BUDGET_WARNING {
+            Self::Warning
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn ring_tone(self) -> Option<design::Tone> {
+        match self {
+            Self::Normal => None,
+            Self::Warning => Some(design::Tone::Themed(design::warning_color)),
+            Self::Critical => Some(design::Tone::Themed(design::destructive_color)),
+        }
+    }
+}
+
 /// What a conversation's context ring says, measured against the point where
 /// the provider compacts it on its own: 262k tokens of a 1M window that
 /// compacts at 300k is 87% of the way there, not 26%. Where it does not
@@ -5233,6 +5368,9 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
 struct ContextMeter {
     /// The ring's fill.
     fraction: f32,
+    /// The ring's semantic urgency, based on how full the context budget is
+    /// regardless of whether the label shows used or left.
+    tone: ContextTone,
     /// The caption beside the ring: `13% left` or `87% used`.
     figure: String,
     /// The tooltip: the figure in words, the counts behind it, and the
@@ -5265,6 +5403,7 @@ impl ContextMeter {
             AccountUsageDisplay::Left => (100 - used_percent, 1.0 - used as f32, "left"),
             AccountUsageDisplay::Used => (used_percent, used as f32, "used"),
         };
+        let tone = ContextTone::of_used(used as f32);
         let figure = format!("{percent}% {suffix}");
         let counts = format!(
             "{} of {} tokens",
@@ -5290,6 +5429,7 @@ impl ContextMeter {
         };
         Some(Self {
             fraction,
+            tone,
             figure,
             detail: format!(
                 "{headline} · {} in · {} out",
@@ -5422,6 +5562,15 @@ pub(super) fn card_answer_id(target: Target, card: u64, choice: &str) -> widget:
     card_control_id(target.card, &format!("chat-card-answer-{card}-{choice}"))
 }
 
+/// The chevron on the card `card` that shows the other answers that go with
+/// `answered`.
+pub(super) fn others_id(target: Target, card: u64, answered: Answered) -> widget::Id {
+    card_control_id(
+        target.card,
+        &format!("chat-card-others-{card}-{answered:?}"),
+    )
+}
+
 /// The offered answer `choice` of a question's `field`.
 fn question_choice_id(
     target: Target,
@@ -5476,6 +5625,8 @@ pub(super) fn note_opener_id(target: Target, card: u64) -> widget::Id {
 #[cfg(test)]
 mod frame_cost;
 #[cfg(test)]
+mod history_space_tests;
+#[cfg(test)]
 mod issue1506_tests;
 #[cfg(test)]
 mod keyboard_tests;
@@ -5502,6 +5653,9 @@ mod live_preview_tests;
 
 #[cfg(test)]
 mod worked_fold_tests;
+
+#[cfg(test)]
+mod message_actions_tests;
 
 #[cfg(test)]
 mod user_bubble_tests;

@@ -212,6 +212,30 @@ impl Cagents {
         }
     }
 
+    /// The project an editor on `worktree` opened from `opener` is filed
+    /// under: the worktree's, or, for a folder outside Projects, the one it
+    /// was opened from.
+    pub(super) fn editor_project(
+        &self,
+        worktree: &ActiveWorktreeKey,
+        opener: Option<CardId>,
+    ) -> ProjectId {
+        if !worktree.is_outside_projects() {
+            return worktree.project_id;
+        }
+        self.repository_target_channel(opener)
+            .and_then(|id| {
+                let mut channels = self.durable.channels.iter();
+                channels.find(|channel| channel.id == id)
+            })
+            .map(|channel| channel.project_id)
+            .or_else(|| {
+                let strip = self.active_workspace.as_deref()?;
+                self.worktree_paths.project_of(strip)
+            })
+            .unwrap_or_default()
+    }
+
     /// The open repository panes of `channel` (or unchanneled panes when
     /// `None`), in pane order.
     pub(super) fn repository_panes_in(
@@ -553,7 +577,7 @@ impl Cagents {
                 // the parked navigation is answered by that list rather than by
                 // a second one requested here.
                 let (card, task) = self.add_repository_card(
-                    key.project_id,
+                    self.editor_project(key, opener),
                     key.canonical_path.clone(),
                     key.canonical_path.clone(),
                     opener,

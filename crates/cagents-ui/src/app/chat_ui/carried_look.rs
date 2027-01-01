@@ -18,7 +18,7 @@ use find_navigation::canonical;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub(in crate::app) use rows::{Rows, Told};
+pub(in crate::app) use rows::{Carried, Rows, Told};
 
 /// Which conversation a look belongs to.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -133,8 +133,8 @@ pub(in crate::app) struct Owed {
     places: Places,
     look: Look,
     rows: Option<Rows>,
-    /// What `rows` had, and whether they went on to the conversation's end.
-    page: Option<(Arc<Snapshot>, bool)>,
+    /// What `rows` had.
+    page: Option<Carried>,
     /// How often the reader had moved when the conversation was last given
     /// some of it.
     begun: Option<u64>,
@@ -154,6 +154,14 @@ impl Owed {
             page: None,
             begun: None,
         })
+    }
+
+    /// Leaves out what only the agent that ran until now can go by: the window
+    /// it holds, and how it counts its turns.
+    fn for_successor(mut self) -> Self {
+        self.places.conversation.host = None;
+        self.look.conversation.host = None;
+        self
     }
 
     /// Leaves the reader, who has gone on by themselves, where they are now.
@@ -203,7 +211,7 @@ impl Runtime {
     pub(in crate::app) fn conversation(&self) -> Conversation {
         Conversation {
             session: Some(self.session.id),
-            thread: self.snapshot.session_id.clone(),
+            thread: self.thread().cloned(),
             host: self.session.proof.as_ref().map(|proof| {
                 [
                     proof.host_session_id.as_str(),
@@ -213,6 +221,12 @@ impl Runtime {
                 .join("/")
             }),
         }
+    }
+
+    /// The provider's name for the conversation, which a page can be shown
+    /// before the connection says.
+    fn thread(&self) -> Option<&String> {
+        (self.snapshot.session_id.as_ref()).or(self.session.launch.session_id.as_ref())
     }
 
     /// Whether the reader has messages before them, or will in the next frame.
@@ -226,7 +240,7 @@ impl Runtime {
         let mut stamp = crate::fingerprint::hasher();
         self.target.generation.hash(&mut stamp);
         self.session.id.hash(&mut stamp);
-        self.snapshot.session_id.hash(&mut stamp);
+        self.thread().hash(&mut stamp);
         if let Some(proof) = &self.session.proof {
             proof.host_incarnation.as_str().hash(&mut stamp);
         }
@@ -352,6 +366,19 @@ impl Runtime {
         });
     }
 
+    /// What the chat that goes on with this conversation has to take up, where
+    /// this presentation of it isn't kept.
+    pub(in crate::app) fn left_to_successor(&self) -> Option<Owed> {
+        let spots = self.scroll_memory.spots();
+        let places = (!spots.is_empty()).then(|| Places {
+            conversation: self.conversation(),
+            spots,
+        });
+        let mut rows = None;
+        self.tell_rows(&mut Told::default(), |told| rows = told.cloned());
+        Owed::new(places, self.look(), rows).map(Owed::for_successor)
+    }
+
     /// Whether `agent` has a transcript to show.
     fn lists_agent(&self, agent: &str) -> bool {
         (self.snapshot.subagents.iter())
@@ -448,7 +475,7 @@ impl Runtime {
             return OwnPlace::Settled;
         };
         let behind = (owed.look.agent.as_deref()).is_some_and(|agent| self.lists_agent(agent));
-        let carried = owed.page.as_ref().map(|(page, _)| page.as_ref());
+        let carried = owed.page.as_ref().map(|carried| carried.page.as_ref());
         let Some(index) = self.item_at(&spots[own], carried) else {
             let has_it = carried.is_some_and(|page| {
                 let mut rows = spots[own].rows().map(canonical);
@@ -456,11 +483,11 @@ impl Runtime {
             });
             if has_it
                 && !spots[own].at_end()
-                && let Some((page, reached_end)) = owed.page.take()
+                && let Some(carried) = owed.page.take()
             {
                 let spot = spots.swap_remove(own);
                 self.scroll_memory.take_up(spot.clone(), !behind);
-                self.keep_carried_place(page, reached_end);
+                self.keep_carried_place(carried);
                 if self.kept_place.is_some() {
                     self.show_row_of(&spot);
                     return OwnPlace::Sought;
@@ -597,7 +624,7 @@ impl Cagents {
                 let keeps_rows = matches!(provider, Provider::Codex | Provider::Claude);
                 owed.page = (owed.rows.take())
                     .filter(|rows| keeps_rows && rows.conversation.continues_as(&now, provider))
-                    .map(|rows| (Arc::new(rows.page(&runtime.snapshot)), rows.reached_end()));
+                    .map(|rows| rows.carried(&runtime.snapshot));
                 if runtime.goes_somewhere() {
                     owed.let_them_stay();
                 }

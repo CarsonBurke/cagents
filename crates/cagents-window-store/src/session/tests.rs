@@ -48,6 +48,7 @@ struct FakeStore {
     shutdown_failure: bool,
     sync_results: Mutex<VecDeque<Result<(), StoreError>>>,
     exhausted_sync_failure: bool,
+    commit_flags: Mutex<VecDeque<(bool, bool)>>,
 }
 
 impl FakeStore {
@@ -62,6 +63,7 @@ impl FakeStore {
             shutdown_failure: false,
             sync_results: Mutex::new(VecDeque::new()),
             exhausted_sync_failure: false,
+            commit_flags: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -76,6 +78,7 @@ impl FakeStore {
             shutdown_failure: false,
             sync_results: Mutex::new(VecDeque::new()),
             exhausted_sync_failure: false,
+            commit_flags: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -121,6 +124,8 @@ impl SessionStore for FakeStore {
             generation: 1,
             card_generations: BTreeMap::from([(copy.source_card, 1), (copy.copy.id, 1)]),
             refused: Vec::new(),
+            wrote: true,
+            user_authored_changed: true,
         })
     }
 
@@ -171,7 +176,17 @@ impl SessionStore for FakeStore {
         _base: SnapshotBase<'_>,
     ) -> Result<crate::persistence::WorkspaceCommit, StoreError> {
         self.write()?;
-        Ok(crate::persistence::WorkspaceCommit::default())
+        let (wrote, user_authored_changed) = self
+            .commit_flags
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or((true, false));
+        Ok(crate::persistence::WorkspaceCommit {
+            wrote,
+            user_authored_changed,
+            ..Default::default()
+        })
     }
 
     fn save_project(&self, _project: &ProjectState) -> Result<u64, StoreError> {
@@ -274,6 +289,7 @@ fn workspace() -> WorkspaceState {
         kept_chat_drafts: HashMap::new(),
         unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
+        drafted_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
@@ -474,6 +490,7 @@ fn replica_capture_empty_worktree_offer_cannot_postpone_a_prepared_snapshot() {
         .offer_snapshot(SnapshotOffer {
             state,
             changes: Some(old),
+            durability: WriteDurability::Durable,
         })
         .unwrap();
     runtime.save_worktrees(std::iter::empty());
@@ -507,6 +524,7 @@ fn replica_capture_offers_acknowledge_only_an_accepted_queue() {
         .offer_snapshot(SnapshotOffer {
             state: state.clone(),
             changes: Some(changes),
+            durability: WriteDurability::Durable,
         })
         .unwrap();
     {
@@ -519,7 +537,8 @@ fn replica_capture_offers_acknowledge_only_an_accepted_queue() {
         runtime
             .offer_snapshot(SnapshotOffer {
                 state: state.clone(),
-                changes: Some(later)
+                changes: Some(later),
+                durability: WriteDurability::Durable,
             })
             .is_err()
     );
@@ -563,6 +582,7 @@ fn replica_capture_timed_replacement_keeps_authority_ahead_of_its_snapshot() {
             SnapshotOffer {
                 state: Arc::new(state),
                 changes: Some(changes),
+                durability: WriteDurability::Durable,
             },
         )
         .unwrap();
@@ -614,6 +634,7 @@ fn replica_capture_writer_loop_does_not_debounce_an_already_prepared_offer_again
             changes: Some(SnapshotChanges::at(
                 Instant::now() - Duration::from_secs(180),
             )),
+            durability: WriteDurability::Durable,
         })
         .unwrap();
     // This ample bound is far shorter than a fabricated second60s wait;
@@ -6042,4 +6063,513 @@ fn held_shutdown_wakes_pending_flush_without_touching_store() {
         lent.take_back().unwrap(),
         "lent store must remain untouched after held shutdown"
     );
+}
+
+#[test]
+fn reconstructible_and_noop_saves_skip_sync_log_while_durable_and_user_authored_sync() {
+    let store = FakeStore::always(FakeWrite::Succeed);
+    let syncs = Arc::clone(&store.syncs);
+    let attempts = Arc::clone(&store.attempts);
+    // Script:
+    // 1..=5: Reconstructible workspace saves (wrote=true, user_authored=false)
+    // 6: Durable workspace no-op save (wrote=false, user_authored=false)
+    // 7: Reconstructible workspace save that changed user-authored state (wrote=true, user_authored=true)
+    // 8: Coalesced Durable + Reconstructible workspace save (wrote=true, user_authored=false)
+    // 9: Trailing Reconstructible save flushed by checkpoint barrier
+    {
+        let mut flags = store.commit_flags.lock().unwrap();
+        for _ in 0..5 {
+            flags.push_back((true, false));
+        }
+        flags.push_back((false, false));
+        flags.push_back((true, true));
+        flags.push_back((true, false));
+        flags.push_back((true, false));
+    }
+
+    let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+    let (health_tx, _health_rx) = async_channel::unbounded();
+    let worker_queue = Arc::clone(&queue);
+    let worker = thread::spawn(move || {
+        run_persistence_worker(
+            store,
+            PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+            worker_queue,
+            Arc::new(Mutex::new(None)),
+            HealthPublisher::new(health_tx),
+            fast_persistence_config(3),
+        );
+    });
+
+    let wait_attempts = |expected: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while attempts.load(Ordering::Relaxed) < expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), expected);
+    };
+    let wait_syncs = |expected: usize| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while syncs.load(Ordering::Relaxed) < expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(syncs.load(Ordering::Relaxed), expected);
+    };
+
+    let state = Arc::new(workspace());
+    // 5 reconstructible saves (e.g. daemon/agent-driven view churn): 0 syncs.
+    for i in 1..=5 {
+        {
+            let (lock, changed) = &*queue;
+            let mut q = lock.lock().unwrap();
+            q.latest = Some(Arc::clone(&state));
+            q.latest_durability = WriteDurability::Reconstructible;
+            changed.notify_one();
+        }
+        wait_attempts(i);
+    }
+    // Project + worktree catalog scans: 0 syncs.
+    {
+        let project = ProjectState {
+            kind: Default::default(),
+            id: ProjectId::new(),
+            generation: 0,
+            name: "repo".into(),
+            repository: std::path::PathBuf::from("/tmp/repo"),
+            existence: Existence::Open,
+        };
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.projects.insert(project.id, project);
+        changed.notify_one();
+    }
+    wait_attempts(6);
+    // Durable snapshot whose commit wrote 0 rows (no-op): 0 syncs.
+    {
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = WriteDurability::Durable;
+        changed.notify_one();
+    }
+    wait_attempts(7);
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        syncs.load(Ordering::Relaxed),
+        0,
+        "reconstructible snapshots, project scans, and no-op commits must trigger 0 sync_log calls"
+    );
+
+    // Reconstructible snapshot whose commit changed user-authored state: MUST sync!
+    {
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = WriteDurability::Reconstructible;
+        changed.notify_one();
+    }
+    wait_attempts(8);
+    wait_syncs(1);
+
+    // Monotonic latching: Durable followed by Reconstructible while held must keep Durable and sync!
+    {
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.held = true;
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = WriteDurability::Durable;
+        // Coalesce a Reconstructible offer onto the already-queued Durable offer.
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = q.latest_durability.merge(WriteDurability::Reconstructible);
+        q.held = false;
+        changed.notify_one();
+    }
+    wait_attempts(9);
+    wait_syncs(2);
+
+    // Unsynced reconstructible write followed by explicit checkpoint barrier MUST sync.
+    {
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = WriteDurability::Reconstructible;
+        changed.notify_one();
+    }
+    wait_attempts(10);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(syncs.load(Ordering::Relaxed), 2);
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    {
+        let (lock, changed) = &*queue;
+        lock.lock()
+            .unwrap()
+            .checkpoints
+            .push(Checkpoint::Window(tx));
+        changed.notify_one();
+    }
+    rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(
+        syncs.load(Ordering::Relaxed),
+        3,
+        "explicit flush checkpoint must sync pending reconstructible WAL writes"
+    );
+
+    // Trailing reconstructible write followed directly by shutdown MUST sync.
+    {
+        let (lock, changed) = &*queue;
+        let mut q = lock.lock().unwrap();
+        q.latest = Some(Arc::clone(&state));
+        q.latest_durability = WriteDurability::Reconstructible;
+        changed.notify_one();
+    }
+    wait_attempts(11);
+    thread::sleep(Duration::from_millis(30));
+    assert_eq!(syncs.load(Ordering::Relaxed), 3);
+
+    let (lock, changed) = &*queue;
+    lock.lock().unwrap().shutdown = true;
+    changed.notify_one();
+    worker.join().unwrap();
+    assert_eq!(
+        syncs.load(Ordering::Relaxed),
+        4,
+        "clean shutdown must sync any remaining reconstructible WAL writes"
+    );
+}
+
+#[test]
+fn state_store_save_workspace_tracks_wrote_and_user_authored_changes() {
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let store = StateStore::open(&path, BootId::new("boot")).unwrap();
+    let mut state = workspace();
+    let card = state.cards[0].id;
+
+    // Initial write creates the workspace and its metadata rows.
+    let first = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: 0,
+                cards: &BTreeMap::new(),
+            },
+        )
+        .unwrap();
+    assert!(first.wrote);
+
+    // Identical re-save: wrote=false, user_authored_changed=false.
+    let noop = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: first.generation,
+                cards: &first.card_generations,
+            },
+        )
+        .unwrap();
+    assert!(!noop.wrote, "unchanged snapshot must report wrote=false");
+    assert!(!noop.user_authored_changed);
+
+    // Focus/title-only change: wrote=true, user_authored_changed=false.
+    state.cards[0].title = "Agent reported title".into();
+    let title_only = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: noop.generation,
+                cards: &noop.card_generations,
+            },
+        )
+        .unwrap();
+    assert!(title_only.wrote);
+    assert!(
+        !title_only.user_authored_changed,
+        "title-only update must not count as user-authored text"
+    );
+
+    // Adding a user chat draft: wrote=true, user_authored_changed=true.
+    state
+        .chat_drafts
+        .insert(card, "Important unsent prompt".into());
+    let draft_commit = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: title_only.generation,
+                cards: &title_only.card_generations,
+            },
+        )
+        .unwrap();
+    assert!(draft_commit.wrote);
+    assert!(
+        draft_commit.user_authored_changed,
+        "chat_drafts change must set user_authored_changed=true"
+    );
+
+    // Re-saving without changing the draft: wrote=false, user_authored_changed=false.
+    let unchanged_with_draft = store
+        .save_workspace(
+            &state,
+            SnapshotBase {
+                workspace: draft_commit.generation,
+                cards: &draft_commit.card_generations,
+            },
+        )
+        .unwrap();
+    assert!(!unchanged_with_draft.wrote);
+    assert!(!unchanged_with_draft.user_authored_changed);
+
+    // Repeating an identical save must dirty zero WAL pages.
+    let wal_path = directory.path().join("sessions.sqlite3-wal");
+    let wal_before = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    for _ in 0..5 {
+        let again = store
+            .save_workspace(
+                &state,
+                SnapshotBase {
+                    workspace: unchanged_with_draft.generation,
+                    cards: &unchanged_with_draft.card_generations,
+                },
+            )
+            .unwrap();
+        assert!(!again.wrote);
+        assert!(!again.user_authored_changed);
+    }
+    let wal_after = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+    assert_eq!(
+        wal_after, wal_before,
+        "no-op workspace saves must not grow the SQLite WAL"
+    );
+}
+
+#[test]
+fn real_session_runtime_skips_sync_log_for_reconstructible_agent_updates_and_syncs_drafts() {
+    use std::os::unix::fs::MetadataExt;
+
+    let directory = tempdir().unwrap();
+    let path = directory.path().join("sessions.sqlite3");
+    let boot = BootId::new("boot");
+    let (mut runtime, _) = SessionRuntime::open(&path, boot.clone()).unwrap();
+    let store = runtime.operation_store();
+    let mut state = workspace();
+    let card = state.cards[0].id;
+
+    // Seed workspace and flush so the initial rows exist.
+    runtime.snapshot(Arc::new(state.clone()));
+    runtime.flush(Duration::from_secs(5)).unwrap();
+
+    // Clear the recorded WAL sync marker so we can observe whether any
+    // subsequent save calls `sync_log()`.
+    store.clear_synced_wal_inode_for_test();
+
+    // 10 reconstructible agent-driven updates (unread badge + reported title):
+    // must commit to WAL without calling sync_log().
+    for step in 0..10_u32 {
+        state.cards[0].title = format!("Agent step {step}");
+        if step % 2 == 0 {
+            state.agent_updates.insert(card, None);
+        } else {
+            state.agent_updates.remove(&card);
+        }
+        runtime
+            .offer_snapshot(SnapshotOffer {
+                state: Arc::new(state.clone()),
+                changes: None,
+                durability: WriteDurability::Reconstructible,
+            })
+            .unwrap();
+    }
+    // Wait until the writer commits the final reconstructible title to SQLite.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let loaded = store
+            .load_workspace_restored(state.id, None)
+            .unwrap()
+            .expect("workspace exists");
+        if loaded.state.cards[0].title == "Agent step 9" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reconstructible update must reach SQLite WAL promptly"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        store.synced_wal_inode_for_test().is_none(),
+        "reconstructible agent/title/unread saves must commit to WAL without calling sync_log"
+    );
+
+    // Now even a Reconstructible offer that changes a user draft MUST trigger
+    // `sync_log()` via the store-level `user_authored_changed` safety net!
+    state
+        .chat_drafts
+        .insert(card, "Power-cut-safe draft text".into());
+    runtime
+        .offer_snapshot(SnapshotOffer {
+            state: Arc::new(state.clone()),
+            changes: None,
+            durability: WriteDurability::Reconstructible,
+        })
+        .unwrap();
+    let wal_path = directory.path().join("sessions.sqlite3-wal");
+    let sync_deadline = Instant::now() + Duration::from_secs(5);
+    while store.synced_wal_inode_for_test().is_none() && Instant::now() < sync_deadline {
+        thread::sleep(Duration::from_millis(20));
+    }
+    let metadata = std::fs::symlink_metadata(&wal_path).unwrap();
+    assert_eq!(
+        store.synced_wal_inode_for_test(),
+        Some((metadata.dev(), metadata.ino())),
+        "a user draft change must trigger sync_log even on a Reconstructible offer"
+    );
+
+    runtime.shutdown();
+    let reopened = StateStore::open(&path, boot).unwrap();
+    let restored = reopened
+        .load_workspace_restored(state.id, None)
+        .unwrap()
+        .unwrap()
+        .state;
+    assert_eq!(restored.cards[0].title, "Agent step 9");
+    assert_eq!(
+        restored.chat_drafts.get(&card).map(String::as_str),
+        Some("Power-cut-safe draft text")
+    );
+}
+
+#[test]
+fn durability_measurement_sessions_agent_churn_vs_legacy_all_durable() {
+    // Compare 20 agent/daemon-driven layout & title updates + 5 catalog scans +
+    // 5 no-op saves + 2 user draft saves:
+    // - BEFORE (all saves call sync_log unconditionally): 32 sync_log calls
+    // - AFTER (Reconstructible for agent/nav/catalog, Durable/user_authored for drafts): 2 sync_log calls
+    let run_workload = |agent_durability: WriteDurability,
+                        count_noop_as_wrote: bool,
+                        min_syncs: usize|
+     -> (usize, usize) {
+        let store = FakeStore::always(FakeWrite::Succeed);
+        let syncs = Arc::clone(&store.syncs);
+        let attempts = Arc::clone(&store.attempts);
+        {
+            let mut flags = store.commit_flags.lock().unwrap();
+            for _ in 0..20 {
+                flags.push_back((true, false));
+            }
+            for _ in 0..5 {
+                flags.push_back((count_noop_as_wrote, false));
+            }
+            for _ in 0..2 {
+                flags.push_back((true, true));
+            }
+        }
+        let queue = Arc::new((Mutex::new(QueueState::default()), Condvar::new()));
+        let (health_tx, _health_rx) = async_channel::unbounded();
+        let worker_queue = Arc::clone(&queue);
+        let worker = thread::spawn(move || {
+            run_persistence_worker(
+                store,
+                PendingWrites::restored(0, BTreeMap::new(), HashMap::new(), HashMap::new()),
+                worker_queue,
+                Arc::new(Mutex::new(None)),
+                HealthPublisher::new(health_tx),
+                fast_persistence_config(3),
+            );
+        });
+        let wait_attempts = |expected: usize| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while attempts.load(Ordering::Relaxed) < expected && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(attempts.load(Ordering::Relaxed), expected);
+        };
+        let state = Arc::new(workspace());
+        let mut expected = 0;
+        for _ in 0..20 {
+            {
+                let (lock, changed) = &*queue;
+                let mut q = lock.lock().unwrap();
+                q.latest = Some(Arc::clone(&state));
+                q.latest_durability = agent_durability;
+                changed.notify_one();
+            }
+            expected += 1;
+            wait_attempts(expected);
+        }
+        for i in 0..5_u32 {
+            let project = ProjectState {
+                kind: Default::default(),
+                id: ProjectId::new(),
+                generation: 0,
+                name: format!("repo-{i}"),
+                repository: std::path::PathBuf::from(format!("/tmp/repo-{i}")),
+                existence: Existence::Open,
+            };
+            {
+                let (lock, changed) = &*queue;
+                let mut q = lock.lock().unwrap();
+                q.projects.insert(project.id, project);
+                changed.notify_one();
+            }
+            expected += 1;
+            wait_attempts(expected);
+        }
+        for _ in 0..5 {
+            {
+                let (lock, changed) = &*queue;
+                let mut q = lock.lock().unwrap();
+                q.latest = Some(Arc::clone(&state));
+                q.latest_durability = WriteDurability::Durable;
+                changed.notify_one();
+            }
+            expected += 1;
+            wait_attempts(expected);
+        }
+        for _ in 0..2 {
+            {
+                let (lock, changed) = &*queue;
+                let mut q = lock.lock().unwrap();
+                q.latest = Some(Arc::clone(&state));
+                q.latest_durability = WriteDurability::Durable;
+                changed.notify_one();
+            }
+            expected += 1;
+            wait_attempts(expected);
+        }
+        // Wait for the final durable sync to complete before shutdown.
+        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        while syncs.load(Ordering::Relaxed) < min_syncs && Instant::now() < sync_deadline {
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(20));
+        let syncs_before_shutdown = syncs.load(Ordering::Relaxed);
+        let (lock, changed) = &*queue;
+        lock.lock().unwrap().shutdown = true;
+        changed.notify_one();
+        worker.join().unwrap();
+        (attempts.load(Ordering::Relaxed), syncs_before_shutdown)
+    };
+
+    let (before_writes, before_syncs) = run_workload(WriteDurability::Durable, true, 27);
+    let (after_writes, after_syncs) = run_workload(WriteDurability::Reconstructible, false, 2);
+
+    println!(
+        "MEASURE sessions.sqlite3 (20 agent/nav saves + 5 catalog scans + 5 no-ops + 2 draft saves): \
+         BEFORE writes={} syncs={} (plus 5 catalog syncs on origin/main = {}) | \
+         AFTER writes={} syncs={}",
+        before_writes,
+        before_syncs,
+        before_syncs + 5,
+        after_writes,
+        after_syncs,
+    );
+
+    assert_eq!(after_writes, 32);
+    assert_eq!(
+        after_syncs, 2,
+        "only the 2 user draft saves should trigger sync_log during steady-state agent activity"
+    );
+    assert!(before_syncs >= 27);
 }

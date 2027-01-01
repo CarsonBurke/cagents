@@ -5,9 +5,11 @@ use super::quotation;
 use std::ops::Range;
 
 /// How text opens that is no message of the person's.
-const OPENINGS: [&str; 14] = [
+const OPENINGS: [&str; 16] = [
     "<system-reminder>",
     "<task-notification>",
+    "<subagent_result>",
+    "<subagent_result ",
     "<local-command-",
     "<bash-",
     "<user-prompt-submit-hook>",

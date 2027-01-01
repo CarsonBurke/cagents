@@ -12,7 +12,7 @@ use cagents_ui_kit::{
 };
 use cosmic::{
     Element,
-    iced::{self, Alignment, Length, keyboard},
+    iced::{self, Length, keyboard},
     widget,
 };
 
@@ -90,6 +90,9 @@ pub enum FontPickerAction {
         field: SettingsField,
         step: interaction::ListStep,
     },
+    /// The pointer came over an option: the keys' row gives way to it, so
+    /// one row is highlighted, and Enter takes what is typed again.
+    Pointed(SettingsField),
     /// Commit the highlighted suggestion (if any) or the typed value on Enter.
     Submit { field: SettingsField, value: String },
     /// Pick a specific font family option by clicking it.
@@ -196,6 +199,7 @@ impl FontPicker {
             | FontPickerAction::Unfocused(field)
             | FontPickerAction::Open(field)
             | FontPickerAction::Step { field, .. }
+            | FontPickerAction::Pointed(field)
             | FontPickerAction::Submit { field, .. }
             | FontPickerAction::Pick { field, .. } => Some(*field),
             FontPickerAction::Close | FontPickerAction::Dismiss(_) => None,
@@ -314,6 +318,12 @@ impl FontPicker {
                     focus: None,
                     reveal: next.map(|index| (field, index)),
                 }
+            }
+            FontPickerAction::Pointed(field) => {
+                if let Some(open) = self.open.as_mut().filter(|open| open.field == field) {
+                    open.highlighted = None;
+                }
+                FontPickerEffect::default()
             }
             FontPickerAction::Submit { field, value } => {
                 let chosen = if let Some(open) =
@@ -557,16 +567,23 @@ pub(super) fn font_setting_with_families<'a>(
         MISSING_FONT_WARNING
     });
 
+    let inset_y = ((design::DENSE_ROW_HEIGHT - design::line_body()) / 2.0).max(2.0);
     let mut input = ui_controls::field::text(unset, family)
         .name(field.label())
         .id(field_input_id.clone())
+        .padding(iced::Padding {
+            top: inset_y,
+            right: design::COMPACT_CONTROL_SIZE + space::XS,
+            bottom: inset_y,
+            left: space::S,
+        })
         .combobox_expanded(list_id.clone(), active_id, shown)
         .on_input(move |value| Action::SettingsDraftChanged { field, value })
         .on_submit(move |value| Action::FontPicker(FontPickerAction::Submit { field, value }))
         .submit_on_fresh_enter()
         .on_focus(Action::FontPicker(FontPickerAction::Focused(field)))
         .on_unfocus(Action::FontPicker(FontPickerAction::Unfocused(field)))
-        .width(Length::Fill);
+        .width(Length::Fixed(TEXT_INPUT_WIDTH));
     if let Some(error) = error {
         input = input.error(error);
     }
@@ -611,7 +628,7 @@ pub(super) fn font_setting_with_families<'a>(
 
     let toggle = interaction::expanded(
         ui_controls::icon_button(Icon::ChevronDown, format!("Choose {}", field.label()))
-            .dense()
+            .compact()
             .tab_stop(false)
             .selected(shown)
             .id(toggle_id(field))
@@ -619,9 +636,15 @@ pub(super) fn font_setting_with_families<'a>(
         shown,
     );
 
-    let anchor: Element<'a, Action> = widget::row::with_children([field_control, toggle])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
+    let embedded_toggle = widget::container(toggle)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .align_x(iced::alignment::Horizontal::Right)
+        .align_y(iced::alignment::Vertical::Center)
+        .padding(iced::Padding::ZERO.right(2.0))
+        .class(design::transparent());
+
+    let anchor: Element<'a, Action> = iced::widget::stack([field_control, embedded_toggle.into()])
         .width(Length::Fixed(TEXT_INPUT_WIDTH))
         .into();
 
@@ -636,19 +659,21 @@ pub(super) fn font_setting_with_families<'a>(
         let rows = ui_controls::culled_column(keys, move |row| {
             let option = visible[row];
             let is_selected = selected == Some(option);
-            ui_controls::listbox::option_of(
-                ui_controls::option_row(options.label(option))
-                    .id(option_id(field, option))
-                    .selected(is_selected)
-                    .highlighted(highlighted == Some(row))
-                    .on_press(Action::FontPicker(FontPickerAction::Pick {
-                        field,
-                        value: options.value(option).to_owned(),
-                    })),
-                is_selected,
-                row,
-                count,
-            )
+            let mut offered = ui_controls::option_row(options.label(option))
+                .id(option_id(field, option))
+                .selected(is_selected)
+                .on_press(Action::FontPicker(FontPickerAction::Pick {
+                    field,
+                    value: options.value(option).to_owned(),
+                }));
+            if let Some(highlighted) = highlighted {
+                offered = offered.highlighted(highlighted == row);
+            }
+            let mut pointed = widget::mouse_area(offered);
+            if highlighted.is_some() {
+                pointed = pointed.on_enter(Action::FontPicker(FontPickerAction::Pointed(field)));
+            }
+            ui_controls::listbox::option_of(pointed, is_selected, row, count)
         })
         .spacing(design::POPOVER_ROW_GAP)
         .estimate(design::DENSE_ROW_HEIGHT)

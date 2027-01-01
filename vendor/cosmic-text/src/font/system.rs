@@ -225,12 +225,21 @@ impl FontSystem {
 
     /// Create a new [`FontSystem`] with a pre-specified set of fonts.
     pub fn new_with_fonts(fonts: impl IntoIterator<Item = fontdb::Source>) -> Self {
+        Self::new_with_installed_fonts(Self::load_installed_fonts, fonts)
+    }
+
+    /// Create a new [`FontSystem`] with a pre-specified set of fonts and the installed ones,
+    /// which `installed` puts into the database.
+    pub fn new_with_installed_fonts(
+        installed: impl FnOnce(&mut fontdb::Database),
+        fonts: impl IntoIterator<Item = fontdb::Source>,
+    ) -> Self {
         let locale = Self::get_locale();
         log::debug!("Locale: {locale}");
 
         let mut db = fontdb::Database::new();
 
-        Self::load_fonts(&mut db, fonts.into_iter());
+        Self::load_fonts(&mut db, installed, fonts.into_iter());
 
         //TODO: configurable default fonts
         db.set_monospace_family("Noto Sans Mono");
@@ -574,11 +583,23 @@ impl FontSystem {
     }
 
     #[cfg(feature = "std")]
-    fn load_fonts(db: &mut fontdb::Database, fonts: impl Iterator<Item = fontdb::Source>) {
+    fn load_installed_fonts(db: &mut fontdb::Database) {
+        db.load_system_fonts();
+    }
+
+    #[cfg(not(feature = "std"))]
+    fn load_installed_fonts(_db: &mut fontdb::Database) {}
+
+    #[cfg(feature = "std")]
+    fn load_fonts(
+        db: &mut fontdb::Database,
+        installed: impl FnOnce(&mut fontdb::Database),
+        fonts: impl Iterator<Item = fontdb::Source>,
+    ) {
         #[cfg(not(target_arch = "wasm32"))]
         let now = std::time::Instant::now();
 
-        db.load_system_fonts();
+        installed(db);
 
         for source in fonts {
             db.load_font_source(source);
@@ -593,7 +614,13 @@ impl FontSystem {
     }
 
     #[cfg(not(feature = "std"))]
-    fn load_fonts(db: &mut fontdb::Database, fonts: impl Iterator<Item = fontdb::Source>) {
+    fn load_fonts(
+        db: &mut fontdb::Database,
+        installed: impl FnOnce(&mut fontdb::Database),
+        fonts: impl Iterator<Item = fontdb::Source>,
+    ) {
+        installed(db);
+
         for source in fonts {
             db.load_font_source(source);
         }

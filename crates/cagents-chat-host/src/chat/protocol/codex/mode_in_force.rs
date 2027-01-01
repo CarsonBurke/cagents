@@ -466,6 +466,11 @@ impl Codex {
             let at = at.unwrap_or(step.events.len());
             step.events.insert(at, Event::NextPermissionMode(next));
         }
+        let access = self.granted_access();
+        if self.access_told != access {
+            self.access_told.clone_from(&access);
+            step.events.push(Event::GrantedAccess(access));
+        }
         self.tell_launch_counts(step);
         self.tell_left_to_do(step);
     }
@@ -478,10 +483,13 @@ impl Codex {
         }
         let shown = self.mode_shown().map(str::to_owned);
         self.ahead = None;
-        self.given.clear();
+        self.clear_given_at_exit(&mut step);
         if shown != self.permission_mode {
             step.events
                 .push(Event::PermissionMode(self.permission_mode.clone()));
+        }
+        if self.access_told.take().is_some() {
+            step.events.push(Event::GrantedAccess(None));
         }
         if self.next_mode_told.take().is_some() {
             step.events.push(Event::NextPermissionMode(None));

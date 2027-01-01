@@ -33,6 +33,8 @@ pub mod claude;
 pub mod claude_settings;
 pub mod codex;
 pub mod codex_settings;
+#[cfg(any(feature = "ui", test))]
+pub mod folder;
 pub mod forecasts;
 pub mod history;
 pub mod home;
@@ -42,6 +44,7 @@ pub mod install;
 pub mod login;
 pub mod login_activity;
 pub mod login_history;
+pub mod name_order;
 pub mod observations;
 pub mod omp;
 pub mod preferences;
@@ -246,19 +249,29 @@ fn muse_config(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> 
         .map(|config| config.join("muse"))
 }
 
+/// Where OpenCode keeps its data and sign-in state: `$XDG_DATA_HOME/opencode`,
+/// by the base directory spec, which ignores a relative value.
+fn opencode_data(environment: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    environment("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|data| data.is_absolute())
+        .or_else(|| {
+            environment("HOME")
+                .filter(|home| !home.is_empty())
+                .map(|home| Path::new(&home).join(".local/share"))
+        })
+        .map(|data| data.join("opencode"))
+}
+
 /// The environment variable a provider's CLI reads its home from.
 pub fn home_variable(provider: Provider) -> Option<&'static str> {
-    match provider {
-        Provider::Claude => Some("CLAUDE_CONFIG_DIR"),
-        Provider::Codex => Some("CODEX_HOME"),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
-    }
+    provider.home_variable()
 }
 
 /// Whether a provider reports its accounts' usage limits. One that does not
 /// has limits all the same; cagents just cannot show them.
 pub fn reports_usage_limits(provider: Provider) -> bool {
-    provider != Provider::Muse
+    !matches!(provider, Provider::Muse | Provider::OpenCode)
 }
 
 /// Whether every signed-in account of a provider that reports its limits
@@ -470,7 +483,7 @@ pub fn credential_overrides(provider: Provider) -> &'static [&'static str] {
             "GOOGLE_CLOUD_PROJECT",
             "GOOGLE_CLOUD_LOCATION",
         ],
-        Provider::Omp | Provider::Muse => &[],
+        Provider::Omp | Provider::Muse | Provider::OpenCode => &[],
     }
 }
 
@@ -494,7 +507,11 @@ pub fn credential_storage(provider: Provider) -> &'static [(&'static str, &'stat
             crate::agent::antigravity::FILE_TOKEN_STORAGE,
             crate::agent::antigravity::FILE_TOKEN_STORAGE_ON,
         )],
-        Provider::Claude | Provider::Codex | Provider::Omp | Provider::Muse => &[],
+        Provider::Claude
+        | Provider::Codex
+        | Provider::Omp
+        | Provider::Muse
+        | Provider::OpenCode => &[],
     }
 }
 
@@ -535,9 +552,7 @@ pub fn same_execution_settings(
 ) -> bool {
     let settings = |environment: &std::collections::BTreeMap<String, String>| {
         let mut environment = environment.clone();
-        environment.retain(|name, _| {
-            !crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name.as_str())
-        });
+        environment.retain(|name, _| !crate::instance::is_session_runtime_variable(name));
         for (name, value) in all_credential_storage() {
             environment.insert(name.to_owned(), value.to_owned());
         }
@@ -807,12 +822,13 @@ impl Account {
     /// not it added any account of its own. Omp brokers its own accounts,
     /// which are found in its usage record rather than listed here.
     /// Muse has only its system sign-in.
-    pub fn system_accounts() -> [Self; 4] {
+    pub fn system_accounts() -> [Self; 5] {
         [
             Self::system(Provider::Claude),
             Self::system(Provider::Codex),
             Self::system(Provider::Antigravity),
             Self::system(Provider::Muse),
+            Self::system(Provider::OpenCode),
         ]
     }
 
@@ -822,13 +838,7 @@ impl Account {
     pub const PROVIDERS: [Provider; 3] = [Provider::Claude, Provider::Codex, Provider::Antigravity];
 
     /// The providers whose usage is reported, in the order they are listed.
-    pub const REPORTED: [Provider; 5] = [
-        Provider::Claude,
-        Provider::Codex,
-        Provider::Antigravity,
-        Provider::Muse,
-        Provider::Omp,
-    ];
+    pub const REPORTED: [Provider; Provider::DISPLAY_ORDER.len()] = Provider::DISPLAY_ORDER;
 
     pub fn id(&self) -> AccountId {
         let provider = self.provider.executable();
@@ -931,6 +941,9 @@ impl Account {
                 if self.provider == Provider::Muse {
                     return muse_config(environment);
                 }
+                if self.provider == Provider::OpenCode {
+                    return opencode_data(environment);
+                }
                 if let Some(variable) = home_variable(self.provider)
                     && let Some(explicit) = environment(variable).filter(|value| !value.is_empty())
                     && !inherited_selections(environment).contains(&variable)
@@ -943,7 +956,7 @@ impl Account {
                     Provider::Codex => ".codex",
                     // Its sign-in, beside every Gemini CLI's.
                     Provider::Antigravity => ".gemini",
-                    Provider::Omp | Provider::Muse => return None,
+                    Provider::Omp | Provider::Muse | Provider::OpenCode => return None,
                 };
                 Some(Path::new(&home).join(directory))
             }

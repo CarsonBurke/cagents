@@ -7,6 +7,7 @@ use super::*;
 
 /// The permission mode picked for a draft, as far as its launch can't say:
 /// that someone picked it, and what plan mode replaced.
+#[derive(Clone)]
 pub(super) struct PickedMode {
     chosen: bool,
     before_plan: Option<String>,
@@ -104,7 +105,7 @@ impl Cagents {
             runtime.error = None;
             runtime.identity_refusal = None;
         }
-        self.carried.move_unread_attachments(source, card);
+        self.move_draft_recovery(source, card);
         let closed = self.let_moved_chat_go(source);
         self.persist();
         Task::batch([closed, opened])

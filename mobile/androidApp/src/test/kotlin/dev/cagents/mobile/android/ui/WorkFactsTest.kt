@@ -50,7 +50,8 @@ class WorkFactsTest {
         assertEquals(HeldUp.Tone.NeedsYou, tone(item.copy(unpushed = true)), "merging would leave them out")
         assertEquals(HeldUp.Tone.Problem, tone(item.copy(pullRequest = open.copy(conflicts = true))))
         assertEquals(HeldUp.Tone.Quiet, tone(item.copy(uncommitted = 1)))
-        assertEquals(HeldUp.Tone.Quiet, tone(item, RowState.Limited), "it goes on by itself")
+        assertEquals(HeldUp.Tone.Quiet, tone(item, RowState.UsageWait), "it goes on by itself")
+        assertEquals(HeldUp.Tone.NeedsYou, tone(item, RowState.Limited), "it won't go on by itself")
         val cancelled = open.copy(checks = CheckCounts(passed = 3, cancelled = 1))
         assertEquals(HeldUp.Tone.NeedsYou, tone(item.copy(pullRequest = cancelled)))
         val draft = item.copy(pullRequest = cancelled.copy(draft = true))
@@ -77,15 +78,18 @@ class WorkFactsTest {
         assertNull(held(failing, RowState.Working))
         assertNull(held(failing.copy(nextStep = NextStep(NextStepGroup.UnderWay, "An agent works on it"))))
         assertEquals("Its agent is out of usage.", held(failing, RowState.Limited))
+        assertEquals("Its agent is waiting for usage.", held(failing, RowState.UsageWait))
     }
 
     @Test
     fun anAgentOutOfUsageDoesNotHideWhatTheComputerSays() {
         val tried = WorkItem("i", pullRequest = open.copy(conflicts = true), nextStep = NextStep(NextStepGroup.NeedsYou, "Still conflicts with `main` after two tries"))
         assertEquals("Still conflicts with main after two tries.", held(tried, RowState.Limited), "it asks for the person")
+        assertEquals("Still conflicts with main after two tries.", held(tried, RowState.UsageWait), "it asks for the person")
         val ready = WorkItem("i", pullRequest = open, nextStep = NextStep(NextStepGroup.ReadyToMerge))
-        assertTrue(readyToMerge(ready, heldUp(ready, RowState.Limited)), "it can be merged without that agent")
-        assertEquals("Its agent is out of usage.", held(ready, RowState.Limited), "what it was last asked for may be missing")
+        assertTrue(readyToMerge(ready, heldUp(ready, RowState.UsageWait)), "it can be merged without that agent")
+        assertEquals("Its agent is waiting for usage.", held(ready, RowState.UsageWait), "what it was last asked for may be missing")
+        assertEquals("Its agent is out of usage.", held(ready, RowState.Limited))
     }
 
     @Test

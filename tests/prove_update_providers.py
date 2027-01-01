@@ -244,6 +244,10 @@ class Installing(PrivateRoot):
         for program in self.names() - {"lib"}:
             self.assertTrue(os.access(self.root / "bin" / program, os.X_OK), program)
 
+    def test_codex_keeps_its_turn_when_the_service_disconnects(self):
+        providers.install(self.root, ROOT / "tests", SCRIPTS, ["codex"])
+        self.assertIs(json.loads((self.root / "codex-fixture.json").read_text())["retained"], True)
+
     def test_refuses_a_root_that_is_not_marked_itself(self):
         inside = self.root / "work"
         with self.assertRaisesRegex(ValueError, "not a marked fixture root"):

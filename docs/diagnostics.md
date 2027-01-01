@@ -15,6 +15,23 @@ prompts, terminal output or account names. You can paste the report into an
 folder in your home, so take your user name out of it first. Add `--json` for
 the full records.
 
+## When an update cannot carry a session over
+
+If a version on trial cannot reconnect a chat or terminal in time, the report
+names the version, the local session ID, the provider when known, and the step
+that failed. It distinguishes a refusal from a step still in progress at the
+deadline. A helper that never answered may have no known provider. Look for
+the three latest entries in the text report or `data.update_adoption_records`
+in the JSON report. These describe past attempts, even when a later attempt
+succeeded.
+
+The daemon keeps only fixed error categories. Provider messages, account
+identifiers and conversation contents stay out of the record. It makes a
+bounded attempt to save up to 128 missing sessions per trial, giving
+priority to the sessions it knows more about. They have their own `update-adoption` directory under diagnostics,
+so older versions can still read their own logs. Use a version that supports
+these records to inspect them after a rollback.
+
 ## How diagnostics are recorded
 
 `cagents diagnostics` reads local, retained evidence without starting the daemon,

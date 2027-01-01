@@ -1,5 +1,5 @@
 //! The sessions on linked devices, as `ls --all` and `ls --attention` list
-//! them beside this computer's, and as other listings count them.
+//! them beside this computer's, and as a plain `ls` counts them.
 
 use super::super::{budget, format};
 use super::*;
@@ -239,7 +239,7 @@ impl Counted {
         let count = (total > 0).then(|| {
             let on = self.on.iter().map(|(name, count)| (name.clone(), *count));
             format!(
-                "+{total} more {what} on linked devices: {}",
+                "+{total} more {what} on linked computers: {}",
                 budget::tally(on.collect(), "devices")
             )
         });
@@ -267,7 +267,7 @@ impl Counted {
         .flatten()
         .collect();
         let uncounted = (!uncounted.is_empty())
-            .then(|| format!("not counted, linked devices {}", uncounted.join("; ")));
+            .then(|| format!("not counted, linked computers {}", uncounted.join("; ")));
         // Only a filtered count leaves these apart.
         let unread = devices
             .iter()

@@ -24,8 +24,9 @@ Run Claude Code, Codex and the rest side by side on every account
 you have, with your terminals and PRs.
 
 cagents is a free, open-source desktop app for coding agents on Linux and macOS.
-Each account keeps its own usage limit. Claude Code, Codex, Antigravity, Muse
-and Oh My Pi share one native app, across repositories and Git worktrees.
+Each account keeps its own usage limit. Claude Code, Codex, Antigravity, Muse,
+Oh My Pi and OpenCode share one native app, across repositories and Git
+worktrees.
 
 A background service keeps your chats and terminals running. Close or restart
 the window, and your agents keep working.
@@ -91,7 +92,7 @@ uninstalling.
 
 1. Open **cagents** from your application menu, or **Cagents** from Applications on
    a Mac.
-2. Choose **Open folder…** and pick your project, or **Clone a repository…** if you
+2. Choose **Open folder** and pick your project, or **Clone a repository** if you
    have its address and no copy yet. The same page shows which of your agents are
    ready, and how to sign in to or install the others.
 3. The folder opens on a new chat. Say what you want done.

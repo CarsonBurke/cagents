@@ -77,7 +77,7 @@ impl Peer {
         Self(Some(thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut readiness = 0;
-            let (mut peer, auth) = loop {
+            let (mut peer, first) = loop {
                 let mut peer = loop {
                     match crate::descriptor::accept(&listener) {
                         Ok((peer, _)) => break peer,
@@ -107,23 +107,29 @@ impl Peer {
                         },
                     },
                 );
-                if let Some(auth) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
-                    break (peer, auth);
+                if let Some(first) = read_frame::<ClientEnvelope>(&mut peer).unwrap() {
+                    break (peer, first);
                 }
                 // A connection that only handshakes is a separate readiness
                 // probe. Diagnose it only after real authentication/business.
                 readiness += 1;
                 assert!(readiness <= 1, "no repeated readiness or fallback");
             };
-            assert_eq!(auth.proof.as_ref(), Some(&proof()));
-            assert!(
-                matches!(&auth.request, ClientRequest::Authenticate { authority: actual } if actual == &authority),
-                "public request retains the exact original User or scoped authority"
-            );
-            // Synthetic acceptance only permits reaching the real operation;
-            // the fixture issues no Host capability or real mutation permission.
-            accepted(&mut peer, &auth);
-            let business: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
+            let business = if authority.token().is_some() {
+                assert_eq!(first.proof.as_ref(), Some(&proof()));
+                assert!(
+                    matches!(&first.request, ClientRequest::Authenticate { authority: actual } if actual == &authority),
+                    "scoped public request retains the exact original authority"
+                );
+                // Synthetic acceptance only permits reaching the real operation;
+                // the fixture issues no Host capability or real mutation permission.
+                accepted(&mut peer, &first);
+                read_frame(&mut peer).unwrap().unwrap()
+            } else {
+                // Ordinary User connections skip Authenticate and send the
+                // operation immediately after Connect.
+                first
+            };
             assert_eq!(business.proof.as_ref(), Some(&proof()));
             assert_eq!(
                 business.request,

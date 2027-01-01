@@ -28,6 +28,28 @@ use std::rc::Rc;
 pub struct Measure {
     pub line: u32,
     pub word: u32,
+    /// Space a drawn object must keep even where a long word would wrap.
+    pub minimum: u32,
+}
+
+/// How a run contributes to a cell. An inline box replaces its source text
+/// and can shrink to its minimum, both widths in hundredths of an em.
+#[derive(Clone, Copy, Debug)]
+pub enum Run {
+    Text(Face),
+    Inline { advance: u32, minimum: u32 },
+}
+
+impl Run {
+    /// A formula `advance` em wide. A table can scroll as display math does,
+    /// so even one in its line shrinks no further than that.
+    pub fn formula(advance: f32) -> Self {
+        let advance = advance * 100.0;
+        Self::Inline {
+            advance: advance.ceil() as u32,
+            minimum: (advance * crate::math::DISPLAY_MIN_SCALE).ceil() as u32,
+        }
+    }
 }
 
 /// What a run of a cell's text is set in, as far as its width goes.
@@ -88,6 +110,14 @@ impl Measure {
     /// The measure of `text`, whose `runs` each end at a byte of it and are
     /// set in a face.
     pub fn of_runs(text: &str, runs: impl IntoIterator<Item = (usize, Face)>) -> Self {
+        Self::of_spans(
+            text,
+            runs.into_iter().map(|(end, face)| (end, Run::Text(face))),
+        )
+    }
+
+    /// Measure text and inline boxes, in order of their ending byte.
+    pub fn of_spans(text: &str, runs: impl IntoIterator<Item = (usize, Run)>) -> Self {
         let mut runs = runs.into_iter().peekable();
         let mut breaks = unicode_linebreak::linebreaks(text)
             .map(|(at, _)| at)
@@ -107,14 +137,31 @@ impl Measure {
                 word = 0;
                 blank = 0;
             }
+            let (end, run) = runs
+                .peek()
+                .copied()
+                .unwrap_or((text.len(), Run::Text(Face::default())));
+            let face = match run {
+                Run::Inline { advance, minimum } => {
+                    if opens {
+                        line = line.saturating_add(advance);
+                        widest.line = widest.line.max(line);
+                        widest.minimum = widest.minimum.max(minimum);
+                        // A box can wrap onto a line of its own. Its source
+                        // can contain spaces but the box cannot break there.
+                        word = 0;
+                        blank = 0;
+                        joined = false;
+                        opens = false;
+                    }
+                    continue;
+                }
+                Run::Text(face) => face,
+            };
             if character == '\n' {
                 line = 0;
                 continue;
             }
-            let (end, face) = runs
-                .peek()
-                .copied()
-                .unwrap_or((text.len(), Face::default()));
             // An emoji joined to the one before it, or its skin tone, is
             // drawn as one with it.
             let mut advance = match character {
@@ -138,7 +185,8 @@ impl Measure {
             } else {
                 word = word.saturating_add(blank).saturating_add(advance);
                 blank = 0;
-                widest = widest.max(Self { line, word });
+                widest.line = widest.line.max(line);
+                widest.word = widest.word.max(word);
             }
         }
         widest
@@ -148,6 +196,7 @@ impl Measure {
         Self {
             line: self.line.max(other.line),
             word: self.word.max(other.word),
+            minimum: self.minimum.max(other.minimum),
         }
     }
 }
@@ -181,12 +230,15 @@ pub fn column_widths(
     let longest_whole = text_size * 28.8;
     let natural: Vec<f32> = measures
         .iter()
-        .map(|measure| padding + text(measure.line))
+        .map(|measure| padding + text(measure.line.max(measure.minimum)))
         .collect();
     let least: Vec<f32> = measures
         .iter()
         .zip(&natural)
-        .map(|(measure, natural)| (padding + text(measure.word).min(longest_word)).min(*natural))
+        .map(|(measure, natural)| {
+            let word = text(measure.word).min(longest_word);
+            (padding + word.max(text(measure.minimum))).min(*natural)
+        })
         .collect();
     let wanted: f32 = natural.iter().sum();
     let needed: f32 = least.iter().sum();
@@ -554,6 +606,7 @@ mod tests {
         Measure {
             line: line * 60,
             word: word * 60,
+            minimum: 0,
         }
     }
     /// What `columns` such letters take at 10 px, in a cell padded by 20.
@@ -651,6 +704,34 @@ mod tests {
     }
 
     #[test]
+    fn an_inline_box_is_counted_once_and_keeps_its_minimum_past_the_word_limit() {
+        let face = Run::Text(Face::default());
+        let large = Run::Inline {
+            advance: 4_000,
+            minimum: 3_000,
+        };
+        let small = Run::Inline {
+            advance: 100,
+            minimum: 75,
+        };
+        // The spaces and the length of the source do not affect the boxes.
+        let cell = Measure::of_spans(
+            "ab x y z q.",
+            [(3, face), (8, large), (9, face), (10, small), (11, face)],
+        );
+        assert_eq!(cell.line, 2 * 63 + 30 + 4_000 + 30 + 100 + 42);
+        assert_eq!(cell.word, 2 * 63);
+        assert_eq!(cell.minimum, 3_000);
+        let text = digits(9, 6);
+        let columns = [text, cell.max(text), text];
+        let narrow = column_widths(&columns, 10.0, 20.0, 240.0);
+        assert_eq!(narrow, [59.0, 323.0, 59.0]);
+        let wide = column_widths(&columns, 10.0, 20.0, 1200.0);
+        assert!((wide[1] - (23.0 + cell.line as f32 / 10.0)).abs() < 0.01);
+        assert_eq!(wide[0], wide[2]);
+    }
+
+    #[test]
     fn a_long_name_stays_whole_while_there_is_room_for_it() {
         let measure = digits;
         // An index's name of 28 columns beside two columns of prose.
@@ -738,13 +819,15 @@ mod tests {
             Measure {
                 line: 63 + 30 + 2 * 55 + 2 * 20 + 42 + 30 + 63,
                 word: 2 * 55 + 2 * 20 + 42,
+                minimum: 0,
             }
         );
         assert_eq!(
             Measure::of_text("one\nab"),
             Measure {
                 line: 3 * 63,
-                word: 3 * 63
+                word: 3 * 63,
+                minimum: 0,
             }
         );
         // One emoji, however many it is joined from.

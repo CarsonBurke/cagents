@@ -1494,24 +1494,16 @@ fn provider_setting_environment_key(provider: Provider, name: &str) -> bool {
         "ALL_PROXY",
         "NO_PROXY",
     ];
-    let prefixes: &[&str] = match provider {
+    let extra_prefixes: &[&str] = match provider {
         Provider::Omp => PREFIXES,
-        Provider::Claude => &[
-            "ANTHROPIC",
-            "CLAUDE",
-            "AWS_",
-            "GOOGLE_",
-            "GCLOUD",
-            "VERTEX",
-            "BEDROCK",
-            "FOUNDRY",
-            "AZURE",
-        ],
-        Provider::Codex => &["CODEX", "OPENAI"],
-        Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
-        Provider::Muse => &["MUSE"],
+        Provider::Claude => &["VERTEX", "BEDROCK"],
+        _ => &[],
     };
-    if prefixes.iter().any(|prefix| starts_with(prefix))
+    if provider
+        .preserved_env_prefixes()
+        .iter()
+        .chain(extra_prefixes)
+        .any(|prefix| starts_with(prefix))
         || documented_claude_setting(provider, name)
     {
         return true;
@@ -1627,7 +1619,7 @@ pub fn fresh_environment_key(
     // a saved value would outlive its socket and keep a terminal from
     // following the user manager.
     !persistable
-        || (!crate::instance::GRAPHICAL_SESSION_VARIABLES.contains(&name)
+        || (!crate::instance::is_session_runtime_variable(name)
             && persistable_environment_entry(name, value))
 }
 
@@ -1672,6 +1664,59 @@ fn normalize_temporary_environment(environment: &mut std::collections::BTreeMap<
     }
 }
 
+/// The settings that can change who pays for a conversation or where its
+/// credentials go. A terminal can use one of Omp's many model backends even
+/// though Omp itself has no account entry in the picker.
+#[cfg(feature = "host")]
+pub fn terminal_account_setting(provider: Provider, name: &str) -> bool {
+    if crate::account::credential_overrides(provider).contains(&name)
+        || (matches!(provider, Provider::Claude | Provider::Omp)
+            && crate::account::claude_settings::payer_names().any(|payer| payer == name))
+        || (matches!(provider, Provider::Omp | Provider::Muse) && name == "XDG_CONFIG_HOME")
+    {
+        return true;
+    }
+    if documented_claude_setting(provider, name)
+        || !provider_setting_environment_key(provider, name)
+    {
+        return false;
+    }
+    credential_environment_key(name)
+        || [
+            "_KEY",
+            "_ENDPOINT",
+            "_URL",
+            "_HEADERS",
+            "_ACCOUNT",
+            "_ACCOUNT_ID",
+            "_PROJECT",
+            "_PROJECT_ID",
+            "_ORGANIZATION",
+            "_ORG_ID",
+            "_PROFILE",
+            "_TENANT_ID",
+            "_RESOURCE",
+            "_WORKSPACE_ID",
+            "_IDENTITY_TOKEN_FILE",
+        ]
+        .iter()
+        .any(|suffix| name.ends_with(suffix))
+        || name.contains("_ENDPOINT_")
+        || matches!(
+            name,
+            "AWS_ACCESS_KEY_ID"
+                | "AWS_ROLE_ARN"
+                | "AWS_CONFIG_FILE"
+                | "AWS_SHARED_CREDENTIALS_FILE"
+                | "AWS_WEB_IDENTITY_TOKEN_FILE"
+                | "GOOGLE_APPLICATION_CREDENTIALS"
+                | "CLOUDSDK_CONFIG"
+                | "AZURE_CLIENT_ID"
+                | "OPENAI_ORG"
+                | "OPENAI_API_BASE"
+        )
+}
+
 #[cfg(feature = "host")]
 fn return_environment_key(provider: Provider, name: &str) -> bool {
     if [
@@ -1694,36 +1739,22 @@ fn return_environment_key(provider: Provider, name: &str) -> bool {
     {
         return true;
     }
-    let prefixes: &[&str] = match provider {
-        Provider::Claude => &[
-            "ANTHROPIC",
-            "CLAUDE",
-            "AWS_",
-            "GOOGLE_",
-            "GCLOUD",
-            "FOUNDRY",
-            "AZURE",
-        ],
-        Provider::Codex => &["CODEX", "OPENAI"],
-        Provider::Antigravity => &["ANTIGRAVITY", "GEMINI", "GOOGLE_", "GCLOUD"],
-        Provider::Muse => &["MUSE"],
-        Provider::Omp => {
-            return (provider_setting_environment_key(provider, name)
-                && !native_runtime_environment_key(name))
-                || matches!(
-                    name,
-                    "OMP_PROFILE"
-                        | "PI_PROFILE"
-                        | "PI_CONFIG_DIR"
-                        | "PI_CODING_AGENT_DIR"
-                        | "XDG_CONFIG_HOME"
-                        | "XDG_DATA_HOME"
-                        | "XDG_STATE_HOME"
-                        | "XDG_CACHE_HOME"
-                );
-        }
-    };
-    prefixes.iter().any(|prefix| {
+    if provider == Provider::Omp {
+        return (provider_setting_environment_key(provider, name)
+            && !native_runtime_environment_key(name))
+            || matches!(
+                name,
+                "OMP_PROFILE"
+                    | "PI_PROFILE"
+                    | "PI_CONFIG_DIR"
+                    | "PI_CODING_AGENT_DIR"
+                    | "XDG_CONFIG_HOME"
+                    | "XDG_DATA_HOME"
+                    | "XDG_STATE_HOME"
+                    | "XDG_CACHE_HOME"
+            );
+    }
+    provider.preserved_env_prefixes().iter().any(|prefix| {
         name.get(..prefix.len())
             .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
     })

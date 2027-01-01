@@ -860,3 +860,21 @@ fn subjects_say_the_branch_and_the_message() {
     );
     assert_eq!(described("by hand"), (None, "by hand".into()));
 }
+
+#[test]
+fn stashes_list_reports_parent_and_untracked_commits() {
+    let fixture = Fixture::new();
+    fixture.write("tracked", "modified\n");
+    fixture.write("new-file.txt", "hello\n");
+    assert!(applied(&fixture.push("with untracked")));
+    let stashes = fixture.list();
+    assert_eq!(stashes.len(), 1);
+    assert!(
+        stashes[0].parent.is_some(),
+        "stash must report its base commit parent"
+    );
+    assert!(
+        stashes[0].untracked.is_some(),
+        "stash with untracked file must report its untracked root commit"
+    );
+}

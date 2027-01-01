@@ -1,4 +1,4 @@
-//! Muse's ACP server, `muse acp` (checked against Muse 1.4.23 and 1.4.24).
+//! Muse's ACP server, `muse acp` (checked against Muse 1.4.23, 1.4.24, and 1.5.5).
 //!
 //! A Muse conversation's launch is the terminal command it runs as, or
 //! would resume with: `muse [OPTIONS]`, or `muse resume ID [OPTIONS]`. Native
@@ -16,11 +16,12 @@
 use super::{Profile, Settings, Startup, auth_required};
 use crate::agent::muse::{SESSION_MODES, approval_meaning};
 use crate::chat::Launch;
-use crate::model::LaunchRecipe;
 
 pub static PROFILE: Profile = Profile {
     provider: crate::agent::Provider::Muse,
     label: "Muse",
+    acp_program: None,
+    acp_args: &["acp", "--contributor-mode", "off"],
     launch,
     max_image_bytes: crate::chat::ACP_MAX_IMAGE_BYTES,
     // By what each does, in Muse's words: "Ask for approval when no
@@ -34,42 +35,28 @@ pub static PROFILE: Profile = Profile {
     sign_in_required: auth_required,
     sign_in_advice: None,
     rereads_sign_in: false,
-    // Not recorded: what Muse does with a prompt sent mid-turn, or with
-    // background work when a turn is cancelled.
+    // Verified on Muse 1.5.5: a concurrent `session/prompt` queues and runs
+    // sequentially after the active turn finishes rather than mid-turn steering.
     steers: false,
     cancel_stops_background: false,
     backgrounds_commands: false,
-    subagents: false,
+    subagents: true,
     // "quiet-heron", for one; see `agent::muse::Opening`.
     picks_names: true,
-    // Muse's models offer reasoning effort, and what its thoughts carry has
-    // not been recorded, so they stay reasoning.
+    // Muse 1.5.5 emits `agent_thought_chunk` as reasoning summaries, kept
+    // folded as reasoning.
     thoughts_narrate: false,
-    // 1.4.24 also lists `/import`, `/migrate`, `/resume-claude` and
-    // `/resume-codex`, which ask for input.
+    // 1.5.5 also lists bundled skills (`plan`, `doctor`, `grill`, etc.) and
+    // interactive commands (`/import`, `/migrate`, `/resume-claude`,
+    // `/resume-codex`); skills load via `SkillReach::Leading`.
     commands: &["compact"],
     // As recorded from 1.4.24: Muse puts a skill's instructions before a
     // message that opens with it, and leaves one named later as words.
     skill_reach: crate::chat::SkillReach::Leading,
+    tracks_timers: false,
+    prefer_loaded_model: true,
+    logs: Some(crate::agent::muse::data_root),
 };
-
-pub(crate) fn create(
-    launch: &Launch,
-    prefer_loaded_model: bool,
-) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
-    create_prepared(launch, (PROFILE.launch)(launch)?, prefer_loaded_model)
-}
-
-pub(super) fn create_prepared(
-    launch: &Launch,
-    startup: Startup,
-    prefer_loaded_model: bool,
-) -> Result<(super::ProcessSpec, Box<dyn super::Adapter>), String> {
-    let (spec, mut adapter) = super::prepare_startup(&PROFILE, launch, startup, None)?;
-    adapter.prefer_loaded_model = prefer_loaded_model;
-    adapter.logs = crate::agent::muse::data_root(&launch.recipe);
-    Ok((spec, Box::new(adapter)))
-}
 
 /// `muse acp` options that set up the server and mean the same there.
 const SERVER_VALUES: [&str; 5] = [
@@ -88,9 +75,11 @@ const SERVER_SWITCHES: [&str; 5] = [
 ];
 
 fn launch(launch: &Launch) -> Result<Startup, String> {
-    let mut arguments: Vec<String> = ["acp", "--contributor-mode", "off"]
-        .map(String::from)
-        .into();
+    let mut arguments: Vec<String> = PROFILE
+        .acp_args
+        .iter()
+        .map(|&argument| argument.to_owned())
+        .collect();
     let mut settings = Settings::default();
     // An explicit `--approval-mode` outranks a switch that implies one.
     let mut implied_mode = None;
@@ -113,7 +102,19 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
         match name {
             "--model" => settings.model = Some(value()?),
             "--reasoning-effort" | "--effort" => settings.reasoning = Some(value()?),
-            "--approval-mode" => settings.mode = Some(mode(&value()?)?),
+            "--approval-mode" => {
+                let approval = value()?;
+                if approval == crate::agent::muse::READ_ONLY {
+                    settings.mode = Some(PROFILE.own_mode("dontAsk").to_owned());
+                    for switch in ["--disable-write", "--disable-shell"] {
+                        if !arguments.iter().any(|arg| arg == switch) {
+                            arguments.push(switch.into());
+                        }
+                    }
+                } else {
+                    settings.mode = Some(mode(&approval)?);
+                }
+            }
             "--disable-approval" => implied_mode = Some(PROFILE.own_mode("bypassPermissions")),
             "--yolo" => {
                 implied_mode = Some(PROFILE.own_mode("bypassPermissions"));
@@ -140,7 +141,11 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
                 let value = value()?;
                 arguments.extend([name.to_owned(), value]);
             }
-            _ if SERVER_SWITCHES.contains(&name) => arguments.push(name.to_owned()),
+            _ if SERVER_SWITCHES.contains(&name) => {
+                if !arguments.iter().any(|arg| arg == name) {
+                    arguments.push(name.to_owned());
+                }
+            }
             _ if name.starts_with('-') => {
                 return Err(format!(
                     "A native Muse chat can't use the launch option {name}. Run Muse in a \
@@ -176,7 +181,7 @@ fn launch(launch: &Launch) -> Result<Startup, String> {
     }
     Ok(Startup {
         bypass: false,
-        program: program(&launch.recipe),
+        program: PROFILE.resolve_program(&launch.recipe),
         arguments,
         settings,
     })
@@ -196,24 +201,10 @@ fn mode(approval: &str) -> Result<String, String> {
     Ok(PROFILE.own_mode(meaning).to_owned())
 }
 
-/// The executable to serve ACP with: `muse-upstream` where the launch's
-/// `muse` has one beside it or its `PATH` has one, else the launch's own.
-fn program(recipe: &LaunchRecipe) -> String {
-    // The runtime's own default when the launch has no PATH.
-    let path = recipe
-        .environment
-        .get("PATH")
-        .map_or("/usr/bin:/bin", String::as_str);
-    crate::agent::Provider::Muse.subcommand_program(
-        &recipe.program,
-        &recipe.working_directory,
-        path,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::LaunchRecipe;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
@@ -422,6 +413,48 @@ mod tests {
         );
         let initialized = adapter.initialize_for_start().unwrap();
         assert_eq!(initialized.writes[0]["method"], "initialize");
+    }
+
+    #[test]
+    fn read_only_mode_and_options_map_to_deny_unmatched_and_withheld_tools() {
+        let from_mode = startup(&["--approval-mode", crate::agent::muse::READ_ONLY]).unwrap();
+        assert_eq!(from_mode.settings.mode.as_deref(), Some("denyUnmatched"));
+        assert_eq!(
+            from_mode.arguments,
+            [
+                "acp",
+                "--contributor-mode",
+                "off",
+                "--disable-write",
+                "--disable-shell"
+            ]
+        );
+
+        let from_options = startup(&crate::agent::muse::READ_ONLY_OPTIONS).unwrap();
+        assert_eq!(from_options.settings.mode.as_deref(), Some("denyUnmatched"));
+        assert_eq!(from_options.arguments, from_mode.arguments);
+
+        // Passing the switches explicitly alongside READ_ONLY does not duplicate them.
+        let deduped = startup(&[
+            "--approval-mode",
+            crate::agent::muse::READ_ONLY,
+            "--disable-write",
+            "--disable-shell",
+        ])
+        .unwrap();
+        assert_eq!(deduped.arguments, from_mode.arguments);
+    }
+
+    #[test]
+    fn acp_process_spec_disables_muse_auto_update() {
+        let launch = launch_of("muse", &[], None, "/nonexistent");
+        let (spec, _) = super::super::create(&PROFILE, &launch).unwrap();
+        assert_eq!(
+            spec.environment
+                .get("MUSE_NO_AUTO_UPDATE")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]

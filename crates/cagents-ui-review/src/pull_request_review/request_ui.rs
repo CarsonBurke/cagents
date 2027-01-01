@@ -36,20 +36,21 @@ impl State {
             .as_ref()
             .map_or(&EMPTY, |snapshot| &snapshot.requested)
     }
-    pub fn status(&self) -> Option<&str> {
-        if !self.tracked && self.snapshot.is_none() {
-            return None;
-        }
-        self.snapshot
-            .as_ref()
-            .map_or(Some("Checking review requests…"), |snapshot| {
-                snapshot.error.as_deref().or_else(|| {
-                    snapshot
-                        .viewer
-                        .is_none()
-                        .then_some("Checking review requests…")
-                })
-            })
+    /// What to say of them over a list of `filter`. That they are being looked
+    /// for matters only to a list of them, which is short until they are found.
+    pub fn status(&self, filter: BrowserFilter) -> Option<&str> {
+        let checking = (self.tracked
+            && matches!(
+                filter,
+                BrowserFilter::NeedsReview | BrowserFilter::ReRequested
+            ))
+        .then_some("Checking review requests…");
+        self.snapshot.as_ref().map_or(checking, |snapshot| {
+            snapshot
+                .error
+                .as_deref()
+                .or(checking.filter(|_| snapshot.viewer.is_none()))
+        })
     }
     pub fn label(&self, number: u64) -> Option<&'static str> {
         self.requested().get(&number).map(|request| {

@@ -717,7 +717,7 @@ fn an_unmatched_ended_actor_waits_for_a_restart_rather_than_a_retry() {
         },
     )
     .expect_err("a daemon restart within the boot proves nothing");
-    assert_eq!(refusal.code, ProtocolErrorCode::UnprovenChatOwner);
+    assert_eq!(refusal.code, ProtocolErrorCode::UntraceableChatOwner);
     assert_eq!(
         refusal.message,
         chat::unproven_owner_refusal(Provider::Claude, chat::Unproven::Untraceable)
@@ -811,6 +811,15 @@ fn a_chat_without_a_record_goes_on_once_nothing_of_its_agent_runs() {
     let paths = crate::daemon::RuntimePaths::discover().unwrap();
     let _lease = crate::daemon::HostLease::acquire(&paths, &proof).unwrap();
     let source = unrecorded_claude_source(&root, &proof);
+    let mut missing = source.clone();
+    missing.launch.recipe.working_directory.push("gone");
+    let refusal = prepare(&host, &missing).unwrap_err();
+    assert_eq!(refusal.code, ProtocolErrorCode::UntraceableChatOwner);
+    assert!(!refusal.retryable);
+    assert_eq!(
+        super::commands::owner_refusal(Provider::Claude, chat::Unproven::Unread).code,
+        ProtocolErrorCode::UnprovenChatOwner
+    );
     let session = prepare(&host, &source).unwrap();
     assert_ne!(session.id, source.id);
     assert_eq!(session.launch, source.launch);

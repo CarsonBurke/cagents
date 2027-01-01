@@ -137,7 +137,7 @@ fn state_mark<'a>(state: Icon) -> Option<Element<'a, Message>> {
 
 /// The chevron of a row that shows or hides others, under the states that
 /// end theirs.
-fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
+pub(super) fn end_chevron<'a>(icon: Icon) -> Element<'a, Message> {
     widget::container(crate::ui_controls::passive_icon(
         icon,
         design::COMPACT_ICON_SIZE,
@@ -1501,7 +1501,7 @@ impl Runtime {
             None => "Back to the chat".to_owned(),
         })
         .id(card_control_id(target.card, BACK_CONTROL))
-        .class(crate::ui_controls::button::soft_class())
+        .class(crate::ui_controls::button::secondary_class())
         .padding([0.0, space::S])
         .height(design::DENSE_ROW_HEIGHT)
         .on_press(action(Action::SelectSubagent(target, None)));

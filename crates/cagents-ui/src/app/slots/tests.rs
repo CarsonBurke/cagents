@@ -1489,16 +1489,51 @@ fn the_slot_picker_keeps_a_refusal_in_the_palette() {
     assert_eq!(app.notices.len(), 0, "no banner under the palette");
     drop(app.update(Message::Palette(Palette::Close)));
 
-    // A slot that left the workspace while its picker was open is not
-    // filled, and nothing takes its place.
+    // A slot that leaves the workspace while its picker is open closes the
+    // stale picker cleanly instead of stranding the user in a broken list.
     drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a2)))));
+    assert!(app.palette_surface().is_some());
     drop(app.update(Message::Slots(Action::Remove(a2))));
     assert_eq!(app.slots_ui.slots.cards(), [a1]);
+    assert!(
+        app.palette_surface().is_none(),
+        "removing the targeted slot closes the stale slot picker"
+    );
+
+    // Even a raced Choose targeting a slot that has already left (or after
+    // leaving workspace slots) closes cleanly without leaving a stale notice.
     choose(&mut app, Pick::Replace(a2), b1);
     assert_eq!(app.slots_ui.slots.cards(), [a1]);
-    let reason = app.palette_refusal().expect("the palette says why");
-    assert!(reason.contains("left the workspace"), "{reason}");
-    assert_eq!(app.notices.len(), 0);
+    assert!(app.palette_surface().is_none());
+    assert!(app.status.is_none());
+    assert!(app.palette_refusal().is_none());
+
+    // Leaving workspace slots while a slot picker is open closes it, and
+    // reconcile_slots returns Some when closing a stale picker even if the
+    // workspace strip order already matches slots.cards().
+    drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a1)))));
+    assert!(app.palette_surface().is_some());
+    app.slots_ui.installed = false;
+    app.slots_ui.slots.set_active(false);
+    // A raced Choose after leaving workspace slots closes cleanly without
+    // leaving a stale "Choose another." refusal notice even for a closed pane.
+    choose(&mut app, Pick::Add, CardId::new());
+    assert!(app.palette_surface().is_none());
+    assert!(app.status.is_none());
+    assert!(app.palette_refusal().is_none());
+
+    // Re-enter to verify reconcile_slots returns Some when closing a stale picker.
+    app.slots_ui.installed = true;
+    app.slots_ui.slots.set_active(true);
+    drop(app.update(Message::Slots(Action::Pick(Pick::Replace(a1)))));
+    assert!(app.palette_surface().is_some());
+    app.slots_ui.installed = false;
+    app.slots_ui.slots.set_active(false);
+    assert!(
+        app.reconcile_slots().is_some(),
+        "reconcile_slots returns the close task when closing a stale slot picker"
+    );
+    assert!(app.palette_surface().is_none());
 }
 
 fn buttons(app: &Cagents) -> Vec<String> {
@@ -1688,7 +1723,7 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
     let entries = app.palette_entries();
     let labels: Vec<&str> = entries.iter().map(|(label, _, _)| label.as_str()).collect();
     for expected in [
-        "Choose another pane for this slot\u{2026}",
+        "Choose another pane for this slot",
         "Open in its channel",
         "Remove from workspace",
     ] {
@@ -1698,12 +1733,12 @@ fn slot_corner_actions_expose_replace_open_in_home_remove_and_picker_target_stat
         );
     }
 
-    // Executing "Choose another pane for this slot…" from the open command
+    // Executing "Choose another pane for this slot" from the open command
     // palette must transition directly into the slot picker rather than being
     // blocked by the palette's own open state.
     let pick_entry = entries
         .into_iter()
-        .find(|(label, _, _)| label == "Choose another pane for this slot\u{2026}")
+        .find(|(label, _, _)| label == "Choose another pane for this slot")
         .expect("choose-another-pane palette entry")
         .2;
     drop(app.update(Message::Palette(palette_ui::Action::Run(
@@ -1777,15 +1812,17 @@ fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_na
     assert!(!app.slots_add_compact());
     assert!(buttons(&app).iter().any(|label| label == "Add slot"));
 
-    // Between 1000px and 1100px, the title bar stays unfolded and Add slot
-    // compacts to its icon while preserving its accessible name.
-    app.workspace.resize_viewport(1050.0);
-    assert!(app.slots_add_compact());
-    assert!(!app.titlebar_overflow_folded());
-    assert!(buttons(&app).iter().any(|label| label == "Add slot"));
+    // Below 1100px, Add slot compacts to its icon and keeps its accessible
+    // name, and the title bar still shows it.
+    for width in [1050.0, 900.0] {
+        app.workspace.resize_viewport(width);
+        assert!(app.slots_add_compact());
+        assert!(!app.titlebar_overflow_folded());
+        assert!(buttons(&app).iter().any(|label| label == "Add slot"));
+    }
 
-    // Below 1000px, Add slot folds into the title bar's overflow menu.
-    app.workspace.resize_viewport(900.0);
+    // Where the tabs need the room, it folds into the overflow menu.
+    app.workspace.resize_viewport(400.0);
     assert!(app.titlebar_overflow_folded());
     assert!(
         buttons(&app)

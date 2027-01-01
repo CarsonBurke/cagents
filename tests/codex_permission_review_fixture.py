@@ -134,6 +134,23 @@ class PermissionReviewPeer(unittest.TestCase):
         finished = self.scenario.request({"id": request["id"], "result": {"decision": network}}, self.home)
         self.assertEqual(finished[-2]["params"]["item"]["text"], "Installed 214 packages.")
 
+    def test_a_long_host_rule_with_and_without_a_one_time_answer(self):
+        for prompt, once in (("Install from the long mirror", True),
+                             ("Install from the permanent mirror", False)):
+            with self.subTest(prompt=prompt):
+                request = self.prompt(2, prompt)[-1]
+                params = request["params"]
+                rule = params["availableDecisions"][-2]
+                host = rule["applyNetworkPolicyAmendment"]["network_policy_amendment"]["host"]
+                self.assertEqual(len(host), 250)
+                self.assertTrue(host.endswith(".external.example.test"))
+                self.assertEqual(params["networkApprovalContext"]["host"], host)
+                self.assertEqual(params["command"], "npm ci")
+                self.assertEqual("accept" in params["availableDecisions"], once)
+                finished = self.scenario.request({"id": request["id"], "result": {"decision": rule}},
+                                                 self.home)
+                self.assertEqual(finished[-2]["params"]["item"]["text"], "Installed 214 packages.")
+
     def test_a_home_that_echoes_reports_what_a_turn_was_sent(self):
         Path(self.home, ".cagents-fixture-root").touch()
         Path(self.home, "fixture-user-items").touch()

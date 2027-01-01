@@ -496,3 +496,13 @@ so controlled one-line text inputs keep every keystroke, edit and submission
 rather than overwriting earlier keys with the last one. Covered by
 `input_hold` in `crates/iced-contracts`. Remove this when the pinned dependency
 offers equivalent held-input replay.
+
+## Deferring `window::Action::Maximize` on withheld X11 windows
+
+X11 window managers ignore `set_maximized(true)` on unmapped windows. When
+`window::Action::Maximize` runs on a window that is still withheld
+(`visibility.is_withheld()`, as during a version takeover whose window opens
+before the previous window lets go and applies saved placement afterwards),
+`maximize_when_shown` records the requested state so it is applied once the
+window becomes visible with its first frame. Remove this when the pinned
+dependency preserves maximize requests across unmapped X11 windows.

@@ -117,8 +117,11 @@ mod retired_automation_steward;
 mod retired_channel_work;
 mod schema;
 pub(in crate::host) mod steward_queue;
+mod terminal_conversations;
+pub(in crate::host) use terminal_conversations::TerminalAccount;
 mod terminal_owners;
 mod terminal_retention;
+pub(in crate::host) use terminal_retention::initial_window_pin;
 pub(in crate::host) mod terminal_sources;
 #[cfg(test)]
 mod view_cost_bench;
@@ -218,6 +221,16 @@ pub(super) struct PragmaOverride<'a> {
     previous: Option<i64>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static NORMAL_SYNC_OVERRIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn normal_sync_overrides() -> usize {
+    NORMAL_SYNC_OVERRIDES.with(std::cell::Cell::get)
+}
+
 impl<'a> PragmaOverride<'a> {
     pub(super) fn set(
         db: &'a mut Connection,
@@ -226,6 +239,13 @@ impl<'a> PragmaOverride<'a> {
     ) -> rusqlite::Result<Self> {
         let previous = db.pragma_query_value(None, pragma, |row| row.get(0))?;
         db.pragma_update(None, pragma, value)?;
+        #[cfg(test)]
+        if pragma == "synchronous" {
+            let current: i64 = db.pragma_query_value(None, "synchronous", |row| row.get(0))?;
+            if current == 1 {
+                NORMAL_SYNC_OVERRIDES.with(|count| count.set(count.get() + 1));
+            }
+        }
         Ok(Self {
             db,
             pragma,
@@ -433,6 +453,12 @@ impl ReadonlySnapshot<'_> {
 
     pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<usage::Ran>, String> {
         usage::conversations_ran(self.db)
+    }
+
+    pub(in crate::host) fn automation_names(
+        &self,
+    ) -> Result<std::collections::HashMap<uuid::Uuid, String>, String> {
+        usage::automation_names(self.db)
     }
 
     pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
