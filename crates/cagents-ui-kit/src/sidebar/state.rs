@@ -3396,6 +3396,7 @@ impl SidebarState {
             | SidebarAction::ResizeFinished
             | SidebarAction::SelectRows { .. }
             | SidebarAction::NavigateRow { .. }
+            | SidebarAction::FocusProjectGrip(_)
             | SidebarAction::OpenFirstSearchResult
             | SidebarAction::FocusFirstSearchResult
             | SidebarAction::ScrollProjects(_)

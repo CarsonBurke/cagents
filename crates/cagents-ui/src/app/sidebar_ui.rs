@@ -581,6 +581,9 @@ impl Cagents {
                 Task::none,
                 |row| sidebar::focus_and_reveal(sidebar::selection_row_focus_id(row)).map(cosmic::Action::App),
             ),
+            SidebarAction::FocusProjectGrip(project) => {
+                sidebar::focus_and_reveal(sidebar::project_grip_id(project)).map(cosmic::Action::App)
+            }
             SidebarAction::NavigateRow { row, key } => {
                 use keyboard::key::Named;
                 if matches!(key, Named::Enter | Named::ArrowLeft | Named::ArrowRight)

@@ -426,6 +426,8 @@ impl Cagents {
         // or the window brings the chat back by itself.
         let connecting = self.chat_opens_to_page(attempted.card)
             || self.chat_reconnects_quietly(attempted.card)
+            || self.start_superseded(attempted)
+            || self.chat_came_back_otherwise(attempted)
             || (self.start_carries_message(attempted.card)
                 && self
                     .chat_ui

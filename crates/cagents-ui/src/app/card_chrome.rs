@@ -454,7 +454,9 @@ impl Cagents {
         }
         // After the titles above, which set the width a renewed hold takes.
         self.refresh_tabs_hold();
-        self.sync_window_title()
+        // The tools the title bar shows follow the panes, and so does whether
+        // they all fit.
+        Task::batch([self.reconcile_overflow_popup(), self.sync_window_title()])
     }
 
     pub(super) fn sync_terminal_ordinals(&mut self) {

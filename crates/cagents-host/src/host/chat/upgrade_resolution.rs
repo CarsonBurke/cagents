@@ -104,7 +104,7 @@ pub(super) fn restart_refusal(
     (source == *session).then(|| refusal.error.clone())
 }
 
-pub(super) fn expects_parked_prepare(
+pub(super) fn expects_stopped_prepare(
     state: &HostState,
     client: ClientId,
     source: &Session,
@@ -342,18 +342,18 @@ fn resolve_with_policy(
         if let Err(native_error) =
             super::native_recovery::restore_without_snapshot_for_start(host, source)
         {
-            let parked = matches!(
+            let stopped = matches!(
                 source.native_continuity,
                 chat::NativeContinuity::Durable { .. }
             ) && super::codex_reconnect::can_reopen_saved_chat(host, source);
             if source.is_saved_claude_history() {
                 super::capacity::recover_saved_history(host, source)?;
-            } else if parked
+            } else if stopped
                 || (missing_provider == MissingProvider::LeaveStopped && native_error.retryable)
             {
                 // A holder's record can survive its process. Offer Reopen
                 // only once the saved binding and absence are both proven.
-                if parked
+                if stopped
                     || (native_error.code == ProtocolErrorCode::TerminalUnavailable
                         && (super::codex_reconnect::can_reopen_saved_chat(host, source)
                             || super::retained_resume::ended_saved_chat(host, source)))
@@ -363,7 +363,7 @@ fn resolve_with_policy(
                         "This conversation stopped when the background service disconnected. Nothing was resent.",
                         true,
                     );
-                    if parked {
+                    if stopped {
                         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
                         if matches!(state.chat_resolutions.get(&client), Some(Attempt::Spent(id)) if *id == attempt)
                         {

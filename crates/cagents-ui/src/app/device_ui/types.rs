@@ -42,6 +42,7 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::CloseControls
         | SidebarAction::OpenFirstSearchResult
         | SidebarAction::FocusFirstSearchResult
+        | SidebarAction::FocusProjectGrip(_)
         | SidebarAction::Resize { .. }
         | SidebarAction::ResizeFinished
         | SidebarAction::ScrollProjects(_)

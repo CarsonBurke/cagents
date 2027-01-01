@@ -1030,6 +1030,52 @@ fn an_older_daemon_reads_the_queues_automation_as_removed_and_its_runs_as_manual
     );
 }
 
+/// An older daemon doesn't know the PR merger, which is added again after an
+/// upgrade.
+#[test]
+fn going_back_a_release_forgets_the_built_in_that_takes_the_queue() {
+    use crate::automations::builtin::{self, PR_MERGER};
+    let mut queue = Queue::new(1);
+    let target = queue.automation.definition.agent.target.clone();
+    let merger = queue
+        .registry
+        .add_builtin(
+            Uuid::new_v4(),
+            builtin::default(PR_MERGER, target).unwrap(),
+            test_identity(),
+            Default::default(),
+            150,
+        )
+        .unwrap();
+    // The one of the person's own, which was there first, takes the queue.
+    let registry = &mut queue.registry;
+    registry
+        .set_event_automation_enabled(merger.id, merger.revision, true, true, 160)
+        .unwrap();
+    let stewards = registry.stewards().unwrap();
+    assert_eq!(stewards.len(), 2);
+    let project = &queue.automation.definition.agent.target.repository;
+    let taker = crate::host::model::steward_queue::taker(&stewards, project).unwrap();
+    assert_eq!(taker.id, queue.automation.id);
+
+    let path = queue.directory.path().join("model.sqlite3");
+    drop(queue.registry);
+    Registry::downgrade_at(&path, super::super::super::STEWARD_QUEUE_SCHEMA - 1).unwrap();
+    let db = super::super::super::schema::open_readonly(&path).unwrap();
+    let (builtin, record, summary): (Option<String>, String, String) = db
+        .query_row(
+            "SELECT builtin, record, summary FROM automations WHERE id=?1",
+            [merger.id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(builtin, None);
+    assert!(!record.contains(PR_MERGER) && !summary.contains(PR_MERGER));
+    drop(db);
+    let registry = Registry::at(&path).unwrap();
+    assert!(!registry.builtin_added(PR_MERGER).unwrap());
+}
+
 /// A run the queue started that was never sent would read, on an older
 /// daemon, as one whose prompt may have had effects.
 #[test]

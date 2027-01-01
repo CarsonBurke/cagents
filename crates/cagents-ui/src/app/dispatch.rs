@@ -326,7 +326,11 @@ impl Cagents {
         );
         let reconcile_row_selection = !matches!(
             &message,
-            Message::Sidebar(SidebarAction::ScrollProjects(_) | SidebarAction::NavigateRow { .. })
+            Message::Sidebar(
+                SidebarAction::ScrollProjects(_)
+                    | SidebarAction::NavigateRow { .. }
+                    | SidebarAction::FocusProjectGrip(_)
+            )
         ) && matches!(
             &message,
             Message::RepositoryLoaded { .. }
@@ -638,14 +642,7 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        self.status = Some(TransientNotice::success(Raised::Asked, "Opened in the system browser"));
-                    }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        self.status = Some(TransientNotice::warning(Raised::Asked, held.notice("This file")));
-                    }
-                    // The person closed the desktop's chooser: nothing to report.
-                    Ok(file_manager::Opened::Dismissed) => {}
+                    Ok(opened) => self.note_system_open(opened, None),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
@@ -658,32 +655,21 @@ impl Cagents {
             }
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
-                self.status = Some(match result {
-                    Ok(file_manager::Opened::WithApplication) => {
-                        TransientNotice::warning(
-                            Raised::Asked,
-                            "Opened in your system browser because the integrated browser wasn't available",
-                        )
-                        .with_details(reason.to_string())
+                match result {
+                    // The page opened, as from any other link, so nothing is
+                    // wrong to warn of: why it isn't in a pane is in the
+                    // notice's details.
+                    Ok(opened) => self.note_system_open(opened, Some(reason.to_string())),
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::error(
+                                Raised::Asked,
+                                "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
+                            )
+                            .with_details(format!("{reason}\n{error}")),
+                        );
                     }
-                    Ok(file_manager::Opened::ShownInFolder(held)) => {
-                        TransientNotice::warning(Raised::Asked, held.notice("This file"))
-                            .with_details(reason.to_string())
-                    }
-                    // The chooser the person closed came from the fallback,
-                    // so the notice still says why it appeared, without
-                    // claiming the page opened.
-                    Ok(file_manager::Opened::Dismissed) => TransientNotice::warning(
-                        Raised::Asked,
-                        "The integrated browser wasn't available, so the page was offered to your system browser",
-                    )
-                    .with_details(reason.to_string()),
-                    Err(error) => TransientNotice::error(
-                        Raised::Asked,
-                        "This page didn't open: the integrated browser isn't available, and your system browser didn't take it.",
-                    )
-                    .with_details(format!("{reason}\n{error}")),
-                });
+                }
                 Task::none()
             }
             Message::FileRevealed(result) => {
@@ -3269,7 +3255,7 @@ impl Cagents {
                 self.forget_project_trust_answers();
                 self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
-                self.settings_ui.font_picker.close();
+                self.settings_ui.close_popups();
                 self.settings_ui.search.clear();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.category = category;
@@ -3279,7 +3265,7 @@ impl Cagents {
             Message::SettingsSearchChanged(query) => {
                 self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
-                self.settings_ui.font_picker.close();
+                self.settings_ui.close_popups();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
                 self.settings_ui.search = query;
                 crate::settings_widgets::reveal_content_start()
@@ -3287,7 +3273,7 @@ impl Cagents {
             Message::SelectConflictLayout(layout) => {
                 self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
-                self.settings_ui.font_picker.close();
+                self.settings_ui.close_popups();
                 self.settings_ui.category = SettingsCategory::Keyboard;
                 self.settings_ui.shortcut_conflict_layout = layout;
                 self.settings_ui.search = "conflicts".into();
@@ -3310,6 +3296,8 @@ impl Cagents {
                 self.queue_setting_input(field, value)
             }
             Message::SettingsFontPicker(action) => {
+                self.settings_ui.composer_status_bar.close();
+                self.settings_ui.trusted_projects.close();
                 let effect = self
                     .settings_ui
                     .font_picker
@@ -3319,6 +3307,130 @@ impl Cagents {
                     tasks.push(self.apply_setting_input(field, value));
                 }
                 Task::batch(tasks)
+            }
+            Message::SettingsComposerStatusBar(action) => {
+                self.settings_ui.font_picker.close();
+                self.settings_ui.trusted_projects.close();
+                let before: Vec<settings::ComposerStatusBarItem> =
+                    settings::ComposerStatusBarItem::ALL
+                        .into_iter()
+                        .filter(|&item| self.settings_ui.draft.composer_status_bar().shows(item))
+                        .collect();
+                let mut chosen = crate::ui_controls::Chosen::These(before.clone());
+                let (changed, focus_task) = self
+                    .settings_ui
+                    .composer_status_bar
+                    .update(action, &mut chosen);
+                let mut tasks: Vec<Task<Message>> = vec![focus_task];
+                if changed == crate::ui_controls::Changed::Chosen
+                    && let crate::ui_controls::Chosen::These(after) = chosen
+                {
+                    for item in settings::ComposerStatusBarItem::ALL {
+                        let was = before.contains(&item);
+                        let now = after.contains(&item);
+                        if was != now {
+                            tasks.push(self.apply_setting_input(
+                                SettingsField::ComposerStatusBar(item),
+                                now.to_string(),
+                            ));
+                        }
+                    }
+                }
+                Task::batch(tasks)
+            }
+            Message::SettingsTrustedProjects(action) => {
+                self.settings_ui.font_picker.close();
+                self.settings_ui.composer_status_bar.close();
+                let (remote, saving, before) = match self.project_trust() {
+                    cagents_ui_settings::Trust::Here(answers) => (
+                        false,
+                        false,
+                        answers
+                            .into_iter()
+                            .filter(|answer| answer.trusted == Some(true))
+                            .map(|answer| answer.project)
+                            .collect::<Vec<_>>(),
+                    ),
+                    cagents_ui_settings::Trust::Device {
+                        answers:
+                            cagents_ui_settings::DeviceAnswers::Known {
+                                projects: answers,
+                                saving,
+                                ..
+                            },
+                        ..
+                    } => (
+                        true,
+                        saving,
+                        answers
+                            .into_iter()
+                            .filter(|answer| answer.trusted == Some(true))
+                            .map(|answer| answer.project)
+                            .collect::<Vec<_>>(),
+                    ),
+                    _ => {
+                        self.settings_ui.trusted_projects.close();
+                        return Task::none();
+                    }
+                };
+                if saving {
+                    if action.is_close() {
+                        self.settings_ui.trusted_projects.close();
+                    }
+                    return Task::none();
+                }
+                let mut chosen = crate::ui_controls::Chosen::These(before.clone());
+                let (changed, focus_task) = self
+                    .settings_ui
+                    .trusted_projects
+                    .update(action, &mut chosen);
+                let mut tasks: Vec<Task<Message>> = Vec::new();
+                if changed == crate::ui_controls::Changed::Chosen
+                    && let crate::ui_controls::Chosen::These(after) = chosen
+                {
+                    if remote {
+                        // A remote toggle disables the control while saving;
+                        // close the popup so it doesn't snap back open later
+                        // or try to focus a vanished search field.
+                        self.settings_ui.trusted_projects.close();
+                        tasks.push(
+                            crate::ui_controls::return_focus(
+                                crate::ui_controls::multi_select::trigger_id(
+                                    "settings.trusted_projects",
+                                ),
+                            )
+                            .map(cosmic::Action::App),
+                        );
+                    } else {
+                        tasks.push(focus_task);
+                    }
+                    for project in &after {
+                        if !before.contains(project) {
+                            tasks.push(self.trust_project(project.clone(), true));
+                        }
+                    }
+                    for project in &before {
+                        if !after.contains(project) {
+                            tasks.push(self.trust_project(project.clone(), false));
+                        }
+                    }
+                } else {
+                    tasks.push(focus_task);
+                }
+                Task::batch(tasks)
+            }
+            Message::SettingsDictationConfirmRemove(model) => {
+                self.settings_ui.dictation_confirm_remove = model;
+                if let Some(id) = model
+                    && !crate::interaction::pointer_pressed_last()
+                {
+                    iced::widget::operation::focus(widget::Id::new(format!(
+                        "settings.dictation.remove-cancel.{id}"
+                    )))
+                    .map(cosmic::Action::App)
+                } else {
+                    Task::none()
+                }
             }
             Message::SettingsAutosave { field, generation } => {
                 self.autosave_setting(field, generation)
@@ -3570,6 +3682,7 @@ impl Cagents {
                 if self.settings_ui.reset_confirm {
                     return Task::none();
                 }
+                self.settings_ui.close_popups();
                 self.settings_ui.reset_confirm = true;
                 self.settings_ui.reset_keyboard_nav = Some(self.core.keyboard_nav());
                 self.core.set_keyboard_nav(false);
@@ -4075,6 +4188,29 @@ impl Cagents {
         task
             })();
         Task::batch([settled, task])
+    }
+
+    /// Says what the system did with a page it was handed, with any `details`
+    /// of why it was.
+    pub(super) fn note_system_open(
+        &mut self,
+        opened: file_manager::Opened,
+        details: Option<String>,
+    ) {
+        let notice = match opened {
+            file_manager::Opened::WithApplication => {
+                TransientNotice::success(Raised::Asked, "Opened in the system browser")
+            }
+            file_manager::Opened::ShownInFolder(held) => {
+                TransientNotice::warning(Raised::Asked, held.notice("This file"))
+            }
+            // The person closed the desktop's chooser: nothing to report.
+            file_manager::Opened::Dismissed => return,
+        };
+        self.status = Some(match details {
+            Some(details) => notice.with_details(details),
+            None => notice,
+        });
     }
 
     pub(super) fn owe_projection(&mut self, owed: OwedProjection) {
