@@ -2095,8 +2095,11 @@ pub fn update<'a, Message: Clone + 'static>(
                             shell.publish(message);
                         }
 
-                        focus.updated_at = Instant::now();
-                        LAST_FOCUS_UPDATE.with(|x| x.set(focus.updated_at));
+                        let updated_at = Instant::now();
+                        if let Some(focus) = state.is_focused.as_mut() {
+                            focus.updated_at = updated_at;
+                        }
+                        LAST_FOCUS_UPDATE.with(|x| x.set(updated_at));
 
                         let value = if is_secure {
                             unsecured_value.secure()
@@ -2418,7 +2421,8 @@ pub fn update<'a, Message: Clone + 'static>(
         Event::Window(window::Event::RedrawRequested(now)) => {
             if state.is_focused() && !state.is_read_only && (on_input.is_some() || manage_value) {
                 let mut pasted = false;
-                for text in state.pending_paste.drain_ready() {
+                let ready: Vec<_> = state.pending_paste.drain_ready().collect();
+                for text in ready {
                     let filtered = pasted_text(&text, keeps_lines);
                     let content = Value::new(&filtered);
                     if state.paste_held {
