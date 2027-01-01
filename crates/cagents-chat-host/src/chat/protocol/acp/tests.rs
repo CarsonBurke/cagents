@@ -4577,6 +4577,38 @@ fn a_replayed_image_without_a_label_adds_no_words() {
     }
 }
 
+/// A file sent with an image isn't in the list of images.
+#[test]
+fn a_file_beside_a_replayed_image_leaves_the_words_as_written() {
+    let directory = tempfile::tempdir().unwrap();
+    let paths = ["shot.png", "notes.txt"].map(|name| directory.path().join(name));
+    std::fs::write(&paths[0], super::super::file_references::tests::PIXEL).unwrap();
+    std::fs::write(&paths[1], "Notes").unwrap();
+    let mut acp = adapter(&[], None);
+    ready(&mut acp);
+    let step = acp
+        .command(Command::Prompt {
+            text: "What is this?".into(),
+            attachments: paths.map(crate::chat::Attachment::file).to_vec(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    let sent = only_write(&step)["params"]["prompt"].clone();
+    assert_eq!(sent[1]["type"], "image");
+    assert_eq!(sent[2]["type"], "resource_link");
+
+    let mut reopened = adapter(&[], Some("s"));
+    reopened.session = Some("s".into());
+    reopened.replay = Some(history::Replay::default());
+    for content in sent.as_array().unwrap() {
+        let chunk = json!({"sessionUpdate": "user_message_chunk", "content": content});
+        reopened.receive(update("s", chunk)).unwrap();
+    }
+    let (items, _, _) = reopened.replay.take().unwrap().finish();
+    assert_eq!(items.len(), 3, "{items:?}");
+    assert!(matches!(&items[0].content, ItemContent::Text { text, .. } if text == "What is this?"));
+}
+
 /// What a file says isn't what the reader wrote, wherever the agent puts it in
 /// their message.
 #[test]
