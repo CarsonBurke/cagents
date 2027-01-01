@@ -308,6 +308,8 @@ pub enum Action {
     /// Shows all of the command of the selected automation's trigger, or only
     /// its start.
     ToggleTriggerCommand(TriggerId),
+    /// The same of one of the other triggers the open form keeps, by its place.
+    ToggleOtherCommand(usize),
     /// Shows or hides the prompt the open run's agent was sent.
     ToggleRunPrompt,
     /// Has its runs follow this saved command, or the instructions written
@@ -992,6 +994,8 @@ pub struct Draft {
     gone_checkout: Option<usize>,
     pinned: bool,
     extra_triggers: Vec<When>,
+    /// Those of them whose long commands show whole, by their place.
+    commands_open: HashSet<usize>,
     /// Which trigger is which, the first one's and then the others', as saved.
     trigger_ids: Vec<TriggerId>,
     last_trigger_id: TriggerId,
@@ -1084,6 +1088,7 @@ impl Draft {
             gone_checkout: None,
             pinned: false,
             extra_triggers: Vec::new(),
+            commands_open: HashSet::new(),
             trigger_ids: Vec::new(),
             last_trigger_id: 0,
             trigger: 0,
@@ -6124,6 +6129,12 @@ impl State {
                 let command = (self.selected.as_ref()?.id, trigger);
                 if !self.commands_open.remove(&command) {
                     self.commands_open.insert(command);
+                }
+            }
+            Action::ToggleOtherCommand(index) => {
+                let open = &mut self.draft.as_mut()?.commands_open;
+                if !open.remove(&index) {
+                    open.insert(index);
                 }
             }
             Action::ToggleRunPrompt => {

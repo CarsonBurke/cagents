@@ -9360,6 +9360,16 @@ fn its_other_triggers_are_named() {
     let state = editing_placed(&saved);
     let outline = Outline::of(&state, 900.0, 2400.0);
     assert!(outline.says("check-inbox --unread"));
+
+    // A long command is cut short there too, until asked for.
+    let script = "one\ntwo\nthree\nfour";
+    saved.definition.bot.extra_triggers = vec![shell_trigger(script)];
+    let mut state = editing_placed(&saved);
+    let outline = Outline::of(&state, 900.0, 2400.0);
+    outline.text("1 more line");
+    assert!(!outline.says(script));
+    assert!(state.update(Action::ToggleOtherCommand(0)).is_none());
+    assert!(Outline::of(&state, 900.0, 2400.0).says(script));
 }
 
 /// Restoring the default keeps the folder of its own, and the pin.
