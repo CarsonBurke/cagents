@@ -101,6 +101,52 @@ fn a_chosen_mode_replaces_the_switches_that_would_outrank_it() {
     assert_eq!(launch.arguments, ["--approval-policy", "auto-approve"]);
 }
 
+/// A chat asks as its mode says even where the person's settings skip every
+/// approval, so its terminal is given the same.
+#[test]
+fn a_vibe_chats_terminal_keeps_its_mode_whatever_the_persons_settings_say() {
+    use crate::agent::vibe::BYPASS_ENV;
+    let id = "98608bab-5eb6-4cf5-8f9b-46019bf29df7";
+    let mut launch = Launch {
+        provider: Provider::Vibe,
+        recipe: recipe(&["--model", "m"]),
+        session_id: Some(id.into()),
+        draft_model: None,
+    };
+    launch.recipe.program = "vibe".into();
+    for named in [None, Some("true")] {
+        if let Some(value) = named {
+            let variable = (BYPASS_ENV.to_owned(), value.to_owned());
+            launch.recipe.environment.extend([variable]);
+        } else {
+            launch.recipe.unset_environment.insert(BYPASS_ENV.into());
+        }
+        for mode in [None, Some("default"), Some("bypassPermissions")] {
+            let terminal = launch.terminal_recipe_with_permission_mode(mode).unwrap();
+            assert_eq!(
+                terminal.environment.get(BYPASS_ENV).map(String::as_str),
+                Some("false")
+            );
+            assert!(!terminal.unset_environment.contains(BYPASS_ENV));
+            assert_eq!(
+                acp_permission_mode(&terminal, Provider::Vibe).as_deref(),
+                mode
+            );
+            assert!(launch.resumes_in_terminal(&terminal), "{mode:?}");
+
+            // One that an older daemon opened, and nothing else.
+            let mut older = terminal;
+            older.environment = launch.recipe.environment.clone();
+            older.unset_environment = launch.recipe.unset_environment.clone();
+            assert!(launch.resumes_in_terminal(&older), "{mode:?}");
+            older
+                .environment
+                .insert("VIBE_HOME".into(), "/other".into());
+            assert!(!launch.resumes_in_terminal(&older), "{mode:?}");
+        }
+    }
+}
+
 /// A recipe that runs as the person whose home is `home`.
 #[cfg(any(feature = "host", feature = "ui"))]
 fn recipe_at(home: &std::path::Path, arguments: &[&str]) -> LaunchRecipe {

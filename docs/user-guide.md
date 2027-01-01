@@ -3436,7 +3436,8 @@ A chat offers what its agent supports:
   `/retry`, stop, and images where it accepts them. Chats need the `vibe-acp`
   program that is installed with `vibe`. A chat asks as the mode beside its
   message box says, even if `bypass_tool_permissions` is on in your Mistral Vibe
-  settings; choose **Auto-approve** to be asked nothing. Mistral Vibe offers
+  settings, and so does the terminal you open it in; choose **Auto-approve** to be
+  asked nothing. Mistral Vibe offers
   **Smart approve** only to some accounts. Messages sent while it works wait for
   the next turn. Sign in with `vibe --setup`. All its chats use that sign-in:
   cagents can't add more Mistral Vibe accounts, and shows no usage limits for it.

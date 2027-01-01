@@ -1271,12 +1271,10 @@ impl Runtime {
                     })
                 })
                 .map(|mode| chat::permission_mode::label(provider, mode));
+            let unchosen = mode.is_none() && !must_choose && self.keeps_own_permissions();
             let known: Option<Cow<'a, str>> = match mode {
                 Some(mode) => Some(mode.to_owned().into()),
-                None if !must_choose && self.keeps_own_permissions() => {
-                    Some(chat::permission_mode::own(provider).into())
-                }
-                None => None,
+                None => unchosen.then(|| chat::permission_mode::unchosen(provider).into()),
             };
             let next = self.permission_mode_from_next_turn();
             let (label, name) = if must_choose {
@@ -1342,6 +1340,10 @@ impl Runtime {
                 );
                 if let Some(keeps) = self.turn_keeps_mode() {
                     tooltip = tooltip.note(keeps);
+                } else if unchosen
+                    && let Some(note) = chat::permission_mode::unchosen_note(provider)
+                {
+                    tooltip = tooltip.note(note);
                 }
                 // A narrower pane has no room for it, and the menu offers the
                 // same.

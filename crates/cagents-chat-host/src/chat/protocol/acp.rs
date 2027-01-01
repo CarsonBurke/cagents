@@ -457,12 +457,10 @@ fn prepare_startup(
         spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
     }
     if launch.provider == crate::agent::Provider::Vibe {
-        // Settings that skip every approval would do so in the modes that ask
-        // too, while the chat shows one of those. Auto-approve still asks
-        // nothing.
-        use crate::agent::vibe::BYPASS_ENV;
-        spec.environment.insert(BYPASS_ENV.into(), "false".into());
-        spec.unset_environment.remove(BYPASS_ENV);
+        crate::agent::vibe::hold_approval_policy(
+            &mut spec.environment,
+            &mut spec.unset_environment,
+        );
     }
     let bypass = startup.bypass;
     let permission_arguments = if bypass {

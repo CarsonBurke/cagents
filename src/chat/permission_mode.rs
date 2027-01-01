@@ -317,6 +317,24 @@ pub fn own(provider: Provider) -> String {
     format!("{}’s own permissions", provider.label())
 }
 
+/// What a chat of `provider` starts in where nobody chose, for one whose mode
+/// cagents can't tell before it runs. A Mistral Vibe chat doesn't go by all of
+/// the person's own settings; see [`unchosen_note`].
+pub fn unchosen(provider: Provider) -> String {
+    match provider {
+        Provider::Vibe => format!("{}’s default permissions", provider.label()),
+        _ => own(provider),
+    }
+}
+
+/// What to say beside [`unchosen`] where the person's own settings could have
+/// them expect something else.
+pub fn unchosen_note(provider: Provider) -> Option<&'static str> {
+    (provider == Provider::Vibe).then_some(
+        "bypass_tool_permissions in your Mistral Vibe settings doesn’t apply to chats. Choose Auto-approve to be asked nothing.",
+    )
+}
+
 fn generic_label(mode: &str) -> &str {
     match mode {
         "default" | "manual" => "Ask before edits",
