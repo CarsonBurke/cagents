@@ -2889,7 +2889,7 @@ pub(super) mod tests {
     /// never that a message is needed to read it.
     #[test]
     fn a_chat_without_a_saved_page_connects_without_a_message() {
-        for provider in [Provider::Antigravity, Provider::Muse, Provider::Omp] {
+        for provider in [Provider::Muse, Provider::Omp] {
             let mut app = sized_app();
             let card = live_chat_for_provider(&mut app, provider, Some(THREAD));
             let session = chat_runtime(&app, card).session.clone();

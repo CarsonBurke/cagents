@@ -1257,7 +1257,16 @@ fn load_saved_page(session: &Session) -> Result<LoadedHistory, chat::protocol::S
             }
         }
     }
-    load_history_adapter(chat::protocol::create_history_for_start(&session.launch)?)
+    chat::protocol::create_history_for_start(&session.launch)
+        .and_then(load_history_adapter)
+        .map_err(
+            |error| match chat::protocol::saved_transcript(&session.launch) {
+                Ok(chat::protocol::SavedTranscript::Missing) => {
+                    chat::protocol::SetupError::Unavailable(chat::failure::HISTORY_NOT_SAVED.into())
+                }
+                _ => error,
+            },
+        )
 }
 
 fn load_automation_history(
@@ -1366,7 +1375,7 @@ pub(in crate::host) fn open_saved_history(
         || session.native_continuity.retains_provider()
     {
         return Err(error(
-            "Read-only history must name a saved Claude or Codex conversation",
+            "Read-only history must name a conversation that its provider saved",
         ));
     }
     let attachment = {

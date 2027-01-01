@@ -1297,6 +1297,11 @@ impl Cagents {
         }
     }
 
+    /// The open slot picker mode, if any.
+    pub(super) fn slot_pick(&self) -> Option<slots::Pick> {
+        self.palette.slot_pick
+    }
+
     /// The slot card currently being replaced by the open slot picker, if any.
     pub(super) fn slot_picker_target(&self) -> Option<CardId> {
         match self.palette.slot_pick {
@@ -1332,6 +1337,11 @@ impl Cagents {
         // Checked here rather than dispatched, so a refusal stays in the
         // palette rather than reaching the window's notices.
         if let Message::Slots(slots::Action::Choose { pick, card }) = message {
+            if !self.slots_shown()
+                || (matches!(pick, slots::Pick::Replace(_)) && self.picked_slot(pick).is_none())
+            {
+                return self.update_palette(Action::Close);
+            }
             let Some(placement) = self.slot_pick_placement(pick, card) else {
                 if self.status.is_none() {
                     drop(self.unavailable_palette_result());
@@ -3188,7 +3198,7 @@ impl Cagents {
             Some(slots::Pick::Add) => "Filter open panes for a new slot".into(),
             Some(pick) => match self.picked_slot(pick) {
                 Some(slot) => format!("Filter open panes for slot {}", slot + 1).into(),
-                None => "That slot has left the workspace. Press Escape to close.".into(),
+                None => "Filter open panes".into(),
             },
             None if self.palette.move_pane.is_some() && self.palette.move_elsewhere => {
                 "Move pane to another project's channel".into()

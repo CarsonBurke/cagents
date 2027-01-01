@@ -486,13 +486,15 @@ impl Runtime {
         };
         // Read again whenever the picker opens and whenever the window is
         // returned to while it is open, as after editing a settings file.
-        let mut content = vec![
-            design::caption("Changes apply to this running chat. Rules from account, project and managed settings remain in effect.")
+        let mut content = Vec::new();
+        if form.page == Page::Rules {
+            content.push(
+                design::caption(
+                    "Applies to this chat alongside saved settings. Deny and Ask take precedence.",
+                )
                 .width(Length::Fill)
                 .into(),
-        ];
-        if form.page == Page::Rules {
-            content.push(design::caption("Rules request Allow, Ask or Deny for matching tools. Deny and Ask take precedence; Auto may still review shell commands.").into());
+            );
             content.push(crate::ui_controls::segmented_compact(
                 [
                     chat::PermissionBehavior::Allow,
@@ -506,12 +508,22 @@ impl Runtime {
                 })
                 .collect(),
             ));
+            let add_rule = (enabled && !form.rule.trim().is_empty()).then(|| {
+                action(Action::PermissionSetting(
+                    target,
+                    chat::PermissionSettingsUpdate::AddRule {
+                        behavior: form.behavior,
+                        rule: form.rule.trim().into(),
+                    },
+                ))
+            });
             content.push(
                 crate::ui_controls::field::text(
                     "e.g. Bash(npm test) or WebFetch(domain:example.com)",
                     form.rule.as_str(),
                 )
                 .on_input(move |text| action(Action::PermissionRuleText(target, text)))
+                .on_submit_maybe(add_rule.clone().map(|submit| move |_| submit.clone()))
                 .into(),
             );
             content.push(
@@ -522,15 +534,7 @@ impl Runtime {
                     } else {
                         UNAVAILABLE
                     })
-                    .on_press_maybe((enabled && !form.rule.trim().is_empty()).then(|| {
-                        action(Action::PermissionSetting(
-                            target,
-                            chat::PermissionSettingsUpdate::AddRule {
-                                behavior: form.behavior,
-                                rule: form.rule.trim().into(),
-                            },
-                        ))
-                    }))
+                    .on_press_maybe(add_rule)
                     .into(),
             );
             if settings.rules.is_empty() {
@@ -575,13 +579,32 @@ impl Runtime {
                 );
             }
         } else {
-            content.push(design::caption("Tell Auto which repositories, services or destinations belong to your environment. This adds context to its safety review; hard blocks still apply.").into());
+            content.push(
+                design::caption(
+                    "Applies to this chat. Describe trusted repos or services for Auto's safety review; hard blocks still apply.",
+                )
+                .width(Length::Fill)
+                .into(),
+            );
+            let add_environment = (enabled && !form.environment.trim().is_empty()).then(|| {
+                action(Action::PermissionSetting(
+                    target,
+                    chat::PermissionSettingsUpdate::AddEnvironment {
+                        text: form.environment.trim().into(),
+                    },
+                ))
+            });
             content.push(
                 crate::ui_controls::field::text(
                     "e.g. Source control: github.com/my-org and its repositories",
                     form.environment.as_str(),
                 )
                 .on_input(move |text| action(Action::PermissionEnvironmentText(target, text)))
+                .on_submit_maybe(
+                    add_environment
+                        .clone()
+                        .map(|submit| move |_| submit.clone()),
+                )
                 .into(),
             );
             content.push(
@@ -592,14 +615,7 @@ impl Runtime {
                     } else {
                         UNAVAILABLE
                     })
-                    .on_press_maybe((enabled && !form.environment.trim().is_empty()).then(|| {
-                        action(Action::PermissionSetting(
-                            target,
-                            chat::PermissionSettingsUpdate::AddEnvironment {
-                                text: form.environment.trim().into(),
-                            },
-                        ))
-                    }))
+                    .on_press_maybe(add_environment)
                     .into(),
             );
             if settings.environment.is_empty() {
@@ -1004,6 +1020,119 @@ mod tests {
         assert!(
             viewport_height < PERMISSIONS_POPOVER_MAX_HEIGHT,
             "all six Claude modes and stacked default footer should fit without scrolling: height={viewport_height}"
+        );
+    }
+
+    #[test]
+    fn permission_settings_inputs_submit_on_enter_and_use_concise_copy() {
+        use super::super::test_support::{a11y_nodes, centre, click, coded_key, laid_out, texts};
+        use iced::advanced::{Layout, Shell, clipboard, mouse};
+        use iced::keyboard;
+
+        let (mut runtime, _handle) = view::tests::furnished_runtime();
+        let target = runtime.target;
+        Arc::make_mut(&mut runtime.snapshot).permissions = Some(chat::PermissionSettings {
+            rules: Vec::new(),
+            environment: Vec::new(),
+        });
+
+        let submit_enter = |runtime: &Runtime, enabled: bool| -> Vec<Message> {
+            let renderer = crate::app::tests::headless_renderer();
+            let viewport = iced::Rectangle::with_size(iced::Size::new(520.0, 700.0));
+            let mut element = runtime.permissions_view(enabled, 520.0, None);
+            let (mut tree, node) = laid_out(&mut element, &renderer, viewport.size());
+            // Focus the single-line text input by clicking it via a11y bounds.
+            let a11y = element.as_widget().a11y_nodes(
+                Layout::new(&node),
+                &tree,
+                mouse::Cursor::Unavailable,
+            );
+            let input_bounds = a11y_nodes(&a11y)
+                .find(|n| n.node().role() == iced_accessibility::accesskit::Role::TextInput)
+                .and_then(|n| n.node().bounds())
+                .expect("text input present");
+            let mut messages = vec![];
+            click(
+                &mut element,
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                mouse::Cursor::Available(centre(input_bounds)),
+                &viewport,
+                &mut messages,
+            );
+            messages.clear();
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &iced::Event::Keyboard(coded_key(
+                    keyboard::key::Named::Enter,
+                    keyboard::key::Code::Enter,
+                )),
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &viewport,
+            );
+            messages
+        };
+
+        // Rules tab: concise single intro caption, Enter submits when non-empty & enabled.
+        runtime.permissions_form.page = Page::Rules;
+        let mut rules_view = runtime.permissions_view(true, 520.0, None);
+        let rules_texts = texts(&mut rules_view, iced::Size::new(520.0, 700.0));
+        drop(rules_view);
+        assert!(
+            rules_texts.iter().any(|t| t
+                == "Applies to this chat alongside saved settings. Deny and Ask take precedence."),
+            "Rules tab shows one crisp intro line: {rules_texts:?}"
+        );
+        assert!(
+            !rules_texts
+                .iter()
+                .any(|t| t.contains("Changes apply to this running chat.")),
+            "stacked intro paragraph removed: {rules_texts:?}"
+        );
+
+        // Empty input ignores Enter.
+        runtime.permissions_form.rule = "   ".into();
+        assert!(submit_enter(&runtime, true).is_empty());
+
+        // Non-empty input submits AddRule on Enter when enabled, ignored when disabled.
+        runtime.permissions_form.behavior = chat::PermissionBehavior::Allow;
+        runtime.permissions_form.rule = " Bash(npm test) ".into();
+        assert!(submit_enter(&runtime, false).is_empty());
+        let sent = submit_enter(&runtime, true);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Message::ChatUi(Action::PermissionSetting(
+                    found,
+                    chat::PermissionSettingsUpdate::AddRule {
+                        behavior: chat::PermissionBehavior::Allow,
+                        rule,
+                    }
+                ))] if *found == target && rule == "Bash(npm test)"
+            ),
+            "Enter on Rules input submits AddRule: {sent:?}"
+        );
+
+        // Auto context tab: Enter submits AddEnvironment when non-empty & enabled.
+        runtime.permissions_form.page = Page::Environment;
+        runtime.permissions_form.environment = "  github.com/my-org  ".into();
+        assert!(submit_enter(&runtime, false).is_empty());
+        let sent = submit_enter(&runtime, true);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Message::ChatUi(Action::PermissionSetting(
+                    found,
+                    chat::PermissionSettingsUpdate::AddEnvironment { text }
+                ))] if *found == target && text == "github.com/my-org"
+            ),
+            "Enter on Auto context input submits AddEnvironment: {sent:?}"
         );
     }
 }

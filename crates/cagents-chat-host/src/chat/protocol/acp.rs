@@ -43,7 +43,7 @@ use crate::notifications::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod adapter;
@@ -59,6 +59,8 @@ pub mod muse;
 pub mod opencode;
 mod prompt;
 mod rpc;
+pub(super) mod saved_history;
+mod saved_steps;
 mod subagent_records;
 mod subagents;
 #[cfg(test)]

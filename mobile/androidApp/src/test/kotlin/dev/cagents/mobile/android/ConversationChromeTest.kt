@@ -94,6 +94,26 @@ class ConversationChromeTest {
     }
 
     @Test
+    fun aRefusedRestartIsMarkedWhileTheListStillSaysIdle() {
+        val idle = Session("s", provider = "claude", activity = Activity.Idle)
+        val view = ConversationView.of(RemoteState(sessions = listOf(idle)), "desk", "s")
+        val stopped = ConversationState(activity = Activity.Idle, ready = true, standing = AgentStanding.Failed, error = "The agent couldn't start.")
+        val failed = SessionHeading.of(view, stopped, worktree = null)
+        assertEquals(listOf("Failed"), failed.status)
+        assertTrue(failed.failed)
+        val restarted = SessionHeading.of(view, stopped.copy(standing = null, error = null), worktree = null)
+        assertEquals(listOf("Idle"), restarted.status)
+        assertFalse(restarted.failed)
+        val limited = SessionHeading.of(view, stopped, worktree = null, limit = "Out of usage until 18:00")
+        assertEquals(listOf("Out of usage until 18:00"), limited.status)
+        assertTrue(limited.limited)
+        assertFalse(limited.failed)
+        val offline = SessionHeading.of(view, stopped, worktree = null, listed = AgentStanding.NotConnected)
+        assertEquals(listOf("Not connected"), offline.status)
+        assertFalse(offline.failed)
+    }
+
+    @Test
     fun aChatOutOfUsageSaysUntilWhenAndHasNotFailed() {
         val idle = Session("s", provider = "claude", title = "Find the flaky test", activity = Activity.Idle)
         val view = ConversationView.of(RemoteState(sessions = listOf(idle)), "desk", "s")

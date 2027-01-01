@@ -784,14 +784,17 @@ impl Connection {
         Ok(())
     }
 
-    /// Go on with the conversation as the daemon hosts it now, resumed first
-    /// where `resume` says so, on a connection of its own. The phone keeps the
-    /// watch it opened: it hears only what differs from what it has. On an
-    /// error everything stays as it was.
+    /// Go on with the conversation as the daemon hosts it now, resuming it
+    /// only for a command. The phone keeps its watch and hears only what
+    /// changed, including a refused restart.
     ///
     /// What the previous connection was asked is left for [`Self::ask_again`].
-    fn reopen(&mut self, followed: &mut Followed, resume: bool) -> Result<(), api::Error> {
-        let purpose = if !resume {
+    fn reopen(
+        &mut self,
+        followed: &mut Followed,
+        command: Option<&chat::Command>,
+    ) -> Result<(), api::Error> {
+        let purpose = if command.is_none() {
             OpenFor::Read
         } else if self.starts_work
             && followed.snapshot.exited
@@ -865,12 +868,11 @@ impl Connection {
                 self.publish(followed, None);
                 Ok(())
             }
-            Err(error) => {
-                if restarting && error.code != api::ErrorCode::NotWatchable {
-                    // The app also shows the refusal briefly. Keep it beside
-                    // the conversation and draft until the next start.
-                    followed.mirror.resume_failure = Some(error.message.clone());
-                    self.publish(followed, None);
+            Err(mut error) => {
+                if error.code != api::ErrorCode::NotWatchable
+                    && let Some(command) = command
+                {
+                    self.restart_refused(followed, command, &mut error);
                 }
                 // Stopped meanwhile, which only reached the other connection.
                 if self.socket.register(&self.stream).is_err() {
@@ -879,6 +881,18 @@ impl Connection {
                 Err(error)
             }
         }
+    }
+
+    /// The app shows the reply briefly. Keep the same reason beside the
+    /// conversation and unsent draft while the agent is still stopped.
+    fn restart_refused(
+        &self,
+        followed: &mut Followed,
+        command: &chat::Command,
+        error: &mut api::Error,
+    ) {
+        followed.mirror.restart_refused(command, error);
+        self.publish(followed, None);
     }
 
     /// Whether a message still starts the chat, whose provider ended, again.
@@ -1125,9 +1139,11 @@ impl Connection {
             if resumed {
                 // Going on with what was only paused starts nothing new.
                 if !followed.snapshot.provider_parked && !self.starts_work {
-                    return Err(super::not_allowed("start work"));
+                    let mut error = super::not_allowed("start work");
+                    self.restart_refused(followed, &command, &mut error);
+                    return Err(error);
                 }
-                self.reopen(followed, true)?;
+                self.reopen(followed, Some(&command))?;
             }
             Ok((command, resumed))
         });
@@ -1324,7 +1340,7 @@ impl Connection {
                     // A paused conversation may have been resumed elsewhere
                     // under the same identity.
                     if translate::resumable(&followed.snapshot)
-                        && self.reopen(followed, false).is_ok()
+                        && self.reopen(followed, None).is_ok()
                     {
                         return self.ask_again(followed, None);
                     }
@@ -1554,7 +1570,12 @@ impl Connection {
                         && error.message == chat::failure::PARKED_BEFORE_INPUT
             ) =>
             {
-                if let Err(error) = self.reopen(followed, true) {
+                let command = match request.as_ref() {
+                    ClientRequest::ChatDeliver { command, .. }
+                    | ClientRequest::ChatCommand { command, .. } => command,
+                    _ => unreachable!("only a chat command is retried after a pause"),
+                };
+                if let Err(error) = self.reopen(followed, Some(command)) {
                     if let Some(attached) = attached {
                         attached.files.refused();
                     }
