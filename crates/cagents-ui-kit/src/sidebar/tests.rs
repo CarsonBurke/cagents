@@ -7864,8 +7864,16 @@ impl PanelKeys {
         self.captured = captured;
         // The commit box drops its text selection whenever the keyboard is
         // elsewhere, which asks nothing about the files.
-        messages
-            .retain(|message| !matches!(message, SidebarAction::CommitSubjectEditorAction { .. }));
+        messages.retain(|message| {
+            !matches!(
+                message,
+                SidebarAction::CommitSubjectEditorAction { .. }
+                    | SidebarAction::CommitEditorAction {
+                        action: cosmic::iced::widget::text_editor::Action::ClearSelection,
+                        ..
+                    }
+            )
+        });
         messages
     }
 
@@ -8359,8 +8367,8 @@ fn dismissing_an_offer_puts_the_keyboard_on_the_row_that_had_it() {
     );
 }
 
-/// The commit box goes with the last change, its description with the
-/// message, and the publish form with what it was opened for.
+/// The commit box goes with the last change, and the publish form with what it
+/// was opened for.
 #[test]
 fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
     let key = main_key();
@@ -8395,7 +8403,11 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
         &PanelScope::Standalone.entity("panel.commit.description", id),
     );
     panel.state.apply(&message(""));
-    panel.assert_on(&left, ChangeArea::Unstaged, "a.rs");
+    assert_eq!(
+        panel.focused_id(&left),
+        Some(PanelScope::Standalone.entity("panel.commit.description", id)),
+        "the description stays while there are files to commit"
+    );
 
     let mut panel = PanelKeys::new();
     panel.state.apply(&SidebarAction::OpenPublish {
@@ -8417,6 +8429,8 @@ fn a_control_that_goes_once_used_leaves_the_keyboard_on_the_rows() {
 fn a_stash_that_goes_leaves_the_keyboard_on_the_files_or_the_next_delete() {
     let stash = |seed: u8| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some("main".into()),
         message: format!("stash {seed}"),
         unix_seconds: 0,
@@ -21391,6 +21405,8 @@ fn stashes_are_listed_this_branch_s_first_and_deleted_only_once_confirmed() {
     let mut source = SourceControlModel::ready(key.clone(), &without_conflict);
     let stash = |seed: u8, branch: &str, message: &str| Stash {
         oid: oid_of(seed),
+        parent: None,
+        untracked: None,
         branch: Some(branch.into()),
         message: message.into(),
         unix_seconds: 0,
@@ -22168,10 +22184,10 @@ fn a_clean_worktree_draws_no_commit_box() {
     );
 }
 
-/// Until a message is begun, the box is the line it is written on. Amending
-/// needs none, so it is offered apart.
+/// Subject, Description, Commit and Amend stay visible before and after a
+/// message is typed so typing never shifts the file list beneath the box.
 #[test]
-fn an_empty_commit_box_is_one_line() {
+fn an_empty_commit_box_keeps_controls_visible() {
     let renderer = headless_renderer();
     let mut staged = snapshot();
     staged
@@ -22194,7 +22210,7 @@ fn an_empty_commit_box_is_one_line() {
             commands.iter().any(|label| label == "Amend last commit"),
         )
     };
-    assert_eq!(shown(&state), (true, false, true));
+    assert_eq!(shown(&state), (true, true, false));
     state.apply(&SidebarAction::CommitMessageChanged {
         key: main_key(),
         message: "Say something".into(),

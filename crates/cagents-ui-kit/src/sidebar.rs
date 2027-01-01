@@ -4914,6 +4914,8 @@ pub struct SidebarState {
     /// What each worktree's stash held when it was last read. A worktree
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
+    /// The stash currently expanded in each worktree's panel, with its files.
+    expanded_stash: HashMap<ActiveWorktreeKey, StashFiles>,
     git_confirmation: Option<GitConfirmation>,
     /// The changed files picked for one command on them all; read through
     /// [`Self::picked_changes`].
@@ -5364,6 +5366,25 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         stashes: Option<Vec<Stash>>,
     },
+    /// Expands or collapses a stash row to inspect its files.
+    ToggleStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
+    /// Loaded file list for an expanded stash row.
+    StashFilesRead {
+        key: ActiveWorktreeKey,
+        oid: Oid,
+        result: Result<Vec<StashFileEntry>, String>,
+    },
+    /// Opens a file diff from an expanded stash row.
+    OpenStashFile {
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        oid: Oid,
+        parent: Option<Oid>,
+    },
     /// Puts every change of the worktree aside.
     Stash {
         key: ActiveWorktreeKey,
@@ -5517,7 +5538,10 @@ impl SidebarAction {
     pub fn is_report(&self) -> bool {
         matches!(
             self,
-            Self::ListHover(_) | Self::AmendedMessageRead { .. } | Self::StashesRead { .. }
+            Self::ListHover(_)
+                | Self::AmendedMessageRead { .. }
+                | Self::StashesRead { .. }
+                | Self::StashFilesRead { .. }
         )
     }
 
@@ -5538,6 +5562,21 @@ impl SidebarAction {
                 | Self::CancelGitConfirmation
         )
     }
+}
+
+/// One file inside an expanded stash, with the commit pair needed to diff it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashFileEntry {
+    pub entry: crate::repository::DiffEntry,
+    pub basis_oid: Oid,
+    pub basis_parent: Option<Oid>,
+}
+
+/// The currently expanded stash in a worktree's Source Control panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashFiles {
+    pub oid: Oid,
+    pub result: Option<Result<Vec<StashFileEntry>, String>>,
 }
 
 /// One position in a row or column that may be empty.

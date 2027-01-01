@@ -503,7 +503,7 @@ floats over the side. The sidebar's edge works the same way.
   editors, **Show in file manager** on this computer, **Copy branch**, and the
   folder's details: the project, its path and the branch with its upstream. While a tab of
   changes is shown it also has **Fetch**, and on **Changes** it has **Stash
-  changes**, **Amend last commit** and how the changes are listed.
+  changes** and how the changes are listed.
 - One row of tabs switches between the worktree's **Changes**, **Branch**,
   **History** and **Files**. When the header names a computer or a folder, the
   tabs' section has a header of its own beneath, whose **⋯** menu has what acts on
@@ -531,7 +531,7 @@ floats over the side. The sidebar's edge works the same way.
 ### Stage, commit and push
 
 To commit, open **Changes**, write a **Commit subject** and choose the commit button
-that appears under it. With nothing staged it commits every
+under it. With nothing staged it commits every
 change. To commit only some, point at each of those files first and click the
 **+** that appears to stage it.
 
@@ -547,7 +547,8 @@ To put every change aside for later, new files too, choose **Stash changes** in
 the inspector's **⋯** menu. While **Untracked** is folded, open it first: stashing and
 committing every change wait until your new files are listed. Ignored files stay.
 **Stashes**, below the changes, lists what was put aside, by you or by an agent, in
-any worktree of the repository. **Restore** brings one back into the worktree you are
+any worktree of the repository. Click one to list its files, and a file to see its
+diff. **Restore** brings one back into the worktree you are
 in and takes it off the list. If you have changes to the same files, commit or stash
 those first. If it conflicts with what was committed since, it stays on the list until
 you delete it.
@@ -633,8 +634,7 @@ The inspector's tabs and its search:
   **History** (commits, their changed files, and diffs against the first parent, or
   the empty tree for an initial commit). Right-click a commit in History to copy
   its ID or its whole message, or to open the **New worktree** dialog with that
-  commit as the base. The commit form has a subject, and an optional description
-  once you begin one.
+  commit as the base. The commit form has a subject and an optional description.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
@@ -679,7 +679,8 @@ watch the files, as on a network drive, they can be a minute behind.
 
 **Open or create pull request** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
-the button says so. It never pushes the branch your work lands on. If you
+the button says so. As you type a head or base branch, it suggests existing ones.
+It never pushes the branch your work lands on. If you
 committed there, choose **New worktree from this branch** in the same menu
 first: the new branch has your commits. If the branch was published but the pull
 request wasn't created, cagents says so.
