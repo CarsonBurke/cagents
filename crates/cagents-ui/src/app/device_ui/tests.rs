@@ -6844,12 +6844,18 @@ fn repository_open_in_system_app_copies_remote_file_and_respects_device_refusal(
         away_card,
         super::super::device_keys::away(),
     );
-    app.status = None;
     drop(
         app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
             card: away_card,
         })),
     );
     assert!(app.external_opens.device_file_opens.is_empty());
-    assert!(app.status.is_some(), "other-device pane should be refused");
+    let refusal =
+        super::super::device_refusals::elsewhere_notice(super::super::device_keys::away());
+    assert!(
+        app.notices
+            .recent()
+            .any(|entry| entry.notice.message == refusal),
+        "other-device pane should be refused"
+    );
 }
