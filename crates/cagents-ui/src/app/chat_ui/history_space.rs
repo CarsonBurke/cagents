@@ -97,6 +97,7 @@ struct Attempt {
 /// What a chat said and held as its earlier messages were asked for.
 #[derive(Default)]
 pub(super) struct AskedOver {
+    asked: bool,
     error: Option<String>,
     /// The first item, by its ID.
     first: Option<String>,
@@ -538,6 +539,7 @@ impl Runtime {
     /// for, by which [`Self::refusal_in`] knows how that ended.
     pub(super) fn earlier_page_asked(&mut self) {
         self.page_asked_over = AskedOver {
+            asked: true,
             error: self.snapshot.error.clone(),
             first: first_item(&self.snapshot),
         };
@@ -554,7 +556,7 @@ impl Runtime {
         let asked = &self.page_asked_over;
         (earlier
             && !ends_agent(snapshot, error)
-            && asked.first.is_some()
+            && asked.asked
             && asked.first == first_item(snapshot)
             && (asked.error.as_ref() != Some(error) || self.page_refusal.as_ref() == Some(error)))
         .then(|| error.clone())
