@@ -117,6 +117,7 @@ fn state() -> ConversationState {
             text: "Also run clippy".into(),
             files: Vec::new(),
             with_agent: false,
+            timing: None,
         }],
         plan: vec![PlanStep {
             text: "Reproduce".into(),
@@ -135,6 +136,7 @@ fn state() -> ConversationState {
         permission_mode: None,
         fast_mode: None,
         finished: None,
+        last_active: None,
         background: None,
         standing: None,
     }
@@ -172,6 +174,21 @@ fn titled(verb: &str, label: &str, path: bool, tally: StepTally, count: u64) -> 
 /// One message of every shape, named.
 fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
     let session = || "8d4f2a8e-3c55-4b8e-9d2a-1f0c6b7e5a10".to_owned();
+    let queued = |message| {
+        event(Event::Conversation(Box::new(ConversationUpdate {
+            session: session(),
+            reset: false,
+            read_checkpoint: None,
+            state: ConversationState {
+                queued: vec![message],
+                ..state()
+            },
+            order: None,
+            items: Vec::new(),
+            appends: Vec::new(),
+            catalog: None,
+        })))
+    };
     let command = || "57a1eeb8-7745-47d6-ab1a-9adc040f10bb".to_owned();
     let subject = || CommandSubject {
         host: "github.com".into(),
@@ -1171,24 +1188,23 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
         ),
         (
             "event conversation with agent",
-            event(Event::Conversation(Box::new(ConversationUpdate {
-                session: session(),
-                reset: false,
-                read_checkpoint: None,
-                state: ConversationState {
-                    queued: vec![QueuedMessage {
-                        id: "q2".into(),
-                        text: "Only the unit tests".into(),
-                        files: Vec::new(),
-                        with_agent: true,
-                    }],
-                    ..state()
-                },
-                order: None,
-                items: Vec::new(),
-                appends: Vec::new(),
-                catalog: None,
-            }))),
+            queued(QueuedMessage {
+                id: "q2".into(),
+                text: "Only the unit tests".into(),
+                files: Vec::new(),
+                with_agent: true,
+                timing: None,
+            }),
+        ),
+        (
+            "event conversation next step",
+            queued(QueuedMessage {
+                id: "q3".into(),
+                text: "Start with checkout.".into(),
+                files: Vec::new(),
+                with_agent: false,
+                timing: Some(QueueTiming::NextStep),
+            }),
         ),
         (
             "event conversation",
@@ -2325,6 +2341,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                     }),
                                     limited: false,
                                     signed_out: false,
+                                    usage_state: None,
                                     offer: None,
                                 },
                                 StartAccount {
@@ -2334,6 +2351,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                     allowance: None,
                                     limited: true,
                                     signed_out: true,
+                                    usage_state: None,
                                     offer: Some(StartOffer {
                                         models: vec![ModelChoice {
                                             id: "gpt-5.5-mini".into(),
@@ -2362,6 +2380,7 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                                     allowance: None,
                                     limited: false,
                                     signed_out: false,
+                                    usage_state: None,
                                     offer: None,
                                 })
                                 .collect(),
@@ -2369,6 +2388,61 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                             preferred_account: Some("claude/system".into()),
                         }],
                         default_provider: Some("codex".into()),
+                        default_provider_replaced: None,
+                        can_create_worktrees: false,
+                        worktrees: Vec::new(),
+                    })),
+                    ..Reply::default()
+                },
+            }),
+        ),
+        (
+            "ok work options with account usage states",
+            server(ServerLine::Ok {
+                id: 99,
+                reply: Reply {
+                    start: Some(Box::new(StartOptions {
+                        providers: vec![StartProvider {
+                            id: "claude".into(),
+                            label: "Claude Code".into(),
+                            surfaces: vec![Surface::Chat],
+                            offer: StartOffer::default(),
+                            accounts: vec![
+                                StartAccount {
+                                    id: "claude/system".into(),
+                                    label: "Personal".into(),
+                                    plan: Some("Max 20x".into()),
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    usage_state: Some(UsageState::Unread),
+                                    offer: None,
+                                },
+                                StartAccount {
+                                    id: "claude/work".into(),
+                                    label: "Work".into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    usage_state: Some(UsageState::Unavailable),
+                                    offer: None,
+                                },
+                                StartAccount {
+                                    id: "claude/api".into(),
+                                    label: "API".into(),
+                                    plan: None,
+                                    allowance: None,
+                                    limited: false,
+                                    signed_out: false,
+                                    usage_state: Some(UsageState::Unreported),
+                                    offer: None,
+                                },
+                            ],
+                            default_account: None,
+                            preferred_account: None,
+                        }],
+                        default_provider: Some("claude".into()),
                         default_provider_replaced: None,
                         can_create_worktrees: false,
                         worktrees: Vec::new(),
@@ -3875,6 +3949,43 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
                     limit: Some(SessionLimit {
                         resets_at: Some(1_700_009_000_000),
                         reset: Some("3am (UTC)".into()),
+                        goes_on: false,
+                    }),
+                    active_at: Some(1_700_000_000_000),
+                    agent: None,
+                    watchable: true,
+                    terminal_watchable: false,
+                    saved_request: None,
+                }],
+                projects: None,
+            })),
+        ),
+        (
+            "event sessions waiting for usage",
+            event(Event::Sessions(Sessions {
+                sessions: vec![Session {
+                    id: session(),
+                    lineage: session(),
+                    surface: Surface::Chat,
+                    provider: Some("claude".into()),
+                    provider_label: Some("Claude Code".into()),
+                    title: Some("Fix the invoice totals".into()),
+                    project: Some("shop".into()),
+                    project_id: None,
+                    channel: None,
+                    worktree: None,
+                    directory: Some("/home/person/shop".into()),
+                    activity: Activity::Idle,
+                    waiting_for: None,
+                    background: None,
+                    standing: Some(Standing::Limited),
+                    request: None,
+                    exited: false,
+                    failure: Some("Claude session limit reached".into()),
+                    limit: Some(SessionLimit {
+                        resets_at: Some(1_700_009_000_000),
+                        reset: None,
+                        goes_on: true,
                     }),
                     active_at: Some(1_700_000_000_000),
                     agent: None,
@@ -3902,6 +4013,28 @@ fn examples() -> BTreeMap<&'static str, (Direction, Value)> {
             event(Event::Closing {
                 message: "The computer's cagents daemon is stopping.".into(),
             }),
+        ),
+        (
+            "event conversation last active",
+            event(Event::Conversation(Box::new(ConversationUpdate {
+                catalog: None,
+                session: session(),
+                reset: false,
+                read_checkpoint: None,
+                state: ConversationState {
+                    activity: Activity::Idle,
+                    busy: false,
+                    error: None,
+                    requests: Vec::new(),
+                    queued: Vec::new(),
+                    finished: None,
+                    last_active: Some(1_700_000_000_000),
+                    ..state()
+                },
+                order: None,
+                items: Vec::new(),
+                appends: Vec::new(),
+            }))),
         ),
     ])
 }

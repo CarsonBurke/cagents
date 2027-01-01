@@ -163,10 +163,11 @@ fn listed(accounts: &Accounts, now: u64) -> Option<api::Accounts> {
                 return None;
             }
             let automatic = registry.automatic(provider);
-            let usage = view
-                .names(&present)
+            // Numbered by the registry's order, then listed by name.
+            let mut named: Vec<_> = view.names(&present).into_iter().zip(&present).collect();
+            named.sort_by_cached_key(|(name, _)| account::name_order::name_order(name));
+            let usage = named
                 .into_iter()
-                .zip(&present)
                 .map(|(name, account)| api::AccountUsage {
                     id: Some(account.id().to_string()),
                     login: Some(view.login(account)),

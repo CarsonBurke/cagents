@@ -436,7 +436,7 @@ pub(in crate::app) mod tests {
     }
 
     #[test]
-    fn project_keyboard_activation_folds_or_retries_the_current_heading() {
+    fn enter_on_a_projects_heading_opens_its_page_or_reads_it_again() {
         let (mut app, project, _) = fixture();
         let enter = || {
             Message::Sidebar(SidebarAction::NavigateRow {
@@ -444,36 +444,36 @@ pub(in crate::app) mod tests {
                 key: keyboard::key::Named::Enter,
             })
         };
+        let expanded = app.sidebar_state.project_expanded(project);
         for kind in [ProjectKind::Folder, ProjectKind::Git] {
             app.sidebar_model.projects[0].kind = kind;
-            let expanded = app.sidebar_state.project_expanded(project);
             drop(app.update(enter()));
-            assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+            assert_eq!(app.project_page.project(), Some(project));
+            drop(app.open_utility_card(CardKind::Settings));
+            assert_eq!(app.project_page.project(), None);
         }
-        // Unreadable, it still folds the rows it lists.
+        // Unreadable, it still has a page, which says so.
         app.sidebar_model.projects[0].unreachable = Some("Missing folder".into());
-        let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
-        assert_eq!(app.sidebar_state.project_expanded(project), !expanded);
+        assert_eq!(app.project_page.project(), Some(project));
+        drop(app.open_utility_card(CardKind::Settings));
         assert!(!app.sidebar_model.projects[0].reloading);
         // With no rows left, it reads the project again.
         let durable = Arc::make_mut(&mut app.durable);
         durable.channels.clear();
         durable.active_channel = None;
         app.refresh_sidebar_channels();
-        let expanded = app.sidebar_state.project_expanded(project);
         drop(app.update(enter()));
-        assert_eq!(app.sidebar_state.project_expanded(project), expanded);
         assert!(app.sidebar_model.projects[0].reloading);
         drop(app.update(enter()));
+        assert_eq!(app.project_page.project(), None);
         assert_eq!(app.sidebar_state.project_expanded(project), expanded);
     }
 
-    /// Enter on a search that finds only an empty folder goes into the
-    /// folder, as a search finding a pane goes to the pane: with nothing
-    /// under its heading, there is nothing to fold.
+    /// Enter on a search that finds only a project goes to the project, as a
+    /// search finding a pane goes to the pane.
     #[test]
-    fn entering_a_search_that_finds_only_a_folder_opens_it() {
+    fn entering_a_search_that_finds_only_a_folder_opens_its_page() {
         let mut app = super::super::tests::context_inspector_test_app(true);
         let folder = ProjectId::new();
         app.sidebar_model.projects.push(
@@ -491,16 +491,13 @@ pub(in crate::app) mod tests {
             "fieldnotes".into(),
         ))));
         assert_eq!(app.visible_sidebar_rows(), [SelectionRow::Project(folder)]);
-        let expanded = app.sidebar_state.project_expanded(folder);
         drop(app.update(Message::Sidebar(SidebarAction::OpenFirstSearchResult)));
-        assert_eq!(app.sidebar_state.project_expanded(folder), expanded);
+        assert_eq!(app.project_page.project(), Some(folder));
         assert_eq!(
-            app.sidebar_state
-                .active_worktree()
-                .map(|key| key.canonical_path.clone()),
-            Some("/fieldnotes".into()),
-            "the folder's root is where the user now works"
+            app.active_workspace.as_deref(),
+            Some(Path::new("/fieldnotes"))
         );
+        assert!(app.durable.channels.is_empty(), "looking starts nothing");
     }
 
     /// Left and Right fold and unfold a project, which a search shows open
@@ -582,41 +579,40 @@ pub(in crate::app) mod tests {
         assert!(!app.modal_is_open(), "no per-member confirmation");
     }
 
-    /// Skipping the group question deletes the group at once, except where it
-    /// has something to say, and never for files on disk.
+    /// Deleting several channels, projects, or worktrees at once always asks
+    /// and never offers "Don't ask again", and worktree reviews move focus to
+    /// Cancel when a finding turns up.
     #[test]
-    fn a_skipped_group_goes_at_once_unless_blocked_or_worktrees() {
-        let skip = settings::Confirmation::DeleteSidebarSelection;
-        for blocked in [false, true] {
-            let (mut app, project, _) = fixture();
-            app.settings.set_asks(skip, false);
-            let other = ProjectId::new();
-            app.sidebar_model.projects.push(SidebarProject::new(
-                other,
-                RepositoryId::new(),
-                "Other project".into(),
-                "/other-project".into(),
-                Vec::new(),
-                Vec::new(),
-            ));
-            if blocked {
-                app.project_ui
-                    .removing
-                    .insert("/selection-project".into(), Vec::new());
-            }
-            for id in [project, other] {
-                app.select_sidebar_rows(SelectionRow::Project(id), SelectionIntent::Toggle);
-            }
-            drop(app.begin_sidebar_group_delete());
-            assert_eq!(app.sidebar_selection_ui.dialog.is_some(), blocked);
-            assert_eq!(
-                app.project_ui
-                    .removing
-                    .contains_key(Path::new("/other-project")),
-                !blocked
-            );
-            assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
-        }
+    fn group_deletion_always_confirms_without_dont_ask_again() {
+        assert_eq!(
+            dialog_ui::Question::DeleteSidebarSelection.consequence(),
+            crate::question::Consequence::Requested
+        );
+        assert_eq!(
+            dialog_ui::Question::DeleteSidebarSelection.skippable(),
+            None
+        );
+
+        let (mut app, _, ids) = fixture();
+        select(&mut app, &ids[..2]);
+        drop(app.begin_sidebar_group_delete());
+        assert!(app.sidebar_selection_ui.dialog.is_some());
+        let mut dialog = app
+            .sidebar_selection_dialog()
+            .expect("sidebar selection confirmation dialog");
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let nodes = super::super::tests::accessible_nodes(
+            &mut dialog,
+            &renderer,
+            iced::Size::new(900.0, 700.0),
+        );
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node.node().label() == Some("Don't ask again")),
+            "irreversible group deletion must not offer Don't ask again"
+        );
+
         use crate::worktree_deletion::SessionKind;
         let clean = worktree_deletion::Answer::clean;
         for (answer, focus) in [
@@ -631,7 +627,6 @@ pub(in crate::app) mod tests {
             ),
         ] {
             let (mut app, _directory) = select_worktrees();
-            app.settings.set_asks(skip, false);
             drop(app.begin_sidebar_group_delete());
             assert!(app.sidebar_selection_ui.dialog.is_some());
             // Delete waits for the reviews with the keyboard.
@@ -648,26 +643,6 @@ pub(in crate::app) mod tests {
             app.project_ui.answer_deletion_check(*second, answer);
             assert_eq!(app.sidebar_selection_focus(), Some(focus));
         }
-    }
-
-    /// A tick counts once the group goes, and not when it was held back.
-    #[test]
-    fn a_group_tick_is_remembered_only_when_the_group_goes() {
-        let kind = settings::Confirmation::DeleteSidebarSelection;
-        let (mut app, _, ids) = fixture();
-        select(&mut app, &ids[..2]);
-        drop(app.begin_sidebar_group_delete());
-        drop(app.update(Message::DontAskAgain(kind, true)));
-        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-        drop(app.update_sidebar_selection(Action::Confirm));
-        app.set_workspace_reopening(None);
-        assert!(app.sidebar_selection_ui.dialog.is_some(), "still asked");
-        assert!(app.settings.asks(kind));
-
-        drop(app.update(Message::DontAskAgain(kind, true)));
-        drop(app.update_sidebar_selection(Action::Confirm));
-        assert!(app.sidebar_selection_ui.dialog.is_none());
-        assert!(!app.settings.asks(kind));
     }
 
     /// One answer covers every project in the group, whether or not removing
@@ -1269,9 +1244,10 @@ impl Dialog {
     fn question(&self) -> dialog_ui::Question {
         match self.kind() {
             SelectionRow::Worktree(..) => dialog_ui::Question::DeleteSelectedWorktrees,
-            SelectionRow::Project(_) | SelectionRow::Channel(_) | SelectionRow::Card(_) => {
-                dialog_ui::Question::DeleteSidebarSelection
-            }
+            SelectionRow::Project(_)
+            | SelectionRow::Channel(_)
+            | SelectionRow::Card(_)
+            | SelectionRow::Bot(_) => dialog_ui::Question::DeleteSidebarSelection,
         }
     }
 
@@ -1357,7 +1333,7 @@ impl Cagents {
             !leaving.contains(*row)
                 && match **row {
                     SelectionRow::Channel(id) => !self.channel_ui.is_deleting(id),
-                    SelectionRow::Card(_) => false,
+                    SelectionRow::Card(_) | SelectionRow::Bot(_) => false,
                     SelectionRow::Project(_) | SelectionRow::Worktree(..) => true,
                 }
         };
@@ -1446,7 +1422,8 @@ impl Cagents {
                 self.handle_channel_ui(channel_ui::Action::RequestDelete(id))
             }
             // A pane row only points at a pane; the sidebar never closes it.
-            SelectionRow::Card(_) => Task::none(),
+            // A bot is removed from its page, which its menu opens.
+            SelectionRow::Card(_) | SelectionRow::Bot(_) => Task::none(),
         }
     }
 
@@ -1522,6 +1499,7 @@ impl Cagents {
                 })
             }
             SelectionRow::Card(_) => Err("Panes cannot be closed from the sidebar.".into()),
+            SelectionRow::Bot(_) => Err("Bots are removed on their pages.".into()),
         }
     }
 
@@ -1766,7 +1744,7 @@ impl Cagents {
                             worktree_deletion::Cause::Chosen,
                         )
                     }),
-                SelectionRow::Card(_) => Task::none(),
+                SelectionRow::Card(_) | SelectionRow::Bot(_) => Task::none(),
                 SelectionRow::Project(project_id) => {
                     // The group's answer covers each member.
                     self.remove_project(project_id, false)
@@ -1777,7 +1755,7 @@ impl Cagents {
                 SelectionRow::Project(_) => {
                     self.project_ui.removing.contains_key(&target.directory)
                 }
-                SelectionRow::Worktree(..) | SelectionRow::Card(_) => false,
+                SelectionRow::Worktree(..) | SelectionRow::Card(_) | SelectionRow::Bot(_) => false,
             };
         }
         // A tick is a choice only once something it covers goes ahead.
@@ -1859,8 +1837,11 @@ impl Cagents {
                     None,
                 )
             }
-            // Worktrees say theirs from their reviews; panes are never selected.
-            SelectionRow::Worktree(..) | SelectionRow::Card(_) => (None, None),
+            // Worktrees say theirs from their reviews; panes and bots are never
+            // selected.
+            SelectionRow::Worktree(..) | SelectionRow::Card(_) | SelectionRow::Bot(_) => {
+                (None, None)
+            }
         }
     }
 
@@ -1941,7 +1922,7 @@ impl Cagents {
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
                     .collect::<Vec<_>>();
-                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count, count));
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, worktrees.len()));
             }
         } else {
             let working = dialog

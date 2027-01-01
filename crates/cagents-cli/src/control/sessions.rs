@@ -7,7 +7,7 @@ use cagents::agent_execution::{
     directory::{
         Entry, Listed as Selection, Listing as DaemonListing, Member, Members, Owner,
         PanePlacement, PromptCache, Relation, Scope, SessionAccount, Sessions, Shown, Surface,
-        TtlBasis, UsageLimit, Warmth,
+        TtlBasis, UsageLimit, WakeCost, Warmth,
     },
 };
 use cagents::control::grammar::sessions::*;
@@ -257,15 +257,17 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         provider: arguments.provider,
         attention: arguments.attention,
     };
-    if let Some(channel) = arguments.channel {
+    if let Some(channel) = arguments.channel.as_deref() {
         return members(
-            super::channels::named_scope(&channel)?,
+            super::channels::named_scope(channel)?,
             arguments.all,
             limit,
             filter,
             &arguments.fields.fields,
         );
     }
+    let human = super::human_output();
+    let linked_devices = linked_devices_mode(&arguments, cagents::device::is_remote(), human);
     let containing = !arguments.all && arguments.project.is_none();
     let (scope, mut again) = if arguments.all {
         (Scope::All, "ls --all".to_owned())
@@ -285,30 +287,27 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         again.push_str(" --attention");
     }
     let selected = &arguments.fields.fields;
+    let channel_titles_wanted = arguments.rollup && human;
     // The daemon leaves sessions only `--all` shows out of this read, and
     // says how many.
-    let also = if arguments.rollup && super::human_output() {
-        AlsoRead::ChannelTitles
-    } else if arguments.all && !arguments.tree && !arguments.rollup && !cagents::device::is_remote()
-    {
-        // A tree and a rollup describe one computer's sessions, and a
-        // device's own links are not this computer's.
-        AlsoRead::Elsewhere
-    } else {
-        AlsoRead::None
-    };
     let Found {
         listing: DaemonListing::Sessions(listing),
         answerers_left_out,
         devices,
+        omitted_devices,
         channel_titles,
-    } = read_listing(Selection::Scope(scope), arguments.all, also)?
+    } = read_listing(
+        Selection::Scope(scope),
+        arguments.all,
+        channel_titles_wanted,
+        linked_devices,
+    )?
     else {
         return Err(unexpected_reply());
     };
     let mut directory = listing.context.into_sessions();
     let elsewhere = Elsewhere::join(devices, &mut directory);
-    let known_channels = if arguments.rollup && super::human_output() {
+    let known_channels = if channel_titles_wanted {
         directory_channels(&directory)
     } else {
         Vec::new()
@@ -320,8 +319,14 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Ok(listing_output(
             "sessions",
             &topology,
-            super::human_output(),
-            topology_human,
+            human,
+            |topology| {
+                append_omitted_devices(
+                    topology_human(topology),
+                    &omitted_devices,
+                    &super::format::program(),
+                )
+            },
             |topology| {
                 json!({
                     "scope": scope_word,
@@ -336,8 +341,14 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
         return Ok(listing_output(
             "sessions",
             &report,
-            super::human_output(),
-            |report| rollup_human(report, &channel_titles, &known_channels),
+            human,
+            |report| {
+                append_omitted_devices(
+                    rollup_human(report, &channel_titles, &known_channels),
+                    &omitted_devices,
+                    &super::format::program(),
+                )
+            },
             |report| {
                 json!({
                     "scope": scope_word,
@@ -358,7 +369,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
     Ok(listing_output(
         "sessions",
         &directory,
-        super::human_output(),
+        human,
         |directory| {
             let program = super::format::program();
             sessions_human(
@@ -370,6 +381,7 @@ pub(super) fn list(arguments: SessionsArgs) -> Result<CommandOutput, AppError> {
                     widened,
                     answerers_left_out,
                     elsewhere: &elsewhere,
+                    omitted_devices: &omitted_devices,
                 },
                 Bounds::new(limit),
                 now,
@@ -441,8 +453,12 @@ pub(super) fn format_member_line(member: &Member) -> String {
 }
 
 pub(super) fn format_member_line_at(member: &Member, now: u64) -> String {
+    format_member_line_with_len(member, now, super::format::MIN_ABBREVIATION)
+}
+
+fn format_member_line_with_len(member: &Member, now: u64, id_len: usize) -> String {
     let id = member.session.id.to_string();
-    let short = &id[..id.len().min(8)];
+    let short = super::format::prefix(&id, id_len);
     let provider = member
         .session
         .provider
@@ -505,14 +521,15 @@ fn push_topology_node(
     prefix: &str,
     connector: Option<&str>,
     now: u64,
+    id_len: usize,
     lines: &mut Vec<String>,
 ) {
     match connector {
         Some(connector) => lines.push(format!(
             "{prefix}{connector}{}",
-            format_member_line_at(&node.member, now)
+            format_member_line_with_len(&node.member, now, id_len)
         )),
-        None => lines.push(format_member_line_at(&node.member, now)),
+        None => lines.push(format_member_line_with_len(&node.member, now, id_len)),
     }
     let count = node.children.len();
     for (index, child) in node.children.iter().enumerate() {
@@ -523,7 +540,24 @@ fn push_topology_node(
             Some("├─ ") => format!("{prefix}│  "),
             Some(_) => format!("{prefix}   "),
         };
-        push_topology_node(child, &next_prefix, Some(child_connector), now, lines);
+        push_topology_node(
+            child,
+            &next_prefix,
+            Some(child_connector),
+            now,
+            id_len,
+            lines,
+        );
+    }
+}
+
+fn collect_topology_ids(
+    node: &cagents::agent_execution::topology::TopologyNode,
+    ids: &mut Vec<String>,
+) {
+    ids.push(node.member.session.id.to_string());
+    for child in &node.children {
+        collect_topology_ids(child, ids);
     }
 }
 
@@ -535,6 +569,14 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
     if topology.roots.is_empty() {
         return "No chats or terminals".to_owned();
     }
+    let mut ids = Vec::new();
+    for root in &topology.roots {
+        collect_topology_ids(root, &mut ids);
+    }
+    for approval in &topology.approvals {
+        ids.push(approval.session_id.to_string());
+    }
+    let id_len = super::format::abbreviation(ids.iter().map(String::as_str));
     let mut flags = vec![format!("{} delegated", topology.delegated_agents)];
     if topology.pending_requests > 0 {
         flags.push(format!("{} pending", topology.pending_requests));
@@ -560,7 +602,7 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
         flags.join(", "),
     )];
     for root in &topology.roots {
-        push_topology_node(root, "", None, now, &mut lines);
+        push_topology_node(root, "", None, now, id_len, &mut lines);
     }
     if !topology.approvals.is_empty() {
         lines.push(format!("Pending approvals ({}):", topology.approvals.len()));
@@ -576,9 +618,11 @@ fn topology_human_at(topology: &cagents::agent_execution::topology::Topology, no
                 }
                 None => label,
             };
+            let id = approval.session_id.to_string();
             lines.push(format!(
                 "  {} ({meta}): {}",
-                approval.session_id, approval.summary
+                super::format::prefix(&id, id_len),
+                approval.summary
             ));
         }
     }
@@ -745,13 +789,55 @@ fn rollup_human(
 /// outside every open project, so the daemon listed all of them.
 /// `answerers_left_out` counts the sessions of automations that answer
 /// permission prompts that only `--all` lists. `elsewhere` says which of the
-/// sessions run on linked devices.
+/// sessions run on linked devices. `omitted_devices` names linked devices
+/// whose sessions this listing intentionally left out.
 struct Listing<'a> {
     program: &'a str,
     again: &'a str,
     widened: bool,
     answerers_left_out: u32,
     elsewhere: &'a Elsewhere,
+    omitted_devices: &'a [String],
+}
+
+/// A one-line parenthesized note naming linked computers this listing omitted.
+/// When `program` is `Some`, it also names `<program> ls --all` directly (for
+/// views without a separate `hint:` section, such as `--tree` and `--rollup`).
+fn omitted_devices_note(
+    devices: &[String],
+    program: Option<&str>,
+    width: Option<usize>,
+) -> Option<String> {
+    let mut names: Vec<String> = devices
+        .iter()
+        .filter_map(|name| super::format::shown(name))
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    names.sort();
+    names.dedup();
+    let label = if names.len() == 1 {
+        "linked computer omitted"
+    } else {
+        "linked computers omitted"
+    };
+    let mut note = format!("{label}: {}", names.join(", "));
+    if let Some(program) = program {
+        note.push_str(&format!("; `{program} ls --all` lists linked computers"));
+    }
+    if let Some(width) = width {
+        note = super::format::clip(&note, width.saturating_sub(2));
+    }
+    Some(format!("({note})"))
+}
+
+fn append_omitted_devices(mut text: String, omitted_devices: &[String], program: &str) -> String {
+    if let Some(note) = omitted_devices_note(omitted_devices, Some(program), None) {
+        text.push('\n');
+        text.push_str(&note);
+    }
+    text
 }
 
 /// How a hint names the `count` sessions of automations that answer
@@ -781,6 +867,11 @@ fn sessions_human(
     let more: Vec<String> = omitted_line(&omitted, listing.elsewhere)
         .into_iter()
         .chain(listing.elsewhere.notes(bounds.width))
+        .chain(omitted_devices_note(
+            listing.omitted_devices,
+            None,
+            Some(bounds.width),
+        ))
         .collect();
     let listed = list_human(
         shown.iter().map(|member| Row {
@@ -797,17 +888,30 @@ fn sessions_human(
         now,
     );
     let human = listed.text;
-    // What `--all` adds: every project, past one project's listing, and
-    // the sessions of automations that answer permission prompts. The count
-    // is of those this listing left out, so name its project as theirs.
+    // What `--all` adds: every project, past one project's listing, linked
+    // computers, and the sessions of automations that answer permission
+    // prompts. The count is of those this listing left out, so name its
+    // project as theirs.
     let answerers = answerers_left_out(listing.answerers_left_out);
-    let everything = match (&directory.scope, answerers) {
-        (Scope::All, Some(answerers)) => Some(format!("also lists {answerers}")),
-        (_, Some(answerers)) => Some(format!(
+    let has_omitted_devices = !listing.omitted_devices.is_empty();
+    let everything = match (&directory.scope, has_omitted_devices, answerers) {
+        (Scope::All, false, Some(answerers)) => Some(format!("also lists {answerers}")),
+        (Scope::All, true, None) => Some("also lists linked computers".to_owned()),
+        (Scope::All, true, Some(answerers)) => {
+            Some(format!("also lists linked computers and {answerers}"))
+        }
+        (_, false, Some(answerers)) => Some(format!(
             "lists every project, and this project's {answerers}"
         )),
-        (Scope::Project(_), None) => Some("lists every project".to_owned()),
-        (_, None) => None,
+        (_, true, Some(answerers)) => Some(format!(
+            "lists every project, linked computers, and this project's {answerers}"
+        )),
+        (Scope::Project(_), false, None) => Some("lists every project".to_owned()),
+        (Scope::Project(_), true, None) => {
+            Some("lists every project and linked computers".to_owned())
+        }
+        (_, true, None) => Some("also lists linked computers".to_owned()),
+        (_, false, None) => None,
     };
     let mut steps = Vec::new();
     if !omitted.is_empty() {
@@ -1416,7 +1520,12 @@ fn members(
         listing: DaemonListing::Members(members),
         answerers_left_out,
         ..
-    } = read_listing(Selection::Channel(channel), answerers, AlsoRead::None)?
+    } = read_listing(
+        Selection::Channel(channel),
+        answerers,
+        false,
+        LinkedDevices::Skip,
+    )?
     else {
         return Err(unexpected_reply());
     };
@@ -1763,7 +1872,7 @@ pub(super) fn list_human<'a>(
     }
     let needed = parts
         .iter()
-        .map(|parts| essential_width(parts))
+        .map(|parts| desired_context_width(parts))
         .fold(MIN_CONTEXT_WIDTH, usize::max);
     let kept = super::format::columns_in_use(&cells);
     let width_before = |cells: &[[String; 6]]| -> usize {
@@ -1934,9 +2043,13 @@ const READABLE_TITLE_WIDTH: usize = 32;
 /// The fewest columns a title is ever cut to.
 const MIN_TITLE_WIDTH: usize = 16;
 
-/// The fewest columns why a session stopped or waits is cut to, enough for
-/// how long it has waited, and the most that when it can go on takes.
+/// The fewest columns why a session stopped or waits is cut to before a row's
+/// project gives way, enough for how long it has waited and when it can go on.
 const MIN_REASON_WIDTH: usize = 28;
+
+/// The fewest columns a reason is shortened to before dropping it altogether
+/// rather than crushing a readable title or leaving an illegible stub.
+const MIN_SHORT_REASON_WIDTH: usize = 12;
 
 /// A token count in a few characters, such as `120k` or `1.2M`.
 pub(super) fn token_count(tokens: u64) -> String {
@@ -1947,14 +2060,41 @@ pub(super) fn token_count(tokens: u64) -> String {
     }
 }
 
-/// That a message woke a session whose prompt cache had likely expired, with
-/// the `tokens` of context its provider reads again. `whose` names the
-/// session, such as `Its` after a line that names it.
-pub(super) fn cold_wake(whose: &str, tokens: u64) -> String {
+/// That a message woke a session at this `cost`. `who` names the session,
+/// such as `It` after a line that names it.
+pub(super) fn cold_wake(who: &str, cost: WakeCost) -> String {
     format!(
-        "{whose} prompt cache had likely expired, so its provider reads all {} tokens of its context again.",
-        token_count(tokens)
+        "{who} had been inactive for {}, so waking it rereads {} tokens.",
+        inactive(cost),
+        token_count(cost.context_tokens)
     )
+}
+
+/// That a message was not sent since waking its recipient has this `cost`.
+pub(super) fn asks_first(cost: WakeCost) -> String {
+    format!(
+        "Not sent: the chat has been inactive for {}, so waking it rereads {} tokens. Send with --anyway if it's worth it.",
+        inactive(cost),
+        token_count(cost.context_tokens)
+    )
+}
+
+/// How long the session was inactive, as a listing says when it was active,
+/// with its unit spelled out for a sentence.
+fn inactive(cost: WakeCost) -> String {
+    let ago = super::format::elapsed(0, cost.inactive_ms);
+    let (amount, unit) = ago.split_once(' ').unwrap_or((&ago, ""));
+    let unit = match unit {
+        "min" => "minute",
+        "hr" => "hour",
+        _ => return ago,
+    };
+    let plural = if matches!(amount, "1" | "<1") {
+        ""
+    } else {
+        "s"
+    };
+    format!("{amount} {unit}{plural}")
 }
 
 /// One fact in a row's context, and how readily it gives way when the row
@@ -2013,10 +2153,27 @@ fn essential_width(parts: &[Part]) -> usize {
         .unwrap_or(0)
 }
 
-/// Shorten the longest reasons first. Give each its share of the columns
-/// left, starting with the shortest so any room it spares goes to the rest.
-/// Clip each at most once, however long a provider's message is.
-fn shorten_reasons(parts: &mut [Part], over: usize) {
+/// The columns `parts` want before earlier columns (such as `ACCOUNT`) stay
+/// wide: a readable title, every essential fact, and a legible piece of any
+/// reason.
+fn desired_context_width(parts: &[Part]) -> usize {
+    let widths = parts.iter().filter_map(|part| match part {
+        Part::Title(title) => {
+            Some(super::format::clip(title, READABLE_TITLE_WIDTH).width() + "\"\"".len())
+        }
+        Part::Essential(text) => Some(text.width()),
+        Part::Reason(text) => Some(text.width().min(MIN_REASON_WIDTH)),
+        Part::Kept(_) | Part::Optional(..) => None,
+    });
+    widths
+        .reduce(|sum, width| sum + "; ".len() + width)
+        .unwrap_or(0)
+}
+
+/// Shorten the longest reasons first down to `min_width`. Give each its share
+/// of the columns left, starting with the shortest so any room it spares goes
+/// to the rest. Clip each at most once, however long a provider's message is.
+fn shorten_reasons(parts: &mut [Part], over: usize, min_width: usize) {
     if over == 0 {
         return;
     }
@@ -2035,7 +2192,7 @@ fn shorten_reasons(parts: &mut [Part], over: usize) {
         .saturating_sub(over);
     let count = reasons.len();
     for (index, (width, text)) in reasons.into_iter().enumerate() {
-        let share = room.div_ceil(count - index).max(MIN_REASON_WIDTH);
+        let share = room.div_ceil(count - index).max(min_width);
         if width > share {
             *text = super::format::clip(text, share);
         }
@@ -2046,8 +2203,9 @@ fn shorten_reasons(parts: &mut [Part], over: usize) {
 /// `parts` in at most `room` columns, or as many as [`essential_width`] says:
 /// the title cut first, down to [`READABLE_TITLE_WIDTH`], then where it runs
 /// left out, then reasons cut down to [`MIN_REASON_WIDTH`], then the project
-/// left out, then the title cut down to [`MIN_TITLE_WIDTH`], and what still
-/// does not fit cut.
+/// left out, then reasons cut further (down to [`MIN_SHORT_REASON_WIDTH`]) or
+/// dropped before the title is crushed below [`READABLE_TITLE_WIDTH`], then
+/// the title cut down to [`MIN_TITLE_WIDTH`], and what still does not fit cut.
 fn fitted(mut parts: Vec<Part>, room: usize) -> String {
     let room = room.max(essential_width(&parts));
     let over =
@@ -2060,13 +2218,12 @@ fn fitted(mut parts: Vec<Part>, room: usize) -> String {
         })
         .unwrap_or(0);
     // The widest the title can be with `parts` in the room, but no narrower
-    // than it may be cut to. A title cut at a space loses that space too,
-    // so a first guess can be a column too wide.
-    let title_width = |parts: &[Part]| {
-        let mut width = title
-            .saturating_sub(over(parts, title))
-            .max(MIN_TITLE_WIDTH);
-        while width > MIN_TITLE_WIDTH && over(parts, width) > 0 {
+    // than `min_width`. A title cut at a space loses that space too, so a
+    // first guess can be a column too wide.
+    let fit_title = |parts: &[Part], min_width: usize| {
+        let min_width = min_width.min(title);
+        let mut width = title.saturating_sub(over(parts, title)).max(min_width);
+        while width > min_width && over(parts, width) > 0 {
             width -= 1;
         }
         width
@@ -2081,10 +2238,52 @@ fn fitted(mut parts: Vec<Part>, room: usize) -> String {
     give_way(&mut parts, Rank::Directory);
     give_way(&mut parts, Rank::View);
     let excess = over(&parts, readable);
-    shorten_reasons(&mut parts, excess);
+    shorten_reasons(&mut parts, excess, MIN_REASON_WIDTH);
     // Across projects it says where the row is, so it gives way last.
     give_way(&mut parts, Rank::Project);
-    let title_width = title_width(&parts);
+    // Reasons yield below MIN_REASON_WIDTH (or drop when only an illegible
+    // stub would fit) before the title is crushed below READABLE_TITLE_WIDTH,
+    // and never hold budget that `format::clip` would immediately chop off.
+    while over(&parts, readable) > 0 {
+        let reason_widths: Vec<usize> = parts
+            .iter()
+            .filter_map(|part| match part {
+                Part::Reason(text) => Some(text.width()),
+                _ => None,
+            })
+            .collect();
+        if reason_widths.is_empty() {
+            break;
+        }
+        let excess = over(&parts, readable);
+        let reducible: usize = reason_widths
+            .iter()
+            .map(|&width| width.saturating_sub(MIN_SHORT_REASON_WIDTH))
+            .sum();
+        if reducible >= excess {
+            shorten_reasons(&mut parts, excess, MIN_SHORT_REASON_WIDTH);
+            if over(&parts, readable) == 0 {
+                break;
+            }
+        }
+        let has_other = reason_widths.len() > 1
+            || parts
+                .iter()
+                .any(|part| matches!(part, Part::Title(_) | Part::Essential(_) | Part::Kept(_)));
+        if !has_other {
+            shorten_reasons(&mut parts, excess, 1);
+            break;
+        }
+        if let Some(last_reason) = parts
+            .iter()
+            .rposition(|part| matches!(part, Part::Reason(_)))
+        {
+            parts.remove(last_reason);
+        } else {
+            break;
+        }
+    }
+    let title_width = fit_title(&parts, MIN_TITLE_WIDTH);
     let leading = parts
         .iter()
         .take_while(|part| matches!(part, Part::Title(_) | Part::Essential(_)))
@@ -2424,18 +2623,39 @@ struct Found {
     listing: DaemonListing,
     answerers_left_out: u32,
     devices: Devices,
+    omitted_devices: Vec<String>,
     channel_titles: BTreeMap<ChannelId, String>,
 }
 
-/// What else [`read_listing`] reads on the same connection after the listing.
-#[derive(Clone, Copy)]
-enum AlsoRead {
-    None,
-    /// Sessions on linked devices.
-    Elsewhere,
-    /// Channel titles from the shared workspace model, when the listing names
-    /// any channels.
-    ChannelTitles,
+/// How [`list`] handles sessions on linked computers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkedDevices {
+    /// Do not query linked devices.
+    Skip,
+    /// Include sessions on linked devices in the listing.
+    Include,
+    /// Leave linked devices' sessions out, and read linked device names from
+    /// local `device-trust.json` with zero daemon IPC so human output can note
+    /// that they were omitted.
+    NoteOmitted,
+}
+
+fn linked_devices_mode(arguments: &SessionsArgs, remote: bool, human: bool) -> LinkedDevices {
+    // A tree and a rollup describe one computer's sessions, and a remote
+    // device's own links are not this computer's.
+    if remote {
+        return LinkedDevices::Skip;
+    }
+    if (arguments.all || (arguments.attention && arguments.project.is_none()))
+        && !arguments.tree
+        && !arguments.rollup
+    {
+        LinkedDevices::Include
+    } else if human && arguments.project.is_none() {
+        LinkedDevices::NoteOmitted
+    } else {
+        LinkedDevices::Skip
+    }
 }
 
 /// The sessions on linked devices, or why they could not be read.
@@ -2444,10 +2664,15 @@ type Devices = Result<Vec<cagents::device_trust::DeviceSessions>, String>;
 /// The sessions `listed` names, listing those of automations that answer
 /// permission prompts only with `answerers`, and how many it left out. A
 /// daemon from before that count leaves them out of a channel's members, and
-/// out of every scope but all projects, without saying how many. `also`
-/// requests one optional follow-up read on the same connection: linked
-/// devices' sessions, or channel titles for a human rollup.
-fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Found, AppError> {
+/// out of every scope but all projects, without saying how many. Optionally
+/// reads channel titles and/or linked devices' cached sessions on the same
+/// connection.
+fn read_listing(
+    listed: Selection,
+    answerers: bool,
+    want_channel_titles: bool,
+    linked_devices: LinkedDevices,
+) -> Result<Found, AppError> {
     let mut client = control_daemon_client()?;
     if let Some(mut reply) = client
         .session_listing(effective_authority(), listed.clone(), answerers)
@@ -2465,17 +2690,21 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
             tell_request_times(caller, sessions, &request_times(&mut client));
         }
         let any_channel = has_channels(caller.as_ref(), sessions);
-        let (devices, channel_titles) = match also {
-            AlsoRead::Elsewhere => (devices(&mut client), BTreeMap::new()),
-            AlsoRead::ChannelTitles if any_channel => {
-                (Ok(Vec::new()), read_channel_titles(&mut client))
-            }
-            AlsoRead::None | AlsoRead::ChannelTitles => (Ok(Vec::new()), BTreeMap::new()),
+        let channel_titles = if want_channel_titles && any_channel {
+            read_channel_titles(&mut client)
+        } else {
+            BTreeMap::new()
+        };
+        let (devices, omitted_devices) = match linked_devices {
+            LinkedDevices::Include => (devices(&mut client), Vec::new()),
+            LinkedDevices::NoteOmitted => (Ok(Vec::new()), locally_linked_devices()),
+            LinkedDevices::Skip => (Ok(Vec::new()), Vec::new()),
         };
         return Ok(Found {
             listing: reply.listing,
             answerers_left_out: reply.answerers_left_out,
             devices,
+            omitted_devices,
             channel_titles,
         });
     }
@@ -2499,7 +2728,7 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
         tell_request_times(caller, sessions, &request_times(&mut client));
     }
     let any_channel = has_channels(caller.as_ref(), sessions);
-    let channel_titles = if matches!(also, AlsoRead::ChannelTitles) && any_channel {
+    let channel_titles = if want_channel_titles && any_channel {
         read_channel_titles(&mut client)
     } else {
         BTreeMap::new()
@@ -2509,6 +2738,7 @@ fn read_listing(listed: Selection, answerers: bool, also: AlsoRead) -> Result<Fo
         listing,
         answerers_left_out: 0,
         devices: Ok(Vec::new()),
+        omitted_devices: Vec::new(),
         channel_titles,
     })
 }
@@ -2536,6 +2766,54 @@ fn read_channel_titles(client: &mut ControlClient) -> BTreeMap<ChannelId, String
             tracing::debug!(%error, "cannot read channel titles");
             BTreeMap::new()
         })
+}
+
+/// Reads the names of linked computers that agents here may use from this
+/// computer's local `device-trust.json`, without making any daemon IPC or
+/// network roundtrip. Fails open with an empty list if absent or unreadable.
+fn locally_linked_devices() -> Vec<String> {
+    cagents::instance::project_dirs()
+        .map(|dirs| dirs.data_dir().join("device-trust.json"))
+        .map(|path| locally_linked_devices_at(&path))
+        .unwrap_or_default()
+}
+
+fn locally_linked_devices_at(path: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+
+    #[derive(serde::Deserialize)]
+    struct TrustFile {
+        #[serde(default)]
+        links: Vec<TrustLink>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct TrustLink {
+        device: String,
+        #[serde(default)]
+        agents_allowed: bool,
+    }
+
+    const MAX_BYTES: u64 = 1 << 20;
+    let Ok((file, metadata)) = cagents::secure_file::open_owned_regular_file_readonly(path) else {
+        return Vec::new();
+    };
+    if metadata.len() > MAX_BYTES {
+        return Vec::new();
+    }
+    let mut raw = String::new();
+    if file.take(MAX_BYTES).read_to_string(&mut raw).is_err() {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_str::<TrustFile>(&raw) else {
+        return Vec::new();
+    };
+    parsed
+        .links
+        .into_iter()
+        .filter(|link| link.agents_allowed && !link.device.trim().is_empty())
+        .map(|link| link.device)
+        .collect()
 }
 
 /// The sessions on the devices agents here may use. As with [`standings`], a

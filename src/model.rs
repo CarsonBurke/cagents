@@ -734,6 +734,9 @@ pub struct MessageSending {
 
 pub type ExitedQueueKey = (TerminalId, [u8; 32]);
 
+mod drafted_queue;
+pub use drafted_queue::{DraftedQueue, QueueConversation, SavedDraftedQueue};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfirmedQueueSource {
     pub source: crate::chat::Session,
@@ -2362,6 +2365,9 @@ pub struct UnsentText {
     /// put in again.
     #[serde(default)]
     pub chat_picture: Option<String>,
+    /// The messages being written in the boxes of the window's pages, by page.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub page_chats: BTreeMap<String, UnsentChat>,
 }
 
 impl UnsentText {
@@ -2377,6 +2383,7 @@ impl UnsentText {
             && self.automations.is_empty()
             && self.commands.is_empty()
             && self.chat.is_none()
+            && self.page_chats.is_empty()
     }
 }
 
@@ -2558,6 +2565,10 @@ pub struct WorkspaceState {
     /// checkpoint names its recipient until the writer has saved its draft.
     #[serde(skip)]
     pub returned_chat_queues: BTreeMap<CardId, BTreeMap<ExitedQueueKey, Option<CardId>>>,
+    /// Which messages actually reached each saved composer. Only the window
+    /// store can attest that the recipient was saved with them.
+    #[serde(skip)]
+    pub drafted_chat_queues: std::sync::Arc<HashMap<CardId, DraftedQueue>>,
     /// Chats closed in this window that the daemon has not yet said were
     /// stopped, or refused to stop, oldest first.
     #[serde(default)]
@@ -2705,6 +2716,7 @@ impl Default for WorkspaceState {
             kept_chat_drafts: HashMap::new(),
             unsent_text: UnsentText::default(),
             returned_chat_queues: BTreeMap::new(),
+            drafted_chat_queues: Default::default(),
             stopping_chats: Vec::new(),
             device_layouts: BTreeMap::new(),
             pending_chat_close_acknowledgements: PendingChatCloseAcknowledgements::new(),

@@ -2443,6 +2443,8 @@ fn provider_name(provider: crate::agent::Provider) -> &'static str {
         crate::agent::Provider::Omp => "OMP",
         crate::agent::Provider::Antigravity => "Antigravity",
         crate::agent::Provider::Muse => "Muse",
+        crate::agent::Provider::OpenCode => "OpenCode",
+        crate::agent::Provider::Vibe => "Mistral Vibe",
     }
 }
 

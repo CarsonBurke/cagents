@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use cagents_terminal_client::TerminalSurface;
 use cosmic::widget;
+#[cfg(target_os = "linux")]
 use url::Url;
 
 #[cfg(target_os = "linux")]
@@ -404,11 +405,6 @@ pub(super) struct PullRequestPane {
     pub(super) pending_number: Option<u64>,
     pub(super) file_panel_width: f32,
     pub(super) file_panel_collapsed: Option<bool>,
-    /// The address and commit of the pull request last noted as read.
-    pub(super) read: Option<(String, String)>,
-    /// The person opened or acted on what is shown since it was last noted.
-    /// What a refresh brings under a pane left open waits for that.
-    pub(super) attended: bool,
     /// The pull request that was opened from the candidates, whose list a
     /// step from it then goes through, until the pane leaves it.
     pub(super) from_candidates: Option<u64>,
@@ -709,12 +705,13 @@ pub(super) fn workspace_destination(action: &SidebarAction) -> Option<WorkspaceD
     match action {
         SidebarAction::ActivateRow(activation)
         | SidebarAction::ActivatePaletteWorkspace(activation)
-            if activation.opens_workspace() =>
+            if activation.navigates() =>
         {
             match activation.row() {
                 sidebar::SelectionRow::Project(id) => Some(WorkspaceDestination::Folder(id)),
                 sidebar::SelectionRow::Worktree(_, id) => Some(WorkspaceDestination::Worktree(id)),
                 sidebar::SelectionRow::Channel(id) => Some(WorkspaceDestination::Channel(id)),
+                sidebar::SelectionRow::Bot(id) => Some(WorkspaceDestination::Bot(id)),
                 sidebar::SelectionRow::Card(_) => None,
             }
         }

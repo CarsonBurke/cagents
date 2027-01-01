@@ -418,6 +418,10 @@ impl StoredKeptUnconfirmed {
     }
 }
 
+fn drafted_queues_key(workspace: &str) -> String {
+    format!("workspace:{workspace}:navigation:drafted_chat_queues")
+}
+
 fn encode_submitted_queue(messages: &mut [crate::chat::QueuedMessage]) -> Vec<(usize, bool)> {
     use crate::chat::QueueDelivery;
 
@@ -2782,6 +2786,31 @@ impl StateStore {
                 }
             }
         }
+        // Only this workspace can vouch for the individual messages that
+        // reached its drafts. A missing or unreadable entry settles nothing
+        // without discarding other cards' valid proofs.
+        let mut drafted: HashMap<CardId, crate::model::SavedDraftedQueue> =
+            metadata(&transaction, &drafted_queues_key(&id.to_string()))?
+                .and_then(|json| {
+                    serde_json::from_str::<HashMap<String, serde_json::Value>>(&json).ok()
+                })
+                .map(|entries| {
+                    entries
+                        .into_iter()
+                        .filter_map(|(card_key, value)| {
+                            let card = serde_json::from_value::<CardId>(serde_json::Value::String(
+                                card_key,
+                            ))
+                            .ok()?;
+                            let saved =
+                                serde_json::from_value::<crate::model::SavedDraftedQueue>(value)
+                                    .ok()?;
+                            Some((card, saved))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
         // Resume lists history from every workspace. Load the compact
         // checkpoints along with that window's local draft state.
         let mut returned_chat_queues =
@@ -2845,6 +2874,7 @@ impl StateStore {
             kept_chat_drafts: manifest.kept_chat_drafts,
             unsent_text: manifest.unsent_text,
             returned_chat_queues,
+            drafted_chat_queues: Default::default(),
             stopping_chats: manifest.stopping_chats,
             device_layouts: manifest.device_layouts,
             pending_chat_close_acknowledgements: manifest.pending_chat_close_acknowledgements,
@@ -2869,6 +2899,17 @@ impl StateStore {
             .pending_chat_admissions
             .retain(|id, source| open_chats.get(id).is_some_and(|open| **open == *source));
         state.settle_unsent(|card| unrestored.contains_key(card), now_unix_ms());
+        if !drafted.is_empty() {
+            let accepted = state
+                .cards
+                .iter()
+                .filter_map(|card| {
+                    let receipt = drafted.remove(&card.id)?.restore(&state, card)?;
+                    Some((card.id, receipt))
+                })
+                .collect::<HashMap<_, _>>();
+            state.drafted_chat_queues = accepted.into();
+        }
         if !warnings.is_empty() {
             retarget_dropped_cards(&mut state);
         }

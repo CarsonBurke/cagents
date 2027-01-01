@@ -837,12 +837,14 @@ impl Codex {
                     self.listing_generation += 1;
                     self.await_given_children();
                     self.list_children(&mut step, None, 0, Vec::new())?;
+                    let mut resumed_interrupted = false;
                     if result["initialTurnsPage"].is_object() {
                         let turn = self.page(&result["initialTurnsPage"], &mut step, false)?;
                         self.observe_latest_turn_page(&result["initialTurnsPage"], source_order);
                         // As a stop seen here, it left the queue where it was.
                         if result["initialTurnsPage"]["data"][0]["status"] == "interrupted" {
                             self.stop_queue();
+                            resumed_interrupted = !self.activity.is_busy();
                         }
                         if self.activity.is_busy() && self.turn().is_none() {
                             self.history_turn = turn;
@@ -873,9 +875,13 @@ impl Codex {
                             self.interrupted = InterruptedTurn::Ended;
                         }
                     }
-                    step.events.push(
-                        self.status_event(self.activity.is_busy(), "Connected to Codex".into()),
-                    );
+                    let detail = if resumed_interrupted {
+                        chat::TURN_INTERRUPTED
+                    } else {
+                        "Connected to Codex"
+                    };
+                    step.events
+                        .push(self.status_event(self.activity.is_busy(), detail.into()));
                     self.tell_unconfirmed(&mut step);
                     if !fresh && self.terminals.joined_server {
                         self.list_terminals(&mut step)?;
@@ -1185,6 +1191,18 @@ impl Codex {
                         && let Some(id) = self.history_turn.take()
                     {
                         self.adopt_turn(id, &mut step);
+                    }
+                    if !earlier
+                        && !self.is_child
+                        && !self.activity.is_busy()
+                        && !self.starting_turn()
+                        && initial_notification_binding
+                            == Some((self.lifecycle_revision, self.notification_revision))
+                        && result["data"][0]["status"] == "interrupted"
+                    {
+                        self.stop_queue();
+                        step.events
+                            .push(self.status_event(false, chat::TURN_INTERRUPTED.into()));
                     }
                     self.finish_history(&mut step)?;
                     if matches!(self.held_stop_target, Some(HeldStopTarget::History)) {
@@ -2418,11 +2436,18 @@ impl Codex {
                 if method == "turn/completed" && current && turn["status"] == "interrupted" {
                     step.events.push(Event::Item(stopped_marker(turn_id)));
                 }
+                // Whether the conversation gets an item for what failed it.
+                let fails_in_view = turn["error"].is_object()
+                    && (self.is_child || current && turn["status"] == "failed" && !compacts);
                 // Its diff can no longer change, and its row says all of it. Nor
                 // is a lost connection being mended for it.
                 if method == "turn/completed" {
                     self.turn_diffs.remove(turn_id);
-                    self.outage_unanswered(Some(turn_id), &mut step);
+                    if fails_in_view {
+                        self.outage_failed(turn_id, &mut step);
+                    } else {
+                        self.outage_unanswered(Some(turn_id), &mut step);
+                    }
                 }
                 // Non-blocking questions can outlive their originating turn.
                 // Only serverRequest/resolved or thread closure invalidates them.
@@ -2455,7 +2480,7 @@ impl Codex {
                     } else if !self.is_child {
                         // Any later error replaces the conversation's own, so
                         // the conversation keeps which one ended the turn.
-                        if current && turn["status"] == "failed" && !compacts {
+                        if fails_in_view {
                             step.events.push(turn_failure(turn_id, message.clone()));
                         }
                         step.events.push(Event::Error {

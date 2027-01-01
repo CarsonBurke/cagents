@@ -198,6 +198,7 @@ In the Muse shape, `usage [--json]`, `login` and `logout` answer like Muse's
 account commands. In the Antigravity shape, `--print /usage --output-format json`
 reports two model pools with five-hour and weekly quota windows.
 """
+import difflib
 import fcntl
 import json
 import os
@@ -274,6 +275,38 @@ MUSE_LEVELS = {
 }
 # Muse names a new session with two random words before it is asked anything.
 MUSE_NAMES = ["cyan-wezen", "quiet-heron", "weathered-planetesimal"]
+OPENCODE_MODES = [
+    ("build", "Build", "Default interactive coding agent"),
+    ("plan", "Plan", "Read-only exploration and planning mode"),
+]
+OPENCODE_MODELS = [
+    ("opencode/big-pickle", "Fixture Big Pickle"),
+    ("openai/gpt-5", "Fixture GPT-5"),
+]
+# Matches OpenCode 1.17.13: `effort` is omitted for models without variants
+# (`opencode/big-pickle`) and dynamically appears when selecting `openai/gpt-5`.
+OPENCODE_LEVELS = {
+    "openai/gpt-5": [
+        ("minimal", "Minimal"),
+        ("low", "Low"),
+        ("medium", "Medium"),
+        ("high", "High"),
+    ],
+}
+# Mistral Vibe 3.2.10 lists `smart-approve` too, only where it is rolled out.
+VIBE_MODES = [
+    ("ask", "Ask", "Requires approval for tool executions"),
+    ("accept-edits", "Accept Edits", "Auto-approves file edits only"),
+    ("auto-approve", "Auto Approve", "Auto-approves all tool executions"),
+]
+VIBE_MODELS = [
+    ("devstral-2", "Fixture Devstral 2"),
+    ("mistral-large-latest", "Fixture Mistral Large"),
+]
+VIBE_LEVELS = {
+    "devstral-2": [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High"), ("xhigh", "Extra High")],
+    "mistral-large-latest": [("off", "Off"), ("low", "Low"), ("medium", "Medium"), ("high", "High")],
+}
 # The agent's own commands, then the skills it can be asked for, which ACP
 # lists alike: Antigravity lists its commands first, Muse 1.4.24 marks those
 # taking an argument with an input hint. Antigravity's are 1.6.4's.
@@ -296,6 +329,22 @@ OWN_COMMANDS = {
         {"name": "compact", "description": "Summarize the conversation to free context"},
         {"name": "review", "description": "Review the current changes",
          "input": {"hint": "what to review"}},
+    ],
+    "opencode": [
+        {"name": "init", "description": "Initialize project instructions"},
+        {"name": "review", "description": "Review current changes"},
+        {"name": "compact", "description": "Compact conversation history"},
+    ],
+    # Those of `vibe-acp` 3.2.10 that work in any session.
+    "vibe": [
+        {"name": "help", "description": "Show available commands and keyboard shortcuts"},
+        {"name": "compact",
+         "description": "Compact conversation history by summarizing. Optionally pass instructions to guide the summary",
+         "input": {"hint": "Optional instructions to guide the compaction summary"}},
+        {"name": "reload",
+         "description": "Reload configuration, agent instructions, and skills from disk"},
+        {"name": "log", "description": "Show path to current session log directory"},
+        {"name": "usage", "description": "Show Vibe plan usage and when it resets"},
     ],
 }
 SHARED_SKILLS = [
@@ -358,6 +407,84 @@ SHAPES = {
         "prompt_usage": None,
         "picks_names": True,
     },
+    "opencode": {
+        "program_prefixes": ("opencode",),
+        "agent_name": "OpenCode",
+        "default_version": "1.17.13",
+        "auth_methods": [
+            {
+                "id": "opencode-login",
+                "name": "Login with opencode",
+                "description": "Run `opencode auth login` in the terminal",
+            }
+        ],
+        "signed_out_message": "Authentication required: run `opencode auth login`",
+        "modes": OPENCODE_MODES,
+        "default_mode": "build",
+        "models": OPENCODE_MODELS,
+        "default_model": "opencode/big-pickle",
+        "default_level": None,
+        "reasoning_option_id": "effort",
+        "reasoning_option_name": "Effort",
+        "all_levels": None,
+        "model_levels": OPENCODE_LEVELS,
+        "combined_models": False,
+        "resets_level_on_model_change": True,
+        "steers": False,
+        "auto_approve_modes": set(),
+        "own_commands": OWN_COMMANDS["opencode"],
+        "session_meta": None,
+        "session_capabilities": {"close": {}, "fork": {}, "list": {}, "resume": {}},
+        "usage": {"used": 1400, "size": 200000},
+        "prompt_usage": None,
+        "picks_names": False,
+    },
+    "vibe": {
+        "program_prefixes": ("vibe",),
+        "agent_name": "@mistralai/mistral-vibe",
+        "agent_title": "Mistral Vibe",
+        "default_version": "3.2.10",
+        "auth_methods": [
+            {
+                "id": "vibe-setup",
+                "name": "Run Mistral Vibe setup",
+                "description": "Run `vibe --setup` in the terminal",
+                "type": "terminal",
+                "args": ["--setup"],
+            }
+        ],
+        "signed_out_message": "Authentication required: run `vibe --setup` to sign in to Mistral Vibe",
+        "modes": VIBE_MODES,
+        "default_mode": "accept-edits",
+        "models": VIBE_MODELS,
+        "default_model": "devstral-2",
+        "default_level": "medium",
+        "reasoning_option_id": "thinking",
+        "reasoning_option_name": "Thinking",
+        "all_levels": None,
+        "model_levels": VIBE_LEVELS,
+        "combined_models": False,
+        "resets_level_on_model_change": False,
+        "steers": False,
+        "auto_approve_modes": {"auto-approve"},
+        "own_commands": OWN_COMMANDS["vibe"],
+        "session_meta": None,
+        "session_capabilities": {
+            "close": {},
+            "delete": {},
+            "list": {},
+            "fork": {},
+            "resume": {},
+            "title": {},
+        },
+        "usage": {
+            "used": 1800,
+            "size": 256000,
+            "cost": {"amount": 0.0042, "currency": "USD"},
+        },
+        "prompt_usage": None,
+        "picks_names": False,
+    },
 }
 
 
@@ -385,6 +512,8 @@ if SHAPE == "agy":
             del ARGS[index:index + (1 if separator else 2)]
             break
 STATE = os.path.join(AGY_HOME, "fixture") if AGY_HOME else os.environ.get("FAKE_ACP_STATE", "")
+if SHAPE == "vibe" and not STATE and os.environ.get("VIBE_HOME"):
+    STATE = os.path.join(os.environ["VIBE_HOME"], "fixture")
 # Sign-in and switches are shared by this account's ACP and usage processes.
 MARKS = STATE
 APP_DATA = "antigravity-cli"
@@ -567,9 +696,105 @@ def no_allowance(id):
                             "this login has no subscription allowance"}}})
 
 
+def varint(value):
+    if value < 128:
+        return bytes([value])
+    return bytes([(value & 127) | 128]) + varint(value >> 7)
+
+
+def field(number, value):
+    """A field of agy's protobuf messages: a count, text or a message."""
+    if isinstance(value, int):
+        return varint(number << 3) + varint(value)
+    value = value.encode() if isinstance(value, str) else value
+    return varint((number << 3) | 2) + varint(len(value)) + value
+
+
+def open_steps(conversation):
+    """The database agy keeps of a conversation, with a row for each step."""
+    root = require_fixture_home("Antigravity data", AGY_DATA)
+    path = root / "conversations" / f"{conversation}.db"
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        require_fixture_write_target("Antigravity database", f"{path}{suffix}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
+               "step_type INTEGER NOT NULL DEFAULT 0, status INTEGER NOT NULL DEFAULT 0, "
+               "metadata BLOB, step_payload BLOB, step_format INTEGER NOT NULL DEFAULT 0)")
+    return db
+
+
+class Steps:
+    """Saves what a session's updates say as agy 1.6.6 saves its steps."""
+
+    def __init__(self, conversation):
+        self.db = open_steps(conversation)
+        self.said = None  # the kind of the text being streamed, and it
+        self.calls = {}
+
+    def add(self, update):
+        kind = update["sessionUpdate"]
+        if kind.endswith("_chunk"):
+            text = update["content"].get("text")
+            if text is not None:
+                if self.said and self.said[0] != kind:
+                    self.flush()
+                self.said = (kind, (self.said[1] if self.said else "") + text)
+        elif kind.startswith("tool_call"):
+            self.flush()
+            call = self.calls.setdefault(update["toolCallId"], {})
+            call.update(update)
+            if call.get("status") in ("completed", "failed"):
+                self.insert(132, 3 if call["status"] == "completed" else 7,
+                            self.call(self.calls.pop(update["toolCallId"])))
+
+    def flush(self):
+        if self.said is None:
+            return
+        (kind, text), self.said = self.said, None
+        if kind == "user_message_chunk":
+            self.insert(14, 3, field(19, field(3, field(1, text))))
+        else:
+            self.insert(15, 3, field(20, field(3 if kind == "agent_thought_chunk" else 1, text)))
+
+    def insert(self, kind, status, payload):
+        with self.db:
+            self.db.execute("INSERT INTO steps (step_type, status, step_payload) VALUES (?, ?, ?)",
+                            (kind, status, field(4, status) + payload))
+
+    @staticmethod
+    def call(call):
+        given, output = call.get("rawInput") or {}, call.get("rawOutput") or {}
+        diff = next((part for part in call.get("content") or [] if part.get("type") == "diff"), None)
+        if diff:
+            name, given = "edit_file", {"Path": diff["path"]}
+            lines = [line for line in difflib.ndiff((diff.get("oldText") or "").splitlines(),
+                                                    diff["newText"].splitlines()) if line[0] != "?"]
+            change = field(2, diff["path"]) + field(3, b"".join(
+                field(3, field(1, line[2:]) + field(2, {"+": 1, "-": 2}.get(line[0], 0)))
+                for line in lines))
+            if diff.get("oldText") is None:
+                change = field(1, 1) + change
+            result = field(6, field(2, change))
+        elif "CommandLine" in given:
+            name = "run_command"
+            result = (field(1, output.get("output") or "") +
+                      field(6, field(2, field(1, output.get("exit_code") or 0))))
+        else:
+            name, result = call.get("name") or call.get("title") or "tool", b""
+        asked = field(1, call["toolCallId"]) + field(2, name) + field(3, json.dumps(given))
+        return field(5, field(4, asked)) + field(140, field(2, result))
+
+    def close(self):
+        self.flush()
+        self.db.close()
+
+
 class Session:
     def __init__(self, id, cwd):
         self.id = id
+        self.steps = None
         self.cwd = cwd
         self.mode = PROFILE["default_mode"]
         self.model = PROFILE["default_model"]
@@ -610,8 +835,10 @@ class Session:
             return
         if SHAPE == "muse":
             path = self.muse_folder() / ".session.lock"
-        else:
+        elif SHAPE == "agy":
             path = AGY_DATA / "presence" / (self.id + ".lock")
+        else:
+            return
         self.lock = open_fixture_write("presence lock", path, "a")
         fcntl.flock(self.lock, fcntl.LOCK_EX)
 
@@ -619,6 +846,17 @@ class Session:
         if self.lock is not None:
             self.lock.close()
             self.lock = None
+        if self.steps is not None:
+            self.steps.close()
+            self.steps = None
+
+    def save_step(self, update):
+        """Saves it where agy does, which reads a conversation back from there."""
+        if not os.environ.get("FAKE_ACP_PRESENCE") or SHAPE != "agy":
+            return
+        if self.steps is None:
+            self.steps = Steps(self.id)
+        self.steps.add(update)
 
     def path(self):
         return Path(STATE) / "sessions" / (self.id + ".jsonl")
@@ -641,6 +879,7 @@ class Session:
             with open_fixture_write("FAKE_ACP_STATE", path, "a") as saved:
                 saved.write(json.dumps(update) + "\n")
                 keep(saved)
+            self.save_step(update)
 
     def modes(self):
         modes = PROFILE["modes"]
@@ -873,10 +1112,15 @@ class Agent:
             "loadSession": load,
             "promptCapabilities": {"image": not marked("no-images"), "audio": False,
                                    "embeddedContext": True},
-            "sessionCapabilities": {"list": {}, "resume": {}, "close": {}},
+            "sessionCapabilities": PROFILE.get(
+                "session_capabilities", {"list": {}, "resume": {}, "close": {}}
+            ),
         }
+        agent_info = {"name": PROFILE["agent_name"], "version": version()}
+        if "agent_title" in PROFILE:
+            agent_info["title"] = PROFILE["agent_title"]
         reply(id, {"protocolVersion": 1, "agentCapabilities": capabilities,
-                   "agentInfo": {"name": PROFILE["agent_name"], "version": version()},
+                   "agentInfo": agent_info,
                    "authMethods": PROFILE["auth_methods"]})
 
     def on_session_new(self, id, params):
@@ -959,6 +1203,23 @@ class Agent:
         session = self.sessions.pop(params.get("sessionId"), None)
         if session is not None:
             session.release_presence()
+        reply(id, {})
+
+    def on_session_delete(self, id, params):
+        sid = params.get("sessionId")
+        session = self.sessions.pop(sid, None)
+        if session is not None:
+            session.release_presence()
+        if sid:
+            index = self.index()
+            if sid in index:
+                index.pop(sid, None)
+                with atomic_fixture_write("FAKE_ACP_STATE", Path(STATE) / "index.json") as saved:
+                    json.dump(index, saved)
+                    keep(saved)
+            session_file = Path(STATE) / "sessions" / f"{sid}.jsonl"
+            if session_file.exists():
+                unlink_fixture_file("FAKE_ACP_STATE", session_file)
         reply(id, {})
 
     def on_session_set_config_option(self, id, params):
@@ -1175,6 +1436,8 @@ class Agent:
                 session.update({"sessionUpdate": "current_mode_update",
                                 "currentModeId": session.mode}, record=False)
             time.sleep(float(os.environ.get("FAKE_ACP_CANCEL_SECONDS") or 0))
+        if session.steps is not None:
+            session.steps.flush()
         result = {"stopReason": stop}
         if PROFILE["prompt_usage"] is not None:
             result["usage"] = PROFILE["prompt_usage"]
@@ -1390,6 +1653,16 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", "toolCallId": edit,
                         "title": "Edit config.toml", "kind": "edit", "status": "pending",
                         "content": diff, "locations": [{"path": path}]})
+        if SHAPE == "muse" and (session.mode == "denyUnmatched" or "--disable-write" in ARGS):
+            reason = ("Writes are disabled in this session"
+                      if "--disable-write" in ARGS
+                      else "Denied by denyUnmatched mode")
+            session.update({"sessionUpdate": "tool_call_update", "toolCallId": edit,
+                            "status": "failed",
+                            "content": [{"type": "content",
+                                         "content": {"type": "text", "text": reason}}]})
+            self.say(session, f"Could not edit config.toml ({reason}).")
+            return "end_turn"
         if session.mode in PROFILE["auto_approve_modes"] or SHAPE == "agy" and (
             marked("permission-follows-switch") and "--dangerously-skip-permissions" in ARGS
             or marked("permission-follows-settings") and agy_proceeds_without_asking()
@@ -1705,7 +1978,11 @@ class Agent:
     def subagent(self, session, parallel, late_identity, recorded_identity):
         """Antigravity 1.5.17 completes the invocation when the child starts.
         Only steps needing approval reach the parent, with a child session
-        prefix on the tool call ID. Loading replays only the invocations."""
+        prefix on the tool call ID. Loading replays only the invocations.
+        In Muse shape, uses Muse 1.5.5's `subagent_spawn` + pushed
+        `subagent_result` report delivery."""
+        if SHAPE == "muse":
+            return self.muse_subagent(session)
         two_agents = parallel or late_identity or recorded_identity
         if two_agents:
             self.invoke_subagent(session, "Diff Reviewer", "Review the changes and report.")
@@ -1743,31 +2020,85 @@ class Agent:
         session.update({"sessionUpdate": "tool_call", **invoke, "status": "completed"})
         return invoke["toolCallId"]
 
+    def muse_subagent(self, session):
+        """Muse 1.5.5 subagent lifecycle: `subagent_spawn` returning
+        `subagent_id`/`agent_path`, child step prefixed with `<subagent_id>:`,
+        and pushed `<subagent_result>` report delivery."""
+        child = str(uuid.uuid4())
+        spawn_id = "call_" + uuid.uuid4().hex[:16]
+        args = {
+            "task_name": "release-checker",
+            "subagent_type": "reviewer",
+            "objective": "Run `make check` in the project and report whether it passes.",
+        }
+        session.update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": spawn_id,
+            "name": "subagent_spawn",
+            "kind": "other",
+            "title": "Run subagent_spawn",
+            "status": "in_progress",
+            "rawInput": args,
+        }, record=False)
+        session.update({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": spawn_id,
+            "name": "subagent_spawn",
+            "status": "completed",
+            "rawInput": args,
+            "rawOutput": {"subagent_id": child, "agent_path": "/root/release-checker"},
+        })
+        self.say(session, "Started release-checker to run `make check`.")
+        session.update({
+            "sessionUpdate": "tool_call",
+            "toolCallId": f"{child}:call_check",
+            "name": "bash",
+            "kind": "execute",
+            "title": "make check",
+            "status": "completed",
+            "rawInput": {"command": "make check"},
+            "rawOutput": {"exit_code": 0, "output": "All 214 checks passed.\n"},
+        }, record=False)
+        session.update({
+            "sessionUpdate": "user_message_chunk",
+            "content": {
+                "type": "text",
+                "text": (
+                    f'<subagent_result subagent_id="{child}" task_name="release-checker">'
+                    "<summary>All 214 checks passed</summary>"
+                    "<result>make check passed with 0 failures.</result>"
+                    "</subagent_result>"
+                ),
+            },
+            "_meta": {"dev.muse": {"source": "subagent_result", "subagent_id": child}},
+        })
+        session.log_muse("runtime.session", {
+            "kind": "run",
+            "run_id": str(uuid.uuid4()),
+            "event": {
+                "kind": "model_completed",
+                "usage": {
+                    "input_tokens": 2400,
+                    "output_tokens": 180,
+                    "cached_tokens": 1200,
+                    "reasoning_tokens": 40,
+                },
+                "duration_ms": 120,
+            },
+        })
+        self.say(session, "\n\nThe subagent reports that `make check` passes: all 214 checks.")
+        return "end_turn"
+
     def record_subagent(self, session, child, call):
         """Write agy 1.5.22's child snapshot and generic invocation result."""
-        def varint(value):
-            if value < 128:
-                return bytes([value])
-            return bytes([(value & 127) | 128]) + varint(value >> 7)
-
-        def field(number, value):
-            return varint((number << 3) | 2) + varint(len(value)) + value
-
         root = require_fixture_home("Antigravity data", AGY_DATA)
         # Use a separate step each time the fixture runs in this session.
-        conversations = root / "conversations"
-        conversations.mkdir(parents=True, exist_ok=True)
         metadata = field(4, field(1, call.encode()) + field(2, b"invoke_subagent"))
         title = field(9, field(1, b"Started ")) + field(9, field(5, field(1, child.encode())))
         payload = field(5, metadata) + field(140, field(2, field(3, title)))
-        path = conversations / f"{session.id}.db"
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
-        db = sqlite3.connect(path)
+        db = open_steps(session.id)
         try:
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
-                           "step_type INTEGER, step_format INTEGER, step_payload BLOB)")
                 idx = db.execute(
                     "INSERT INTO steps (step_type, step_format, step_payload) VALUES (132, 0, ?)",
                     (payload,),
@@ -1785,17 +2116,9 @@ class Agent:
     def child_steps(self, child, steps):
         """Writes a child conversation's steps, each its type and status, as
         agy's database keeps them. agy reports none of this over ACP."""
-        root = require_fixture_home("Antigravity data", AGY_DATA)
-        path = root / "conversations" / f"{child}.db"
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            require_fixture_write_target("Antigravity database", f"{path}{suffix}")
-        db = sqlite3.connect(path)
+        db = open_steps(child)
         try:
             with db:
-                db.execute("CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, "
-                           "step_type INTEGER NOT NULL DEFAULT 0, "
-                           "status INTEGER NOT NULL DEFAULT 0, step_payload BLOB, "
-                           "step_format INTEGER NOT NULL DEFAULT 0)")
                 db.execute("DELETE FROM steps")
                 db.executemany("INSERT INTO steps (idx, step_type, status) VALUES (?, ?, ?)",
                                [(idx, kind, status) for idx, (kind, status) in enumerate(steps)])
@@ -2011,6 +2334,48 @@ def command_line(arguments):
                 print("Override disabled slash commands in the quota probe settings.", file=sys.stderr)
                 return 1
             return antigravity_usage()
+        return None
+    if SHAPE == "opencode":
+        if arguments in (["--version"], ["-v"]):
+            print(version())
+            return 0
+        marker = Path(STATE) / "signed-out"
+        if arguments[:2] == ["auth", "login"]:
+            require_fixture_home("FAKE_ACP_STATE", marker)
+            unlink_fixture_file("FAKE_ACP_STATE", marker)
+            print("Logged in to OpenCode (fixture).")
+            return 0
+        if arguments[:2] == ["auth", "logout"]:
+            with open_fixture_write("FAKE_ACP_STATE", marker, "wb"):
+                pass
+            print("Logged out of OpenCode.")
+            return 0
+        if arguments[:2] in (["auth", "list"], ["auth", "ls"]):
+            if AUTH or marker.exists():
+                print("0 credentials")
+            else:
+                print("1 credentials")
+            return 0
+        return None
+    if SHAPE == "vibe":
+        if arguments in (["--version"], ["-v"]):
+            print(f"{os.path.basename(sys.argv[0])} {version()}")
+            return 0
+        marker = Path(STATE) / "signed-out"
+        if "--setup" in arguments:
+            require_fixture_home("FAKE_ACP_STATE", marker)
+            unlink_fixture_file("FAKE_ACP_STATE", marker)
+            vibe_home = Path(os.environ.get("VIBE_HOME") or (Path.home() / ".vibe"))
+            auth_marker = vibe_home / "auth_mechanism.json"
+            with open_fixture_write("HOME", auth_marker, "w") as saved:
+                json.dump({"mechanism": "fixture"}, saved)
+            print("Signed in to Mistral Vibe (fixture).")
+            return 0
+        if arguments[:1] == ["logout"]:
+            with open_fixture_write("FAKE_ACP_STATE", marker, "wb"):
+                pass
+            print("Logged out of Mistral Vibe.")
+            return 0
         return None
     if SHAPE != "muse" or not arguments or arguments[0] not in ("usage", "login", "logout"):
         return None

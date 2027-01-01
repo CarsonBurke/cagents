@@ -25,9 +25,9 @@ pub mod codex;
 pub use codex::rollout as codex_rollout;
 #[cfg(feature = "host")]
 pub use codex::{
-    HistoryBase as CodexHistoryBase, RolloutHead as CodexRolloutHead,
-    archived_rollout as codex_archived_rollout, base_rollout as codex_base_rollout,
-    rollout_files as codex_rollout_files,
+    HistoryBase as CodexHistoryBase, MISSING as CODEX_ROLLOUT_MISSING,
+    RolloutHead as CodexRolloutHead, archived_rollout as codex_archived_rollout,
+    base_rollout as codex_base_rollout, rollout_files as codex_rollout_files,
 };
 pub mod antigravity;
 #[cfg(feature = "host")]
@@ -35,6 +35,12 @@ pub use antigravity::MODES as ANTIGRAVITY_MODES;
 pub mod muse;
 #[cfg(any(feature = "ui", feature = "host"))]
 pub use muse::offers_model as muse_offers_model;
+pub mod opencode;
+#[cfg(feature = "host")]
+pub use opencode::MODES as OPENCODE_MODES;
+pub mod vibe;
+#[cfg(feature = "host")]
+pub use vibe::MODES as VIBE_MODES;
 mod omp;
 #[cfg(all(feature = "host", any(target_os = "linux", test)))]
 pub(crate) use omp::explicit_session_directory as omp_explicit_session_directory;
@@ -52,6 +58,9 @@ pub use omp::{
 
 #[cfg(feature = "host")]
 pub mod observe;
+
+pub mod for_older;
+pub(crate) use for_older::absent_where_unknown;
 
 /// The provider-owned transcript of the exact conversation this launch names.
 #[cfg(any(feature = "ui", feature = "host"))]
@@ -84,7 +93,7 @@ pub fn unflushed_history_path(launch: &crate::chat::Launch) -> Option<PathBuf> {
             let root = launch.provider.session_root(&launch.recipe)?;
             antigravity::write_ahead_log(&root, id)
         }
-        Provider::Muse => None,
+        Provider::Muse | Provider::OpenCode | Provider::Vibe => None,
     }
 }
 
@@ -105,14 +114,16 @@ pub enum Provider {
     Codex,
     Antigravity,
     Muse,
+    OpenCode,
+    Vibe,
 }
 
 /// Encoded as the derived implementation would, except to a client from
 /// before the provider existed, which has no encoding for it: there the value
 /// refuses to encode, and the daemon refuses or withholds the message holding
-/// it rather than send that client something it cannot decode. An optional
-/// value marked with [`absent_where_unknown`] reaches that client as absent
-/// instead.
+/// it rather than send that client something it cannot decode. Where a field
+/// is marked with one of [`for_older`]'s, only the value or entry naming the
+/// provider is left out.
 impl Serialize for Provider {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         if !self.is_encodable() {
@@ -128,44 +139,11 @@ impl Serialize for Provider {
             Self::Codex => "Codex",
             Self::Antigravity => "Antigravity",
             Self::Muse => "Muse",
+            Self::OpenCode => "OpenCode",
+            Self::Vibe => "Vibe",
         };
         serializer.serialize_unit_variant("Provider", *self as u32, name)
     }
-}
-
-/// A value that names a provider.
-pub(crate) trait NamesProvider {
-    fn provider(&self) -> Provider;
-}
-
-impl NamesProvider for Provider {
-    fn provider(&self) -> Provider {
-        *self
-    }
-}
-
-impl NamesProvider for Activity {
-    fn provider(&self) -> Provider {
-        self.provider
-    }
-}
-
-/// Serializes an optional value naming a provider as absent for a client from
-/// before that provider, which could not decode it, so the rest of the message
-/// still reaches that client. Use with `#[serde(serialize_with)]` where absence
-/// is something the client already understands.
-pub(crate) fn absent_where_unknown<T, S>(
-    value: &Option<T>,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    T: NamesProvider + Serialize,
-    S: serde::Serializer,
-{
-    value
-        .as_ref()
-        .filter(|value| value.provider().is_encodable())
-        .serialize(serializer)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -383,6 +361,10 @@ struct ProviderAdapter {
     session_environment: fn(&str) -> bool,
     cwd_options: &'static [&'static str],
     value_options: &'static [&'static str],
+    /// Those of `value_options` that only a new conversation takes: the
+    /// provider refuses to start when one comes with a resume selector, and
+    /// the conversation keeps what they chose.
+    new_conversation_options: &'static [&'static str],
     switches: &'static [&'static str],
     resume_flag: &'static str,
     resume_precedes_options: bool,
@@ -457,9 +439,23 @@ pub struct Acp {
     /// that means the same, which the interface and the CLI name it by. A
     /// mode not listed keeps its own identifier.
     pub modes: &'static [(&'static str, &'static str)],
-    /// The agent's mode its terminal starts in without the mode option, which
-    /// its command line may not accept by name.
-    pub default_mode: &'static str,
+    /// The cagents modes of [`Self::modes`] that only some of the agent's
+    /// sessions offer, such as one its maker is still rolling out. One is
+    /// chosen by name, or in a conversation that lists it.
+    pub unassured_modes: &'static [&'static str],
+    /// Switches that choose a mode whatever [`Self::mode_option`] says, each
+    /// beside the agent's own name for that mode. The first listed wins.
+    pub mode_switches: &'static [(&'static str, &'static str)],
+    /// An option for something else that still takes a mode's name, which
+    /// counts when nothing above names one, such as Mistral Vibe's `--agent`.
+    pub mode_fallback_option: Option<&'static str>,
+    /// The agent's mode its terminal starts in when its command line names
+    /// none. `None` where the person's own settings, or the conversation it
+    /// resumes, choose it.
+    pub default_mode: Option<&'static str>,
+    /// Whether [`Self::mode_option`] takes the default mode by name, which
+    /// then holds whatever the person's settings say.
+    pub names_default_mode: bool,
 }
 
 impl Acp {
@@ -496,9 +492,46 @@ impl Acp {
             .map_or(meaning, |(own, _)| *own)
     }
 
-    /// The cagents names of the agent's known modes, in its order.
+    /// The cagents mode `mode` names, in the agent's own words or in cagents',
+    /// for one of the agent's known modes. `manual` is another name for
+    /// `default` where the agent has only that.
+    pub fn known_meaning(self, mode: &str) -> Option<&'static str> {
+        let named = |mode: &str| {
+            self.modes
+                .iter()
+                .find_map(|&(own, meaning)| (own == mode || meaning == mode).then_some(meaning))
+        };
+        named(mode).or_else(|| (mode == "manual").then(|| named("default")).flatten())
+    }
+
+    /// The agent's own mode that command line `options`, each a flag and its
+    /// value, start it in, as far as they name one.
+    pub fn named_mode<'a>(self, options: &[(&'a str, Option<&'a str>)]) -> Option<&'a str> {
+        let last = |flag: &str| {
+            options
+                .iter()
+                .rev()
+                .find(|(named, _)| *named == flag)
+                .and_then(|(_, value)| *value)
+        };
+        self.mode_switches
+            .iter()
+            .find(|(switch, _)| options.iter().any(|(flag, _)| flag == switch))
+            .map(|&(_, mode)| mode)
+            .or_else(|| last(self.mode_option))
+            .or_else(|| {
+                last(self.mode_fallback_option?)
+                    .filter(|name| self.modes.iter().any(|(own, _)| own == name))
+            })
+    }
+
+    /// The cagents names of the modes every session of the agent offers, in
+    /// its order.
     pub fn mode_meanings(self) -> impl Iterator<Item = &'static str> {
-        self.modes.iter().map(|(_, meaning)| *meaning)
+        self.modes
+            .iter()
+            .map(|(_, meaning)| *meaning)
+            .filter(move |meaning| !self.unassured_modes.contains(meaning))
     }
 }
 
@@ -540,12 +573,14 @@ pub fn resolve_acp_program(
     server_bin.to_owned()
 }
 
-const ADAPTERS: [ProviderAdapter; 5] = [
+const ADAPTERS: [ProviderAdapter; 7] = [
     omp::ADAPTER,
     claude::ADAPTER,
     codex::ADAPTER,
     antigravity::ADAPTER,
     muse::ADAPTER,
+    opencode::ADAPTER,
+    vibe::ADAPTER,
 ];
 
 /// The commands that do not own a foreground conversation for the providers
@@ -645,24 +680,26 @@ impl Provider {
         match self {
             Self::Omp | Self::Claude | Self::Codex => None,
             Self::Antigravity | Self::Muse => Some(crate::terminal_ipc::ANTIGRAVITY_AND_MUSE),
+            Self::OpenCode => Some(crate::terminal_ipc::OPENCODE),
+            Self::Vibe => Some(crate::terminal_ipc::MISTRAL_VIBE),
         }
     }
 
     /// Whether the client being encoded for, if any, knows this provider.
     fn is_encodable(self) -> bool {
-        !self
-            .since()
-            .is_some_and(crate::terminal_ipc::encoding_before)
+        !self.since().is_some_and(crate::terminal_ipc::peer_before)
     }
 
     /// Every provider in declaration order, for menus and for recognizing the
     /// placeholder titles a card carries before its conversation names itself.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Omp,
         Self::Claude,
         Self::Codex,
         Self::Antigravity,
         Self::Muse,
+        Self::OpenCode,
+        Self::Vibe,
     ];
 
     /// Every provider in canonical display order (primary providers first,
@@ -672,6 +709,8 @@ impl Provider {
         Self::Codex,
         Self::Antigravity,
         Self::Muse,
+        Self::OpenCode,
+        Self::Vibe,
         Self::Omp,
     ];
 
@@ -749,7 +788,9 @@ impl Provider {
     pub fn marks_its_commands_with(self) -> Option<&'static str> {
         match self {
             Self::Antigravity => Some("ANTIGRAVITY_CONVERSATION_ID"),
-            Self::Omp | Self::Claude | Self::Codex | Self::Muse => None,
+            Self::Omp | Self::Claude | Self::Codex | Self::Muse | Self::OpenCode | Self::Vibe => {
+                None
+            }
         }
     }
 
@@ -775,6 +816,15 @@ impl Provider {
                 adapter.provider.programs().any(|program| program == name)
                     || (adapter.packaged_program)(path)
             })
+            .map(|adapter| adapter.provider)
+    }
+
+    /// The provider whose ACP server is the separate executable `name`, such
+    /// as Mistral Vibe's `vibe-acp`.
+    pub(crate) fn from_acp_program(name: &str) -> Option<Self> {
+        ADAPTERS
+            .iter()
+            .find(|adapter| adapter.acp.and_then(|acp| acp.acp_program) == Some(name))
             .map(|adapter| adapter.provider)
     }
 
@@ -805,6 +855,14 @@ impl Provider {
     /// in `chat::protocol::create_history_for_start`.
     pub fn keeps_history_by_session_id(self) -> bool {
         self.adapter().keeps_history_by_session_id
+    }
+
+    /// Whether what this provider saves of a conversation can be read, by its
+    /// session ID, without starting its agent. More than those that
+    /// [keep an automation run](Self::keeps_history_by_session_id) for
+    /// cagents do.
+    pub fn saves_readable_history(self) -> bool {
+        self.keeps_history_by_session_id() || self == Self::Antigravity
     }
 
     /// The permission modes an agent of this provider may be started with.
@@ -878,8 +936,9 @@ impl Provider {
             // Antigravity's bypass is a switch of its launch, which a spec
             // names by its meaning.
             || self == Self::Antigravity && mode == crate::chat::ANTIGRAVITY_BYPASS
-            // Claude Code's read-only mode is options of its launch too.
+            // Claude Code's and Muse's read-only modes are options of their launch too.
             || self == Self::Claude && mode == claude::READ_ONLY
+            || self == Self::Muse && mode == muse::READ_ONLY
         {
             return Ok(());
         }
@@ -1001,6 +1060,12 @@ impl Provider {
         self.adapter().value_options.contains(&flag)
     }
 
+    /// Whether the provider takes the value option `flag` only for a new
+    /// conversation, and refuses it when one is resumed.
+    pub(crate) fn is_new_conversation_option(self, flag: &str) -> bool {
+        self.adapter().new_conversation_options.contains(&flag)
+    }
+
     /// Read only the canonical selector position in an already normalized recipe.
     /// Shared checkpoint validation uses this parser before any daemon starts.
     pub fn resume_id(self, arguments: &[String]) -> Option<&str> {
@@ -1062,18 +1127,23 @@ impl Provider {
         (id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()).then(|| id.to_owned())
     }
 
-    /// Authored skills and commands belong to configuration, which OMP may
-    /// keep separately from its session data under XDG.
+    /// Authored skills and commands belong to configuration, which OMP and
+    /// OpenCode keep separately from their session data under XDG.
     pub fn authored_content_root(self, launch: &LaunchRecipe) -> Option<PathBuf> {
-        if self == Self::Omp {
-            omp::config_root(
+        match self {
+            Self::Omp => omp::config_root(
                 launch,
                 &launch
                     .working_directory
                     .join(launch.environment.get("HOME")?),
-            )
-        } else {
-            self.session_root(launch)
+            ),
+            Self::OpenCode => Some(opencode::config_root(
+                launch,
+                &launch
+                    .working_directory
+                    .join(launch.environment.get("HOME")?),
+            )),
+            _ => self.session_root(launch),
         }
     }
 
@@ -1694,6 +1764,22 @@ mod tests {
                 "{provider:?} reached a client from before it"
             );
         }
+        let before_opencode = crate::terminal_ipc::OPENCODE - 1;
+        assert!(
+            crate::terminal_ipc::encoding_for(before_opencode, || postcard::to_allocvec(
+                &Provider::OpenCode
+            ))
+            .is_err(),
+            "Provider::OpenCode reached a client from before it"
+        );
+        let before_vibe = crate::terminal_ipc::MISTRAL_VIBE - 1;
+        assert!(
+            crate::terminal_ipc::encoding_for(before_vibe, || postcard::to_allocvec(
+                &Provider::Vibe
+            ))
+            .is_err(),
+            "Provider::Vibe reached a client from before it"
+        );
         for provider in [Provider::Omp, Provider::Claude, Provider::Codex] {
             assert_eq!(
                 crate::terminal_ipc::encoding_for(older, || postcard::to_allocvec(&provider))
@@ -1712,6 +1798,8 @@ mod tests {
                 Provider::Codex,
                 Provider::Antigravity,
                 Provider::Muse,
+                Provider::OpenCode,
+                Provider::Vibe,
                 Provider::Omp,
             ]
         );
@@ -1722,6 +1810,8 @@ mod tests {
                 Provider::Claude,
                 Provider::Antigravity,
                 Provider::Muse,
+                Provider::OpenCode,
+                Provider::Vibe,
                 Provider::Omp,
             ]
         );
@@ -1740,6 +1830,8 @@ mod tests {
         }
         assert!(Provider::Antigravity.is_acp());
         assert!(Provider::Muse.is_acp());
+        assert!(Provider::OpenCode.is_acp());
+        assert!(Provider::Vibe.is_acp());
         assert!(!Provider::Claude.is_acp());
         assert!(!Provider::Codex.is_acp());
         assert!(!Provider::Omp.is_acp());

@@ -326,6 +326,68 @@ fn a_codex_failure_is_told_without_the_code_above_its_words() {
     assert_eq!(text, &report);
 }
 
+/// The item gives way to the error on the phone, which knows it by its words.
+#[test]
+fn a_providers_error_is_named_on_the_phone_as_on_the_desktop() {
+    use cagents::agent::Provider;
+    let said = |provider, words: &str, error: &str| {
+        let mut item = text("failed", words);
+        assert!(chat::failure::mark_provider_error(provider, &mut item));
+        let mut failed = snapshot(vec![item]);
+        failed.error = Some(error.into());
+        let update = Mirror::new(provider, place(), true)
+            .update("s", &failed, true)
+            .unwrap();
+        let api::ItemBody::Delivery { body, .. } = &update.items[0].body else {
+            panic!("a report")
+        };
+        (update.state.error.unwrap(), body.clone())
+    };
+    for (provider, words, shown) in [
+        (
+            Provider::Codex,
+            "stream disconnected before completion: Request blocked.",
+            "Codex's service refused to answer.",
+        ),
+        (
+            Provider::Codex,
+            "This request has been flagged for possible cybersecurity risk.",
+            "Codex's service refused to answer. This request has been flagged for possible cybersecurity risk.",
+        ),
+        (Provider::Codex, "", "Codex stopped with an error"),
+        (
+            Provider::Codex,
+            "Unhandled frame 0x1f in decoder",
+            "Codex stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Omp,
+            "Unhandled frame 0x1f in decoder",
+            "Oh My Pi stopped with an error: Unhandled frame 0x1f in decoder",
+        ),
+        (
+            Provider::Claude,
+            "The model declined this one.",
+            "The model declined this one.",
+        ),
+    ] {
+        let both = (shown.to_owned(), shown.to_owned());
+        assert_eq!(said(provider, words, words), both);
+        // What the daemon says of the permission mode stays below it.
+        let notice = chat::failure::MODE_UNTAKEN;
+        let (error, item) = said(provider, words, &format!("{words}\n{notice}"));
+        assert_eq!(error, format!("{shown}\n{notice}"));
+        assert_eq!(item, shown);
+    }
+    // One about something else keeps its own words.
+    let (error, _) = said(
+        Provider::Codex,
+        "Unhandled frame",
+        "Couldn't rename the chat",
+    );
+    assert_eq!(error, "Couldn't rename the chat");
+}
+
 #[test]
 fn nothing_is_sent_when_nothing_the_phone_shows_changed() {
     let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
@@ -910,7 +972,7 @@ fn delegated_sessions_show_their_owners() {
         background: None,
         standing: None,
     };
-    let translated = session(&member, None, &mut unnamed);
+    let translated = session(&member, None, None, &mut unnamed);
     assert_eq!(translated.id, id.to_string());
     assert_eq!(translated.provider.as_deref(), Some("codex"));
     assert_eq!(translated.activity, api::Activity::Working);
@@ -920,6 +982,7 @@ fn delegated_sessions_show_their_owners() {
         Some(api::SessionLimit {
             resets_at: Some(1_700_000_000_000),
             reset: Some("Monday".into()),
+            goes_on: false,
         })
     );
     assert_eq!(
@@ -1024,7 +1087,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         background: None,
         standing: None,
     };
-    let translated = session(&member, None, &mut by_directory);
+    let translated = session(&member, None, None, &mut by_directory);
     assert_eq!(
         translated.project_id.as_deref(),
         Some("/home/person/project")
@@ -1038,7 +1101,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     // says only that it waits.
     member.session.worktree = Some("/home/person/project".into());
     member.session.state = ActivityState::Waiting;
-    let translated = session(&member, None, &mut unnamed);
+    let translated = session(&member, None, None, &mut unnamed);
     assert_eq!(translated.worktree, None);
     assert_eq!(translated.activity, api::Activity::Waiting);
     assert_eq!(translated.waiting_for, None);
@@ -1056,7 +1119,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         asked_at_ms: None,
     });
     assert_eq!(
-        session(&member, None, &mut unnamed).request,
+        session(&member, None, None, &mut unnamed).request,
         Some(api::RequestSummary {
             kind: api::RequestKind::Approval,
             summary: "Move invoices to the new ledger".into(),
@@ -1085,7 +1148,7 @@ fn a_session_names_its_place_and_what_it_waits_for() {
         asked_at_ms: None,
     });
     assert_eq!(
-        session(&member, None, &mut unnamed)
+        session(&member, None, None, &mut unnamed)
             .request
             .map(|request| request.quick),
         Some(vec![api::QuickAnswer {
@@ -1101,10 +1164,10 @@ fn a_session_names_its_place_and_what_it_waits_for() {
     member.session.state = ActivityState::Plan;
     // Once it stops waiting, or exits, a summary left behind is not sent.
     member.session.state = ActivityState::Working;
-    assert_eq!(session(&member, None, &mut unnamed).request, None);
+    assert_eq!(session(&member, None, None, &mut unnamed).request, None);
     member.session.state = ActivityState::Plan;
     member.exited = true;
-    assert_eq!(session(&member, None, &mut unnamed).request, None);
+    assert_eq!(session(&member, None, None, &mut unnamed).request, None);
 }
 
 #[test]
@@ -1408,6 +1471,52 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
         items: Vec::new(),
     }];
     assert_eq!(catalog(&given, provider).permission_modes, modes);
+    // A reported grant can precede the child list. A change of its holder
+    // alone also changes the explanation shown by the phone.
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    given.subagents.clear();
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Subagents,
+        turn_mode: None,
+        workspace_edits: false,
+    });
+    let changed = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        changed.permission_modes[1].description,
+        "A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = true;
+    given.permission_mode = Some("yolo".into());
+    given.granted_access.as_mut().unwrap().turn_mode = Some("yolo".into());
+    let both = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        both.permission_modes[0].description,
+        "This turn keeps YOLO. A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = false;
+    given.permission_mode = None;
+    given.granted_access = None;
+    let cleared = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(cleared.permission_modes, usual);
+    given.busy = true;
+    given
+        .capabilities
+        .permission_modes
+        .push("workspaceWrite".into());
+    given.next_permission_mode = Some("workspaceWrite".into());
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Turn,
+        turn_mode: Some("readOnly".into()),
+        workspace_edits: true,
+    });
+    assert!(
+        catalog(&given, provider)
+            .permission_modes
+            .iter()
+            .any(|mode| mode
+                .description
+                .contains("Files in this chat’s folder can change now."))
+    );
     mirror.update("s", &held, false).unwrap();
 
     // What a turn that asks is asked about goes by YOLO at once.
@@ -1756,6 +1865,105 @@ fn a_file_change_previews_its_first_changed_lines() {
     );
 }
 
+#[test]
+fn a_reopened_chat_shows_only_the_time_of_its_last_exchange() {
+    let mut answer = text("answer", "All clear");
+    let at = 1_700_000_000_000;
+    answer.at = Some(at);
+    let mut saved = snapshot(vec![answer]);
+    let mut mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    let first = mirror.update("s", &saved, true).unwrap().state;
+    assert_eq!(first.finished, None);
+    assert_eq!(first.last_active, Some(at));
+    let json = serde_json::to_value(&first).unwrap();
+    assert_eq!(json["last_active"], at);
+    assert!(json.get("finished").is_none());
+
+    let mut parked = saved.clone();
+    parked.exited = true;
+    parked.ready = false;
+    assert_eq!(conversation_state(&parked).last_active, None);
+    parked.session_id = Some("thread-1".into());
+    assert_eq!(conversation_state(&parked).last_active, None);
+    let mut read_only = parked.clone();
+    read_only.read_only_reason = Some("Saved history".into());
+    assert_eq!(conversation_state(&read_only).last_active, Some(at));
+    parked.provider_parked = true;
+    assert_eq!(conversation_state(&parked).last_active, Some(at));
+    parked.busy = true;
+    assert_eq!(conversation_state(&parked).last_active, None);
+
+    let mut failed_mirror = Mirror::new(cagents::agent::Provider::Claude, place(), true);
+    failed_mirror.resume_failure = Some(("The agent couldn't start.".into(), true));
+    let mut parked_failed = saved.clone();
+    parked_failed.exited = true;
+    parked_failed.ready = false;
+    parked_failed.provider_parked = true;
+    assert_eq!(
+        failed_mirror
+            .update("s", &parked_failed, true)
+            .unwrap()
+            .state
+            .last_active,
+        None
+    );
+
+    for change in [
+        (|s| s.busy = true) as fn(&mut chat::Snapshot),
+        |s| s.waiting = true,
+        |s| s.ready = false,
+        |s| s.history_loading = true,
+        |s| s.has_later = true,
+        |s| s.error = Some("Login required".into()),
+        |s| s.send_now = Some(chat::SendNow::Delivering),
+        |s| s.finished_at = Some(1_700_000_100_000),
+        |s| {
+            s.requests.push(chat::Request {
+                kind: chat::RequestKind::Question,
+                id: "confirm".into(),
+                title: "Keep these?".into(),
+                description: String::new(),
+                fields: Vec::new(),
+                actions: Vec::new(),
+                subject: None,
+            })
+        },
+        |s| {
+            s.queued_messages.push(chat::QueuedMessage {
+                id: "next".into(),
+                text: "Run the tests too".into(),
+                editable: true,
+                delivery: Default::default(),
+                attachments: Vec::new(),
+            })
+        },
+    ] {
+        let mut changed = saved.clone();
+        change(&mut changed);
+        let state = conversation_state(&changed);
+        assert_eq!(state.last_active, None);
+        assert!(
+            serde_json::to_value(state)
+                .unwrap()
+                .get("last_active")
+                .is_none()
+        );
+    }
+
+    // A state-only change must clear the old line on a connected phone.
+    saved.generation += 1;
+    saved.history_loading = true;
+    let loading = mirror.update("s", &saved, false).unwrap();
+    assert!(loading.items.is_empty());
+    assert_eq!(loading.state.last_active, None);
+    saved.generation += 1;
+    saved.history_loading = false;
+    saved.finished_at = Some(at + 1);
+    let finished = mirror.update("s", &saved, false).unwrap().state;
+    assert_eq!(finished.last_active, None);
+    assert_eq!(finished.finished.unwrap().at, at + 1);
+}
+
 /// A settled conversation says how its last turn ended, as the desktop's
 /// closing stamp does; one still at work says nothing of it.
 #[test]
@@ -2053,7 +2261,7 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
         standing,
     };
     let told = |member: &directory::Member| {
-        let session = session(member, None, &mut unnamed);
+        let session = session(member, None, None, &mut unnamed);
         (session.activity, session.standing, session.failure)
     };
     use ActivityState as Does;
@@ -2162,7 +2370,7 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
         (Does::Working, api::Activity::Working),
     ] {
         let asks = member(state, Some(Standing::Approval), None);
-        let waits = session(&asks, asked, &mut unnamed);
+        let waits = session(&asks, asked, None, &mut unnamed);
         assert_eq!(waits.activity, api::Activity::Waiting);
         assert_eq!(waits.waiting_for, Some(api::WaitingFor::Approval));
         assert_eq!((waits.standing, waits.request), (None, None));
@@ -2172,17 +2380,72 @@ fn a_phone_is_told_what_an_agent_is_really_doing() {
         );
         // Its provider asked since the sessions were read, which the next
         // read says with what it asks.
-        let since = session(&asks, None, &mut unnamed);
+        let since = session(&asks, None, None, &mut unnamed);
         assert_eq!((since.activity, since.waiting_for), (activity, None));
         // Decided, it goes at once.
         let decided = member(state, Some(Standing::Idle), None);
-        assert_eq!(session(&decided, asked, &mut unnamed).saved_request, None);
+        assert_eq!(
+            session(&decided, asked, None, &mut unnamed).saved_request,
+            None
+        );
     }
     // What its provider asks comes first.
     let question = member(Does::Question, Some(Standing::Approval), None);
-    let question = session(&question, asked, &mut unnamed);
+    let question = session(&question, asked, None, &mut unnamed);
     assert_eq!(question.waiting_for, Some(api::WaitingFor::Question));
     assert_eq!(question.saved_request, None);
+    // An auto-resuming usage wait marks the session's limit as going on by
+    // itself, even without a provider-reported UsageLimit; stopped or overdue
+    // waits do not.
+    let wait_view = |chat, state, until_ms| LimitWaitView {
+        chat,
+        state,
+        until_ms,
+        back: false,
+        own: false,
+        account: None,
+    };
+    let mut limited = member(Does::Idle, Some(Standing::Limited), refused);
+    let waiting = wait_view(
+        limited.session.id,
+        LimitWaitState::Waiting,
+        Some(1_700_009_000_000),
+    );
+    assert_eq!(
+        session(&limited, None, Some(&waiting), &mut unnamed).limit,
+        Some(api::SessionLimit {
+            resets_at: Some(1_700_009_000_000),
+            reset: None,
+            goes_on: true,
+        })
+    );
+    limited.limit = Some(directory::UsageLimit {
+        summary: "Claude weekly limit reached".into(),
+        reset: Some("Monday".into()),
+        resets_at: None,
+    });
+    assert_eq!(
+        session(&limited, None, Some(&waiting), &mut unnamed).limit,
+        Some(api::SessionLimit {
+            resets_at: Some(1_700_009_000_000),
+            reset: Some("Monday".into()),
+            goes_on: true,
+        })
+    );
+    for state in [
+        LimitWaitState::Ended,
+        LimitWaitState::Overdue,
+        LimitWaitState::Unsure,
+    ] {
+        let stopped = wait_view(limited.session.id, state, Some(1_700_009_000_000));
+        assert_eq!(
+            session(&limited, None, Some(&stopped), &mut unnamed)
+                .limit
+                .map(|limit| limit.goes_on),
+            Some(false),
+            "{state:?}"
+        );
+    }
     // The person settled this failure on the computer.
     let settled = member(Does::Idle, Some(Standing::Idle), Some("Exited with 1"));
     assert_eq!(told(&settled), (api::Activity::Idle, None, None));

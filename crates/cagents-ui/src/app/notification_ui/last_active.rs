@@ -53,6 +53,11 @@ impl Cagents {
         }
     }
 
+    /// Whether any session has a recorded last-active timestamp.
+    pub(in crate::app) fn has_last_active(&self) -> bool {
+        !self.notification_ui.last_active.is_empty()
+    }
+
     /// When the agent in `card` was last at work. `Some(None)` while it still
     /// is, or waits for an answer.
     pub(in crate::app) fn last_active(&self, card: &CardState) -> Option<Option<u64>> {

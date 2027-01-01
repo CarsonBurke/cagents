@@ -799,6 +799,25 @@ impl Cagents {
             // panes when it changes them.
             self.browser_agents.known_through(*sequence);
         }
+        if let ModelUpdate::Committed {
+            receipt,
+            edit:
+                ModelEdit::OpenProject {
+                    repository, name, ..
+                }
+                | ModelEdit::ReopenProject {
+                    repository, name, ..
+                },
+            ..
+        } = &update
+            && receipt
+                .effects
+                .projects
+                .iter()
+                .any(|held| held.repository == *repository && held.name != *name)
+        {
+            self.project_ui.given_names.insert(repository.clone());
+        }
         let update = match update {
             ModelUpdate::Committed {
                 receipt,
@@ -887,6 +906,9 @@ impl Cagents {
             && &project.repository == repository
             && self.workspace_model.project(repository) == Some(project)
             && !self.workspace_model.closed_projects.contains(repository)
+            && !self.sidebar_model.projects.iter().any(|shown| {
+                shown.repository == *repository && shared_project_name(shown, project).is_some()
+            })
     }
 
     pub(super) fn presentation_scope_for_update(
@@ -1602,6 +1624,9 @@ impl Cagents {
         self.shared_views.registry_unavailable = false;
         if let Some(trust) = &mut self.settings_ui.device_trust {
             trust.reconnected();
+        }
+        if let Some(cleanup) = &mut self.settings_ui.device_worktree_cleanup {
+            cleanup.reconnected();
         }
         let old_seed_refusals = self.join_workspace_model(model.identity);
         if old_seed_refusals.is_some()
@@ -2528,12 +2553,18 @@ impl Cagents {
         phase.mark("reconcile_projects");
         // Written only where an order changed, so an unchanged sidebar keeps
         // its revision and the navigation list its cache.
+        let mut navigation_orders: HashMap<&Path, &[crate::workspace_model::NavigationItem]> =
+            HashMap::with_capacity(model.navigation_orders.len());
+        for order in &model.navigation_orders {
+            navigation_orders
+                .entry(order.repository.as_path())
+                .or_insert(order.items.as_slice());
+        }
         let navigation_order = |project: &SidebarProject| {
-            model
-                .navigation_orders
-                .iter()
-                .find(|order| order.repository == project.repository)
-                .map_or(&[][..], |order| order.items.as_slice())
+            navigation_orders
+                .get(project.repository.as_path())
+                .copied()
+                .unwrap_or(&[])
         };
         if self
             .sidebar_model
@@ -2548,16 +2579,16 @@ impl Cagents {
                 }
             }
         }
+        let mut channel_indices: HashMap<ChannelId, usize> =
+            HashMap::with_capacity(self.durable.channels.len());
+        for (index, local) in self.durable.channels.iter().enumerate() {
+            channel_indices.entry(local.id).or_insert(index);
+        }
         for shared in &model.channels {
             if self.channel_ui.is_deleting(shared.id) || self.channel_ui.was_deleted(shared.id) {
                 continue;
             }
-            match self
-                .durable
-                .channels
-                .iter()
-                .position(|local| local.id == shared.id)
-            {
+            match channel_indices.get(&shared.id).copied() {
                 Some(index) => {
                     if self.absorb_shared_channel(index, shared) {
                         changed = true;
@@ -2565,7 +2596,11 @@ impl Cagents {
                 }
                 None => {
                     match self.adopt_shared_channel(shared, model.project(&shared.repository)) {
-                        Adoption::Applied => changed = true,
+                        Adoption::Applied => {
+                            let index = self.durable.channels.len().saturating_sub(1);
+                            channel_indices.insert(shared.id, index);
+                            changed = true;
+                        }
                         Adoption::Opening(task) => tasks.push(task),
                         Adoption::Retained => {}
                     }
@@ -3331,6 +3366,7 @@ impl Cagents {
             return Adoption::Retained;
         }
         if let Some(project_id) = self.project_for_repository(&shared.repository) {
+            let renamed = self.show_shared_project_name(project_id, shared);
             if crate::device::is_remote()
                 && !self
                     .device_ui
@@ -3344,37 +3380,58 @@ impl Cagents {
                     Some(shared.kind),
                 ));
             }
-            if let Some(name) = self
-                .sidebar_model
-                .project(project_id)
-                .and_then(|project| learned_project_name(project, shared))
-            {
-                let project = self
-                    .sidebar_model
-                    .projects
-                    .iter_mut()
-                    .find(|project| project.id == project_id)
-                    .expect("the project was just matched");
-                project.set_name(name.to_owned());
-                if let Some(session) = &self.session {
-                    session.save_project(ProjectState {
-                        id: project_id,
-                        generation: 0,
-                        repository: shared.repository.clone(),
-                        name: name.to_owned(),
-                        kind: shared.kind,
-                        existence: Existence::Open,
-                    });
-                }
-                return Adoption::Applied;
-            }
-            return Adoption::Retained;
+            return if renamed {
+                Adoption::Applied
+            } else {
+                Adoption::Retained
+            };
         }
         if crate::device::is_remote() {
             return self.adopt_device_project(shared);
         }
         self.start_shared_checkout(&shared.repository, Some(shared), None)
             .map_or(Adoption::Retained, Adoption::Opening)
+    }
+
+    /// Whether this window showed another name for the project than the others.
+    fn show_shared_project_name(&mut self, project_id: ProjectId, shared: &ModelProject) -> bool {
+        // Looked at first: borrowing the projects to change them counts as a
+        // change of the sidebar.
+        let Some(name) = self
+            .sidebar_model
+            .project(project_id)
+            .and_then(|project| shared_project_name(project, shared))
+        else {
+            return false;
+        };
+        let project = self
+            .sidebar_model
+            .projects
+            .iter_mut()
+            .find(|project| project.id == project_id)
+            .expect("the project was just matched");
+        // No read of the checkout replaces a name that it didn't give.
+        let of_checkout = crate::workspace_model::repository_display_name(
+            &shared.repository,
+            project.primary.as_deref(),
+        );
+        if name == of_checkout {
+            self.project_ui.given_names.remove(&shared.repository);
+        } else {
+            (self.project_ui.given_names).insert(shared.repository.clone());
+        }
+        project.set_name(name.to_owned());
+        if let Some(session) = &self.session {
+            session.save_project(ProjectState {
+                id: project_id,
+                generation: 0,
+                repository: shared.repository.clone(),
+                name: name.to_owned(),
+                kind: project.kind,
+                existence: Existence::Open,
+            });
+        }
+        true
     }
 
     /// A device's model is already authoritative about its repository. Loading
@@ -3780,7 +3837,7 @@ impl Cagents {
         let name = self
             .workspace_model
             .project(&repository)
-            .and_then(|known| learned_project_name(project, known))
+            .and_then(|known| shared_project_name(project, known))
             .unwrap_or(&project.name)
             .to_owned();
         self.publish_model_edit(ModelEdit::OpenProject {

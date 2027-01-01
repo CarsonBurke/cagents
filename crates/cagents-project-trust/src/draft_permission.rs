@@ -43,7 +43,11 @@ fn configured_with(
         Provider::Codex => {
             codex_draft_permission_mode(recipe, Path::new(CODEX_REQUIREMENTS), settings)
         }
-        Provider::Antigravity | Provider::Muse | Provider::Omp => None,
+        Provider::Antigravity
+        | Provider::Muse
+        | Provider::Omp
+        | Provider::OpenCode
+        | Provider::Vibe => None,
     }
 }
 

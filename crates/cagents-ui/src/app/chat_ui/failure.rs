@@ -342,7 +342,7 @@ impl Exchange {
 }
 
 impl Exchanges {
-    fn collect(runtime: &Runtime, contexts: &HashMap<&str, String>) -> Self {
+    fn collect(runtime: &Runtime, contexts: &HashMap<&str, String>, leading: Option<&str>) -> Self {
         let provider = runtime.session.launch.provider;
         let mut exchanges = Self::default();
         let mut failed = 0;
@@ -394,16 +394,12 @@ impl Exchanges {
             }
         };
         for (index, note) in runtime.failures.iter().enumerate() {
-            if let Some(message) = note.message.as_deref() {
-                let scope = contexts
-                    .get(message)
-                    .cloned()
-                    .unwrap_or_else(|| prompt_scope(provider, message));
+            if let Some(scope) = note_scope(provider, note, contexts, leading) {
                 report(Some(&scope), &note.text, Some(Source::Note(index)));
             }
         }
         if !runtime.snapshot.has_later {
-            for error in [runtime.snapshot.error.as_deref(), runtime.own_error()]
+            for error in [runtime.provider_error(), runtime.own_error()]
                 .into_iter()
                 .flatten()
             {
@@ -526,7 +522,11 @@ fn provider_item_text(provider: Provider, item: &chat::Item) -> Option<&str> {
         } if match provider {
             Provider::Claude => matches!(name.as_str(), "Agent" | "Task"),
             Provider::Codex => matches!(name.as_str(), "spawnAgent" | "spawn_agent"),
-            Provider::Omp | Provider::Antigravity | Provider::Muse => false,
+            Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode
+            | Provider::Vibe => false,
         } && Failure::parse(provider, output).is_some() =>
         {
             Some(output)
@@ -701,6 +701,61 @@ fn prompt_scope(provider: Provider, id: &str) -> String {
     }
 }
 
+/// The scope of the loaded items ahead of the first loaded prompt: that of a
+/// note recorded after one of them, whose message is no longer loaded. So the
+/// failure a long turn ended on is one, whether an item or the note tells it.
+fn leading_scope(runtime: &Runtime) -> Option<String> {
+    let provider = runtime.session.launch.provider;
+    if runtime.failures.is_empty() || !runtime.snapshot.has_earlier {
+        return None;
+    }
+    let leading: HashSet<&str> = runtime
+        .snapshot
+        .items
+        .iter()
+        .take_while(|item| !is_prompt(item))
+        .map(|item| item.id.as_str())
+        .collect();
+    runtime
+        .failures
+        .iter()
+        .find(|note| {
+            note.after
+                .as_deref()
+                .is_some_and(|after| leading.contains(after))
+        })
+        .and_then(|note| note.message.as_deref())
+        .map(|message| prompt_scope(provider, message))
+}
+
+/// Whether the reader wrote `item`, so that a failure scope begins there.
+fn is_prompt(item: &chat::Item) -> bool {
+    item.role == chat::Role::User && !matches!(item.content, ItemContent::Delivery { .. })
+}
+
+/// The scope a note's failure is kept under: its message's while that is
+/// loaded, else that of the item it follows if no other prompt stands ahead
+/// of it, as `leading` says, else what its message's was.
+fn note_scope(
+    provider: Provider,
+    note: &Note,
+    contexts: &HashMap<&str, String>,
+    leading: Option<&str>,
+) -> Option<String> {
+    let message = note.message.as_deref()?;
+    let follows = || {
+        let scope = contexts.get(note.after.as_deref()?)?;
+        (Some(scope.as_str()) == leading).then(|| scope.clone())
+    };
+    Some(
+        contexts
+            .get(message)
+            .cloned()
+            .or_else(follows)
+            .unwrap_or_else(|| prompt_scope(provider, message)),
+    )
+}
+
 /// Where a retained note is drawn: after the item it was recorded after, in
 /// that item's group, while that item is visible. Otherwise a visible part
 /// of the note's message stands in, and the note goes after the last visible
@@ -766,7 +821,7 @@ impl State {
                     failure.summary,
                     failure.action,
                     Some(failure.kind),
-                    failure.reason.map(reason_line),
+                    failure.reason.as_deref().map(reason_line),
                     false,
                 )
             } else if let Some(outcome) = DeliveryOutcome::parse(text) {
@@ -907,13 +962,20 @@ impl State {
             return Some(meta);
         }
         // These are the provider's own words, whatever they are.
-        Self::read(
-            runtime.session.launch.provider,
-            provider_item_text(runtime.session.launch.provider, item)?,
+        let provider = runtime.session.launch.provider;
+        let mut meta = Self::read(
+            provider,
+            provider_item_text(provider, item)?,
             false,
             false,
             context,
-        )
+        )?;
+        // Words nobody here knows stay under Details, whole. Claude Code
+        // writes its errors for its reader, advice included.
+        if meta.kind.is_none() && !meta.explained && provider != Provider::Claude {
+            meta.summary = format!("{} stopped with an error", provider.label());
+        }
+        Some(meta)
     }
 
     // A provider may split one diagnostic into a cause block and raw request
@@ -1071,6 +1133,7 @@ impl State {
         let provider = runtime.session.launch.provider;
         let mut contexts = HashMap::new();
         let mut context = String::new();
+        let mut leading = None;
         let mut user_carriers = HashMap::new();
         let mut exchanges = Exchanges::default();
         // Ordinary streamed text needs no prompt scopes. Build the carrier
@@ -1079,7 +1142,7 @@ impl State {
         let needs_contexts = !runtime.snapshot.subagents.is_empty()
             || !runtime.failures.is_empty()
             || runtime.error.is_some()
-            || runtime.snapshot.error.is_some()
+            || runtime.provider_error().is_some()
             || !runtime.failure_ui.item_metadata.is_empty()
             || runtime
                 .snapshot
@@ -1087,10 +1150,10 @@ impl State {
                 .iter()
                 .any(|item| diagnostic_item(provider, item));
         if needs_contexts {
+            leading = leading_scope(runtime);
+            context = leading.clone().unwrap_or_default();
             for item in &runtime.snapshot.items {
-                if item.role == chat::Role::User
-                    && !matches!(item.content, ItemContent::Delivery { .. })
-                {
+                if is_prompt(item) {
                     // One decoder message can contain text and several images.
                     // Keep its exact carrier, rather than making every part a
                     // different failure scope or merging adjacent submissions.
@@ -1105,7 +1168,7 @@ impl State {
                 }
                 contexts.insert(item.id.as_str(), context.clone());
             }
-            exchanges = Exchanges::collect(runtime, &contexts);
+            exchanges = Exchanges::collect(runtime, &contexts, leading.as_deref());
             for scope in contexts.values_mut().chain([&mut context]) {
                 let shared = exchanges.shared(scope);
                 if shared != scope {
@@ -1296,12 +1359,10 @@ impl State {
         let note_contexts: Vec<String> = runtime
             .failures
             .iter()
-            .map(|note| match note.message.as_deref() {
-                Some(id) => contexts.get(id).cloned().unwrap_or_else(|| {
-                    let scope = prompt_scope(provider, id);
-                    exchanges.shared(&scope).to_owned()
-                }),
-                None => String::new(),
+            .map(|note| {
+                note_scope(provider, note, &contexts, leading.as_deref())
+                    .map(|scope| exchanges.shared(&scope).to_owned())
+                    .unwrap_or_default()
             })
             .collect();
         for (index, note) in runtime.failures.iter().enumerate() {
@@ -1352,7 +1413,7 @@ impl State {
                     .map(|raw| Source::Local(raw.clone())),
                 runtime.own_error(),
             ),
-            (Some(Source::Snapshot), runtime.snapshot.error.as_deref()),
+            (Some(Source::Snapshot), runtime.provider_error()),
         ] {
             if let Some(text) = text
                 && let Some(source) = source
@@ -2239,7 +2300,10 @@ impl Runtime {
             body.push(card_text(reason.clone()));
         }
         if let Some(failed) = failed_reply {
-            body.push(card_text(self.failed_reply_text(failed, incident.guidance)));
+            body.extend(
+                self.failed_reply_text(failed, incident.guidance)
+                    .map(card_text),
+            );
             controls.extend(self.try_again_button(failed));
         } else if !cleared && blocked_start.is_none() {
             let (said, guidance) = limit.as_ref().map_or(
@@ -2362,13 +2426,19 @@ impl Runtime {
     }
 
     fn timeline_notice_mark(&self, incident: &Incident, cleared: bool) -> HeadingMark {
-        let current = match (incident.kind, self.selected_subagent.as_deref()) {
-            (Some(FailureKind::AccountLimit), Some(child)) => {
-                incident.live_limit_children.contains(child)
+        heading_mark(incident.kind, self.notice_holds(incident, cleared), false)
+    }
+
+    /// Whether what a timeline notice says is still so, rather than a record
+    /// of what is over. A subagent's own report says so of its limit.
+    fn notice_holds(&self, incident: &Incident, cleared: bool) -> bool {
+        !cleared
+            && match (incident.kind, self.selected_subagent.as_deref()) {
+                (Some(FailureKind::AccountLimit), Some(child)) => {
+                    incident.live_limit_children.contains(child)
+                }
+                _ => incident.current(),
             }
-            _ => incident.current(),
-        };
-        heading_mark(incident.kind, !cleared && current, false)
     }
 
     /// Whether a timeline notice has anything to disclose beyond the `summary`
@@ -2402,10 +2472,15 @@ impl Runtime {
     ) -> Element<'static, Message> {
         let expandable = self.notice_has_details(incident, &summary);
         let open = expandable && self.failure_ui.expanded.contains(&incident.key);
+        let said = design::transcript(summary.clone()).width(Length::Fill);
         let mut words: Vec<Element<'static, Message>> = vec![
-            design::transcript(summary.clone())
-                .width(Length::Fill)
-                .into(),
+            // What is over is a record among the others.
+            if line == Line::Incident && !self.notice_holds(incident, cleared) {
+                said.class(cosmic::theme::Text::Custom(design::muted_text))
+            } else {
+                said
+            }
+            .into(),
         ];
         // What to do next is advice for now. Once the conversation no longer
         // reports the failure, the notice is a record of what happened, and

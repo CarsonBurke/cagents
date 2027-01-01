@@ -158,7 +158,7 @@ impl Runtime {
     /// The notices of `turn`, each with the number of its rows drawn before
     /// it: those up to the last, in drawing order, that holds an item at or
     /// before the notice's own. A notice with no item of its own follows
-    /// them all.
+    /// them all, and so does what ended the conversation's last turn.
     pub(in crate::app::chat_ui) fn placed_turn_notices<'s>(
         &'s self,
         turn: &'s turn::Turn,
@@ -174,7 +174,10 @@ impl Runtime {
             }
         });
         notices
-            .map(|incident| (notice_rows_before(&firsts, incident.at), incident))
+            .map(|incident| {
+                let at = incident.at.filter(|_| !self.ends_with(incident));
+                (notice_rows_before(&firsts, at), incident)
+            })
             .collect()
     }
 
@@ -366,7 +369,9 @@ impl Runtime {
                     }
                 }
                 _ if rows == 0 && self.prompt_shown(turn) => Rhythm::Opening,
-                TurnPart::Prompt(_) => Rhythm::Block,
+                // The next of several sent together leaves room for its
+                // actions above it.
+                TurnPart::Prompt(_) => Rhythm::Opening,
                 TurnPart::Steps | TurnPart::Worked | TurnPart::Card(_) => Rhythm::Line,
                 // Pictures are read as a whole, as one image is, and the
                 // cards of what changed as one block of them.
@@ -761,6 +766,7 @@ impl Runtime {
                 .hash(&mut hasher);
         }
         turn.key.hash(&mut hasher);
+        (turn.prompt.first() == Some(&0) && self.starts_with_task()).hash(&mut hasher);
         self.find
             .as_ref()
             .filter(|_| self.find_turn_matches(&turn.key))
@@ -1546,14 +1552,23 @@ impl Runtime {
         can_copy_draft: bool,
     ) -> Option<Element<'_, Message>> {
         let mut lines = self.composer_note_lines();
-        let (mut note, dismiss, provider_action): (Cow<'_, str>, bool, Option<MissingCliAction>) =
-            match lines.next() {
-                Some(note) => (note.into(), true, None),
-                None => {
-                    let provider_note = provider_note?;
-                    (provider_note.text.into(), false, Some(provider_note.action))
-                }
-            };
+        let (mut note, dismiss, provider_action, tone): (
+            Cow<'_, str>,
+            bool,
+            Option<MissingCliAction>,
+            composer_note::NoteTone,
+        ) = match lines.next() {
+            Some(note) => (note.into(), true, None, self.composer_note_tone()),
+            None => {
+                let provider_note = provider_note?;
+                (
+                    provider_note.text.into(),
+                    false,
+                    Some(provider_note.action),
+                    composer_note::NoteTone::Warning,
+                )
+            }
+        };
         let copy_draft = if note != ANTIGRAVITY_NEW_CHAT_NOTE {
             None
         } else if can_copy_draft {
@@ -1566,10 +1581,32 @@ impl Runtime {
             note = ANTIGRAVITY_ORIGINAL_HOME_NOTE.into();
             None
         };
+        // Nothing can be done about it, and nothing waits for the person.
+        let tone = if note == chat::failure::HISTORY_NOT_SAVED {
+            composer_note::NoteTone::Info
+        } else {
+            tone
+        };
+        let text_color: fn(&cosmic::Theme) -> iced::widget::text::Style = match tone {
+            composer_note::NoteTone::Progress | composer_note::NoteTone::Info => design::muted_text,
+            composer_note::NoteTone::Warning => design::warning_text,
+        };
+        let leading: Element<'_, Message> = match tone {
+            composer_note::NoteTone::Progress => crate::ui_controls::activity_spinner(
+                f32::from(design::COMPACT_ICON_SIZE),
+                design::muted_icon_color,
+            ),
+            composer_note::NoteTone::Info => {
+                crate::ui_controls::passive_icon(Icon::Info, design::COMPACT_ICON_SIZE)
+            }
+            composer_note::NoteTone::Warning => {
+                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE)
+            }
+        };
         let said = move |line: Cow<'_, str>| {
             design::caption(line.into_owned())
                 .live(if dismiss { Live::Polite } else { Live::Off })
-                .class(cosmic::theme::Text::Custom(design::warning_text))
+                .class(cosmic::theme::Text::Custom(text_color))
                 .wrapping(iced::widget::text::Wrapping::Word)
                 .width(Length::Fill)
                 .into()
@@ -1578,7 +1615,7 @@ impl Runtime {
         said_lines.extend(lines.map(|line| said(line.into())));
         let notice = widget::row::with_children(
             [
-                crate::ui_controls::passive_icon(Icon::Warning, design::COMPACT_ICON_SIZE),
+                leading,
                 widget::column::with_children(said_lines)
                     .spacing(step::GAP_XS)
                     .width(Length::Fill)
@@ -2952,7 +2989,14 @@ impl Runtime {
                     body,
                 },
                 None,
-            ) => self.delivery_heading(*kind, from, sender, summary, body),
+            ) => {
+                let heading = self.delivery_heading(*kind, from, sender, summary, body);
+                if self.starts_chat(item) {
+                    beginning::opening_heading(heading)
+                } else {
+                    heading
+                }
+            }
             _ => String::new(),
         }
     }
@@ -3145,6 +3189,10 @@ impl Runtime {
             &heading,
         );
         let request = cagents::agent_execution::mailbox::asks_permission(*kind, sender, summary);
+        // The start of the task the chat was started with, which the row has
+        // more room for than for a long name before it.
+        let task =
+            (cached.message_preview.as_deref()).filter(|_| !expanded && self.starts_chat(item));
         // An agent's report is told by its glyph and outcome, so its row
         // names the agent as every row of the timeline does, in the row's
         // own words, without the "Agent" and quotes the provider's heading
@@ -3164,13 +3212,20 @@ impl Runtime {
                 },
                 kept: name,
             },
-            None => match request {
-                Some(asked) => disclosure::Headline::Request {
+            None => match (request, task) {
+                (Some(asked), _) => disclosure::Headline::Request {
                     from: chat::delivery_sender(from, sender),
                     asked: asked.chars().take(DELIVERY_TITLE_CHARS).collect(),
                 },
+                (None, Some(task)) => {
+                    let kept = beginning::short_opening(title);
+                    disclosure::Headline::Line {
+                        text: format!("{kept}: {task}"),
+                        kept,
+                    }
+                }
                 // Open, the message itself is beneath its row.
-                None => (stopped.is_none() && remainder.is_empty() && !expanded)
+                (None, None) => (stopped.is_none() && remainder.is_empty() && !expanded)
                     .then(|| {
                         delivery_message_line(
                             *kind,
@@ -3221,7 +3276,8 @@ impl Runtime {
             mark,
             elapsed,
         };
-        let heading_row = disclosure::row_named(
+        let room = Room::new(disclosure::HEADER_LABEL_LEFT, 0.0);
+        let heading_row = disclosure::row_full(
             headline,
             if disclosure {
                 format!(
@@ -3234,8 +3290,10 @@ impl Runtime {
             glyph,
             failed.then_some(chat::ToolStatus::Failed.into()),
             trailing,
+            None,
             disclosure.then_some(expanded),
             disclosure.then(|| Action::Toggle(self.target, self.row_target(item))),
+            disclosure::HeaderAction::Within(room.clone()),
         );
         let heading_row = crate::interaction::tooltip(heading_row, heading.clone());
         let mut rows = Vec::new();
@@ -3304,7 +3362,8 @@ impl Runtime {
         // timeline until its detail is open. Open, or when it has nothing to
         // open, the whole message, its row included, carries the message's
         // actions, so hovering the row shows them: beneath the detail within
-        // its card, or else at the row's end, clear of the row that follows.
+        // its card, or else at the end of the row's words, clear of the row
+        // that follows.
         debug_assert_eq!(
             !rows.is_empty(),
             (expanded || monitor) && has_body,
@@ -3343,7 +3402,7 @@ impl Runtime {
                     .padding(iced::Padding::ZERO.bottom(step::DETAIL_FOOT))
                     .into()
             } else {
-                row_actions(message, copy, disclosure, pinned)
+                row_actions(message, copy, room, pinned)
             };
             step::expanded_row_container(message, show_surface)
         };

@@ -451,6 +451,54 @@ fn a_failed_codex_start_fences_its_terminal_and_cli_alias() {
     state.reserve_spawn_of(&terminal).unwrap();
 }
 
+/// The inventory lists a chat as soon as its start has reserved it. A window
+/// that asks for it then is told to ask again, not that nothing has it.
+#[test]
+fn a_chat_that_is_still_starting_is_to_be_asked_for_again() {
+    let host = super::super::service::test_host();
+    for (provider, id) in [
+        (Provider::Codex, "thread"),
+        (
+            Provider::Antigravity,
+            "a0f1c1f4-3b1c-4f8a-9f43-0a2f1f0e7c11",
+        ),
+    ] {
+        let starting = Session {
+            id: TerminalId::new(),
+            launch: chat::Launch {
+                provider,
+                recipe: LaunchRecipe {
+                    program: "fixture".into(),
+                    arguments: Vec::new(),
+                    working_directory: "/var/tmp".into(),
+                    environment: Default::default(),
+                    unset_environment: Default::default(),
+                },
+                session_id: Some(id.into()),
+                draft_model: None,
+            },
+            proof: None,
+            terminal: None,
+            owned_codex_listener: None,
+            native_continuity: Default::default(),
+        };
+        let listed = {
+            let mut state = host.lock().unwrap();
+            state.register_client(1);
+            state.chat_spawning.insert(starting.id, starting.clone());
+            chat_list_inventory(&state)
+                .into_iter()
+                .find(|listed| listed.id == starting.id)
+                .expect("the inventory lists it")
+        };
+        let refused = process(&host, 1, ClientRequest::ChatAttach { session: listed }).unwrap_err();
+        assert!(
+            refused.retryable && refused.message.starts_with(chat::OWNERSHIP_CHANGING),
+            "{provider:?}: {refused:?}"
+        );
+    }
+}
+
 #[test]
 fn managed_codex_start_releases_bundle_lease_before_provider_spawn() {
     const CHILD: &str = "CAGENTS_MANAGED_CODEX_START_TEST";

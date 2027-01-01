@@ -108,7 +108,7 @@ pub(crate) use session_launch::{
 #[cfg(feature = "host")]
 pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
-    managed_claude_attribution,
+    managed_claude_attribution, vibe_configured_bypass,
 };
 pub use session_launch::{
     antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,
@@ -315,10 +315,8 @@ mod authentication_tests;
 ///
 /// A transcript is read while the work is happening, so the hour and minute
 /// are what place an entry; the date would be noise in a conversation that
-/// lasts an afternoon. `localtime_r` is used because the reader's own
-/// timezone is the only one that answers "when did this happen", and the
-/// daemon that writes a stamp runs on the same machine as the surface that
-/// reads it.
+/// lasts an afternoon. It is in the reader's own timezone, the only one that
+/// answers "when did this happen".
 pub fn clock_label(unix_ms: u64) -> String {
     let seconds = i64::try_from(unix_ms / 1000).unwrap_or(i64::MAX);
     local_time(seconds).map_or_else(String::new, |time| time.clock())
@@ -346,23 +344,23 @@ impl LocalTime {
 }
 
 /// Where `unix_seconds` falls on the reader's local calendar, or `None` for a
-/// time the platform cannot represent.
+/// time the calendar cannot represent.
+///
+/// It is not asked of the C library: glibc parses the zone's rules again for
+/// each time past the changes its file lists, which took an eighth of the
+/// work of redrawing a sidebar with scheduled chats.
 pub fn local_time(unix_seconds: i64) -> Option<LocalTime> {
-    let seconds = unix_seconds as libc::time_t;
-    let mut parts: libc::tm = unsafe { std::mem::zeroed() };
-    // SAFETY: `localtime_r` writes into the caller's `tm` and reads only the
-    // time it is given, so it is sound for any `time_t` value.
-    if unsafe { libc::localtime_r(&seconds, &mut parts) }.is_null() {
-        return None;
-    }
+    let at = jiff::Timestamp::from_second(unix_seconds)
+        .ok()?
+        .to_zoned(jiff::tz::TimeZone::system());
     Some(LocalTime {
-        day_of_year: parts.tm_yday,
-        year: parts.tm_year,
-        weekday: parts.tm_wday.clamp(0, 6) as usize,
-        month: parts.tm_mon.clamp(0, 11) as usize,
-        day: parts.tm_mday,
-        hour: parts.tm_hour,
-        minute: parts.tm_min,
+        day_of_year: i32::from(at.day_of_year()) - 1,
+        year: i32::from(at.year()) - 1900,
+        weekday: usize::from(at.weekday().to_sunday_zero_offset().unsigned_abs()),
+        month: usize::from((at.month() - 1).unsigned_abs()),
+        day: i32::from(at.day()),
+        hour: i32::from(at.hour()),
+        minute: i32::from(at.minute()),
     })
 }
 
@@ -457,8 +455,8 @@ pub enum Recovery {
     /// socket could not be found or connected, the connection closed before
     /// its handshake, or the daemon speaks another protocol. Nothing was
     /// requested, so the conversation it would have moved is untouched.
-    /// An attach-only restore that reached no daemon says so too: what it
-    /// waits on is the daemon, or the device that hosts it.
+    /// A restore that reached no daemon says so too: what it waits on is the
+    /// daemon, or the device that hosts it, and it is still to be made.
     Unreached,
     /// An attach-only restore reached the device, but no cagents daemon runs
     /// there, as after the device restarted or was updated. Nothing was
@@ -711,6 +709,16 @@ pub struct Attachment {
 }
 
 impl Attachment {
+    /// Whether `other` is this very picture or file, whatever else is known
+    /// of either.
+    pub fn is_same_file(&self, other: &Self) -> bool {
+        match (&self.reference, &other.reference) {
+            (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
+            (None, None) => self.path == other.path,
+            _ => false,
+        }
+    }
+
     pub fn file(path: impl Into<std::path::PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -1652,6 +1660,13 @@ pub struct Snapshot {
         skip_serializing_if = "crate::terminal_ipc::before_next_permission_mode"
     )]
     pub fork_made: Option<ForkMade>,
+    /// Which work keeps an earlier grant, even while full access covers it.
+    /// An older connection cannot identify the holder.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::terminal_ipc::before_granted_access"
+    )]
+    pub granted_access: Option<permission_mode::GrantedAccess>,
 }
 
 impl Snapshot {
@@ -1661,6 +1676,19 @@ impl Snapshot {
         self.next_permission_mode
             .as_deref()
             .or(self.permission_mode.as_deref())
+    }
+
+    /// A grant can outlast the parent turn. After reconnecting, the daemon
+    /// remembers it before the provider reports any running subagents.
+    pub fn waiting_on_subagent_access(&self) -> bool {
+        self.granted_access.as_ref().map_or_else(
+            || {
+                self.permission_mode.is_none()
+                    && self.next_permission_mode.is_some()
+                    && self.a_subagent_runs()
+            },
+            |access| access.holder != permission_mode::GrantHolder::Turn,
+        )
     }
 
     /// Whether an agent that the conversation started runs, as far as is known.
@@ -1680,43 +1708,48 @@ impl Serialize for Snapshot {
 impl<'de> Deserialize<'de> for Snapshot {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use crate::terminal_ipc::{
-            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, HISTORY_EXTENTS,
-            NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING, READER_STOP_ATTRIBUTION,
-            RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing, decoding_before,
+            ACP_REASONING_OBSERVATIONS, BACKGROUND_WORK, COMPACTION_STATUS, GRANTED_ACCESS,
+            HISTORY_EXTENTS, NEXT_PERMISSION_MODE, PLAN_TURN, PROVIDER_PARKING,
+            READER_STOP_ATTRIBUTION, RETURNED_DRAFTS, SCHEDULES, SEND_QUEUED_NOW, WithoutTrailing,
+            decoding_before,
         };
 
         if decoding_before(SEND_QUEUED_NOW) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 15));
         }
         if decoding_before(ACP_REASONING_OBSERVATIONS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 14));
         }
         if decoding_before(HISTORY_EXTENTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 13));
         }
         if decoding_before(SCHEDULES) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 12));
         }
         if decoding_before(PROVIDER_PARKING) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 11));
         }
         if decoding_before(READER_STOP_ATTRIBUTION) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 10));
         }
         if decoding_before(COMPACTION_STATUS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 9));
         }
         if decoding_before(PLAN_TURN) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 8));
         }
         if decoding_before(BACKGROUND_WORK) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 7));
         }
         if decoding_before(RETURNED_DRAFTS) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 6));
         }
         if decoding_before(NEXT_PERMISSION_MODE) {
-            return Self::deserialize(WithoutTrailing::new(deserializer, 4));
+            return Self::deserialize(WithoutTrailing::new(deserializer, 5));
+        }
+        if decoding_before(GRANTED_ACCESS) {
+            // chat.open_history.v1 recorded this snapshot as a named struct.
+            return Self::deserialize(WithoutTrailing::new(deserializer, 1).keeping_names());
         }
         Self::deserialize(deserializer)
     }
@@ -5566,6 +5599,10 @@ pub enum Event {
     #[cfg(feature = "host")]
     #[serde(skip)]
     UnknownTurnRestored(UnknownTurnOutcome),
+    /// A change to the scope of an earlier grant, even if the next mode is unchanged.
+    #[cfg(feature = "host")]
+    #[serde(skip)]
+    GrantedAccess(Option<permission_mode::GrantedAccess>),
     /// Append bytes to a running tool's input in the daemon's transcript store.
     #[cfg(feature = "host")]
     #[serde(skip)]

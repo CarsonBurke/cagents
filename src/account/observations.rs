@@ -278,5 +278,7 @@ pub fn cli_name(provider: Provider) -> &'static str {
         Provider::Omp => "Omp",
         Provider::Antigravity => "Antigravity",
         Provider::Muse => "Muse",
+        Provider::OpenCode => "OpenCode",
+        Provider::Vibe => "Mistral Vibe",
     }
 }

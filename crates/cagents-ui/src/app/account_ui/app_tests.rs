@@ -367,18 +367,109 @@ fn browser_add_is_fenced_before_async_home_creation_and_errors_release_it() {
     app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
     let _first = app.add_account(Provider::Codex, false);
     assert!(app.account_ui.browser_preparing);
+    // Another one goes on with a code by itself, and says why.
     let _second = app.add_account(Provider::Codex, false);
     assert!(app.account_ui.logins.is_empty());
-    assert!(
-        app.status
-            .as_ref()
-            .is_some_and(|notice| notice.message == account::login::BUSY)
-    );
+    assert!(app.status.as_ref().is_some_and(|notice| {
+        notice
+            .message
+            .starts_with("Codex's browser sign-in is busy, so this sign-in uses a code.")
+    }));
     // A device-code request is independent and cannot clear the browser fence.
     let _ = app.open_account_login(Provider::Codex, true, None, Err("fixture".into()));
     assert!(app.account_ui.browser_preparing);
     let _ = app.open_account_login(Provider::Codex, false, None, Err("fixture".into()));
     assert!(!app.account_ui.browser_preparing);
+}
+
+/// A browser found taken only once the home was made signs in with a code,
+/// and lets the next browser sign-in through.
+#[test]
+fn a_new_account_whose_browser_is_taken_signs_in_with_a_code() {
+    let mut app = context_inspector_test_app(false);
+    app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
+    drop(app.add_account(Provider::Codex, false));
+    let key = uuid::Uuid::from_u128(512);
+    let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
+    let _ = app.update(Message::AccountUi(Action::HomeReady {
+        provider: Provider::Codex,
+        device: false,
+        recovery: None,
+        left_out: Vec::new(),
+        code_instead: true,
+        result: Ok((key, home.clone(), "/tools/codex".into(), None)),
+    }));
+    assert!(!app.account_ui.browser_preparing);
+    let card = app.sign_in_card(Provider::Codex, &home).unwrap();
+    assert!(matches!(
+        &app.card_state(card).unwrap().kind,
+        CardKind::Terminal(session) if session.launch.arguments == ["login", "--device-auth"]
+    ));
+    assert!(!app.signs_in_by_browser(&app.account_ui.logins[0]));
+}
+
+/// A sign-in waiting on the browser can go on with a code: the browser's is
+/// cancelled, and the code gets a home of its own.
+#[test]
+fn a_waiting_browser_sign_in_is_given_up_for_a_code() {
+    let mut app = app_in_repo();
+    app.account_ui.homes = Some(Homes::at("/cagents-fixture/accounts"));
+    let key = uuid::Uuid::from_u128(513);
+    let home = PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string());
+    let _ = app.open_account_login(
+        Provider::Codex,
+        false,
+        None,
+        Ok((key, home.clone(), "/tools/codex".into(), None)),
+    );
+    assert!(app.signs_in_by_browser(&app.account_ui.logins[0]));
+    // Off the strip and never hosted, its tab closes without the daemon.
+    let _ = app.select_worktree("/elsewhere".into(), false);
+    let task = app.update(Message::AccountUi(Action::UseCodeInstead(key)));
+    assert!(task.units() > 0);
+    assert!(app.sign_in_card(Provider::Codex, &home).is_none());
+    assert!(!app.account_ui.browser_preparing);
+    // The one that is being checked has nothing left to give up.
+    app.account_ui.logins[0].phase = LoginPhase::Verifying;
+    let again = app.update(Message::AccountUi(Action::UseCodeInstead(key)));
+    assert_eq!(again.units(), 0);
+}
+
+/// A folder whose files name no agent leaves the reader to say whose it is;
+/// another path starts over.
+#[test]
+fn a_folder_that_tells_nothing_asks_whose_it_is() {
+    let mut app = context_inspector_test_app(false);
+    let _ = app.update(Message::AccountUi(Action::LinkStart));
+    let _ = app.update(Message::AccountUi(Action::LinkInput(
+        "/fixture/home".into(),
+    )));
+    let _ = app.update(Message::AccountUi(Action::LinkCommit));
+    assert!(app.account_ui.table.linking);
+    let _ = app.update(Message::AccountUi(Action::LinkTold {
+        path: "/fixture/home".into(),
+        result: Ok(None),
+    }));
+    let link = app.account_ui.table.link.clone().unwrap();
+    assert!(link.ask && link.provider.is_none() && !app.account_ui.table.linking);
+    let _ = app.update(Message::AccountUi(Action::LinkInput(
+        "/fixture/other".into(),
+    )));
+    assert!(!app.account_ui.table.link.as_ref().unwrap().ask);
+    // An answer to a question no longer asked adds nothing.
+    let _ = app.update(Message::AccountUi(Action::LinkAgent(Provider::Codex)));
+    assert!(!app.account_ui.table.linking);
+
+    let _ = app.update(Message::AccountUi(Action::LinkInput(
+        "/fixture/home".into(),
+    )));
+    let _ = app.update(Message::AccountUi(Action::LinkCommit));
+    let _ = app.update(Message::AccountUi(Action::LinkTold {
+        path: "/fixture/home".into(),
+        result: Ok(None),
+    }));
+    let task = app.update(Message::AccountUi(Action::LinkAgent(Provider::Codex)));
+    assert!(task.units() > 0 && app.account_ui.table.linking);
 }
 
 #[test]
@@ -4469,8 +4560,9 @@ fn figures_that_land_while_forecasting_are_forecast_again() {
     assert!(app.account_ui.forecasting);
 }
 
-/// The account choice of a composer says where each account is heading, which
-/// is worked out only while it is open.
+/// The account choice of a composer says where each account is heading in its
+/// ring's tip, which is worked out only while it is open. The row itself says
+/// when the limit resets, also for one that runs out before that.
 #[test]
 fn an_open_account_choice_is_forecast() {
     let directory = tempfile::tempdir().unwrap();
@@ -4525,7 +4617,9 @@ fn an_open_account_choice_is_forecast() {
         .choices;
     let choice = |id: &AccountId| choices.iter().find(|choice| choice.id == id).unwrap();
     let outlook = choice(&id).outlook().unwrap();
-    assert!(outlook.runs_out.unwrap().starts_with("out in "));
+    assert!(outlook.contains("it runs out "), "{outlook}");
+    let resets_in = choice(&id).resets_in.unwrap();
+    assert!(resets_in.text.starts_with("resets in "), "{resets_in:?}");
     assert_eq!(choice(&id).unread, None);
     // One nothing is known of says why its ring is empty.
     assert_eq!(choice(&unread).usage_fraction, None);
@@ -4552,8 +4646,8 @@ fn an_open_account_choice_is_forecast() {
     let accounts = app.chat_accounts(Provider::Claude, &recipe).unwrap();
     let row = accounts.choices.iter().find(|row| row.id == &id).unwrap();
     assert!(row.detail.contains("Weekly"));
-    assert_eq!(row.shorter.unwrap().figure(), "5-hour: 60% left");
-    assert!(row.outlook().unwrap().shorter);
+    assert_eq!(row.shorter.unwrap().text, "5-hour: 60% left");
+    assert!(row.outlook().unwrap().contains("session usage limit"));
 
     // Never put the previous forecast beside a new figure, even when two
     // readings arrived in the same second.
@@ -5855,6 +5949,7 @@ fn code_home_ready(recovery: BlockedCodeRecovery, key: uuid::Uuid) -> Message {
         device: true,
         recovery: Some(recovery),
         left_out: Vec::new(),
+        code_instead: false,
         result: Ok((
             key,
             PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
@@ -5874,6 +5969,7 @@ fn blocked_code_preparation_belongs_to_one_click_and_one_completion() {
             device: true,
             recovery: Some(recovery),
             left_out: Vec::new(),
+            code_instead: false,
             result: Err("fixture preparation error".into()),
         })
     };
@@ -6818,8 +6914,12 @@ fn relinking_a_chat_opens_accounts_with_the_saved_home_prefilled_and_focused() {
     )));
     assert!(app.utility_card(&CardKind::Accounts).is_some());
     assert_eq!(
-        app.account_ui.table.link.as_ref(),
-        Some(&(Provider::Antigravity, home))
+        app.account_ui
+            .table
+            .link
+            .as_ref()
+            .map(|link| (link.provider, link.path.clone())),
+        Some((Some(Provider::Antigravity), home))
     );
     // The pane's own focus operation must land on the path input. A
     // separate request would compete with the pane taking the keyboard.
@@ -6844,7 +6944,7 @@ fn a_recovered_link_says_the_home_is_already_listed() {
     let notice = |before: Registry, after: Registry, key| {
         let mut app = context_inspector_test_app(false);
         app.account_ui.set_registry(before);
-        let _ = app.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+        let _ = app.update(Message::AccountUi(Action::LinkStart));
         let _ = app.update(Message::AccountUi(Action::LinkReady {
             key,
             result: Ok(Box::new(after)),
@@ -6860,13 +6960,13 @@ fn a_recovered_link_says_the_home_is_already_listed() {
     let key = link(&mut listed, uuid::Uuid::new_v4()).unwrap();
     assert_eq!(
         notice(empty, listed.clone(), key),
-        ["Existing account home added."]
+        ["The folder was added as an account."]
     );
     let mut repeated = listed.clone();
     assert_eq!(link(&mut repeated, uuid::Uuid::new_v4()), Ok(key));
     assert_eq!(
         notice(listed.clone(), repeated, key),
-        ["That account home is already listed."]
+        ["That folder is already added."]
     );
     // An archived home is hidden, so restoring it reads as added.
     let mut archived = listed;
@@ -6875,7 +6975,7 @@ fn a_recovered_link_says_the_home_is_already_listed() {
     assert_eq!(link(&mut restored, uuid::Uuid::new_v4()), Ok(key));
     assert_eq!(
         notice(archived, restored, key),
-        ["Existing account home added."]
+        ["The folder was added as an account."]
     );
 }
 
@@ -6884,7 +6984,7 @@ fn a_recovered_link_says_the_home_is_already_listed() {
 #[test]
 fn cancelling_a_failed_link_withdraws_its_error() {
     let mut app = context_inspector_test_app(false);
-    let _ = app.update(Message::AccountUi(Action::LinkStart(Provider::Claude)));
+    let _ = app.update(Message::AccountUi(Action::LinkStart));
     let _ = app.update(Message::AccountUi(Action::LinkReady {
         key: uuid::Uuid::new_v4(),
         result: Err(RequestError::Failed(
@@ -6896,7 +6996,7 @@ fn cancelling_a_failed_link_withdraws_its_error() {
         .recent()
         .map(|entry| entry.notice.message.as_str())
         .collect::<Vec<_>>();
-    assert_eq!(notices, ["Could not use that account home."]);
+    assert_eq!(notices, ["Couldn't add that folder."]);
     let _ = app.update(Message::AccountUi(Action::LinkCancel));
     assert!(app.notices.is_empty());
 }
@@ -6944,21 +7044,26 @@ async fn a_local_antigravity_link_checks_the_version_before_saving() {
     };
     probe::set_fixture_search_path(root.clone().into_os_string());
     let home = root.join("existing");
-    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(home.join("antigravity-cli")).unwrap();
     let home = home.canonicalize().unwrap();
     let store = Store::at(root.join("registry"));
     let homes = Homes::at(root.join("accounts"));
     let before = store.load().unwrap();
     let mut app = context_inspector_test_app(false);
     app.account_ui = State::new(None, Some(store.clone()), Some(homes)).into();
-    drop(app.update(Message::AccountUi(Action::LinkStart(Provider::Antigravity))));
+    drop(app.update(Message::AccountUi(Action::LinkStart)));
     drop(app.update(Message::AccountUi(Action::LinkInput(
         home.to_str().unwrap().to_owned(),
     ))));
-    let draft = app.account_ui.table.link.clone();
-
+    // Its files say whose it is, so nobody is asked.
+    let told = lifecycle_message(app.update(Message::AccountUi(Action::LinkCommit))).await;
     std::fs::write(root.join("agy-version"), "1.5.21\n").unwrap();
-    let refused = lifecycle_message(app.update(Message::AccountUi(Action::LinkCommit))).await;
+    let refused = lifecycle_message(app.update(told)).await;
+    let draft = app.account_ui.table.link.clone();
+    assert_eq!(
+        draft.as_ref().and_then(|link| link.provider),
+        Some(Provider::Antigravity)
+    );
     drop(app.update(refused));
     assert_eq!(store.load().unwrap(), before);
     assert_eq!(app.account_ui.table.link, draft);
@@ -6984,7 +7089,7 @@ async fn a_local_antigravity_link_checks_the_version_before_saving() {
 #[test]
 fn a_busy_refusal_of_a_link_keeps_the_form() {
     let mut app = context_inspector_test_app(false);
-    let _ = app.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    let _ = app.update(Message::AccountUi(Action::LinkStart));
     let link = app.account_ui.table.link.clone();
     assert!(link.is_some());
     let _ = app.update(Message::AccountUi(Action::LinkReady {
@@ -6996,7 +7101,7 @@ fn a_busy_refusal_of_a_link_keeps_the_form() {
     assert_eq!(
         notice_messages(&app),
         [
-            "The background service was busy finishing another operation, so the account home was not added. Try again in a moment."
+            "The background service was busy finishing another operation, so the folder was not added. Try again in a moment."
         ]
     );
 }
@@ -7037,7 +7142,7 @@ fn a_held_account_list_refusal_says_so_and_keeps_what_a_retry_needs() {
     );
 
     let mut app = context_inspector_test_app(false);
-    let _ = app.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    let _ = app.update(Message::AccountUi(Action::LinkStart));
     let link = app.account_ui.table.link.clone();
     let _ = app.update(Message::AccountUi(Action::LinkReady {
         key: uuid::Uuid::new_v4(),
@@ -7047,7 +7152,7 @@ fn a_held_account_list_refusal_says_so_and_keeps_what_a_retry_needs() {
     assert_eq!(
         notice_messages(&app),
         [
-            "Another window was changing accounts, or an agent was starting on one, so the account home was not added. Try again in a moment."
+            "Another window was changing accounts, or an agent was starting on one, so the folder was not added. Try again in a moment."
         ]
     );
 
@@ -7866,7 +7971,7 @@ fn account_popover_scroll_reaches_last_account_inside_short_window() {
     let mut app = context_inspector_test_app(false);
     app.window_geometry.height = 600.0;
     let shown = app.account_ui.add_managed_fixture(Provider::Codex, 9910);
-    for key in [9911, 9912] {
+    for key in 9911..=9922 {
         app.account_ui.add_managed_fixture(Provider::Codex, key);
     }
     app.account_ui
@@ -8312,7 +8417,7 @@ fn a_change_to_a_devices_accounts_is_made_to_those_it_has_now() {
     assert_eq!(updates.get(), 3);
 }
 
-fn accounts_snapshot(
+pub(super) fn accounts_snapshot(
     registry: Registry,
     installed: BTreeMap<Provider, bool>,
 ) -> crate::device_service::AccountSnapshot {
@@ -9270,6 +9375,7 @@ async fn a_managed_account_is_archived_with_its_chats_where_the_person_chose() {
         let state = &app.account_ui;
         state
             .copy_targets(state.account(&source).unwrap())
+            .into_iter()
             .map(|account| account.id.clone())
             .collect()
     };
@@ -10836,7 +10942,7 @@ fn cancelling_an_existing_home_returns_the_keyboard_to_add_account() {
     keyboard.focus(&table::add_id());
     keyboard.press(Named::Enter);
     assert!(keyboard.app.account_ui.table.add_menu);
-    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    keyboard.update(Message::AccountUi(Action::LinkStart));
     assert_eq!(keyboard.focused(), Some(table::link_id()));
     keyboard.update(Message::AccountUi(Action::LinkCancel));
     assert!(keyboard.app.account_ui.table.link.is_none());
@@ -10877,7 +10983,7 @@ fn escape_in_an_account_form_returns_the_keyboard() {
     assert_eq!(keyboard.app.account_ui.table.rename, None);
     assert_eq!(keyboard.focused(), Some(table::menu_id(&account)));
 
-    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    keyboard.update(Message::AccountUi(Action::LinkStart));
     assert_eq!(keyboard.focused(), Some(table::link_id()));
     keyboard.press(Named::Escape);
     assert!(keyboard.app.account_ui.table.link.is_none());
@@ -10898,10 +11004,14 @@ fn choosing_another_home_keeps_the_form_of_the_one_being_added() {
     keyboard.press(Named::Enter);
     assert!(keyboard.app.account_ui.table.add_menu);
 
-    let link = Some((Provider::Claude, "/cagents-fixture/claude".to_owned()));
+    let link = Some(table::Link {
+        path: "/cagents-fixture/claude".into(),
+        provider: Some(Provider::Claude),
+        ..table::Link::default()
+    });
     keyboard.app.account_ui.table.link = link.clone();
     keyboard.app.account_ui.table.linking = true;
-    keyboard.update(Message::AccountUi(Action::LinkStart(Provider::Codex)));
+    keyboard.update(Message::AccountUi(Action::LinkStart));
     assert_eq!(keyboard.app.account_ui.table.link, link);
     assert!(!keyboard.app.account_ui.table.add_menu);
     assert_eq!(keyboard.focused(), Some(table::add_id()));
@@ -10942,6 +11052,7 @@ fn an_account_added_without_a_key_from_the_settings_says_so() {
             device: false,
             recovery: None,
             left_out: left_out.iter().map(|name| (*name).to_owned()).collect(),
+            code_instead: false,
             result: Ok((key, home, "/opt/bin/claude".into(), None)),
         })
     };
@@ -10996,6 +11107,7 @@ fn a_sign_in_taken_up_again_says_what_its_account_was_made_without() {
         device: false,
         recovery: None,
         left_out: Vec::new(),
+        code_instead: false,
         result: Ok((key, home, "/opt/bin/claude".into(), None)),
     }));
     app.account_ui.logins.clear();
@@ -11029,6 +11141,7 @@ fn a_cancelled_sign_in_says_nothing_of_what_its_account_was_made_without() {
         device: true,
         recovery: Some(recovery),
         left_out: vec!["model_provider".into()],
+        code_instead: false,
         result: Ok((
             key,
             PathBuf::from("/cagents-fixture/accounts/codex").join(key.to_string()),
@@ -11051,6 +11164,7 @@ fn settings_that_keep_an_account_from_being_added_are_to_be_corrected_first() {
         device: true,
         recovery: None,
         left_out: Vec::new(),
+        code_instead: false,
         result: Err(format!(
             "Its home could not be created and recorded: {error}"
         )),

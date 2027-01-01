@@ -104,7 +104,7 @@ impl Launch {
     /// Whether the daemon can open this conversation's saved history to read,
     /// without starting its agent.
     pub fn opens_saved_history(&self) -> bool {
-        self.provider.keeps_history_by_session_id() && self.names_saved_conversation()
+        self.provider.saves_readable_history() && self.names_saved_conversation()
     }
 
     fn names_saved_conversation(&self) -> bool {
@@ -338,6 +338,11 @@ pub fn apply_terminal_permission_mode(
         let Some(mode) = mode.or_else(|| named_acp_permission_modes(recipe, acp).last()) else {
             return Ok(());
         };
+        if mode == crate::agent::muse::READ_ONLY {
+            return Err(
+                "Muse's terminal has no equivalent for Read only, never ask. Change the permission mode in chat before switching to terminal.",
+            );
+        }
         let Some(meaning) = crate::agent::muse::approval_meaning(mode) else {
             return Err(
                 "Muse's approval mode is unknown. Choose a supported mode in chat before switching to terminal.",
@@ -362,6 +367,20 @@ pub fn apply_terminal_permission_mode(
         crate::agent::codex::apply_permission_mode(&mut recipe.arguments, mode)?;
     } else if provider == Provider::Antigravity {
         apply_antigravity_terminal_permission_mode(recipe, mode)?;
+    } else if let Some(acp) = provider.acp() {
+        let confirmed = mode.is_some();
+        let Some(mode) = mode.or_else(|| named_acp_permission_mode(recipe, provider, acp)) else {
+            return Ok(());
+        };
+        let Some(meaning) = acp.known_meaning(mode) else {
+            return Err(
+                "This chat's permission mode is unknown. Choose a supported mode in chat before switching to terminal.",
+            );
+        };
+        let terminal = acp.own_mode(meaning);
+        if confirmed || !named_acp_permission_modes(recipe, acp).eq([terminal]) {
+            write_acp_permission_mode(recipe, provider, acp, Some(terminal));
+        }
     }
     Ok(())
 }
@@ -414,7 +433,7 @@ pub(super) fn apply_antigravity_terminal_permission_mode(
             "Antigravity's custom session settings cannot keep the chat's permission mode in a terminal. Remove the custom settings before switching.",
         );
     }
-    let terminal_mode = (mode != acp.default_mode).then_some(mode);
+    let terminal_mode = (Some(mode) != acp.default_mode).then_some(mode);
     write_acp_permission_mode(recipe, provider, acp, terminal_mode);
     remove_bypass_options(&mut recipe.arguments);
     if terminal_permission_override(&recipe.arguments).is_none() {
@@ -450,21 +469,26 @@ pub fn apply_acp_permission_mode(
         }
         return true;
     }
-    let own = if provider == Provider::Muse {
-        let Some(meaning) = crate::agent::muse::approval_meaning(meaning) else {
-            return false;
-        };
-        acp.own_mode(meaning)
-    } else {
-        let own = acp.own_mode(meaning);
-        if !acp.modes.iter().any(|(mode, _)| *mode == own) {
-            return false;
+    if provider == Provider::Muse && meaning == crate::agent::muse::READ_ONLY {
+        write_acp_permission_mode(recipe, provider, acp, Some("dontAsk"));
+        for switch in ["--disable-write", "--disable-shell"] {
+            if !recipe.arguments.iter().any(|arg| arg == switch) {
+                recipe.arguments.push(switch.into());
+            }
         }
-        own
+        return true;
+    }
+    let meaning = if provider == Provider::Muse {
+        crate::agent::muse::approval_meaning(meaning)
+    } else {
+        acp.known_meaning(meaning)
     };
-    // Muse accepts an explicit default, which pins the chosen policy over
-    // configuration and switches. Antigravity's CLI requires it to be omitted.
-    let mode = (provider == Provider::Muse || own != acp.default_mode).then_some(own);
+    let Some(own) = meaning.map(|meaning| acp.own_mode(meaning)) else {
+        return false;
+    };
+    // An explicit default holds over the person's settings, where the
+    // command line takes one.
+    let mode = (acp.names_default_mode || acp.default_mode != Some(own)).then_some(own);
     write_acp_permission_mode(recipe, provider, acp, mode);
     true
 }
@@ -495,7 +519,7 @@ pub fn apply_native_permission_mode(
         if let Some(acp) = provider.acp()
             && antigravity_mode(recipe).is_none()
         {
-            write_acp_permission_mode(recipe, provider, acp, Some(acp.default_mode));
+            write_acp_permission_mode(recipe, provider, acp, acp.default_mode);
         }
     }
     true
@@ -529,7 +553,12 @@ pub(super) fn write_acp_permission_mode(
     while let Some(argument) = original.next() {
         if argument == acp.mode_option {
             original.next();
-        } else if !argument.starts_with(&inline) {
+        } else if !argument.starts_with(&inline)
+            && !acp
+                .mode_switches
+                .iter()
+                .any(|(switch, _)| *switch == argument)
+        {
             arguments.push(argument);
         }
     }
@@ -550,7 +579,8 @@ pub(super) fn write_acp_permission_mode(
 }
 
 /// The cagents permission mode an ACP agent's terminal command line starts
-/// it in, for a provider that serves ACP.
+/// it in, for a provider that serves ACP. `None` where the command line names
+/// none and the person's own settings choose it.
 pub fn acp_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<String> {
     let acp = provider.acp()?;
     let mode = if provider == Provider::Antigravity {
@@ -559,10 +589,32 @@ pub fn acp_permission_mode(recipe: &LaunchRecipe, provider: Provider) -> Option<
         }
         antigravity_mode(recipe)
     } else {
-        named_acp_permission_modes(recipe, acp).last()
+        named_acp_permission_mode(recipe, provider, acp)
     }
-    .unwrap_or(acp.default_mode);
+    .or(acp.default_mode)?;
     Some(acp.mode_meaning(mode).to_owned())
+}
+
+/// The agent's own mode `recipe`'s command line starts it in, as far as it
+/// names one.
+fn named_acp_permission_mode(
+    recipe: &LaunchRecipe,
+    provider: Provider,
+    acp: crate::agent::Acp,
+) -> Option<&str> {
+    let mut options = Vec::new();
+    let mut arguments = recipe.arguments.iter().map(String::as_str);
+    while let Some(argument) = arguments.next() {
+        let (flag, inline) = argument
+            .split_once('=')
+            .map_or((argument, None), |(flag, value)| (flag, Some(value)));
+        let takes_value = flag == acp.mode_option
+            || provider.is_value_option(flag)
+            || provider.is_cwd_option(flag);
+        let value = inline.or_else(|| takes_value.then(|| arguments.next()).flatten());
+        options.push((flag, value));
+    }
+    acp.named_mode(&options)
 }
 
 pub(super) fn antigravity_mode(recipe: &LaunchRecipe) -> Option<&str> {

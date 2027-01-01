@@ -1222,12 +1222,13 @@ install_codex() {
 # installed, so the offline ACP agent is installed only when --acp asks.
 install_acp() {
     rm -rf -- "$fixture/libexec/acp"
-    rm -f -- "$fixture/bin/agy" "$fixture/bin/agy-acp" "$fixture/bin/muse-upstream" "$fixture/bin/muse"
+    rm -f -- "$fixture/bin/agy" "$fixture/bin/agy-acp" "$fixture/bin/muse-upstream" "$fixture/bin/muse" "$fixture/bin/opencode" "$fixture/bin/vibe" "$fixture/bin/vibe-acp"
     [ "$(cat -- "$state/acp" 2>/dev/null)" = 1 ] || return 0
     # Antigravity's sign-in lives in ~/.gemini; an account whose home is
     # missing was never set up.
     # Muse keeps its sign-in in $XDG_CONFIG_HOME/muse.
-    mkdir -p -- "$fixture/libexec/acp" "$fixture/home/.gemini" "$fixture/config/muse" "$fixture/acp/agy" "$fixture/acp/muse"
+    # OpenCode keeps its data under $XDG_DATA_HOME/opencode; Mistral Vibe keeps its home in ~/.vibe (or $VIBE_HOME).
+    mkdir -p -- "$fixture/libexec/acp" "$fixture/home/.gemini" "$fixture/home/.vibe" "$fixture/config/muse" "$fixture/data/opencode" "$fixture/acp/agy" "$fixture/acp/muse" "$fixture/acp/opencode" "$fixture/acp/vibe"
     install -m 644 -t "$fixture/libexec/acp" -- "$tool_root/tests/fixtures/fake-acp-agent.py"
     # agy itself is the interactive CLI a terminal pane runs, a native
     # executable as agy is, so cagents recognizes it; it hands every other
@@ -1239,9 +1240,15 @@ install_acp() {
     # reach `muse-upstream acp`.
     printf '#!/bin/sh\nexec muse-upstream --approval-mode never --disable-sandbox "$@"\n' >"$fixture/bin/muse"
     chmod 755 -- "$fixture/bin/muse"
+    install -m 755 "$tool_root/tests/fixtures/fixture-acp.sh" "$fixture/bin/opencode"
+    install -m 755 "$tool_root/tests/fixtures/fixture-acp.sh" "$fixture/bin/vibe"
+    install -m 755 "$tool_root/tests/fixtures/fixture-acp.sh" "$fixture/bin/vibe-acp"
     # Signed in, as Muse records it, unless the fixture was signed out.
     if [ ! -e "$fixture/acp/muse/signed-out" ] && [ ! -e "$fixture/config/muse/auth.json" ]; then
         printf '{"fixture": true}\n' >"$fixture/config/muse/auth.json"
+    fi
+    if [ ! -e "$fixture/acp/vibe/signed-out" ] && [ ! -e "$fixture/home/.vibe/auth_mechanism.json" ]; then
+        printf '{"mechanism": "fixture"}\n' >"$fixture/home/.vibe/auth_mechanism.json"
     fi
 }
 

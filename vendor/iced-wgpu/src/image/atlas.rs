@@ -107,6 +107,86 @@ impl Atlas {
         &self.texture_bind_group
     }
 
+    pub(super) fn upload_dedicated(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        pixels: &[u8],
+    ) -> (Entry, Arc<wgpu::BindGroup>) {
+        // On the GL backend we start with 2 layers, to help wgpu figure out
+        // that this texture is `GL_TEXTURE_2D_ARRAY` rather than `GL_TEXTURE_2D`.
+        let depth_or_array_layers = match self.backend {
+            wgpu::Backend::Gl => 2,
+            _ => 1,
+        };
+
+        let extent = wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        };
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("iced_wgpu::image dedicated texture"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: if color::GAMMA_CORRECTION {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            },
+            usage: wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::default(),
+            },
+            pixels,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            extent,
+        );
+
+        let texture_view = texture.create_view(&wgpu::TextureViewDescriptor {
+            dimension: Some(wgpu::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+
+        let bind_group = Arc::new(device.create_bind_group(
+            &wgpu::BindGroupDescriptor {
+                label: Some("iced_wgpu::image dedicated texture bind group"),
+                layout: &self.texture_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&texture_view),
+                }],
+            },
+        ));
+
+        (
+            Entry::Contiguous(Allocation::Dedicated { width, height }),
+            bind_group,
+        )
+    }
+
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
@@ -291,6 +371,7 @@ impl Atlas {
             Allocation::Full { layer, .. } => {
                 self.layers[*layer] = Layer::Empty;
             }
+            Allocation::Dedicated { .. } => {}
             Allocation::Partial { layer, region, .. } => {
                 let layer = &mut self.layers[*layer];
 

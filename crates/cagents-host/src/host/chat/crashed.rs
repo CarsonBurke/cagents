@@ -78,7 +78,7 @@ pub(super) fn candidate(state: &HostState, source: &Session) -> Option<DirectRes
             let confirmed = handle.permission_mode()?;
             Some((policy.mode() == confirmed).then_some(confirmed)?)
         }
-        Provider::Muse => Some(handle.permission_mode()?),
+        Provider::Muse | Provider::OpenCode | Provider::Vibe => Some(handle.permission_mode()?),
         // Only Linux proves that a lost server ended.
         Provider::Codex if cfg!(target_os = "linux") && source.owns_codex_listener() => {
             handle.stopped_codex_policy()?;

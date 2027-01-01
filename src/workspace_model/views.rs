@@ -145,6 +145,7 @@ impl Pane {
 pub struct View {
     pub scope: Scope,
     pub revision: u64,
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub panes: Vec<Pane>,
     /// Retained across reconnects and restarts. An old cache cannot reintroduce
     /// a pane removed from this view.

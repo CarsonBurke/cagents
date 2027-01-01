@@ -38,7 +38,8 @@ impl State {
                 let has_chat = self.history.iter().any(|run| run.agent.is_some());
                 widget::container(more_choices(
                     selected,
-                    self.is_pinned(selected),
+                    (!self.listed_in_projects.contains(&selected.id))
+                        .then(|| self.is_pinned(selected)),
                     held,
                     has_chat,
                 ))
@@ -60,9 +61,11 @@ impl State {
     }
 }
 
+/// What the menu of `selected` offers. `pinned` is whether the sidebar lists it
+/// among the pinned ones, if it can.
 fn more_choices<'a>(
     selected: &Automation,
-    pinned: bool,
+    pinned: Option<bool>,
     held: Option<&'static str>,
     has_chat: bool,
 ) -> Element<'a, Action> {
@@ -83,15 +86,17 @@ fn more_choices<'a>(
             Action::OpenChat(selected.id),
         )));
     }
-    choices.push(keyboard_list_row(popover_item(
-        Icon::Pin.handle(),
-        if pinned { "Unpin" } else { "Pin" },
-        "",
-        Action::Pin {
-            id: selected.id,
-            pinned: !pinned,
-        },
-    )));
+    if let Some(pinned) = pinned {
+        choices.push(keyboard_list_row(popover_item(
+            Icon::Pin.handle(),
+            if pinned { "Unpin" } else { "Pin" },
+            "",
+            Action::Pin {
+                id: selected.id,
+                pinned: !pinned,
+            },
+        )));
+    }
     choices.push(keyboard_list_row(popover_item(
         Icon::Copy.handle(),
         BotAction::Duplicate.label(),

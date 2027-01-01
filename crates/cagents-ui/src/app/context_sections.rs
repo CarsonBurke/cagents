@@ -1083,6 +1083,7 @@ impl Cagents {
                 == self
                     .quick_action_directory(card)
                     .and_then(|directory| self.worktree_at(directory))
+                    .or_else(|| self.pane_outside_folder(card))
     }
 
     /// Which sections `card`'s inspector shows, in order.
@@ -1528,13 +1529,6 @@ impl Cagents {
         if !has_scope {
             label.push(iced::widget::Space::new().width(Length::Fill).into());
         }
-        if section == Section::Mentioned {
-            label.push(
-                design::caption(if open { "Hide" } else { "Show" })
-                    .class(cosmic::theme::Text::Custom(design::muted_text))
-                    .into(),
-            );
-        }
         let toggle = if section == Section::Workspace && self.workspace_folds_in_pane(card) {
             Action::ToggleInPane(card)
         } else {
@@ -1630,10 +1624,15 @@ impl Cagents {
             )
         } else {
             let place = self.pane_place(card);
+            let bot_folder = self.is_bot_own_folder(card, &place);
             let label = self
                 .bot_environment_label(card, &place)
                 .unwrap_or(place.label);
-            let tip = (!place.path.is_empty()).then_some(place.path);
+            let tip = if bot_folder {
+                Some("This bot's own folder".to_owned())
+            } else {
+                (!place.path.is_empty()).then_some(place.path)
+            };
             (label.into(), tip)
         };
         let open = self.context_sections.is_open(Section::Environment);
@@ -1652,6 +1651,29 @@ impl Cagents {
         }
     }
 
+    /// The bot ID when `card` works in cagents's own managed folder for a bot
+    /// (`…/bots/<uuid>`), whose raw path is an internal storage detail.
+    fn bot_own_folder_id(
+        &self,
+        card: CardId,
+        place: &inspector_place::Place,
+    ) -> Option<uuid::Uuid> {
+        if place.branch.is_some() {
+            return None;
+        }
+        let folder_id = self
+            .quick_action_directory(card)
+            .and_then(crate::automations::folder_bot)?;
+        let bot_id = self.card_bot_id(card).unwrap_or(folder_id);
+        (bot_id == folder_id && place.label == bot_id.to_string()).then_some(bot_id)
+    }
+
+    /// Whether `card` works in cagents's own managed folder for a bot
+    /// (`…/bots/<uuid>`), whose raw path is an internal storage detail.
+    fn is_bot_own_folder(&self, card: CardId, place: &inspector_place::Place) -> bool {
+        self.bot_own_folder_id(card, place).is_some()
+    }
+
     /// For a project-agnostic bot whose workspace folder is named by its UUID,
     /// prefer the bot's display name over the raw UUID in the Environment header.
     fn bot_environment_label(
@@ -1659,20 +1681,18 @@ impl Cagents {
         card: CardId,
         place: &inspector_place::Place,
     ) -> Option<String> {
-        if place.branch.is_some() {
-            return None;
-        }
-        let bot_id = self.card_bot_id(card)?;
-        if place.label != bot_id.to_string() {
-            return None;
-        }
-        self.bot_display_name(card, bot_id)
+        let bot_id = self.bot_own_folder_id(card, place)?;
+        Some(
+            self.bot_display_name(card, bot_id)
+                .unwrap_or_else(|| "Bot folder".to_owned()),
+        )
     }
 
     /// The Environment section's details: the project and where its
     /// checkout is, the folder's path, and the branch with its upstream.
     fn environment_section(&self, card: CardId, elsewhere: bool) -> Element<'_, Message> {
         let place = self.pane_place(card);
+        let bot_folder = self.is_bot_own_folder(card, &place);
         // What ends a row is secondary to its name.
         let trailing_room = (self.pane_inspector_width(card) * 0.4).min(160.0);
         let remote = elsewhere || crate::device::is_remote();
@@ -1717,13 +1737,18 @@ impl Cagents {
                     display_project,
                     Some(if remote { "Remote" } else { "Local" }.to_owned()),
                 ));
+                let caption = if bot_folder {
+                    "This bot's own folder".to_owned()
+                } else {
+                    place.path.clone()
+                };
                 let path = widget::container(
-                    crate::ui_controls::FadeText::caption(place.path.clone())
+                    crate::ui_controls::FadeText::caption(caption.clone())
                         .class(cosmic::theme::Text::Custom(design::muted_text)),
                 )
                 .padding(Padding::ZERO.left(design::list::ICON + design::list::GAP))
                 .width(Length::Fill);
-                rows.push(crate::interaction::tooltip(path, place.path));
+                rows.push(crate::interaction::tooltip(path, caption));
             }
             None => rows.push(detail(Icon::Folder, place.label, None)),
         }
@@ -1986,10 +2011,19 @@ impl Cagents {
                     _ => self
                         .inspected_directory(card)
                         .and_then(|path| self.worktree_at(path))
+                        .or_else(|| self.pane_outside_folder(card))
                         .or_else(|| self.sidebar_state.active_worktree().cloned()),
                 }
             }
             pull_request_ui::WorkScope::Removed(_) => None,
+        }
+    }
+
+    /// The folder outside Projects that `card`, an editor, shows the files of.
+    fn pane_outside_folder(&self, card: CardId) -> Option<ActiveWorktreeKey> {
+        match &self.card_state(card)?.kind {
+            CardKind::Repository(view) => self.outside_folder(view),
+            _ => None,
         }
     }
 
@@ -3817,5 +3851,71 @@ pub(super) mod tests {
         }
         assert!(!app.context_panes(card).1);
         walk_case(&app, card, "section_header_in");
+    }
+
+    #[test]
+    fn mentioned_section_header_omits_redundant_show_hide_caption() {
+        let app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        for open in [false, true] {
+            let header = app.section_header(
+                card,
+                Section::Mentioned,
+                "Mentioned".into(),
+                None,
+                None,
+                Some(("2".into(), CountTone::Neutral)),
+                None,
+                None,
+                Vec::new(),
+                open,
+            );
+            let names = names_in(header);
+            assert!(
+                !names.iter().any(|name| name == "Show" || name == "Hide"),
+                "Mentioned header must not repeat Show/Hide beside its chevron: {names:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn environment_details_hide_internal_bot_uuid_folder_path() {
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let bot_id = uuid::Uuid::new_v4();
+        let bot_dir = PathBuf::from(format!("/home/tester/.local/share/cagents/bots/{bot_id}"));
+        if let Some(CardKind::Terminal(session)) = app.card_state_mut(card).map(|c| &mut c.kind) {
+            session.launch.working_directory = bot_dir;
+        }
+
+        // Before the bot name is loaded, the header falls back to "Bot folder"
+        // instead of leaking the raw UUID.
+        let before = app.environment_pane(card);
+        assert_eq!(before.title, "Bot folder");
+        assert_eq!(before.tip.as_deref(), Some("This bot's own folder"));
+        drop(before);
+
+        // Once the bot definition is cached, the header and Environment details
+        // show the bot's name and hide the raw internal path.
+        let mut bot = crate::automation_ui::test_support::automation();
+        bot.id = bot_id;
+        bot.definition.name = "Inbox Triage".into();
+        app.bot_inspector.cache.insert(bot_id, bot);
+        app.context_sections.set_open(Section::Environment, true);
+
+        let pane = app.environment_pane(card);
+        assert_eq!(pane.title, "Inbox Triage");
+        assert_eq!(pane.tip.as_deref(), Some("This bot's own folder"));
+        let details = names_in(app.environment_section(card, false));
+        assert!(
+            details.iter().any(|name| name == "This bot's own folder"),
+            "{details:?}"
+        );
+        assert!(
+            !details
+                .iter()
+                .any(|name| name.contains(&bot_id.to_string())),
+            "Environment details must not leak raw bot UUID path: {details:?}"
+        );
     }
 }

@@ -122,6 +122,9 @@ questions! {
     RemoveAutomation,
     /// Forgetting a linked account home, asked in the account's menu.
     ForgetHome,
+    /// Deleting a Codex account's own settings, which differ from the shared
+    /// ones it goes back to, asked in the account's menu.
+    DeleteOwnSettings,
     /// A chat Close the daemon refused, on the pane it was about, offering
     /// to end the processes that hold it.
     EndCloseHolders,
@@ -161,13 +164,11 @@ impl Question {
             Self::CloseActiveTerminal => {
                 Consequence::Routine(settings::Confirmation::CloseActiveTerminal)
             }
-            Self::DeleteChannel => Consequence::Routine(settings::Confirmation::DeleteChannel),
             Self::RemoveProject => Consequence::Routine(settings::Confirmation::RemoveProject),
-            Self::DeleteSidebarSelection => {
-                Consequence::Routine(settings::Confirmation::DeleteSidebarSelection)
-            }
             Self::TerminalPaneKept => Consequence::Report,
-            Self::ResetSettings
+            Self::DeleteChannel
+            | Self::DeleteSidebarSelection
+            | Self::ResetSettings
             | Self::DiscardChanges
             | Self::AbortGitOperation
             | Self::DeleteStash
@@ -190,6 +191,7 @@ impl Question {
             | Self::StageConflictMarkers
             | Self::EndCloseHolders
             | Self::InstallUpdate
+            | Self::DeleteOwnSettings
             | Self::UseExistingCheckout => Consequence::Unexpected,
         }
     }
@@ -198,6 +200,7 @@ impl Question {
         match self {
             Self::RemoveAutomation
             | Self::ForgetHome
+            | Self::DeleteOwnSettings
             | Self::EndCloseHolders
             | Self::DiscardPendingReview
             | Self::SubmitReview

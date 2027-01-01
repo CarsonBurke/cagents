@@ -284,7 +284,7 @@ fn a_work_reply_after_the_older_protocol_is_refused() {
 #[test]
 fn older_clients_are_never_sent_a_provider_they_predate() {
     use crate::agent::{Activity, ActivityState, Provider};
-    use crate::terminal_ipc::{ChatCapacity, ChatCapacityResident, TerminalDescriptor};
+    use crate::terminal_ipc::TerminalDescriptor;
     let client = older_client(CANDIDATE_LINE_PROTOCOL).unwrap();
     assert!(client.protocol < ANTIGRAVITY_AND_MUSE);
     let current = OlderClient {
@@ -292,7 +292,10 @@ fn older_clients_are_never_sent_a_provider_they_predate() {
         ..client
     };
     for provider in Provider::ALL {
-        let known = !matches!(provider, Provider::Antigravity | Provider::Muse);
+        let known = !matches!(
+            provider,
+            Provider::Antigravity | Provider::Muse | Provider::OpenCode | Provider::Vibe
+        );
         let activity = Some(Activity::new(provider, ActivityState::Working));
         let mut terminal = TerminalDescriptor::relaunchable(
             crate::model::TerminalId::new(),
@@ -329,27 +332,299 @@ fn older_clients_are_never_sent_a_provider_they_predate() {
             "{provider:?}"
         );
         assert_eq!(read_activity(PROTOCOL_VERSION), activity);
-        // Nothing stands in for a chat's provider.
-        let capacity = ServerMessage::Response {
-            response: ServerResponse::ChatCapacity {
+        // Nothing stands in for the provider of the one chat a reply is about.
+        let chat = ServerMessage::Response {
+            response: ServerResponse::UpgradeChatResolved {
+                session: chat(provider),
+            },
+        };
+        assert!(current.admits_message(&chat), "{provider:?}");
+        assert_eq!(client.admits_message(&chat), known, "{provider:?}");
+    }
+}
+
+fn chat(provider: crate::agent::Provider) -> crate::chat::Session {
+    crate::chat::Session {
+        id: TerminalId::new(),
+        launch: crate::chat::Launch {
+            provider,
+            recipe: crate::model::LaunchRecipe {
+                program: provider.executable().into(),
+                arguments: Vec::new(),
+                working_directory: "/repo".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            },
+            session_id: None,
+            draft_model: None,
+        },
+        proof: None,
+        terminal: None,
+        owned_codex_listener: None,
+        native_continuity: Default::default(),
+    }
+}
+
+/// The protocol of 0.2.26, the last release from before OpenCode and Mistral
+/// Vibe. Its windows, and its linked computers, meet this daemon.
+const RELEASE_0_2_26: u16 = 334;
+
+/// What a client of `protocol` reads of `reply`, through the steps the daemon
+/// takes to send it.
+fn read_by(protocol: u16, mut reply: ServerResponse) -> ServerResponse {
+    let client = if protocol == PROTOCOL_VERSION {
+        OlderClient::in_range(protocol)
+    } else {
+        older_client(protocol).unwrap()
+    };
+    client.leave_out_unknown_providers(&mut reply);
+    let message = ServerMessage::Response { response: reply };
+    assert!(
+        client.admits_message(&message),
+        "{protocol} is refused {message:?}"
+    );
+    let bytes = encoding_for(protocol, || postcard::to_allocvec(&message)).unwrap();
+    match decoding_from(protocol, || postcard::from_bytes(&bytes)).unwrap() {
+        ServerMessage::Response { response } => response,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// One conversation, account or installation on a provider that an older
+/// client predates costs it that entry, not the reply that lists it.
+#[test]
+fn an_older_client_is_sent_every_entry_but_those_of_a_provider_it_predates() {
+    use crate::{
+        account::provider_install::{ProviderInstallMethod, ProviderStatus},
+        agent::Provider,
+        agent_execution::{Agent, Reply as AgentReply, State, Summary},
+        device_service::{AccountSnapshot, Reply as DeviceReply},
+        model::{CardId, CardKind, ChannelId},
+        terminal_ipc::{ChatCapacity, ChatCapacityResident},
+        workspace_model::{
+            WorkspaceModel,
+            views::{Pane, Scope, View},
+        },
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // In declaration order, which a map keyed by provider keeps.
+    let mut all = Provider::ALL.to_vec();
+    all.sort_unstable();
+    let count = u32::try_from(all.len()).unwrap();
+    let released: Vec<Provider> = all
+        .iter()
+        .copied()
+        .filter(|provider| !matches!(provider, Provider::OpenCode | Provider::Vibe))
+        .collect();
+    assert_eq!(released.len() + 2, all.len());
+    let device = |reply| ServerResponse::DeviceOperation { reply };
+    let agent = |provider| {
+        let mut agent = Agent::fixture_placed_in(ChannelId::new());
+        agent.spec.provider = provider;
+        agent
+    };
+    let by_provider = |providers: &[Provider]| -> BTreeMap<Provider, bool> {
+        providers.iter().map(|provider| (*provider, true)).collect()
+    };
+
+    for (protocol, known) in [(RELEASE_0_2_26, &released), (PROTOCOL_VERSION, &all)] {
+        let ServerResponse::DeviceOperation {
+            reply: DeviceReply::Home { environment, .. },
+        } = read_by(
+            protocol,
+            device(DeviceReply::Home {
+                path: "/home/person".into(),
+                shell: "/bin/sh".into(),
+                environment: all
+                    .iter()
+                    .map(|provider| (*provider, BTreeMap::new()))
+                    .collect(),
+            }),
+        )
+        else {
+            panic!("expected the home");
+        };
+        assert_eq!(&environment.into_keys().collect::<Vec<_>>(), known);
+
+        let providers: BTreeSet<_> = all.iter().copied().collect();
+        let ServerResponse::DeviceOperation {
+            reply: DeviceReply::Accounts(snapshot),
+        } = read_by(
+            protocol,
+            device(DeviceReply::Accounts(
+                serde_json::to_value(AccountSnapshot {
+                    registry: Default::default(),
+                    homes: None,
+                    system_homes: all
+                        .iter()
+                        .map(|provider| (*provider, "/home/person".into()))
+                        .collect(),
+                    entries: Default::default(),
+                    cache_keys: Default::default(),
+                    catalogs: Default::default(),
+                    account_catalogs: Default::default(),
+                    installed: by_provider(&all),
+                    antigravity_bypass_accounts: Default::default(),
+                    supports_antigravity_resume_policy: true,
+                    new_agents: None,
+                    signed_out: providers.clone(),
+                    turned_off: providers.clone(),
+                    proven: providers,
+                })
+                .unwrap(),
+            )),
+        )
+        else {
+            panic!("expected the accounts");
+        };
+        let snapshot: AccountSnapshot = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(snapshot.installed, by_provider(known));
+        assert_eq!(
+            &snapshot.system_homes.into_keys().collect::<Vec<_>>(),
+            known
+        );
+        for set in [snapshot.signed_out, snapshot.turned_off, snapshot.proven] {
+            assert_eq!(&set.into_iter().collect::<Vec<_>>(), known);
+        }
+
+        let ServerResponse::ProviderStatus(statuses) = read_by(
+            protocol,
+            ServerResponse::ProviderStatus(
+                all.iter()
+                    .map(|provider| ProviderStatus {
+                        provider: *provider,
+                        executable: None,
+                        resolved_executable: None,
+                        version: None,
+                        install_method: ProviderInstallMethod::Missing,
+                        last_checked_at: None,
+                        last_result: None,
+                        error: None,
+                    })
+                    .collect(),
+            ),
+        ) else {
+            panic!("expected the installations");
+        };
+        assert_eq!(
+            &statuses
+                .into_iter()
+                .map(|status| status.provider)
+                .collect::<Vec<_>>(),
+            known
+        );
+
+        let ServerResponse::Agent(AgentReply::Listed(agents)) = read_by(
+            protocol,
+            ServerResponse::Agent(AgentReply::Listed(
+                all.iter()
+                    .map(|provider| Summary {
+                        agent: agent(*provider),
+                        run: crate::model::RunId::new(),
+                        state: State::Running,
+                    })
+                    .collect(),
+            )),
+        ) else {
+            panic!("expected the agents");
+        };
+        assert_eq!(
+            &agents
+                .into_iter()
+                .map(|listed| listed.agent.spec.provider)
+                .collect::<Vec<_>>(),
+            known
+        );
+
+        let ServerResponse::ChatCapacity { capacity, .. } = read_by(
+            protocol,
+            ServerResponse::ChatCapacity {
                 capacity: ChatCapacity {
-                    used: 1,
-                    resident: 1,
+                    used: count,
+                    resident: count,
                     spawning: 0,
-                    limit: 8,
-                    residents: vec![ChatCapacityResident {
-                        chat_id: crate::model::TerminalId::new(),
-                        provider,
-                        status: "idle".into(),
-                        release_blocked: None,
-                    }],
+                    limit: 16,
+                    residents: all
+                        .iter()
+                        .map(|provider| ChatCapacityResident {
+                            chat_id: TerminalId::new(),
+                            provider: *provider,
+                            status: "idle".into(),
+                            release_blocked: None,
+                        })
+                        .collect(),
                     omitted_residents: 0,
                 },
                 persistence_warning: None,
             },
+        ) else {
+            panic!("expected the capacity");
         };
-        assert!(current.admits_message(&capacity), "{provider:?}");
-        assert_eq!(client.admits_message(&capacity), known, "{provider:?}");
+        // The counts still say how many there are.
+        assert_eq!(capacity.resident, count);
+        assert_eq!(
+            capacity.omitted_residents,
+            count - u32::try_from(known.len()).unwrap()
+        );
+        assert_eq!(
+            &capacity
+                .residents
+                .into_iter()
+                .map(|resident| resident.provider)
+                .collect::<Vec<_>>(),
+            known
+        );
+
+        // The sidebar: a project's other conversations stay where they were.
+        let model = WorkspaceModel {
+            views: vec![View {
+                scope: Scope::Channel(ChannelId::new()),
+                revision: 4,
+                panes: all
+                    .iter()
+                    .map(|provider| Pane {
+                        id: CardId::new(),
+                        title: provider.label().into(),
+                        user_title: None,
+                        agent_title: None,
+                        pending_terminal_start: false,
+                        width_fraction: 0.5,
+                        kind: CardKind::Chat(chat(*provider)),
+                        scope: None,
+                    })
+                    .collect(),
+                retired: Vec::new(),
+                chat_pane_successions: Vec::new(),
+            }],
+            agents: all.iter().map(|provider| agent(*provider)).collect(),
+            ..WorkspaceModel::default()
+        };
+        let ServerResponse::WorkspaceModel { model } =
+            read_by(protocol, ServerResponse::WorkspaceModel { model })
+        else {
+            panic!("expected the workspace");
+        };
+        assert_eq!(
+            &model
+                .agents
+                .iter()
+                .map(|agent| agent.spec.provider)
+                .collect::<Vec<_>>(),
+            known
+        );
+        assert_eq!(model.views[0].revision, 4);
+        assert_eq!(
+            model.views[0]
+                .panes
+                .iter()
+                .map(|pane| pane.title.as_str())
+                .collect::<Vec<_>>(),
+            known
+                .iter()
+                .map(|provider| provider.label())
+                .collect::<Vec<_>>()
+        );
     }
 }
 

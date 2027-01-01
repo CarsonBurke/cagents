@@ -124,10 +124,17 @@ fn settle(db: &mut Connection, lost: &[String], now_ms: u64) -> Result<Loss, Str
 /// off could come back, and even be on; they can add one from the list. Nor
 /// are the rules added again that they may have taken out of an automation.
 fn add_no_builtin(db: &Connection, now_ms: u64) -> rusqlite::Result<()> {
-    use crate::automations::prompts::{FORMER_RULES_KEY, FORMER_TASK_RULES_KEY};
+    use crate::automations::{
+        builtin,
+        prompts::{FORMER_RULES_KEY, FORMER_TASK_RULES_KEY},
+    };
 
     let rules = [FORMER_RULES_KEY, FORMER_TASK_RULES_KEY];
-    for key in crate::automations::builtin::KEYS.iter().chain(&rules) {
+    let retired = builtin::RETIRED
+        .iter()
+        .flat_map(|key| [(*key).to_owned(), builtin::retirement(key)]);
+    let kept = builtin::KEYS.iter().chain(&rules).map(|key| (*key).into());
+    for key in kept.chain(retired) {
         db.execute(
             "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
             (key, now_ms),
@@ -160,8 +167,8 @@ fn end_runs(tx: &Transaction<'_>, now_ms: u64) -> rusqlite::Result<()> {
     )
 }
 
-/// Gives the channels and views of a lost project that project back, by its
-/// folder's name, rather than losing them with it.
+/// Gives the channels and views of a lost project that project back, by the name
+/// the person gave it or else its folder's, rather than losing them with it.
 fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     let lost = tx
         .prepare(
@@ -188,6 +195,7 @@ fn restore_projects(tx: &Transaction<'_>) -> rusqlite::Result<()> {
             (&repository, name.to_string_lossy(), kind),
         )?;
     }
+    super::project_names::name_as_given(tx)?;
     Ok(())
 }
 

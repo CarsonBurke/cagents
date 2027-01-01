@@ -1,5 +1,6 @@
 package dev.cagents.mobile.client
 
+import dev.cagents.mobile.protocol.Activity
 import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.ChangeKind
 import dev.cagents.mobile.protocol.ConversationState
@@ -107,6 +108,11 @@ sealed interface TimelineRow {
     data class Ended(val outcome: TurnOutcome, val at: Long, val stop: String? = null) : TimelineRow {
         override val key: String get() = "ended"
     }
+
+    /** When a reopened conversation at rest was last active, where no finish was seen. */
+    data class LastActive(val at: Long) : TimelineRow {
+        override val key: String get() = "last_active"
+    }
 }
 
 /**
@@ -121,6 +127,7 @@ fun conversationTimeline(
     rows: List<TranscriptRow>,
     state: ConversationState,
     folds: Folds = Folds.Closed,
+    sending: Boolean = false,
 ): List<TimelineRow> {
     val helpers = state.subagents.associateBy { it.id }
     val out = timeline(rows.withFailuresOf(helpers), planShown = state.plan.isNotEmpty()).toMutableList()
@@ -157,7 +164,24 @@ fun conversationTimeline(
     // The computer has already told a failure from a notice, such as a
     // message that wasn't sent, in the outcome; an error standing beside it
     // doesn't change how the turn ended.
-    if (!state.busy && finished?.at != null) out += TimelineRow.Ended(finished.outcome, finished.at, stop)
+    if (!state.busy && finished?.at != null) {
+        out += TimelineRow.Ended(finished.outcome, finished.at, stop)
+    } else if (
+        !state.busy &&
+        !sending &&
+        finished == null &&
+        state.lastActive != null &&
+        !state.hasLater &&
+        !state.loadingEarlier &&
+        state.requests.isEmpty() &&
+        state.queued.isEmpty() &&
+        state.sendNow == null &&
+        state.error.isNullOrBlank() &&
+        state.activity != Activity.Working &&
+        state.activity != Activity.Waiting
+    ) {
+        out += TimelineRow.LastActive(state.lastActive)
+    }
     return foldWork(out, working = state.busy, helpers = helpers, folds = folds)
 }
 
@@ -344,6 +368,18 @@ private val TimelineRow.endedAt: Long?
  * before. Someone reading further up keeps their place.
  */
 fun ConversationState.leavesBehind(leftOut: Boolean, following: Boolean) = hasLater && !leftOut && following
+
+/**
+ * The chat's first message, once it is held. Null as well where the
+ * provider's own words come first: it may have left earlier messages out,
+ * and says so there. As `first_message` in chat_ui/beginning.rs.
+ */
+val Conversation.firstMessage: Item?
+    get() = items.firstOrNull()?.takeIf { loaded && !state.hasEarlier && !state.loadingEarlier && it.asks }
+
+/** Whether [this] is something asked of the agent, by the person or another chat. */
+private val Item.asks: Boolean
+    get() = role == Role.User && body !is ItemBody.Delivery || (body as? ItemBody.Delivery)?.delivery == DeliveryKind.Message
 
 /** How the computer marks where a turn stopped: the notices `is_stopped_notice` in src/chat.rs knows, but
  * for a reply cut short for the next message, which goes on rather than ends there. */
@@ -918,9 +954,15 @@ class WorkShown(opened: Collection<String> = emptyList()) {
     val opened: List<String> get() = kept.filterValues { it }.keys.toList()
 
     /** [conversationTimeline]'s rows, with the person's own choices in [chosen]; [reading] says they left the end. */
-    fun timeline(rows: List<TranscriptRow>, state: ConversationState, chosen: Map<String, Boolean>, reading: Boolean): List<TimelineRow> {
+    fun timeline(
+        rows: List<TranscriptRow>,
+        state: ConversationState,
+        chosen: Map<String, Boolean>,
+        reading: Boolean,
+        sending: Boolean = false,
+    ): List<TimelineRow> {
         // Nothing is loaded yet, so what was kept still holds.
-        if (rows.isEmpty()) return conversationTimeline(rows, state)
+        if (rows.isEmpty()) return conversationTimeline(rows, state, sending = sending)
         val keeps = HashMap<String, Boolean>()
         val timeline = conversationTimeline(rows, state, object : Folds {
             override fun open(key: String, hide: List<TimelineRow>): Boolean {
@@ -930,7 +972,7 @@ class WorkShown(opened: Collection<String> = emptyList()) {
             }
 
             override fun settled(key: String) = key in kept
-        })
+        }, sending = sending)
         kept = keeps
         shown = timeline.flatMapTo(HashSet()) { row -> row.items.map { it.id } }
         return timeline

@@ -188,6 +188,22 @@ impl Operation for AccountCheck {
     type Reply = AccountCheckReply;
 }
 
+/// Says whether the Codex account `key` that cagents made has settings of its
+/// own rather than the shared ones, after making that so where `own` asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountOwnSettings {
+    pub key: uuid::Uuid,
+    pub own: Option<bool>,
+    /// Goes back to the shared settings though the account's own differ.
+    /// Without it such an account keeps them, and the reply says so.
+    pub discard: bool,
+}
+
+impl Operation for AccountOwnSettings {
+    const CAPABILITY: Capability = Capability::AccountOwnSettings;
+    type Reply = crate::account::home::OwnSettings;
+}
+
 /// Chooses the account a native chat about to start runs on, by the capacity
 /// of each of the provider's accounts given everything the daemon hosts, and
 /// reserves it for `chat` until that conversation is hosted. Launches made
@@ -389,6 +405,33 @@ pub struct RemoveAgentNameReply {
 impl Operation for RemoveAgentName {
     const CAPABILITY: Capability = Capability::RemoveAgentName;
     type Reply = RemoveAgentNameReply;
+}
+
+/// Gives a project the person's name for it, which every window shows. Its
+/// folder keeps its name, and opening the project again changes neither. Only
+/// the person may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProject {
+    /// The open project's key in the registry.
+    pub repository: std::path::PathBuf,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProjectReply {
+    /// What the project is called now.
+    pub name: String,
+    /// The model sequence that includes the name.
+    pub sequence: u64,
+}
+
+impl Operation for RenameProject {
+    const CAPABILITY: Capability = Capability::RenameProject;
+    type Reply = RenameProjectReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
 }
 
 /// Arranges the shared workspace as a window's drag would: a pane's place or
@@ -593,7 +636,7 @@ pub struct Recorded<T, const PROTOCOL: u16>(pub T);
 
 impl<T: Serialize, const PROTOCOL: u16> Serialize for Recorded<T, PROTOCOL> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        super::encoding_for(PROTOCOL, || self.0.serialize(serializer))
+        super::encoding_layout(PROTOCOL, || self.0.serialize(serializer))
     }
 }
 
@@ -620,7 +663,7 @@ mod v1_pane {
         value: &T,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
-        crate::terminal_ipc::encoding_for(PROTOCOL, || value.serialize(serializer))
+        crate::terminal_ipc::encoding_layout(PROTOCOL, || value.serialize(serializer))
     }
 
     pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
@@ -1156,6 +1199,27 @@ impl Operation for SendOnce {
     type Reply = Recorded<crate::agent_execution::mailbox::Handed, { super::BACKGROUND_WORK }>;
 }
 
+/// [`SendOnce`] that leaves nothing where the message would wake a session at
+/// a cost worth asking its sender about; see
+/// [`crate::agent_execution::directory::Member::asked_about`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendAsking(pub SendOnce);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SendAskingReply {
+    Handed(Box<<SendOnce as Operation>::Reply>),
+    /// Nothing was left.
+    Asks {
+        session: crate::model::TerminalId,
+        cost: crate::agent_execution::directory::WakeCost,
+    },
+}
+
+impl Operation for SendAsking {
+    const CAPABILITY: Capability = Capability::SendAsking;
+    type Reply = SendAskingReply;
+}
+
 /// Reads what each open agent whose status `authority` may read lost when it
 /// was cut off or crashed, in a line, until it works again or the person
 /// settles it. An agent's last run may have succeeded with a command still
@@ -1362,6 +1426,25 @@ impl Operation for SessionListingV2 {
         crate::agent_execution::directory::ListingWithAnswerers,
         { super::BACKGROUND_WORK },
     >;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
+/// Reads the part of a session's conversation that `wanted` asks for, where
+/// the baseline `Transcript` reads a page of all of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FindInTranscript {
+    pub authority: crate::agent_execution::Authority,
+    #[serde(with = "automation_reply_json")]
+    pub wanted: crate::agent_execution::transcript::search::Wanted,
+}
+
+impl Operation for FindInTranscript {
+    const CAPABILITY: Capability = Capability::FindInTranscript;
+    type Reply =
+        Recorded<crate::agent_execution::transcript::search::Found, { super::BACKGROUND_WORK }>;
 
     fn asked(&self) -> Asked {
         Asked::Again
@@ -1786,7 +1869,39 @@ pub struct ChatOpenHistory {
 #[derive(Serialize, Deserialize)]
 pub struct ChatOpenHistoryReply {
     pub session: crate::chat::Session,
+    #[serde(with = "v1_history_snapshot")]
     pub snapshot: crate::chat::Snapshot,
+}
+
+/// Saved readers have no live grants. Both ends of this named operation
+/// expect the snapshot through `fork_made`, even on a newer connection.
+/// Preserve an explicitly older layout when replaying historical frames.
+mod v1_history_snapshot {
+    use crate::terminal_ipc as ipc;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    const PROTOCOL: u16 = ipc::GRANTED_ACCESS - 1;
+
+    pub(super) fn serialize<T: Serialize, S: Serializer>(
+        value: &T,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if ipc::encoding_before(PROTOCOL) {
+            value.serialize(serializer)
+        } else {
+            ipc::encoding_for(PROTOCOL, || value.serialize(serializer))
+        }
+    }
+
+    pub(super) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        if ipc::decoding_before(PROTOCOL) {
+            T::deserialize(deserializer)
+        } else {
+            ipc::decoding_from(PROTOCOL, || T::deserialize(deserializer))
+        }
+    }
 }
 
 impl Operation for ChatOpenHistory {
@@ -2370,6 +2485,13 @@ impl Operation for crate::device_service::project_trust::v1::Request {
     type Reply = crate::device_service::project_trust::v1::Reply;
 }
 
+/// Reads and changes automatic finished-worktree deletion on the daemon's
+/// computer: see [`crate::device_service::worktree_cleanup`].
+impl Operation for crate::device_service::worktree_cleanup::Request {
+    const CAPABILITY: Capability = Capability::WorktreeCleanup;
+    type Reply = crate::device_service::worktree_cleanup::Reply;
+}
+
 /// How long a [`PhoneWatching`] report that the phone is watching holds
 /// without being renewed. The bridge renews it while the phone keeps talking,
 /// which the app does at least every 10 seconds while it shows the computer,
@@ -2552,7 +2674,7 @@ impl NamedEnvelope {
             request_id,
             proof,
             name: capability.name().to_owned(),
-            payload: postcard::to_allocvec(&payload)?,
+            payload: super::with_peer_protocol(version, || postcard::to_allocvec(&payload))?,
         })
     }
 
@@ -3042,6 +3164,51 @@ mod tests {
     }
 
     #[test]
+    fn rename_project_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/workspace.project.rename.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RenameProject::CAPABILITY;
+        let asked = RenameProject {
+            repository: "/project".into(),
+            name: "Field notes".into(),
+        };
+        let answered = RenameProjectReply {
+            name: "Field notes".into(),
+            sequence: 9,
+        };
+        let request = NamedEnvelope::new(336, 45, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<RenameProject>().unwrap(), asked);
+        let response = NamedEnvelope::new(336, 45, proof, feature, &answered).unwrap();
+        assert_eq!(
+            response.decode_payload::<RenameProjectReply>().unwrap(),
+            answered
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
+    }
+
+    #[test]
     fn remove_agent_name_frames_match_the_recording() {
         // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
         // changes shape afterwards.
@@ -3438,6 +3605,61 @@ mod tests {
                     agent: crate::model::AgentId::from_uuid(uuid::Uuid::from_u128(3)),
                 }),
             }),
+        );
+    }
+
+    #[test]
+    fn send_asking_frames_match_the_recording() {
+        use crate::agent_execution::{
+            Lineage,
+            directory::WakeCost,
+            mailbox::{Delivery, Handed, Message, Outgoing, Party, Reach, Sent, State, To},
+        };
+        let id = crate::model::MessageId::from_uuid(uuid::Uuid::from_u128(1));
+        let session = TerminalId::from_uuid(uuid::Uuid::from_u128(2));
+        let body = "The tests pass now";
+        let handed = SendAskingReply::Handed(Box::new(Recorded(Handed {
+            delivery: Delivery {
+                sent: Sent {
+                    message: Message {
+                        id,
+                        from: Party::user(),
+                        to: Party {
+                            lineage: Some(Lineage(session)),
+                            ..Party::user()
+                        },
+                        reply_to: None,
+                        body: body.into(),
+                        wait_until_ms: None,
+                        state: State::Pending,
+                        created_ms: 1_000,
+                    },
+                    reach: Reach::Conversation,
+                },
+                recipient: None,
+                taken: None,
+            },
+            agent: None,
+        })));
+        let asks = SendAskingReply::Asks {
+            session,
+            cost: WakeCost {
+                inactive_ms: 50_400_000,
+                context_tokens: 160_000,
+            },
+        };
+        exchanges_match_their_recording(
+            333,
+            &[SendAsking(SendOnce {
+                authority: Default::default(),
+                id,
+                outgoing: Outgoing {
+                    to: To::Session("reviewer".into()),
+                    body: body.into(),
+                    wait_ms: None,
+                },
+            })],
+            &[handed, asks],
         );
     }
 
@@ -4376,6 +4598,7 @@ mod tests {
             builtin: None,
             pinned: false,
             project_agnostic: false,
+            repository: None,
             trigger_label: None,
             trigger_count: 0,
             other_triggers: Vec::new(),
@@ -5193,6 +5416,22 @@ mod tests {
     }
 
     #[test]
+    fn account_own_settings_frames_match_the_recording() {
+        exchange_matches_its_recording(
+            332,
+            &AccountOwnSettings {
+                key: uuid::Uuid::from_u128(1),
+                own: Some(false),
+                discard: true,
+            },
+            &crate::account::home::OwnSettings {
+                own: true,
+                differs: true,
+            },
+        );
+    }
+
+    #[test]
     fn account_report_frames_match_the_recording() {
         use crate::account::{
             UsageReset, UsageSource, UsageStatus,
@@ -5259,6 +5498,58 @@ mod tests {
             diagnostics: Vec::new(),
         });
         exchange_matches_its_recording(319, &request, &reply);
+    }
+
+    /// Checks one of each kind of an operation's requests and replies.
+    fn exchanges_match_their_recording<R>(version: u16, requests: &[R], replies: &[R::Reply])
+    where
+        R: Operation + PartialEq + std::fmt::Debug,
+        R::Reply: PartialEq + std::fmt::Debug,
+    {
+        let feature = R::CAPABILITY;
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let framed = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests: Vec<_> = requests
+            .iter()
+            .map(|request| {
+                let sent =
+                    NamedEnvelope::new(version, 46, proof.clone(), feature, request).unwrap();
+                assert_eq!(&sent.decode_payload::<R>().unwrap(), request);
+                framed(sent)
+            })
+            .collect();
+        let responses: Vec<_> = replies
+            .iter()
+            .map(|reply| {
+                let sent = NamedEnvelope::new(version, 46, proof.clone(), feature, reply).unwrap();
+                assert_eq!(&sent.decode_payload::<R::Reply>().unwrap(), reply);
+                framed(sent)
+            })
+            .collect();
+        let current = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests,
+            "responses": responses,
+        });
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities")
+            .join(format!("{}.json", feature.name()));
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     /// Frames an exchange under protocol `version` and compares it with the
@@ -6137,6 +6428,56 @@ mod tests {
     }
 
     #[test]
+    fn find_in_transcript_frames_match_the_recording() {
+        use crate::agent_execution::transcript::{
+            Content, Entry, Page, Text,
+            search::{Bound, Found, Mark, Pattern, Sender, Wanted},
+        };
+        let request = FindInTranscript {
+            authority: Default::default(),
+            wanted: Wanted {
+                session: "1a2b".into(),
+                before: Some("5199ced19c".into()),
+                since: Some(Bound::At(1_798_600_000_000)),
+                until: Some(Bound::Entry("0a1b2c3d4e".into())),
+                from: Some(Sender::Session("reviewer".into())),
+                find: Some(Pattern {
+                    text: "cache".into(),
+                    regex: true,
+                }),
+                context: 2,
+                first: true,
+                limit: 20,
+                bytes: 24_576,
+                tools: true,
+                full: true,
+            },
+        };
+        let reply = Recorded(Found {
+            page: Page {
+                session: member_with_background(None),
+                entries: vec![Entry {
+                    id: "msg_1:0".into(),
+                    at: Some(1_798_600_001_000),
+                    content: Content::User(Text {
+                        text: "…drop the cache".into(),
+                        omitted: 40,
+                    }),
+                }],
+                earlier: Some("msg_0:0".into()),
+            },
+            marks: vec![Mark {
+                matched: true,
+                apart: false,
+            }],
+            later: Some("msg_1:0".into()),
+            out_of_time: true,
+            reached: Some(1_798_600_000_500),
+        });
+        exchange_matches_its_recording(332, &request, &reply);
+    }
+
+    #[test]
     fn session_listing_frames_match_the_recording() {
         use crate::agent_execution::{
             Authority,
@@ -6416,12 +6757,7 @@ mod tests {
         });
     }
 
-    #[test]
-    fn saved_history_named_frames_match_the_recording() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
-        ))
-        .unwrap();
+    fn saved_history_session() -> (HostSessionProof, crate::chat::Session) {
         let proof = HostSessionProof {
             host_session_id: "session".into(),
             boot_id: "boot".into(),
@@ -6446,6 +6782,16 @@ mod tests {
             owned_codex_listener: None,
             native_continuity: Default::default(),
         };
+        (proof, session)
+    }
+
+    #[test]
+    fn saved_history_named_frames_match_the_recording() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/wire-formats/capabilities/chat.open_history.v1.json"
+        ))
+        .unwrap();
+        let (proof, session) = saved_history_session();
         let mut attached = session.clone();
         attached.proof = Some(proof.clone());
         let snapshot = crate::chat::Snapshot {
@@ -6468,8 +6814,7 @@ mod tests {
             },
         )
         .unwrap();
-        // A named frame carries the layout of the protocol both ends speak;
-        // this one was recorded at 284, so its reply is encoded as then.
+        // Replay this historical frame in its original 284 layout.
         let response = super::super::peer_encoding::encoding_for(284, || {
             NamedEnvelope::new(
                 284,
@@ -6503,6 +6848,49 @@ mod tests {
                 assert_eq!(decoded.session, attached);
                 assert_eq!(decoded.snapshot, snapshot);
             }
+        }
+    }
+
+    #[test]
+    fn saved_history_named_reply_reads_both_ways_across_335() {
+        use crate::chat::permission_mode::{GrantHolder, GrantedAccess};
+        use crate::chat::{Session, Snapshot};
+        use crate::terminal_ipc::{decoding_from, encoding_for};
+
+        let (proof, mut session) = saved_history_session();
+        session.proof = Some(proof.clone());
+        let snapshot = Snapshot {
+            next_permission_mode: Some("readOnly".into()),
+            ..Default::default()
+        };
+        let reply = ChatOpenHistoryReply {
+            session: session.clone(),
+            snapshot: Snapshot {
+                granted_access: Some(GrantedAccess {
+                    holder: GrantHolder::Subagents,
+                    turn_mode: None,
+                    workspace_edits: false,
+                }),
+                ..snapshot.clone()
+            },
+        };
+        let feature = ChatOpenHistory::CAPABILITY;
+        for protocol in [332, 334] {
+            // Earlier builds wrote the two fields directly, without a
+            // version adapter. Read each payload with the other reader.
+            let old = encoding_for(protocol, || {
+                NamedEnvelope::new(protocol, 41, proof.clone(), feature, (&session, &snapshot))
+            })
+            .unwrap();
+            let current = NamedEnvelope::new(protocol, 41, proof.clone(), feature, &reply).unwrap();
+            let decoded: ChatOpenHistoryReply = old.decode_payload().unwrap();
+            assert_eq!(decoded.session, session);
+            assert_eq!(decoded.snapshot, snapshot);
+            let (old_session, old_snapshot): (Session, Snapshot) =
+                decoding_from(protocol, || current.decode_payload()).unwrap();
+            assert_eq!(old_session, session);
+            assert_eq!(old_snapshot, snapshot);
+            assert_eq!(current.payload, old.payload);
         }
     }
 
@@ -7759,6 +8147,66 @@ mod tests {
     }
 
     #[test]
+    fn worktree_cleanup_frames_match_the_recording() {
+        use crate::device_service::worktree_cleanup::{Policy, Reply, Request};
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/worktree.cleanup.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = Request::CAPABILITY;
+        // Fixed at the baseline this feature was introduced beside.
+        let version = 332;
+        let frame = |envelope: NamedEnvelope| {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            hex(&bytes)
+        };
+        let requests = [
+            Request::Read,
+            Request::SetEnabled(true),
+            Request::SetAfterHours(12),
+            Request::Apply {
+                enabled: false,
+                after_hours: 72,
+            },
+        ];
+        let replies = [
+            Reply::Policy(Policy {
+                supported: true,
+                enabled: true,
+                after_hours: 24,
+            }),
+            Reply::Policy(Policy {
+                supported: false,
+                enabled: false,
+                after_hours: 24,
+            }),
+            Reply::Unusable,
+        ];
+        let recording = serde_json::json!({
+            "feature": feature.name(),
+            "requests": requests.iter().map(|request| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, request).unwrap())
+            }).collect::<Vec<_>>(),
+            "responses": replies.iter().map(|reply| {
+                frame(NamedEnvelope::new(version, 48, proof.clone(), feature, reply).unwrap())
+            }).collect::<Vec<_>>(),
+        });
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&recording).unwrap() + "\n";
+            std::fs::write(&path, &text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(recording, recorded);
+    }
+
+    #[test]
     fn device_worktree_removal_frames_match_the_recording() {
         use crate::device_service::worktree_removal::{
             CheckOutcome, CheckoutIdentity, Reply, Request,
@@ -8247,5 +8695,241 @@ mod tests {
         let recorded: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(current, recorded);
+    }
+
+    #[test]
+    fn named_operations_withhold_newer_providers_from_older_peers_and_keep_them_for_current_peers()
+    {
+        use crate::agent::{Activity, ActivityState, Provider};
+        use crate::terminal_ipc::{BACKGROUND_WORK, MISTRAL_VIBE, OPENCODE, PROTOCOL_VERSION};
+
+        let proof = HostSessionProof {
+            host_session_id: "named-provider".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        for (provider, introduced, account, program) in [
+            (Provider::OpenCode, OPENCODE, "opencode/system", "opencode"),
+            (Provider::Vibe, MISTRAL_VIBE, "vibe/system", "vibe"),
+        ] {
+            let route = ChatAccountRoute {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                provider,
+                repository: Some("/repo".into()),
+                preferred: account.parse().unwrap(),
+                model: None,
+                reasoning_effort: None,
+            };
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    1,
+                    proof.clone(),
+                    ChatAccountRoute::CAPABILITY,
+                    &route,
+                )
+                .is_err(),
+                "older peers must not receive {provider:?} in a named operation"
+            );
+            let current = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                1,
+                proof.clone(),
+                ChatAccountRoute::CAPABILITY,
+                &route,
+            )
+            .unwrap();
+            assert_eq!(current.decode_payload::<ChatAccountRoute>().unwrap(), route);
+
+            // Fixed-layout `Recorded<T, PROTOCOL>` replies still allow newer
+            // providers for current peers while withholding them from older peers.
+            let recorded = Recorded::<ChatAccountRoute, BACKGROUND_WORK>(route.clone());
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    2,
+                    proof.clone(),
+                    SessionListingV2::CAPABILITY,
+                    &recorded,
+                )
+                .is_err()
+            );
+            let current_recorded = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                2,
+                proof.clone(),
+                SessionListingV2::CAPABILITY,
+                &recorded,
+            )
+            .unwrap();
+            assert_eq!(
+                current_recorded
+                    .decode_payload::<Recorded<ChatAccountRoute, BACKGROUND_WORK>>()
+                    .unwrap()
+                    .0,
+                route
+            );
+
+            // Optional provider-bearing fields marked `absent_where_unknown`
+            // encode as absent for older peers on named operations too.
+            let launch = crate::model::LaunchRecipe {
+                program: program.into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            let mut terminal = super::super::TerminalDescriptor::relaunchable(
+                TerminalId::from_uuid(uuid::Uuid::from_u128(3)),
+                launch,
+                None,
+            );
+            terminal.agent_activity = Some(Activity::new(provider, ActivityState::Working));
+            let reply = AttachCheckedTerminalReply {
+                terminal: terminal.clone(),
+                worker: uuid::Uuid::from_u128(4),
+            };
+            let older_frame = NamedEnvelope::new(
+                introduced - 1,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                older_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                None
+            );
+            let current_frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                current_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                terminal.agent_activity
+            );
+        }
+    }
+
+    /// A report lists every provider there is. A client from before one of
+    /// them is sent the others, in the binary layout and in the JSON text that
+    /// some replies carry alike.
+    #[test]
+    fn named_reports_leave_out_providers_the_client_predates() {
+        use crate::{
+            account::info::{AccountInfo, Report as Accounts},
+            agent::Provider,
+            model_catalog::{ProviderModels, Report as Models},
+            terminal_ipc::{OPENCODE, PROTOCOL_VERSION},
+        };
+
+        let proof = HostSessionProof {
+            host_session_id: "named-reports".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let accounts = AccountReportReply(Accounts {
+            sampled_at: 1,
+            caller: None,
+            accounts: Provider::ALL
+                .into_iter()
+                .map(|provider| AccountInfo {
+                    id: crate::account::Account::system(provider).id(),
+                    provider,
+                    label: None,
+                    registered_identity: None,
+                    observed_identity: None,
+                    identity_conflict: false,
+                    selected_by_caller: false,
+                    default_for_new_chats: true,
+                    archived: false,
+                    usage: None,
+                    remaining: Vec::new(),
+                    credits: None,
+                    credits_remaining_fraction: None,
+                    credits_remaining: None,
+                    age_ms: None,
+                    stale: false,
+                    detail: None,
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        let models = ModelCatalogReply(Models {
+            sampled_at: 1,
+            providers: Provider::ALL
+                .into_iter()
+                .map(|provider| ProviderModels {
+                    provider,
+                    installed: true,
+                    accounts: 1,
+                    available_accounts: 1,
+                    observed_at: None,
+                    default_model: None,
+                    models: Vec::new(),
+                })
+                .collect(),
+            diagnostics: Vec::new(),
+        });
+        for protocol in [OPENCODE - 1, PROTOCOL_VERSION] {
+            let known: Vec<_> = Provider::ALL
+                .into_iter()
+                .filter(|provider| {
+                    protocol == PROTOCOL_VERSION
+                        || !matches!(provider, Provider::OpenCode | Provider::Vibe)
+                })
+                .collect();
+            let listed: AccountReportReply = NamedEnvelope::new(
+                protocol,
+                1,
+                proof.clone(),
+                AccountReport::CAPABILITY,
+                &accounts,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .accounts
+                    .iter()
+                    .map(|account| account.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+            let listed: ModelCatalogReply = NamedEnvelope::new(
+                protocol,
+                2,
+                proof.clone(),
+                ModelCatalog::CAPABILITY,
+                &models,
+            )
+            .unwrap()
+            .decode_payload()
+            .unwrap();
+            assert_eq!(
+                listed
+                    .0
+                    .providers
+                    .iter()
+                    .map(|models| models.provider)
+                    .collect::<Vec<_>>(),
+                known
+            );
+        }
     }
 }

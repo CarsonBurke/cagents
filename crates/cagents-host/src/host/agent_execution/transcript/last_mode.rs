@@ -28,7 +28,11 @@ pub(in crate::host::agent_execution) fn last_mode(launch: &Launch) -> Option<Str
     let read: fn(&mut End, &str) -> Option<String> = match launch.provider {
         Provider::Claude => claude,
         Provider::Codex => codex,
-        Provider::Omp | Provider::Antigravity | Provider::Muse => return None,
+        Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => return None,
     };
     let path = saved_path(launch).ok()?;
     // A pipe in its place would never answer.

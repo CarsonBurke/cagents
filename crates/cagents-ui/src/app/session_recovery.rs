@@ -863,6 +863,7 @@ mod tests {
             app.save_health.as_ref().unwrap(),
             |card| app.card_state(card).map(|card| card.title.as_str()),
             app.session_recovery_action(),
+            false,
         )
         .pop()
         .unwrap();

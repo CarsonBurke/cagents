@@ -63,6 +63,66 @@ enum Encoding {
     Named(Box<NamedEnvelope>),
 }
 
+/// Delivers one identical notification to every live watcher in `watchers`
+/// except `except`, sharing a single serialized frame across fan-out
+/// recipients and pruning closed or full queues.
+pub(super) fn publish_retaining<K: Ord>(
+    proof: &Arc<HostSessionProof>,
+    watchers: &mut BTreeMap<K, std::sync::Weak<DeliveryQueue>>,
+    except: Option<&K>,
+    message: impl FnOnce() -> ServerMessage,
+) {
+    let mut live: Vec<Arc<DeliveryQueue>> = Vec::with_capacity(watchers.len());
+    watchers.retain(|key, delivery| {
+        if except == Some(key) {
+            return true;
+        }
+        let Some(queue) = delivery.upgrade() else {
+            return false;
+        };
+        live.push(queue);
+        true
+    });
+    if live.is_empty() {
+        return;
+    }
+    let message = message();
+    let failed_queues: Vec<*const DeliveryQueue> = if live.len() == 1 {
+        let queue = live.pop().expect("len == 1");
+        if queue.push(Outbound::broadcast(proof, message)).is_ok() {
+            Vec::new()
+        } else {
+            vec![Arc::as_ptr(&queue)]
+        }
+    } else {
+        let publication = Arc::new(Publication {
+            message,
+            frame: OnceLock::new(),
+        });
+        let mut failed = Vec::new();
+        for queue in live {
+            if queue
+                .push(Outbound::notification(
+                    proof,
+                    Payload::Shared(Arc::clone(&publication)),
+                ))
+                .is_err()
+            {
+                failed.push(Arc::as_ptr(&queue));
+            }
+        }
+        failed
+    };
+    if !failed_queues.is_empty() {
+        watchers.retain(|key, delivery| {
+            if except == Some(key) {
+                return true;
+            }
+            !failed_queues.contains(&delivery.as_ptr())
+        });
+    }
+}
+
 /// Delivers one identical notification to its recipients. Only a fan-out
 /// needs shared storage; the single-writer path can reuse its codec buffer.
 pub(super) fn publish<'a>(
@@ -147,6 +207,11 @@ impl Outbound {
                     ServerMessage::Error(client.refusal())
                 }
             });
+        }
+        if let Payload::Direct(ServerMessage::Response { response }) = &mut self.payload {
+            client.leave_out_unknown_providers(response);
+        } else if let Some(edge) = client.restate_edge(self.message()) {
+            self.payload = Payload::Direct(edge);
         }
         if !client.admits_message(self.message()) {
             self.request_id?;
@@ -746,6 +811,13 @@ impl DeliveryQueue {
         let _ = self.older.set(client);
     }
 
+    /// The protocol this connection speaks.
+    pub(crate) fn protocol(&self) -> u16 {
+        self.older
+            .get()
+            .map_or(PROTOCOL_VERSION, |client| client.protocol)
+    }
+
     /// Sends nothing more by itself, for a client that asks in words of any
     /// version and can't read this protocol's messages. The connection closes
     /// with the queue, as every other does.
@@ -1012,10 +1084,7 @@ impl DeliveryQueue {
             && !state.close_after_drain
             && let Some(proof) = state.last_word.take()
         {
-            let protocol = self
-                .older
-                .get()
-                .map_or(PROTOCOL_VERSION, |client| client.protocol);
+            let protocol = self.protocol();
             let by_name = state.knows_last_word.then_some(protocol);
             let last_word = super::parting::last_word(proof, by_name);
             state.ready.enqueue(last_word);

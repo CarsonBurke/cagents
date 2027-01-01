@@ -66,6 +66,8 @@ struct BaselineSummary {
     #[serde(skip)]
     project_agnostic: bool,
     #[serde(skip)]
+    repository: Option<std::path::PathBuf>,
+    #[serde(skip)]
     trigger_label: Option<String>,
     #[serde(skip)]
     trigger_count: usize,

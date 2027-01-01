@@ -1063,7 +1063,7 @@ impl RepositoryRuntime {
                 content: FileContent::Editable {
                     text: text.into(),
                     content_hash: blake3::hash(text.as_bytes()),
-                    markdown: false,
+                    markdown: language::markdown_by_name(Path::new(name)).unwrap_or(false),
                 },
             }),
         }));
@@ -3961,8 +3961,6 @@ impl RepositoryRuntime {
                 let _ = self.preview_find.sync(
                     document.preview_generation,
                     &document.markdown_items,
-                    &document.preview_text,
-                    document.markdown,
                     style,
                     &self.find_query,
                     self.find_options,
@@ -3999,7 +3997,7 @@ impl RepositoryRuntime {
             return Task::none();
         };
         document.sync_language();
-        if !document.markdown {
+        if !document.has_preview() {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
@@ -4067,7 +4065,7 @@ impl RepositoryRuntime {
             return Task::none();
         };
         document.sync_language();
-        if !document.markdown {
+        if !document.has_preview() {
             return Task::none();
         }
         document.sync_markdown(self.syntax_theme);
@@ -5416,10 +5414,10 @@ impl RepositoryRuntime {
     /// toolbar keeps showing the mode the reader is in meanwhile.
     pub(super) fn offers_markdown_mode(&self, preview: bool) -> bool {
         match &self.document {
-            DocumentState::Editable(_)
+            DocumentState::Editable(document)
             | DocumentState::Loading {
-                predecessor: Some(_),
-            } => true,
+                predecessor: Some(document),
+            } => !preview || document.has_preview(),
             DocumentState::Image { .. } => preview,
             _ => false,
         }

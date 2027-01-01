@@ -70,11 +70,9 @@ are listed there too, if there are any.
 - To list worktrees under their projects as well, turn on **Settings →
   Experimental → Worktrees in the sidebar**.
 - **Open folder** also accepts folders without Git. Click a project's row to
-  open it. Once something is listed under it, the row folds and unfolds instead:
-  a channel or an open pane for a repository, a channel for a folder without Git.
-  To open the project itself then, search for it in the command palette: a
-  repository's main checkout is under **Open worktree**, and a folder without Git
-  under **Open project**. The Files
+  open [its page](#open-a-projects-page), and the arrow at the row's end to
+  fold or unfold what is under it. A repository's main checkout is also in the
+  command palette, under **Open worktree**. The Files
   panel lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. After `git init` in the
   folder, the open project gains its Git features in place, keeping its name,
@@ -87,7 +85,7 @@ are listed there too, if there are any.
 A repository can carry configuration for the agents that work in it. Claude Code, Codex and Muse hold part of it back until you say you trust the folder. In chats, cagents trusts every project you added, and its worktrees, so you aren't asked. A folder that isn't one of your projects, a repository nested inside one, and your home folder aren't trusted this way. Claude Code runs such a folder's hooks in a chat too.
 
 > [!IMPORTANT]
-> A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks, helpers (commands it runs to get keys) and MCP servers run on your computer. Read what it brings first, or [turn the project off](#turn-a-project-off). Turning off the setting below isn't enough for Claude Code: it runs a project's hooks, variables, helpers and most MCP servers in a chat without a question, until the project is off. Antigravity and Oh My Pi can't leave out what a project brings, so read it before you use them there.
+> A repository you cloned but didn't write is trusted too once you add it. Its permission rules can let an agent run commands without asking you, and its hooks, helpers (commands it runs to get keys) and MCP servers run on your computer. Read what it brings first, or [turn the project off](#turn-a-project-off). Turning off the setting below isn't enough for Claude Code: it runs a project's hooks, variables, helpers and most MCP servers in a chat without a question, until the project is off. Antigravity, Oh My Pi and OpenCode can't leave out what a project brings, so read it before you use them there.
 
 To be asked instead, turn off **Trust your projects in chats** under **Settings → Projects → Trust**. When you send the first message of a chat in a project that brings something, the chat says what that is and offers **Trust project** and **Don't trust**. Your message is sent after either answer. A chat of a project you don't trust says what is off. The same setting lists your projects and any other folder you answered for, so you can [turn one off](#turn-a-project-off) or change an answer; a change applies the next time a chat there is started or resumed. While the setting is off, a project you haven't answered for says **Not answered** and offers **Trust** and **Turn off**.
 
@@ -98,7 +96,8 @@ The answers belong to the computer the chats run on. In a window that works with
 | Claude Code | The permission rules and extra folders in the project's `.claude/settings.json` and `.claude/settings.local.json`, and MCP servers in `.mcp.json` that run a command for their headers. Its hooks, variables, helpers and other MCP servers run in a chat either way, unless you turn the project off, and the question doesn't name them. Hooks and MCP servers that belong to one of the project's subagents stay off until you trust the folder in Claude Code itself |
 | Codex | The project's `.codex` folder: its settings, MCP servers, hooks and command rules |
 | Muse | The project's own settings, skills, rules and hooks |
-| Antigravity, Oh My Pi | Nothing. They hold nothing back in a chat |
+| Antigravity, Oh My Pi, OpenCode | Nothing. They hold nothing back in a chat |
+| Mistral Vibe | Nothing. It goes by its own record of the folders you trust, which cagents doesn't change. A chat in a folder that isn't in it starts without the project's `.vibe` and `.agents` folders and its `AGENTS.md`, and says so. To have them, run `vibe` in that folder and trust it there |
 
 - cagents trusts the project for that one chat and doesn't change the agent's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
 - If you already answered in the agent, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the agent, also one for a folder above the project.
@@ -133,7 +132,8 @@ What the project forbids still holds where the agent has a way to be told, and c
 | Claude Code | Leaves out the project's `.claude` folder, `.mcp.json` and `CLAUDE.md`, and what Claude Code keeps for you in this project: your “always allow” answers and MCP servers you added for it only. Deny and ask rules still apply, also those of the folders around the chat up to the one you turned off, and so do a stricter permission mode and a sandbox. cagents also passes on what the project keeps auto mode from doing, but whether Claude Code goes by that isn't confirmed. The project's hooks that block commands don't run |
 | Codex | Leaves out the project's `.codex` folder and `AGENTS.md`. A stricter sandbox mode or approval policy still applies, also when you resume the chat. If the project has command rules, Codex asks before most commands instead, unless you, or the agent that started the chat, chose its approval policy when starting it. Then the chat says that the rules don't hold. The project's skills may still be offered |
 | Muse | Leaves out hooks, MCP servers, settings and rules, unless you trusted the project in Muse. Withdraw that in Muse to stop them. Muse can't be told what the settings and rules forbid, so the chat says that this may not hold |
-| Antigravity, Oh My Pi | Leaves out nothing. They have no way to, and the chat says so |
+| Antigravity, Oh My Pi, OpenCode | Leaves out nothing. They have no way to, and the chat says so |
+| Mistral Vibe | Leaves out nothing of a folder you trusted in Mistral Vibe, and the chat says so. To stop that, take the folder out of Mistral Vibe's `trusted_folders.toml` |
 
 - If a Claude Code settings file of the project can't be read, the chat starts without it and names it. The deny and ask rules, permission mode and sandbox in that file don't hold then.
 - A Claude Code chat doesn't start while the project forbids something with a password or key in it, or more than cagents can pass on. It names the file, and your message stays in the message box. Correct the file or turn the project on.
@@ -169,8 +169,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
-  use their agent's mark. Antigravity (`agy`) and Muse run as chats
-  too.
+  use their agent's mark. Antigravity (`agy`), Muse, OpenCode and Mistral Vibe
+  (`vibe`) run as chats too.
 
 ### Group chats in channels
 
@@ -216,9 +216,45 @@ What the project forbids still holds where the agent has a way to be told, and c
   tab then carries a project mark, and its tooltip and the chat's footer say
   where it works, such as "Works in api · main". Move it back the same way.
 
+### Open a project's page
+
+Click a project in the sidebar, press **Enter** on it, or choose it in the
+command palette. The arrow at the end of its row folds and unfolds what is
+under it. In the compact sidebar, right-click the project and choose
+**Collapse** or **Expand**. Clicking a project that couldn't be read and has
+nothing under it reads it again instead.
+
+- **Rename** changes what every window calls the project. Its folder keeps its
+  name. If you remove the project from cagents and open it again later, it has
+  the name you gave it. Clear the name to go back to the folder's.
+- **Agent instructions** shows the `AGENTS.md` and `CLAUDE.md` of the project's
+  main folder as they are there now, including changes you haven't committed.
+  **Edit** opens a file in an editor pane. If one only links to the other,
+  imports it or is a copy of it, the page says so and shows the text once. For a
+  link that leads out of the project, the page shows where it leads, and
+  **Open** opens that file.
+- **Add** makes a file the project doesn't have yet. If the project has the
+  other one, the new file leads there, so there is one text to keep: a new
+  `CLAUDE.md` imports `AGENTS.md`, and a new `AGENTS.md` links to `CLAUDE.md`.
+  If it has neither, or the other one already imports it, the new file is empty
+  and opens for you to write.
+- **New chats here** has the account that the project's new chats start on, if
+  you have several with a provider, and whether they
+  [trust the project](#trust-a-project-in-chats).
+- **Location** has the project's main folder and where its commits are shared.
+- **Remove** takes the project out of cagents. Its folder and files
+  stay.
+
+In a window that works with another device, the page shows and edits that
+device's files. To add a file there, or to open one that is outside the project,
+use cagents on that device or ask an agent.
+
 ### Read and order the project list
 
-- Drag a project header to reorder projects; every window on the computer, and a remote window viewing it, shows the same order, and it survives restarts.
+- To reorder projects, point at a project's row and drag its grip, or press
+  **Alt+Up** or **Alt+Down** while the grip has focus. Every window on the
+  computer, and a remote window viewing it, shows the same order, and it
+  survives restarts. A search has no grips: it lists the best match first.
   Project headers stay visible while scrolling. **Order worktrees by** under
   **Settings → Projects** changes the order of the worktrees listed there.
 - Worktree labels prefer the matching pull request title and fall back to a
@@ -406,8 +442,10 @@ determine which models and permissions are available.
   reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
-  Keyboard settings let you record a chord, remove it, or reset a command;
-  conflicts name the command that already uses the chord.
+  In **Settings → Keyboard**, press a shortcut's keys to change them. Point at
+  its row to add another or remove one; a changed row has **Undo changes**. If
+  another command already uses the keys, its name is shown and you can take
+  them from it.
 
 ### Change how wide panes are
 
@@ -492,13 +530,16 @@ floats over the side. The sidebar's edge works the same way.
   shows a different worktree, or when you moved another section above that one;
   press either for the folder's details.
 - The icons beneath act on the pane's folder: a new terminal there, your editor,
-  and the file manager. In a chat, **View changes** opens what changed in an editor
-  beside it. In a terminal or an editor, the magnifier searches the files' text,
-  and an arrow appears while there are commits to pull or push. The **⋯** menu at
-  the end of the line has your other editors, **Copy branch**, and the folder's
-  details: the project, its path and the branch with its upstream. While a tab of
+  and its files. **Show files** lists the folder in an editor beside a chat, and in
+  the inspector itself for a terminal or an editor. It works the same in a window
+  of another computer, and for a folder that isn't in Projects. In a chat, **View
+  changes** opens what changed in an editor beside it. In a terminal or an editor,
+  the magnifier searches the files' text, and an arrow appears while there are
+  commits to pull or push. The **⋯** menu at the end of the line has your other
+  editors, **Show in file manager** on this computer, **Copy branch**, and the
+  folder's details: the project, its path and the branch with its upstream. While a tab of
   changes is shown it also has **Fetch**, and on **Changes** it has **Stash
-  changes**, **Amend last commit** and how the changes are listed.
+  changes** and how the changes are listed.
 - One row of tabs switches between the worktree's **Changes**, **Branch**,
   **History** and **Files**. When the header names a computer or a folder, the
   tabs' section has a header of its own beneath, whose **⋯** menu has what acts on
@@ -526,7 +567,7 @@ floats over the side. The sidebar's edge works the same way.
 ### Stage, commit and push
 
 To commit, open **Changes**, write a **Commit subject** and choose the commit button
-that appears under it. With nothing staged it commits every
+under it. With nothing staged it commits every
 change. To commit only some, point at each of those files first and click the
 **+** that appears to stage it.
 
@@ -542,7 +583,8 @@ To put every change aside for later, new files too, choose **Stash changes** in
 the inspector's **⋯** menu. While **Untracked** is folded, open it first: stashing and
 committing every change wait until your new files are listed. Ignored files stay.
 **Stashes**, below the changes, lists what was put aside, by you or by an agent, in
-any worktree of the repository. **Restore** brings one back into the worktree you are
+any worktree of the repository. Click one to list its files, and a file to see its
+diff. **Restore** brings one back into the worktree you are
 in and takes it off the list. If you have changes to the same files, commit or stash
 those first. If it conflicts with what was committed since, it stays on the list until
 you delete it.
@@ -628,8 +670,7 @@ The inspector's tabs and its search:
   **History** (commits, their changed files, and diffs against the first parent, or
   the empty tree for an initial commit). Right-click a commit in History to copy
   its ID or its whole message, or to open the **New worktree** dialog with that
-  commit as the base. The commit form has a subject, and an optional description
-  once you begin one.
+  commit as the base. The commit form has a subject and an optional description.
   Drafts stay with their worktree when you navigate elsewhere. You can edit the next
   draft while a commit runs; success clears only the submitted draft. **Amend**
   fills an empty message with the last commit's. If the last commit changes after
@@ -674,7 +715,8 @@ watch the files, as on a network drive, they can be a minute behind.
 
 **Open or create pull request** on a worktree publishes its branch first when
 GitHub doesn't have it, or pushes its new commits. The dialog says how many, and
-the button says so. It never pushes the branch your work lands on. If you
+the button says so. As you type a head or base branch, it suggests existing ones.
+It never pushes the branch your work lands on. If you
 committed there, choose **New worktree from this branch** in the same menu
 first: the new branch has your commits. If the branch was published but the pull
 request wasn't created, cagents says so.
@@ -1191,10 +1233,6 @@ in one worktree, the menu names each. It also opens the worktree in cagents, in
 an editor you have installed or in the file manager, copies the branch's name or
 the worktree's path, and [deletes the worktree](#removing-a-worktree).
 
-A **dot** beside a title marks work you haven't opened since it last changed.
-To clear it without opening the work, select it and press **Mark as read**. Rows
-that couldn't be marked stay selected, to try again.
-
 `↑` and `↓` move through the list, `Page Up` and `Page Down` by a screenful, and
 `Enter` opens a row: its pull request, or for a branch without one, what the
 branch changes, or its agent's chat while there is nothing to read yet. The
@@ -1229,8 +1267,20 @@ that the agent isn't told twice.
 In the list, `Space` selects the row, holding `Shift` selects as you move, and
 `Ctrl+A` (`Cmd+A` on macOS) selects every row listed. With the mouse, press the
 mark at a row's left edge, or hold `Ctrl` (`Cmd` on macOS) or `Shift` and click.
-What can be done with the selected rows is in a bar under the list. Once it is
-done, those rows are no longer selected. One it couldn't be done to stays
+With rows selected, the box for a new chat is under the list, with the agent,
+model, permissions and attachments you choose there. Type or press `Enter` to
+write in it, and `Escape` to go back to the list and then to clear the
+selection. The agent gets what you wrote, with each candidate's pull request or
+branch, its worktree and the comments left on it. **Steward** and **Steward and
+merge** are in the box's `+` menu and under `/`; each writes what it asks for in
+the message, and nothing starts until you send it. One chat about the whole
+selection opens beside the list. To start one for each candidate instead, turn on
+the switch for separate chats, which says how many that is; each goes in a channel
+of its own. The count of candidates in the box lists them, where you can take one
+out.
+
+Beside it are the actions that need no agent, such as deleting worktrees. Once
+one is done, those rows are no longer selected. One it couldn't be done to stays
 selected, so you can try again. Rows you select stay selected when a filter
 hides them, but are left alone until they are listed again. Rows keep
 their places while the pointer is over the list, while rows are selected and while
@@ -1253,7 +1303,7 @@ that another open candidate was filed from stays. To delete it anyway, choose
 An agent with Full approvals can review and settle filed work as you can: send
 feedback to the agent that wrote it or to a new chat, change its description,
 link its pull request, or discard it. The page shows its feedback as that
-agent's comment, and the work still counts as new to you.
+agent's comment.
 
 What could not be read, such as while GitHub limits how often it may be asked, is
 said in one line above the list. Click it for each problem, its reason and the
@@ -1591,12 +1641,14 @@ detached HEAD, are kept in a snapshot. If they can't be read, the worktree stays
 On Linux, turn on **Settings → Projects → Work → Delete finished worktrees** and
 the background service deletes worktrees whose work is done, with or without a window open.
 It is off until you turn it on, and applies to every project on that computer.
+Use **Wait before deleting** (default **1 day**, between 3 hours and 30 days) to choose how long a finished worktree must stay untouched first.
+From a window connected to another computer, the same controls show and change that computer's setting (even from macOS, when the other computer runs Linux). From a window on this computer, **Other computers → Check other computers** lets you view and override each running Linux computer individually, or (on Linux) apply this computer's setting to every reachable Linux computer at once.
 A worktree goes only if all of this holds:
 
 - its branch counts as **Landed** on the Work board, everything in it is in the
   default branch, and you haven't pinned its card. With remotes for both a
   project and a fork of it, the project's default branch is meant
-- for a day, nothing was committed or staged, its pull request didn't change,
+- for the configured wait period (1 day by default), nothing was committed or staged, its pull request didn't change,
   and no file or folder anywhere in it did, not even in an ignored folder such
   as `node_modules`. A tool that updates Git's index there, as `git status` can,
   puts the deletion off too
@@ -1627,7 +1679,7 @@ the folders you list go by their name alone. Your list replaces the whole
 default one, so name `node_modules` and the others you want in it too.
 
 The background service looks every 10 minutes and deletes one worktree at a time, with a
-rest after each. One that changed lately isn't read again until its day is up.
+rest after each. One that changed lately isn't read again until its wait period is up.
 Turning the setting off stops it before the next one. Before a worktree goes,
 the background service writes the time, its path, its branch and its last commit in
 `${XDG_STATE_HOME:-$HOME/.local/state}/cagents/deleted-worktrees.log`. If it
@@ -1708,16 +1760,18 @@ and **Show it here** moves it as it is.
 
 ## Scheduled automations
 
-cagents calls an automation a bot. Choose **Bots** in the sidebar to list them
-all there, with **Run history** and **Commands** below them. A bot is a place of
-its own, as a channel is. Choose it to go there: it opens with its latest chat, or
-its page if it has none, and the chat's
-inspector leads to the page too. What you open there stays with the bot, and the
-channel you came from is as you left it. Choose the bot again to go to its latest
-chat.
+cagents calls an automation a bot. A bot that works in one project is listed in
+that project in the sidebar, above its channels, and a folded project shows when
+one of its bots needs you. The **Bots** section lists the others. Choose **Bots**
+to list them all there, with **Run history** and **Commands** below them. A bot is
+a place of its own, as a channel is. Choose it to go there: it opens with its
+latest chat, or its page if it has none, and the chat's inspector leads to the
+page too. What you open there stays with the bot, and the channel you came from is
+as you left it. Choose the bot again to go to its latest chat.
 
-To make one, choose **+** above the list, say what the agent should do, when, and
-in which project or worktree, then choose **Save and turn on**, or **Save** to leave it off. With
+To make one, right-click its project and choose **New bot**, or choose **+** above
+the **Bots** list. Say what the agent should do, when, and in which project or
+worktree, then choose **Save and turn on**, or **Save** to leave it off. With
 **None** as its **Project**, its runs share a folder of their own, and it goes on
 with no project open. It can
 start every hour, day, weekday or week, or on a cron expression. A time can be
@@ -1792,7 +1846,8 @@ added turned off; read what each would run before you turn it on, above all if s
 else wrote the file. [Share automations as a
 file](#share-automations-as-a-file) says how projects and saved commands are matched.
 
-Right-click a bot in the sidebar for the same actions, and to pin it. **Turn on**
+Right-click a bot in the sidebar for the same actions. One in the **Bots** section
+can be pinned there too. **Turn on**
 and **Run now** there, and **Off** or **Paused** at the end of its row, start it at once if
 it does what it did when you last saved it or turned it on. If an agent, the command
 line or another device changed that since, its page opens for you to read and turn it
@@ -2127,12 +2182,11 @@ it says otherwise, the automation works in the folder the agent asked from.
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
 chat isn't open, the request has its own row under its project. You get one
-notification, unless you turned those off. **Review request** opens **Approve
-scheduled work?** with the prompt, schedule, directory, channel, account, model,
-permissions and any command it runs first. It also says when runs won't show in
-the window by themselves. Hidden characters are written out, such as `\u{200b}`.
-**Approve and turn on** creates the automation; **Decline** creates nothing. The agent
-is told which you chose.
+notification, unless you turned those off. **Review request** shows the bot much as its
+page will: what starts it, its project, where its runs open, agent, account, model
+and permissions, any command it runs first, and its instructions. Hidden characters
+are written out, such as `\u{200b}`. **Turn on** adds the bot,
+which then runs whenever one of its triggers starts it; **Decline** adds nothing. The agent is told which you chose.
 
 You can also answer from a terminal:
 
@@ -2274,12 +2328,18 @@ request's page, in a worktree's menu in the sidebar, or with
 `cagents work steward add`, in one of two ways:
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
-starts nothing by itself: an automation of yours does, once you choose **The
-steward queue has items** as its **Trigger** and turn it on.
+starts nothing by itself: an automation does. Turn on the built-in
+[PR merger](#built-in-automations), which the menu of an item that nothing takes also
+leads to. Or write one of your own: choose **The steward queue has items** as its
+**Trigger** and turn it on.
+
+If several are on, one for the item's own project takes it before one for every
+project, and otherwise the one you have had the longest. Hovering over an item that
+waits names the one that will take it.
 
 Each run takes one item, in the order you queued them, and works in that item's
-worktree. What stewarding means is up to your prompt, which is sent as you wrote
-it, with these filled in:
+worktree. What stewarding means is up to the automation's prompt, which is sent as it
+is written, with these filled in:
 
 | In your prompt | In the run |
 | --- | --- |
@@ -2344,10 +2404,18 @@ Codex, which has to be installed and signed in.
   denies what's plainly harmful and leaves to you resetting a project's main checkout
   and what runs a linked device's files, such as a script, which it can't read. It runs on Codex with full access; edit it to choose another permission mode.
   It's told not to run what it judges, but nothing blocks it from doing so.
-- **Merged worktree check** tells you whether a merged worktree is safe to delete, or
-  still has uncommitted changes, commits the pull request doesn't have, or ignored
-  files worth keeping, such as `.env`. It runs read-only on Codex, in any project in
-  your sidebar, also with no window open.
+- **PR merger** works through the
+  [steward queue](#automations-that-work-through-the-steward-queue), in every project.
+  Mark a pull request **Steward** and it brings the branch up to date, resolves
+  conflicts, fixes failing checks, answers review comments and has the change reviewed,
+  then leaves merging to you. Mark it **Steward and merge** and it also merges it. It's
+  told to touch nothing you didn't mark, to land changes the way the repository's own
+  instructions say, such as those in `AGENTS.md` or `CLAUDE.md`, to never force its way
+  past a check, a review or a reviewer's objection, and to stop and say why when it
+  needs you. Such a run may say **Finished**, so hover over it or open its chat to see
+  how it ended. It runs with full access, since it pushes, merges and runs the
+  project's scripts, on the model and reasoning effort Codex is set to use; edit it to
+  choose others.
 
 A built-in you haven't edited is improved by later versions of cagents, also with
 another account, reuse time or place to show its runs. So is one with other triggers,
@@ -2356,9 +2424,13 @@ left it. Its page notes when a newer default exists, and **Restore default** in 
 **⋯** menu opens the editor with the default filled in, to review and save. That keeps
 the account, the reuse time and where its runs are shown, and removes the triggers you
 added. A removed built-in isn't added back on its own: the Automations list offers
-**Add Permission reviewer** or **Add Merged worktree check**. The Permission
+**Add Permission reviewer** or **Add PR merger**. The Permission
 reviewer answers in one chat until that has been idle for 30 minutes, then starts a
 new one; change that under **Keep the same chat for**.
+
+Earlier versions also came with a **Merged worktree check**. An update removes it if it
+is off, never ran and you didn't change it. Otherwise it goes on as it was. **Tell me when
+a merged worktree still has my files** in Settings does its work without an agent.
 
 ## Saved commands
 
@@ -2452,14 +2524,18 @@ every key are documented in [Configuration](configuration.md).
 
 ### Account usage in the window
 
-**Accounts**, in the bar at the bottom of the window, lists every account, those
-running low first; pressing one shows each of its limits and, unless new chats
-already use it, a button such as **Use for new Claude chats**. The bar itself
-names an account you are using only while it is
-running low, out of usage or signed out, with what is left of the limit that
-will stop it first and when that resets. To keep the figures of the agent in front
-in the bar, tick the limits
-you want in the account's details.
+**Accounts**, in the bar at the bottom of the window, lists every account under
+its agent, by name, with what is left of its weekly limit and when that resets.
+**New chats start on**, beneath an agent's accounts, chooses the account its new
+chats use, or **Auto**, which picks one for each chat by what every account has
+left. An account you chose for a project comes before it there, and the menu says
+so. Pressing an account shows each of its limits.
+
+With no chat of an agent in front, the bar shows the account its next chat would
+start on. It names an account you are using only while it is running low, out of
+usage or signed out, with what is left of the limit that will stop it first and
+when that resets. To keep the figures of the agent in front in the bar, tick the
+limits you want in the account's details.
 
 Account usage keeps itself current while you look at it, about every ten minutes.
 Figures that are no longer current are drawn faint and say when they are from. A
@@ -2762,12 +2838,11 @@ path, or account. Use the arrow keys, or **Page Up** and **Page Down** for a pag
 at a time, and Enter, or click a chat to open it. **Home** and **End** work as in
 the [command palette](#command-palette).
 
-The list has the chats you closed and those your Claude, Codex, OMP, Antigravity
-and Muse accounts have on this computer, also from outside cagents. A chat goes on
-with its own account and folder; one that is already open takes you to its pane. A
-chat whose
-agent has ended in a terminal pane continues in chat in that pane's place, as
-**Switch to chat** on the pane does. Claude's own
+The list has the chats you closed and those your Claude, Codex, OMP, Antigravity,
+Muse, OpenCode and Mistral Vibe accounts have on this computer, also from outside
+cagents. A chat goes on with its own account and folder; one that is already open
+takes you to its pane. A chat whose agent has ended in a terminal pane continues
+in chat in that pane's place, as **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
 
 A closed chat with a message you didn't send says **Unsent message**, or **May
@@ -3263,9 +3338,9 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 ## Switching between terminal and chat
 
-Supported OMP, Claude, Codex, Antigravity and Muse terminals offer
-**Switch to chat**,
-and the New tab menu starts a chat without a terminal.
+Supported OMP, Claude, Codex, Antigravity, Muse, OpenCode and Mistral Vibe
+terminals offer **Switch to chat**, and the New tab menu starts a chat without a
+terminal.
 The focused tab has a switch button next to its close control; the same action
 is in its context menu. On a chat it is **Open in terminal**, which goes on with
 the chat in the agent's own terminal program. A chat that has not started starts
@@ -3273,8 +3348,8 @@ there, with the account and permissions you chose.
 
 The switch goes on with the same chat; it never copies it or picks another. If
 cagents can't tell which chat a terminal is in, the terminal stays as it is. For
-OMP, Claude and, except on macOS, Muse, resume the chat by name or ID in that
-terminal and try again.
+OMP, Claude and, except on macOS, Muse, OpenCode and Mistral Vibe, resume the
+chat by name or ID in that terminal and try again.
 
 - **OMP and Claude**: switching stops what the agent is doing, closes that side and
   goes on with the chat on the other. It asks first when cagents sees that work would stop: a
@@ -3288,6 +3363,11 @@ terminal and try again.
 - **Muse** switches the same way, except that on macOS its terminal can't. Before
   opening one in a terminal, choose a permission mode in chat that Muse's terminal
   also has.
+- **OpenCode** switches the same way. A terminal offers **Switch to chat** only
+  when it was started with `opencode --session ID`, and on macOS it can't
+  switch. Before opening a chat in a terminal, choose **Build** or **Plan**.
+- **Mistral Vibe** switches the same way. A terminal offers **Switch to chat** only
+  when it was started with `vibe --resume ID`, and on macOS it can't switch.
 - **Codex** can switch while it answers, and keeps drafts and attachments, in a
   terminal you opened from a chat or that an agent runs in. If you typed `codex` in a
   shell, switching ends that Codex and its chat goes on in the chat view. It asks
@@ -3336,6 +3416,25 @@ A chat offers what its agent supports:
   stop, and images where it accepts them. Messages sent while it works wait for
   the next turn. Contributor mode is always off and contributor models are not
   offered.
+- **OpenCode**: its models, reasoning effort where the model has it, approvals,
+  `/compact`, `/init`, `/review`, stop, and images where it accepts them.
+  **Build** edits files and runs commands, and asks only where your OpenCode
+  permissions say to ask. By default they allow almost everything. **Plan**
+  explores and plans without its editing tools, but can still run commands.
+  Primary agents you defined in OpenCode are listed as modes too. cagents adds no
+  mode that skips approvals. Since either mode can act without asking, another
+  provider's agent can start an OpenCode agent only if nothing asks in its own
+  mode.
+  Messages sent while it works wait for the next turn. Sign in with
+  `opencode auth login`.
+- **Mistral Vibe**: its models, thinking levels, approvals, `/compact`, `/log`,
+  `/retry`, stop, and images where it accepts them. Chats need the `vibe-acp`
+  program that is installed with `vibe`. A chat asks as the mode beside its
+  message box says, even if `bypass_tool_permissions` is on in your Mistral Vibe
+  settings; choose **Auto-approve** to be asked nothing. Mistral Vibe offers
+  **Smart approve** only to some accounts. Messages sent while it works wait for
+  the next turn. Sign in with `vibe --setup`. All its chats use that sign-in:
+  cagents can't add more Mistral Vibe accounts, and shows no usage limits for it.
 
 Usage and cost are what the agent reports.
 
@@ -3376,9 +3475,12 @@ turn that started it and you haven't stopped it. Choosing another mode or
 stopping the turn ends this at once, and so does a restart of the daemon;
 requests are then shown again. Network or further access that the turn or a
 subagent was already given stays until that one's turn ends; the menu says so,
-also after a restart of the daemon and on the phone. Where the turn still differs from the
-mode you chose, the control beside the message box says **Next turn**, and the
-permissions menu says what differs and offers **Stop this turn**.
+also after a restart of the daemon and on the phone. The permissions menu
+says which work keeps that access and whether files in the chat's folder can
+already change. The control beside the message box says **Next turn** while
+work still has different permissions. The menu offers **Stop this turn**
+when stopping it would bring the selected mode into effect. If a subagent
+still has extra access, wait for it to finish or stop it separately.
 A goal stopped by a usage limit goes on when its chat carries on by itself on
 the same account.
 A goal belongs to the account it was set on: after moving the chat to another
@@ -3617,9 +3719,11 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 - Ctrl-click an HTTP or HTTPS address, an OSC 8 link, or a compiler
   `path:line:column` location to open it using the configured link behavior.
 - Ctrl-click a local `file://` address in a terminal, or follow one in chat,
-  to open an editor beside the current pane. HTML opens as source; **Preview HTML**
-  opens the saved file in the integrated browser, or the system browser
-  where that is unavailable.
+  to open an editor beside the current pane. HTML opens as source; **Open in
+  browser** opens the saved file in the integrated browser, or the system
+  browser where that is unavailable. A page on another computer is copied to
+  this one and opens in the system browser, without files beside it that it
+  loads, such as images and style sheets.
 
 ### Close a terminal
 
@@ -3675,9 +3779,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   failure stays until you deal with it.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
-- **Show projects needing attention** also lists agents at work, folded under
-  **Working** at the end of the list until you open it. One that finished isn't
-  listed there, whatever it left running.
+- **Show projects needing attention** also lists agents at work, by project,
+  folded under **Working** at the end of the list until you open it. One that
+  finished isn't listed there, whatever it left running.
 - Looking at a pane reads only that pane, not every chat in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**

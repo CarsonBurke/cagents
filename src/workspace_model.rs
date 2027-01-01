@@ -586,7 +586,7 @@ pub struct WorkspaceModel {
     #[serde(default)]
     pub closed_projects: Vec<PathBuf>,
     /// Durable execution sessions, adopted into their explicitly owned channel.
-    #[serde(default)]
+    #[serde(default, serialize_with = "crate::agent::for_older::known_entries")]
     pub agents: Vec<crate::agent_execution::Agent>,
     /// The order every window lists its projects in, by repository key, once
     /// someone arranged them; empty until then. A project it does not hold is

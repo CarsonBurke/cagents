@@ -102,7 +102,8 @@ impl Cagents {
         &self,
         archived: bool,
     ) -> Vec<crate::automation_ui::AccountChoice> {
-        self.account_ui
+        let mut choices: Vec<_> = self
+            .account_ui
             .accounts
             .iter()
             .filter(|state| !state.account.is_brokered())
@@ -120,7 +121,21 @@ impl Cagents {
                 new_chats: !self.account_ui.registry.automatic(state.account.provider)
                     && self.account_ui.registry.is_default(&state.account),
             })
-            .collect()
+            .collect();
+        // Each provider's stay together, in the order the providers came.
+        let mut providers: Vec<Provider> = Vec::new();
+        for choice in &choices {
+            if !providers.contains(&choice.provider) {
+                providers.push(choice.provider);
+            }
+        }
+        choices.sort_by_cached_key(|choice| {
+            let provider = providers
+                .iter()
+                .position(|provider| *provider == choice.provider);
+            (provider, name_order(&choice.label))
+        });
+        choices
     }
 
     pub(in crate::app) fn automation_archived_account_choices(
@@ -572,29 +587,10 @@ impl Cagents {
         })
     }
 
-    /// Computes the forecasts again on the blocking pool, while the pane, a
-    /// popover or a composer's account choice shows them: the figures may
-    /// have moved, the history file may have grown, and a reading ages into
-    /// staleness by itself.
-    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
-        let shown = self.utility_card(&CardKind::Accounts).is_some()
-            || self.accounts_popup_is_open()
-            || self.chat_account_choice_is_open();
-        if !shown {
-            return Task::none();
-        }
-        let remote = crate::device::is_remote();
-        let cache = self.account_ui.cache.clone();
-        if !remote && cache.is_none() {
-            return Task::none();
-        }
-        if self.account_ui.forecasting {
-            self.account_ui.forecast_again = true;
-            return Task::none();
-        }
-        self.account_ui.forecasting = true;
+    /// What the forecasts and the ranking of accounts go by.
+    pub(super) fn forecast_inputs(&self) -> Vec<forecast::Input> {
         let state = &self.account_ui;
-        let inputs: Vec<forecast::Input> = state
+        state
             .accounts
             .iter()
             .filter(|account| !account.account.is_brokered())
@@ -617,9 +613,37 @@ impl Cagents {
                             .is_some_and(|snapshot| snapshot.status != UsageStatus::NeedsLogin),
                 }
             })
-            .collect();
-        let previous = state.forecasts.clone();
-        let range = state.table.range;
+            .collect()
+    }
+
+    /// Computes the forecasts again on the blocking pool, while the pane, a
+    /// popover or a composer's account choice shows them: the figures may
+    /// have moved, the history file may have grown, and a reading ages into
+    /// staleness by itself.
+    ///
+    /// Which account comes first follows the readings whatever is shown,
+    /// since the status bar always is.
+    pub(in crate::app) fn refresh_forecasts(&mut self) -> Task<Message> {
+        let inputs = self.forecast_inputs();
+        self.account_ui.leads = forecast::leads(&inputs, now_ms());
+        let shown = self.utility_card(&CardKind::Accounts).is_some()
+            || self.accounts_popup_is_open()
+            || self.chat_account_choice_is_open();
+        if !shown {
+            return Task::none();
+        }
+        let remote = crate::device::is_remote();
+        let cache = self.account_ui.cache.clone();
+        if !remote && cache.is_none() {
+            return Task::none();
+        }
+        if self.account_ui.forecasting {
+            self.account_ui.forecast_again = true;
+            return Task::none();
+        }
+        self.account_ui.forecasting = true;
+        let previous = self.account_ui.forecasts.clone();
+        let range = self.account_ui.table.range;
         cosmic::task::future(async move {
             let forecasts = tokio::task::spawn_blocking(move || {
                 if remote {
@@ -686,10 +710,20 @@ impl Cagents {
         }
     }
 
-    /// Whether an account's menu asks whether to forget its home.
-    pub(in crate::app) fn account_forget_asked(&self) -> bool {
+    /// The question the open account menu asks, with what dismisses it.
+    pub(in crate::app) fn account_menu_asks(&self) -> Option<(dialog_ui::Question, Action)> {
         let table = &self.account_ui.table;
-        table.confirm_remove.is_some() && table.menu == table.confirm_remove
+        let asks = |about: &Option<AccountId>| about.is_some() && table.menu == *about;
+        if asks(&table.confirm_remove) {
+            Some((dialog_ui::Question::ForgetHome, Action::RemoveCancel))
+        } else if asks(&table.confirm_shared) {
+            Some((
+                dialog_ui::Question::DeleteOwnSettings,
+                Action::OwnSettingsCancel,
+            ))
+        } else {
+            None
+        }
     }
 
     /// The account asked whether to spend one of its usage resets.
@@ -804,8 +838,8 @@ impl Cagents {
             if let Some(id) = self.usage_reset_asked(true) {
                 return self.update_account_ui(Action::ResetCancel(id));
             }
-        } else if self.account_forget_asked() {
-            return self.update_account_ui(Action::RemoveCancel);
+        } else if let Some((_, dismiss)) = self.account_menu_asks() {
+            return self.update_account_ui(dismiss);
         }
         self.update_account_ui(Action::Dismiss(opener))
     }
@@ -1016,7 +1050,7 @@ impl Cagents {
             Provider::Claude | Provider::Codex | Provider::Antigravity => {
                 self.chat_account(provider, recipe)
             }
-            Provider::Muse => {
+            Provider::Muse | Provider::OpenCode | Provider::Vibe => {
                 let id = Account::system(provider).id();
                 self.account_ui.account(&id).is_some().then_some(id)
             }
@@ -1094,6 +1128,21 @@ impl Cagents {
                 generation,
             })
         }))
+    }
+
+    /// Checks an account whose settings just changed. A check under way may
+    /// have read the old ones, and one made a moment ago did, so where either
+    /// holds this one back it follows as soon as it may.
+    fn check_changed_account(&mut self, id: &AccountId, now: Millis) -> Task<Message> {
+        if let Some(check) = self.probe_account(id, Trigger::Manual, now) {
+            return check;
+        }
+        if let Some(state) = self.account_ui.account_mut(id)
+            && !state.schedule().manual_ready(now)
+        {
+            state.queued = Some(Trigger::Manual);
+        }
+        Task::none()
     }
 
     pub(super) fn probe_account(
@@ -1682,7 +1731,7 @@ impl Cagents {
                     return Task::none();
                 }
                 self.account_ui.discovery_running = false;
-                let snapshot = match result {
+                let mut snapshot = match result {
                     Ok(snapshot) => *snapshot,
                     Err(error) => {
                         self.account_ui.discovery_failed = true;
@@ -1699,6 +1748,11 @@ impl Cagents {
                             .unwrap_or_else(Task::none);
                     }
                 };
+                let unsupported = crate::new_agents::unsupported(&snapshot.installed);
+                snapshot
+                    .installed
+                    .extend(unsupported.iter().map(|provider| (*provider, false)));
+                self.account_ui.unsupported = unsupported;
                 self.account_ui.homes = snapshot.homes;
                 self.account_ui.remote_system_homes = snapshot.system_homes;
                 let new_agents = snapshot.new_agents;
@@ -1964,7 +2018,7 @@ impl Cagents {
             }
             Action::ManualReady => {
                 self.account_ui.now_ms = now_ms();
-                Task::none()
+                self.drain_queued_probes(QueuedProbes::Forced(None))
             }
             Action::SaveLive => {
                 self.account_ui.saving_live = false;
@@ -2062,7 +2116,10 @@ impl Cagents {
                 self.account_ui.popover_bar_choices = false;
                 let open = self.open_chrome_popup(chrome_ui::Popup::Accounts(scope));
                 let probe = self.probe_accounts(Trigger::Focus);
-                Task::batch([open, probe, self.refresh_forecasts()])
+                // It says where new chats start, which `cagents account` may
+                // have changed since the last tick.
+                let registry = self.follow_registry();
+                Task::batch([open, registry, probe, self.refresh_forecasts()])
             }
             Action::PreviewRow { id, key, included } => {
                 let Some(account) = self.account_ui.account(&id) else {
@@ -2235,30 +2292,112 @@ impl Cagents {
             }
             Action::Add { provider, device } => self.add_account(provider, device),
             Action::UseCodeForBlockedLogin(key) => self.use_code_for_blocked_login(key),
-            Action::LinkStart(provider) => {
+            Action::UseCodeInstead(key) => self.use_code_instead(key),
+            Action::LinkStart => {
                 self.account_ui.table.add_menu = false;
-                // The form is busy with the home it was given last.
+                // The form is busy with the folder it was given last.
                 if self.account_ui.table.linking {
                     return crate::ui_controls::return_focus(table::add_id())
                         .map(cosmic::Action::App);
                 }
-                self.account_ui.table.link = Some((provider, String::new()));
-                widget::text_input::focus(table::link_id())
+                self.account_ui.table.link = Some(table::Link::default());
+                Task::batch([
+                    widget::text_input::focus(table::link_id()),
+                    self.look_for_unused_folders(),
+                ])
+            }
+            Action::LinkFolders(found) => {
+                let found: Vec<_> = found
+                    .into_iter()
+                    .filter(|(provider, _)| self.account_ui.uses(*provider))
+                    .collect();
+                if let Some(link) = &mut self.account_ui.table.link {
+                    link.found = found;
+                }
+                Task::none()
+            }
+            Action::LinkFound(provider, path) => {
+                // The path is typed text elsewhere, and saved as such.
+                let Some(path) = path.to_str().map(str::to_owned) else {
+                    return Task::none();
+                };
+                if !self.account_ui.table.linking
+                    && let Some(link) = &mut self.account_ui.table.link
+                {
+                    link.path = path;
+                    link.provider = Some(provider);
+                    return self.link_account_home();
+                }
+                Task::none()
+            }
+            Action::LinkBrowse => {
+                if self.account_ui.table.linking || self.account_ui.table.link.is_none() {
+                    return Task::none();
+                }
+                cosmic::task::future(async {
+                    let chosen =
+                        crate::app::project_ui::pick_folder("Choose an account's folder", None)
+                            .await;
+                    Message::AccountUi(Action::LinkBrowsed(chosen))
+                })
+            }
+            Action::LinkBrowsed(result) => {
+                match result {
+                    Ok(Some(path)) => {
+                        return match path.to_str() {
+                            Some(path) => {
+                                self.update_account_ui(Action::LinkInput(path.to_owned()))
+                            }
+                            None => Task::none(),
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.status = Some(
+                            TransientNotice::failure(
+                                Raised::Asked,
+                                "Couldn't open the folder picker. Type the path instead.",
+                                error,
+                            )
+                            .with_key(NoticeKey::AccountLink),
+                        );
+                    }
+                }
+                Task::none()
+            }
+            Action::LinkTold { path, result } => self.link_told(&path, result),
+            Action::LinkAgent(provider) => {
+                if !self.account_ui.table.linking
+                    && let Some(link) = &mut self.account_ui.table.link
+                    && link.ask
+                {
+                    link.provider = Some(provider);
+                    return self.link_account_home();
+                }
+                Task::none()
             }
             Action::RelinkAntigravityHome(path) => {
                 if self.account_ui.table.linking {
                     return self.update_account_ui(Action::OpenPane);
                 }
                 self.account_ui.table.close_popups();
-                self.account_ui.table.link = Some((Provider::Antigravity, path));
+                self.account_ui.table.link = Some(table::Link {
+                    path,
+                    provider: Some(Provider::Antigravity),
+                    ..table::Link::default()
+                });
                 // Set up the form first so opening Accounts focuses its input.
                 self.open_accounts_at_top()
             }
             Action::LinkInput(path) => {
                 if !self.account_ui.table.linking
-                    && let Some((_, draft)) = &mut self.account_ui.table.link
+                    && let Some(link) = &mut self.account_ui.table.link
+                    && link.path != path
                 {
-                    *draft = path;
+                    // Another folder may be another agent's.
+                    link.path = path;
+                    link.provider = None;
+                    link.ask = false;
                 }
                 Task::none()
             }
@@ -2283,9 +2422,9 @@ impl Cagents {
                             TransientNotice::success(
                                 Raised::Asked,
                                 if recovered {
-                                    "That account home is already listed."
+                                    "That folder is already added."
                                 } else {
-                                    "Existing account home added."
+                                    "The folder was added as an account."
                                 },
                             )
                             .with_key(NoticeKey::AccountLink),
@@ -2315,7 +2454,7 @@ impl Cagents {
                             TransientNotice::warning(
                                 Raised::Asked,
                                 format!(
-                                    "{}, so the account home was not added. Try again in a moment.",
+                                    "{}, so the folder was not added. Try again in a moment.",
                                     refusal.cause()
                                 ),
                             )
@@ -2325,12 +2464,9 @@ impl Cagents {
                     }
                     Err(RequestError::TimedOut(error) | RequestError::Failed(error)) => {
                         self.status = Some(
-                            TransientNotice::error(
-                                Raised::Asked,
-                                "Could not use that account home.",
-                            )
-                            .with_details(self.account_ui.address_display.text(&error))
-                            .with_key(NoticeKey::AccountLink),
+                            TransientNotice::error(Raised::Asked, "Couldn't add that folder.")
+                                .with_details(self.account_ui.address_display.text(&error))
+                                .with_key(NoticeKey::AccountLink),
                         );
                         Task::none()
                     }
@@ -2341,10 +2477,18 @@ impl Cagents {
                 device,
                 recovery,
                 left_out,
+                code_instead,
                 result,
             } => {
                 let key = result.as_ref().ok().map(|(key, ..)| *key);
-                let task = self.open_account_login(provider, device, recovery, result);
+                if code_instead {
+                    self.account_ui.browser_preparing = false;
+                }
+                let task =
+                    self.open_account_login(provider, device || code_instead, recovery, result);
+                if code_instead && self.status.is_none() {
+                    self.status = Some(code_instead_notice());
+                }
                 if let Some(key) = key {
                     self.tell_left_out(key, &left_out);
                 }
@@ -2870,16 +3014,78 @@ impl Cagents {
             }
             Action::Menu(id) => {
                 let id = id.filter(|id| self.account_ui.table.menu.as_ref() != Some(id));
-                self.account_ui.table.menu = id;
+                self.account_ui.table.menu = id.clone();
                 self.account_ui.table.provider_menu = None;
                 self.account_ui.table.confirm_remove = None;
+                self.account_ui.table.confirm_shared = None;
+                self.account_ui.table.own_settings = None;
                 self.account_ui.table.add_menu = false;
                 self.account_ui.table.neighbour = None;
-                self.account_menu_focus()
+                let read = id.map_or_else(Task::none, |id| {
+                    self.ask_own_settings(id.clone(), None, false, move |result| {
+                        Action::OwnSettingsRead { id, result }
+                    })
+                });
+                Task::batch([self.account_menu_focus(), read])
             }
-            Action::OwnCodexConfig(own) => {
-                self.account_ui.table.own_codex_config = own;
+            Action::OwnSettingsRead { id, result } => {
+                let settings = result.unwrap_or_else(|error| {
+                    tracing::warn!(%error, "couldn't read whether an account has its own settings");
+                    None
+                });
+                if self.account_ui.table.menu.as_ref() == Some(&id) {
+                    self.account_ui.table.own_settings = Some((id, settings));
+                }
                 Task::none()
+            }
+            Action::OwnSettings(id, own) => self.change_own_settings(id, own, false),
+            Action::OwnSettingsDiscard(id) => self.change_own_settings(id, false, true),
+            Action::OwnSettingsCancel => match self.account_ui.table.confirm_shared.take() {
+                // Back in the menu, on the item that asked.
+                Some(id) => iced::widget::operation::focus(table::own_settings_item_id(&id))
+                    .map(cosmic::Action::App),
+                None => Task::none(),
+            },
+            Action::OwnSettingsChanged { id, own, result } => {
+                // Its own settings may have sent its work elsewhere, which the
+                // row says until the account is checked again.
+                let check = if matches!(&result, Ok(Some(settings)) if !own && !settings.own) {
+                    self.check_changed_account(&id, now_ms())
+                } else {
+                    Task::none()
+                };
+                let table = &mut self.account_ui.table;
+                match result {
+                    // The menu was closed meanwhile.
+                    Ok(Some(_)) if table.menu.as_ref() != Some(&id) => {}
+                    Ok(Some(settings)) => {
+                        table.own_settings = Some((id.clone(), Some(settings)));
+                        // It kept its own where going back would lose changes.
+                        if settings.own && !own {
+                            let focus = dialog_ui::Question::DeleteOwnSettings.focus(
+                                table::own_settings_cancel_id(&id),
+                                table::own_settings_confirm_id(&id),
+                            );
+                            table.confirm_shared = Some(id);
+                            return focus;
+                        }
+                        if table.confirm_shared.take().is_some() {
+                            let focus =
+                                iced::widget::operation::focus(table::own_settings_item_id(&id))
+                                    .map(cosmic::Action::App);
+                            return Task::batch([check, focus]);
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.status = Some(TransientNotice::failure(
+                            Raised::Asked,
+                            "Couldn't change the account's settings.",
+                            error,
+                        ));
+                    }
+                }
+                check
             }
             Action::AddMenu(open) => {
                 self.account_ui.table.add_menu = open;
@@ -2934,6 +3140,44 @@ impl Cagents {
             )
             .map(cosmic::Action::App),
         ])
+    }
+
+    /// Asks the device whether the Codex account `id` has settings of its own,
+    /// after making it so where `own` says. Only a home that cagents made can
+    /// be changed.
+    fn ask_own_settings(
+        &self,
+        id: AccountId,
+        own: Option<bool>,
+        discard: bool,
+        reply: impl FnOnce(Result<Option<account::home::OwnSettings>, String>) -> Action
+        + Send
+        + 'static,
+    ) -> Task<Message> {
+        let Some(key) = self
+            .account_ui
+            .account(&id)
+            .and_then(|state| table::own_settings_key(&state.account))
+        else {
+            return Task::none();
+        };
+        cosmic::task::future(async move {
+            let result = tokio::task::spawn_blocking(move || {
+                crate::device_service::account_own_settings(
+                    crate::terminal_ipc::named::AccountOwnSettings { key, own, discard },
+                )
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::AccountUi(reply(result))
+        })
+    }
+
+    fn change_own_settings(&mut self, id: AccountId, own: bool, discard: bool) -> Task<Message> {
+        self.ask_own_settings(id.clone(), Some(own), discard, move |result| {
+            Action::OwnSettingsChanged { id, own, result }
+        })
     }
 
     /// Puts the keyboard in the pane's open menu, when one was opened with it.
@@ -3710,16 +3954,117 @@ impl Cagents {
         )
     }
 
+    /// Finds the folders an agent has run in that no account uses. Another computer's
+    /// aren't looked for.
+    fn look_for_unused_folders(&self) -> Task<Message> {
+        if crate::device::is_remote() {
+            return Task::none();
+        }
+        let Some(user_home) = std::env::var_os("HOME").map(PathBuf::from) else {
+            return Task::none();
+        };
+        let registry = self.account_ui.registry.clone();
+        let homes = self.account_ui.homes.clone();
+        cosmic::task::future(async move {
+            let found = tokio::task::spawn_blocking(move || {
+                account::folder::unused_folders(&user_home, &registry, homes.as_ref())
+            })
+            .await
+            .unwrap_or_default();
+            Message::AccountUi(Action::LinkFolders(found))
+        })
+    }
+
+    /// Works out from the folder at `raw_path` whose it is, or asks where its
+    /// files can't tell, as they can't from here on another computer.
+    fn tell_whose_folder(&mut self, raw_path: String) -> Task<Message> {
+        if crate::device::is_remote() {
+            return self.link_told(&raw_path, Ok(None));
+        }
+        self.account_ui.table.linking = true;
+        cosmic::task::future(async move {
+            let path = raw_path.clone();
+            let result = tokio::task::spawn_blocking(move || {
+                let folder =
+                    account::expand_linked_home(path.trim(), std::env::var_os("HOME").as_deref())?;
+                match folder.metadata() {
+                    Ok(found) if found.is_dir() => Ok(account::folder::provider_of(&folder)),
+                    Ok(_) => Err(format!("{} is not a folder", folder.display())),
+                    Err(error) => Err(format!("{}: {error}", folder.display())),
+                }
+            })
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|result| result);
+            Message::AccountUi(Action::LinkTold {
+                path: raw_path,
+                result,
+            })
+        })
+    }
+
+    fn link_told(&mut self, path: &str, result: Result<Option<Provider>, String>) -> Task<Message> {
+        self.account_ui.table.linking = false;
+        let used: Vec<Provider> = Account::PROVIDERS
+            .into_iter()
+            .filter(|provider| self.account_ui.uses(*provider))
+            .collect();
+        let Some(link) = self
+            .account_ui
+            .table
+            .link
+            .as_mut()
+            .filter(|link| link.path == path)
+        else {
+            return Task::none();
+        };
+        match result {
+            Ok(Some(provider)) if used.contains(&provider) => {
+                link.provider = Some(provider);
+                self.link_account_home()
+            }
+            Ok(Some(provider)) => {
+                self.status = Some(
+                    TransientNotice::warning(
+                        Raised::Asked,
+                        format!(
+                            "That folder is for {}, which is turned off. Turn it on to add the folder.",
+                            provider.label()
+                        ),
+                    )
+                    .with_key(NoticeKey::AccountLink),
+                );
+                Task::none()
+            }
+            Ok(None) => {
+                link.ask = true;
+                // Add is what was pressed, and it waits for the answer.
+                used.first().map_or_else(Task::none, |first| {
+                    crate::ui_controls::return_focus(table::link_agent_id(*first))
+                        .map(cosmic::Action::App)
+                })
+            }
+            Err(error) => self.update_account_ui(Action::LinkReady {
+                key: uuid::Uuid::new_v4(),
+                result: Err(RequestError::Failed(error)),
+            }),
+        }
+    }
+
     /// Links an existing provider home without copying, signing out, or
     /// taking ownership of any files in it. Validation and the registry write
     /// run off the interface thread.
     pub(super) fn link_account_home(&mut self) -> Task<Message> {
-        let Some((provider, raw_path)) = self.account_ui.table.link.clone() else {
+        let Some(link) = &self.account_ui.table.link else {
             return Task::none();
         };
-        if self.account_ui.table.linking {
+        if self.account_ui.table.linking || link.path.trim().is_empty() {
             return Task::none();
         }
+        let raw_path = link.path.clone();
+        let Some(provider) = link.provider else {
+            return self.tell_whose_folder(raw_path);
+        };
         self.account_ui.table.linking = true;
         let key = uuid::Uuid::new_v4();
         if crate::device::is_remote() {
@@ -3806,16 +4151,18 @@ impl Cagents {
 
     /// Creates the new account's home off the interface thread, with the
     /// reader's shared entries linked in, and finds its CLI.
+    ///
+    /// Codex signs in with a code by itself where its browser sign-in is
+    /// taken: both end in the same account.
     pub(super) fn add_account(&mut self, provider: Provider, device: bool) -> Task<Message> {
         if crate::device::is_remote() {
-            let copy_codex_config = self.account_ui.table.own_codex_config;
             self.account_ui.table.close_popups();
             self.close_account_popover();
             return cosmic::task::future(async move {
                 let result = tokio::task::spawn_blocking(move || {
                     remote_lifecycle(account::remote::Operation::Create {
                         provider,
-                        copy_codex_config,
+                        copy_codex_config: false,
                     })
                 })
                 .await
@@ -3836,17 +4183,39 @@ impl Cagents {
             ));
             return Task::none();
         };
-        if provider == Provider::Codex && !device {
-            if self.codex_browser_busy() {
-                self.status = Some(TransientNotice::warning(
-                    Raised::Asked,
-                    account::login::BUSY,
-                ));
-                return Task::none();
-            }
+        let busy = provider == Provider::Codex && !device && self.codex_browser_busy();
+        if busy {
+            self.status = Some(code_instead_notice());
+        } else if provider == Provider::Codex && !device {
             self.account_ui.browser_preparing = true;
         }
-        self.prepare_account_home(homes, provider, device, None)
+        self.prepare_account_home(homes, provider, device || busy, None)
+    }
+
+    /// Whether `login` waits on a page in this computer's browser.
+    pub(super) fn signs_in_by_browser(&self, login: &Login) -> bool {
+        self.sign_in_card(login.provider, &login.home)
+            .and_then(|card| self.card_state(card))
+            .is_some_and(|card| {
+                matches!(&card.kind, CardKind::Terminal(session)
+                    if account::login::is_codex_browser(&session.launch))
+            })
+    }
+
+    /// Gives up a new account's browser sign-in for one with a code. The code
+    /// gets a home of its own, as the browser's answer may still reach the
+    /// one it was asked for.
+    fn use_code_instead(&mut self, key: uuid::Uuid) -> Task<Message> {
+        if !self
+            .account_ui
+            .logins
+            .iter()
+            .any(|login| login.key == key && login.can_use_code())
+        {
+            return Task::none();
+        }
+        let cancelled = self.update_account_ui(Action::CancelLogin(key));
+        Task::batch([cancelled, self.add_account(Provider::Codex, true)])
     }
 
     pub(super) fn use_code_for_blocked_login(&mut self, key: uuid::Uuid) -> Task<Message> {
@@ -3890,11 +4259,6 @@ impl Cagents {
         device: bool,
         recovery: Option<BlockedCodeRecovery>,
     ) -> Task<Message> {
-        let codex_config = if self.account_ui.table.own_codex_config {
-            account::home::CodexConfig::Copy
-        } else {
-            account::home::CodexConfig::Shared
-        };
         let store = self.account_ui.store.clone();
         cosmic::task::future(async move {
             let search_path = probe::search_path().await;
@@ -3917,33 +4281,33 @@ impl Cagents {
             };
             let result = tokio::task::spawn_blocking(move || {
                 supported?;
-                if provider == Provider::Codex && !device {
-                    browser_login_available()?;
-                }
+                let code_instead =
+                    provider == Provider::Codex && !device && browser_login_blocked()?;
                 let program = probe::find_executable(provider.executable(), search_path.as_deref())
                     .ok_or_else(|| format!("{} is not installed", probe::cli_name(provider)))?;
                 let system = Account::system(provider).resolved_home();
-                let create = || homes.create_with_config(provider, system.as_deref(), codex_config);
+                let create = || homes.create(provider, system.as_deref());
                 let (key, home) = match &store {
                     Some(store) => store.create_pending(&homes, provider, now_ms(), create),
                     None => create(),
                 }
                 .map_err(|error| format!("Its home could not be created and recorded: {error}"))?;
                 let left_out = left_out_names(provider, system.as_deref(), &home);
-                Ok((left_out, (key, home, program, search_path)))
+                Ok((left_out, code_instead, (key, home, program, search_path)))
             })
             .await
             .map_err(|error| error.to_string())
             .and_then(|result| result);
-            let (left_out, result) = match result {
-                Ok((left_out, ready)) => (left_out, Ok(ready)),
-                Err(error) => (Vec::new(), Err(error)),
+            let (left_out, code_instead, result) = match result {
+                Ok((left_out, code_instead, ready)) => (left_out, code_instead, Ok(ready)),
+                Err(error) => (Vec::new(), false, Err(error)),
             };
             Message::AccountUi(Action::HomeReady {
                 provider,
                 device,
                 recovery,
                 left_out,
+                code_instead,
                 result,
             })
         })
@@ -4943,16 +5307,38 @@ impl Cagents {
         if !self.account_ui.registry.automatic(provider) || self.project_decides(provider) {
             return None;
         }
-        // The forecast is a tick old at most; an account archived or found
-        // in conflict since then is no longer one work can start on.
+        self.account_ui
+            .forecasts
+            .next_up
+            .get(&provider)
+            .filter(|next| self.still_takes_work(&next.account))
+    }
+
+    /// The account cagents would put the next chat of `provider` on, where
+    /// the reader leaves the choice to it.
+    pub(super) fn automatic_lead(&self, provider: Provider) -> Option<&AccountId> {
         let state = &self.account_ui;
-        state.forecasts.next_up.get(&provider).filter(|next| {
-            state.account(&next.account).is_some_and(|account| {
-                table::listed(state, account)
-                    && state.listed(account)
-                    && state.login_conflict(account).is_none()
-            })
+        state
+            .leads
+            .get(&provider)
+            .filter(|id| state.registry.automatic(provider) && self.still_takes_work(id))
+    }
+
+    /// Whether work can still start on an account ranked a tick ago at most:
+    /// it may have been archived or found in conflict since.
+    fn still_takes_work(&self, id: &AccountId) -> bool {
+        let state = &self.account_ui;
+        state.account(id).is_some_and(|account| {
+            table::listed(state, account)
+                && state.listed(account)
+                && state.login_conflict(account).is_none()
         })
+    }
+
+    /// The account of `provider` the pane's project chose for its own work.
+    pub(super) fn pane_project_account(&self, provider: Provider) -> Option<Account> {
+        let (_, _, repository) = self.accounts_project()?;
+        self.project_account(provider, repository)
     }
 
     /// Whether the pane's project chose an account of `provider` for its own
@@ -5481,6 +5867,7 @@ impl Cagents {
             choosable,
             choices: AccountChoices {
                 accounts: &offered.accounts,
+                order: &offered.order,
                 current: running,
                 says_reset: self.settings.show_reset_countdown,
                 forecasts: Some(&self.account_ui.forecasts),
@@ -5556,27 +5943,27 @@ impl Cagents {
             .into_iter()
             .filter(|provider| state.uses(*provider))
             .map(|provider| {
-                (
-                    provider,
-                    state
-                        .of(provider)
+                let mut choices: Vec<_> = state
+                    .of(provider)
+                    .filter(|account| {
                         // The default is always listed, so the choice shows
                         // what new conversations actually start on.
-                        .filter(|account| {
-                            account.usage().present
-                                || !account.account.is_system()
-                                || state.registry.is_default(&account.account)
-                        })
-                        .map(|account| DefaultChoice {
-                            id: account.id.clone(),
-                            label: state.display_name(account),
-                            standing: state
-                                .choice_standing(account, self.settings.account_usage_display),
-                            selected: !state.registry.automatic(provider)
-                                && state.registry.is_default(&account.account),
-                        })
-                        .collect(),
-                )
+                        account.usage().present
+                            || !account.account.is_system()
+                            || state.registry.is_default(&account.account)
+                    })
+                    .map(|account| DefaultChoice {
+                        id: account.id.clone(),
+                        label: state.display_name(account),
+                        standing: state
+                            .choice_standing(account, self.settings.account_usage_display),
+                        selected: !state.registry.automatic(provider)
+                            && state.registry.is_default(&account.account),
+                    })
+                    .collect();
+                // By the name each is shown under.
+                choices.sort_by_cached_key(|choice| name_order(&choice.label));
+                (provider, choices)
             })
             .collect()
     }

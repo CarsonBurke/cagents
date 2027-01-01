@@ -43,6 +43,8 @@ if [ -n "${FAKE_ACP_SHAPE:-}" ]; then
 else
     case ${0##*/} in
         muse|muse-upstream) shape=muse ;;
+        opencode) shape=opencode ;;
+        vibe|vibe-acp) shape=vibe ;;
         *) shape=agy ;;
     esac
 fi

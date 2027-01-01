@@ -199,6 +199,7 @@ impl Runtime {
             self.follow_agents_hold();
             return TranscriptPass::Skipped;
         }
+        self.observe_requested_page(&snapshot);
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
@@ -325,11 +326,16 @@ impl Runtime {
             snapshot.has_later,
             snapshot.history_loading,
         );
+        let mut refusal = None;
         if self.page_request.is_some_and(|(_, generation)| {
             snapshot.generation > generation && !snapshot.history_loading
         }) && self.commands.iter().all(|pending| pending.page.is_none())
         {
-            self.page_request = None;
+            refusal = self
+                .page_request
+                .take()
+                .filter(|(page, _)| *page == view::Page::Earlier)
+                .and_then(|_| self.refusal_in(&snapshot));
             self.earlier_asked = None;
             self.later_asked = None;
         }
@@ -345,6 +351,11 @@ impl Runtime {
                 .iter()
                 .all(|item| self.presentation_cache().contains_key(self.cache_key(item)))
         {
+            // It was reported before the request itself was answered.
+            if let Some(error) = refusal {
+                self.earlier_page_refused(error);
+                self.refresh_failure_ui();
+            }
             return TranscriptPass::Skipped;
         }
         if self.finished_stamp.as_ref().map(|stamp| stamp.at) != snapshot.finished_at {
@@ -364,7 +375,7 @@ impl Runtime {
             stamp.outcome = stamp.outcome.since(&snapshot);
         }
         let last_active = (snapshot.finished_at.is_none() && !snapshot.busy)
-            .then(|| LastActive::of(&snapshot.items))
+            .then(|| chat::turn_outcome::last_active(&snapshot.items))
             .flatten();
         if self.last_active.as_ref().map(|active| active.at) != last_active {
             self.last_active = last_active.and_then(|at| {
@@ -891,8 +902,22 @@ impl Runtime {
                 }
             }
         }
-        if snapshot.error != self.snapshot.error
+        // Told only now that its agent ended, the chat says why at its end.
+        let why_it_ended =
+            snapshot.exited && self.page_refusal.is_some() && self.page_refusal == snapshot.error;
+        if why_it_ended {
+            self.page_refusal = None;
+        }
+        if self.page_refusal.is_some()
+            && self.page_refusal != snapshot.error
+            && (self.page_refusal == self.snapshot.error
+                || snapshot.turn_generation != self.snapshot.turn_generation)
+        {
+            self.page_refusal = None;
+        }
+        if (snapshot.error != self.snapshot.error || why_it_ended)
             && let Some(error) = &snapshot.error
+            && self.page_refusal.as_ref() != Some(error)
         {
             if snapshot.has_later {
                 self.defer_note(error.clone());
@@ -956,6 +981,9 @@ impl Runtime {
         drop(retired_metadata);
         self.presentation_evicted = false;
         tracing::trace!(target: "cagents::memory", process_id = std::process::id(), owner = "chat_runtime", chat_id = %self.session.id, resident_bytes = self.snapshot.transcript_bytes(), cache_entries = self.cache.len(), exposed_presentation_bytes = self.cache.values().map(CachedItem::retained_bytes).sum::<usize>());
+        if let Some(error) = refusal {
+            self.earlier_page_refused(error);
+        }
         self.refresh_failure_ui();
         images::sync(self);
         self.refresh_find();

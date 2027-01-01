@@ -82,9 +82,11 @@ pub enum Capability {
     ChatUnfinished,
     MobileSessionsV2,
     SessionListingV2,
+    FindInTranscript,
     ChatLatest,
     DeviceAccountModels,
     AccountCheck,
+    AccountOwnSettings,
     UsageReport,
     AccountReport,
     ChatRunningCommands,
@@ -118,6 +120,7 @@ pub enum Capability {
     SearchFiles,
     ChatWaitingWork,
     SendOnce,
+    SendAsking,
     ChatTaskStop,
     ProjectTrust,
     ChatReopens,
@@ -152,6 +155,8 @@ pub enum Capability {
     PromptDevices,
     DeviceDraftCommands,
     DeviceAnswerers,
+    WorktreeCleanup,
+    RenameProject,
 }
 
 impl Capability {
@@ -206,9 +211,11 @@ impl Capability {
         Self::ChatUnfinished,
         Self::MobileSessionsV2,
         Self::SessionListingV2,
+        Self::FindInTranscript,
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::AccountCheck,
+        Self::AccountOwnSettings,
         Self::UsageReport,
         Self::AccountReport,
         Self::ChatRunningCommands,
@@ -242,6 +249,7 @@ impl Capability {
         Self::SearchFiles,
         Self::ChatWaitingWork,
         Self::SendOnce,
+        Self::SendAsking,
         Self::ChatTaskStop,
         Self::ProjectTrust,
         Self::ChatReopens,
@@ -269,6 +277,8 @@ impl Capability {
         Self::PromptDevices,
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
+        Self::WorktreeCleanup,
+        Self::RenameProject,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -323,9 +333,11 @@ impl Capability {
             Self::ChatUnfinished => "chat.unfinished.v1",
             Self::MobileSessionsV2 => "mobile.sessions.v2",
             Self::SessionListingV2 => "agent.session_listing.v2",
+            Self::FindInTranscript => "agent.transcript_find.v1",
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::AccountCheck => "device.accounts.check.v1",
+            Self::AccountOwnSettings => "device.accounts.own_settings.v1",
             Self::UsageReport => "usage.report.v1",
             Self::AccountReport => "account.report.v1",
             Self::ChatRunningCommands => "chat.running_commands.v1",
@@ -361,6 +373,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::ChatWaitingWork => "chat.waiting_work.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::SendAsking => "agent.send_asking.v1",
             Self::ChatTaskStop => "chat.stop_task.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
@@ -390,6 +403,8 @@ impl Capability {
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
+            Self::WorktreeCleanup => "worktree.cleanup.v1",
+            Self::RenameProject => "workspace.project.rename.v1",
         }
     }
 
@@ -434,6 +449,10 @@ impl Capabilities {
 
     pub fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+
+    pub fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 
     pub fn with(self, capability: Capability) -> Self {

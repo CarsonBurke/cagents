@@ -37,6 +37,10 @@ pub(crate) struct VisualResources {
     /// memcpy into `CellText` instead of an allocate-and-free pair.
     grapheme_scratch: String,
     hyperlink_scratch: Vec<u8>,
+    /// Reused while rebuilding a dirty row so rows whose resolved contents match
+    /// `previous` reuse their existing `Arc<RowSnapshot>` with zero allocation.
+    cells_scratch: Vec<CellSnapshot>,
+    hyperlinks_scratch: Vec<HyperlinkSpan>,
     /// Rows the history has dropped, which the terminal itself doesn't count.
     pruned: u64,
 }
@@ -52,6 +56,8 @@ impl VisualResources {
             published_minimum_contrast: TerminalMinimumContrast::default(),
             grapheme_scratch: String::new(),
             hyperlink_scratch: vec![0; 4096],
+            cells_scratch: Vec::new(),
+            hyperlinks_scratch: Vec::new(),
             pruned: 0,
         })
     }
@@ -114,6 +120,10 @@ impl VisualResources {
                 .unwrap_or_default()
         };
 
+        let previous_same_dims = self
+            .previous
+            .as_ref()
+            .filter(|previous| previous.columns == columns && previous.rows == rows);
         let mut row_iteration = self.rows.update(&snapshot)?;
         let mut row_index = 0usize;
         let mut ink = LegibleInk::new(minimum_contrast);
@@ -122,12 +132,16 @@ impl VisualResources {
             let row_dirty = row.dirty()?;
             should_publish |= row_dirty;
             if rebuild_all || row_dirty {
+                let raw_row = row.raw_row()?;
+                let row_has_hyperlink = raw_row.has_hyperlink()?;
+                let wrapped = raw_row.is_wrapped()?;
                 let mut cell_iteration = self.cells.update(row)?;
-                let mut owned_cells = Vec::with_capacity(usize::from(columns));
-                let mut hyperlinks: Vec<HyperlinkSpan> = Vec::new();
+                self.cells_scratch.clear();
+                self.cells_scratch.reserve(usize::from(columns));
+                self.hyperlinks_scratch.clear();
                 while let Some(cell) = cell_iteration.next() {
-                    if cell.raw_cell()?.has_hyperlink()? {
-                        let column = owned_cells.len() as u16;
+                    if row_has_hyperlink && cell.raw_cell()?.has_hyperlink()? {
+                        let column = self.cells_scratch.len() as u16;
                         let reference =
                             terminal.grid_ref(ghostty_vt::terminal::Point::Viewport(
                                 ghostty_vt::terminal::PointCoordinate {
@@ -147,13 +161,14 @@ impl VisualResources {
                             result => result.unwrap_or(0),
                         };
                         if let Ok(uri) = std::str::from_utf8(&self.hyperlink_scratch[..length]) {
-                            if let Some(last) = hyperlinks
+                            if let Some(last) = self
+                                .hyperlinks_scratch
                                 .last_mut()
                                 .filter(|last| last.end == column && last.uri == uri)
                             {
                                 last.end += 1;
                             } else if !uri.is_empty() {
-                                hyperlinks.push(HyperlinkSpan {
+                                self.hyperlinks_scratch.push(HyperlinkSpan {
                                     start: column,
                                     end: column + 1,
                                     uri: uri.to_owned(),
@@ -179,7 +194,7 @@ impl VisualResources {
                         themed,
                         style.faint,
                     );
-                    owned_cells.push(CellSnapshot {
+                    self.cells_scratch.push(CellSnapshot {
                         text: CellText::new(&self.grapheme_scratch),
                         foreground: drawn_foreground,
                         background,
@@ -196,12 +211,21 @@ impl VisualResources {
                     });
                 }
 
-                localize_file_links(&mut hyperlinks, &local_host);
-                let line = Arc::new(RowSnapshot {
-                    cells: owned_cells,
-                    wrapped: row.raw_row()?.is_wrapped()?,
-                    hyperlinks,
-                });
+                localize_file_links(&mut self.hyperlinks_scratch, &local_host);
+                let line = match previous_same_dims
+                    .and_then(|previous| previous.lines.get(row_index))
+                    .filter(|previous| {
+                        previous.wrapped == wrapped
+                            && previous.cells == self.cells_scratch
+                            && previous.hyperlinks == self.hyperlinks_scratch
+                    }) {
+                    Some(existing) => Arc::clone(existing),
+                    None => Arc::new(RowSnapshot {
+                        cells: self.cells_scratch.clone(),
+                        wrapped,
+                        hyperlinks: std::mem::take(&mut self.hyperlinks_scratch),
+                    }),
+                };
                 if rebuild_all {
                     if row_index < row_count {
                         lines.push(line);
@@ -1979,6 +2003,102 @@ mod tests {
         assert_ne!(
             cached_std.lines[0].cells[0].foreground,
             cached_high.lines[0].cells[0].foreground
+        );
+    }
+
+    #[test]
+    fn capture_shares_unchanged_dirty_rows_and_preserves_hyperlinks() {
+        let mut terminal = Terminal::new(TerminalOptions {
+            cols: 120,
+            rows: 40,
+            max_scrollback: 1024 * 1024,
+        })
+        .unwrap();
+        let mut frame = String::new();
+        for row in 0..40 {
+            if row == 10 {
+                frame.push_str("\x1b]8;;https://example.test/docs\x1b\\linked-row\x1b]8;;\x1b\\");
+            } else {
+                frame.push_str(&format!("row-{row:02}: steady TUI content"));
+            }
+            if row + 1 < 40 {
+                frame.push_str("\r\n");
+            }
+        }
+        terminal.vt_write(frame.as_bytes());
+        let mut visual = VisualResources::new().unwrap();
+        let first = visual
+            .capture(&terminal, 1, true, None, TerminalMinimumContrast::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.lines[10].hyperlinks.len(), 1);
+        assert_eq!(
+            first.lines[10].hyperlinks[0].uri,
+            "https://example.test/docs"
+        );
+
+        // Full-screen TUI repaint where only rows 0 and 39 change: Ghostty
+        // marks every repainted row dirty, yet unchanged rows must keep their
+        // previous Arc so TerminalSnapshot::diff sends only the 2 changed rows.
+        let mut repaint = String::from("\x1b[H");
+        for row in 0..40 {
+            if row == 0 {
+                repaint.push_str("row-00: updated header\x1b[K");
+            } else if row == 10 {
+                repaint.push_str(
+                    "\x1b]8;;https://example.test/docs\x1b\\linked-row\x1b]8;;\x1b\\\x1b[K",
+                );
+            } else if row == 39 {
+                repaint.push_str("row-39: updated status\x1b[K");
+            } else {
+                repaint.push_str(&format!("row-{row:02}: steady TUI content\x1b[K"));
+            }
+            if row + 1 < 40 {
+                repaint.push_str("\r\n");
+            }
+        }
+        let started = std::time::Instant::now();
+        terminal.vt_write(repaint.as_bytes());
+        let second = visual
+            .capture(
+                &terminal,
+                2,
+                false,
+                None,
+                TerminalMinimumContrast::default(),
+            )
+            .unwrap()
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        let shared = first
+            .lines
+            .iter()
+            .zip(second.lines.iter())
+            .filter(|(a, b)| Arc::ptr_eq(a, b))
+            .count();
+        assert_eq!(
+            shared, 38,
+            "38 unchanged rows must share their previous Arc across a full-screen repaint"
+        );
+        assert!(!Arc::ptr_eq(&first.lines[0], &second.lines[0]));
+        assert!(!Arc::ptr_eq(&first.lines[39], &second.lines[39]));
+        assert!(Arc::ptr_eq(&first.lines[10], &second.lines[10]));
+        let delta = crate::terminal::ipc::TerminalSnapshot::diff(&second, &first);
+        match delta.content {
+            crate::terminal::ipc::SnapshotContent::Delta { rows, .. } => {
+                assert_eq!(
+                    rows.len(),
+                    2,
+                    "wire delta must contain only the 2 changed rows"
+                );
+            }
+            crate::terminal::ipc::SnapshotContent::Full { .. } => {
+                panic!("expected wire delta for same-dimension TUI repaint");
+            }
+        }
+        eprintln!(
+            "TUI 40x120 full-screen repaint capture (38/40 shared, 2 wire rows): {elapsed:?}"
         );
     }
 }

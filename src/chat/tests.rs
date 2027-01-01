@@ -2319,3 +2319,28 @@ fn a_waiting_message_is_anothers_only_when_all_of_it_is_known_to_be() {
         assert_eq!(with_file.persons_text().as_deref(), Some(sent.as_str()));
     }
 }
+
+#[test]
+fn local_times_are_the_ones_the_computers_clock_shows() {
+    // Two years of every hour and a half, so each change of the clocks and a
+    // leap day are among them, and a few times long past.
+    let days = (1_790_000_000..1_853_000_000).step_by(5_400);
+    for at in days.chain([0, -1, 951_782_400]) {
+        let seconds: libc::time_t = at;
+        // SAFETY: a zeroed `tm` is valid, and `localtime_r` only writes to it.
+        let mut shown: libc::tm = unsafe { std::mem::zeroed() };
+        assert!(!unsafe { libc::localtime_r(&seconds, &mut shown) }.is_null());
+        let time = local_time(at).expect("a time within the calendar");
+        assert_eq!(
+            (time.year, time.day_of_year, time.weekday as i32),
+            (shown.tm_year, shown.tm_yday, shown.tm_wday),
+            "{at}"
+        );
+        assert_eq!(
+            (time.month as i32, time.day, time.hour, time.minute),
+            (shown.tm_mon, shown.tm_mday, shown.tm_hour, shown.tm_min),
+            "{at}"
+        );
+    }
+    assert!(local_time(i64::MAX).is_none());
+}

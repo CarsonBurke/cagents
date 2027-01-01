@@ -70,7 +70,7 @@ pub struct OlderClient {
 /// across an update to this release and keep running its CLI.
 const CANDIDATE_LINE: OlderClient = OlderClient {
     protocol: CANDIDATE_LINE_PROTOCOL,
-    proven_at: 334,
+    proven_at: 337,
     client_requests: 74,
     server_messages: 17,
     server_responses: 40,
@@ -84,7 +84,7 @@ const CANDIDATE_LINE: OlderClient = OlderClient {
 /// and the tool servers of its running chats outlive the update.
 const RELEASE_0_2_19: OlderClient = OlderClient {
     protocol: 318,
-    proven_at: 334,
+    proven_at: 337,
     client_requests: 128,
     server_messages: 33,
     server_responses: 72,
@@ -250,6 +250,47 @@ impl OlderClient {
                     ..
                 }
             )
+    }
+
+    /// Leaves out of a reply the entries naming a provider the client
+    /// predates, in the lists that don't do so as they are encoded.
+    pub fn leave_out_unknown_providers(&self, reply: &mut ServerResponse) {
+        use crate::agent::for_older::keep_known;
+        match reply {
+            ServerResponse::ProviderStatus(providers) => keep_known(self.protocol, providers),
+            ServerResponse::Agent(crate::agent_execution::Reply::Listed(agents)) => {
+                keep_known(self.protocol, agents);
+            }
+            ServerResponse::ChatCapacity { capacity, .. } => {
+                let listed = capacity.residents.len();
+                keep_known(self.protocol, &mut capacity.residents);
+                let left_out = listed - capacity.residents.len();
+                capacity.omitted_residents += left_out as u32;
+            }
+            _ => {}
+        }
+    }
+
+    /// An edge the client can read in place of one whose edit names a provider
+    /// it predates. It carries the same effects, as an edit the daemon made to
+    /// the agents, so the client reads each view they name again rather than
+    /// applying the edit to its own copy.
+    pub fn restate_edge(&self, message: &ServerMessage) -> Option<ServerMessage> {
+        let ServerMessage::WorkspaceModelEdited {
+            sequence,
+            edit,
+            effects,
+        } = message
+        else {
+            return None;
+        };
+        (!self.only_cli() && !crate::agent::for_older::is_known(self.protocol, edit)).then(|| {
+            ServerMessage::WorkspaceModelEdited {
+                sequence: *sequence,
+                edit: crate::workspace_model::ModelEdit::AgentsChanged,
+                effects: effects.clone(),
+            }
+        })
     }
 
     /// Whether the client can decode this message.

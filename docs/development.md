@@ -1927,12 +1927,19 @@ fw16 removing them freed about 39% of the slots' incremental state. It then keep
 incremental state of the crates the slot compiled most recently until they
 fill `CAGENTS_BUILD_REMOTE_INCREMENTAL_GIB` (default 20), the one that crosses
 it included, and moves the rest out of the target; with `0` it keeps none. Every
-6 hours it also moves out compiled units no build has looked at for 3 days,
+2 hours it also moves out compiled units no build has looked at for 3 days,
 such as old versions after a dependency update, and a workspace member's unit
 (its dependency list names a relative source outside `vendor/`) after 48 hours:
 its sources change all the time, so a build needing it again mostly compiles it
 again anyway. Under `relatime`, which updates an access time at most daily,
-that unit has gone unread for at least a day. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
+that unit has gone unread for at least a day. Of the members' units left, it keeps
+those builds used last until they fill 30 GiB (`WORKSPACE_BUDGET` in
+`scripts/cargo-offload`), and moves the rest out: a slot is lent to many
+checkouts a day, each leaving its own copy of every large crate, and with only
+the 48 hours to bound them slots on fw16 reached 75–180 GiB, filled the disk
+and had others emptied, so most builds started cold. So that a small crate every
+build needs does not look old, the sweep sets the times of each kept unit's
+fingerprint to what they are, after which `relatime` dates its next read. A `deps/rmetaXXXXXX` scratch directory a killed rustc left goes once
 as idle; it used to hide its whole profile from the sweep. Cargo reads the fingerprint
 of every unit in a build's graph, even one it doesn't compile, so a unit is
 dated by its fingerprint and its outputs: a build dependency's rlib or a
@@ -1946,7 +1953,7 @@ rebuilt; an example's output whose unit has gone goes once as idle. From 1.100, 
 goes in one rename. It skips this where the file system keeps no access times. Below twice the host's floor, the larger of
 `CAGENTS_BUILD_REMOTE_FREE_FLOOR_GIB` and the [guard's](#compilation-jobs-and-shared-build-directories)
 default, when a lease finds no other slot to empty and none still being emptied,
-or less than 16 GiB is free beyond the floor, a slot keeps a quarter of the budget, its dependencies are looked
+or less than 16 GiB is free beyond the floor, a slot keeps a quarter of the incremental budget, its dependencies are looked
 through at once, and the lease does the same to every other slot no lease
 holds, under that slot's locks; it holds their lease locks shared, which no
 lease, admission or hold takes for a running build. A crate whose session a `rustc` holds stays,
@@ -4624,6 +4631,10 @@ removes them too, so copy what you need first.
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
   `cleanup` removes nothing without that.
+- `init --runtime-in-memory` puts the private user's `XDG_RUNTIME_DIR` in
+  `/dev/shm/ROOT_NAME-rt` instead of the root, as a real user's is in memory. Each start
+  syncs files there, which can wait long for a busy disk. `scripts/prove-update --install`
+  uses it. `cleanup` removes that directory too.
 - `init` refuses a root with a `.git` in its ancestry, as recovery storage does. A
   sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
   `/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a `/dev/shm`
@@ -4736,9 +4747,12 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
 - `--steps` keeps how the old service let go and what each part of the new one's start
-  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
-  the installed service again, as only one that is started here writes `service.log`.
-  For switches that check command waits, `--steps` also records `commands_ms` on
+  took, by their own account. `change_ms` says when, after the old one let go, its
+  process had ended (`ended`), the new one was given its place (`placed`) and wrote its
+  first line (`first_line`), whichever version the old one is. `disk_faults` leaves out
+  waits for pages already being read ahead, so 0 doesn't say that nothing waited.
+  With `--install`, for releases from 0.2.20 on, it starts the installed service
+  again, as only one that is started here writes `service.log`. For switches that check command waits, `--steps` also records `commands_ms` on
   each leg. Each pair is when the command began and ended, in milliseconds from
   the press on Update. Negative times precede the press. The three lists are
   terminal input (`type`), prompts (`send`) and agent listings (`look`). A command
@@ -4758,7 +4772,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
 - `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
-  pictures of a run with failures, in `REPORT.shots/`.
+  pictures of a run with failures, in `REPORT.shots/`. Its `runtime_filesystem` says where the
+  private user's `XDG_RUNTIME_DIR` was. Don't compare the start times of a run in memory
+  (`tmpfs`) with those of one on a disk, or with a report from before it said so.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree

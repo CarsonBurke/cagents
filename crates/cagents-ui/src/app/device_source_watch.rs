@@ -97,13 +97,23 @@ impl DeviceSourceWatch {
         self.watch
             .as_ref()
             .map_or_else(Subscription::none, |watch| {
-                Subscription::run_with(Changes(watch.clone()), changes)
+                changes_of(watch, |id| {
+                    Message::RefreshUi(refresh_ui::Action::DeviceSourceChanged(id))
+                })
             })
     }
 }
 
+/// A `message` with the ID of `watch` whenever something it follows changes.
+pub(super) fn changes_of(
+    watch: &FileWatch,
+    message: fn(uuid::Uuid) -> Message,
+) -> Subscription<Message> {
+    Subscription::run_with(Changes(watch.clone(), message), changes)
+}
+
 #[derive(Clone)]
-struct Changes(FileWatch);
+struct Changes(FileWatch, fn(uuid::Uuid) -> Message);
 
 impl std::hash::Hash for Changes {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -111,15 +121,12 @@ impl std::hash::Hash for Changes {
     }
 }
 
-/// Holds only the receiver, so it ends when the panel releases the watch.
+/// Holds only the receiver, so it ends when its owner releases the watch.
 fn changes(watch: &Changes) -> impl cosmic::iced::futures::Stream<Item = Message> + use<> {
-    let id = watch.0.id();
+    let (id, message) = (watch.0.id(), watch.1);
     cosmic::iced::futures::stream::unfold(watch.0.receiver(), move |receiver| async move {
         receiver.recv().await.ok()?;
-        Some((
-            Message::RefreshUi(refresh_ui::Action::DeviceSourceChanged(id)),
-            receiver,
-        ))
+        Some((message(id), receiver))
     })
 }
 

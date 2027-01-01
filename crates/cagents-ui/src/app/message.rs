@@ -5,6 +5,9 @@ use super::*;
 #[derive(Debug, Clone)]
 pub enum Message {
     MarkdownFencesReady,
+    /// Formulas in conversations or previews have been rasterized, which
+    /// drawing them again shows.
+    FormulasDrawn,
     /// Of this window and the programs before and after this one.
     Succession(succession::Event),
     Device(device_ui::Action),
@@ -12,6 +15,7 @@ pub enum Message {
     Phone(phone_ui::Action),
     Start(start_ui::Action),
     QuickChat(chat_ui::composer_box::BoxAction),
+    SelectionChat(chat_ui::selection_box::BoxAction),
     ReviewFilePanelToggle {
         card: CardId,
         collapsed: bool,
@@ -363,6 +367,9 @@ pub enum Message {
         attempt: u64,
         result: Result<(), String>,
     },
+    /// Closes this window cleanly and opens a fresh one through the launcher,
+    /// leaving the background service and its chats and terminals running.
+    ReopenWindow,
     TerminationRequested,
     CancelTransientWorkClose,
     /// Closes the window whose panes and drafts couldn't be saved.
@@ -510,6 +517,8 @@ pub enum Message {
     /// The modifier holding the workspace switcher open since this instant
     /// was released.
     WorkspaceSwitcherReleased(Instant),
+    /// The hold that began then has gone on long enough for its panel.
+    WorkspaceSwitcherDue(Instant),
     /// The scrim around the workspace switcher held open since this instant
     /// was clicked.
     WorkspaceSwitcherDismissed(Instant),
@@ -612,7 +621,7 @@ pub enum Message {
     },
     OpenLink(CardId, Url, LinkOpenGesture),
     OpenDocumentLink(CardId, String),
-    PreviewLocalFile(CardId),
+    OpenPageInBrowser(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
@@ -832,6 +841,11 @@ pub enum Message {
     },
     PullRequestBaseChanged(String),
     PullRequestHeadChanged(String),
+    PullRequestBranchRefsLoaded {
+        generation: u64,
+        refs: Option<Box<crate::repository::WorktreeRefs>>,
+    },
+    PickPullRequestBranch(PullRequestBranchField, String),
     PullRequestTitleChanged(String),
     PullRequestBodyChanged(iced::widget::text_editor::Action),
     PullRequestBodyCursor(iced::widget::text_editor::Cursor),
@@ -919,13 +933,20 @@ pub enum Message {
         project: String,
         trusted: bool,
     },
+    ProjectPage(project_page::Action),
     DeviceProjectTrust(device_project_trust::Action),
+    DeviceWorktreeCleanup(device_worktree_cleanup::Action),
     /// Retains the typed draft until its per-field debounce expires.
     SettingsDraftChanged {
         field: SettingsField,
         value: String,
     },
     SettingsFontPicker(cagents_ui_settings::FontPickerAction),
+    SettingsComposerStatusBar(
+        crate::ui_controls::MultiSelectAction<settings::ComposerStatusBarItem>,
+    ),
+    SettingsTrustedProjects(crate::ui_controls::MultiSelectAction<String>),
+    SettingsDictationConfirmRemove(Option<&'static str>),
     SettingsAutosave {
         field: SettingsField,
         generation: u64,

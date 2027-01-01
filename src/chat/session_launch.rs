@@ -153,6 +153,25 @@ pub fn antigravity_configured_bypass(recipe: &LaunchRecipe) -> bool {
     )
 }
 
+/// Whether a Mistral Vibe terminal of `recipe` may ask nothing whatever
+/// approval policy it names, as its environment or the person's own settings
+/// say. Where its home is can't be told, it may.
+#[cfg(feature = "host")]
+pub fn vibe_configured_bypass(recipe: &LaunchRecipe) -> bool {
+    use crate::agent::vibe;
+    match launch_variable(recipe, vibe::BYPASS_ENV).map(|value| value.to_lowercase()) {
+        Some(value) if matches!(value.as_str(), "0" | "false" | "f" | "no" | "n" | "off") => {
+            return false;
+        }
+        Some(_) => return true,
+        None => {}
+    }
+    launch_variable(recipe, vibe::HOME_VARIABLE)
+        .map(std::path::PathBuf::from)
+        .or_else(|| Some(std::path::PathBuf::from(launch_variable(recipe, "HOME")?).join(".vibe")))
+        .is_none_or(|home| vibe::settings_bypass(&recipe.working_directory.join(home)))
+}
+
 /// The person's own Antigravity settings a launch follows, as `agy` reads
 /// them: the selected account home's, or else those under the launch's home.
 /// `Ok(None)` when there are none, and an error when they can't be read or

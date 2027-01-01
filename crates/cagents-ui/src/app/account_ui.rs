@@ -65,12 +65,16 @@ pub(super) use sign_in_return::{SignInEnd, sign_in_name};
 mod status_bar;
 mod table;
 mod views;
+use crate::account::name_order::name_order;
 use address_display::AddressDisplay;
 pub(super) use readiness::Readiness;
 #[cfg(test)]
 pub(super) use table::tests as table_tests;
 #[cfg(test)]
-pub(super) use table::{forget_cancel_id, forget_confirm_id, forget_item_id};
+pub(super) use table::{
+    forget_cancel_id, forget_confirm_id, forget_item_id, own_settings_cancel_id,
+    own_settings_confirm_id, own_settings_item_id,
+};
 
 use crate::control::{Refusal, RequestError};
 
@@ -93,6 +97,20 @@ fn remote_lifecycle<T: serde::de::DeserializeOwned>(
 }
 
 pub(super) use table::Sort;
+
+/// An account's `name` on one line, an address with what follows its `@`
+/// receding: the part before it is what tells a person's accounts apart.
+fn account_name<'a>(name: String) -> crate::ui_controls::FadeText<'a> {
+    let domain = name
+        .split_once('@')
+        .filter(|(user, domain)| !user.is_empty() && !domain.contains(['@', ' ']))
+        .map(|(user, _)| user.len()..name.len());
+    let text = crate::ui_controls::fade_text(name);
+    match domain {
+        Some(domain) => text.tint(domain, cosmic::theme::Text::Custom(design::secondary_text)),
+        None => text,
+    }
+}
 
 /// How tall the popover's weekly chart is, axis labels included: compact,
 /// beside the window rows it sits under.
@@ -127,7 +145,7 @@ const OMP_REREAD: Millis = 20_000;
 pub(super) const STATUS_BAR_HEIGHT: f32 = 24.0;
 const CHIP_HEIGHT: f32 = 20.0;
 const CHIP_ICON_SIZE: u16 = 12;
-const POPOVER_WIDTH: f32 = 380.0;
+const POPOVER_WIDTH: f32 = 420.0;
 
 /// The width of an account popover's scrolling body.
 pub(super) fn account_popover_width() -> f32 {
@@ -141,6 +159,9 @@ pub(super) struct State {
     /// Whether `installed` was judged on this process's own `PATH` before the
     /// shell's was read, so that a CLI only the shell finds reads as absent.
     installed_provisional: bool,
+    /// The providers the device's cagents is too old to run, which `installed`
+    /// lists as missing.
+    unsupported: BTreeSet<Provider>,
     /// Local metadata reads are superseded independently of usage probes.
     discovery_generation: u64,
     /// Whether the read `discovery_generation` counts has yet to answer.
@@ -234,6 +255,10 @@ pub(super) struct State {
     /// Providers the settings turn off: their accounts are neither listed
     /// nor checked, and nothing offers them for new work.
     turned_off: BTreeSet<Provider>,
+    /// The account cagents would put first for each agent's next chat, by
+    /// the latest readings, which the status bar speaks for whether or not
+    /// anything shows the forecasts.
+    leads: BTreeMap<Provider, AccountId>,
     /// How each account drains and when it runs out, read from the usage
     /// history while an accounts surface is open.
     forecasts: Arc<forecast::Forecasts>,
@@ -311,6 +336,15 @@ impl State {
             if state.account.provider == provider {
                 state.probe.initialize_presence(installed);
             }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::app) fn set_uses_for_test(&mut self, provider: Provider, uses: bool) {
+        if uses {
+            self.turned_off.remove(&provider);
+        } else {
+            self.turned_off.insert(provider);
         }
     }
 
@@ -462,7 +496,7 @@ impl State {
     pub(super) fn provider_settings_status(&self, provider: Provider) -> Cow<'static, str> {
         match crate::device::selected() {
             Some(device) if self.installed.get(&provider) == Some(&false) => {
-                missing_device_cli(provider, &device.name).into()
+                self.missing_on_device(provider, &device.name).into()
             }
             _ => self.provider_status(provider).into(),
         }
@@ -512,6 +546,7 @@ impl State {
             accounts: Vec::new(),
             installed: BTreeMap::new(),
             installed_provisional: false,
+            unsupported: BTreeSet::new(),
             discovery_generation: 0,
             discovery_running: false,
             discovery_failed: false,
@@ -554,12 +589,21 @@ impl State {
             saving_live: false,
             omp: OmpRecord::default(),
             turned_off: BTreeSet::new(),
+            leads: BTreeMap::new(),
             forecasts: Arc::default(),
             forecasting: false,
             forecast_again: false,
         };
         state.sync_accounts();
         state
+    }
+
+    /// Whether the project that `repository` records chose account `id`.
+    pub(super) fn is_project_default(&self, repository: &std::path::Path, id: &AccountId) -> bool {
+        self.account(id).is_some_and(|account| {
+            self.registry
+                .is_project_default(repository, &account.account)
+        })
     }
 
     fn account(&self, id: &AccountId) -> Option<&AccountState> {
@@ -1077,13 +1121,34 @@ impl State {
             .filter(|account| self.listed(account))
     }
 
+    /// `accounts` in the order every list of them is in: by the name each
+    /// goes by under its provider's heading.
+    fn by_name<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a AccountState>,
+    ) -> Vec<&'a AccountState> {
+        self.by(accounts, Self::short_name)
+    }
+
+    /// `accounts` in the order of `name`, for a list that shows another one
+    /// than [`Self::by_name`] goes by.
+    fn by<'a>(
+        &self,
+        accounts: impl IntoIterator<Item = &'a AccountState>,
+        name: fn(&Self, &AccountState) -> String,
+    ) -> Vec<&'a AccountState> {
+        let mut accounts: Vec<_> = accounts.into_iter().collect();
+        accounts.sort_by_cached_key(|account| name_order(&name(self, account)));
+        accounts
+    }
+
     /// The accounts that can take a copy of `account`'s saved chats.
-    fn copy_targets<'a>(
-        &'a self,
-        account: &'a AccountState,
-    ) -> impl Iterator<Item = &'a AccountState> {
-        self.of(account.account.provider)
-            .filter(|other| other.id != account.id && !other.account.is_brokered())
+    fn copy_targets(&self, account: &AccountState) -> Vec<&AccountState> {
+        self.by(
+            self.of(account.account.provider)
+                .filter(|other| other.id != account.id && !other.account.is_brokered()),
+            Self::referred_name,
+        )
     }
 
     /// Whether new work of `provider` goes to whichever account has room.
@@ -1129,6 +1194,9 @@ impl State {
         };
         let signed_out = signed_out(self.of(provider).map(|account| (provider, status(account))))
             .contains(&provider);
+        if self.uses(provider) && self.is_unsupported(provider) {
+            return Standing::Unavailable(Unavailable::Unsupported);
+        }
         if let Some(why) = Unavailable::of(
             self.uses(provider),
             self.cli_missing(provider).then_some(false),
@@ -1185,7 +1253,8 @@ impl State {
             .table
             .link
             .as_ref()
-            .is_some_and(|(provider, _)| !self.uses(*provider))
+            .and_then(|link| link.provider)
+            .is_some_and(|provider| !self.uses(provider))
         {
             self.table.link = None;
         }
@@ -1234,6 +1303,39 @@ impl State {
     fn another_account(&self, current: &Account) -> bool {
         self.alternate_accounts(current, None)
             .any(|candidate| table::listed(self, candidate))
+    }
+
+    /// Why `account` takes no work as of `now`, or None where it can, or
+    /// where nothing read says that it can't.
+    fn stopped(&self, account: &AccountState, now: Millis) -> Option<Stopped> {
+        let stopped = |words: &'static str| {
+            Some(Stopped {
+                words,
+                out: false,
+                back: None,
+            })
+        };
+        if let Some(conflict) = self.login_conflict(account) {
+            return stopped(conflict.label());
+        }
+        if !account.usage().present {
+            return stopped("Unavailable");
+        }
+        let snapshot = account.usage().snapshot.as_ref()?;
+        if snapshot.status == UsageStatus::NeedsLogin {
+            return stopped("Signed out");
+        }
+        if snapshot.summary_status(now) != UsageStatus::Limited {
+            return None;
+        }
+        if !account::reports_usage_limits(account.account.provider) {
+            return stopped("No usage available");
+        }
+        Some(Stopped {
+            words: "Out",
+            out: true,
+            back: snapshot.back_at(now),
+        })
     }
 
     /// Whether `account` can take no work for want of a sign-in, rather than
@@ -1725,6 +1827,21 @@ impl State {
         !self.installed_provisional && self.cli_installed(provider) == Some(false)
     }
 
+    /// Whether the device's cagents is too old to run `provider`, so that
+    /// installing its CLI there wouldn't help.
+    pub(super) fn is_unsupported(&self, provider: Provider) -> bool {
+        self.unsupported.contains(&provider)
+    }
+
+    /// Why `provider` can't run on `device`, where [`Self::cli_missing`].
+    fn missing_on_device(&self, provider: Provider, device: &str) -> String {
+        if self.is_unsupported(provider) {
+            format!("{} needs a newer cagents on {device}", provider.label())
+        } else {
+            format!("{} isn’t installed on {device}", probe::cli_name(provider))
+        }
+    }
+
     /// Whether the last discovery found a CLI for `provider`, if it has
     /// answered.
     pub(super) fn cli_installed(&self, provider: Provider) -> Option<bool> {
@@ -2194,8 +2311,8 @@ impl AccountState {
         })
     }
 
-    /// Urgency follows consumed allowance, independent of the display mode.
-    /// Old figures and failed checks must not look like current warnings.
+    /// How `window`'s figure reads, by consumed allowance, whatever the
+    /// display mode. Old figures and failed checks are no current warning.
     fn usage_tone(&self, window: &UsageWindow, now: Millis) -> ChipTone {
         match &self.usage().snapshot {
             Some(snapshot)
@@ -2344,6 +2461,16 @@ enum LoginPhase {
     CodeStarted,
     /// A cancelled preparation's pending entry still needs to be abandoned.
     DiscardFailed,
+}
+
+impl Login {
+    /// Whether a browser sign-in still has its page to finish, rather than an
+    /// answer being checked.
+    fn can_use_code(&self) -> bool {
+        self.provider == Provider::Codex
+            && (self.phase == LoginPhase::Unfinished
+                || (self.phase == LoginPhase::Waiting && self.attempts == 0))
+    }
 }
 
 impl LoginPhase {
@@ -2569,10 +2696,27 @@ pub enum Action {
         device: bool,
     },
     UseCodeForBlockedLogin(uuid::Uuid),
-    LinkStart(Provider),
+    /// Cancels a new Codex account's browser sign-in and starts one with a
+    /// code.
+    UseCodeInstead(uuid::Uuid),
+    LinkStart,
     /// Opens the Accounts link form with the home of a saved conversation.
     RelinkAntigravityHome(String),
     LinkInput(String),
+    /// Asks for the folder in the desktop's picker.
+    LinkBrowse,
+    LinkBrowsed(Result<Option<PathBuf>, String>),
+    /// The folders an agent has run in that no account uses.
+    LinkFolders(Vec<(Provider, PathBuf)>),
+    /// Adds one of those.
+    LinkFound(Provider, PathBuf),
+    /// Whose the folder at a path is, by its files.
+    LinkTold {
+        path: String,
+        result: Result<Option<Provider>, String>,
+    },
+    /// The reader's answer to whose it is.
+    LinkAgent(Provider),
     LinkCommit,
     LinkCancel,
     LinkReady {
@@ -2586,6 +2730,9 @@ pub enum Action {
         recovery: Option<BlockedCodeRecovery>,
         /// The settings its copy was made without, by name.
         left_out: Vec<String>,
+        /// It was to sign in through the browser, which turned out to be
+        /// taken.
+        code_instead: bool,
         result: Result<(uuid::Uuid, PathBuf, PathBuf, Option<std::ffi::OsString>), String>,
     },
     /// The settings, by name, that the account of a sign-in taken up from an
@@ -2669,7 +2816,21 @@ pub enum Action {
     /// Opens a row's menu, or closes it with `None`.
     Menu(Option<AccountId>),
     AddMenu(bool),
-    OwnCodexConfig(bool),
+    /// Whether the Codex account whose menu is open has settings of its own.
+    OwnSettingsRead {
+        id: AccountId,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
+    /// Gives an account settings of its own, or the shared ones again.
+    OwnSettings(AccountId, bool),
+    /// Goes back to the shared ones though its own differ.
+    OwnSettingsDiscard(AccountId),
+    OwnSettingsCancel,
+    OwnSettingsChanged {
+        id: AccountId,
+        own: bool,
+        result: Result<Option<account::home::OwnSettings>, String>,
+    },
     Sort(Sort),
     /// Folds a provider's accounts away under its heading, or unfolds them.
     Collapse(Provider),
@@ -2682,8 +2843,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// Whether this is the reader acting on the account surfaces, which a
-    /// dialog in front of them must stop. Closing a popup never is.
     /// Whether the action is one the status bar's accounts popup sends, which
     /// goes on while it holds the keyboard as the chrome popup open.
     pub(super) fn sent_by_popover(&self) -> bool {
@@ -2694,6 +2853,7 @@ impl Action {
                 | Self::Dismiss(_)
                 | Self::AccountList(_)
                 | Self::SetDefault(_)
+                | Self::SetAutomatic(_)
                 | Self::OpenPane
                 | Self::Refresh(_)
                 | Self::Install(_)
@@ -2711,6 +2871,8 @@ impl Action {
         )
     }
 
+    /// Whether this is the reader acting on the account surfaces, which a
+    /// dialog in front of them must stop. Closing a popup never is.
     pub(super) fn blocked_while_modal(&self) -> bool {
         matches!(
             self,
@@ -2728,7 +2890,11 @@ impl Action {
                 | Self::SignInWithCode(_)
                 | Self::Add { .. }
                 | Self::UseCodeForBlockedLogin(_)
-                | Self::LinkStart(_)
+                | Self::UseCodeInstead(_)
+                | Self::LinkStart
+                | Self::LinkBrowse
+                | Self::LinkFound(..)
+                | Self::LinkAgent(_)
                 | Self::RelinkAntigravityHome(_)
                 | Self::LinkCommit
                 | Self::CancelLogin(_)
@@ -2747,7 +2913,8 @@ impl Action {
                 | Self::Unarchive(_)
                 | Self::Menu(Some(_))
                 | Self::AddMenu(true)
-                | Self::OwnCodexConfig(_)
+                | Self::OwnSettings(..)
+                | Self::OwnSettingsDiscard(_)
                 | Self::Sort(_)
                 | Self::Collapse(_)
                 | Self::History(_)
@@ -2934,9 +3101,7 @@ pub(super) enum ChipTone {
 
 impl ChipTone {
     /// How current figures read, from the provider's own verdict and from
-    /// how full the window the chip leads with is. Healthy accounts keep the
-    /// accent every gauge shares, so only an account in trouble stands out
-    /// along the bar.
+    /// how full the window the chip leads with is.
     fn of_usage(status: UsageStatus, used: f32) -> Self {
         if status == UsageStatus::Limited || used > design::BUDGET_CRITICAL {
             Self::Exhausted
@@ -2947,48 +3112,22 @@ impl ChipTone {
         }
     }
 
-    /// The color the chip's gauge takes, or `None` for the gauges' accent.
-    pub(super) fn color(self) -> Option<fn(&cosmic::Theme) -> cosmic::iced::Color> {
-        match self {
-            Self::Low | Self::Attention => Some(design::warning_color),
-            Self::Exhausted => Some(design::destructive_color),
-            Self::Current | Self::Stale => None,
-        }
-    }
-
-    /// The tone of the chip's ring: muted when stale, so an out-of-date
-    /// figure never takes the accent of a live one, even where the ring is
-    /// shown without the chip's text.
+    /// The tone of the chip's ring: the accent every gauge shares however
+    /// little is left, which the fill says, and muted when stale, so an
+    /// out-of-date figure never reads as a live one.
     pub(super) fn ring_tone(self) -> Option<design::Tone> {
-        match self {
-            Self::Stale => Some(design::Tone::Themed(design::muted_color)),
-            tone => tone.color().map(design::Tone::Themed),
-        }
+        (self == Self::Stale).then_some(design::Tone::Themed(design::muted_color))
     }
 
-    /// The figure beside the chip's gauge. The gauge carries the tone; the
-    /// figure stays in ordinary ink, because a low allowance said twice, in a
-    /// coloured ring and coloured words, shouted where a glance is enough.
+    /// The figure beside the chip's gauge: ordinary ink, or a caption's own
+    /// muted ink when stale. What an account has left is no alarm, so its
+    /// words say it is low or out and its color doesn't.
     pub(super) fn text_class(self) -> cosmic::theme::Text {
         match self {
             Self::Current | Self::Low | Self::Attention | Self::Exhausted => {
                 cosmic::theme::Text::Default
             }
-            // A caption's own muted ink.
             Self::Stale => cosmic::theme::Text::Custom(design::muted_text),
-        }
-    }
-
-    /// A figure where only an account in trouble says so, such as the status
-    /// bar's: there a healthy account is one quiet figure, so the words take
-    /// the warning too and can be read from across the window. A state such as
-    /// "Signed out" says it in words already and stays quiet.
-    pub(super) fn alert_class(self) -> cosmic::theme::Text {
-        match self {
-            Self::Low => cosmic::theme::Text::Custom(design::warning_text),
-            Self::Exhausted => cosmic::theme::Text::Custom(design::destructive_text),
-            Self::Attention => cosmic::theme::Text::Custom(design::muted_text),
-            Self::Current | Self::Stale => self.text_class(),
         }
     }
 
@@ -2997,15 +3136,20 @@ impl ChipTone {
         matches!(self, Self::Low | Self::Exhausted | Self::Attention)
     }
 
-    /// Detailed bars retain their accent while current and healthy.
+    /// The tone of a detailed bar, as [`Self::ring_tone`] has it.
     fn bar_tone(self) -> design::Tone {
-        design::Tone::Themed(match self {
-            Self::Current => design::accent_color,
-            Self::Stale => design::muted_color,
-            Self::Low | Self::Attention => design::warning_color,
-            Self::Exhausted => design::destructive_color,
-        })
+        self.ring_tone()
+            .unwrap_or(design::Tone::Themed(design::accent_color))
     }
+}
+
+/// Why an account takes no work, in the words of its row.
+struct Stopped {
+    words: &'static str,
+    /// Whether for want of usage, which leaves its ring empty.
+    out: bool,
+    /// When it does again, where that is known.
+    back: Option<Millis>,
 }
 
 /// What an account's chip says.
@@ -3081,20 +3225,11 @@ pub(super) struct ShorterSummary {
     /// e.g. `"5-hour: 80% left"`, `"5-hour: 6% left · 55m"`, or
     /// `"5-hour: out until 11:56"`.
     pub text: String,
-    /// Where the figure ends, before a possible reset countdown.
-    figure_end: usize,
-    /// Quiet muted ink (`Stale`) when calm or stale, warning (`Low`) past
-    /// `BUDGET_CRITICAL`, and destructive (`Exhausted`) when used up.
+    /// `Stale` when calm or stale, `Low` past `BUDGET_CRITICAL`, and
+    /// `Exhausted` when used up.
     pub tone: ChipTone,
     /// Current and next to its end (`> BUDGET_CRITICAL`) or used up.
     pub warns: bool,
-}
-
-impl ShorterSummary {
-    /// The limit and its figure, when a forecast takes the countdown's place.
-    pub(super) fn figure(&self) -> &str {
-        &self.text[..self.figure_end]
-    }
 }
 
 fn shorter_summary(
@@ -3141,7 +3276,6 @@ fn shorter_summary_from(
             false,
         ),
     };
-    let figure_end = text.len();
     if let Some(countdown) = countdown {
         text.push_str(" · ");
         text.push_str(&countdown);
@@ -3149,7 +3283,6 @@ fn shorter_summary_from(
     Some(ShorterSummary {
         preview_key: preview_window_key(account.account.provider, shorter),
         text,
-        figure_end,
         tone,
         warns,
     })
@@ -3214,7 +3347,12 @@ fn unread_usage(account: &AccountState, now: Millis) -> String {
 fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
     let key = match provider {
         Provider::Claude => account::claude::stable_window_key(&window.key),
-        Provider::Codex | Provider::Omp | Provider::Antigravity | Provider::Muse => &window.key,
+        Provider::Codex
+        | Provider::Omp
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::OpenCode
+        | Provider::Vibe => &window.key,
     };
     format!("window:{key}")
 }
@@ -3610,22 +3748,14 @@ fn chip_with_window(
             } else {
                 (figure.text.clone(), as_of.clone().or(remaining))
             };
-            let waiting = snapshot.waiting_window(now);
-            let mut tooltip = RichTip::new(name.to_owned());
-            for listed in snapshot.ordered_windows() {
-                let row = window_row_at(snapshot, listed, now, mode);
-                tooltip = tooltip.row(
-                    if status == UsageStatus::Limited
-                        && waiting.is_some_and(|waiting| std::ptr::eq(waiting, listed))
-                    {
-                        row.warning()
-                    } else {
-                        row
-                    },
-                );
-            }
+            let mut tooltip = RichTip::new(name.to_owned()).rows(
+                snapshot
+                    .ordered_windows()
+                    .into_iter()
+                    .map(|listed| window_row_at(snapshot, listed, now, mode)),
+            );
             if status == UsageStatus::Limited {
-                tooltip = tooltip.warning("Limited until it resets.");
+                tooltip = tooltip.note("Limited until it resets.");
             }
             if let Some(as_of) = as_of.as_ref() {
                 tooltip = tooltip.note(format!("Figures {as_of}"));
@@ -3658,14 +3788,13 @@ fn chip_with_window(
 
 /// A usage window as a tooltip row: its figure, and when it resets. A reset
 /// within the day reads as a countdown; a later one, as the day it falls on,
-/// since the status bar already counts it down. An allowance run out reads
-/// as a warning.
+/// since the status bar already counts it down.
 fn window_row(
     window: &UsageWindow,
     mode: AccountUsageDisplay,
     now_seconds: i64,
 ) -> TipRow<'static> {
-    let row = TipRow::new(
+    TipRow::new(
         account::display_window_label(window).into_owned(),
         usage_figure(window.used, mode).text,
     )
@@ -3675,12 +3804,7 @@ fn window_row(
         } else {
             format!("resets {}", account::format_local_moment(at, now_seconds))
         }
-    }));
-    if window.used >= 1.0 {
-        row.warning()
-    } else {
-        row
-    }
+    }))
 }
 
 fn window_row_at(
@@ -3928,7 +4052,7 @@ fn account_gauge_for_focus(
     if limited {
         notes.push((
             "This account can't be used until a limit resets.".to_owned(),
-            TipTone::Warning,
+            TipTone::Primary,
         ));
     }
     if old {
@@ -4349,6 +4473,8 @@ struct ProviderChoices {
     /// Every account of the provider in list order, archived ones too,
     /// which a conversation can still be running on.
     accounts: Vec<Choice>,
+    /// The places of `accounts` in the order they are offered: by name.
+    order: Vec<usize>,
     /// The first account at each home.
     by_home: BTreeMap<PathBuf, usize>,
     system: Option<usize>,
@@ -4362,10 +4488,9 @@ struct ProviderChoices {
 /// How long an account's leading limit has until it resets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ResetCountdown {
-    /// Such as `2d 16h`, or `resets in 2d 16h` where it follows the age of an
-    /// old figure, which a bare time would read as part of.
+    /// Such as `resets in 2d 16h`.
     pub text: String,
-    /// Which limit it is of, such as `5-hour: resets in 2h 14m`.
+    /// Which limit it is of and the moment, such as `5-hour: resets 18:00`.
     pub tip: String,
 }
 
@@ -4405,6 +4530,7 @@ impl ProviderChoices {
         let mut choices = Self {
             provider,
             accounts: Vec::new(),
+            order: Vec::new(),
             by_home: BTreeMap::new(),
             system: None,
             system_exports_home: false,
@@ -4472,11 +4598,11 @@ impl ProviderChoices {
                             .is_some_and(|at| at > unix_seconds(state.now_ms))
                 })
                 .and_then(|window| {
-                    let left = reset_countdown(window, state.now_ms)?;
-                    let sentence = format!("resets in {left}");
+                    let moment =
+                        account::format_local_moment(window.resets_at?, unix_seconds(state.now_ms));
                     Some(ResetCountdown {
-                        tip: format!("{}: {sentence}", account::summary_label(window)),
-                        text: if age.is_some() { sentence } else { left },
+                        text: format!("resets in {}", reset_countdown(window, state.now_ms)?),
+                        tip: format!("{}: resets {moment}", account::summary_label(window)),
                     })
                 });
             let readings = match (snapshot, summary) {
@@ -4543,6 +4669,10 @@ impl ProviderChoices {
                 conflict_free: state.login_conflict(account).is_none(),
             });
         }
+        choices.order = (0..choices.accounts.len()).collect();
+        choices
+            .order
+            .sort_by_cached_key(|index| name_order(&choices.accounts[*index].label));
         choices
     }
 
@@ -4581,8 +4711,8 @@ pub(super) struct ChatAccount<'a> {
 }
 
 impl ChatAccount<'_> {
-    /// When the first limit will run out at the current pace.
-    pub(super) fn outlook(&self) -> Option<forecast::Outlook> {
+    /// Where the first limit to run out is heading, in a sentence.
+    pub(super) fn outlook(&self) -> Option<String> {
         forecast::outlook(self.forecasts, now_ms() / 1_000)
     }
 }
@@ -4592,6 +4722,8 @@ impl ChatAccount<'_> {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct AccountChoices<'a> {
     accounts: &'a [Choice],
+    /// Their places, in the order they are offered.
+    order: &'a [usize],
     current: Option<usize>,
     /// Whether each says how long it has until its limit resets.
     says_reset: bool,
@@ -4606,7 +4738,8 @@ impl<'a> AccountChoices<'a> {
 
     pub(super) fn iter(self) -> AccountChoicesIter<'a> {
         AccountChoicesIter {
-            accounts: self.accounts.iter().enumerate(),
+            accounts: self.accounts,
+            order: self.order.iter(),
             current: self.current,
             says_reset: self.says_reset,
             forecasts: self.forecasts,
@@ -4628,7 +4761,8 @@ impl<'a> IntoIterator for AccountChoices<'a> {
 }
 
 pub(super) struct AccountChoicesIter<'a> {
-    accounts: std::iter::Enumerate<std::slice::Iter<'a, Choice>>,
+    accounts: &'a [Choice],
+    order: std::slice::Iter<'a, usize>,
     current: Option<usize>,
     says_reset: bool,
     forecasts: Option<&'a forecast::Forecasts>,
@@ -4640,7 +4774,10 @@ impl<'a> Iterator for AccountChoicesIter<'a> {
     fn next(&mut self) -> Option<Self::Item> {
         let (current, says_reset) = (self.current, self.says_reset);
         let forecasts = self.forecasts;
-        self.accounts
+        let accounts = self.accounts;
+        self.order
+            .by_ref()
+            .map(|index| (*index, &accounts[*index]))
             .find(|(index, choice)| choice.listed && (choice.present || current == Some(*index)))
             .map(|(index, choice)| ChatAccount {
                 id: &choice.id,
@@ -4692,10 +4829,6 @@ pub(super) struct ChatAccounts<'a> {
     pub rerouted: Option<&'static str>,
 }
 
-fn missing_device_cli(provider: Provider, device: &str) -> String {
-    format!("{} isn’t installed on {device}", probe::cli_name(provider))
-}
-
 /// The settings, by name, that the new account at `home` was made without.
 /// Reads its files, so never on the interface thread.
 fn left_out_names(provider: Provider, system: Option<&Path>, home: &Path) -> Vec<String> {
@@ -4723,12 +4856,6 @@ fn read_left_out(provider: Provider, key: uuid::Uuid, home: PathBuf) -> Task<Mes
         .unwrap_or_default();
         Message::AccountUi(Action::LoginLeftOut { key, left_out })
     })
-}
-
-fn browser_login_available() -> Result<(), String> {
-    let path = crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string())?;
-    check_browser_login_host(&path)?;
-    account::login::check_callback_port()
 }
 
 /// Whether another sign-in, or another program, holds what Codex's browser

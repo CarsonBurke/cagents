@@ -184,6 +184,7 @@ impl Cagents {
             existence: Existence::Open,
             kind: CardKind::PullRequests(view.clone()),
         };
+        let source = self.placement_anchor();
         let (index, durable_index) = self.pane_insertion_indices();
         let durable = Arc::make_mut(&mut self.durable);
         durable.cards.insert(durable_index, card);
@@ -198,6 +199,7 @@ impl Cagents {
         }
         self.set_presence(card_id, Exposure::Visible, Residency::Hot);
         self.register_channel_card(card_id);
+        self.retain_beside_local(card_id, source);
         let mut pane = self.pull_request_pane(&view);
         pane.review.name_lists_after_pane(card_name(card_id));
         self.cards
@@ -395,12 +397,8 @@ impl Cagents {
         ) {
             pane.pending_number = None;
             pane.branch = None;
-            // Opened again, it is seen again, and one the daemon couldn't
-            // keep the last time is told once more.
-            pane.read = None;
             pane.opened_file = None;
         }
-        let attends = attends(&action);
         // One opened with the pointer leaves the keyboard where it was.
         let selects = matches!(&action, pull_request_review::Action::SelectFile(_));
         let from_row = selects && !crate::interaction::pointer_pressed_last();
@@ -425,14 +423,6 @@ impl Cagents {
             }
             _ => (asked, false),
         };
-        let wanted = match &action {
-            pull_request_review::Action::Open(target) => Some(target.pull_request.number),
-            pull_request_review::Action::OpenNumber(number)
-            | pull_request_review::Action::ShowDescription(number)
-            | pull_request_review::Action::ShowPage(number, _)
-            | pull_request_review::Action::ReviewChanges(number) => Some(*number),
-            _ => None,
-        };
         // A step to another file, also from a file's last change, closes a
         // comment nothing is written in, and leaves any other with its file.
         // What had the keyboard goes with it.
@@ -455,13 +445,6 @@ impl Cagents {
         // The keyboard comes back to the box from a file, and from a button
         // that marked the pull request.
         pane.focus_answer |= pane.from_candidates.is_some() && returns;
-        // A draft can keep the pane from opening another. The person asked
-        // for that one, not for what is new in this.
-        let refused = wanted.is_some_and(|wanted| {
-            let shown = pane.review.target();
-            shown.is_some_and(|shown| shown.pull_request.number != wanted)
-        });
-        pane.attended |= attends && !refused;
         let observed_reads = pane.review.take_observed_reads();
         // Files listed beside one have served their purpose once it is left,
         // where they leave no room to read it.
@@ -570,7 +553,6 @@ impl Cagents {
         }
         self.cancel_stale_pr_creations();
         tasks.push(self.complete_closed_projects());
-        tasks.push(self.pull_request_read(card));
         if from_row || comment_left {
             tasks.push(self.read_opened_file(card));
         }
@@ -683,6 +665,7 @@ impl Cagents {
             .sidebar_model
             .project(view.project)
             .is_some_and(|project| project.kind == ProjectKind::Folder)
+            || self.outside_folder(&view).is_some()
         {
             RepositoryRuntime::new_directory(view)
         } else {
@@ -760,9 +743,22 @@ impl Cagents {
     }
 
     pub(super) fn folder_scope(&self, key: &ActiveWorktreeKey) -> bool {
-        self.sidebar_model
-            .project(key.project_id)
-            .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+        key.is_outside_projects()
+            || self
+                .sidebar_model
+                .project(key.project_id)
+                .is_some_and(|project| project.folder_key().as_ref() == Some(key))
+    }
+
+    /// The folder `view` shows the files of, where nothing Projects lists
+    /// holds it, as Show files opens one. An editor on one file isn't on its
+    /// folder, and one that names a repository apart from its folder shows
+    /// that repository.
+    pub(super) fn outside_folder(&self, view: &RepositoryView) -> Option<ActiveWorktreeKey> {
+        (view.selected_file.is_none()
+            && view.repository == view.worktree
+            && self.lies_outside_projects(&view.worktree))
+        .then(|| ActiveWorktreeKey::outside_projects(view.worktree.clone()))
     }
 
     pub(super) fn active_folder_scope(&self) -> bool {
@@ -945,52 +941,6 @@ fn unfenced(
         action = inner;
     }
     action
-}
-
-/// Whether the person is looking at the pull request as they do this, unlike
-/// a read that comes back or a refresh.
-fn attends(action: &pull_request_review::Action) -> bool {
-    use pull_request_review::{Action, discussion_ui::Action as Discussion};
-    match action {
-        Action::Fenced { action, .. } | Action::BrowserFenced { action, .. } => {
-            return attends(action);
-        }
-        Action::Description(action) => return !action.is_completion(),
-        Action::Activity(action) => return !action.is_completion(),
-        Action::Issues(action) => return !action.is_completion(),
-        Action::Discussion(action) => {
-            return !matches!(
-                unfenced(action),
-                Discussion::Loaded { .. }
-                    | Discussion::Finished { .. }
-                    | Discussion::Reanchored { .. }
-                    | Discussion::HandedOver(_)
-                    | Discussion::PutBack { comment: None, .. }
-            );
-        }
-        _ => {}
-    }
-    matches!(
-        action,
-        Action::Select(_)
-            | Action::Open(_)
-            | Action::OpenNumber(_)
-            | Action::ShowDescription(_)
-            | Action::ShowPage(..)
-            | Action::ReviewChanges(_)
-            | Action::Merge(_)
-            | Action::Refresh
-            | Action::SelectFile(_)
-            | Action::NextFile
-            | Action::PreviousFile
-            | Action::NextUnviewed
-            | Action::NextChange
-            | Action::PreviousChange
-            | Action::ToggleViewed(_)
-            | Action::SetDirectoryViewed { .. }
-            | Action::MarkViewedAndAdvance
-            | Action::ShowWhole { .. }
-    )
 }
 
 /// The picture a pull request's description shows, from the commit in the
@@ -1926,62 +1876,6 @@ mod tests {
                 read(&mut app);
             }
         }
-    }
-
-    /// What a refresh brings under a pane left open is read once the person
-    /// does something there.
-    #[test]
-    fn a_pull_request_is_read_when_the_person_looks_at_it() {
-        let (mut app, _) = pull_request_test_app(&[7]);
-        app.refresh_ui.focused = true;
-        drop(app.workspace.resize_viewport(3000.0));
-        let card = open_review(&mut app);
-        assert_eq!(
-            app.workspace.visibility(card),
-            Some(VisibilityClass::Visible)
-        );
-        let act = |app: &mut Cagents, action| {
-            drop(app.apply_pull_request_review(card, action));
-            let read = pane(app, card).read.as_ref();
-            read.map(|(_, commit)| commit.clone())
-        };
-        let commit = |letter: &str| Some(letter.repeat(40));
-        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
-
-        let files = ["a.rs", "b.rs"].map(|file| review::entry(file, ChangeKind::Modified));
-        let mut pushed = review::loaded(files.into(), Vec::new());
-        pushed.pull_request = review::pull_request(7);
-        pushed.range.number = 7;
-        pushed.range.head = crate::repository::Oid::parse("d".repeat(40)).unwrap();
-        pushed.context.head_oid = "d".repeat(40);
-        let Some(CardRuntime::PullRequests(open)) = app.cards.get_mut(&card) else {
-            panic!("a pull request pane");
-        };
-        review::finish_load(&mut open.review, pushed);
-        assert_eq!(act(&mut app, Action::DismissNotice), commit("a"));
-        assert_eq!(act(&mut app, Action::NextFile), commit("d"));
-    }
-
-    #[test]
-    fn answering_a_pull_request_is_looking_at_it_and_a_reply_from_github_is_not() {
-        use crate::pull_request_review::{
-            discussion::Outcome, discussion_ui::Action as Discussion,
-        };
-        let fenced = |action| {
-            Action::Discussion(Discussion::Fenced {
-                generation: 1,
-                authority_revision: 1,
-                action: Box::new(action),
-            })
-        };
-        assert!(attends(&fenced(Discussion::PostComment)));
-        assert!(attends(&Action::Discussion(Discussion::ConfirmSubmit)));
-        assert!(attends(&Action::Refresh));
-        assert!(!attends(&Action::RefreshIfDue(std::time::Instant::now())));
-        assert!(!attends(&fenced(Discussion::Finished {
-            generation: 1,
-            outcome: Outcome::Unknown(String::new()),
-        })));
     }
 
     /// What a review says is above what is on show while its files are

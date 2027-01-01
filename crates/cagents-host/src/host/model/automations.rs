@@ -110,6 +110,25 @@ pub(super) const DEFINITIONS: [(&str, &str, &str); 4] = [
     ("automation_proposals", "record", "$.definition"),
 ];
 
+/// Has nothing saved name the built-in `key`, for an older daemon that doesn't
+/// know it, and has it offered again after an upgrade.
+pub(super) fn forget_builtin(key: &str) -> String {
+    let mut batch = format!(
+        "UPDATE automations SET builtin = NULL WHERE builtin = '{key}';
+         UPDATE automations SET summary = json_remove(summary, '$.builtin')
+             WHERE json_valid(summary) AND json_extract(summary, '$.builtin.key') = '{key}';
+         DELETE FROM automation_builtins_added WHERE key = '{key}';"
+    );
+    for (table, column, path) in DEFINITIONS {
+        batch.push_str(&format!(
+            "UPDATE {table} SET {column} = json_remove({column}, '{path}.builtin')
+                 WHERE json_valid({column})
+                   AND json_extract({column}, '{path}.builtin.key') = '{key}';"
+        ));
+    }
+    batch
+}
+
 /// Undoes [`migrate_when`] for an older daemon, which knows only schedules
 /// and manual runs. An automation an event started has no schedule it could
 /// keep, so it becomes a removed one, its history kept, with a schedule it
@@ -1238,7 +1257,7 @@ impl Registry {
             )
             .optional()
             .map_err(|e| e.to_string())?
-            .ok_or(RUN_DETAILS_EXPIRED)?;
+            .ok_or(crate::automations::RUN_DETAILS_EXPIRED)?;
         let mut firing = read_firing(&self.db, id)?;
         let mut definition = firing_definition(&self.db, &firing)?;
         if firing.name.is_empty() {
@@ -1295,7 +1314,7 @@ impl Registry {
             )
             .optional()
             .map_err(|e| e.to_string())?
-            .ok_or(RUN_DETAILS_EXPIRED)?;
+            .ok_or(crate::automations::RUN_DETAILS_EXPIRED)?;
         self.automation_run_detail(
             id.parse()
                 .map_err(|_| "Stored automation firing identity is invalid")?,
@@ -3223,38 +3242,77 @@ impl Registry {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let mut automation = read_automation(&tx, id)?;
+        let automation = read_automation(&tx, id)?;
         require_revision(&automation, expected_revision)?;
-        if automation.active_firing.is_some() || automation.blocked.is_some() {
-            return Err("Cancel and confirm the active or interrupted run has closed before removing this automation".into());
-        }
-        require_closed_reuse(&tx, &automation)?;
-        let target_identity =
-            read_target_identity(&tx, automation.id, automation.execution_revision)?;
-        automation.revision = automation
-            .revision
-            .checked_add(1)
-            .ok_or("Automation revision overflow")?;
-        automation.execution_revision = automation.revision;
-        automation.enabled = false;
-        automation.next = None;
-        automation.updated_ms = now_ms;
-        write_revision(&tx, &automation, &target_identity)?;
-        write_automation(&tx, &automation)?;
-        automation_audit::record(&tx, &automation, LifecycleCause::Removed, None)?;
-        tx.execute(
-            "UPDATE automations SET deleted_ms=?2 WHERE id=?1",
-            params![id.to_string(), now_ms],
-        )
-        .map_err(|error| error.to_string())?;
-        history::prune_with_cache(
-            &tx,
-            &self.validated_schema_cookie,
-            Some(automation.id),
-            now_ms,
-            crate::automations::HISTORY_RETAINED_ROWS,
-        )?;
+        remove_in(&tx, &self.validated_schema_cookie, automation, now_ms)?;
         tx.commit().map_err(|error| error.to_string())
+    }
+
+    /// Removes the automation that is the built-in `key`, which is no longer
+    /// offered, if it is off, never ran and is [as it
+    /// came](crate::automations::builtin::untouched), and returns its ID. Looks
+    /// only once, so that one added later stays. The built-in counts as added
+    /// from then on, so that a release that still has it doesn't bring it back.
+    pub(crate) fn retire_builtin(
+        &mut self,
+        key: &str,
+        now_ms: u64,
+    ) -> Result<Option<Uuid>, String> {
+        use crate::automations::builtin;
+        let retirement = builtin::retirement(key);
+        if self.builtin_added(&retirement)? {
+            return Ok(None);
+        }
+        let id = self.builtin_automation(key)?;
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let mut removed = None;
+        if let Some(id) = id {
+            // A merge is remembered for longer than its run.
+            let ran: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM automation_firings WHERE automation=?1)
+                         OR EXISTS(SELECT 1 FROM automation_merge_starts WHERE automation=?1)",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .map_err(|error| error.to_string())?;
+            // What the person last chose, where cagents turned it off since.
+            let chosen: Option<String> = tx
+                .query_row(
+                    "SELECT cause FROM (
+                         SELECT sequence, CASE WHEN json_valid(record)
+                             THEN json_extract(record, '$.cause') END AS cause
+                         FROM automation_lifecycle WHERE automation=?1)
+                     WHERE cause IN ('enabled', 'disabled') ORDER BY sequence DESC LIMIT 1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let left_on = chosen.as_deref() == Some("enabled");
+            // One that can't be read isn't known to be as it came.
+            if let Ok(automation) = read_automation(&tx, id)
+                && !ran
+                && !automation.enabled
+                && !left_on
+                && builtin::untouched(&automation.definition)
+            {
+                remove_in(&tx, &self.validated_schema_cookie, automation, now_ms)?;
+                removed = Some(id);
+            }
+        }
+        for key in [key, &retirement] {
+            tx.execute(
+                "INSERT OR IGNORE INTO automation_builtins_added(key, added_ms) VALUES (?1, ?2)",
+                params![key, now_ms as i64],
+            )
+            .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(removed)
     }
 
     pub(crate) fn automation_history(
@@ -3630,6 +3688,43 @@ pub(super) fn create_automation_with_id(
     write_revision(tx, &automation, &target_identity)?;
     automation_audit::record(tx, &automation, LifecycleCause::Created, None)?;
     Ok(automation)
+}
+
+/// Leaves a tombstone of `automation`, and its history.
+fn remove_in(
+    tx: &Transaction<'_>,
+    schema_cookie: &super::schema::CookieCache,
+    mut automation: Automation,
+    now_ms: u64,
+) -> Result<(), String> {
+    if automation.active_firing.is_some() || automation.blocked.is_some() {
+        return Err("Cancel and confirm the active or interrupted run has closed before removing this automation".into());
+    }
+    require_closed_reuse(tx, &automation)?;
+    let target_identity = read_target_identity(tx, automation.id, automation.execution_revision)?;
+    automation.revision = automation
+        .revision
+        .checked_add(1)
+        .ok_or("Automation revision overflow")?;
+    automation.execution_revision = automation.revision;
+    automation.enabled = false;
+    automation.next = None;
+    automation.updated_ms = now_ms;
+    write_revision(tx, &automation, &target_identity)?;
+    write_automation(tx, &automation)?;
+    automation_audit::record(tx, &automation, LifecycleCause::Removed, None)?;
+    tx.execute(
+        "UPDATE automations SET deleted_ms=?2 WHERE id=?1",
+        params![automation.id.to_string(), now_ms],
+    )
+    .map_err(|error| error.to_string())?;
+    history::prune_with_cache(
+        tx,
+        schema_cookie,
+        Some(automation.id),
+        now_ms,
+        crate::automations::HISTORY_RETAINED_ROWS,
+    )
 }
 
 fn read_automation(db: &Connection, id: Uuid) -> Result<Automation, String> {
@@ -5504,9 +5599,6 @@ fn read_definition(db: &Connection, id: Uuid, revision: u64) -> Result<Definitio
         .map_err(|error| error.to_string())?;
     decode(&record)
 }
-/// An alert or a row on screen can outlive the history entry it points to.
-const RUN_DETAILS_EXPIRED: &str =
-    "This run's details are no longer available. Older run history is removed over time.";
 
 fn read_firing(db: &Connection, id: Uuid) -> Result<Firing, String> {
     let record = db

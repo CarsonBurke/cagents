@@ -42,6 +42,16 @@ pub struct SendArgs {
 }
 
 #[derive(Debug, clap::Args)]
+pub struct SendCommandArgs {
+    #[command(flatten)]
+    pub send: SendArgs,
+    /// Send even where it wakes a long inactive chat with a large context,
+    /// which is otherwise refused with exit code 6.
+    #[arg(long)]
+    pub anyway: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub struct AskArgs {
     #[command(flatten)]
     pub send: SendArgs,

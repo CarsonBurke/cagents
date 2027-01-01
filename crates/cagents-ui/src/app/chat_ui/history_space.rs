@@ -30,6 +30,25 @@ struct Edge {
     at: u64,
 }
 
+impl Edge {
+    fn item(self, rows: &[Arc<chat::Item>]) -> Option<&str> {
+        match self.page {
+            view::Page::Earlier => rows.first(),
+            view::Page::Newer | view::Page::Latest => rows.last(),
+        }
+        .map(|row| row.id.as_str())
+    }
+}
+
+/// The end of the window when a page was asked for, and the raw item at that
+/// end so rehydration after eviction or a slide at the live end cannot clear
+/// the wait prematurely.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Requested {
+    edge: Edge,
+    boundary: Option<String>,
+}
+
 /// What was asked for because its space is on screen.
 #[derive(Default)]
 pub(super) struct Asked {
@@ -41,6 +60,9 @@ pub(super) struct Asked {
     /// What another reader of the chat moved the window off, since this one
     /// last moved.
     taken: Option<Taken>,
+    /// The edge as it was when asked for. Only new rows there answer a
+    /// request. Reading ahead can change the counts but leave the same rows.
+    requested: Option<Requested>,
     /// The moves this app asked for whose windows are still to arrive, and
     /// when that was last asked for or granted.
     coming: Option<(usize, Instant)>,
@@ -72,6 +94,25 @@ struct Attempt {
     failed: bool,
 }
 
+/// What a chat said and held as its earlier messages were asked for.
+#[derive(Default)]
+pub(super) struct AskedOver {
+    asked: bool,
+    error: Option<String>,
+    /// The first item, by its ID.
+    first: Option<String>,
+}
+
+/// Whether `error` may be why the agent ended. That it did can be published
+/// after the error itself.
+pub(super) fn ends_agent(snapshot: &Snapshot, error: &str) -> bool {
+    snapshot.exited || failure::says_agent_ended(error)
+}
+
+fn first_item(snapshot: &Snapshot) -> Option<String> {
+    snapshot.items.first().map(|item| item.id.clone())
+}
+
 /// A page that is not asked for again by itself.
 pub(super) struct PageFailure {
     pub(super) page: view::Page,
@@ -96,7 +137,10 @@ pub(super) enum HistoryNotice {
         returns: bool,
     },
     /// The chat isn't running, and nothing it left behind has it.
-    NotKept,
+    NotKept {
+        /// Whether resuming it can't bring it back either.
+        gone: bool,
+    },
     Failed {
         page: view::Page,
         cause: Cause,
@@ -112,6 +156,11 @@ pub(super) enum Cause {
 }
 
 impl Asked {
+    #[cfg(test)]
+    pub(super) fn requested(&self) -> Option<view::Page> {
+        self.requested.as_ref().map(|requested| requested.edge.page)
+    }
+
     pub(super) fn reader_moved(&mut self) {
         self.last = None;
         self.way = None;
@@ -132,7 +181,9 @@ impl Asked {
         if let Some((moves, _)) = &mut self.coming {
             *moves -= 1;
         }
-        self.coming.take_if(|(moves, _)| *moves == 0);
+        if self.coming.take_if(|(moves, _)| *moves == 0).is_some() {
+            self.requested = None;
+        }
     }
 
     /// The window moved. Whether that is what this app asked for. A request
@@ -211,17 +262,29 @@ impl Runtime {
         let moves = !follows
             || page == Some(view::Page::Earlier)
             || sought.is_some_and(|index| index < shown.history.before);
-        let asked = &mut self.history_space;
-        asked.taken = None;
+        self.history_space.taken = None;
         if moves {
+            let items = self
+                .logical_prose
+                .raw_items()
+                .unwrap_or(&self.snapshot.items);
+            let requested = self.requested_page(page, sought).map(|page| {
+                let edge = self.edge(page);
+                Requested {
+                    edge,
+                    boundary: edge.item(items).map(str::to_owned),
+                }
+            });
+            let asked = &mut self.history_space;
             // Even a new destination on the same side gets its whole wait
             // from when the daemon accepts this request.
             asked.watched = None;
+            asked.requested = requested;
             let before = asked.coming.map_or(0, |(moves, _)| moves);
             asked.coming = Some((before + 1, Instant::now()));
         }
         if follows {
-            asked.holding = Some(Instant::now());
+            self.history_space.holding = Some(Instant::now());
         }
         moves
     }
@@ -257,6 +320,35 @@ impl Runtime {
         {
             self.history_space.last = None;
             self.history_space.failure = None;
+        }
+    }
+
+    /// Compare store rows before projection joins parts of one long message.
+    /// A change in the number of cached items alone is not the requested page,
+    /// nor is a same-generation rehydration or a live-end slide onto an item
+    /// that was already in the window.
+    pub(super) fn observe_requested_page(&mut self, next: &chat::Snapshot) {
+        let Some(requested) = &self.history_space.requested else {
+            return;
+        };
+        if next.generation == self.snapshot.generation {
+            return;
+        }
+        let items = self
+            .logical_prose
+            .raw_items()
+            .unwrap_or(&self.snapshot.items);
+        let next_boundary = requested.edge.item(&next.items);
+        let moved_to_new = next_boundary != requested.boundary.as_deref()
+            && (self.presentation_evicted
+                || next_boundary.is_none_or(|id| !items.iter().any(|item| item.id == id)));
+        // An earlier seek can arrive after this one was accepted.
+        if moved_to_new
+            && self
+                .sought
+                .is_none_or(|index| Self::window_row(next, index).is_some())
+        {
+            self.history_space.requested = None;
         }
     }
 
@@ -349,7 +441,9 @@ impl Runtime {
         }
         let failure = self.page_failure().filter(|failure| failure.page == page)?;
         Some(match self.history_kept_back() {
-            Some(_) => HistoryNotice::NotKept,
+            Some(reason) => HistoryNotice::NotKept {
+                gone: reason == chat::failure::HISTORY_NOT_SAVED,
+            },
             None => HistoryNotice::Failed {
                 page,
                 cause: match failure.reason {
@@ -361,41 +455,43 @@ impl Runtime {
         })
     }
 
+    /// A seek inside the loaded window can just hold it in place.
+    fn requested_page(&self, page: Option<view::Page>, sought: Option<u64>) -> Option<view::Page> {
+        match page {
+            Some(view::Page::Latest) => Some(view::Page::Newer),
+            Some(page) => Some(page),
+            None => {
+                let index = sought?;
+                let before = self.snapshot.history.before;
+                if index < before {
+                    return Some(view::Page::Earlier);
+                }
+                (index - before >= self.window_items().count() as u64).then_some(view::Page::Newer)
+            }
+        }
+    }
+
     /// The page that is still missing now that `pending`, which was to load
     /// it, failed: the provider's, or one whose space is on screen. A seek
     /// can also only hold the window where it is.
     pub(super) fn space_left_by(&self, pending: &commands::PendingCommand) -> Option<view::Page> {
         let scroll = self.parent_scroll();
         let provider_page = pending.page == Some(view::Page::Earlier)
-            && self.snapshot.history.unfetched.unwrap_or(0) > 0;
+            && (self.snapshot.history.unfetched.unwrap_or(0) > 0 || self.offers_earlier());
         let provider_seek =
             pending.seeks() && self.deferred_page == Some(HistoryNavigation::ContinueSeek);
         if provider_page || provider_seek {
             return Some(view::Page::Earlier);
         }
-        match pending.page {
-            Some(view::Page::Latest) => {
-                Some(view::Page::Newer).filter(|page| scroll.shows_space(*page))
-            }
-            Some(page) => Some(page).filter(|page| scroll.shows_space(*page)),
-            None => {
-                let before = self.snapshot.history.before;
-                let loaded = before..before + self.window_items().count() as u64;
-                let index = pending.sought().filter(|index| !loaded.contains(index))?;
-                let page = if index < loaded.start {
-                    view::Page::Earlier
-                } else {
-                    view::Page::Newer
-                };
-                Some(page).filter(|page| scroll.shows_space(*page))
-            }
-        }
+        self.requested_page(pending.page, pending.sought())
+            .filter(|page| scroll.shows_space(*page))
     }
 
     /// A page that never came ends its own navigation just as a refused one
     /// does. Otherwise Home and a provider seek keep asking for the same
     /// page outside the retry limit. A newer gesture still gets its turn.
     pub(super) fn history_request_failed(&mut self) {
+        self.history_space.requested = None;
         self.page_request = None;
         self.earlier_asked = None;
         self.later_asked = None;
@@ -439,21 +535,106 @@ impl Runtime {
         }
     }
 
+    /// Remembers what the chat says and holds as earlier messages are asked
+    /// for, by which [`Self::refusal_in`] knows how that ended.
+    pub(super) fn earlier_page_asked(&mut self) {
+        self.page_asked_over = AskedOver {
+            asked: true,
+            error: self.snapshot.error.clone(),
+            first: first_item(&self.snapshot),
+        };
+    }
+
+    /// Why the provider sent no earlier messages, where `snapshot` ends the
+    /// wait for them. Codex and Oh My Pi take the request, and refuse it only
+    /// later, as an error of the chat: one that is new, or the same again,
+    /// with nothing loaded. An agent that ended meanwhile says why at the
+    /// chat's end.
+    pub(super) fn refusal_in(&self, snapshot: &Snapshot) -> Option<String> {
+        let error = snapshot.error.as_ref()?;
+        let earlier = snapshot.has_earlier || snapshot.history.unfetched.unwrap_or(0) > 0;
+        let asked = &self.page_asked_over;
+        (earlier
+            && !ends_agent(snapshot, error)
+            && asked.asked
+            && asked.first == first_item(snapshot)
+            && (asked.error.as_ref() != Some(error) || self.page_refusal.as_ref() == Some(error)))
+        .then(|| error.clone())
+    }
+
+    /// The provider answered `error` in place of earlier messages. Where they
+    /// would stand says so, and the chat itself hasn't failed: its end says
+    /// nothing of it.
+    pub(super) fn earlier_page_refused(&mut self, error: String) {
+        self.page_missed(view::Page::Earlier, Some(error.clone()));
+        self.said_above(error);
+    }
+
+    /// Takes `error`, which stands in place of the earlier messages, from the
+    /// chat's end, also where the chat has still to report it.
+    pub(super) fn said_above(&mut self, error: String) {
+        if self.page_refusal.as_ref() == Some(&error) || ends_agent(&self.snapshot, &error) {
+            return;
+        }
+        if self.snapshot.error.as_ref() == Some(&error)
+            && self.page_asked_over.error.as_ref() != Some(&error)
+        {
+            if let Some(index) = self.failures.iter().rposition(|note| note.text == error) {
+                self.failures.remove(index);
+            }
+            self.unplaced_failures.retain(|notice| *notice != error);
+        }
+        self.page_refusal = Some(error);
+    }
+
+    /// The error the provider last reported about the chat, leaving out why
+    /// earlier messages didn't come.
+    pub(super) fn provider_error(&self) -> Option<&str> {
+        (self.snapshot.error.as_deref())
+            .filter(|error| self.page_refusal.as_deref() != Some(*error))
+    }
+
+    fn shows_parent_history(&self) -> bool {
+        self.is_visible()
+            && !self.presentation_evicted
+            && self.selected_subagent.is_none()
+            && self.can_page()
+            && !self.window_taken()
+    }
+
+    pub(in crate::app) fn needs_history_space_watch(&self) -> bool {
+        self.history_space.watched.is_none()
+            && self
+                .history_space
+                .requested
+                .as_ref()
+                .is_some_and(|requested| self.parent_scroll().shows_space(requested.edge.page))
+    }
+
+    /// Even where the rows are too few to load another page automatically,
+    /// the page a reader asked for must arrive or offer a retry while its
+    /// empty space is on screen.
+    fn space_to_watch(&self) -> Option<Edge> {
+        if let Some(requested) = &self.history_space.requested
+            && self.shows_parent_history()
+            && self.parent_scroll().shows_space(requested.edge.page)
+        {
+            // The answer can arrive before the next layout. A short window
+            // need never report a space to fill, so start the wait while
+            // the requested page's empty space is visible.
+            return Some(requested.edge);
+        }
+        self.space_to_fill().map(|(_, edge)| edge)
+    }
+
     /// The page whose space the reader sees, as the loaded window was last
     /// laid out.
     fn space_to_fill(&self) -> Option<(view::Scroll, Edge)> {
-        if !self.is_visible()
-            || self.presentation_evicted
-            || self.selected_subagent.is_some()
-            || !self.can_page()
-        {
+        if !self.shows_parent_history() {
             return None;
         }
         // Most readers see no such space, and this runs for every update.
         let page = self.parent_scroll().unfilled()?;
-        if self.window_taken() {
-            return None;
-        }
         let scroll = self.settled_history_scroll()?;
         let failed = self
             .page_failure()
@@ -586,7 +767,7 @@ impl Cagents {
         if !runtime.commands.is_idle() {
             return Task::none();
         }
-        let Some((_, edge)) = runtime.space_to_fill() else {
+        let Some(edge) = runtime.space_to_watch() else {
             return Task::none();
         };
         let asked = &mut runtime.history_space;
@@ -618,20 +799,29 @@ impl Cagents {
         else {
             return Task::none();
         };
-        let lost = runtime
-            .space_to_fill()
-            .is_some_and(|(_, edge)| edge == watched)
+        let lost = runtime.space_to_watch() == Some(watched)
             && runtime.commands.is_idle()
             && !runtime.snapshot.history_loading;
         if lost {
             // A gesture can have asked for it as well.
-            let waits = runtime.window_may_leave()
+            let waits = runtime
+                .history_space
+                .requested
+                .as_ref()
+                .is_some_and(|requested| requested.edge == watched)
+                || runtime.window_may_leave()
                 || runtime.page_request.is_some()
                 || (runtime.history_space.last.as_ref())
                     .is_some_and(|last| last.edge == watched && !last.failed);
             if waits {
+                // Retry must not renew the old request's claim on the next
+                // move. It might be another reader who makes that move.
+                runtime.history_space.coming = None;
+                runtime.history_space.holding = None;
                 runtime.history_request_failed();
-                runtime.page_missed(watched.page, None);
+                if runtime.parent_scroll().shows_space(watched.page) {
+                    runtime.page_missed(watched.page, None);
+                }
             }
         }
         self.resume_history_navigation(target)

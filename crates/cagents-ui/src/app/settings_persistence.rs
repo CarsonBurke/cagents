@@ -163,11 +163,13 @@ impl Cagents {
             .map(|card| card.id)
     }
 
-    /// Whether the settings pane is the focused card.
+    /// Whether the settings pane is the focused card, and shows the settings.
     pub(super) fn settings_card_focused(&self) -> bool {
-        self.workspace
-            .focused()
-            .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
+        self.project_page.project().is_none()
+            && self
+                .workspace
+                .focused()
+                .is_some_and(|card| matches!(self.cards.get(&card), Some(CardRuntime::Settings)))
     }
 
     pub(super) fn work_card_focused(&self) -> bool {
@@ -184,6 +186,14 @@ impl Cagents {
     /// somewhere it is not visible moves it here instead of taking the user
     /// away from their work to wherever it was last opened.
     pub(super) fn open_utility_card(&mut self, kind: CardKind) -> Task<Message> {
+        if kind == CardKind::Settings {
+            self.leave_project_page();
+        }
+        self.show_utility_card(kind)
+    }
+
+    /// [`Self::open_utility_card`], whatever the pane shows.
+    pub(super) fn show_utility_card(&mut self, kind: CardKind) -> Task<Message> {
         debug_assert!(kind.is_utility());
         let Some(id) = self.utility_card(&kind) else {
             return self.add_utility_card(kind);
@@ -351,7 +361,7 @@ impl Cagents {
             self.slots_ui.installed,
             self.durable.active_channel,
             self.active_workspace.as_deref(),
-            self.workspace.camera().offset(),
+            self.workspace.resting_offset(),
         );
     }
 
@@ -895,7 +905,9 @@ impl Cagents {
         }
         let blurred = was_focused && !focused;
         if blurred {
-            self.settings_ui.font_picker.close();
+            // The keys are for the pane that has the keyboard now.
+            self.palette.stop_listening();
+            self.settings_ui.close_popups();
             self.flush_settings_drafts()
         } else {
             Task::none()
@@ -1011,6 +1023,14 @@ impl Cagents {
     ) -> Task<Message> {
         if field == SettingsField::TrustProjectsInChats
             && let Some(change) = self.trust_projects_on_device(value == "true")
+        {
+            return change;
+        }
+        if matches!(
+            field,
+            SettingsField::DeleteFinishedWorktrees
+                | SettingsField::DeleteFinishedWorktreesAfterHours
+        ) && let Some(change) = self.worktree_cleanup_on_device(field, &value)
         {
             return change;
         }
@@ -1337,6 +1357,7 @@ impl Cagents {
             tasks.push(self.chat_ui.set_parked_syntax_theme(syntax_theme));
             self.device_ui.set_syntax_theme(syntax_theme);
             self.automation_ui.set_syntax_theme(syntax_theme);
+            self.project_page.set_syntax_theme(syntax_theme);
         }
         if previous.diff_hide_unchanged != self.settings.diff_hide_unchanged {
             for runtime in self.cards.values_mut() {
@@ -1556,13 +1577,18 @@ impl Cagents {
         self.settings_persistence.kept_copy = kept;
         let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
-        // This computer's trusted projects aren't shown in a device's window,
-        // so nothing there may change them.
+        // This computer's trusted projects and finished-worktree deletion
+        // settings aren't shown in a device's window, so nothing there may
+        // change them.
         if self.settings_ui.device_trust.is_some() {
             self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
             self.settings
                 .project_trust
                 .clone_from(&previous.project_trust);
+            self.settings.delete_finished_worktrees = previous.delete_finished_worktrees;
+            self.settings.delete_finished_worktrees_after_hours =
+                previous.delete_finished_worktrees_after_hours;
+            self.settings.managed_worktree_directory = previous.managed_worktree_directory.clone();
         }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.
@@ -1572,7 +1598,7 @@ impl Cagents {
         self.settings_ui.draft = SettingsDraft::from_settings(&self.settings);
         self.settings_ui.pending.clear();
         self.settings_ui.invalid.clear();
-        self.settings_ui.font_picker.close();
+        self.settings_ui.close_popups();
         self.settings_write_blocked = false;
         let save = self.save_settings_task(true);
         self.refresh_settings_feedback();

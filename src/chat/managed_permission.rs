@@ -27,7 +27,12 @@ pub fn forbids_mode(recipe: &LaunchRecipe, provider: Provider, mode: &str) -> bo
             ClaudeManagedPermissions::read(claude_managed_directory()).forbids(recipe, mode)
         }
         Provider::Codex => codex_forbids_mode(Path::new(CODEX_REQUIREMENTS), mode),
-        Provider::Claude | Provider::Antigravity | Provider::Muse | Provider::Omp => false,
+        Provider::Claude
+        | Provider::Antigravity
+        | Provider::Muse
+        | Provider::Omp
+        | Provider::OpenCode
+        | Provider::Vibe => false,
     }
 }
 

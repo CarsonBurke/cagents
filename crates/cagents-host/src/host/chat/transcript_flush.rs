@@ -450,7 +450,7 @@ fn flush_directories(provider: Provider, file: &Path) {
         // `conversations`
         Provider::Antigravity => 1,
         // It flushes its own.
-        Provider::Muse => 0,
+        Provider::Muse | Provider::OpenCode | Provider::Vibe => 0,
     };
     for directory in file.ancestors().skip(1).take(made + 1) {
         if let Err(error) = File::open(directory).and_then(|directory| directory.sync_all()) {

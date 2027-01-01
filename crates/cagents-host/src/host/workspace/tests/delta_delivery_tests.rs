@@ -452,3 +452,42 @@ fn move_request_does_not_replay_or_create_a_channel_after_its_source_was_retired
         assert_eq!(snapshot(&host, None).unwrap(), before);
     }
 }
+
+/// It comes as the project opening under that name, which released windows
+/// take too where they still show the folder's.
+#[test]
+fn another_window_hears_a_projects_new_name() {
+    let (directory, host, _) = fixture();
+    let repository = directory.path().to_owned();
+    apply(&host, open_project(&repository));
+    let mut other = Connection::new(&host, 3);
+    other.client.watch_workspace_state().unwrap();
+    let rename = |name: &str| {
+        crate::host::workspace::rename_project(
+            &host,
+            1,
+            crate::terminal_ipc::named::RenameProject {
+                repository: repository.clone(),
+                name: name.into(),
+            },
+        )
+    };
+
+    let renamed = rename("  Field \n notes ").unwrap();
+    assert_eq!(renamed.name, "Field notes");
+    let heard = other.next_edge();
+    assert_eq!(heard.sequence, renamed.sequence);
+    let [project] = heard.effects.projects.as_slice() else {
+        panic!("one project changed: {:?}", heard.effects);
+    };
+    assert_eq!(project.repository, repository);
+    assert_eq!(project.name, "Field notes");
+
+    for unseen in ["", " ", "\u{202e}"] {
+        assert_eq!(
+            rename(unseen).unwrap_err().code,
+            crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+        );
+    }
+    assert_eq!(rename("Field notes").unwrap().sequence, renamed.sequence);
+}

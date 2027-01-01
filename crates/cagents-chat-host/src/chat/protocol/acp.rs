@@ -43,7 +43,7 @@ use crate::notifications::Kind;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod adapter;
@@ -56,14 +56,19 @@ mod antigravity_rules;
 pub use antigravity_records::AntigravityTranscriptHome;
 mod history;
 pub mod muse;
+pub mod opencode;
 mod prompt;
 mod rpc;
+pub(super) mod saved_history;
+mod saved_steps;
+mod session_launch;
 mod subagent_records;
 mod subagents;
 #[cfg(test)]
 mod tests;
 mod timers;
 mod tools;
+pub mod vibe;
 
 /// What an agent calls a conversation it has not named yet, as Muse's own
 /// session list does.
@@ -194,6 +199,8 @@ pub fn profile(provider: crate::agent::Provider) -> Option<&'static Profile> {
     match provider {
         crate::agent::Provider::Antigravity => Some(&antigravity::PROFILE),
         crate::agent::Provider::Muse => Some(&muse::PROFILE),
+        crate::agent::Provider::OpenCode => Some(&opencode::PROFILE),
+        crate::agent::Provider::Vibe => Some(&vibe::PROFILE),
         _ => None,
     }
 }
@@ -433,8 +440,26 @@ fn prepare_startup(
     }
     let prepared = startup.clone();
     let mut spec = ProcessSpec::from(&launch.recipe);
+    if profile.provider == crate::agent::Provider::OpenCode {
+        spec.environment
+            .entry(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV.into())
+            .or_insert_with(|| "1".into());
+    }
     spec.program = startup.program;
     spec.arguments = startup.arguments;
+    if launch.provider == crate::agent::Provider::Muse {
+        spec.environment
+            .insert("MUSE_NO_AUTO_UPDATE".into(), "1".into());
+        spec.unset_environment.remove("MUSE_NO_AUTO_UPDATE");
+    }
+    if launch.provider == crate::agent::Provider::Vibe {
+        // Settings that skip every approval would do so in the modes that ask
+        // too, while the chat shows one of those. Auto-approve still asks
+        // nothing.
+        use crate::agent::vibe::BYPASS_ENV;
+        spec.environment.insert(BYPASS_ENV.into(), "false".into());
+        spec.unset_environment.remove(BYPASS_ENV);
+    }
     let bypass = startup.bypass;
     let permission_arguments = if bypass {
         vec![crate::agent::antigravity::BYPASS_SWITCH.to_owned()]

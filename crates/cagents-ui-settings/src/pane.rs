@@ -2,10 +2,7 @@ use std::{borrow::Cow, collections::HashMap};
 
 use cagents::{
     account, agent, instance, notifications,
-    settings::{
-        self, AppTheme, KeyboardShortcuts, LinkOpenDestination, LinkOpenGesture,
-        PullRequestOpenTarget,
-    },
+    settings::{self, AppTheme, LinkOpenDestination, LinkOpenGesture, PullRequestOpenTarget},
     terminal, version,
 };
 use cagents_ui_kit::{
@@ -14,8 +11,7 @@ use cagents_ui_kit::{
     settings_widgets::{
         self, Group, Setting, TEXT_INPUT_WIDTH, field as setting_field, group as settings_group,
     },
-    sidebar,
-    ui_controls::{self, Icon, sentence},
+    ui_controls::{self, Icon},
     workspace_widget,
 };
 use cosmic::{
@@ -27,14 +23,25 @@ use cosmic::{
 use super::{
     ConflictLayout,
     form::{SettingsCategory, SettingsDraft, SettingsFeedback, SettingsField},
-    shortcut_conflicts::{self, DraftShortcut},
 };
 
 mod device_trust;
 mod font_picker;
+mod keyboard_page;
+pub mod project_page;
+mod worktree_cleanup;
 
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
 pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
+pub use keyboard_page::{
+    KeyListener, Listening, PressedKey, Recording, add_shortcut_button, key_filter_button,
+    key_listener, reassign_button, shortcut_button,
+};
+use keyboard_page::{Shown, keyboard_groups};
+pub use worktree_cleanup::{
+    DeviceWorktreeCleanup, OtherComputerCleanup, OtherComputerStatus, OtherComputers,
+    WorktreeCleanup, format_wait_hours,
+};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -50,13 +57,34 @@ pub enum Action {
         value: String,
     },
     FontPicker(FontPickerAction),
+    ComposerStatusBar(ui_controls::MultiSelectAction<settings::ComposerStatusBarItem>),
+    TrustedProjects(ui_controls::MultiSelectAction<String>),
     /// Changes an answer the person gave about trusting a project.
     TrustProject {
         project: String,
         trusted: bool,
     },
+    /// What the page of a project was asked.
+    Project(project_page::Command),
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
+    /// Asks the window's device again about automatic finished-worktree deletion.
+    ReadDeviceWorktreeCleanup,
+    /// Checks automatic finished-worktree deletion on other saved computers.
+    CheckOtherComputersWorktreeCleanup,
+    /// Turns automatic finished-worktree deletion on or off for one saved computer.
+    SetOtherComputerWorktreeCleanupEnabled {
+        device: String,
+        enabled: bool,
+    },
+    /// Sets the wait period before deleting finished worktrees on one saved computer.
+    SetOtherComputerWorktreeCleanupAfterHours {
+        device: String,
+        after_hours: u16,
+    },
+    /// Applies this computer's finished-worktree deletion policy to every
+    /// reachable Linux computer.
+    ApplyWorktreeCleanupToAllComputers,
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -74,10 +102,18 @@ pub enum Action {
     #[cfg(target_os = "linux")]
     ImportBrowserLogins,
     CancelDictationDownload,
+    AskRemoveDictationModel(&'static str),
+    CancelRemoveDictationModel,
     RemoveDictationModel(&'static str),
     InstallDictationModel(&'static str),
     FilterByKey,
-    RecordShortcut(SettingsField),
+    RecordShortcut(Recording),
+    /// Stops reading keys and leaves everything as it was.
+    CancelKeys,
+    /// The pointer turned to something else while keys were read for this.
+    LeaveKeys(Listening),
+    /// Takes the refused keys from the shortcut that has them.
+    ReassignShortcut,
 }
 
 /// One account the pane offers as a provider's default.
@@ -148,8 +184,6 @@ pub struct UpdateFace {
     /// Every linked computer and where its update stands, for Settings -> About.
     pub linked_computers: Vec<String>,
 }
-
-const CONTENT_MAX_WIDTH: f32 = 640.0;
 
 fn release_notes_button<'a>(url: &str) -> Element<'a, Action> {
     ui_controls::button::quiet("Release notes")
@@ -253,11 +287,12 @@ fn stepper_control<'a>(
     let changed = reset.is_some();
     let reset: Element<'a, Action> = match reset {
         Some((tip, action)) => ui_controls::icon_button(Icon::Undo, tip)
+            .dense()
             .id(stepper_button(field, "reset"))
             .on_press(action)
             .into(),
         None => iced::widget::Space::new()
-            .width(design::PRIMARY_CONTROL_SIZE)
+            .width(design::DENSE_ROW_HEIGHT)
             .into(),
     };
     // A button stays under the keyboard as the last step disables it, and
@@ -274,9 +309,22 @@ fn stepper_control<'a>(
             interaction::RichTip::new(title).note(end).into()
         };
         ui_controls::icon_button(icon, tip)
+            .dense()
             .id(stepper_button(field, part))
             .focus_stop()
             .on_press_maybe(next.map(change))
+            .into()
+    };
+    let divider = || -> Element<'a, Action> {
+        widget::container(iced::widget::Space::new())
+            .width(Length::Fixed(design::BORDER_WIDTH))
+            .height(Length::Fixed(14.0))
+            .class(cosmic::theme::Container::custom(|theme| {
+                widget::container::Style {
+                    background: Some(iced::Background::Color(design::hairline(theme))),
+                    ..Default::default()
+                }
+            }))
             .into()
     };
     let shown = show(current);
@@ -285,33 +333,50 @@ fn stepper_control<'a>(
         stepper_button(field, "value"),
         Some(format!("{label}, {shown}")),
     );
-    let control = widget::row::with_children(vec![
-        reset,
-        step_button(
-            Icon::Minus,
-            "decrease",
-            format!("Decrease {label}"),
-            (current > min).then_some(current - step),
-            "Already at its lowest",
-        ),
-        widget::container(widget::row::with_children(vec![
-            design::body(shown).into(),
-            said,
-        ]))
-        .center_x(72)
-        .center_y(design::PRIMARY_CONTROL_SIZE)
-        .into(),
-        step_button(
-            Icon::Plus,
-            "increase",
-            format!("Increase {label}"),
-            (current < max).then_some(current + step),
-            "Already at its highest",
-        ),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .width(Length::Shrink);
+    let framed = widget::container(
+        widget::row::with_children(vec![
+            step_button(
+                Icon::Minus,
+                "decrease",
+                format!("Decrease {label}"),
+                (current > min).then_some(current - step),
+                "Already at its lowest",
+            ),
+            divider(),
+            widget::container(widget::row::with_children(vec![
+                design::body(shown).into(),
+                said,
+            ]))
+            .center_x(72)
+            .center_y(design::DENSE_ROW_HEIGHT)
+            .into(),
+            divider(),
+            step_button(
+                Icon::Plus,
+                "increase",
+                format!("Increase {label}"),
+                (current < max).then_some(current + step),
+                "Already at its highest",
+            ),
+        ])
+        .align_y(Alignment::Center)
+        .height(Length::Fixed(design::DENSE_ROW_HEIGHT)),
+    )
+    .height(Length::Fixed(design::DENSE_ROW_HEIGHT))
+    .class(cosmic::theme::Container::custom(|theme| {
+        widget::container::Style {
+            background: Some(iced::Background::Color(design::lift(theme))),
+            border: iced::Border {
+                radius: design::RADIUS_S.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }));
+    let control = widget::row::with_children(vec![reset, framed.into()])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Shrink);
     // Reset goes once pressed, and hands the keyboard to the button beside it.
     interaction::focus_fallbacks(
         control,
@@ -565,15 +630,7 @@ fn confirmation_setting<'a>(kind: settings::Confirmation, asks: bool) -> Setting
             "",
             "confirm closing active processes active_processes terminal",
         ),
-        settings::Confirmation::DeleteChannel => (
-            "Files with unsaved changes always ask.",
-            "confirm deleting a channel delete_channel",
-        ),
         settings::Confirmation::RemoveProject => ("", "confirm removing a project remove_project"),
-        settings::Confirmation::DeleteSidebarSelection => (
-            "Deleting worktrees always asks.",
-            "confirm deleting several at once delete_selection channels projects",
-        ),
     };
     let field = SettingsField::Confirm(kind);
     toggle(field, detail, asks).keywords(keywords)
@@ -597,6 +654,7 @@ fn toggle<'a>(
 fn trust_settings<'a>(
     draft: &SettingsDraft,
     answers: &[ProjectAnswer],
+    trusted_projects: &'a ui_controls::MultiSelectState<String>,
 ) -> Vec<Setting<'a, Action>> {
     let mut settings = vec![
         toggle(
@@ -606,48 +664,122 @@ fn trust_settings<'a>(
         )
         .keywords(device_trust::KEYWORDS),
     ];
-    if !answers.is_empty() {
-        settings.push(
-            setting_field(
-                "Trusted projects",
-                "New chats leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it.",
-                project_rows(answers, true),
-            )
-            .stacked()
-            .keywords("trust project_trust"),
-        );
+    if let Some(projects_setting) = trusted_projects_setting(
+        "New chats leave out what a project you turn off brings. Muse, Antigravity and Oh My Pi can still run some of it.",
+        answers,
+        true,
+        trusted_projects,
+    ) {
+        settings.push(projects_setting);
     }
     settings
 }
 
-/// The projects answered for one by one. While they aren't `enabled`, a change
-/// waits for the device they are on.
-fn project_rows<'a>(answers: &[ProjectAnswer], enabled: bool) -> Element<'a, Action> {
-    let rows = answers.iter().map(|answer| {
-        // A button pressed with the keyboard hands it to the switch that
-        // takes its place.
+/// Compact multi-select for answered projects, keeping explicit Trust / Turn off
+/// prompts only for projects that have never been answered (whose Claude Code
+/// hooks and MCP servers still run while unanswered).
+fn trusted_projects_setting<'a>(
+    detail: impl Into<Cow<'a, str>>,
+    answers: &[ProjectAnswer],
+    enabled: bool,
+    state: &'a ui_controls::MultiSelectState<String>,
+) -> Option<Setting<'a, Action>> {
+    if answers.is_empty() {
+        return None;
+    }
+    let answered: Vec<&ProjectAnswer> = answers
+        .iter()
+        .filter(|answer| answer.trusted.is_some())
+        .collect();
+    let unanswered: Vec<&ProjectAnswer> = answers
+        .iter()
+        .filter(|answer| answer.trusted.is_none())
+        .collect();
+    let keywords: String = answers
+        .iter()
+        .map(|answer| format!("{} {}", answer.name, answer.project))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let picker = (!answered.is_empty()).then(|| {
+        let options: Vec<ui_controls::MultiOption<String>> = answered
+            .iter()
+            .map(|answer| {
+                let option =
+                    ui_controls::MultiOption::new(answer.project.clone(), answer.name.clone());
+                match &answer.off_with {
+                    Some(folder) => option.note(format!("Off with {folder}")),
+                    None => option,
+                }
+            })
+            .collect();
+        let chosen = ui_controls::Chosen::These(
+            answered
+                .iter()
+                .filter(|answer| answer.trusted == Some(true))
+                .map(|answer| answer.project.clone())
+                .collect(),
+        );
+        ui_controls::multi_select(
+            "settings.trusted_projects",
+            "Trusted projects",
+            options,
+            &chosen,
+        )
+        .filled()
+        .enabled(enabled)
+        .placeholder("None")
+        .search("Find a project")
+        .view(state)
+        .map(Action::TrustedProjects)
+    });
+
+    let unanswered_rows = (!unanswered.is_empty()).then(|| {
+        let rows = unanswered
+            .iter()
+            .map(|answer| project_answer(answer, &answer.name, enabled));
         interaction::region_focus_fallback(
-            project_answer(answer, enabled),
+            widget::column::with_children(rows)
+                .spacing(space::S)
+                .width(Length::Fill),
             interaction::Watch::Leaving,
-            project_switch(&answer.project),
+            ui_controls::multi_select::trigger_id("settings.trusted_projects"),
         )
     });
-    widget::column::with_children(rows).spacing(space::S).into()
+
+    let (control, stacked): (Element<'a, Action>, bool) = match (picker, unanswered_rows) {
+        (Some(picker), None) => (picker, false),
+        (None, Some(rows)) => (rows, true),
+        (Some(picker), Some(rows)) => (
+            widget::column::with_children(vec![picker, rows])
+                .spacing(space::S)
+                .width(Length::Fill)
+                .into(),
+            true,
+        ),
+        (None, None) => return None,
+    };
+
+    let setting = setting_field("Trusted projects", detail, control)
+        .keywords("trust project_trust")
+        .keywords(keywords);
+    Some(if stacked { setting.stacked() } else { setting })
 }
 
-/// The switch of a project the settings list.
+/// The switch of a project that the person answered for.
 fn project_switch(project: &str) -> widget::Id {
     widget::Id::new(format!("settings.trust.{project}"))
 }
 
 /// A project's switch, or both answers where the person gave none: a switch
-/// would show it as off, while Claude Code runs what it doesn't hold back.
-fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Action> {
+/// would show it as off, while Claude Code runs what it doesn't hold back. It
+/// goes by `label`.
+fn project_answer<'a>(answer: &ProjectAnswer, label: &str, enabled: bool) -> Element<'a, Action> {
     let project = answer.project.clone();
     let Some(trusted) = answer.trusted else {
-        let choose = |label: &'static str, trusted| -> Element<'a, Action> {
-            ui_controls::button::secondary(label)
-                .name(format!("{label} {}", answer.name))
+        let choose = |verb: &'static str, trusted| -> Element<'a, Action> {
+            ui_controls::button::secondary(verb)
+                .name(format!("{verb} {}", answer.name))
                 .on_press_maybe(enabled.then(|| Action::TrustProject {
                     project: project.clone(),
                     trusted,
@@ -658,7 +790,7 @@ fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
         };
         return ui_controls::labeled_controls(
             widget::column::with_children(vec![
-                design::body(answer.name.clone()).into(),
+                design::body(label.to_owned()).into(),
                 design::caption(
                     "Not answered. Claude Code still runs its hooks and most MCP servers.",
                 )
@@ -673,7 +805,7 @@ fn project_answer<'a>(answer: &ProjectAnswer, enabled: bool) -> Element<'a, Acti
     };
     let toggle = ui_controls::field::toggle(trusted)
         .id(project_switch(&answer.project))
-        .label(answer.name.clone())
+        .label(label.to_owned())
         .spacing(space::M)
         .width(Length::Fill)
         .on_toggle_maybe(enabled.then_some(move |trusted| Action::TrustProject {
@@ -784,6 +916,14 @@ fn usage_choices(
     })
 }
 
+/// How a menu of accounts lists one.
+fn account_label(choice: &DefaultChoice) -> String {
+    match &choice.standing {
+        Some(standing) => format!("{} · {standing}", choice.label),
+        None => choice.label.clone(),
+    }
+}
+
 /// One provider's default-account choice: the accounts it has, each marked
 /// when it is the one new conversations start on.
 fn default_account_choice<'a>(
@@ -805,10 +945,7 @@ fn default_account_choice<'a>(
             .map_or(0, |index| index + 1),
     );
     let labels = std::iter::once("Auto".to_owned())
-        .chain(choices.iter().map(|choice| match &choice.standing {
-            Some(standing) => format!("{} · {standing}", choice.label),
-            None => choice.label.clone(),
-        }))
+        .chain(choices.iter().map(account_label))
         .collect::<Vec<_>>();
     let ids = std::iter::once(None)
         .chain(choices.iter().map(|choice| Some(choice.id.clone())))
@@ -826,6 +963,8 @@ fn default_account_choice<'a>(
     .keywords(match provider {
         Provider::Codex => "chatgpt openai",
         Provider::Claude => "anthropic",
+        Provider::OpenCode => "opencode sst anomaly",
+        Provider::Vibe => "mistral vibe",
         _ => "",
     })
 }
@@ -838,7 +977,12 @@ pub struct SettingsContext<'a> {
     pub invalid: &'a HashMap<SettingsField, String>,
     /// Ephemeral dropdown state for the monospace-font comboboxes.
     pub font_picker: &'a FontPicker,
-    pub pressed_key: Option<&'a keyboard::Event>,
+    /// Ephemeral dropdown state for the composer status bar multi-select.
+    pub composer_status_bar: &'a ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+    /// Ephemeral dropdown state for the trusted projects multi-select.
+    pub trusted_projects: &'a ui_controls::MultiSelectState<String>,
+    pub pressed_key: Option<&'a PressedKey>,
+    pub keys: KeyListener<'a>,
     pub active_layout: Option<&'a [LayoutKey]>,
     pub conflict_layout: ConflictLayout,
     pub device: Option<&'a str>,
@@ -850,6 +994,8 @@ pub struct SettingsContext<'a> {
     pub project_trust: Trust<'a>,
     /// This computer's settings file can't say which projects chats trust.
     pub trust_unreadable: bool,
+    /// Automatic finished-worktree deletion for this computer or the window's device.
+    pub worktree_cleanup: WorktreeCleanup<'a>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -875,6 +1021,8 @@ pub struct DictationSettings<'a> {
     pub problem: Option<&'a str>,
     /// The models whose own last download or removal failed.
     pub failed: &'a [&'static str],
+    /// The model waiting for deletion confirmation, if any.
+    pub confirm_remove: Option<&'static str>,
 }
 
 fn settings_category_controls<'a>(
@@ -1365,7 +1513,13 @@ vec![settings_group("", "", fields),            settings_group(
                     )
                     .collect(),
                 ),
-                settings_group("Trust", "", context.project_trust.settings(draft)),
+                settings_group(
+                    "Trust",
+                    "",
+                    context
+                        .project_trust
+                        .settings(draft, context.trusted_projects),
+                ),
                 settings_group(
                     "Work",
                     "",
@@ -1379,18 +1533,7 @@ vec![settings_group("", "", fields),            settings_group(
                             None => daemon_setting(stale_after, context.device),
                         },
                     )
-                    // Only Linux can say that no other program uses a folder.
-                    .chain(cfg!(target_os = "linux").then(|| {
-                        daemon_setting(
-                            toggle(
-                                SettingsField::DeleteFinishedWorktrees,
-                                "A day after the pull request merges, if nothing is unsaved or in use. Branches stay.",
-                                draft.delete_finished_worktrees,
-                            )
-                            .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
-                            context.device,
-                        )
-                    }))
+                    .chain(context.worktree_cleanup.settings(draft))
                     .collect(),
                 ),
                 settings_group(
@@ -1475,6 +1618,51 @@ vec![settings_group("", "", fields),            settings_group(
                     chat_font_size_setting(draft, invalid),
                 ],
             );
+            let status_bar_options: Vec<ui_controls::MultiOption<settings::ComposerStatusBarItem>> =
+                settings::ComposerStatusBarItem::ALL
+                    .into_iter()
+                    .map(|item| ui_controls::MultiOption::new(item, item.label()))
+                    .collect();
+            let status_bar_chosen = ui_controls::Chosen::These(
+                settings::ComposerStatusBarItem::ALL
+                    .into_iter()
+                    .filter(|&item| draft.composer_status_bar.shows(item))
+                    .collect(),
+            );
+            let status_bar_control = ui_controls::multi_select(
+                "settings.composer_status_bar",
+                "Under the message box",
+                status_bar_options,
+                &status_bar_chosen,
+            )
+            .filled()
+            .placeholder("Nothing")
+            .footer("Blocked permissions and missed scheduled runs always show.")
+            .view(context.composer_status_bar)
+            .map(Action::ComposerStatusBar);
+            let status_bar_keywords = settings::ComposerStatusBarItem::ALL
+                .into_iter()
+                .map(|item| {
+                    let synonyms = match item {
+                        settings::ComposerStatusBarItem::Branch => "git worktree",
+                        settings::ComposerStatusBarItem::Account => "usage ring",
+                        settings::ComposerStatusBarItem::Model => "reasoning effort",
+                        settings::ComposerStatusBarItem::Permissions => {
+                            "approval mode allowed actions only don't ask dontask"
+                        }
+                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
+                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
+                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
+                    };
+                    format!(
+                        "{} {} {} {synonyms}",
+                        item.label(),
+                        item.key(),
+                        item.description()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             let messages = settings_group(
                 "Messages",
                 "",
@@ -1501,34 +1689,12 @@ vec![settings_group("", "", fields),            settings_group(
                         usage_choices(draft.context_usage_display),
                     )
                     .keywords("context usage context_usage_display remaining consumed compaction autocompact window tokens"),
+                    setting_field("Under the message box", "", status_bar_control)
+                        .keywords("composer status bar footer")
+                        .keywords(status_bar_keywords),
                 ],
             );
-            let status_bar_toggles = settings::ComposerStatusBarItem::ALL
-                .into_iter()
-                .map(|item| {
-                    let synonyms = match item {
-                        settings::ComposerStatusBarItem::Branch => "git worktree",
-                        settings::ComposerStatusBarItem::Account => "usage ring",
-                        settings::ComposerStatusBarItem::Model => "reasoning effort",
-                        settings::ComposerStatusBarItem::Permissions => {
-                            "approval mode allowed actions only don't ask dontask"
-                        }
-                        settings::ComposerStatusBarItem::Context => "tokens usage ring",
-                        settings::ComposerStatusBarItem::Cost => "dollars spend price",
-                        settings::ComposerStatusBarItem::Schedule => "loop cron recurring",
-                    };
-                    toggle(
-                        SettingsField::ComposerStatusBar(item),
-                        item.description(),
-                        draft.composer_status_bar.shows(item),
-                    )
-                    .keywords(format!("footer {} {synonyms}", item.key()))
-                })
-                .collect();
-            let composer_status_bar =
-                settings_group("Under the message box", "", status_bar_toggles)
-                    .keywords("composer status bar");
-            [text, messages, composer_status_bar]
+            [text, messages]
                 .into_iter()
                 .chain(dictation_group(draft, &context.dictation))
                 .collect()
@@ -2047,11 +2213,14 @@ vec![settings_group("", "", fields),            settings_group(
         )],
         SettingsCategory::Keyboard => keyboard_groups(
             draft,
-            invalid,
-            context.pressed_key,
-            context.conflict_layout,
-            context.active_layout,
-            conflicts_only,
+            context.invalid,
+            Shown {
+                pressed_key: context.pressed_key.map(|pressed| &pressed.event),
+                conflicts_only,
+                layout: context.conflict_layout,
+                active_layout: context.active_layout,
+            },
+            &context.keys,
         ),
     }
 }
@@ -2073,10 +2242,6 @@ pub fn category_icon(category: SettingsCategory) -> Icon {
         SettingsCategory::Experimental => Icon::Experiment,
         SettingsCategory::About => Icon::Info,
     }
-}
-
-fn settings_icon(name: Icon) -> widget::icon::Icon {
-    name.handle().icon().size(16)
 }
 
 /// A page's row in the rail.
@@ -2153,10 +2318,6 @@ const RAIL_BREAKPOINT: f32 = 560.0;
 /// The width of the category rail beside the settings: room for its longest name,
 /// "Closing & restarting", in full.
 const RAIL_WIDTH: f32 = 46.0 * design::GRID_UNIT;
-/// How narrow a shortcut's action name may become beside its keys before the
-/// keys move beneath it: room for a short name, such as "Close pane", or about
-/// half of a long one on each of two lines.
-const SHORTCUT_LABEL_MIN_WIDTH: f32 = 120.0;
 /// The narrowest an unanswered project's name and caption become beside its
 /// answers before those move beneath them.
 const PROJECT_LABEL_MIN_WIDTH: f32 = 200.0;
@@ -2183,21 +2344,23 @@ fn settings_layout<'a>(
     width: f32,
 ) -> Element<'a, Action> {
     let (feedback, invalid) = (context.feedback, context.invalid);
-    let content_max_width = if category == SettingsCategory::Keyboard {
-        960.0
-    } else {
-        CONTENT_MAX_WIDTH
-    };
     let narrow = width < RAIL_BREAKPOINT;
     let refused = |item: SettingsCategory| invalid.keys().any(|field| field.category() == item);
-    let searching = !query.trim().is_empty();
     let conflicts_only =
         context.pressed_key.is_none() && query.trim().eq_ignore_ascii_case("conflicts");
-    let gutter = if narrow {
-        space::M
+    // The Keyboard page's own filters list less of that page, where a search
+    // lists what it finds on every one.
+    let filtered = context.pressed_key.is_some() || conflicts_only;
+    let searching = !filtered && !query.trim().is_empty();
+    let category = if filtered {
+        SettingsCategory::Keyboard
     } else {
-        5.0 * design::GRID_UNIT
+        category
     };
+    let mut filters = (category == SettingsCategory::Keyboard && !searching)
+        .then(|| keyboard_page::filters(context.pressed_key, &context.keys, conflicts_only));
+    let page_width = if narrow { width } else { width - RAIL_WIDTH };
+    let gutter = ui_controls::page_gutter(page_width);
 
     let search = ui_controls::field::clearable(
         ui_controls::field::search("Search settings", query)
@@ -2238,7 +2401,7 @@ fn settings_layout<'a>(
                 iced::alignment::Horizontal::Right,
             );
             rows.push(
-                widget::row::with_children([picker, report])
+                widget::row::with_children([picker, report].into_iter().chain(filters.take()))
                     .spacing(space::S)
                     .align_y(Alignment::Center)
                     .width(Length::Fill)
@@ -2301,9 +2464,7 @@ fn settings_layout<'a>(
         .into()
     };
 
-    let categories: Vec<_> = if context.pressed_key.is_some() || conflicts_only {
-        vec![SettingsCategory::Keyboard]
-    } else if searching {
+    let categories: Vec<_> = if searching {
         SettingsCategory::listed().collect()
     } else {
         vec![category]
@@ -2326,12 +2487,8 @@ fn settings_layout<'a>(
             page_description = Some(group.untitled()).filter(|detail| !detail.is_empty());
         }
         results.extend(groups.into_iter().filter_map(|group| {
-            // Pressed-key and conflict filters view Keyboard directly rather
-            // than cross-category search results, so keep plain group titles
-            // there while preserving breadcrumbs for category-name search.
-            if context.pressed_key.is_some()
-                || (conflicts_only && group.title() == "Keyboard shortcuts")
-            {
+            // A filtered page keeps its plain group titles.
+            if filtered {
                 group.view(category.label(), "")
             } else {
                 group.view_matching(category.label(), query, category_matched)
@@ -2344,15 +2501,14 @@ fn settings_layout<'a>(
             context.conflict_layout == ConflictLayout::Active && context.active_layout.is_none();
         results.push(
             design::body(if unchecked {
-                "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key."
+                "Can’t read this keyboard’s layout. Choose a layout above, or filter by pressed key."
             } else {
                 "No conflicts"
             })
             .wrapping(iced::widget::text::Wrapping::Word)
             .into(),
         );
-    } else if context.pressed_key.is_some() && results.len() == 1 {
-        // The filter controls remain available even when no binding matches.
+    } else if context.pressed_key.is_some() && results.is_empty() {
         results.push(design::body("No matching shortcuts").into());
     } else if results.is_empty() {
         results.push(design::body("No matching settings").into());
@@ -2383,9 +2539,7 @@ fn settings_layout<'a>(
     let mut header: Vec<Element<'a, Action>> = Vec::new();
     if titled || status.is_some() {
         let title: Element<'a, Action> = if titled {
-            design::display(if conflicts_only {
-                "Shortcut conflicts"
-            } else if searching {
+            design::display(if searching {
                 "Search results"
             } else {
                 category.label()
@@ -2396,7 +2550,7 @@ fn settings_layout<'a>(
             iced::widget::Space::new().width(Length::Fill).into()
         };
         header.push(
-            widget::row::with_children(std::iter::once(title).chain(status))
+            widget::row::with_children(std::iter::once(title).chain(status).chain(filters))
                 .align_y(Alignment::Center)
                 .spacing(space::S)
                 .width(Length::Fill)
@@ -2448,38 +2602,28 @@ fn settings_layout<'a>(
         header.push(design::description(description).into());
     }
     let header = (!header.is_empty()).then(|| {
-        widget::container(
-            widget::container(widget::column::with_children(header).width(Length::Fill))
-                .max_width(content_max_width),
+        ui_controls::page_column(
+            widget::column::with_children(header).width(Length::Fill),
+            page_width,
+            ui_controls::PAGE_WIDTH,
+            ui_controls::page_top(page_width),
+            0.0,
         )
-        .padding(iced::Padding {
-            top: space::M,
-            right: gutter,
-            bottom: 0.0,
-            left: gutter,
-        })
-        .width(Length::Fill)
     });
-    let scroll = widget::scrollable(
-        widget::container(
-            widget::column::with_children(vec![
-                failed,
-                widget::column::with_children(results)
-                    .spacing(design::rhythm::SECTION_TO_SECTION)
-                    .width(Length::Fill)
-                    .into(),
-            ])
-            .width(Length::Fill)
-            .max_width(content_max_width),
-        )
-        .padding(iced::Padding {
-            top: design::rhythm::PAGE_TO_SECTION,
-            right: gutter,
-            bottom: space::XL,
-            left: gutter,
-        })
+    let scroll = widget::scrollable(ui_controls::page_column(
+        widget::column::with_children(vec![
+            failed,
+            widget::column::with_children(results)
+                .spacing(design::rhythm::SECTION_TO_SECTION)
+                .width(Length::Fill)
+                .into(),
+        ])
         .width(Length::Fill),
-    )
+        page_width,
+        ui_controls::PAGE_WIDTH,
+        design::rhythm::PAGE_TO_SECTION,
+        space::XL,
+    ))
     .direction(cosmic::iced::widget::scrollable::Direction::Vertical(
         design::scrollbar(),
     ))
@@ -2545,6 +2689,18 @@ fn megabytes(bytes: u64) -> u64 {
     bytes.div_ceil(1 << 20)
 }
 
+fn dictation_command_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.command.{id}"))
+}
+
+fn dictation_cancel_remove_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.remove-cancel.{id}"))
+}
+
+fn dictation_confirm_remove_button(id: &str) -> widget::Id {
+    widget::Id::new(format!("settings.dictation.remove-confirm.{id}"))
+}
+
 /// Dictation: which speech model, downloading or removing it, and whether
 /// stopping sends. None where this copy of cagents cannot dictate.
 fn dictation_group<'a>(
@@ -2562,6 +2718,7 @@ fn dictation_group<'a>(
         .map(|model| {
             let selected = model.id == chosen.id;
             let installed = dictation.installed.contains(&model.id);
+            let confirming = installed && dictation.confirm_remove == Some(model.id);
             let downloading = dictation
                 .downloading
                 .filter(|(id, _, _)| *id == model.id)
@@ -2597,45 +2754,34 @@ fn dictation_group<'a>(
                         .then(|| format!("{} isn’t downloaded", model.name))
                 },
             );
-            let marker: Element<'a, Action> = if selected {
-                settings_icon(Icon::Check).into()
-            } else {
-                iced::widget::Space::new().width(16).height(16).into()
-            };
-            let choice = widget::button::custom(
-                widget::row::with_children(vec![
-                    marker,
-                    widget::column::with_children(vec![
-                        design::body(model.name).into(),
-                        design::caption(format!("{} · {status}", model.languages))
-                            .class(cosmic::theme::Text::Custom(design::secondary_text))
-                            .into(),
-                    ])
-                    .into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center),
-            )
-            .name(model.name)
-            .description(described)
-            .class(sidebar::sidebar_button_style(selected))
-            .selected(selected)
-            .padding([space::XS, space::S])
-            .width(Length::Fill)
-            .on_press(Action::SettingsChanged {
-                field: SettingsField::DictationModel,
-                value: model.id.to_owned(),
-            });
+            let choice: Element<'a, Action> = ui_controls::option_row(model.name)
+                .description(format!("{} · {status}", model.languages))
+                .accessible_description(described)
+                .selected(selected)
+                .on_press(Action::SettingsChanged {
+                    field: SettingsField::DictationModel,
+                    value: model.id.to_owned(),
+                })
+                .into();
             // The caption beside the command already says where the model
             // stands ("120 MB to download", "Downloaded"), so the command is
             // its verb alone, at one width in every row.
             let command: Element<'a, Action> = if downloading.is_some() {
                 ui_controls::icon_button(Icon::Cancel, format!("Cancel downloading {}", model.name))
+                    .dense()
+                    .id(dictation_command_button(model.id))
                     .on_press(Action::CancelDictationDownload)
                     .into()
             } else if installed {
                 ui_controls::icon_button(Icon::Delete, format!("Remove {}", model.name))
-                    .on_press(Action::RemoveDictationModel(model.id))
+                    .dense()
+                    .id(dictation_command_button(model.id))
+                    .selected(confirming)
+                    .on_press(if confirming {
+                        Action::CancelRemoveDictationModel
+                    } else {
+                        Action::AskRemoveDictationModel(model.id)
+                    })
                     .into()
             } else {
                 let title = format!("Download {}", model.name);
@@ -2649,19 +2795,100 @@ fn dictation_group<'a>(
                             catalog::find(other).map_or("the other model", |other| other.name)
                         )),
                     )
+                    .dense()
+                    .id(dictation_command_button(model.id))
                     .focus_stop()
                     .into(),
                     None => ui_controls::icon_button(Icon::Download, title)
+                        .dense()
+                        .id(dictation_command_button(model.id))
                         .on_press(Action::InstallDictationModel(model.id))
                         .into(),
                 }
             };
-            let row = widget::row::with_children(vec![choice.into(), command])
+            let row = widget::row::with_children(vec![choice, command])
                 .spacing(space::S)
                 .align_y(Alignment::Center);
-            widget::column::with_children(vec![row.into(), said])
+            let mut parts: Vec<Element<'a, Action>> = vec![row.into()];
+            if let Some((done, total)) = downloading {
+                let progress = if total > 0 {
+                    ui_controls::budget_bar(
+                        (done as f32 / total as f32).clamp(0.0, 1.0),
+                        design::Tone::Themed(design::accent_color),
+                    )
+                } else {
+                    ui_controls::indeterminate_progress_bar(true, design::BUDGET_BAR_HEIGHT)
+                };
+                parts.push(
+                    widget::container(progress)
+                        .padding(iced::Padding {
+                            top: 0.0,
+                            right: design::DENSE_ROW_HEIGHT + space::S,
+                            bottom: space::XXS,
+                            left: design::POPOVER_ROW_INSET_X,
+                        })
+                        .width(Length::Fill)
+                        .into(),
+                );
+            }
+            if confirming {
+                let prompt = format!(
+                    "Remove {}? You’ll need to download {size} MB again to use it.",
+                    model.name
+                );
+                let confirm_bar = widget::container(
+                    widget::column::with_children(vec![
+                        design::description(prompt).width(Length::Fill).into(),
+                        widget::row::with_children(vec![
+                            iced::widget::Space::new().width(Length::Fill).into(),
+                            ui_controls::button::secondary("Cancel")
+                                .id(dictation_cancel_remove_button(model.id))
+                                .on_press(Action::CancelRemoveDictationModel)
+                                .into(),
+                            ui_controls::button::destructive("Remove")
+                                .id(dictation_confirm_remove_button(model.id))
+                                .name(format!("Confirm removing {}", model.name))
+                                .on_press(Action::RemoveDictationModel(model.id))
+                                .into(),
+                        ])
+                        .spacing(space::S)
+                        .align_y(Alignment::Center)
+                        .into(),
+                    ])
+                    .spacing(space::S),
+                )
+                .padding([space::S, design::POPOVER_ROW_INSET_X])
                 .width(Length::Fill)
-                .into()
+                .class(design::surface(
+                    Some(design::base),
+                    [design::RADIUS_S; 4],
+                    true,
+                ));
+                parts.push(confirm_bar.into());
+            }
+            // Keep `said` at a permanent child slot so toggling progress or
+            // confirmation never shifts its index and resets `SaidState`.
+            let content = widget::column::with_children(vec![
+                widget::column::with_children(parts)
+                    .spacing(space::XXS)
+                    .width(Length::Fill)
+                    .into(),
+                said,
+            ])
+            .width(Length::Fill);
+            interaction::focus_fallbacks(
+                content,
+                vec![
+                    (
+                        confirming.then(|| dictation_cancel_remove_button(model.id)),
+                        dictation_command_button(model.id),
+                    ),
+                    (
+                        confirming.then(|| dictation_confirm_remove_button(model.id)),
+                        dictation_command_button(model.id),
+                    ),
+                ],
+            )
         })
         .collect();
     let models = setting_field(
@@ -2772,390 +2999,9 @@ fn fixed_shortcut_matches_pressed_key(
         .any(|chord| shortcut_matches_pressed_key(chord, Some(event)))
 }
 
-fn keyboard_groups<'a>(
-    draft: &'a SettingsDraft,
-    invalid: &'a HashMap<SettingsField, String>,
-    pressed_key: Option<&keyboard::Event>,
-    preview: ConflictLayout,
-    active_layout: Option<&[LayoutKey]>,
-    conflicts_only: bool,
-) -> Vec<Group<'a, Action>> {
-    // A shortcut the window does not offer is neither listed nor counted
-    // in a conflict.
-    let hidden: Vec<_> = SettingsField::SHORTCUTS
-        .into_iter()
-        .filter(|field| !draft.offers_shortcut(*field))
-        .filter_map(SettingsField::shortcut_action)
-        .collect();
-    let values: Vec<_> = draft
-        .shortcut_values()
-        .into_iter()
-        .filter(|(action, _)| !hidden.contains(action))
-        .collect();
-    let parsed: Vec<_> = values
-        .iter()
-        .flat_map(|&(action, value)| {
-            settings::parse_chords(value)
-                .into_iter()
-                .filter_map(move |chord| {
-                    let binding = settings::parse_shortcut(&chord).ok()?;
-                    Some(DraftShortcut {
-                        action,
-                        binding,
-                        matches_pressed_key: pressed_key.is_some_and(|event| {
-                            workspace_widget::shortcut_event_matches(binding, event)
-                        }),
-                    })
-                })
-        })
-        .collect();
-    let preview = if pressed_key.is_some() || !conflicts_only {
-        ConflictLayout::Active
-    } else {
-        preview
-    };
-    let warnings = shortcut_conflicts::warnings(&parsed, pressed_key, preview, active_layout);
-    // These two lead the table with no label of their own, and the keyboard
-    // glyph alone already means "Record shortcut" on every row beneath, so
-    // each keeps its words beside its glyph. The conflicts filter names the
-    // view it switches to, as a toggle; it keeps the room of both names so
-    // the row does not shift when it is pressed.
-    let conflicts_action = if conflicts_only {
-        Action::SelectSettingsCategory(SettingsCategory::Keyboard)
-    } else {
-        Action::SelectConflictLayout(ConflictLayout::Active)
-    };
-    let filter_controls = widget::row::with_children(vec![
-        ui_controls::button::quiet("Filter by pressed key")
-            .icon(Icon::Keyboard.handle())
-            .on_press(Action::FilterByKey)
-            .into(),
-        ui_controls::button::quiet("Show only conflicts")
-            .instead("Show all shortcuts", conflicts_only)
-            .icon(
-                if conflicts_only {
-                    Icon::List
-                } else {
-                    Icon::Filter
-                }
-                .handle(),
-            )
-            .on_press(conflicts_action)
-            .into(),
-    ])
-    .spacing(space::XS)
-    .wrap()
-    .into();
-    let mut controls =
-        vec![setting_field("Filter shortcuts", "", filter_controls).label_in_control()];
-    // The main page and the pressed-key filter always check the active layout
-    // or the pressed key, so the picker belongs to the Conflicts view alone.
-    if conflicts_only && pressed_key.is_none() {
-        let layouts = ConflictLayout::ALL;
-        let selection = layouts.iter().position(|layout| *layout == preview);
-        controls.push(setting_field(
-            "Conflict layout",
-            "",
-            ui_controls::field::select(
-                layouts.map(ConflictLayout::label).to_vec(),
-                selection,
-                move |index| Action::SelectConflictLayout(layouts[index]),
-            )
-            .name("Conflict layout")
-            .into(),
-        ));
-    }
-    if pressed_key.is_none() && !conflicts_only {
-        controls.push(
-            toggle(
-                SettingsField::TerminalKeepsShellKeys,
-                "Shortcuts you changed still go to cagents.",
-                draft.terminal_keeps_shell_keys,
-            )
-            .keywords("shell readline vim terminal_keeps_shell_keys"),
-        );
-    }
-    let mut groups = vec![settings_group("Keyboard shortcuts", "", controls).compact()];
-    for group in ["Panes", "Navigation", "Chat", "Review", "Editor"] {
-        let mut rows: Vec<_> = SettingsField::shortcuts_in_display_order()
-            .filter(|field| shortcut_group(*field) == group && draft.offers_shortcut(*field))
-            .filter_map(|field| {
-                let action = field.shortcut_action().expect("shortcut field");
-                let value = values
-                    .iter()
-                    .find(|(candidate, _)| *candidate == action)
-                    .expect("registered draft")
-                    .1;
-                (pressed_key.is_none()
-                    || parsed
-                        .iter()
-                        .any(|shortcut| shortcut.action == action && shortcut.matches_pressed_key))
-                .then(|| {
-                    shortcut_input(
-                        field.label(),
-                        value,
-                        field,
-                        &parsed,
-                        invalid,
-                        warnings.get(&action).map(String::as_str),
-                    )
-                    .keywords(former_shortcut_words(field))
-                })
-            })
-            .collect();
-        for fixed in settings::FIXED_SHORTCUTS
-            .iter()
-            .filter(|fixed| fixed.scope == group)
-        {
-            let keys = fixed.chords.join(", ");
-            if !fixed_shortcut_matches_pressed_key(fixed, pressed_key) {
-                continue;
-            }
-            let controls: Vec<Element<'a, Action>> = vec![
-                widget::container(interaction::chords_caps(
-                    fixed
-                        .chords
-                        .iter()
-                        .map(|chord| interaction::KeyChord::new(*chord)),
-                ))
-                .padding([0.0, space::S])
-                .center_y(Length::Shrink)
-                .into(),
-                // Match customizable shortcut rows: keys end before the Record
-                // and Reset slots and wrap cleanly beneath the label in narrow
-                // panes.
-                widget::row::with_children(vec![
-                    iced::widget::Space::new()
-                        .width(2.0 * design::COMPACT_CONTROL_SIZE + 2.0)
-                        .into(),
-                    design::caption("Fixed").width(64).into(),
-                ])
-                .spacing(space::S)
-                .align_y(Alignment::Center)
-                .into(),
-            ];
-            let row = ui_controls::labeled_controls(design::body(fixed.label), controls)
-                .min_label(SHORTCUT_LABEL_MIN_WIDTH)
-                .spacing(2.0)
-                .label_gap(space::S);
-            rows.push(
-                setting_field(fixed.label, "", row.into())
-                    .label_in_control()
-                    .keywords(&keys)
-                    .keywords("fixed"),
-            );
-        }
-        if !rows.is_empty() {
-            groups.push(settings_group(group, "", rows).compact());
-        }
-    }
-    groups
-}
-
-/// The Reset button of a shortcut row.
-fn reset_shortcut_button(field: SettingsField) -> widget::Id {
-    widget::Id::new(format!("settings.shortcut.reset.{field:?}"))
-}
-
-/// The Record button of a shortcut row.
-pub fn record_shortcut_button(field: SettingsField) -> widget::Id {
-    widget::Id::new(format!("settings.shortcut.record.{field:?}"))
-}
-
-/// Other words that find a shortcut's row: what it was known by, and names of
-/// what it leads to.
-fn former_shortcut_words(field: SettingsField) -> &'static str {
-    match field {
-        SettingsField::ShortcutNewThread => "thread conversation",
-        SettingsField::ShortcutChatPermissions => {
-            "permission mode conversation allowed actions only don't ask dontask"
-        }
-        SettingsField::ShortcutToggleCheckouts => "checkouts",
-        SettingsField::ShortcutOpenProject => "new project add project",
-        SettingsField::ShortcutPreviousWorkspace => "previous workspace",
-        SettingsField::ShortcutNextWorkspace => "next workspace",
-        SettingsField::ShortcutOpenCandidates => "open candidates",
-        SettingsField::ShortcutOpenWorktrees => "open worktrees",
-        _ => "",
-    }
-}
-
-fn shortcut_input<'a>(
-    label: &'static str,
-    value: &'a str,
-    field: SettingsField,
-    parsed: &[DraftShortcut],
-    invalid: &'a HashMap<SettingsField, String>,
-    warning: Option<&str>,
-) -> Setting<'a, Action> {
-    let action = field
-        .shortcut_action()
-        .expect("shortcut setting has command");
-    let index = SettingsField::SHORTCUTS
-        .iter()
-        .position(|candidate| *candidate == field)
-        .expect("shortcut index");
-    let chords = settings::parse_chords(value);
-    let default = workspace_widget::shortcut_chords(action, &KeyboardShortcuts::default());
-    let source = if value == default {
-        "Default"
-    } else {
-        "Changed"
-    };
-    let mut controls: Vec<Element<'a, Action>> = chords
-        .iter()
-        .enumerate()
-        .map(|(index, chord)| {
-            let mut remaining = chords.clone();
-            remaining.remove(index);
-            let keys = interaction::KeyChord::new(chord.as_str());
-            let tip = format!("Remove {keys} shortcut for {label}");
-            let control = widget::button::custom(
-                widget::container(
-                    widget::row::with_children(vec![
-                        interaction::key_caps(&keys),
-                        widget::icon(Icon::Close.handle())
-                            .size(design::COMPACT_ICON_SIZE)
-                            .into(),
-                    ])
-                    .spacing(space::XS)
-                    .align_y(Alignment::Center),
-                )
-                .center_y(Length::Fill),
-            )
-            .name(format!("Remove {} shortcut for {label}", keys.spoken()))
-            .class(ui_controls::button::quiet_class())
-            .padding([0.0, space::S])
-            .height(design::DENSE_ROW_HEIGHT)
-            .on_press(Action::SettingsDraftChanged {
-                field,
-                value: settings::format_chords(&remaining),
-            });
-            // The name says the same, with the keys as words.
-            interaction::tooltip_described(control, tip, "")
-        })
-        .collect();
-    // Record, Reset and Source end the row as one unit: they never part
-    // across lines, Source keeps its column in every row, and it stays on
-    // the keys' line when they move beneath the action's name.
-    controls.push(
-        widget::row::with_children(vec![
-            widget::row::with_children(vec![
-                ui_controls::icon_button(Icon::Keyboard, format!("Record shortcut for {label}"))
-                    .id(record_shortcut_button(field))
-                    .compact()
-                    .on_press(Action::RecordShortcut(field))
-                    .into(),
-                ui_controls::icon_button(Icon::Undo, format!("Reset {label} shortcut"))
-                    .id(reset_shortcut_button(field))
-                    .compact()
-                    .on_press_maybe((value != default).then_some(Action::SettingsDraftChanged {
-                        field,
-                        value: default.clone(),
-                    }))
-                    .into(),
-            ])
-            .spacing(2)
-            .into(),
-            design::caption(source).width(64).into(),
-        ])
-        .spacing(space::S)
-        .align_y(Alignment::Center)
-        .into(),
-    );
-    let required = if settings::shortcut_required(index) {
-        " · required"
-    } else {
-        ""
-    };
-    let mut error = invalid.get(&field).cloned();
-    if error.is_none() {
-        for chord in &chords {
-            match settings::parse_shortcut(chord) {
-                Err(reason) => {
-                    error = Some(sentence(reason));
-                    break;
-                }
-                Ok(binding) => {
-                    if let Some(reason) = settings::shortcut_chord_refusal(binding) {
-                        error = Some(sentence(reason));
-                        break;
-                    }
-                    if let Some(other) = parsed
-                        .iter()
-                        .find(|other| other.action != action && other.binding == binding)
-                    {
-                        error = Some(format!(
-                            "Conflicts with {}",
-                            workspace_widget::shortcut_descriptor(other.action).label
-                        ));
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    // The keys and their buttons end the action's line while its name keeps
-    // readable room, and otherwise move beneath the name and wrap there, in
-    // order.
-    let row = ui_controls::labeled_controls(design::body(format!("{label}{required}")), controls)
-        .min_label(SHORTCUT_LABEL_MIN_WIDTH)
-        .spacing(2.0)
-        .label_gap(space::S);
-    // The last of the keys to go, or Reset once there is nothing to reset,
-    // hands the keyboard to the button beside it.
-    let row = interaction::region_focus_fallback(
-        row,
-        interaction::Watch::Leaving,
-        record_shortcut_button(field),
-    );
-    let mut children = vec![interaction::focus_fallbacks(
-        row,
-        vec![(
-            (value != default).then(|| reset_shortcut_button(field)),
-            record_shortcut_button(field),
-        )],
-    )];
-    let (feedback, keywords) = if let Some(reason) = error {
-        (
-            Some(design::announced(design::caption(reason).class(
-                cosmic::theme::Text::Custom(design::destructive_text),
-            ))),
-            "conflicts unsaved",
-        )
-    } else if let Some(warning) = warning {
-        (
-            Some(
-                design::caption(warning.to_owned())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .width(Length::Fill),
-            ),
-            "conflicts",
-        )
-    } else {
-        (None, "")
-    };
-    if let Some(feedback) = feedback {
-        children.push(feedback.into());
-    }
-    setting_field(
-        label,
-        "",
-        widget::column::with_children(children).spacing(2).into(),
-    )
-    .label_in_control()
-    .keywords(value)
-    .keywords(settings::shortcut_search_keywords(value))
-    .keywords(format!(
-        "keyboard_shortcuts {source} {keywords} {}",
-        if value == default { "" } else { "user" }
-    ))
-}
-
 #[cfg(test)]
 mod keyboard_table_tests {
-    use super::*;
+    use super::{keyboard_page::reset_shortcut_button, *};
     use settings::AppSettings;
 
     #[cfg(target_os = "linux")]
@@ -3325,7 +3171,7 @@ mod keyboard_table_tests {
                 (
                     ConflictLayout::Active,
                     None,
-                    "Can’t read this keyboard’s layout. Choose a layout above, or use Filter by pressed key.",
+                    "Can’t read this keyboard’s layout. Choose a layout above, or filter by pressed key.",
                 ),
             ] {
                 let found = laid_out_in(
@@ -3351,6 +3197,26 @@ mod keyboard_table_tests {
         );
     }
 
+    fn all_shortcuts<'a>(
+        draft: &'a SettingsDraft,
+        invalid: &'a HashMap<SettingsField, String>,
+    ) -> Vec<Group<'a, Action>> {
+        keyboard_groups(draft, invalid, Shown::default(), &KeyListener::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn shortcuts_of<'a>(
+        draft: &'a SettingsDraft,
+        invalid: &'a HashMap<SettingsField, String>,
+        pressed_key: &keyboard::Event,
+    ) -> Vec<Group<'a, Action>> {
+        let shown = Shown {
+            pressed_key: Some(pressed_key),
+            ..Shown::default()
+        };
+        keyboard_groups(draft, invalid, shown, &KeyListener::default())
+    }
+
     fn shortcut_warning_text(
         settings: &AppSettings,
         event: Option<&keyboard::Event>,
@@ -3366,7 +3232,13 @@ mod keyboard_table_tests {
         let draft = SettingsDraft::from_settings(settings);
         let invalid = HashMap::new();
         let mut found = Focusables::default();
-        for group in keyboard_groups(&draft, &invalid, event, preview, active, true) {
+        let shown = Shown {
+            pressed_key: event,
+            conflicts_only: true,
+            layout: preview,
+            active_layout: active,
+        };
+        for group in keyboard_groups(&draft, &invalid, shown, &KeyListener::default()) {
             let Some(mut element) = group.view("Keyboard", "conflicts") else {
                 continue;
             };
@@ -3388,6 +3260,8 @@ mod keyboard_table_tests {
             .collect()
     }
 
+    /// Every row has one height while its keys fit beside its name, and all
+    /// their keys end in one line, whether or not they can be changed.
     #[test]
     fn default_shortcut_rows_keep_every_control_visible_and_in_order() {
         use iced::{
@@ -3401,7 +3275,6 @@ mod keyboard_table_tests {
         struct Controls {
             label: &'static str,
             buttons: Vec<Rectangle>,
-            source: Option<Rectangle>,
             label_bounds: Option<Rectangle>,
         }
         impl Operation for Controls {
@@ -3417,29 +3290,20 @@ mod keyboard_table_tests {
                 self.buttons.push(bounds);
             }
             fn text(&mut self, _: Option<&widget::Id>, bounds: Rectangle, text: &str) {
-                if matches!(text, "Default" | "Changed") {
-                    self.source = Some(bounds);
-                } else if text.starts_with(self.label) {
+                if text.starts_with(self.label) {
                     self.label_bounds = Some(bounds);
                 }
             }
         }
         let renderer = ui_controls::accessibility_probe::headless_renderer();
         let draft = SettingsDraft::from_settings(&AppSettings::default());
-        let invalid = HashMap::new();
-        for width in [360.0, 560.0] {
+        for width in [360.0, 640.0] {
+            let mut heights = std::collections::BTreeSet::new();
             for field in SettingsField::SHORTCUTS {
                 let action = field.shortcut_action().unwrap();
-                let value = draft
-                    .keyboard_shortcuts
-                    .shortcut_values()
-                    .into_iter()
-                    .find(|(candidate, _)| *candidate == action)
-                    .unwrap()
-                    .1;
-                let row = shortcut_input(field.label(), value, field, &[], &invalid, None);
+                let value = draft.shortcut_value(action).unwrap();
+                let row = keyboard_page::shortcut_row(value, field, None, &KeyListener::default());
                 let mut element = settings_group("Keyboard", "", vec![row])
-                    .compact()
                     .view("Keyboard", "")
                     .unwrap();
                 let mut tree = Tree::new(element.as_widget());
@@ -3458,21 +3322,22 @@ mod keyboard_table_tests {
                     &renderer,
                     &mut controls,
                 );
-                assert_eq!(
-                    controls.buttons.len(),
-                    settings::parse_chords(value).len() + 2
+                assert!(
+                    controls.buttons.len() > settings::parse_chords(value).len(),
+                    "{field:?} at {width}: {:?}",
+                    controls.buttons
                 );
                 for bounds in &controls.buttons {
                     assert!(
                         bounds.width > 0.0 && bounds.height > 0.0,
-                        "{field:?} at{width}: empty native control {bounds:?}"
+                        "{field:?} at {width}: empty native control {bounds:?}"
                     );
                     assert!(
                         bounds.x >= 0.0 && bounds.x + bounds.width <= width + 0.1,
-                        "{field:?} at{width}: clipped native control {bounds:?}"
+                        "{field:?} at {width}: clipped native control {bounds:?}"
                     );
                 }
-                // Chips may wrap in a narrow pane, but in reading order: each
+                // Keys may wrap in a narrow pane, but in reading order: each
                 // follows the previous one on its line or starts a lower line.
                 for pair in controls.buttons.windows(2) {
                     let same_line = (pair[0].center_y() - pair[1].center_y()).abs() < 4.1;
@@ -3482,19 +3347,10 @@ mod keyboard_table_tests {
                         } else {
                             pair[1].y >= pair[0].y + pair[0].height - 0.1
                         },
-                        "{field:?} at{width}: controls out of order {:?}",
+                        "{field:?} at {width}: controls out of order {:?}",
                         controls.buttons
                     );
                 }
-                // Record and Reset stay together after the last chip.
-                let [.., record, reset] = controls.buttons[..] else {
-                    unreachable!("every row has Record and Reset");
-                };
-                assert!(
-                    (record.center_y() - reset.center_y()).abs() < 0.1,
-                    "{field:?} at{width}: Record and Reset separated {:?}",
-                    controls.buttons
-                );
                 let label = controls
                     .label_bounds
                     .expect("the action label remains visible");
@@ -3506,40 +3362,13 @@ mod keyboard_table_tests {
                             label.x + label.width <= bounds.x + 0.1
                                 || label.y + label.height <= bounds.y + 0.1
                         }),
-                    "{field:?} at{width}: label {label:?} meets {:?}",
+                    "{field:?} at {width}: label {label:?} meets {:?}",
                     controls.buttons
                 );
-                if width == 560.0 {
-                    let center = controls.buttons[0].center_y();
-                    assert!(
-                        label.x + label.width <= controls.buttons[0].x + 0.1,
-                        "{field:?} at{width}: keys left the name's line {label:?} {:?}",
-                        controls.buttons
-                    );
-                    assert!(
-                        controls
-                            .buttons
-                            .iter()
-                            .all(|bounds| (bounds.center_y() - center).abs() < 4.1),
-                        "{field:?} at{width}: controls wrapped {:?}",
-                        controls.buttons
-                    );
-                }
-                let source = controls.source.expect("Source remains visible");
-                assert!(source.width > 0.0 && source.height > 0.0);
-                assert!(source.x >= 0.0 && source.x + source.width <= width + 0.1);
-                assert!(
-                    reset.x + reset.width <= source.x + 0.1
-                        && (source.center_y() - reset.center_y()).abs() < 4.1,
-                    "{field:?} at{width}: Source {source:?} left Reset {reset:?}"
-                );
-                if width == 560.0 {
-                    assert!(
-                        node.size().height <= 64.0,
-                        "{field:?} atwide table must stay compact: {:?}",
-                        node.size()
-                    );
-                }
+                heights.insert(node.size().height.round() as u32);
+            }
+            if width == 640.0 {
+                assert_eq!(heights.len(), 1, "rows of one height: {heights:?}");
             }
         }
     }
@@ -3671,6 +3500,10 @@ mod keyboard_table_tests {
                 device,
                 answers: DeviceAnswers::Unreached { again: false },
             };
+            context.worktree_cleanup = WorktreeCleanup::Device {
+                device,
+                status: DeviceWorktreeCleanup::Unreached { again: false },
+            };
         }
         let mut element = settings_layout(category, &draft, query, &context, width);
         let mut tree = Tree::new(element.as_widget());
@@ -3691,11 +3524,19 @@ mod keyboard_table_tests {
         dictation: DictationSettings<'a>,
     ) -> SettingsContext<'a> {
         static EMPTY_FONT_PICKER: FontPicker = FontPicker::new();
+        static EMPTY_COMPOSER_STATUS_BAR: std::sync::LazyLock<
+            ui_controls::MultiSelectState<settings::ComposerStatusBarItem>,
+        > = std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         SettingsContext {
             feedback: None,
             invalid,
             font_picker: &EMPTY_FONT_PICKER,
+            composer_status_bar: &EMPTY_COMPOSER_STATUS_BAR,
+            trusted_projects: &EMPTY_TRUSTED_PROJECTS,
             pressed_key: None,
+            keys: KeyListener::default(),
             active_layout: None,
             conflict_layout: ConflictLayout::Active,
             device: None,
@@ -3707,6 +3548,9 @@ mod keyboard_table_tests {
                 .collect(),
             project_trust: Trust::Here(Vec::new()),
             trust_unreadable: false,
+            worktree_cleanup: WorktreeCleanup::Here {
+                other_computers: OtherComputers::None,
+            },
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -3795,12 +3639,14 @@ mod keyboard_table_tests {
     }
 
     fn device_trust(answers: DeviceAnswers<'_>) -> Group<'_, Action> {
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let draft = SettingsDraft::from_settings(&AppSettings::default());
         let trust = Trust::Device {
             device: "amd",
             answers,
         };
-        settings_group("Trust", "", trust.settings(&draft))
+        settings_group("Trust", "", trust.settings(&draft, &EMPTY_TRUSTED_PROJECTS))
     }
 
     #[test]
@@ -3867,14 +3713,19 @@ mod keyboard_table_tests {
         };
         for saving in [false, true] {
             let controls = announced_in(known(saving, None, None).view("Projects", "").unwrap());
-            for name in [SettingsField::TrustProjectsInChats.label(), "example"] {
-                let switch = controls.iter().filter(|control| control.name == name);
-                assert!(
-                    switch.clone().any(|control| control.enabled) != saving,
-                    "{name} while saving: {saving}, {controls:#?}"
-                );
-                assert!(switch.count() > 0, "{name}");
-            }
+            let switch = find(&controls, SettingsField::TrustProjectsInChats.label());
+            assert_eq!(
+                switch.enabled, !saving,
+                "master switch while saving: {saving}"
+            );
+            let picker = controls
+                .iter()
+                .find(|control| control.name == "Trusted projects" && control.description.is_some())
+                .unwrap_or_else(|| panic!("no Trusted projects picker in {controls:#?}"));
+            assert_eq!(
+                picker.enabled, !saving,
+                "Trusted projects picker while saving: {saving}, {controls:#?}"
+            );
         }
         let says = |group, expected: &str| {
             laid_out_group(group)
@@ -3908,8 +3759,16 @@ mod keyboard_table_tests {
                 project("kept", Some(true), None),
             ]
         };
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let draft = SettingsDraft::from_settings(&AppSettings::default());
-        let here = || settings_group("Trust", "", Trust::Here(projects()).settings(&draft));
+        let here = || {
+            settings_group(
+                "Trust",
+                "",
+                Trust::Here(projects()).settings(&draft, &EMPTY_TRUSTED_PROJECTS),
+            )
+        };
         let there = || {
             device_trust(DeviceAnswers::Known {
                 automatic: true,
@@ -3920,22 +3779,75 @@ mod keyboard_table_tests {
             })
         };
         for group in [&here as &dyn Fn() -> Group<'static, Action>, &there] {
-            let texts = laid_out_group(group()).1;
-            let captions: Vec<_> = texts
-                .iter()
-                .filter(|(text, _)| text.starts_with("Off with"))
-                .map(|(text, _)| text.as_str())
-                .collect();
-            assert_eq!(captions, ["Off with /work"]);
             let controls = announced_in(group().view("Projects", "").unwrap());
-            for name in ["inner", "kept"] {
-                assert!(
-                    controls
-                        .iter()
-                        .any(|control| control.name == name && control.enabled),
-                    "{name}: {controls:#?}"
-                );
+            let picker = controls
+                .iter()
+                .find(|control| control.name == "Trusted projects" && control.description.is_some())
+                .unwrap_or_else(|| panic!("no Trusted projects picker in {controls:#?}"));
+            assert!(picker.enabled, "{controls:#?}");
+            assert_eq!(
+                picker.description.as_deref(),
+                Some("1 chosen: kept"),
+                "{controls:#?}"
+            );
+            // Opening the multi-select exposes each project and its "Off with" note.
+            let mut open = ui_controls::MultiSelectState::<String>::default();
+            let mut row = group().view("Projects", "").unwrap();
+            let actions = click_labeled(&mut row, "Trusted projects");
+            let mut chosen = ui_controls::Chosen::These(vec!["/work/kept".into()]);
+            for action in actions {
+                if let Action::TrustedProjects(action) = action {
+                    let _ = open.update::<()>(action, &mut chosen);
+                }
             }
+            assert!(open.is_open());
+            let open_group =
+                settings_group("Trust", "", Trust::Here(projects()).settings(&draft, &open));
+            let mut open_view = open_group.view("Projects", "").unwrap();
+            let renderer = ui_controls::accessibility_probe::headless_renderer();
+            let viewport = iced::Rectangle::new(iced::Point::ORIGIN, iced::Size::new(900.0, 900.0));
+            let mut tree = iced::advanced::widget::Tree::new(open_view.as_widget());
+            let node = open_view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &iced::advanced::layout::Limits::new(iced::Size::ZERO, viewport.size()),
+            );
+            if let Some(mut overlay) = open_view.as_widget_mut().overlay(
+                &mut tree,
+                iced::advanced::Layout::new(&node),
+                &renderer,
+                &viewport,
+                iced::Vector::ZERO,
+            ) {
+                let _ = overlay.as_overlay_mut().layout(&renderer, viewport.size());
+            }
+            let open_nodes = open_view.as_widget().a11y_nodes(
+                iced::advanced::Layout::new(&node),
+                &tree,
+                iced::advanced::mouse::Cursor::Unavailable,
+            );
+            let options: Vec<_> = open_nodes
+                .root()
+                .iter()
+                .chain(open_nodes.children())
+                .map(|entry| entry.node())
+                .filter_map(|entry| {
+                    Some((
+                        entry.label()?.to_owned(),
+                        entry.description().map(ToOwned::to_owned),
+                    ))
+                })
+                .collect();
+            assert!(
+                options.iter().any(|(name, desc)| {
+                    name == "inner" && desc.as_deref() == Some("Off with /work")
+                }),
+                "{options:#?}"
+            );
+            assert!(
+                options.iter().any(|(name, _)| name == "kept"),
+                "{options:#?}"
+            );
         }
     }
 
@@ -4060,7 +3972,7 @@ mod keyboard_table_tests {
                 trusted,
                 off_with: None,
             };
-            let mut element = project_answer(&answer, true);
+            let mut element = project_answer(&answer, &answer.name, true);
             let mut tree = Tree::new(element.as_widget());
             let node = element.as_widget_mut().layout(
                 &mut tree,
@@ -4191,56 +4103,323 @@ mod keyboard_table_tests {
         }
     }
 
-    /// The filters are kit buttons named for what they do, and in the
-    /// conflicts view the same control returns to every shortcut.
+    /// The Keyboard page as `keys` reads keys, filtered by `pressed_key`.
+    fn keyboard_page_with<'a>(
+        draft: &'a SettingsDraft,
+        invalid: &'a HashMap<SettingsField, String>,
+        query: &'a str,
+        pressed_key: Option<&'a PressedKey>,
+        keys: KeyListener<'a>,
+    ) -> Element<'a, Action> {
+        let mut context = test_context(invalid, DictationSettings::default());
+        context.pressed_key = pressed_key;
+        context.keys = keys;
+        settings_layout(SettingsCategory::Keyboard, draft, query, &context, 900.0)
+    }
+
+    fn pressed(key: keyboard::key::Named) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: keyboard::Key::Named(key),
+            modified_key: keyboard::Key::Named(key),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::F24),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }
+    }
+
+    /// The filters keep their places while one is on, and each is what turns
+    /// itself off.
     #[test]
-    fn shortcut_filters_name_what_they_do() {
+    fn a_shortcut_filter_that_is_on_is_what_turns_it_off() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let none = HashMap::new();
         for query in ["", "conflicts"] {
-            let controls = announced(
-                SettingsCategory::Keyboard,
-                query,
-                DictationSettings::default(),
-            );
+            let page = || keyboard_page_with(&draft, &none, query, None, KeyListener::default());
+            let controls = announced_in(page());
             assert!(
                 find(&controls, "Filter by pressed key").enabled,
                 "{query:?}"
             );
-            let (toggle, hidden) = if query.is_empty() {
-                ("Show only conflicts", "Show all shortcuts")
-            } else {
-                ("Show all shortcuts", "Show only conflicts")
-            };
-            assert!(find(&controls, toggle).enabled, "{query:?}");
+            let messages = click_labeled(&mut page(), "Show only conflicts");
             assert!(
-                !controls.iter().any(|control| control.name == hidden),
-                "{query:?}: the name it keeps room for is not announced"
+                if query.is_empty() {
+                    matches!(messages[..], [Action::SelectConflictLayout(_)])
+                } else {
+                    matches!(messages[..], [Action::SelectSettingsCategory(_)])
+                },
+                "{query:?}: {messages:?}"
             );
-            assert!(
-                !controls
+        }
+        let filter = PressedKey {
+            event: pressed(keyboard::key::Named::F9),
+            chord: "F9".into(),
+        };
+        let page = || keyboard_page_with(&draft, &none, "", Some(&filter), KeyListener::default());
+        let controls = announced_in(page());
+        assert!(
+            controls
+                .iter()
+                .any(|control| control.name == "No matching shortcuts"),
+            "{controls:#?}"
+        );
+        assert!(
+            !controls
+                .iter()
+                .any(|control| control.name == "Filter by pressed key")
+        );
+        assert!(matches!(
+            click_labeled(&mut page(), "Show all shortcuts")[..],
+            [Action::SelectSettingsCategory(SettingsCategory::Keyboard)]
+        ));
+    }
+
+    /// A shortcut's keys are pressed to give it others, and what removes
+    /// them says which ones, in words.
+    #[test]
+    fn shortcut_keys_change_the_shortcut_and_name_what_they_change() {
+        let mut settings = AppSettings::default();
+        settings.keyboard_shortcuts.rename_pane = vec!["Ctrl+Alt+F9".into(), "Ctrl+Alt+F10".into()];
+        let draft = SettingsDraft::from_settings(&settings);
+        let none = HashMap::new();
+        let page = || keyboard_page_with(&draft, &none, "", None, KeyListener::default());
+        let field = SettingsField::ShortcutRenamePane;
+        let label = field.label();
+        let keys = interaction::KeyChord::new("Ctrl+Alt+F10");
+        let spoken = keys.spoken();
+        let changed = click_labeled(
+            &mut page(),
+            &format!("Change {spoken} shortcut for {label}"),
+        );
+        assert!(
+            matches!(
+                &changed[..],
+                [Action::RecordShortcut(Recording { field: found, replaces: Some(chord) })]
+                    if *found == field && chord == "Ctrl+Alt+F10"
+            ),
+            "{changed:?}"
+        );
+        let added = click_labeled(&mut page(), &format!("Add shortcut for {label}"));
+        assert!(
+            matches!(
+                &added[..],
+                [Action::RecordShortcut(Recording { field: found, replaces: None })]
+                    if *found == field
+            ),
+            "{added:?}"
+        );
+        let removed = click_labeled(
+            &mut page(),
+            &format!("Remove {spoken} shortcut for {label}"),
+        );
+        assert!(
+            matches!(
+                &removed[..],
+                [Action::SettingsDraftChanged { field: found, value }]
+                    if *found == field && value == "Ctrl+Alt+F9"
+            ),
+            "{removed:?}"
+        );
+    }
+
+    /// The last keys of an action that always needs some can be changed, and
+    /// say why they can't be removed.
+    #[test]
+    fn the_last_keys_of_a_shortcut_that_is_needed_are_not_removed() {
+        let index = (0..SettingsField::SHORTCUTS.len())
+            .find(|index| settings::shortcut_required(*index))
+            .unwrap();
+        let field = SettingsField::SHORTCUTS[index];
+        let label = field.label();
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        let none = HashMap::new();
+        for (value, removable) in [("Ctrl+Alt+F9", 0), ("Ctrl+Alt+F9, Ctrl+Alt+F10", 2)] {
+            draft.set(field, value.into());
+            let controls = announced_in(keyboard_page_with(
+                &draft,
+                &none,
+                "",
+                None,
+                KeyListener::default(),
+            ));
+            let named = |verb: &str| {
+                controls
                     .iter()
-                    .any(|control| control.name == "Conflicts" || control.name == "All shortcuts"),
-                "{query:?}"
+                    .filter(|control| {
+                        control.name.starts_with(verb)
+                            && control.name.ends_with(&format!(" shortcut for {label}"))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(named("Remove ").len(), removable, "{value}");
+            assert!(
+                named("Change ").iter().all(|keys| {
+                    keys.description
+                        .as_deref()
+                        .is_some_and(|description| description.contains("always needs one"))
+                        == (removable == 0)
+                }),
+                "{value}: {controls:#?}"
             );
         }
     }
 
-    /// A shortcut's key chip removes that chord, and says which one.
+    /// Keys that can't be the shortcut say why in the row they were pressed
+    /// for, which offers to take them from the one that has them.
     #[test]
-    fn shortcut_chips_name_the_chord_they_remove() {
-        let controls = announced(SettingsCategory::Keyboard, "", DictationSettings::default());
-        let chips: Vec<&Announced> = controls
-            .iter()
-            .filter(|control| {
-                control.name.starts_with("Remove ") && control.name.contains(" shortcut for ")
-            })
-            .collect();
-        assert!(!chips.is_empty(), "{controls:#?}");
-        // The chord is said in words, and only once.
+    fn refused_keys_are_answered_in_the_row_that_reads_them() {
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let none = HashMap::new();
+        let field = SettingsField::ShortcutRenamePane;
+        let recording = Recording {
+            field,
+            replaces: Some(
+                settings::parse_chords(
+                    draft
+                        .shortcut_value(field.shortcut_action().unwrap())
+                        .unwrap(),
+                )
+                .remove(0),
+            ),
+        };
+        let owner = SettingsField::ShortcutCommandPalette;
+        let page = || {
+            keyboard_page_with(
+                &draft,
+                &none,
+                "",
+                None,
+                KeyListener {
+                    listening: Some(Listening::Shortcut(recording.clone())),
+                    refused: Some("Someone else’s."),
+                    owner: Some(owner),
+                },
+            )
+        };
+        let controls = announced_in(page());
+        find(&controls, "Someone else’s.");
+        find(&controls, &format!("Press the keys for {}", field.label()));
         assert!(
-            chips
-                .iter()
-                .all(|chip| chip.enabled && chip.description.is_none() && !chip.name.contains('+')),
-            "{controls:#?}"
+            !controls.iter().any(|control| {
+                control.name.starts_with("Change ") && control.name.ends_with(field.label())
+            }),
+            "the field stands where the keys were: {controls:#?}"
+        );
+        // Neither its offer nor its x is a press elsewhere.
+        for (control, expected) in [
+            (
+                format!("Reassign from {}", owner.label()),
+                "ReassignShortcut",
+            ),
+            ("Cancel".to_owned(), "CancelKeys"),
+        ] {
+            assert_eq!(
+                format!("{:?}", click_labeled(&mut page(), &control)),
+                format!("[{expected}]")
+            );
+        }
+        let elsewhere = click_labeled(&mut page(), "Filter by pressed key");
+        assert!(
+            matches!(
+                &elsewhere[..],
+                [Action::LeaveKeys(Listening::Shortcut(left)), Action::FilterByKey]
+                    if *left == recording
+            ),
+            "{elsewhere:?}"
+        );
+    }
+
+    #[test]
+    fn recorded_keys_take_the_place_of_the_ones_pressed() {
+        let field = SettingsField::ShortcutRenamePane;
+        let had = || vec!["Ctrl+Alt+A".to_owned(), "Ctrl+Alt+B".to_owned()];
+        let replacing = |chord: &str| Recording {
+            field,
+            replaces: Some(chord.to_owned()),
+        };
+        for (recording, pressed, chords, place) in [
+            (
+                Recording::another(field),
+                "Ctrl+Alt+C",
+                "Ctrl+Alt+A, Ctrl+Alt+B, Ctrl+Alt+C",
+                2,
+            ),
+            (
+                Recording::another(field),
+                "Alt+Ctrl+B",
+                "Ctrl+Alt+A, Ctrl+Alt+B",
+                1,
+            ),
+            (
+                replacing("Ctrl+Alt+A"),
+                "Ctrl+Alt+C",
+                "Ctrl+Alt+C, Ctrl+Alt+B",
+                0,
+            ),
+            (
+                replacing("Ctrl+Alt+A"),
+                "Ctrl+Alt+A",
+                "Ctrl+Alt+A, Ctrl+Alt+B",
+                0,
+            ),
+            (replacing("Ctrl+Alt+A"), "Ctrl+Alt+B", "Ctrl+Alt+B", 0),
+            (replacing("Ctrl+Alt+B"), "Ctrl+Alt+A", "Ctrl+Alt+A", 0),
+        ] {
+            let (recorded, at) = recording.record(had(), pressed);
+            assert_eq!(
+                (settings::format_chords(&recorded).as_str(), at),
+                (chords, place),
+                "{recording:?} {pressed}"
+            );
+        }
+    }
+
+    /// Delete on the keys removes them, as their x does, and with a modifier
+    /// held it is somebody else's.
+    #[test]
+    fn delete_removes_the_keys_that_have_the_keyboard() {
+        use iced::advanced::{
+            Layout, Shell, clipboard::Null, layout, mouse, widget::Tree,
+            widget::operation::focusable,
+        };
+        let field = SettingsField::ShortcutRenamePane;
+        let mut draft = SettingsDraft::from_settings(&AppSettings::default());
+        draft.set(field, "Ctrl+Alt+F9".into());
+        let none = HashMap::new();
+        let mut page = keyboard_page_with(&draft, &none, "", None, KeyListener::default());
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let size = iced::Size::new(900.0, 4000.0);
+        let mut tree = Tree::new(page.as_widget());
+        let node = page.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, size),
+        );
+        page.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut focusable::focus::<()>(shortcut_button(field, 0)),
+        );
+        let mut messages = Vec::new();
+        page.as_widget_mut().update(
+            &mut tree,
+            &iced::Event::Keyboard(pressed(keyboard::key::Named::Delete)),
+            Layout::new(&node),
+            mouse::Cursor::Unavailable,
+            &renderer,
+            &mut Null,
+            &mut Shell::new(&mut messages),
+            &iced::Rectangle::with_size(size),
+        );
+        assert!(
+            matches!(
+                &messages[..],
+                [Action::SettingsDraftChanged { field: found, value }]
+                    if *found == field && value.is_empty()
+            ),
+            "{messages:?}"
         );
     }
 
@@ -4259,6 +4438,7 @@ mod keyboard_table_tests {
                 downloading: None,
                 problem: None,
                 failed: &[],
+                confirm_remove: None,
             },
         );
         let download = find(&idle, "Download Parakeet TDT 0.6B v3");
@@ -4274,6 +4454,7 @@ mod keyboard_table_tests {
                 downloading: Some((v3, 10, 100)),
                 problem: None,
                 failed: &[],
+                confirm_remove: None,
             },
         );
         assert!(find(&busy, "Cancel downloading Parakeet TDT 0.6B v3").enabled);
@@ -4460,10 +4641,7 @@ mod keyboard_table_tests {
             narrow - space::M,
             "the search field ends one gutter before the edge: {search:?}"
         );
-        for (width, edge) in [
-            (narrow, narrow - space::M),
-            (700.0, 700.0 - 5.0 * design::GRID_UNIT),
-        ] {
+        for (width, edge) in [(narrow, narrow - space::M), (700.0, 700.0 - space::XL)] {
             let saved = laid_out_with(
                 SettingsCategory::Appearance,
                 width,
@@ -4519,7 +4697,7 @@ mod keyboard_table_tests {
     /// moved to.
     #[test]
     fn every_earlier_name_finds_its_setting() {
-        use settings::{ComposerStatusBarItem, Confirmation, Experiment};
+        use settings::{Confirmation, Experiment};
         let mut settings = AppSettings::default();
         settings.set_experiment(Experiment::SidebarCheckouts, true);
         let confirm = SettingsField::Confirm;
@@ -4575,7 +4753,7 @@ mod keyboard_table_tests {
                 SettingsField::CreditCagentsInCommits,
             ),
             ("Stale after (days)", SettingsField::WorkStaleAfterDays),
-            ("Confirmations", confirm(Confirmation::DeleteChannel)),
+            ("Confirmations", confirm(Confirmation::StopWorkingChat)),
             (
                 "Confirm closing a working chat",
                 confirm(Confirmation::StopWorkingChat),
@@ -4585,26 +4763,14 @@ mod keyboard_table_tests {
                 confirm(Confirmation::CloseActiveTerminal),
             ),
             (
-                "Confirm deleting a channel",
-                confirm(Confirmation::DeleteChannel),
-            ),
-            (
                 "Confirm removing a project",
                 confirm(Confirmation::RemoveProject),
-            ),
-            (
-                "Confirm deleting several at once",
-                confirm(Confirmation::DeleteSidebarSelection),
             ),
             ("Enter sends a chat message", SettingsField::ChatEnterSends),
             ("Chat send key", SettingsField::ChatEnterSends),
             (
                 "Expand tool groups by default",
                 SettingsField::ChatExpandToolGroups,
-            ),
-            (
-                "Schedule",
-                SettingsField::ComposerStatusBar(ComposerStatusBarItem::Schedule),
             ),
             (
                 "Show inspectors by default",
@@ -4775,6 +4941,8 @@ mod keyboard_table_tests {
             SettingsField::ManagedWorktreeDirectory,
             #[cfg(target_os = "linux")]
             SettingsField::DeleteFinishedWorktrees,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktreesAfterHours,
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,
@@ -5002,7 +5170,7 @@ mod keyboard_table_tests {
         let mut draft = SettingsDraft::from_settings(&AppSettings::default());
         let invalid = HashMap::new();
         let listed = |draft: &SettingsDraft| {
-            keyboard_groups(draft, &invalid, None, ConflictLayout::Active, None, false)
+            all_shortcuts(draft, &invalid)
                 .into_iter()
                 .filter_map(|group| group.view("Keyboard", "Enter or leave the workspace"))
                 .count()
@@ -5022,7 +5190,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutRenamePane, "Ctrl+Tab".into());
         draft.set(SettingsField::ShortcutChatModel, "Ctrl+Tab".into());
         let invalid = HashMap::new();
-        let groups = keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false);
+        let groups = all_shortcuts(&draft, &invalid);
         let matches = groups
             .into_iter()
             .filter_map(|group| group.view("Keyboard", "Ctrl+Tab"))
@@ -5032,7 +5200,7 @@ mod keyboard_table_tests {
             "the pane action, chat action and fixed navigation row all match"
         );
         assert_eq!(
-            keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false)
+            all_shortcuts(&draft, &invalid)
                 .into_iter()
                 .filter_map(|group| group.view("Keyboard", "Ctrl+="))
                 .count(),
@@ -5041,7 +5209,7 @@ mod keyboard_table_tests {
         draft.set(SettingsField::ShortcutRenamePane, "Control + F8".into());
         draft.set(SettingsField::ShortcutChatModel, "F8 + Control".into());
         assert_eq!(
-            keyboard_groups(&draft, &invalid, None, ConflictLayout::Active, None, false)
+            all_shortcuts(&draft, &invalid)
                 .into_iter()
                 .filter_map(|group| group.view("Keyboard", "Ctrl+F8"))
                 .count(),
@@ -5070,19 +5238,12 @@ mod keyboard_table_tests {
             keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
         );
         assert_eq!(
-            keyboard_groups(
-                &draft,
-                &invalid,
-                Some(&shifted),
-                ConflictLayout::Active,
-                None,
-                false
-            )
-            .into_iter()
-            .filter_map(|group| group.view("Keyboard", ""))
-            .count(),
-            3,
-            "filter controls and both numeric/symbol action groups are visible"
+            shortcuts_of(&draft, &invalid, &shifted)
+                .into_iter()
+                .filter_map(|group| group.view("Keyboard", ""))
+                .count(),
+            2,
+            "both numeric/symbol action groups are visible"
         );
         for chord in ["Ctrl+Shift+1", "Ctrl+Shift+!"] {
             assert!(shortcut_matches_pressed_key(chord, Some(&shifted)));
@@ -5094,16 +5255,8 @@ mod keyboard_table_tests {
             keyboard::Modifiers::CTRL | keyboard::Modifiers::SHIFT,
         );
         assert_eq!(
-            keyboard_groups(
-                &draft,
-                &invalid,
-                Some(&numpad),
-                ConflictLayout::Active,
-                None,
-                false
-            )
-            .len(),
-            1,
+            shortcuts_of(&draft, &invalid, &numpad).len(),
+            0,
             "a numpad digit matches neither the number-row nor symbol binding"
         );
         // This covers a source-admitted logical-zero event, not a claim about
@@ -5135,17 +5288,9 @@ mod keyboard_table_tests {
             .collect();
         assert_eq!(fixed_matches, ["Reset font size"]);
         assert_eq!(
-            keyboard_groups(
-                &draft,
-                &invalid,
-                Some(&keypad_reset),
-                ConflictLayout::Active,
-                None,
-                false
-            )
-            .len(),
-            2,
-            "the pressed keypad filter renders its controls and the actual fixed reset row"
+            shortcuts_of(&draft, &invalid, &keypad_reset).len(),
+            1,
+            "the pressed keypad filter renders the actual fixed reset row"
         );
 
         let non_latin = press(
@@ -5156,17 +5301,9 @@ mod keyboard_table_tests {
         );
         assert!(shortcut_matches_pressed_key("Ctrl+0", Some(&non_latin)));
         assert_eq!(
-            keyboard_groups(
-                &draft,
-                &invalid,
-                Some(&non_latin),
-                ConflictLayout::Active,
-                None,
-                false
-            )
-            .len(),
-            2,
-            "filter controls and fixed Reset font size remain visible"
+            shortcuts_of(&draft, &invalid, &non_latin).len(),
+            1,
+            "fixed Reset font size remains visible"
         );
     }
 
@@ -5226,39 +5363,184 @@ mod keyboard_table_tests {
     }
 
     #[test]
-    fn native_chat_settings_expose_composer_status_bar_toggles_and_search() {
+    fn native_chat_settings_expose_composer_status_bar_multi_select_and_search() {
         let controls = announced(
             SettingsCategory::NativeChat,
             "",
             DictationSettings::default(),
         );
-        for item in settings::ComposerStatusBarItem::ALL {
-            let toggle = find(&controls, item.label());
-            assert!(toggle.enabled, "{} should be enabled", item.label());
-        }
-        let searched = announced(
-            SettingsCategory::General,
-            "composer status bar",
-            DictationSettings::default(),
+        let picker = controls
+            .iter()
+            .find(|control| {
+                control.name == "Under the message box" && control.description.is_some()
+            })
+            .unwrap_or_else(|| panic!("no Under the message box picker in {controls:#?}"));
+        assert!(picker.enabled);
+        assert_eq!(
+            picker.description.as_deref(),
+            Some("4 chosen: Account, Model, Permissions and 1 more")
         );
-        for item in settings::ComposerStatusBarItem::ALL {
-            let toggle = find(&searched, item.label());
+
+        for query in ["composer status bar", "dollars", "Schedule", "branch"] {
+            let searched = announced(
+                SettingsCategory::General,
+                query,
+                DictationSettings::default(),
+            );
             assert!(
-                toggle.enabled,
-                "{} should match composer status bar search",
-                item.label()
+                searched.iter().any(|control| {
+                    control.name == "Under the message box"
+                        && control.description.is_some()
+                        && control.enabled
+                }),
+                "{query:?} should match Under the message box: {searched:#?}"
             );
         }
-        let cost_only = announced(
-            SettingsCategory::General,
-            "dollars",
-            DictationSettings::default(),
-        );
-        assert!(find(&cost_only, "Cost").enabled);
+    }
+
+    #[test]
+    fn dictation_remove_requires_inline_confirmation() {
+        let v2 = "parakeet-tdt-0.6b-v2";
+        let installed = [v2];
+        let draft = SettingsDraft::from_settings(&AppSettings::default());
+        let invalid = HashMap::new();
+        let make_page = |confirm_remove| {
+            let context = test_context(
+                &invalid,
+                DictationSettings {
+                    available: true,
+                    installed: &installed,
+                    downloading: None,
+                    problem: None,
+                    failed: &[],
+                    confirm_remove,
+                },
+            );
+            settings_layout(SettingsCategory::NativeChat, &draft, "", &context, 900.0)
+        };
+
+        // First click asks for confirmation instead of immediately removing.
+        let actions = click_labeled(&mut make_page(None), "Remove Parakeet TDT 0.6B v2");
         assert!(
-            !cost_only.iter().any(|control| control.name == "Branch"),
-            "searching dollars should narrow to Cost: {cost_only:#?}"
+            actions
+                .iter()
+                .any(|action| matches!(action, Action::AskRemoveDictationModel(id) if *id == v2)),
+            "{actions:?}"
         );
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, Action::RemoveDictationModel(_))),
+            "first click must not immediately delete the model: {actions:?}"
+        );
+
+        // Confirmation bar offers Cancel and destructive Remove.
+        let confirming = announced_in(make_page(Some(v2)));
+        assert!(find(&confirming, "Cancel").enabled);
+        assert!(find(&confirming, "Confirm removing Parakeet TDT 0.6B v2").enabled);
+
+        let cancel = click_labeled(&mut make_page(Some(v2)), "Cancel");
+        assert!(
+            cancel
+                .iter()
+                .any(|action| matches!(action, Action::CancelRemoveDictationModel)),
+            "{cancel:?}"
+        );
+
+        let remove = click_labeled(
+            &mut make_page(Some(v2)),
+            "Confirm removing Parakeet TDT 0.6B v2",
+        );
+        assert!(
+            remove
+                .iter()
+                .any(|action| matches!(action, Action::RemoveDictationModel(id) if *id == v2)),
+            "{remove:?}"
+        );
+    }
+
+    #[test]
+    fn stepper_and_font_picker_match_dense_row_silhouette() {
+        use iced::advanced::{layout, widget::Tree};
+        let renderer = ui_controls::accessibility_probe::headless_renderer();
+        let invalid = HashMap::new();
+
+        let mut stepper: Element<'_, Action> = stepper_control(
+            "Font size",
+            SettingsField::TerminalFontSize,
+            14.0,
+            StepBounds {
+                min: 8.0,
+                max: 40.0,
+                step: 1.0,
+            },
+            None,
+            pixels,
+        );
+        let mut tree = Tree::new(stepper.as_widget());
+        let node = stepper.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(400.0, 200.0)),
+        );
+        assert_eq!(node.size().height, design::DENSE_ROW_HEIGHT);
+
+        let picker = FontPicker::default();
+        let installed = vec!["Fira Code".to_owned()];
+        let mut font_row = settings_group(
+            "Text",
+            "",
+            vec![font_picker::font_setting_with_families(
+                "Fira Code",
+                font_picker::TERMINAL_FONT_UNSET,
+                SettingsField::TerminalFontFamily,
+                &invalid,
+                &picker,
+                &installed,
+            )],
+        )
+        .view("Terminal", "")
+        .unwrap();
+        let mut tree = Tree::new(font_row.as_widget());
+        let node = font_row.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(iced::Size::ZERO, iced::Size::new(640.0, 200.0)),
+        );
+        let a11y = font_row.as_widget().a11y_nodes(
+            iced::advanced::Layout::new(&node),
+            &tree,
+            iced::advanced::mouse::Cursor::Unavailable,
+        );
+        let nodes: Vec<_> = a11y.root().iter().chain(a11y.children()).collect();
+        let combo = nodes
+            .iter()
+            .find(|n| {
+                n.node().label() == Some("Font")
+                    && n.node().role()
+                        == ui_controls::accessibility_probe::iced_accessibility::accesskit::Role::EditableComboBox
+            })
+            .unwrap()
+            .node()
+            .bounds()
+            .unwrap();
+        let chevron = nodes
+            .iter()
+            .find(|n| n.node().label() == Some("Choose Font"))
+            .unwrap()
+            .node()
+            .bounds()
+            .unwrap();
+        // The chevron sits inside the input frame, not beside it.
+        assert!(
+            chevron.x0 >= combo.x0 && chevron.x1 <= combo.x1,
+            "{combo:?} vs {chevron:?}"
+        );
+        assert!(
+            chevron.y0 >= combo.y0 && chevron.y1 <= combo.y1,
+            "{combo:?} vs {chevron:?}"
+        );
+        assert!(((combo.y1 - combo.y0) as f32 - design::DENSE_ROW_HEIGHT).abs() < 1.0);
     }
 
     #[test]
@@ -5346,7 +5628,7 @@ mod keyboard_table_tests {
     }
 
     /// Reset has nothing to do once it is pressed, and a key's button goes
-    /// with its key: the keyboard goes on from the row's Record button.
+    /// with its key: the keyboard goes on from the row's + button.
     #[test]
     fn a_shortcut_that_is_reset_or_removed_keeps_the_keyboard_in_its_row() {
         let field = SettingsField::ShortcutRenamePane;
@@ -5369,7 +5651,7 @@ mod keyboard_table_tests {
         );
         assert_eq!(
             keyboard_after(&mut tree, &mut page(&default), None),
-            [Some(record_shortcut_button(field))]
+            [Some(add_shortcut_button(field))]
         );
     }
 
@@ -5521,6 +5803,7 @@ mod keyboard_table_tests {
             downloading,
             problem: None,
             failed: &[],
+            confirm_remove: None,
         };
         let without = || vec![format!("{NAME} isn’t downloaded")];
         let page = |dictation| {
@@ -5561,6 +5844,7 @@ mod keyboard_table_tests {
             downloading,
             problem,
             failed,
+            confirm_remove: None,
         };
         let why = Some("The speech model did not download: no network.");
         let mut tree = iced::advanced::widget::Tree::new(page(dictation(&[], None)).as_widget());
@@ -5645,7 +5929,7 @@ mod keyboard_table_tests {
             context.feedback = feedback;
             settings_layout(SettingsCategory::Keyboard, &draft, "", &context, 900.0)
         };
-        let record = record_shortcut_button(SettingsField::ShortcutRenamePane);
+        let record = add_shortcut_button(SettingsField::ShortcutRenamePane);
         let before = page(None);
         let mut tree = iced::advanced::widget::Tree::new(before.as_widget());
         let mut focus = Some(record.clone());
@@ -5744,11 +6028,26 @@ mod keyboard_table_tests {
             .chain(nodes.children())
             .find_map(|entry| {
                 let entry = entry.node();
-                if entry.label() == Some(label) {
+                if entry.label() == Some(label)
+                    && entry.role()
+                        == ui_controls::accessibility_probe::iced_accessibility::accesskit::Role::Button
+                {
                     entry.bounds()
                 } else {
                     None
                 }
+            })
+            .or_else(|| {
+                nodes
+                    .root()
+                    .iter()
+                    .chain(nodes.children())
+                    .find_map(|entry| {
+                        let entry = entry.node();
+                        (entry.label() == Some(label))
+                            .then(|| entry.bounds())
+                            .flatten()
+                    })
             })
             .unwrap_or_else(|| panic!("no accessible node labeled {label:?}"));
         let center = Point::new(
@@ -5757,6 +6056,10 @@ mod keyboard_table_tests {
         );
         let mut messages = Vec::new();
         for event in [
+            Event::Mouse(mouse::Event::CursorMoved { position: center }),
+            Event::Window(iced::window::Event::RedrawRequested(
+                std::time::Instant::now(),
+            )),
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
         ] {
@@ -6122,10 +6425,12 @@ mod keyboard_table_tests {
                 off_with: None,
             }]
         };
+        static EMPTY_TRUSTED_PROJECTS: std::sync::LazyLock<ui_controls::MultiSelectState<String>> =
+            std::sync::LazyLock::new(ui_controls::MultiSelectState::default);
         let here = laid_out_group(settings_group(
             "Trust",
             "",
-            Trust::Here(projects()).settings(&draft),
+            Trust::Here(projects()).settings(&draft, &EMPTY_TRUSTED_PROJECTS),
         ))
         .1;
         for said in [

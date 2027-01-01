@@ -461,7 +461,7 @@ impl Cagents {
     /// That `provider` isn't installed where this window's conversations
     /// run, naming for a draft the provider the model menu can start instead.
     /// `tried` when a start has just failed for it.
-    pub(super) fn missing_provider_note(
+    pub(in crate::app) fn missing_provider_note(
         &self,
         provider: Provider,
         draft: bool,
@@ -469,6 +469,13 @@ impl Cagents {
     ) -> String {
         let name = provider.label();
         let remote = crate::device::selected().map(|device| device.name.as_str());
+        if let Some(device) = remote
+            && self.account_ui.is_unsupported(provider)
+        {
+            return format!(
+                "{name} needs a newer cagents on {device}. Update cagents there, or choose another model."
+            );
+        }
         let instead = draft
             .then(|| {
                 view::MODEL_FAMILIES.into_iter().find(|other| {
@@ -813,6 +820,9 @@ impl Cagents {
         if chat_drafts_sending != self.durable.chat_drafts_sending {
             Arc::make_mut(&mut self.durable).chat_drafts_sending = chat_drafts_sending;
         }
+        self.chat_ui
+            .returned_queue_messages
+            .checkpoint(&mut self.durable, &defaults);
         if chat_waiting_messages != self.durable.chat_waiting_messages {
             Arc::make_mut(&mut self.durable).chat_waiting_messages = chat_waiting_messages;
         }
@@ -1695,7 +1705,8 @@ impl Cagents {
         }
         let target = self.chat_ui.next_target(card);
         let visible = self.workspace.visibility(card) == Some(VisibilityClass::Visible)
-            || self.quick_chat.shown_card() == Some(card);
+            || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card);
         let mut runtime = Runtime::draft(
             target,
             session,
@@ -1704,6 +1715,7 @@ impl Cagents {
             self.settings.syntax_theme(),
         );
         runtime.draft_model_chosen = model_chosen;
+        runtime.page_commands = self.page_boxes.commands(card);
         runtime.tool_groups_expanded = self.settings.chat_expand_tool_groups;
         runtime.unlisted_preference = unlisted;
         self.draft_saved_queue(card);
@@ -1802,7 +1814,6 @@ impl Cagents {
             subscriptions.push(find_navigation::availability());
         }
         if visible().next().is_some() {
-            subscriptions.push(Subscription::run(math_rendered));
             subscriptions.push(Subscription::run(edit_previews_read));
         }
         if visible().any(|runtime| runtime.inherits_antigravity_permissions()) {
@@ -1954,10 +1965,10 @@ impl Cagents {
         &mut self,
         card: CardId,
         source: TerminalId,
-        messages: &[chat::QueuedMessage],
+        queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
     ) {
-        if messages.is_empty() {
+        if queues.iter().all(|queue| queue.messages.is_empty()) {
             return;
         }
         let receipt = self
@@ -1974,17 +1985,21 @@ impl Cagents {
                 ids: Vec::new(),
             };
         }
-        let restored = messages.iter().filter(|message| {
-            if receipt.contains(&message.id) {
-                return false;
-            }
-            if message.editable {
-                receipt.remember(&message.id);
-            }
-            true
-        });
-        let Some((text, mut attachments, notice)) = RestoredWaiting::collect(restored, delivery)
-        else {
+        let restored = RestoredWaiting::collect_queues(
+            queues,
+            delivery,
+            Some((card, &mut self.chat_ui.returned_queue_messages)),
+            |message| {
+                if receipt.contains(&message.id) {
+                    return false;
+                }
+                if message.editable {
+                    receipt.remember(&message.id);
+                }
+                true
+            },
+        );
+        let Some((text, mut attachments, notice)) = restored else {
             return;
         };
         if !text.is_empty() || !attachments.is_empty() {
@@ -2038,12 +2053,12 @@ impl Cagents {
             && let Some(queue) = self.chat_ui.waiting.remove(&card)
         {
             if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-                runtime.restore_waiting(queue.messages);
+                runtime.restore_waiting(queue.messages, &mut self.chat_ui.returned_queue_messages);
             } else {
                 self.restore_saved_exit_queue(
                     card,
                     source,
-                    &queue.messages,
+                    &[QueueForDraft::unnamed(&queue.messages)],
                     RecoveredDelivery::Uncertain,
                 );
             }
@@ -2293,7 +2308,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&alias) {
             self.chat_ui.unsent_attachments.insert(canonical, unsent);
         }
-        self.carried.move_unread_attachments(alias, canonical);
+        self.move_draft_recovery(alias, canonical);
         if let Some(draft) = self.chat_ui.drafts.remove(&alias) {
             self.chat_ui.drafts.insert(canonical, draft);
         }
@@ -2389,7 +2404,7 @@ impl Cagents {
         let text = self.chat_ui.drafts.remove(&from);
         let attachments = self.chat_ui.draft_attachments.remove(&from);
         let unsent = self.chat_ui.unsent_attachments.remove(&from);
-        self.carried.move_unread_attachments(from, to);
+        self.move_draft_recovery(from, to);
         let aside = self.chat_ui.aside_drafts.remove(&from);
         if aside.is_some() {
             self.carried.note_reopened_aside_origin(from, to);
@@ -2565,7 +2580,8 @@ impl Cagents {
     /// that goes on shows that it neither holds nor received the message.
     pub(in crate::app) fn stash_for_successor(&mut self, card: CardId) {
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            let returning = runtime.unanswered_take_backs();
+            let returning =
+                runtime.unanswered_take_backs(&mut self.chat_ui.returned_queue_messages);
             if !returning.is_empty() {
                 let queue = self.chat_ui.waiting.entry(card).or_default();
                 queue.stopped = true;
@@ -2584,7 +2600,7 @@ impl Cagents {
         self.checkpoint_card_recovered_prompts(card);
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
             self.chat_ui.recovered_draft_selections.remove(&card);
-            runtime.restore_exited_queue();
+            runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
             if let Some(receipt) = &runtime.restored_queue {
                 self.chat_ui.restored_queues.insert(card, receipt.clone());
             }
@@ -3285,6 +3301,7 @@ impl Cagents {
             self.chat_ui.finish(target, |_| true);
             self.chat_ui.abandoned.remove(&target);
             self.chat_ui.rebinding.remove(&target);
+            self.end_idle_resume(target);
             // An obsolete pane or registry cannot authorize retiring a
             // managed actor. Dropping a handle only detaches this window.
             if let Action::Ready(_, ready) | Action::ReadyAfterExitedQueue(_, _, _, ready) = action
@@ -4319,7 +4336,7 @@ impl Cagents {
             SharedChatAttachment::Upgrade(_) => chat::Intent::Restore,
             SharedChatAttachment::Reissued(_) => chat::Intent::RestoreExisting,
         };
-        self.start_chat_with_admission(
+        let attaching = self.start_chat_with_admission(
             card,
             source,
             intent,
@@ -4329,7 +4346,15 @@ impl Cagents {
             None,
             None,
             false,
-        )
+        );
+        // What waits for a start that this one supersedes goes with it.
+        if let Some(target) = self.chat_ui.attempt(card).map(|attempt| attempt.target)
+            && let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+            && let Some((Some(waits_for), _)) = &mut runtime.idle_resume
+        {
+            *waits_for = target;
+        }
+        attaching
     }
 
     pub(super) fn start_chat_with_admission(
@@ -4378,7 +4403,7 @@ impl Cagents {
             && session.launch.session_id.is_some()
             && (!session.native_continuity.retains_provider()
                 || (intent == chat::Intent::RetryStart
-                    && chat::client::is_parked_codex_retry_source(&session)))
+                    && chat::client::is_stopped_codex_retry_source(&session)))
         {
             self.chat_ui
                 .explicit_starts

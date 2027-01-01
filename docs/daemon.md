@@ -910,6 +910,11 @@ install it. If the schema cannot be read, the installation is not changed; if th
 conversion fails, the installer keeps the new installation, which reads the
 store, rather than restore a daemon that cannot.
 
+Before returning to 0.2.26 or an earlier release, send or clear what is unsent
+in OpenCode and Mistral Vibe chats, and close their drafts. Those releases don't
+know these agents, and a window that kept such a draft opens there without its
+chats and channels until you update again.
+
 Before returning to 0.2.19 from a later release, send or copy any unsent text
 you want to keep. 0.2.19 opens the same windows, but erases text it has no
 place for:
@@ -1279,7 +1284,7 @@ badged tray item with its own name, so it can run beside the installed
 production application. It does not register an autostart entry. Release builds
 without that feature are production builds.
 
-Manual sidebar order is stored by the selected device daemon and shared across windows, including a device window viewing that daemon. Drag project headers, or use the project menu's **Move project up** and **Move project down**, to arrange projects; a project opened since is listed after the arranged ones, by path, and `cagents project list` answers in the same order. A window that arranged its projects before the order was shared (wire protocol 211) carries its order over the first time it connects, unless another window has arranged them already. Drag worktree or channel titles within a project to arrange them; the project menu’s **Reset sidebar order** restores automatic channel and worktree sorting. Missing worktree paths retain their position if they reappear. The registry bounds each retained order at 4096 entries; resetting also discards obsolete paths. Navigation changes require a matched CLI, UI and daemon (wire protocol 56).
+Manual sidebar order is stored by the selected device daemon and shared across windows, including a device window viewing that daemon. Drag a project by its grip, or use the project menu's **Move project up** and **Move project down**, to arrange projects; a project opened since is listed after the arranged ones, by path, and `cagents project list` answers in the same order. A window that arranged its projects before the order was shared (wire protocol 211) carries its order over the first time it connects, unless another window has arranged them already. Drag worktree or channel titles within a project to arrange them; the project menu’s **Reset sidebar order** restores automatic channel and worktree sorting. Missing worktree paths retain their position if they reappear. The registry bounds each retained order at 4096 entries; resetting also discards obsolete paths. Navigation changes require a matched CLI, UI and daemon (wire protocol 56).
 
 ### Merged worktree notices
 

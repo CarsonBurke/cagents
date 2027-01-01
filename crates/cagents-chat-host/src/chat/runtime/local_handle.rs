@@ -782,8 +782,17 @@ impl LocalHandle {
                     let unsupported = scoped_antigravity
                         && (crate::agent::antigravity::rejects_home_option(&stderr)
                             || crate::agent::antigravity::rejects_home_option(&error));
+                    let muse_wrapper =
+                        if actor.adapter.provider() == Some(crate::agent::Provider::Muse) {
+                            crate::agent::muse::wrapper_diagnostic(&stderr)
+                                .or_else(|| crate::agent::muse::wrapper_diagnostic(&error))
+                        } else {
+                            None
+                        };
                     let error = if unsupported {
                         crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.to_owned()
+                    } else if let Some(diagnostic) = muse_wrapper {
+                        diagnostic.to_owned()
                     } else {
                         error
                     };
@@ -1756,7 +1765,7 @@ impl LocalHandle {
             .map_err(|_| unacknowledged_command())?
     }
 
-    pub(super) fn wake(&self) {
+    pub(in crate::chat::runtime) fn wake(&self) {
         let _ = self
             .0
             .wake

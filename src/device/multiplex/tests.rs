@@ -65,7 +65,7 @@ impl LinkLifecycle for FixtureLink {
 }
 
 /// A device served in-process over socket pairs, as SSH would carry it.
-fn device(open: Open) -> Link {
+pub(super) fn device(open: Open) -> Link {
     link(move |input, output| {
         let _ = serve(Bridged::new(input, output), open, || false);
     })
@@ -87,7 +87,7 @@ fn link(device: impl FnOnce(File, File) + Send + 'static) -> Link {
 
 /// A device of any version: after its greeting, `answer` says what it says to
 /// each frame.
-fn answering(mut answer: impl FnMut(&Frame, &mut Outbound) + Send + 'static) -> Link {
+pub(super) fn answering(mut answer: impl FnMut(&Frame, &mut Outbound) + Send + 'static) -> Link {
     link(move |mut input, mut output| {
         let mut outbound = Outbound::default();
         outbound.push(Kind::Hello, 0, &hello());
@@ -175,9 +175,9 @@ where
     }
 }
 
-struct Bridge {
+pub(super) struct Bridge {
     socket: PathBuf,
-    transport: Arc<Transport>,
+    pub(super) transport: Arc<Transport>,
     worker: Option<thread::JoinHandle<()>>,
     sessions: Arc<AtomicUsize>,
     admissions: Arc<Mutex<AdmissionLog>>,
@@ -189,7 +189,7 @@ struct Bridge {
 
 impl Bridge {
     /// A window-side bridge whose `n`th session `link` starts.
-    fn start(link: impl Fn(usize) -> Link + Send + Sync + 'static) -> Self {
+    pub(super) fn start(link: impl Fn(usize) -> Link + Send + Sync + 'static) -> Self {
         Self::with_connector(CarrierDiagnostics::Ssh, move |n| Ok(link(n)))
     }
 
@@ -269,7 +269,7 @@ impl Bridge {
         assert!(eventually(|| !self.slept.load(Ordering::SeqCst)));
     }
 
-    fn connect(&self) -> UnixStream {
+    pub(super) fn connect(&self) -> UnixStream {
         let stream = UnixStream::connect(&self.socket).unwrap();
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
@@ -312,7 +312,7 @@ fn echoed(stream: &mut UnixStream, message: &[u8]) {
 /// that a child of any test has ended interrupts a read with a deadline: this
 /// reads on, where a single `read` fails.
 #[track_caller]
-fn assert_ends(stream: &mut UnixStream) {
+pub(super) fn assert_ends(stream: &mut UnixStream) {
     assert_eq!(stream.read_to_end(&mut Vec::new()).unwrap(), 0);
 }
 
@@ -730,7 +730,7 @@ fn a_bridge_that_has_not_started_can_still_report_an_ssh_login() {
         let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
         let (socket, _client) = UnixStream::pair().unwrap();
         let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-        session.open(1, Waiting::new(socket, status.clone()));
+        session.open(1, Waiting::new(socket, status.clone()), Instant::now());
         let deadline = Instant::now() + Duration::from_secs(5);
         while status.reached().is_none() && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
@@ -767,7 +767,7 @@ fn ssh_that_exits_before_login_is_unreachable() {
     let mut session = Session::with_link(spawn_link(command).unwrap()).unwrap();
     let (socket, _client) = UnixStream::pair().unwrap();
     let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-    session.open(1, Waiting::new(socket, status.clone()));
+    session.open(1, Waiting::new(socket, status.clone()), Instant::now());
     settle(session.end(), &transport);
     assert_eq!(status.reached(), None);
     assert!(
@@ -800,7 +800,7 @@ fn a_dial_that_finds_the_device_down_records_it_and_a_greeting_clears_it() {
         );
         let (socket, _client) = UnixStream::pair().unwrap();
         let status = Arc::new(StreamStatus::new(None, false, CarrierDiagnostics::Ssh));
-        session.open(1, Waiting::new(socket, status.clone()));
+        session.open(1, Waiting::new(socket, status.clone()), Instant::now());
         settle(session.end(), &transport);
         assert!(destination().begin_dial().is_ok(), "the dial let go");
     };
@@ -2113,7 +2113,16 @@ fn a_finished_connection_is_not_stranded_by_a_silent_device() {
     let mut relay = Relay::new(socket).unwrap();
     relay.read_done = true;
     let status = session.status.clone();
-    session.connected.insert(1, Connected { relay, status });
+    session.connected.insert(
+        1,
+        Connected {
+            relay,
+            status,
+            greeted: None,
+            daemon: None,
+            opening: None,
+        },
+    );
     let now = Instant::now();
     session.ask(now, 1, PING_DEADLINE);
     assert!(!session.strands(now));
@@ -2266,6 +2275,7 @@ fn a_device_speaking_another_version_is_left_to_a_stream_per_connection() {
             socket,
             transport.begin_stream(None, false, CarrierDiagnostics::Ssh),
         ),
+        Instant::now(),
     );
     let mut read = Err(io::ErrorKind::WouldBlock.into());
     for _ in 0..100 {

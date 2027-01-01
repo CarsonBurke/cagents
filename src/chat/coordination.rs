@@ -413,8 +413,20 @@ pub fn may_recognize(item: &Item, provider: Provider) -> bool {
                 antigravity_tool(name),
                 ANTIGRAVITY_SUBAGENT | ANTIGRAVITY_MESSAGE | ANTIGRAVITY_MANAGE
             ),
+            Provider::Muse => matches!(
+                name.as_str(),
+                "subagent_spawn"
+                    | "Agent"
+                    | "subagent_send_message"
+                    | "subagent_wait"
+                    | "subagent_read_result"
+                    | "subagent_status"
+                    | "subagent_cancel"
+                    | "send_session_message"
+                    | "list_peer_sessions"
+            ),
             // Its coordination tools aren't read yet.
-            Provider::Muse => false,
+            Provider::OpenCode | Provider::Vibe => false,
         },
         _ => false,
     }
@@ -1375,7 +1387,8 @@ fn native(
         Provider::Codex => codex(name, input, output),
         Provider::Omp => omp(name, input, output),
         Provider::Antigravity => antigravity(id, name, input),
-        Provider::Muse => None,
+        Provider::Muse => muse(id, name, input, output),
+        Provider::OpenCode | Provider::Vibe => None,
     }
 }
 
@@ -2017,6 +2030,240 @@ fn antigravity_managed(input: &Value) -> Option<Coordination> {
     })
 }
 
+/// Muse 1.5.5's subagent and peer-session coordination tools.
+fn muse(id: &str, name: &str, input: &str, output: &str) -> Option<Coordination> {
+    let input: Value = serde_json::from_str(input).ok()?;
+    let parsed_output = serde_json::from_str::<Value>(output.trim()).ok();
+    let mut subagents = Vec::new();
+    let mut outcome = Outcome::default();
+
+    let push_unique = |list: &mut Vec<String>, candidate: &str| {
+        let candidate = candidate.trim();
+        if !candidate.is_empty() && !list.iter().any(|existing| existing == candidate) {
+            list.push(candidate.to_owned());
+        }
+    };
+    let first_non_empty = |value: &Value, keys: &[&str]| -> String {
+        keys.iter()
+            .map(|key| field(value, key).trim())
+            .find(|text| !text.is_empty())
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    let kind = match name {
+        "subagent_spawn" | "Agent" => {
+            push_unique(&mut subagents, id);
+            if let Some(out) = &parsed_output {
+                for key in ["subagent_id", "agent_path"] {
+                    push_unique(&mut subagents, field(out, key));
+                }
+            }
+            let task_name = first_non_empty(&input, &["task_name", "name"]);
+            let agent_kind = first_non_empty(&input, &["subagent_type", "role"]);
+            let description = field(&input, "description").trim().to_owned();
+            let prompt_text = first_non_empty(&input, &["objective", "prompt"]);
+            Kind::Spawn(Spawn {
+                agents: vec![Delegate {
+                    name: task_name,
+                    kind: agent_kind,
+                    description,
+                    prompt: Text::Inline(prompt_text),
+                }],
+                model: field(&input, "model").trim().into(),
+                waits: false,
+                ..Spawn::default()
+            })
+        }
+        "subagent_send_message" => {
+            let to = first_non_empty(&input, &["subagent_id", "agent_path"]);
+            let body = first_non_empty(&input, &["message", "body", "text"]);
+            if body.is_empty() {
+                return None;
+            }
+            push_unique(&mut subagents, field(&input, "subagent_id"));
+            push_unique(&mut subagents, field(&input, "agent_path"));
+            if let Some(out) = &parsed_output {
+                push_unique(&mut subagents, field(out, "subagent_id"));
+                push_unique(&mut subagents, field(out, "agent_path"));
+                muse_delivery_outcome(out, &mut outcome);
+            }
+            Kind::Message(Outbound {
+                kind: OutboundKind::Prompt,
+                to,
+                body: Text::Inline(body),
+                summary: String::new(),
+                waits: false,
+            })
+        }
+        "subagent_wait" | "subagent_read_result" => {
+            let mut agents = Vec::new();
+            for key in ["subagent_id", "agent_path"] {
+                push_unique(&mut agents, field(&input, key));
+                push_unique(&mut subagents, field(&input, key));
+            }
+            if let Some(out) = &parsed_output {
+                for key in ["subagent_id", "agent_path"] {
+                    push_unique(&mut subagents, field(out, key));
+                    if agents.is_empty() {
+                        push_unique(&mut agents, field(out, key));
+                    }
+                }
+                let fallback_from = agents.first().cloned().unwrap_or_default();
+                muse_wait_messages(out, &fallback_from, &mut outcome);
+                outcome.agent_states = out.is_object();
+            } else {
+                let text = output.trim();
+                if !text.is_empty() {
+                    let from = agents.first().cloned().unwrap_or_default();
+                    outcome.messages.push(Received {
+                        id: from.clone(),
+                        from,
+                        body: text.to_owned(),
+                    });
+                }
+            }
+            Kind::Act(Act::Wait { agents })
+        }
+        "subagent_status" => {
+            let mut agents = Vec::new();
+            for key in ["subagent_id", "agent_path"] {
+                push_unique(&mut agents, field(&input, key));
+                push_unique(&mut subagents, field(&input, key));
+            }
+            outcome.agent_states = true;
+            Kind::Act(if agents.is_empty() {
+                Act::Agents
+            } else {
+                Act::Status { agents }
+            })
+        }
+        "subagent_cancel" => {
+            let mut agents = Vec::new();
+            for key in ["subagent_id", "agent_path"] {
+                push_unique(&mut agents, field(&input, key));
+                push_unique(&mut subagents, field(&input, key));
+            }
+            outcome.agent_states = true;
+            Kind::Act(Act::Close { agents })
+        }
+        "send_session_message" => {
+            let to = first_non_empty(
+                &input,
+                &[
+                    "target_session_id",
+                    "session_id",
+                    "to",
+                    "recipient",
+                    "target",
+                ],
+            );
+            let body = first_non_empty(&input, &["message", "body", "text", "content"]);
+            if body.is_empty() {
+                return None;
+            }
+            let waits =
+                input["wait"].as_bool() == Some(true) || input["await"].as_bool() == Some(true);
+            if let Some(out) = &parsed_output {
+                muse_delivery_outcome(out, &mut outcome);
+            }
+            Kind::Message(Outbound {
+                kind: if waits {
+                    OutboundKind::Ask
+                } else {
+                    OutboundKind::Send
+                },
+                to,
+                body: Text::Inline(body),
+                summary: field(&input, "summary").trim().into(),
+                waits,
+            })
+        }
+        "list_peer_sessions" => Kind::Act(Act::Sessions),
+        _ => return None,
+    };
+
+    Some(Coordination {
+        kind,
+        outcome,
+        subagents,
+        cli: false,
+        sequence: None,
+    })
+}
+
+fn muse_delivery_outcome(output: &Value, outcome: &mut Outcome) {
+    if let Some(error) = ["error", "reason"]
+        .into_iter()
+        .map(|key| field(output, key).trim())
+        .find(|text| !text.is_empty())
+        && output["ok"].as_bool() != Some(true)
+        && output["success"].as_bool() != Some(true)
+    {
+        outcome.error = Some(error.to_owned());
+        return;
+    }
+    let status = ["status", "delivery", "state"]
+        .into_iter()
+        .map(|key| field(output, key).trim())
+        .find(|text| !text.is_empty())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if status.contains("queue") {
+        outcome.delivery = Some(Delivery::Queued);
+    } else if status.contains("resum") || status.contains("reviv") {
+        outcome.delivery = Some(Delivery::Resumed);
+    } else if status.contains("inbox") {
+        outcome.delivery = Some(Delivery::Inbox);
+    } else if status.contains("deliver")
+        || status.contains("sent")
+        || status.contains("accept")
+        || status.contains("inject")
+        || output["ok"].as_bool() == Some(true)
+        || output["success"].as_bool() == Some(true)
+    {
+        outcome.delivery = Some(Delivery::Sent);
+    }
+}
+
+fn muse_wait_messages(output: &Value, fallback_from: &str, outcome: &mut Outcome) {
+    let push_entry = |entry: &Value, fallback: &str, outcome: &mut Outcome| {
+        let from = ["task_name", "subagent_id", "agent_path"]
+            .into_iter()
+            .map(|key| field(entry, key).trim())
+            .find(|text| !text.is_empty())
+            .unwrap_or(fallback);
+        let id = ["subagent_id", "agent_path"]
+            .into_iter()
+            .map(|key| field(entry, key).trim())
+            .find(|text| !text.is_empty())
+            .unwrap_or(from);
+        if let Some(body) = ["final_answer", "result", "summary", "answer", "message"]
+            .into_iter()
+            .map(|key| field(entry, key).trim())
+            .find(|text| !text.is_empty())
+        {
+            outcome.messages.push(Received {
+                id: id.to_owned(),
+                from: from.to_owned(),
+                body: body.to_owned(),
+            });
+        }
+        let error = field(entry, "error").trim();
+        if outcome.agent_error.is_none() && !error.is_empty() {
+            outcome.agent_error = Some(error.to_owned());
+        }
+    };
+
+    if let Some(results) = output["results"].as_array() {
+        for entry in results {
+            push_entry(entry, fallback_from, outcome);
+        }
+    } else {
+        push_entry(output, fallback_from, outcome);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2547,7 +2794,7 @@ mod tests {
     /// `sent_note` must not absorb that wake-up notice into the send.
     #[test]
     fn ask_cold_wake_notice_after_send_belongs_to_the_ask() {
-        let cold_ask = "Session bbbbbbbb's prompt cache had likely expired, so its provider reads all 1.2M tokens of its context again.\n\nab12  from session bbbbbbbb\n  Ready.\n";
+        let cold_ask = "Session bbbbbbbb had been inactive for 14 hours, so waking it rereads 1.2M tokens.\n\nab12  from session bbbbbbbb\n  Ready.\n";
         let output = format!("{SENT_A}{cold_ask}");
         let read = steps("cagents send a hi; cagents ask b 'ready?'", &output);
         assert_eq!(printed_by(&read, &output), [SENT_A, cold_ask]);
@@ -2556,7 +2803,8 @@ mod tests {
 
         // When both the send and the ask wake cold recipients, only the
         // send's own line (without a trailing blank line) stays with the send.
-        let cold_send = "Session aaaaaaaa's prompt cache had likely expired, so its provider reads all 200k tokens of its context again.\n";
+        let cold_send =
+            "Session aaaaaaaa had been inactive for 2 hours, so waking it rereads 200k tokens.\n";
         let both = format!("{SENT_A}{cold_send}{cold_ask}");
         let read = steps("cagents send a hi; cagents ask b 'ready?'", &both);
         assert_eq!(
@@ -2590,8 +2838,8 @@ mod tests {
         assert_eq!(read[1].outcome.messages.len(), 1);
 
         // 3. Both asks print cold-wake notices followed by blank lines before replies.
-        let cold_a = "Session aaaaaaaa's prompt cache had likely expired.\n\nab12  from session aaaaaaaa\n  Ready A.\n";
-        let cold_b = "Session bbbbbbbb's prompt cache had likely expired.\n\ncd34  from session bbbbbbbb\n  Ready B.\n";
+        let cold_a = "Session aaaaaaaa had been inactive for 2 hours, so waking it rereads 200k tokens.\n\nab12  from session aaaaaaaa\n  Ready A.\n";
+        let cold_b = "Session bbbbbbbb had been inactive for 2 hours, so waking it rereads 200k tokens.\n\ncd34  from session bbbbbbbb\n  Ready B.\n";
         let output = format!("{cold_a}{cold_b}");
         let read = steps("cagents ask a 'q1'; cagents ask b 'q2'", &output);
         assert_eq!(printed_by(&read, &output), [cold_a, cold_b]);
@@ -3646,5 +3894,145 @@ mod tests {
         );
         // A job's name is the ID it is listed under, not what it goes by.
         assert!(spawn.agents.iter().all(|agent| agent.name.is_empty()));
+    }
+
+    #[test]
+    fn muse_subagent_and_peer_tools_are_recognized() {
+        let spawn = native(
+            Provider::Muse,
+            "tool:call-1",
+            "subagent_spawn",
+            r#"{"task_name":"verifier","objective":"Check the diff","subagent_type":"reviewer","model":"muse-spark-1.2"}"#,
+            r#"{"subagent_id":"sub-123","agent_path":"/root/verifier"}"#,
+        )
+        .expect("subagent_spawn");
+        assert_eq!(
+            spawn.subagents,
+            ["tool:call-1", "sub-123", "/root/verifier"]
+        );
+        let Kind::Spawn(sp) = spawn.kind else {
+            panic!("expected spawn");
+        };
+        assert_eq!(sp.model, "muse-spark-1.2");
+        assert_eq!(sp.agents.len(), 1);
+        assert_eq!(sp.agents[0].name, "verifier");
+        assert_eq!(sp.agents[0].kind, "reviewer");
+        assert_eq!(sp.agents[0].prompt, Text::Inline("Check the diff".into()));
+
+        let msg = native(
+            Provider::Muse,
+            "tool:call-2",
+            "subagent_send_message",
+            r#"{"subagent_id":"sub-123","message":"Focus on error paths","interrupt":true}"#,
+            r#"{"status":"queued"}"#,
+        )
+        .expect("subagent_send_message");
+        assert_eq!(msg.subagents, ["sub-123"]);
+        assert_eq!(msg.outcome.delivery, Some(Delivery::Queued));
+        assert!(matches!(
+            msg.kind,
+            Kind::Message(Outbound {
+                kind: OutboundKind::Prompt,
+                ref to,
+                ref body,
+                ..
+            }) if to == "sub-123" && *body == Text::Inline("Focus on error paths".into())
+        ));
+
+        let wait = native(
+            Provider::Muse,
+            "tool:call-3",
+            "subagent_wait",
+            r#"{"subagent_id":"sub-123","timeout_ms":30000}"#,
+            r#"{"subagent_id":"sub-123","summary":"All 12 tests passed"}"#,
+        )
+        .expect("subagent_wait");
+        assert_eq!(
+            wait.kind,
+            Kind::Act(Act::Wait {
+                agents: vec!["sub-123".into()]
+            })
+        );
+        assert!(wait.output_is_agent_states());
+        assert_eq!(wait.outcome.messages.len(), 1);
+        assert_eq!(wait.outcome.messages[0].body, "All 12 tests passed");
+
+        let read_result = native(
+            Provider::Muse,
+            "tool:call-4",
+            "subagent_read_result",
+            r#"{"agent_path":"/root/verifier"}"#,
+            r#"{"subagent_id":"sub-123","final_answer":"No issues found."}"#,
+        )
+        .expect("subagent_read_result");
+        assert_eq!(read_result.outcome.messages[0].body, "No issues found.");
+
+        let status = native(
+            Provider::Muse,
+            "tool:call-5",
+            "subagent_status",
+            r#"{"subagent_id":"sub-123"}"#,
+            "{}",
+        )
+        .expect("subagent_status");
+        assert_eq!(
+            status.kind,
+            Kind::Act(Act::Status {
+                agents: vec!["sub-123".into()]
+            })
+        );
+        let status_all = native(
+            Provider::Muse,
+            "tool:call-5b",
+            "subagent_status",
+            "{}",
+            "{}",
+        )
+        .expect("subagent_status all");
+        assert_eq!(status_all.kind, Kind::Act(Act::Agents));
+
+        let cancel = native(
+            Provider::Muse,
+            "tool:call-6",
+            "subagent_cancel",
+            r#"{"subagent_id":"sub-123","reason":"No longer needed"}"#,
+            "{}",
+        )
+        .expect("subagent_cancel");
+        assert_eq!(
+            cancel.kind,
+            Kind::Act(Act::Close {
+                agents: vec!["sub-123".into()]
+            })
+        );
+
+        let peer = native(
+            Provider::Muse,
+            "tool:call-7",
+            "send_session_message",
+            r#"{"target_session_id":"peer-1","message":"Ready to merge"}"#,
+            r#"{"ok":true}"#,
+        )
+        .expect("send_session_message");
+        assert_eq!(peer.outcome.delivery, Some(Delivery::Sent));
+        assert!(matches!(
+            peer.kind,
+            Kind::Message(Outbound {
+                kind: OutboundKind::Send,
+                ref to,
+                ref body,
+                ..
+            }) if to == "peer-1" && *body == Text::Inline("Ready to merge".into())
+        ));
+
+        let peers = native(
+            Provider::Muse,
+            "tool:call-8",
+            "list_peer_sessions",
+            "{}",
+            "[]",
+        )
+        .expect("list_peer_sessions");
+        assert_eq!(peers.kind, Kind::Act(Act::Sessions));
     }
 }

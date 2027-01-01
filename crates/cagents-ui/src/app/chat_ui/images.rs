@@ -1964,6 +1964,8 @@ impl Gallery {
         } else {
             (self.selected + self.entries.len() - 1) % self.entries.len()
         };
+        self.geometry.percent.set(None);
+        self.geometry.measure.set(None);
         self.reset_view();
         let entry = &mut self.entries[self.selected];
         // A picture that could not be read is tried again on return.

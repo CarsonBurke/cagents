@@ -4,12 +4,12 @@ use super::*;
 use crate::daemon::holder_registry::Kind;
 use crate::terminal::typing::Typing;
 use crate::terminal_ipc::named::{
-    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountReport,
-    AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots, AgentSlotsReply,
-    AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost, AgentsLostReply, ArtifactShow,
-    AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide, AttendedSideReply,
-    AutomationDiscardFound, AutomationJson, AutomationOpenPane, AutomationRunDetail,
-    AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
+    AccountCheck, AccountCheckReply, AccountChecked, AccountModels, AccountOwnSettings,
+    AccountReport, AccountReportReply, AccountsHistory, AgentSchedule, AgentSettings, AgentSlots,
+    AgentSlotsReply, AgentStanding, AgentStandings, AgentStandingsReply, AgentsLost,
+    AgentsLostReply, ArtifactShow, AttachCheckedTerminal, AttachCheckedTerminalReply, AttendedSide,
+    AttendedSideReply, AutomationDiscardFound, AutomationJson, AutomationOpenPane,
+    AutomationRunDetail, AutomationRunDetailReply, AutomationRunLookup, AutomationWithVisibility,
     AutomationWithVisibilityReply, BranchAsk, CandidateItems, CandidateItemsReply, CandidateList,
     CandidateRevision, ChatAccountRoute, ChatAnswerPending, ChatAnswerPendingReply,
     ChatAutomations, ChatBranchBefore, ChatBranchBeforeReply, ChatChildren, ChatContinueOn,
@@ -20,13 +20,14 @@ use crate::terminal_ipc::named::{
     ChatStopReply, ChatTaskStop, ChatTaskStopReply, ChatUnfinished, ChatUnfinishedReply,
     ChatWaitingWork, ChatWaitingWorkReply, CheckoutChannel, CommandJson, CommandJsonReply,
     DaemonShutdownWaiting, DaemonShutdownWaitingReply, DeviceAnswerers, DeviceAnswerersReply,
-    DevicePrompts, DevicePromptsReply, HostedChat, InterruptAgent, LimitWaitChange, LimitWaits,
-    MergePullRequest, MergePullRequestReply, MobileSession, MobileSessions, MobileSessionsV2,
-    ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation, PendingRequestLine, PhoneWatching,
-    PhoneWatchingReply, PrepareTerminalTranscript, PresentNotices, PresentNoticesReply,
-    PromptDevices, PromptDevicesReply, Recorded, RecoverTerminal, RemoveAgentName,
-    ReopenObservedProject, ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat,
-    RestartHostedChatReply, RoutingUsage, SearchFiles, SendOnce, SessionListing, SessionListingV2,
+    DevicePrompts, DevicePromptsReply, FindInTranscript, HostedChat, InterruptAgent,
+    LimitWaitChange, LimitWaits, MergePullRequest, MergePullRequestReply, MobileSession,
+    MobileSessions, MobileSessionsV2, ModelCatalog, ModelCatalogReply, NamedEnvelope, Operation,
+    PendingRequestLine, PhoneWatching, PhoneWatchingReply, PrepareTerminalTranscript,
+    PresentNotices, PresentNoticesReply, PromptDevices, PromptDevicesReply, Recorded,
+    RecoverTerminal, RemoveAgentName, RenameProject, ReopenObservedProject,
+    ReopenObservedProjectReply, ResolveExistingChat, RestartHostedChat, RestartHostedChatReply,
+    RoutingUsage, SearchFiles, SendAsking, SendOnce, SessionListing, SessionListingV2,
     ShowDeviceNotices, ShowDeviceNoticesReply, StartAgent, StartAgentReply, StartAttached,
     StartAttachedReply, StartUpdate, StartUpdateReply, StewardQueue, StewardQueueReply,
     TerminalHookActivity, UpdateInterruptionImpact, UpdateStatus, UpdateStatusReply, UsageReport,
@@ -47,6 +48,7 @@ mod update;
 mod usage;
 mod work;
 mod workspace;
+mod worktree_cleanup;
 mod worktrees;
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -322,6 +324,9 @@ fn dispatch(
         }
         Some(AccountsHistory::CAPABILITY) => accounts::history(host, client_id, frame, proof),
         Some(AccountModels::CAPABILITY) => accounts::models(host, client_id, frame, proof),
+        Some(AccountOwnSettings::CAPABILITY) => {
+            accounts::own_settings(host, client_id, frame, proof)
+        }
         Some(AccountCheck::CAPABILITY) => accounts::check(host, client_id, frame, proof),
         Some(AccountReport::CAPABILITY) => accounts::report(host, client_id, frame, proof),
         Some(ModelCatalog::CAPABILITY) => accounts::model_catalog(host, client_id, frame, proof),
@@ -332,6 +337,7 @@ fn dispatch(
         Some(CheckoutChannel::CAPABILITY) => {
             workspace::checkout_channel(host, client_id, frame, proof)
         }
+        Some(RenameProject::CAPABILITY) => workspace::rename_project(host, client_id, frame, proof),
         Some(RemoveAgentName::CAPABILITY) => agents::remove_name(host, client_id, frame, proof),
         Some(ChatUnfinished::CAPABILITY) => chats::unfinished(host, client_id, frame, proof),
         Some(ChatSettle::CAPABILITY) => chats::settle(host, client_id, frame, proof),
@@ -368,6 +374,7 @@ fn dispatch(
         Some(AgentSettings::CAPABILITY) => agents::settings(host, client_id, frame, proof),
         Some(InterruptAgent::CAPABILITY) => agents::interrupt(host, client_id, frame, proof),
         Some(SendOnce::CAPABILITY) => agents::send_once(host, client_id, stream, frame, proof),
+        Some(SendAsking::CAPABILITY) => agents::send_asking(host, client_id, stream, frame, proof),
         Some(AgentStandings::CAPABILITY) => agents::standings(host, client_id, frame, proof),
         Some(AgentsLost::CAPABILITY) => agents::lost(host, client_id, frame, proof),
         Some(StartAgent::CAPABILITY) => agents::start(host, client_id, stream, frame, proof),
@@ -381,6 +388,9 @@ fn dispatch(
         Some(SessionListing::CAPABILITY) => agents::list_sessions(host, client_id, frame, proof),
         Some(SessionListingV2::CAPABILITY) => {
             agents::list_sessions_v2(host, client_id, frame, proof)
+        }
+        Some(FindInTranscript::CAPABILITY) => {
+            agents::find_in_transcript(host, client_id, frame, proof)
         }
         Some(UsageReport::CAPABILITY) => usage::report(host, client_id, frame, proof),
         Some(CandidateRevision::CAPABILITY) => candidates::revision(host, client_id, frame, proof),
@@ -504,6 +514,9 @@ fn dispatch(
         }
         Some(crate::device_service::project_trust::v1::Request::CAPABILITY) => {
             project_trust::answer_v1(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::worktree_cleanup::Request::CAPABILITY) => {
+            worktree_cleanup::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

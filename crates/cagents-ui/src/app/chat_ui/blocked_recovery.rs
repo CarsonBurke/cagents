@@ -141,6 +141,9 @@ const DAEMON_LOST_HEADLINE: &str = "This chat stopped when cagents disconnected.
 pub(in crate::app) enum Reopen {
     /// No later step is known to reopen it; the reason is under Details.
     Unproven,
+    /// The daemon wouldn't let this window join the chat, which may well run
+    /// there. Asking again only joins it, so no second agent starts.
+    NotAttached,
     /// The daemon can check again when the process has ended. Daemons
     /// before protocol 334 also say this when only a new boot can help.
     RecheckOwner,
@@ -196,7 +199,7 @@ impl Reopen {
 
     pub(in crate::app) fn headline(self, provider: Provider) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Unproven => HEADLINE,
+            Self::Unproven | Self::NotAttached => HEADLINE,
             Self::RecheckOwner | Self::AfterRestart => {
                 return unproven_headline(provider, false).into();
             }
@@ -213,6 +216,7 @@ impl Reopen {
     pub(super) fn draft_headline(self) -> &'static str {
         match self {
             Self::Unproven
+            | Self::NotAttached
             | Self::RecheckOwner
             | Self::AfterRestart
             | Self::UpdateStopped
@@ -239,8 +243,10 @@ impl Reopen {
             (Self::UpdateRecovery, _) => wait.guidance(draft),
             (Self::UnnamedAgent, _) => UNNAMED_AGENT_BODY.to_owned(),
             _ if draft => DRAFT_GUIDANCE.to_owned(),
-            // The headline says it all, and Retry is beside it.
-            (Self::UpdateStopped | Self::DaemonLost, _) => String::new(),
+            // The headline says it all, and Retry is beside it. A chat that
+            // couldn't be joined has a card of its own (see
+            // `Runtime::connection_failed_card`).
+            (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => String::new(),
             (Self::ProjectClosed(_), _) => PROJECT_CLOSED_GUIDANCE.to_owned(),
             (Self::Unproven, true) => FRESH_EXPLANATION.to_owned(),
             (Self::Unproven, false) => CLOSE_GUIDANCE.to_owned(),
@@ -258,7 +264,9 @@ impl Reopen {
             (Self::UpdateRecovery, _) | (Self::RecheckOwner | Self::AfterRestart, false) => {
                 UNSENDABLE_UNTIL_RESTART
             }
-            (Self::UpdateStopped | Self::DaemonLost, _) => UNSENDABLE_UNTIL_REOPENED,
+            (Self::UpdateStopped | Self::DaemonLost | Self::NotAttached, _) => {
+                UNSENDABLE_UNTIL_REOPENED
+            }
             (Self::ProjectClosed(_), _) => UNSENDABLE_UNTIL_PROJECT_REOPENED,
             (Self::Unproven | Self::RecheckOwner | Self::AfterRestart, true) => {
                 UNSENDABLE_UNTIL_FRESH
@@ -287,7 +295,11 @@ impl Reopen {
     pub(super) fn offers_fresh(self) -> bool {
         !matches!(
             self,
-            Self::UpdateRecovery | Self::UpdateStopped | Self::DaemonLost | Self::ProjectClosed(_)
+            Self::UpdateRecovery
+                | Self::UpdateStopped
+                | Self::DaemonLost
+                | Self::NotAttached
+                | Self::ProjectClosed(_)
         )
     }
 
@@ -308,7 +320,7 @@ impl Reopen {
     /// window.
     pub(super) fn reopens_on_send_from(self, elsewhere: bool) -> bool {
         match self {
-            Self::UpdateStopped | Self::DaemonLost | Self::RecheckOwner => true,
+            Self::UpdateStopped | Self::DaemonLost | Self::NotAttached | Self::RecheckOwner => true,
             Self::AfterRestart => elsewhere,
             _ => false,
         }
@@ -326,6 +338,7 @@ impl Reopen {
     fn reopen_intent(self) -> Option<chat::Intent> {
         match self {
             Self::UpdateStopped => Some(chat::Intent::Start),
+            Self::NotAttached => Some(chat::Intent::RestoreExisting),
             Self::DaemonLost | Self::RecheckOwner | Self::AfterRestart => {
                 Some(chat::Intent::RetryStart)
             }
@@ -871,6 +884,23 @@ impl Cagents {
         if self.workspace_holds_chat_start(card) || self.chat_start_pending(card) {
             return Task::none();
         }
+        let fresh_available = self.chat_offers_fresh_conversation(card);
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            if runtime
+                .start_blocked
+                .and_then(Reopen::reopen_intent)
+                .is_none()
+            {
+                return Task::none();
+            }
+            if let Some(refusal) = runtime.reconnect_attachment_refusal() {
+                runtime.note_attempt(refusal);
+                return Task::none();
+            }
+            if runtime.command_holds_reopen(fresh_available, false) {
+                return Task::none();
+            }
+        }
         if let Some(repository) = self.blocked_by_closed_project(card) {
             self.reopen_agent_project(card, repository);
             return Task::none();
@@ -879,13 +909,6 @@ impl Cagents {
             let Some(intent) = runtime.start_blocked.and_then(Reopen::reopen_intent) else {
                 return Task::none();
             };
-            if let Some(refusal) = runtime.reconnect_attachment_refusal() {
-                runtime.note_attempt(refusal);
-                return Task::none();
-            }
-            if !runtime.commands.is_idle() {
-                return Task::none();
-            }
             runtime.release_start_block();
             runtime.connect.ask();
             let session = runtime.return_session();
@@ -1412,8 +1435,9 @@ impl Cagents {
         self.resolve_notice(NoticeKey::ChatAttach(card));
         // No provider will say more of a message on its way back.
         if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
-            let returning = runtime.unanswered_take_backs();
-            runtime.restore_waiting(returning);
+            let returning =
+                runtime.unanswered_take_backs(&mut self.chat_ui.returned_queue_messages);
+            runtime.restore_waiting(returning, &mut self.chat_ui.returned_queue_messages);
         }
         // The text was written to a different conversation, so it is never
         // mistaken for a repeat of the new conversation's first message.

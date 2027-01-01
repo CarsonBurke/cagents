@@ -3789,11 +3789,12 @@ fn negotiate_with_restore_intent(
         .set_read_timeout(Some(Duration::from_secs(5)))
         .unwrap();
     let proof = live.clone();
-    let parked_codex_retry = intent == Intent::RetryStart && is_parked_codex_retry_source(&session);
-    let existing_only = intent == Intent::RestoreExisting || parked_codex_retry;
+    let stopped_codex_retry =
+        intent == Intent::RetryStart && is_stopped_codex_retry_source(&session);
+    let existing_only = intent == Intent::RestoreExisting || stopped_codex_retry;
     let worker = thread::spawn(move || {
         let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
-        if intent == Intent::RetryStart && !parked_codex_retry {
+        if intent == Intent::RetryStart && !stopped_codex_retry {
             let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
             assert!(matches!(inventory.request, ClientRequest::ChatList));
             codec
@@ -3835,6 +3836,93 @@ fn negotiate_with_restore_intent(
         &|_| {},
     );
     (outcome, worker.join().unwrap(), recovery)
+}
+
+/// Asks to join `saved`, which the daemon refuses for good, and answers the
+/// look at its chats that follows with `hosted`.
+fn join_refused_for_good(
+    live: &HostSessionProof,
+    saved: Session,
+    hosted: Vec<Session>,
+) -> (
+    Result<ClientRequest, StartFailure>,
+    Option<(Session, Session)>,
+) {
+    let (mut client, mut server) = UnixStream::pair().unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let proof = live.clone();
+    let worker = thread::spawn(move || {
+        let request = read_existing_only_request(&mut server);
+        let refusal = ServerMessage::Error(ipc::ProtocolError::new(
+            ipc::ProtocolErrorCode::InvalidRequest,
+            "fixture: not the exact former conversation",
+            false,
+        ));
+        write_recovery_reply(&mut server, &request, &proof, refusal, true);
+        let mut codec = FrameCodec::new(ipc::MAX_FRAME_BYTES);
+        let inventory: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        assert!(matches!(inventory.request, ClientRequest::ChatList));
+        let answer = ServerEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: Some(inventory.request_id),
+            proof,
+            message: ServerMessage::Response {
+                response: ServerResponse::ChatListed { sessions: hosted },
+            },
+        };
+        codec.write(&mut server, &answer).unwrap();
+        // Nothing else is asked, and least of all a start.
+        let more: Option<ClientEnvelope> = codec.read(&mut server).ok().flatten();
+        assert!(more.is_none());
+    });
+    let mut recovery = None;
+    let outcome = restore(
+        &mut client,
+        &mut FrameCodec::new(ipc::MAX_FRAME_BYTES),
+        &mut 2,
+        live,
+        saved,
+        &mut recovery,
+        &mut None,
+        Intent::RestoreExisting,
+        Capabilities::only(ipc::named::ResolveExistingChat::CAPABILITY),
+        None,
+        &|_| {},
+    );
+    drop(client);
+    worker.join().unwrap();
+    (outcome, recovery)
+}
+
+#[test]
+fn a_chat_refused_for_good_is_joined_as_the_daemon_describes_it() {
+    let live = host_proof("successor");
+    let saved = omp_card(Some(CONVERSATION), Some(host_proof("former")));
+    let mut hosted = saved.clone();
+    hosted.proof = Some(live.clone());
+    let (outcome, recovery) = join_refused_for_good(&live, saved.clone(), vec![hosted.clone()]);
+    assert!(
+        matches!(&outcome, Ok(ClientRequest::ChatAttach { session }) if *session == hosted),
+        "{outcome:?}"
+    );
+    assert_eq!(recovery, Some((saved.clone(), hosted.clone())));
+
+    let mut other = hosted.clone();
+    other.id = TerminalId::new();
+    let mut elsewhere = hosted.clone();
+    elsewhere.launch.session_id = Some("another-conversation".into());
+    for sessions in [vec![], vec![other], vec![elsewhere]] {
+        let (outcome, recovery) = join_refused_for_good(&live, saved.clone(), sessions);
+        let refusal = outcome.expect_err("another chat is not joined in its place");
+        assert_eq!(refusal.recovery, super::super::Recovery::Blocked);
+        assert_eq!(
+            refusal.message,
+            "fixture: not the exact former conversation"
+        );
+        assert_eq!(recovery, None);
+    }
 }
 
 #[test]
@@ -4044,7 +4132,8 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                     server
                         .set_read_timeout(Some(Duration::from_secs(5)))
                         .unwrap();
-                    for step in 0..2 {
+                    // A lasting refusal is checked once against what runs.
+                    for step in 0..if proofless { 2 } else { 3 } {
                         let envelope = read_existing_only_request(&mut server);
                         let message = match (step, envelope.request.clone()) {
                             (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
@@ -4054,6 +4143,9 @@ fn recovery_restore_missing_claude_and_codex_never_prepare_or_start_a_provider()
                                 },
                             },
                             (1, ClientRequest::ChatList) if proofless => ServerMessage::Response {
+                                response: ServerResponse::ChatListed { sessions: vec![] },
+                            },
+                            (2, ClientRequest::ChatList) => ServerMessage::Response {
                                 response: ServerResponse::ChatListed { sessions: vec![] },
                             },
                             (1, ClientRequest::ResolveUpgradeChat { source })
@@ -4136,11 +4228,13 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
         let expected = source.clone();
         let live = host_proof("recovery");
         let (stream, mut server) = UnixStream::pair().unwrap();
+        // A lasting refusal is checked once against what runs.
+        let blocked = recovery == super::super::Recovery::Blocked;
         let worker = thread::spawn(move || {
             server
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            for step in 0..2 {
+            for step in 0..if blocked { 3 } else { 2 } {
                 let envelope = read_existing_only_request(&mut server);
                 let message = match (step, envelope.request.clone()) {
                     (0, ClientRequest::Connect { .. }) => ServerMessage::Response {
@@ -4156,6 +4250,9 @@ fn recovery_restore_preserves_typed_refusals_without_provider_requests() {
                             retryable,
                         ))
                     }
+                    (2, ClientRequest::ChatList) => ServerMessage::Response {
+                        response: ServerResponse::ChatListed { sessions: vec![] },
+                    },
                     other => {
                         panic!("read-only restore must not prepare or start a provider: {other:?}")
                     }
@@ -4528,12 +4625,22 @@ fn cold_retained_codex_resolve_refusal_keeps_the_daemons_recovery() {
 }
 
 #[test]
-fn parked_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
-    for scoped in [false, true] {
-        let source = durable_owned_codex_card();
+fn stopped_codex_retry_prepares_the_exact_saved_pane_or_managed_chat() {
+    // Codex stays stopped across a restart of the computer, and can be
+    // updated while it is.
+    for (scoped, restarted_and_updated) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let mut source = durable_owned_codex_card();
         let live = host_proof("current");
         let mut reopened = source.clone();
         reopened.proof = Some(live.clone());
+        if restarted_and_updated {
+            source.proof.as_mut().unwrap().boot_id = "earlier-boot".into();
+            reopened.native_continuity = super::super::NativeContinuity::Durable {
+                provider_version: "0.101.0".into(),
+            };
+        }
         let origin = scoped.then(|| ipc::PaneResumeOrigin {
             registry: uuid::Uuid::new_v4(),
             card: crate::model::CardId::new(),
@@ -4715,15 +4822,20 @@ fn parked_codex_restore_existing_and_older_retry_never_prepare() {
 }
 
 #[test]
-fn parked_codex_retry_reattaches_only_the_exact_reopened_conversation() {
+fn stopped_codex_retry_reattaches_only_the_exact_reopened_conversation() {
     let source = durable_owned_codex_card();
     let proof = host_proof("current");
     let mut reopened = source.clone();
     reopened.proof = Some(proof.clone());
-    for changed in [false, true] {
+    let unretained = Some(super::super::NativeContinuity::ReconnectOnly);
+    for (other_thread, continuity) in [(false, None), (true, None), (false, unretained)] {
+        let changed = other_thread || continuity.is_some();
         let mut answer = reopened.clone();
-        if changed {
+        if other_thread {
             answer.launch.session_id = Some("other-thread".into());
+        }
+        if let Some(continuity) = continuity {
+            answer.native_continuity = continuity;
         }
         let (result, request, recovery) = negotiate_with_restore_intent(
             &proof,
@@ -5759,7 +5871,7 @@ fn a_read_ahead_is_one_quiet_read_of_a_hidden_chat() {
     assert!(handle.resident_snapshot_with_clock().is_some());
     // Only once the daemon was told, so that asking again is another edge.
     let hidden = || {
-        while handle.inner.wire.lock().unwrap().announced {
+        while handle.inner.wire.lock().unwrap().shown_by.is_some() {
             thread::yield_now();
         }
     };
@@ -8415,9 +8527,9 @@ fn attached_for_find(
     (client, peer)
 }
 
-/// A bot's run that ends while nobody looks leaves its chat to its transcript.
-#[test]
-fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+/// The daemon refuses the first visible frame or the read prompted by a
+/// change on an already visible stream, keeping the socket open either way.
+fn refused_presentation(refusal: ipc::ProtocolError, already_visible: bool) -> (String, bool) {
     let (client, mut server) = UnixStream::pair().unwrap();
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let peer = thread::spawn(move || {
@@ -8440,16 +8552,44 @@ fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
             },
         );
         let shown: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+        let ClientRequest::ChatVisibility {
+            chat_id,
+            visible: true,
+        } = shown.request
+        else {
+            panic!("the chat is being shown");
+        };
+        let request = if already_visible {
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                Some(shown.request_id),
+                &handoff_proof(),
+                ServerMessage::Response {
+                    response: ServerResponse::Accepted,
+                },
+            );
+            handoff_reply(
+                &mut server,
+                &mut codec,
+                None,
+                &handoff_proof(),
+                ServerMessage::ChatChanged { chat_id },
+            );
+            let read: ClientEnvelope = codec.read(&mut server).unwrap().unwrap();
+            assert!(
+                matches!(read.request, ClientRequest::ChatRead { chat_id: id, .. } if id == chat_id)
+            );
+            read.request_id
+        } else {
+            shown.request_id
+        };
         handoff_reply(
             &mut server,
             &mut codec,
-            Some(shown.request_id),
+            Some(request),
             &handoff_proof(),
-            ServerMessage::Error(ipc::ProtocolError::new(
-                ipc::ProtocolErrorCode::TerminalUnavailable,
-                crate::chat::failure::NOT_HOSTED,
-                false,
-            )),
+            ServerMessage::Error(refusal),
         );
         // The refusal ends the connection, not the socket's end.
         let _ = finished.recv();
@@ -8475,8 +8615,67 @@ fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
             break why;
         }
     };
-    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
     assert!(!client.is_connected());
+    drop(done);
+    peer.join().unwrap();
+    (why, client.lost_attachment())
+}
+
+/// A bot's run that ends while nobody looks leaves its chat to its transcript.
+#[test]
+fn a_chat_the_daemon_let_go_of_ends_its_connection_when_it_is_shown() {
+    let refusal = ipc::ProtocolError::new(
+        ipc::ProtocolErrorCode::TerminalUnavailable,
+        crate::chat::failure::NOT_HOSTED,
+        false,
+    );
+    let (why, detached) = refused_presentation(refusal, false);
+    assert_eq!(why, crate::chat::failure::NOT_HOSTED);
+    assert!(!detached);
+}
+
+fn missing_subscription() -> ipc::ProtocolError {
+    ipc::ProtocolError::new(
+        ipc::ProtocolErrorCode::PermissionDenied,
+        crate::chat::failure::NOT_ATTACHED,
+        false,
+    )
+}
+
+#[test]
+fn a_chat_that_outlived_its_subscription_disconnects_on_show_or_read() {
+    for visible in [false, true] {
+        let (why, detached) = refused_presentation(missing_subscription(), visible);
+        assert_eq!(why, crate::chat::failure::NOT_ATTACHED);
+        assert!(detached);
+    }
+}
+
+#[test]
+fn a_prompt_refusal_alone_never_makes_the_reader_reattach() {
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let (client, peer) = attached_for_find(false, move |server, codec| {
+        let sent: ClientEnvelope = codec.read(server).unwrap().unwrap();
+        assert!(matches!(sent.request, ClientRequest::ChatCommand { .. }));
+        handoff_reply(
+            server,
+            codec,
+            Some(sent.request_id),
+            &handoff_proof(),
+            ServerMessage::Error(missing_subscription()),
+        );
+        let _ = finished.recv();
+    });
+    let error = client
+        .send(Command::Prompt {
+            text: "held by the other reader".into(),
+            attachments: vec![],
+            mode: crate::chat::PromptMode::Send,
+        })
+        .unwrap_err();
+    assert_eq!(error, crate::chat::failure::NOT_ATTACHED);
+    assert!(client.is_connected());
+    assert!(!client.lost_attachment());
     drop(done);
     peer.join().unwrap();
 }
@@ -9351,7 +9550,7 @@ fn text_copy_expired_deadline_does_not_wait_for_writer_or_send_a_frame() {
         stream,
         codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
         body_requested: Arc::new(AtomicBool::new(true)),
-        announced: false,
+        shown_by: None,
         hidings: 0,
         waiting_finds: Vec::new(),
     });
@@ -9387,7 +9586,7 @@ fn a_request_cut_short_by_a_full_socket_ends_the_connection() {
         stream,
         codec: FrameCodec::new(ipc::MAX_CLIENT_FRAME_BYTES),
         body_requested: Arc::new(AtomicBool::new(true)),
-        announced: false,
+        shown_by: None,
         hidings: 0,
         waiting_finds: Vec::new(),
     });

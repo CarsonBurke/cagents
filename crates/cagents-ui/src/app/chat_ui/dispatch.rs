@@ -233,7 +233,7 @@ impl Cagents {
         let task = match draft_before {
             Some((target, before)) if attached || self.draft_mark(target) != before => {
                 // Written in, a placeholder is a chat that every window shows.
-                let save = if self.quick_chat.card(target.card).is_some() {
+                let save = if self.is_boxed_draft(target.card) {
                     self.save_unsent_text_soon()
                 } else if self.chat_ui.default_chats.contains(&target.card)
                     && !self.chat_is_unused(target.card)
@@ -812,7 +812,7 @@ impl Cagents {
                 }
             }
             // Only a redraw, which every update brings.
-            Action::MathRendered | Action::EditPreviewsRead => {}
+            Action::EditPreviewsRead => {}
             Action::FlowAvailable => {
                 let targets: Vec<_> = self
                     .cards
@@ -1600,6 +1600,7 @@ impl Cagents {
                 return self.reopen_stopped(target.card);
             }
             Action::Reconnect(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)
@@ -1670,6 +1671,7 @@ impl Cagents {
                 return self.start_chat(target.card, session, intent, None, false);
             }
             Action::ResumeSaved(target) => {
+                crate::terminal::allow_restore_start();
                 if self.chat_start_pending(target.card)
                     || self.chat_retry_blocked(target.card)
                     || self.antigravity_account_recovery_required(target.card)
@@ -1984,7 +1986,7 @@ impl Cagents {
                     // says it is leaving, and it lands in the composer.
                     if runtime.awaited_recalls().any(|recall| recall.returns) {
                         runtime.note_while(
-                            composer_note::Cause::Recalling,
+                            composer_note::Cause::Returning,
                             "That message is already on its way back to the composer.",
                         );
                     } else if runtime.awaits_recall() {
@@ -2439,7 +2441,12 @@ impl Cagents {
                 let Some(runtime) = self.chat_runtime_mut(target) else {
                     return Task::none();
                 };
-                if runtime.failed_history_seek().is_none() || !runtime.can_retry_history_seek() {
+                if runtime.reads_saved_view_again() {
+                    return Task::none();
+                }
+                if !(runtime.failed_history_seek().is_some() || runtime.earlier_failed())
+                    || !runtime.can_retry_history_seek()
+                {
                     return Task::none();
                 }
                 return self.retry_history(target);
@@ -3394,6 +3401,7 @@ impl Cagents {
                             for refusal in [
                                 chat::failure::HISTORY_NOT_KEPT,
                                 chat::failure::HISTORY_NOT_KEPT_PAUSED,
+                                chat::failure::HISTORY_NOT_SAVED,
                             ] {
                                 runtime.withdraw_attempt(refusal);
                             }
@@ -3573,11 +3581,18 @@ impl Cagents {
                         let missed = runtime.space_left_by(&pending).filter(|_| !starting);
                         if let Some(page) = missed {
                             runtime.page_missed(page, Some(error.clone()));
+                            // The chat reports the same refusal as its error.
+                            if page == view::Page::Earlier && runtime.page_failure().is_some() {
+                                runtime.said_above(error.clone());
+                                runtime.refresh_failure_ui();
+                            }
                         }
                         // It is asked for once more, or the space left for it
                         // says that it failed.
-                        let said_in_space =
-                            missed.is_some_and(|page| runtime.parent_scroll().shows_space(page));
+                        let said_in_space = missed.is_some_and(|page| {
+                            runtime.parent_scroll().shows_space(page)
+                                || page == view::Page::Earlier && runtime.offers_earlier()
+                        });
                         let reading = pending.page.is_some() || pending.seeks();
                         // Whether they asked for one place, such as either
                         // end, rather than scrolled there.
@@ -3634,7 +3649,8 @@ impl Cagents {
                         // it can; scrolling on over it says nothing more.
                         } else if reading && chat::failure::history_not_kept(&error) {
                             let said_in_place = runtime.history_kept_back().is_some()
-                                && runtime.failed_history_seek().is_some();
+                                && (runtime.failed_history_seek().is_some()
+                                    || runtime.earlier_failed());
                             if asked && !unasked && !said_in_place && !starting {
                                 runtime.note_attempt(error);
                             }

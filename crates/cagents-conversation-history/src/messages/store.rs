@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 /// Raised when a row or what is read from the transcripts changes meaning; a
 /// file of any other version is made again.
-const SCHEMA: i32 = 2;
+const SCHEMA: i32 = 3;
 /// Messages worth another thread to search.
 const SHARE: i64 = 4_096;
 /// The words of a query that are looked for, each a bit of
@@ -215,16 +215,38 @@ impl Store {
                     ],
                     |row| row.get(0),
                 )?;
-            let replaced = stretch.anew
-                && tx
+            let replaced = if stretch.anew {
+                tx.prepare_cached(
+                    "INSERT INTO messages_fts(messages_fts, rowid, text)
+                     SELECT 'delete', id, text FROM messages WHERE transcript = ?1",
+                )?
+                .execute([transcript])?;
+                let deleted = tx
                     .prepare_cached("DELETE FROM messages WHERE transcript = ?1")?
                     .execute([transcript])?
                     > 0;
+                if deleted {
+                    // Merge FTS5 delete tombstones inside the same transaction
+                    // so a crash before `wipe_rest` never leaves deleted
+                    // trigrams unmerged on disk.
+                    tx.execute(
+                        "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                        [],
+                    )?;
+                }
+                deleted
+            } else {
+                false
+            };
             let mut add = tx.prepare_cached(
                 "INSERT INTO messages(transcript, by_reader, text) VALUES(?1, ?2, ?3)",
             )?;
+            let mut add_fts =
+                tx.prepare_cached("INSERT INTO messages_fts(rowid, text) VALUES(?1, ?2)")?;
             for said in &stretch.said {
                 add.execute(params![transcript, said.by_reader, said.text])?;
+                let rowid = tx.last_insert_rowid();
+                add_fts.execute(params![rowid, said.text])?;
             }
             Ok(replaced)
         };
@@ -242,14 +264,29 @@ impl Store {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted_messages = false;
         for path in paths {
             tx.prepare_cached(
-                "DELETE FROM messages
+                "INSERT INTO messages_fts(messages_fts, rowid, text)
+                 SELECT 'delete', id, text FROM messages
                  WHERE transcript = (SELECT id FROM transcripts WHERE path = ?1)",
             )?
             .execute([bytes(path)])?;
+            deleted_messages |= tx
+                .prepare_cached(
+                    "DELETE FROM messages
+                     WHERE transcript = (SELECT id FROM transcripts WHERE path = ?1)",
+                )?
+                .execute([bytes(path)])?
+                > 0;
             tx.prepare_cached("DELETE FROM transcripts WHERE path = ?1")?
                 .execute([bytes(path)])?;
+        }
+        if deleted_messages {
+            tx.execute(
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+                [],
+            )?;
         }
         tx.commit()?;
         self.unwiped = true;
@@ -312,6 +349,9 @@ fn open(path: &Path) -> Result<Option<Store>, Trouble> {
                  by_reader INTEGER NOT NULL, text TEXT NOT NULL
              );
              CREATE INDEX messages_transcript ON messages(transcript);
+             CREATE VIRTUAL TABLE messages_fts USING fts5(
+                 text, content='messages', content_rowid='id', tokenize='trigram'
+             );
              PRAGMA user_version={SCHEMA};"
         ))?,
         SCHEMA => {}
@@ -476,6 +516,38 @@ impl Match {
     }
 }
 
+/// Builds an FTS5 trigram `MATCH` expression that is an exact superset of
+/// `Terms::any` when every search word is ASCII and at least 3 bytes long.
+/// Shorter words (below SQLite's 3-char trigram width) or non-ASCII words
+/// (where Rust's `(?i:...)` folds Unicode case beyond SQLite's ASCII trigram
+/// folding) return `None` and fall back to the parallel full-table scan.
+fn fts_trigram_query(words: &[String]) -> Option<String> {
+    if words.is_empty()
+        || words.len() > MAX_WORDS
+        || words
+            .iter()
+            .any(|word| word.len() < 3 || !word.is_ascii() || word.bytes().any(|byte| byte == 0))
+    {
+        return None;
+    }
+    let mut query = String::new();
+    for (index, word) in words.iter().enumerate() {
+        if index > 0 {
+            query.push_str(" OR ");
+        }
+        query.push('"');
+        for byte in word.bytes() {
+            if byte == b'"' {
+                query.push_str("\"\"");
+            } else {
+                query.push(byte as char);
+            }
+        }
+        query.push('"');
+    }
+    Some(query)
+}
+
 /// The conversations with a message that has any word of `query`, the closest
 /// first and the latest first among those alike, and whether every message was
 /// looked through before `deadline`.
@@ -484,21 +556,43 @@ pub(super) fn search(
     query: &Query,
     deadline: Instant,
 ) -> Result<(Vec<Heard>, bool), Trouble> {
+    search_inner(path, query, deadline, true)
+}
+
+#[cfg(test)]
+pub(super) fn search_full_scan(
+    path: &Path,
+    query: &Query,
+    deadline: Instant,
+) -> Result<(Vec<Heard>, bool), Trouble> {
+    search_inner(path, query, deadline, false)
+}
+
+fn search_inner(
+    path: &Path,
+    query: &Query,
+    deadline: Instant,
+    use_fts: bool,
+) -> Result<(Vec<Heard>, bool), Trouble> {
     let Some(terms) = Terms::new(query)? else {
         return Ok((Vec::new(), true));
     };
     let Some(db) = open_to_read(path)? else {
         return Ok((Vec::new(), true));
     };
-    let span = db.query_row(
-        "SELECT (SELECT min(id) FROM messages), (SELECT max(id) FROM messages)",
-        [],
-        |row| Ok(row.get::<_, Option<i64>>(0)?.zip(row.get(1)?)),
-    )?;
-    let Some((first, last)) = span else {
-        return Ok((Vec::new(), true));
+    let (found, whole) = if use_fts && let Some(fts_query) = fts_trigram_query(terms.text) {
+        search_trigram(&db, &terms, &fts_query, deadline)?
+    } else {
+        let span = db.query_row(
+            "SELECT (SELECT min(id) FROM messages), (SELECT max(id) FROM messages)",
+            [],
+            |row| Ok(row.get::<_, Option<i64>>(0)?.zip(row.get(1)?)),
+        )?;
+        let Some((first, last)) = span else {
+            return Ok((Vec::new(), true));
+        };
+        look_through(path, &terms, (first, last), deadline)?
     };
-    let (found, whole) = look_through(path, &terms, (first, last), deadline)?;
 
     let mut conversations: HashMap<(String, String), (Match, i64)> = HashMap::new();
     let mut statement = db.prepare(
@@ -627,6 +721,44 @@ fn look_through(
         }
         Ok((found, whole))
     })
+}
+
+/// Looks through only the messages whose FTS5 trigram index matches at least
+/// one search word, then runs the exact `Terms::within` matcher on each
+/// candidate row.
+fn search_trigram(
+    db: &Connection,
+    terms: &Terms<'_>,
+    fts_query: &str,
+    deadline: Instant,
+) -> Looked {
+    if Instant::now() >= deadline {
+        return Ok((HashMap::new(), false));
+    }
+    let mut found: HashMap<i64, Match> = HashMap::new();
+    let mut statement = db.prepare(
+        "SELECT m.id, m.transcript, m.text
+         FROM messages_fts
+         JOIN messages m ON m.id = messages_fts.rowid
+         WHERE messages_fts MATCH ?1",
+    )?;
+    let mut rows = statement.query([fts_query])?;
+    let mut looked = 0_usize;
+    while let Some(row) = rows.next()? {
+        if looked.is_multiple_of(TICK) && Instant::now() >= deadline {
+            return Ok((found, false));
+        }
+        looked += 1;
+        let text = row.get_ref(2)?.as_str().map_err(rusqlite::Error::from)?;
+        if let Some((words, whole)) = terms.within(text) {
+            let message = row.get(0)?;
+            found
+                .entry(row.get(1)?)
+                .or_default()
+                .add(words, whole, message);
+        }
+    }
+    Ok((found, true))
 }
 
 fn look(

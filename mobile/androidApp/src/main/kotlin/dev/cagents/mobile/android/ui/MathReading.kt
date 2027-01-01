@@ -2,8 +2,8 @@ package dev.cagents.mobile.android.ui
 
 // ---------------------------------------------------------------------------
 // What in an answer's text is math, and what is a dollar sign, a price or an
-// escaped bracket: the desktop's rules (its chat_ui/markdown_source.rs, and
-// the parser it hands the text to), so that both read an answer alike.
+// escaped bracket: the desktop's rules (cagents-ui-kit's markdown_source.rs,
+// and the parser it hands the text to), so that both read an answer alike.
 // ---------------------------------------------------------------------------
 
 /** Math as an answer has it: its [tex], without the delimiters it is [written] in. */

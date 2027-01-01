@@ -1,9 +1,10 @@
 use super::*;
 
 pub(crate) use crate::dialog_ui::{
-    MAX_HEIGHT, closing_actions, confirmation_actions, confirmation_actions_beside,
-    scrolled_region, scrolling_surface_with_actions, scrolling_with_actions,
-    scrolling_with_actions_at_bottom, surface,
+    MAX_HEIGHT, around_scrolling, closing_actions, confirmation_actions,
+    confirmation_actions_beside, headed_scrolling_surface_with_actions, scrolled_region,
+    scrolling_surface_with_actions, scrolling_with_actions, scrolling_with_actions_at_bottom,
+    surface,
 };
 
 pub(crate) use crate::question::{
@@ -24,19 +25,16 @@ impl Cagents {
         if self.modal_is_open() {
             return None;
         }
-        self.forget_home_question()
+        self.account_menu_question()
             .or_else(|| self.usage_reset_question(true))
             .or_else(|| self.pane_question())
             .or_else(|| self.usage_reset_question(false))
     }
 
-    fn forget_home_question(&self) -> Option<(Question, Message)> {
-        self.account_forget_asked().then(|| {
-            (
-                Question::ForgetHome,
-                Message::AccountUi(account_ui::Action::RemoveCancel),
-            )
-        })
+    /// The question the open account menu asks in place of its items.
+    fn account_menu_question(&self) -> Option<(Question, Message)> {
+        self.account_menu_asks()
+            .map(|(question, dismiss)| (question, Message::AccountUi(dismiss)))
     }
 
     fn usage_reset_question(&self, in_popover: bool) -> Option<(Question, Message)> {
@@ -82,20 +80,19 @@ impl Cagents {
 
     /// What Escape answers in an account's popups, ahead of the menu and
     /// popover they sit in, which would otherwise close around them: a
-    /// Forget home question goes back to its menu, and a usage reset asked
+    /// question an account menu asks goes back to that menu, and a usage reset asked
     /// in the account popover is withdrawn.
     ///
     /// Unlike a dialog, an inline question doesn't hold the keyboard, so a
     /// key a focused control captured, such as a composer interrupting its
     /// agent or a terminal taking Escape, was that control's and answers no
-    /// question. Forget home is the exception: it is asked inside an
-    /// account menu, which, like every popup, takes Escape however it
+    /// question. One asked inside an account menu is the exception: the menu, like every popup, takes Escape however it
     /// arrives, and backing out of the question is the menu's first step.
     pub(super) fn account_question_escape(&self, captured: bool) -> Option<Message> {
         if self.modal_is_open() {
             return None;
         }
-        self.forget_home_question()
+        self.account_menu_question()
             .or_else(|| {
                 (!captured)
                     .then(|| self.usage_reset_question(true))
@@ -697,12 +694,12 @@ pub(super) mod tests {
         assert_eq!(viewport.y, dialog.y + design::BORDER_WIDTH);
         assert_eq!(viewport.height, dialog.height - 2.0 * design::BORDER_WIDTH);
         assert_eq!(content, 1000.0 + 2.0 * (space::L - design::BORDER_WIDTH));
-        // The sides keep the dialog's inset, which keeps the scrollbar's
-        // thumb clear of the rounded corners.
+        // The sides keep the dialog's inset, and the scrollbar's rail lies in
+        // the trailing one.
         assert_eq!(viewport.x, dialog.x + space::L);
         assert_eq!(
             dialog.x + dialog.width - (viewport.x + viewport.width),
-            space::L
+            space::L - design::SCROLLBAR_GUTTER
         );
         // Short content: the dialog fits it, with the same padding as an
         // ordinary dialog.

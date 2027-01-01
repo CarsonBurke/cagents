@@ -131,8 +131,10 @@ pub(in crate::host) fn reply(
     version: u16,
     proof: &HostSessionProof,
     request_id: u64,
-    sessions: Vec<Session>,
+    mut sessions: Vec<Session>,
 ) -> Result<ServerResponse, ProtocolError> {
+    // Before the inventory is measured and paged by offset.
+    crate::agent::for_older::keep_known(version, &mut sessions);
     let message = ServerMessage::Response {
         response: ServerResponse::ChatListed { sessions },
     };

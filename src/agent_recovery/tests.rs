@@ -1546,6 +1546,34 @@ fn picker_recipe_drops_every_selector_and_opens_the_provider_picker() {
     assert!(!is_picker_recipe(&launch("claude", &["--resume", id])));
 }
 
+/// Mistral Vibe refuses a model or a thinking level for a conversation it
+/// already holds.
+#[test]
+fn a_resumed_conversation_keeps_out_what_only_a_new_one_takes() {
+    let id = "a1b2c3d4-1111-4111-8111-123456789abc";
+    let options = [
+        "--model=m",
+        "--thinking",
+        "high",
+        "--approval-policy",
+        "ask",
+    ];
+    let mut resumed = options.to_vec();
+    resumed.extend(["--resume", id]);
+    let resumed = launch("vibe", &resumed);
+    assert_eq!(
+        resume_recipe(&resumed).unwrap().arguments,
+        ["--approval-policy", "ask", "--resume", id]
+    );
+    assert_eq!(
+        picker_recipe(&resumed).unwrap().arguments,
+        ["--approval-policy", "ask", "--resume"]
+    );
+    let fresh = interactive_recipe(&launch("vibe", &options), Selector::Fresh).unwrap();
+    assert!(fresh.arguments.iter().any(|argument| argument == "--model"));
+    assert!(fresh.arguments.iter().any(|argument| argument == "high"));
+}
+
 #[test]
 fn npm_launchers_resolve_exact_sessions_without_selecting_server_processes() {
     let id = "a1b2c3d4-1111-4111-8111-123456789abc";
