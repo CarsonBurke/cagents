@@ -3998,12 +3998,14 @@ fn a_channel_returns_to_its_pane_at_another_width() {
         assert!(!app.workspace.is_animating(), "{width}");
         let returned = app.workspace.camera().offset();
 
-        let (mut next, _, _, _) = offscreen_channel_focus_fixture();
+        // A window that starts shows no channel until it reads its view.
+        let mut next = super::super::tests::context_inspector_test_app(false);
         next.durable = app.durable.clone();
         next.sidebar_model = app.sidebar_model.clone();
         next.workspace.resize_viewport(width);
         let view = WindowView::read(saved).unwrap();
         drop(next.restore_window_view(Some(view), None));
+        assert!(next.workspace.rests_in_view(chosen), "{width}");
         assert_eq!(next.workspace.camera().offset(), returned, "{width}");
     }
 }
