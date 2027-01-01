@@ -3122,7 +3122,8 @@ impl MemberViews<'_> {
                     Arc::from(nav.query.as_str()),
                     nav.channel_offers(channel.id),
                 );
-                (content, &channel.deletion)
+                let enabled = !modal_open && channel.deletion != Some(RowDeletion::Deleting);
+                return RowInteraction::channel(content, channel, nav, enabled);
             }
             Member::Worktree(at) => {
                 let worktree = &project.worktrees[at];
@@ -3840,7 +3841,7 @@ fn compact_project<'a>(
     let query: Arc<str> = Arc::from(nav.query.as_str());
     let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
         let row = SelectionRow::Channel(channel.id);
-        let element = RowInteraction::selectable(
+        let element = RowInteraction::channel(
             retained_channel_view(
                 entity,
                 channel,
@@ -3852,7 +3853,7 @@ fn compact_project<'a>(
                 Arc::clone(&query),
                 nav.channel_offers(channel.id),
             ),
-            row,
+            channel,
             nav,
             !modal_open && channel.deletion != Some(RowDeletion::Deleting),
         );
@@ -4862,7 +4863,7 @@ fn retained_channel_view(
         query,
         offers,
     };
-    crate::retained_subtree::view_pure_nested(props, build_retained_channel_row)
+    crate::retained_subtree::view_pure_row(props, build_retained_channel_row)
 }
 
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
@@ -5650,26 +5651,36 @@ fn in_progress_row(
         tip,
         String::new(),
     ));
-    let control = match row.item {
-        InProgressItem::Channel(channel) => channel_context_controls(
-            control,
-            channel.id,
-            modal_open,
-            nav.rows.group_size(SelectionRow::Channel(channel.id)),
-            channel.attention.unread != 0,
-            channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.channel_offers(channel.id),
-        ),
-        InProgressItem::Card(card) => card_context_controls(
-            control,
-            card.id,
-            modal_open,
-            nav.row_unfinished(ChatRow::Card(card.id))
-                .is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Card(card.id)),
-        ),
-    };
-    RowInteraction::selectable(control, row.row(), nav, !modal_open)
+    match row.item {
+        InProgressItem::Channel(channel) => {
+            let control = channel_context_controls(
+                control,
+                channel.id,
+                modal_open,
+                nav.rows.group_size(SelectionRow::Channel(channel.id)),
+                channel.attention.unread != 0,
+                channel.unfinished.as_ref().is_some_and(|left| left.settles),
+                nav.channel_offers(channel.id),
+            );
+            RowInteraction::channel(
+                crate::retained_subtree::live::<ChannelRowProps, _>(control),
+                channel,
+                nav,
+                !modal_open,
+            )
+        }
+        InProgressItem::Card(card) => {
+            let control = card_context_controls(
+                control,
+                card.id,
+                modal_open,
+                nav.row_unfinished(ChatRow::Card(card.id))
+                    .is_some_and(|left| left.settles),
+                nav.opens_in_new_slot(SelectionRow::Card(card.id)),
+            );
+            RowInteraction::selectable(control, row.row(), nav, !modal_open)
+        }
+    }
 }
 
 /// One quick action at the end of a row; see [`with_end_controls`].

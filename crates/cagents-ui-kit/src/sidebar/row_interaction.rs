@@ -384,6 +384,8 @@ impl FilterScrollState {
 pub(super) struct RowInteraction<'a> {
     children: Vec<Element<'a, SidebarAction>>,
     kind: Kind,
+    /// What a rebuilt list finds the row's widgets by, wherever it moved.
+    id: Option<Id>,
 }
 
 #[derive(Default)]
@@ -483,7 +485,35 @@ impl<'a> RowInteraction<'a> {
         nav: &super::NavigationListState,
         enabled: bool,
     ) -> Element<'a, SidebarAction> {
+        Element::new(Self::selectable_row(content, row, nav, enabled))
+    }
+
+    /// A channel's row, whether among its project's or in Working. `content`
+    /// is a [`retained_subtree`] of the same props in both, so a channel that
+    /// goes from one to the other keeps its widgets' state, such as keyboard
+    /// focus.
+    ///
+    /// [`retained_subtree`]: crate::retained_subtree
+    pub(super) fn channel(
+        content: Element<'a, SidebarAction>,
+        channel: &super::SidebarChannel,
+        nav: &super::NavigationListState,
+        enabled: bool,
+    ) -> Element<'a, SidebarAction> {
+        let row = super::SelectionRow::Channel(channel.id);
         Element::new(Self {
+            id: Some(channel.row_id.clone()),
+            ..Self::selectable_row(content, row, nav, enabled)
+        })
+    }
+
+    fn selectable_row(
+        content: Element<'a, SidebarAction>,
+        row: super::SelectionRow,
+        nav: &super::NavigationListState,
+        enabled: bool,
+    ) -> Self {
+        Self {
             children: vec![content],
             kind: Kind::Selectable {
                 row,
@@ -492,8 +522,10 @@ impl<'a> RowInteraction<'a> {
                 enabled,
                 new_slot: nav.opens_in_new_slot(row),
             },
-        })
+            id: None,
+        }
     }
+
     pub(super) fn worktree_disclosure(
         content: Element<'a, SidebarAction>,
         project: ProjectId,
@@ -502,6 +534,7 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self {
             children: vec![content],
             kind: Kind::WorktreeDisclosure { project, enabled },
+            id: None,
         })
     }
 
@@ -513,6 +546,7 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self {
             children: vec![content],
             kind: Kind::FilteredScroll { filter, viewport },
+            id: None,
         })
     }
 
@@ -523,6 +557,7 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self {
             children: vec![content],
             kind: Kind::Search { enabled },
+            id: None,
         })
     }
 
@@ -546,6 +581,7 @@ impl<'a> RowInteraction<'a> {
                 enabled,
                 viewport,
             },
+            id: None,
         })
     }
 
@@ -566,6 +602,7 @@ impl<'a> RowInteraction<'a> {
                 enabled,
                 viewport: StickyViewport::default(),
             },
+            id: None,
         })
     }
 
@@ -577,6 +614,7 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self {
             children: vec![header, members],
             kind: Kind::Group { viewport },
+            id: None,
         })
     }
 
@@ -591,6 +629,7 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self {
             children: vec![base, actions],
             kind: Kind::Actions { reserve },
+            id: None,
         })
     }
 
@@ -607,6 +646,7 @@ impl<'a> RowInteraction<'a> {
                 mark,
                 keys: keys.map(Box::new),
             },
+            id: None,
         })
     }
 
@@ -833,6 +873,17 @@ fn child_layouts<'a>(
 }
 
 impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
+    fn id(&self) -> Option<Id> {
+        self.id.clone()
+    }
+
+    fn set_id(&mut self, id: Id) {
+        // A row without a name has no id of its own to keep.
+        if self.id.is_some() {
+            self.id = Some(id);
+        }
+    }
+
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
