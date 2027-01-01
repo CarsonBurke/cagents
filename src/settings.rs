@@ -1216,8 +1216,9 @@ pub struct AppSettings {
     #[serde(default)]
     pub sidebar_worktree_overrides: BTreeMap<crate::model::ProjectId, SidebarWorktrees>,
     /// What the names of a project's new branches start with (for example
-    /// `agent/` or `feat/`), by the project's folder. Empty entries are
-    /// omitted. Read through [`AppSettings::worktree_branch_prefix`].
+    /// `agent/` or `feat/`), by the path that names the project in every
+    /// window: its common Git directory. Empty entries are omitted. Read
+    /// through [`AppSettings::worktree_branch_prefix`].
     #[serde(default)]
     pub project_branch_prefixes: BTreeMap<String, String>,
     /// Where those were once saved: by an ID that each window makes up for a

@@ -717,9 +717,9 @@ impl Cagents {
         self.show_worktree_dialog(dialog, error)
     }
 
-    /// The folder that the branch prefix of `project_id` is saved by: the
-    /// project's own, as a dialog can be about a checkout of it at
-    /// `repository`.
+    /// The path that the branch prefix of `project_id` is saved by: what the
+    /// sidebar knows the project by, as a dialog can be about a checkout of it
+    /// at `repository`.
     fn branch_prefix_folder<'a>(&'a self, project_id: ProjectId, repository: &'a Path) -> &'a Path {
         self.sidebar_model
             .project(project_id)
