@@ -23051,8 +23051,8 @@ fn default_footer_keeps_model_action_inline_and_stacks_permission_action() {
             "New chats · Last used",
         ),
         (
-            crate::ui_controls::scrolling_width(design::PERMISSIONS_POPOVER_WIDTH)
-                - design::SCROLLBAR_GUTTER,
+            design::PERMISSIONS_POPOVER_WIDTH
+                - 2.0 * (crate::ui_controls::SCROLLING_FRAME - space::XS),
             DefaultPart::PermissionMode,
             "New Claude Code chats start with what you used last.",
         ),

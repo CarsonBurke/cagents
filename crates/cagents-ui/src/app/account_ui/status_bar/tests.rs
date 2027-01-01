@@ -1995,12 +1995,15 @@ fn the_popover_is_even_on_both_sides() {
     drop(app.update(Message::AccountUi(Action::AccountList(
         PopupScope::Provider(Provider::Claude),
     ))));
-    let placed = places(app.account_popover_content(), 700.0);
+    let placed = crate::ui_controls::accessibility_probe::control_bounds(
+        app.account_popover_content(),
+        700.0,
+    );
     let find = |start: &str| {
         placed
             .iter()
-            .find(|(label, ..)| label.starts_with(start))
-            .map(|(_, from, to)| (*from as f32, *to as f32))
+            .find(|(label, _)| label.starts_with(start))
+            .map(|(_, at)| (at.x, at.x + at.width))
             .unwrap_or_else(|| panic!("{start}: {placed:?}"))
     };
     let choice = find("New chats start on");
