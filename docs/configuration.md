@@ -712,8 +712,8 @@ The option is saved as
 `notify_merged_worktrees`; a value saved under its earlier name,
 `auto_delete_merged_worktrees`, carries over.
 
-For a check that runs with no window open, turn on the **Merged worktree
-check** built-in automation; see [Built-in automations](user-guide.md#built-in-automations).
+For a check that runs with no window open, have an automation
+[run when a pull request merges](user-guide.md#automations-that-run-when-a-pull-request-merges).
 
 The notice's ignored-file inventory skips the default disposable-directory names
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`,

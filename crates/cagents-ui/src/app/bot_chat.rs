@@ -426,6 +426,31 @@ mod tests {
         }));
     }
 
+    /// What waits in the steward queue leads there where nothing takes it.
+    #[test]
+    fn the_pr_merger_opens_to_be_turned_on_or_added_back() {
+        use crate::{automation_ui::test_support, automations::builtin};
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        let mut merger = test_support::automation();
+        merger.definition.builtin = Some(builtin::Reference {
+            key: builtin::PR_MERGER.into(),
+            version: 1,
+        });
+        let mut other = test_support::automation();
+        other.id = Uuid::new_v4();
+        list(&mut app, vec![other.summary(None), merger.summary(None)]);
+        drop(app.open_pr_merger());
+        assert_eq!(app.automation_ui.page_bot(), Some(merger.id));
+        assert!(app.utility_card(&CardKind::Automations).is_some());
+
+        // Removed: the form to add it, or the bots where there is no project.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        list(&mut app, vec![other.summary(None)]);
+        drop(app.open_pr_merger());
+        assert_eq!(app.automation_ui.page_bot(), None);
+        assert!(app.utility_card(&CardKind::Automations).is_some());
+    }
+
     #[test]
     fn open_chat_on_a_page_says_when_none_can_be_opened() {
         for (result, said) in [
