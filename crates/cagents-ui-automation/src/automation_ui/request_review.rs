@@ -344,9 +344,9 @@ mod tests {
         let said = review(&asked);
         assert!(said.revealed);
         assert!(
-            said.lines()[0].contains("CI \\u{20}nightly"),
+            format!("{:?}", said.triggers).contains(r"CI \\u{20}nightly"),
             "{:?}",
-            said.lines()
+            said.triggers
         );
 
         // That a command has several lines hides nothing.
