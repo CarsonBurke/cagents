@@ -28,11 +28,11 @@ const DRAG_RESIZE_SUPPORTED: bool = false;
 pub enum Border {
     /// The event goes on to the application.
     Pass,
-    /// The pointer came onto the border (`true`), along it to another
-    /// edge or corner (`true`), or off it (`false`). The event still goes on
-    /// to the application, so that it knows where the pointer is; while the
-    /// pointer is on the border, the window shows the border's cursor.
-    Crossed(bool),
+    /// The pointer came onto the border or along it to another edge or
+    /// corner, whose cursor this is, or off it (`None`). The event still goes
+    /// on to the application, so that it knows where the pointer is; while
+    /// the pointer is on the border, the window shows the border's cursor.
+    Crossed(Option<CursorIcon>),
     /// A press that starts a resize, which the application does not see.
     Consumed,
 }
@@ -55,7 +55,9 @@ impl Step {
     fn border(self) -> Border {
         match self {
             Step::Pass => Border::Pass,
-            Step::Cross(direction) => Border::Crossed(direction.is_some()),
+            Step::Cross(direction) => Border::Crossed(direction.map(|on| {
+                resize_direction_cursor_icon(Some(on))
+            })),
             Step::Resize(_) => Border::Consumed,
         }
     }
@@ -69,7 +71,11 @@ struct Tracker {
 
 impl Tracker {
     /// What the border does with `event`, given the resize direction at a
-    /// position in the window.
+    /// position in the window, and whether the pointer is over a scroller,
+    /// which takes its press even where it lies under the border. So a
+    /// scrollbar can lie against the window's edge, which still resizes
+    /// beside the rest of its rail. A touch has no pointer over anything
+    /// before it lands.
     ///
     /// Only a press is ever kept from the application. A motion that crossed
     /// the border used to be consumed too, which left the application's
@@ -79,6 +85,7 @@ impl Tracker {
     fn step(
         &mut self,
         event: &winit::event::WindowEvent,
+        over_scroller: bool,
         direction_at: impl Fn(
             winit::dpi::PhysicalPosition<f64>,
         ) -> Option<ResizeDirection>,
@@ -109,6 +116,10 @@ impl Tracker {
                 Step::Cross(direction)
             }
             winit::event::WindowEvent::PointerButton {
+                button: winit::event::ButtonSource::Mouse(_),
+                ..
+            } if over_scroller => Step::Pass,
+            winit::event::WindowEvent::PointerButton {
                 state: winit::event::ElementState::Pressed,
                 button:
                     winit::event::ButtonSource::Mouse(
@@ -133,6 +144,7 @@ impl Tracker {
 }
 
 /// If supported by winit, returns a closure that implements cursor resize support.
+/// It takes whether the pointer is over a scroller.
 ///
 /// `resize_border` is in logical pixels. It is scaled by the window's current
 /// scale factor on every event, so the border follows the window between
@@ -145,6 +157,7 @@ pub fn event_func(
         dyn FnMut(
             &dyn winit::window::Window,
             &winit::event::WindowEvent,
+            bool,
         ) -> Border,
     >,
 > {
@@ -153,10 +166,11 @@ pub fn event_func(
 
         Some(Box::new(
             move |window: &dyn winit::window::Window,
-                  window_event: &winit::event::WindowEvent|
+                  window_event: &winit::event::WindowEvent,
+                  over_scroller: bool|
                   -> Border {
                 let border_size = resize_border * window.scale_factor();
-                let step = tracker.step(window_event, |position| {
+                let step = tracker.step(window_event, over_scroller, |position| {
                     resize_direction(window, position, border_size)
                 });
                 match step {
@@ -366,7 +380,7 @@ mod tests {
         events
             .iter()
             .map(|event| {
-                let step = tracker.step(event, |position| {
+                let step = tracker.step(event, false, |position| {
                     cursor_resize_direction(SIZE, position, BORDER, Edges::ALL)
                 });
                 (step, step.border())
@@ -437,13 +451,38 @@ mod tests {
                 moved(121.0, 204.0),
             ]),
             [
-                (Cross(Some(NorthWest)), Border::Crossed(true)),
+                (Cross(Some(NorthWest)), Border::Crossed(Some(CursorIcon::NwResize))),
                 (Pass, Border::Pass),
-                (Cross(Some(North)), Border::Crossed(true)),
-                (Cross(None), Border::Crossed(false)),
+                (Cross(Some(North)), Border::Crossed(Some(CursorIcon::NResize))),
+                (Cross(None), Border::Crossed(None)),
                 (Pass, Border::Pass),
             ]
         );
+    }
+
+    /// A mouse press on a scroller under the border is the scroller's, while
+    /// one beside it on the same edge resizes, as a touch does.
+    #[test]
+    fn a_scroller_under_the_border_keeps_its_press() {
+        use winit::event::{ButtonSource, MouseButton};
+
+        let step = |over_scroller, button| {
+            Tracker::default().step(
+                &pressed(1915.0, 600.0, button),
+                over_scroller,
+                |position| {
+                    cursor_resize_direction(SIZE, position, BORDER, Edges::ALL)
+                },
+            )
+        };
+        let left = ButtonSource::Mouse(MouseButton::Left);
+        assert_eq!(step(true, left.clone()), Step::Pass);
+        assert_eq!(step(false, left), Step::Resize(ResizeDirection::East));
+        let touch = ButtonSource::Touch {
+            finger_id: finger(),
+            force: None,
+        };
+        assert_eq!(step(true, touch), Step::Resize(ResizeDirection::East));
     }
 
     /// Entering the window places the pointer without a motion: an entry
@@ -464,11 +503,11 @@ mod tests {
                 entered(900.0, 600.0),
             ]),
             [
-                (Cross(Some(East)), Border::Crossed(true)),
+                (Cross(Some(East)), Border::Crossed(Some(CursorIcon::EResize))),
                 (Pass, Border::Pass),
                 (Pass, Border::Pass),
                 (Pass, Border::Pass),
-                (Cross(None), Border::Crossed(false)),
+                (Cross(None), Border::Crossed(None)),
             ]
         );
     }

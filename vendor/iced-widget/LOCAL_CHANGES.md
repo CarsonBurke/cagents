@@ -74,6 +74,8 @@ Why: upstream's minimum is 2 pixels. A transcript sized for its whole conversati
 
 Why: about 35 scrollables relied on the default and drew a bar twice as thick as the sidebar's. `the_default_scrollbar_is_the_apps` in `crates/cagents-ui-kit/src/design.rs` holds it to the app's measures. Remove this if upstream lets an application choose the default.
 
+`Scrollable::mouse_interaction` reports `mouse::Interaction::Scroller` beside a scroller in its rail and while one is dragged, for `iced_winit`'s resize border; see `vendor/iced-winit/README.cagents.md`.
+
 ## Grid accessibility (cagents #3153)
 
 `Grid` forwards its cells' accessibility nodes, in reading order, the way `Row` and `Column` do. Upstream's `Grid` has no `a11y_nodes`, so every control inside one was missing from the accessibility tree. The transcript's image gallery is a `Grid` of buttons, one per picture (crates/cagents-ui/src/app/chat_ui/images/tiles.rs); its tests read the tiles' names from that tree. Remove this when upstream's `Grid` forwards them.

@@ -168,9 +168,9 @@ pub fn scrollbar() -> iced::widget::scrollable::Scrollbar {
 /// Reserves the vertical scrollbar's rail inside `padding`.
 ///
 /// Every vertical scrollable insets its content this way rather than letting
-/// the thumb float over it. `Scrollbar::spacing` would reserve the space for
-/// us, but it also embeds the scrollbar, which then takes layout space and
-/// stays visible on content that does not scroll at all.
+/// the thumb float over it. `Scrollbar::spacing` reserves the rail only while
+/// the content overflows, so a list would shift sideways as it grows past its
+/// viewport. A table uses it for the rail beneath, where nothing shifts.
 pub fn with_vertical_rail(padding: Padding) -> Padding {
     Padding {
         right: padding.right + SCROLLBAR_GUTTER,

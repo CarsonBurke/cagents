@@ -1591,8 +1591,12 @@ where
         let (mouse_over_y_scrollbar, mouse_over_x_scrollbar) =
             scrollbars.is_mouse_over(cursor);
 
-        if state.scrollers_grabbed() {
-            return mouse::Interaction::None;
+        if state.scrollers_grabbed()
+            || cursor
+                .position()
+                .is_some_and(|position| scrollbars.over_scroller(position))
+        {
+            return mouse::Interaction::Scroller;
         }
 
         let translation =
@@ -3040,6 +3044,28 @@ impl Scrollbars {
         } else {
             (false, false)
         }
+    }
+
+    /// Whether `position` is beside a scroller in its rail, where a press
+    /// grabs it.
+    fn over_scroller(&self, position: Point) -> bool {
+        let y = self.y.is_some_and(|bar| {
+            bar.total_bounds.contains(position)
+                && bar.scroller.is_some_and(|scroller| {
+                    (scroller.bounds.y
+                        ..scroller.bounds.y + scroller.bounds.height)
+                        .contains(&position.y)
+                })
+        });
+        let x = self.x.is_some_and(|bar| {
+            bar.total_bounds.contains(position)
+                && bar.scroller.is_some_and(|scroller| {
+                    (scroller.bounds.x
+                        ..scroller.bounds.x + scroller.bounds.width)
+                        .contains(&position.x)
+                })
+        });
+        y || x
     }
 
     fn is_y_disabled(&self) -> bool {

@@ -3657,22 +3657,30 @@ where
 
     fn mouse_interaction(
         &self,
-        _tree: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let is_disabled = self.on_edit.is_none();
-        if !cursor
-            .position()
-            .is_some_and(|point| _viewport.contains(point))
-        {
-            return mouse::Interaction::default();
+        let state = tree.state.downcast_ref::<State<Highlighter, Theme>>();
+        if state.scrollbar_grab.is_some() || state.horizontal_grab.is_some() {
+            return mouse::Interaction::Scroller;
         }
+        let Some(point) = cursor
+            .position()
+            .filter(|point| _viewport.contains(*point))
+        else {
+            return mouse::Interaction::default();
+        };
         // The rails lie in the padding around the text.
         if !cursor.is_over(layout.bounds().shrink(self.text_padding())) {
-            return mouse::Interaction::default();
+            return if self.scroll_geometry(layout.bounds()).over_thumb(point) {
+                mouse::Interaction::Scroller
+            } else {
+                mouse::Interaction::default()
+            };
         }
         if cursor.is_over(layout.bounds()) {
             if is_disabled {
@@ -4138,6 +4146,18 @@ impl HorizontalScroll {
 }
 
 impl ScrollGeometry {
+    /// Whether `point` is beside a thumb in its rail, where a press grabs it.
+    fn over_thumb(&self, point: Point) -> bool {
+        let vertical = self.scrollable
+            && self.track.contains(point)
+            && (self.thumb.y..self.thumb.y + self.thumb.height).contains(&point.y);
+        vertical
+            || self.horizontal.is_some_and(|scroll| {
+                scroll.track.contains(point)
+                    && (scroll.thumb.x..scroll.thumb.x + scroll.thumb.width).contains(&point.x)
+            })
+    }
+
     fn new(
         bounds: Rectangle,
         text: Rectangle,

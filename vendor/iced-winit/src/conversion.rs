@@ -741,7 +741,7 @@ pub fn mouse_interaction(
     use mouse::Interaction;
 
     Some(match interaction {
-        Interaction::None | Interaction::Idle => {
+        Interaction::None | Interaction::Idle | Interaction::Scroller => {
             winit_core::cursor::CursorIcon::Default
         }
         Interaction::ContextMenu => winit_core::cursor::CursorIcon::ContextMenu,

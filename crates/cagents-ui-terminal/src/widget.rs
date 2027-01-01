@@ -634,6 +634,12 @@ impl TerminalScrollbar {
         })
     }
 
+    /// Whether `point` is beside the thumb in its rail, where a press grabs it.
+    fn over_thumb(self, point: Point) -> bool {
+        self.track.contains(point)
+            && (self.thumb.y..self.thumb.y + self.thumb.height).contains(&point.y)
+    }
+
     fn row_at(self, pointer_y: f32, grab_offset: f32) -> u64 {
         let travel = self.track.height - self.thumb.height;
         if travel <= 0.0 {
@@ -4084,6 +4090,21 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for TerminalWidget<Message
         _renderer: &Renderer,
     ) -> mouse::Interaction {
         let snapshot = self.current_snapshot();
+        let over_thumb = || {
+            let bar =
+                TerminalScrollbar::new(self.scrollbar_bounds(layout.bounds()), snapshot.scroll);
+            bar.zip(cursor.position())
+                .is_some_and(|(bar, point)| bar.over_thumb(point))
+        };
+        if tree
+            .state
+            .downcast_ref::<WidgetState>()
+            .scrollbar_drag
+            .is_some()
+            || over_thumb()
+        {
+            return mouse::Interaction::Scroller;
+        }
         let geometry = self.geometry(layout.bounds());
         if let Some(position) = geometry.cursor_position(cursor) {
             let cell = Self::cell_at(&snapshot, geometry, position);

@@ -555,10 +555,6 @@ impl WindowGeometry {
                 ..controls
             })
     }
-
-    pub(super) fn content_width(&self, ui_scale: f32) -> f32 {
-        (self.width - self.edge_inset(ui_scale)).max(0.0)
-    }
 }
 
 impl Cagents {
