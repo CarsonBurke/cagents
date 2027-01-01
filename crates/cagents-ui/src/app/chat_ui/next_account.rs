@@ -589,7 +589,10 @@ impl Cagents {
             return None;
         }
         let text = runtime.composer.text();
-        if mode != PromptMode::Send
+        // One to go after the turn can have waited for a picture or for its
+        // last dictated words until that had ended. Between turns it goes as
+        // any other.
+        if mode == PromptMode::Steer
             || self.chat_start_pending(target.card)
             || !runtime.rests_between_turns()
             || !runtime.followups.is_empty()
@@ -604,7 +607,15 @@ impl Cagents {
         let revision = runtime.revision;
         let chosen = next.chosen;
         let refusal = match runtime.lost_on_move(next, true) {
-            None => return Some(self.send_on_account(target, account, revision, mode, chosen)),
+            None => {
+                return Some(self.send_on_account(
+                    target,
+                    account,
+                    revision,
+                    PromptMode::Send,
+                    chosen,
+                ));
+            }
             Some(LostOnMove::Schedule(why)) => why,
             Some(LostOnMove::Background(why, left)) => {
                 if let Some(next) = self

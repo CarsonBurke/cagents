@@ -276,6 +276,37 @@ fn a_queued_message_moves_the_chat_once_the_turn_has_ended() {
     assert!(chat.sends_queue());
 }
 
+/// One queued with a picture that is still read, or as its last words are
+/// heard, can be handed over after that turn has ended. It goes there too.
+#[test]
+fn a_queued_message_handed_over_after_the_turn_moves_the_chat() {
+    let mut chat = Healthy::new();
+    let other = chat.other.clone();
+    chat.work();
+    chat.pick(&other);
+    chat.end_turn();
+    assert!(!chat.moving(), "nothing was written yet");
+
+    chat.queue("Then do this");
+    assert!(chat.moving());
+    let runtime = chat_runtime(&chat.app, chat.card);
+    assert!(
+        runtime.commands.is_idle(),
+        "nothing goes to the old account"
+    );
+    chat.arrive();
+    let runtime = chat_runtime(&chat.app, chat.card);
+    assert_eq!(
+        runtime
+            .commands
+            .in_flight()
+            .and_then(|sent| sent.sent.as_deref())
+            .map(str::trim),
+        Some("Then do this")
+    );
+    assert_eq!(chat.shown().as_ref(), Some(&other));
+}
+
 /// What is being written, and a command among what waits, have no part in
 /// where the messages go.
 #[test]
