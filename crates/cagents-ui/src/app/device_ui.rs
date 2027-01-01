@@ -3721,12 +3721,6 @@ impl Cagents {
         )
     }
 
-    /// Closes the image dialog over the window and gives the keyboard back.
-    pub(super) fn close_device_image(&mut self) -> Task<Message> {
-        self.chat_ui.image_dialog = None;
-        self.focus_after_dialog()
-    }
-
     /// Scrolls the listed file `name` into view and gives it the keyboard.
     /// `None` when it isn't listed.
     fn focus_listed_file(&mut self, name: &str) -> Option<Task<Message>> {

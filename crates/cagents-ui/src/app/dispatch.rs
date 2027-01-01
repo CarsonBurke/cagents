@@ -141,8 +141,7 @@ impl Cagents {
         if self.chrome_ui.workspace_preview.is_some()
             && (matches!(&message, Message::Sidebar(action) if workspace_destination(action).is_some())
                 || self.window_exit.update_prepared
-                || self.workspace_inputs_blocked()
-                || self.chat_ui.image_dialog.is_some())
+                || self.workspace_inputs_blocked())
         {
             self.cancel_workspace_preview();
         }

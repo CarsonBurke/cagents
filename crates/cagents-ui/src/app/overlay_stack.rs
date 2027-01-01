@@ -134,7 +134,6 @@ pub(super) enum ModalLayer {
     TransientWorkClose,
     AutomationDraft,
     Device,
-    ChatImageGallery,
     TerminalPaste,
     #[cfg(target_os = "linux")]
     BrowserImport,
@@ -164,7 +163,6 @@ impl ModalLayer {
         Self::TransientWorkClose,
         Self::AutomationDraft,
         Self::Device,
-        Self::ChatImageGallery,
         Self::TerminalPaste,
         #[cfg(target_os = "linux")]
         Self::BrowserImport,
@@ -195,7 +193,6 @@ impl ModalLayer {
             Self::AutomationApproval
             | Self::TransientWorkClose
             | Self::AutomationDraft
-            | Self::ChatImageGallery
             | Self::TerminalPaste
             | Self::SessionRecovery
             | Self::DaemonHealth
@@ -222,7 +219,6 @@ impl Cagents {
             ModalLayer::TransientWorkClose => self.dialogs.transient_work_close.is_some(),
             ModalLayer::AutomationDraft => self.automation_ui.draft_dialog_open(),
             ModalLayer::Device => self.device_ui.open,
-            ModalLayer::ChatImageGallery => self.chat_ui.image_dialog.is_some(),
             ModalLayer::TerminalPaste => self.terminal_ui.paste.is_some(),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => self.browser_import.open(),
@@ -346,9 +342,6 @@ impl Cagents {
             ModalLayer::DaemonHealth => self.daemon_health_key_event(event, captured),
             ModalLayer::Resume => self.resume_key_event(event),
             ModalLayer::PullRequest => self.pull_request_dialog_key(event),
-            ModalLayer::ChatImageGallery => {
-                return self.image_key(chat_ui::images::ViewerHost::Dialog, event);
-            }
             _ => None,
         }?;
         Some((task, Projection::Full))
@@ -391,7 +384,6 @@ impl Cagents {
                 self.close_device_copy_comparison()
             }
             ModalLayer::Device => self.update_device(device_ui::Action::Close),
-            ModalLayer::ChatImageGallery => self.close_device_image(),
             ModalLayer::TerminalPaste => match self.terminal_ui.paste {
                 Some((card, _)) => {
                     self.handle_terminal_find(terminal_ui::Action::ConfirmPaste(card, false))
@@ -546,7 +538,6 @@ impl Cagents {
                 ))
             }
             ModalLayer::Device => Some(self.device_dialog_focus()),
-            ModalLayer::ChatImageGallery => Some(chat_ui::images::dialog_focus()),
             ModalLayer::TerminalPaste => Some(terminal_ui::paste_focus()),
             ModalLayer::SessionRecovery => Some(self.session_recovery_focus()),
             ModalLayer::UpdateConfirmation => Some(update_ui::confirmation_focus()),
@@ -664,11 +655,6 @@ impl Cagents {
             ModalLayer::Device => self.device_ui.open.then(|| {
                 dialog_ui::overlay(self.device_dialog(), self.device_dialog_dismissal(), 1.0)
             }),
-            ModalLayer::ChatImageGallery => self
-                .chat_ui
-                .image_dialog
-                .as_ref()
-                .map(|gallery| gallery.dialog_view()),
             ModalLayer::TerminalPaste => self.terminal_paste_dialog(),
             #[cfg(target_os = "linux")]
             ModalLayer::BrowserImport => self.browser_import_dialog(),
@@ -1878,10 +1864,10 @@ mod tests {
         assert_eq!(keyboard_after(focus, &[pane, folder.clone()]), Some(folder));
     }
 
-    /// An image over the window leaves the keyboard with what it covered,
-    /// be that a question asked meanwhile.
+    /// A closed dialog leaves the keyboard with what it covered, be that a
+    /// question asked meanwhile.
     #[test]
-    fn a_closed_device_image_gives_the_keyboard_back() {
+    fn a_closed_dialog_gives_the_keyboard_back() {
         for asked in [false, true] {
             let mut app = crate::app::tests::context_inspector_test_app(true);
             let pane = app.card_keyboard_focus(app.workspace.focused().unwrap());
@@ -1892,7 +1878,7 @@ mod tests {
             let expected = app
                 .nested_modal_focus_target()
                 .unwrap_or_else(|| pane.clone());
-            let task = app.close_device_image();
+            let task = app.focus_after_dialog();
             assert_eq!(
                 keyboard_after(task, &[pane, question, expected.clone()]),
                 Some(expected),
