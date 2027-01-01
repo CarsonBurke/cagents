@@ -466,13 +466,12 @@ fn with_bot_context_menu(
     crate::interaction::context_menu_lazy(content, move || items(&HashMap::new(), bot_menu(&bot)))
 }
 
-/// A bot's row, which is the same under its project and among the bots. It
-/// shows its pin on hover and focus where it `pins`.
+/// A bot's row, which is the same under its project and among the bots. Unless
+/// `compact`, it shows its pin on hover and focus where a bot can be pinned.
 pub(super) fn bot_row(
     bot: &SidebarBot,
     query: &str,
     compact: bool,
-    pins: bool,
     modal_open: bool,
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
@@ -538,13 +537,14 @@ pub(super) fn bot_row(
         bot_tooltip(bot, bot.end.and_then(End::off_label)),
         String::new(),
     ));
-    if pins {
+    // One with its row under a project is always listed there.
+    if bot.project.is_none() {
         // What the row says at its end is why a person looks at it, and turns
         // the bot on: the pin stands before that.
         let controls = vec![pin(bot, modal_open)];
         row = match bot_end_room(bot) {
             Some(room) => with_controls_before_end(row, controls, grid, bot.selected, room),
-            None => with_end_controls(row, controls, grid, bot.selected, 0.0),
+            None => with_end_controls(row, controls, grid, bot.selected, false, 0.0),
         };
     }
     with_bot_context_menu(row, bot, modal_open)
@@ -626,7 +626,7 @@ pub(super) fn section(
     if compact {
         let mut cells: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(listed.len() + 1);
         for bot in &listed {
-            cells.push(bot_row(bot, "", true, false, modal_open));
+            cells.push(bot_row(bot, "", true, modal_open));
         }
         if !attention_mode {
             // The cells above say what their own bots need.
@@ -730,12 +730,7 @@ pub(super) fn section(
         let scrolls = listed.len() > LISTED_AT_ONCE;
         let rows = listed
             .into_iter()
-            .map(|bot| {
-                (
-                    bot.id,
-                    bot_row(bot, highlight_query, false, false, modal_open),
-                )
-            })
+            .map(|bot| (bot.id, bot_row(bot, highlight_query, false, modal_open)))
             .collect::<Vec<_>>();
         let rows = crate::interaction::keyed_column(rows, 0.0, Length::Fill);
         if scrolls {
@@ -1226,7 +1221,7 @@ pub(super) fn bot_mode_list(
         cells.extend(
             matching
                 .iter()
-                .map(|bot| bot_row(bot, "", true, false, modal_open)),
+                .map(|bot| bot_row(bot, "", true, modal_open)),
         );
         if list.failure.is_some() {
             cells.push(icon_action(
@@ -1347,13 +1342,7 @@ pub(super) fn bot_mode_list(
         for bot in pinned {
             rows.push((
                 Row::Bot(bot.id),
-                bot_row(
-                    bot,
-                    &nav.bot_query,
-                    false,
-                    bot.project.is_none(),
-                    modal_open,
-                ),
+                bot_row(bot, &nav.bot_query, false, modal_open),
             ));
         }
     }
@@ -1365,13 +1354,7 @@ pub(super) fn bot_mode_list(
         for bot in more {
             rows.push((
                 Row::Bot(bot.id),
-                bot_row(
-                    bot,
-                    &nav.bot_query,
-                    false,
-                    bot.project.is_none(),
-                    modal_open,
-                ),
+                bot_row(bot, &nav.bot_query, false, modal_open),
             ));
         }
     }

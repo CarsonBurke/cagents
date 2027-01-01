@@ -63,8 +63,8 @@ use formatting::*;
 pub use formatting::{
     confirmation_cancel_id, confirmation_confirm_id, draft_dialog_discard_id,
     draft_dialog_focus_id, draft_dialog_keep_id, draft_editor_focus_id, enable_button_id,
-    open_run_agent_id, permission_allows, permission_label, remove_opener_id, run_button_id,
-    schedule_description, when_description,
+    open_run_agent_id, permission_allows, permission_label, remove_opener_id, retry_run_button_id,
+    run_button_id, schedule_description, when_description,
 };
 pub use request_review::{RequestReview, starts_by};
 use rows::{Derived, Tracked};
@@ -2456,6 +2456,9 @@ pub struct State {
     menu_open: Option<Uuid>,
     /// The control the keyboard goes to next; see [`State::take_focus`].
     focus: Option<widget::Id>,
+    /// The run in flight is read again after it couldn't be, by a button that
+    /// is gone meanwhile.
+    reads_again: bool,
     /// The titles of the sessions open in the window, which name the
     /// sessions decisions answered.
     session_titles: HashMap<crate::model::TerminalId, String>,
@@ -3286,6 +3289,18 @@ impl State {
             self.error = Some(error);
             self.error_is_command = command;
             self.unopened = None;
+        }
+    }
+
+    /// The run a notification named, while it is read or once it couldn't be.
+    pub fn unread_run(&self) -> Option<crate::model::RunId> {
+        let reading = match self.pending {
+            Some((_, Pending::ViewRun(run))) => Some(run),
+            _ => None,
+        };
+        match reading.or(self.unopened)? {
+            AskedRun::Noticed(run) => Some(run),
+            AskedRun::Listed(_) => None,
         }
     }
 
@@ -5123,6 +5138,9 @@ impl State {
                         && !gone
                     {
                         self.unopened = Some(run);
+                        if std::mem::take(&mut self.reads_again) {
+                            self.focus = Some(retry_run_button_id());
+                        }
                     }
                     // It may be refused because it changed since it was read
                     // here, which is read again before anything else is done.
@@ -5572,6 +5590,8 @@ impl State {
             if !self.can_open_run() {
                 return None;
             }
+            let asked = AskedRun::Noticed(run);
+            self.reads_again = self.unopened == Some(asked);
             self.clear_error();
             if self
                 .run
@@ -5591,10 +5611,7 @@ impl State {
             self.run = None;
             self.history.clear();
             self.history_next = None;
-            return self.request(
-                Pending::ViewRun(AskedRun::Noticed(run)),
-                Request::ShowRun { run },
-            );
+            return self.request(Pending::ViewRun(asked), Request::ShowRun { run });
         }
         // Hiding the receipts reads nothing, so it is never held up by a
         // request in flight; one still reading them is dropped.
@@ -5778,6 +5795,9 @@ impl State {
         }
         // Reading more context or moving an editor cursor is not an
         // acknowledgment. Navigation, a new command, or a form edit is.
+        if let Action::Run(id) = action {
+            self.reads_again = self.unopened == Some(AskedRun::Listed(id));
+        }
         if self.acknowledges_error(&action) {
             self.clear_error();
         }
@@ -6527,13 +6547,15 @@ impl State {
         };
         let said = [
             match (&self.error, self.unopened) {
-                // The history page says it in place, with the one retry.
-                (Some(_), Some(_)) if history_failure.is_some() && self.selected.is_none() => None,
                 (Some(error), Some(run)) => Some(
                     widget::column::with_capacity(2)
                         .spacing(space::S)
                         .push(crate::design::failure(error))
-                        .push(button("Try again", run.action(), !busy))
+                        .push(
+                            crate::ui_controls::button::secondary("Try again")
+                                .id(retry_run_button_id())
+                                .on_press_maybe((!busy).then_some(run.action())),
+                        )
                         .into(),
                 ),
                 (Some(error), None) if history_failure != Some(error) => {

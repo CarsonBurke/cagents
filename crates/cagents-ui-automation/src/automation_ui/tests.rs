@@ -558,6 +558,13 @@ fn a_run_that_could_not_be_read_is_tried_again_by_its_own_button() {
             }
             assert_eq!(state.error, None);
             assert!(names(&state).is_empty());
+
+            // The keyboard goes on from the button it pressed, which was
+            // gone while the run was read.
+            assert_eq!(state.take_focus(), None);
+            fail_read(&mut state, "offline");
+            assert_eq!(names(&state), once);
+            assert_eq!(state.take_focus(), Some(retry_run_button_id()));
         }
     }
 

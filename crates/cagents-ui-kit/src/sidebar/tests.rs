@@ -28012,7 +28012,7 @@ fn bot_row_layout(
         advanced::{Shell, clipboard},
         mouse,
     };
-    let mut element = bots::bot_row(bot, "", false, true, false);
+    let mut element = bots::bot_row(bot, "", false, false);
     let renderer = headless_renderer();
     let mut tree = Tree::new(&element);
     let size = Size::new(width, WORKTREE_ROW_HEIGHT);
@@ -28092,10 +28092,22 @@ fn a_bots_pin_stands_before_what_its_row_says() {
     }
 }
 
-/// The keyboard brings the pin up on a row that isn't highlighted, where its
-/// ground must not show as a block in the middle of the row.
-#[test]
-fn what_a_bots_pin_stands_on_can_not_be_told_from_its_row() {
+/// Where the pointer and the keyboard are on a row drawn by [`row_and_ground`].
+#[derive(Clone, Debug, Default)]
+struct OnRow {
+    pointed: bool,
+    /// The pointer was on the row and went, which a drag kept from the row.
+    dragged_off: bool,
+    focused: Option<Id>,
+}
+
+/// The colors of a row under its `control` and beside it, clear of the name.
+fn row_and_ground(
+    mut element: Element<'_, SidebarAction>,
+    control: &Id,
+    on: &OnRow,
+    theme: &cosmic::Theme,
+) -> ([u8; 3], [u8; 3]) {
     use cosmic::iced::{
         Color, Event, Point,
         advanced::{
@@ -28105,73 +28117,210 @@ fn what_a_bots_pin_stands_on_can_not_be_told_from_its_row() {
         },
         mouse,
     };
-    let bot = SidebarBot {
-        name: "Bot".into(),
-        ..paused_bot()
-    };
     let size = Size::new(260.0, WORKTREE_ROW_HEIGHT);
     let viewport = Rectangle::with_size(size);
-    for theme in [cosmic::Theme::dark(), cosmic::Theme::light()] {
+    let mut renderer = headless_renderer();
+    let mut tree = Tree::new(&element);
+    let row = element.as_widget_mut();
+    let node = row.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
+    let over = mouse::Cursor::Available(Point::new(8.0, size.height / 2.0));
+    let mut hear = |tree: &mut Tree, event: Event, cursor| {
+        row.update(
+            tree,
+            &event,
+            Layout::new(&node),
+            cursor,
+            &renderer,
+            &mut clipboard::Null,
+            &mut Shell::new(&mut Vec::new()),
+            &viewport,
+        );
+    };
+    if let Some(position) = over.position().filter(|_| on.pointed || on.dragged_off) {
+        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+        hear(&mut tree, moved, over);
+    }
+    if let Some(id) = &on.focused {
+        let mut focus = operation::focusable::focus::<()>(id.clone());
+        row.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
+    }
+    let mut found = TextsAndControls::default();
+    row.operate(&mut tree, Layout::new(&node), &renderer, &mut found);
+    let at = found.controls.iter().find(|(id, _)| id == control);
+    let at = at.expect("the control shows").1;
+    row.draw(
+        &tree,
+        &mut renderer,
+        theme,
+        &Style::default(),
+        Layout::new(&node),
+        if on.pointed {
+            over
+        } else {
+            mouse::Cursor::Unavailable
+        },
+        &viewport,
+    );
+    let ground: Color = theme.cosmic().primary(false).base.into();
+    let image = renderer.screenshot(
+        Size::new(size.width as u32, size.height as u32),
+        1.0,
+        ground,
+    );
+    let pixel = |x: f32| {
+        let at = (size.height as usize / 2 * size.width as usize + x as usize) * 4;
+        [image[at], image[at + 1], image[at + 2]]
+    };
+    // Clear of the ring around the control, and of the ground.
+    (pixel(at.x - 4.0), pixel(at.x - 40.0))
+}
+
+/// A row's commands show for the pointer and for the keyboard, on a row that
+/// each fills in its own way. What they stand on must not show as a block in
+/// the row.
+#[test]
+fn what_a_rows_commands_stand_on_can_not_be_told_from_the_row() {
+    let states = |row: &Id, control: &Id| {
+        let on = OnRow::default();
+        [
+            OnRow {
+                pointed: true,
+                ..on.clone()
+            },
+            OnRow {
+                focused: Some(control.clone()),
+                ..on.clone()
+            },
+            OnRow {
+                focused: Some(row.clone()),
+                ..on.clone()
+            },
+            OnRow {
+                pointed: true,
+                focused: Some(row.clone()),
+                ..on.clone()
+            },
+            OnRow {
+                dragged_off: true,
+                ..on
+            },
+        ]
+    };
+    let same = |(under, beside): ([u8; 3], [u8; 3]), case: &str| {
+        let close = under.iter().zip(beside).all(|(a, b)| a.abs_diff(b) <= 2);
+        assert!(close, "{case}: {under:?} {beside:?}");
+    };
+    let mut channel = SidebarChannel::new(
+        ChannelId::new(),
+        "Fix".into(),
+        false,
+        None,
+        false,
+        0,
+        true,
+        1,
+    );
+    let picked_channel = SelectionRow::Channel(channel.id);
+    // A merged one, whose row offers to delete it.
+    let project = project();
+    let mut merged = worktree(3, "fix", false);
+    let mut pr = project.pull_requests[0].clone();
+    pr.state = Some(WorktreePullRequestState::Merged);
+    merged.set_pull_request(pr);
+    let picked_worktree = SelectionRow::Worktree(project.id, merged.id);
+    let delete_worktree = worktree_row_id("worktree.delete", project.id, merged.id);
+    for (look, theme) in [
+        ("dark", cosmic::Theme::dark()),
+        ("light", cosmic::Theme::light()),
+    ] {
         for selected in [false, true] {
-            for by_pointer in [false, true] {
-                let bot = SidebarBot {
-                    selected,
-                    ..bot.clone()
-                };
-                let mut element = bots::bot_row(&bot, "", false, true, false);
-                let mut renderer = headless_renderer();
-                let mut tree = Tree::new(&element);
-                let row = element.as_widget_mut();
-                let node = row.layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, size));
-                let at = Point::new(8.0, size.height / 2.0);
-                let cursor = if by_pointer {
-                    row.update(
-                        &mut tree,
-                        &Event::Mouse(mouse::Event::CursorMoved { position: at }),
-                        Layout::new(&node),
-                        mouse::Cursor::Available(at),
-                        &renderer,
-                        &mut clipboard::Null,
-                        &mut Shell::new(&mut Vec::new()),
-                        &viewport,
+            let bot = SidebarBot {
+                name: "Bot".into(),
+                selected,
+                ..paused_bot()
+            };
+            let pin = bots::pin_focus_id(bot.id);
+            for on in states(&bots::bot_row_focus_id(bot.id), &pin) {
+                let row = bots::bot_row(&bot, "", false, false);
+                same(
+                    row_and_ground(row, &pin, &on, &theme),
+                    &format!("bot, {look}, selected {selected}, {on:?}"),
+                );
+            }
+
+            channel.selected = selected;
+            for picked in [false, true] {
+                let mut state = SidebarState::default();
+                let visible = [picked_channel, picked_worktree];
+                if picked {
+                    for row in visible {
+                        state.select_rows(row, SelectionIntent::Toggle, &visible);
+                    }
+                }
+                assert_eq!(state.nav.channel_offers(channel.id).picked, picked);
+                for on in states(&channel.open_id, &channel.delete_id) {
+                    let row = channel_view(
+                        &project,
+                        &channel,
+                        Listing::Live,
+                        channel.attention,
+                        false,
+                        false,
+                        Some(1),
+                        "",
+                        state.nav.channel_offers(channel.id),
                     );
-                    mouse::Cursor::Available(at)
-                } else {
-                    let mut focus = operation::focusable::focus::<()>(bots::pin_focus_id(bot.id));
-                    row.operate(&mut tree, Layout::new(&node), &renderer, &mut focus);
-                    mouse::Cursor::Unavailable
-                };
-                let mut found = TextsAndControls::default();
-                row.operate(&mut tree, Layout::new(&node), &renderer, &mut found);
-                let pin = bots::pin_focus_id(bot.id);
-                let pin = found.controls.iter().find(|(id, _)| *id == pin).unwrap().1;
-                row.draw(
-                    &tree,
-                    &mut renderer,
-                    &theme,
-                    &Style::default(),
-                    Layout::new(&node),
-                    cursor,
-                    &viewport,
-                );
-                let ground: Color = theme.cosmic().primary(false).base.into();
-                let image = renderer.screenshot(
-                    Size::new(size.width as u32, size.height as u32),
-                    1.0,
-                    ground,
-                );
-                let pixel = |x: f32| {
-                    let at = (size.height as usize / 2 * size.width as usize + x as usize) * 4;
-                    [image[at], image[at + 1], image[at + 2]]
-                };
-                // Clear of the ring around the pin, and of the ground.
-                let (under, beside) = (pixel(pin.x - 4.0), pixel(pin.x - 40.0));
-                let case = format!("selected {selected}, by pointer {by_pointer}");
-                for (under, beside) in under.into_iter().zip(beside) {
-                    assert!(under.abs_diff(beside) <= 1, "{case}: {under} {beside}");
+                    let row = RowInteraction::selectable(row, picked_channel, &state.nav, true);
+                    same(
+                        row_and_ground(row, &channel.delete_id, &on, &theme),
+                        &format!("channel, {look}, selected {selected}, picked {picked}, {on:?}"),
+                    );
+                }
+
+                let row_state = state.nav.worktree_row_state(project.id, merged.id);
+                assert_eq!(row_state.picked, picked);
+                let open = selection_row_focus_id(picked_worktree);
+                for on in states(&open, &delete_worktree) {
+                    let row = worktree_view(
+                        &project,
+                        &merged,
+                        false,
+                        selected.then_some(SidebarSelection::Worktree {
+                            project_id: project.id,
+                            worktree_id: merged.id,
+                        }),
+                        false,
+                        GitHubOffer::Ready,
+                        ProjectMenus::default(),
+                        row_state.clone(),
+                        false,
+                        Some(1),
+                        "",
+                        true,
+                    );
+                    let row = RowInteraction::selectable(row, picked_worktree, &state.nav, true);
+                    same(
+                        row_and_ground(row, &delete_worktree, &on, &theme),
+                        &format!("worktree, {look}, selected {selected}, picked {picked}, {on:?}"),
+                    );
                 }
             }
         }
+    }
+}
+
+/// A project's bots are always listed there, so their rows don't offer to pin
+/// them.
+#[test]
+fn a_projects_bot_has_no_pin() {
+    for (project, pins) in [(None, true), (Some(project().id), false)] {
+        let bot = SidebarBot {
+            project,
+            ..paused_bot()
+        };
+        let (_, controls) = bot_row_layout(&bot, 260.0, true);
+        let pin = bots::pin_focus_id(bot.id);
+        assert_eq!(controls.iter().any(|(id, _)| *id == pin), pins);
     }
 }
 
@@ -28185,16 +28334,20 @@ fn a_bots_pin_pins_it_and_a_pinned_one_is_unpinned() {
             loaded: true,
             ..BotList::default()
         };
-        let (model, state) = bot_mode(vec![bot], list);
-        crate::interaction::outwait_double_click();
-        let sent = bot_mode_presses([(&model, name), (&model, name)], &state);
-        assert_eq!(
-            sent,
-            [SidebarAction::TogglePinBot {
-                id,
-                pinned: !pinned
-            }]
-        );
+        let (model, bot_mode) = bot_mode(vec![bot], list);
+        // A pinned bot has a row over the projects too.
+        let over_projects = pinned.then(SidebarState::default);
+        for state in std::iter::once(bot_mode).chain(over_projects) {
+            crate::interaction::outwait_double_click();
+            let sent = bot_mode_presses([(&model, name), (&model, name)], &state);
+            assert_eq!(
+                sent,
+                [SidebarAction::TogglePinBot {
+                    id,
+                    pinned: !pinned
+                }]
+            );
+        }
     }
 }
 

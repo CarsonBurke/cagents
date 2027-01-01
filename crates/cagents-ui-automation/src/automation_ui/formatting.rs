@@ -332,6 +332,10 @@ pub fn draft_dialog_focus_id() -> widget::Id {
     crate::question::Question::DiscardAutomationDraft
         .initial_focus(draft_dialog_keep_id(), draft_dialog_discard_id())
 }
+/// What reads a run again that couldn't be read.
+pub fn retry_run_button_id() -> widget::Id {
+    widget::Id::new("automation.retry-run")
+}
 /// The control that asks whether to remove an automation, where the keyboard
 /// returns when that is dismissed.
 pub fn remove_opener_id() -> widget::Id {
