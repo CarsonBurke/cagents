@@ -19,6 +19,7 @@ use crate::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Report {
     pub sampled_at: u64,
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub providers: Vec<ProviderModels>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub diagnostics: Vec<String>,

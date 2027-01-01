@@ -307,6 +307,7 @@ pub struct DiffStat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthorIdentity {
     pub title: Option<String>,
+    #[serde(serialize_with = "crate::agent::absent_where_unknown")]
     pub provider: Option<Provider>,
 }
 
@@ -326,6 +327,7 @@ pub struct Revision {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimelinePage {
     /// Oldest first within the page. Fetch the previous page using `earlier`.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub events: Vec<Event>,
     pub earlier: Option<i64>,
     /// The latest-page snapshot covered by this read. Use with MarkViewed.

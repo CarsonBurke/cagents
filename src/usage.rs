@@ -87,11 +87,14 @@ pub struct Report {
     /// Largest share first.
     pub groups: Vec<Group>,
     /// The conversations that used the most, largest share first.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub conversations: Vec<Conversation>,
     /// The accounts used, largest share first. Only [`Query::outside`]
     /// narrows them, so that one can be chosen while another is.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub accounts: Vec<Account>,
     /// The conversations no figures are known for.
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub missing: Vec<Missing>,
     /// The models used that have no known price, which have no share either.
     pub unpriced: Vec<String>,
@@ -162,7 +165,7 @@ pub struct Group {
     #[serde(default)]
     pub directory: Option<PathBuf>,
     /// The model's provider.
-    #[serde(default)]
+    #[serde(default, serialize_with = "crate::agent::absent_where_unknown")]
     pub provider: Option<Provider>,
     pub figures: Figures,
     /// Its share of everything used, for each day asked about.

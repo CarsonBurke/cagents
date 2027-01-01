@@ -7586,7 +7586,12 @@ fn history_failure_can_retry_at_the_same_edge() {
         } else {
             settle(&mut app, card, Err("temporary history failure".into()));
         }
-        scrolled(&mut app, target, scroll, Some(view::Page::Earlier));
+        // Its row says so and asks again.
+        assert!(
+            chat_runtime(&app, card).earlier_failed(),
+            "provider failure: {provider_failure}"
+        );
+        drop(app.handle_chat_ui(Action::RetryHistory(target)));
         assert_eq!(
             chat_runtime(&app, card).commands.in_flight().unwrap().page,
             Some(view::Page::Earlier),
@@ -53072,7 +53077,8 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
         assert!(!runtime.snapshot.has_earlier);
     }
 
-    // Genuine pagination errors (e.g. provider failure) still surface normally.
+    // Genuine pagination errors (e.g. provider failure) are said where the
+    // page would have come.
     let mut app = crate::app::tests::context_inspector_test_app(false);
     let card = live_chat_for_provider(&mut app, Provider::Claude, None);
     let target = chat_runtime(&app, card).target;
@@ -53089,10 +53095,8 @@ fn stale_pagination_edge_error_from_older_daemon_clears_state_without_showing_an
         Err("Provider history request failed".into()),
     ))));
     let runtime = chat_runtime(&app, card);
-    assert_eq!(
-        runtime.error.as_deref(),
-        Some("Provider history request failed")
-    );
+    assert_eq!(runtime.error, None);
+    assert!(runtime.earlier_failed());
     assert_eq!(runtime.page_request, None);
 }
 

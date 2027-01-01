@@ -420,7 +420,7 @@ impl Runtime {
         };
         let text = Text {
             error: diagnostic_key(self.own_error()),
-            provider_error: diagnostic_key(snapshot.error.as_deref()),
+            provider_error: diagnostic_key(self.provider_error()),
             detail: snapshot.detail.as_str(),
             failed_task: first_failed
                 .filter(|_| children.failed == 1)

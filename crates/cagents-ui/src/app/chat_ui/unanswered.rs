@@ -35,7 +35,7 @@ impl Runtime {
             || self.selected_subagent.is_some()
             || !self.rested()
             || self.auth_error().is_some()
-            || self.snapshot.error.is_some()
+            || self.provider_error().is_some()
         {
             return None;
         }

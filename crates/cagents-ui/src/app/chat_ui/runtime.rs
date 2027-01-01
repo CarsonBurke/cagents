@@ -2506,6 +2506,8 @@ impl Runtime {
             ending: Default::default(),
             unalerted: Default::default(),
             called: Default::default(),
+            starter: Default::default(),
+            start_passed: Default::default(),
             limit_refresh_pending: false,
             visible_limit_episode: None,
             sign_in_check: None,
@@ -2725,6 +2727,8 @@ impl Runtime {
             followed: ActivityState::Unknown,
             subagent_scroll: HashMap::new(),
             page_request: None,
+            page_asked_over: Default::default(),
+            page_refusal: None,
             deferred_page: None,
             history_space: Default::default(),
             unseen_activity: false,
@@ -2766,6 +2770,8 @@ impl Runtime {
         self.dismiss_image_viewer();
         self.subagent_scroll.clear();
         self.page_request = None;
+        self.page_asked_over = Default::default();
+        self.page_refusal = None;
         self.deferred_page = None;
         self.history_space = Default::default();
         self.scroll = view::Scroll::default();
@@ -4268,6 +4274,8 @@ impl Runtime {
     /// reached the daemon, so the same one is sent again rather than awaited.
     pub(super) fn forget_history_requests(&mut self) {
         self.page_request = None;
+        self.page_asked_over = Default::default();
+        self.page_refusal = None;
         self.history_space.connection_ended();
         self.earlier_asked = None;
         self.later_asked = None;

@@ -675,11 +675,12 @@ const RESTATED_VARIANTS: &[(&str, &str, u16)] = &[
 
 /// Variants a later protocol appended that a client from before it is never
 /// sent: the enum's type name, the variant, and the protocol that added it.
-/// An optional value naming one reaches the client as absent (see
-/// `crate::agent::absent_where_unknown`), such as a terminal's agent activity;
-/// a reply naming one anywhere else is refused and a notification withheld,
-/// since nothing the client knows could stand for it. The wire format proof
-/// accepts exactly these.
+/// An optional value naming one reaches the client as absent and a list or
+/// map without the entry (see `crate::agent::for_older`), such as a terminal's
+/// agent activity or one of the chats in a listing; a reply naming one
+/// anywhere else is refused and a notification withheld, since nothing the
+/// client knows could stand for it. The wire format proof accepts exactly
+/// these.
 ///
 /// An update source is never sent one either: the update sends a source back
 /// only the conversations and terminals that source listed, which name

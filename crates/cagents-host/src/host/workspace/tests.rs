@@ -22,6 +22,7 @@ use std::{
 
 mod delta_delivery_tests;
 mod dormant_title_tests;
+mod older_client_tests;
 mod pane_move_tests;
 mod removal_tests;
 
