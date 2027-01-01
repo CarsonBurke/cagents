@@ -2280,7 +2280,10 @@ offers no way to allow it just once, such as a file change that also asks for a 
 
 Its agent runs in the permission mode you choose, as any automation's does. In a mode
 that asks, a request of its own waits for you, and the ones after it wait too; it is
-never given its own requests, or those of agents it started. A linked computer's
+never given its own requests, or those of agents it started. In Claude Code's **Allowed
+actions only** it can't read files outside its own folder, such as a script it is asked
+about, and may decide from the command's text alone. Its page says so, and **Change
+permissions** there opens the form to choose another mode. A linked computer's
 automation isn't given the requests of agents that a chat on that computer started
 here either; they are left for you. These automations have no shell precheck. When more
 than one is on, a chat's prompts go to one for its own project before one for every

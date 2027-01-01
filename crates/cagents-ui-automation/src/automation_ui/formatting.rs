@@ -121,6 +121,16 @@ pub(super) fn permission_effect(provider: Provider, mode: Option<&str>, meanwhil
     }
 }
 
+/// What an agent of `provider` with permission `mode` can't look at when it
+/// decides what other chats may do, if its mode keeps anything from it.
+pub(super) fn judges_unread(provider: Provider, mode: Option<&str>) -> Option<String> {
+    mode.filter(|mode| permission_mode::reads_only_its_folder(provider, mode))?;
+    Some(format!(
+        "With “{}” it can't read files outside its own folder, such as a script it is asked about.",
+        permission_label(provider, mode)
+    ))
+}
+
 /// The name of the folder at `path`.
 pub(super) fn folder_name(path: &std::path::Path) -> String {
     path.file_name()

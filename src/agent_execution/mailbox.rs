@@ -632,6 +632,15 @@ pub fn permission_frame(from: &Party, asked: &str, body: &str) -> String {
     )
 }
 
+/// What a chat that `prompt` opens was first asked to allow, if that is a
+/// [`permission_frame`], which may be cut short after its second line. Only for
+/// a name: whoever wrote the prompt, it is their own words that name its chat.
+pub fn opens_with_permission(prompt: &str) -> Option<&str> {
+    let (heading, rest) = prompt.strip_prefix(OPENING)?.split_once("]\n")?;
+    heading.strip_prefix(PERMISSION)?.strip_prefix(" from ")?;
+    rest.lines().next()?.strip_prefix(ASKS_PERMISSION)
+}
+
 /// `frame`, a [`permission_frame`], with the automation's `instructions` below
 /// the request, for a provider that takes none for a whole chat. `None` for
 /// any other text.
@@ -2270,6 +2279,12 @@ mod tests {
                 seal.recognizer().open(&text).is_none(),
                 "only cagents' own words are a request"
             );
+            // Its chat is named by what is asked.
+            assert_eq!(opens_with_permission(&text), Some("cargo test"));
+            assert_eq!(
+                crate::agent_execution::agent_label("", Some(&text)),
+                "Permission request: cargo test"
+            );
 
             // A provider without instructions of its own for a chat is given
             // them with each request, which still reads first.
@@ -2287,6 +2302,7 @@ mod tests {
         }
         for other in ["", "Look at the tests", &frame(&message(), 0)] {
             assert_eq!(permission_frame_with(other, "Allow the tests."), None);
+            assert_eq!(opens_with_permission(other), None);
             assert_eq!(seal.seal_permission_run(other), None);
         }
     }

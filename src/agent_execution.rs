@@ -27,7 +27,7 @@ use crate::{
     agent::Provider,
     chat,
     model::{AgentId, ChannelId, RunId, TerminalId, TerminalSession},
-    workspace_model::request_title,
+    workspace_model::{channel_title, request_title},
 };
 
 pub const MAX_PROMPT_BYTES: usize = 256 * 1024;
@@ -58,7 +58,8 @@ pub fn agent_label(name: &str, task: Option<&str>) -> String {
 /// The name and task line shared by pane titles and coordination rows.
 /// An agent without a name is named by its task's short form
 /// ([`request_title`]), as its conversation is, with no task after it; "an
-/// agent" names only an agent with neither.
+/// agent" names only an agent with neither. The task of one that decides on
+/// permissions is what it was first asked to allow.
 pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<String>) {
     /// At most `limit` characters of `text`; where it shows, a name too long
     /// for its room fades rather than ending in an ellipsis.
@@ -68,7 +69,11 @@ pub fn agent_label_parts(name: &str, task: Option<&str>) -> (String, Option<Stri
     }
 
     // Already normalized and bounded.
-    let task = task.and_then(request_title);
+    let task = task.and_then(|task| match mailbox::opens_with_permission(task) {
+        // A command, whose words are not to be shortened as a sentence's are.
+        Some(asked) => channel_title(&format!("Permission request: {asked}")),
+        None => request_title(task),
+    });
     match (preview(name, 60), task) {
         (Some(name), task) => (name, task),
         (None, Some(task)) => (task, None),

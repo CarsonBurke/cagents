@@ -787,13 +787,17 @@ impl Draft {
             rows.push(field("Reasoning effort", "", select.into()));
         }
         let choices = self.permission_choices();
+        let mode = optional(&self.permission);
+        let mut effect = permission_effect(provider, mode.as_deref(), self.while_asking());
+        if self.answers_any_prompts()
+            && let Some(unread) = judges_unread(provider, mode.as_deref())
+        {
+            effect.push(' ');
+            effect.push_str(&unread);
+        }
         rows.push(select_row(
             "Permissions",
-            permission_effect(
-                provider,
-                optional(&self.permission).as_deref(),
-                self.while_asking(),
-            ),
+            effect,
             choices
                 .iter()
                 .map(|mode| permission_label(provider, optional(mode).as_deref()).to_owned())
