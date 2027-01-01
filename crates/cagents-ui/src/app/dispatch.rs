@@ -652,8 +652,9 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 match result {
-                    // The page opened, as from any other link. What is wrong
-                    // with the integrated browser has a notice of its own.
+                    // The page opened, as from any other link. A browser that
+                    // fails its check is reported when it does, and not again
+                    // with each page.
                     Ok(opened) => {
                         tracing::info!(%reason, "a page for a browser pane went to the system browser");
                         self.note_system_open(opened);

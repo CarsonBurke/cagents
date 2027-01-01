@@ -2752,8 +2752,8 @@ impl Cagents {
         width > 0.0 && strip < crate::tab_strip::narrowest_strip(READABLE_TABS)
     }
 
-    /// Single `···` button that holds the folded title-bar tools, preserving mouse, keyboard, and screen-reader access to every
-    /// action.
+    /// Single `···` button that holds the folded title-bar tools, preserving
+    /// mouse, keyboard, and screen-reader access to every action.
     fn titlebar_overflow_control(&self) -> Element<'_, Message> {
         let reviews = self.review_requests_waiting();
         let name: Cow<'static, str> = match reviews {
@@ -2939,8 +2939,8 @@ impl Cagents {
     /// The header's controls beside the window controls: the workspace
     /// controls (separated from global tools by a crisp hairline), the pane
     /// tools and notices, then the update control right of them. Where
-    /// they would leave the tabs too little room, the workflow tools fold into a single `···` button
-    /// (see [`Self::titlebar_overflow_folded`]).
+    /// they would leave the tabs too little room, the workflow tools fold into
+    /// a single `···` button (see [`Self::titlebar_overflow_folded`]).
     pub(super) fn workflow_header(&self) -> Vec<Element<'_, Message>> {
         let mut items: Vec<Element<'_, Message>> = Vec::new();
         if self.titlebar_overflow_folded() {
