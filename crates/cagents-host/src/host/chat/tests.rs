@@ -3037,6 +3037,21 @@ fn open_long_saved(host: &SharedHost, session: Session) -> (Handle, chat::Snapsh
     (handle, opened)
 }
 
+/// Reading it again would not bring it back, which the window goes by.
+#[test]
+fn a_saved_conversation_that_is_gone_says_so() {
+    let (root, host, mut session) = long_saved_claude(None);
+    std::fs::remove_dir_all(root.path().join("claude-config")).unwrap();
+    for provider in [Provider::Claude, Provider::Antigravity] {
+        session.launch.provider = provider;
+        let home = root.path().to_str().unwrap().to_owned();
+        let environment = &mut session.launch.recipe.environment;
+        environment.insert("HOME".into(), home);
+        let refused = super::capacity::open_saved_history(&host, 1, session.clone()).unwrap_err();
+        assert_eq!(refused.message, chat::failure::HISTORY_NOT_SAVED);
+    }
+}
+
 /// A saved Claude conversation too long to read at once opens on its newest
 /// messages, and paging back reads all of it.
 #[test]

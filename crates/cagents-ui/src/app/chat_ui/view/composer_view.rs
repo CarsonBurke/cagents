@@ -1604,7 +1604,6 @@ impl Runtime {
                 .enumerate()
                 .map(|(rank, (index, choice))| {
                     let mut row: Vec<Element<'a, Message>> = Vec::new();
-                    let outlook = choice.outlook();
                     let ring = match choice.usage_fraction {
                         Some(fraction) => crate::ui_controls::budget_radial_toned(
                             fraction,
@@ -1615,7 +1614,7 @@ impl Runtime {
                     let about = choice
                         .unread
                         .map(str::to_owned)
-                        .or_else(|| Some(outlook.as_ref()?.detail.clone()));
+                        .or_else(|| choice.outlook());
                     row.push(match about {
                         Some(about) => crate::interaction::tooltip_above(ring, about),
                         None => ring,
@@ -1630,39 +1629,14 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    // One that won't last says when it runs out in place of
-                    // when it resets, which its tip says too.
-                    let mut shorter = choice.shorter;
-                    if let Some(outlook) = outlook
-                        && let Some(runs_out) = outlook.runs_out
-                    {
-                        let time = design::caption(runs_out)
-                            .class(cosmic::theme::Text::Custom(design::muted_text));
-                        let caption: Element<'a, Message> =
-                            match shorter.take_if(|_| outlook.shorter) {
-                                Some(limit) => widget::row::with_children(vec![
-                                    design::caption(limit.figure())
-                                        .class(limit.tone.text_class())
-                                        .into(),
-                                    time.into(),
-                                ])
-                                .spacing(space::S)
-                                .wrap()
-                                .vertical_spacing(1)
-                                .into(),
-                                None => time.into(),
-                            };
-                        captions.push(crate::interaction::tooltip_above(caption, outlook.detail));
-                    } else if let Some(resets_in) = choice.resets_in {
-                        // Whichever limit leads, the week or not, the tip
-                        // names it.
+                    if let Some(resets_in) = choice.resets_in {
                         captions.push(crate::interaction::tooltip_above(
                             design::caption(resets_in.text.as_str())
                                 .class(cosmic::theme::Text::Custom(design::muted_text)),
                             resets_in.tip.as_str(),
                         ));
                     }
-                    if let Some(shorter) = shorter {
+                    if let Some(shorter) = choice.shorter {
                         captions.push(
                             design::caption(shorter.text.as_str())
                                 .class(shorter.tone.text_class())

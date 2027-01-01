@@ -12,6 +12,7 @@ fn provider_marker(provider: Provider) -> (&'static str, &'static str) {
         Provider::Omp => ("provider-error:omp", "Oh My Pi"),
         Provider::Antigravity => ("provider-error:antigravity", "Antigravity"),
         Provider::Muse => ("provider-error:muse", "Muse"),
+        Provider::OpenCode => ("provider-error:opencode", "OpenCode"),
     }
 }
 
@@ -399,6 +400,9 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
 /// The daemon's answer about a chat that it no longer holds, as once a bot's
 /// run ended. A connection attached to that chat gets nothing else.
 pub const NOT_HOSTED: &str = "Exact native chat is not hosted; explicit recovery is required";
+
+/// The daemon still has this chat ID, but this connection has no subscription.
+pub const NOT_ATTACHED: &str = "Client is not attached to this chat";
 
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
@@ -1046,6 +1050,7 @@ impl<'a> Failure<'a> {
             Provider::Omp => "Oh My Pi",
             Provider::Antigravity => "Antigravity",
             Provider::Muse => "Muse",
+            Provider::OpenCode => "OpenCode",
         };
         // What stopped is the provider's program, named as the stopped
         // chat's controls name it, rather than its service.

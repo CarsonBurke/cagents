@@ -34,6 +34,7 @@ use cagents::{
         turn_outcome::{self, TurnOutcome},
     },
     notifications,
+    terminal::ipc::named::{LimitWaitState, LimitWaitView},
     workspace_model::{self, WorkspaceModel},
 };
 
@@ -99,10 +100,12 @@ pub fn projects(model: &WorkspaceModel, name: &mut NameWorktree<'_>) -> Vec<api:
 }
 
 /// `asks` is what the daemon says it asked to save or schedule that waits for
-/// the person.
+/// the person, and `limit_wait` says whether a usage-limited chat goes on by
+/// itself once there is usage again.
 pub fn session(
     member: &directory::Member,
     asks: Option<&str>,
+    limit_wait: Option<&LimitWaitView>,
     name: &mut NameWorktree<'_>,
 ) -> api::Session {
     let entry = &member.session;
@@ -110,6 +113,25 @@ pub fn session(
         .filter(|_| waits_for_saved_request(member))
         .map(decided_on_the_computer);
     let asks_to_save = saved_request.is_some();
+    let standing = standing(member);
+    let goes_on = limit_wait.is_some_and(|wait| wait.state == LimitWaitState::Waiting);
+    let limit = match (&member.limit, limit_wait.filter(|_| goes_on)) {
+        (Some(limit), wait) => Some(api::SessionLimit {
+            resets_at: limit
+                .resets_at
+                .and_then(|seconds| u64::try_from(seconds).ok())
+                .map(|seconds| seconds.saturating_mul(1_000))
+                .or_else(|| wait.and_then(|wait| wait.until_ms)),
+            reset: limit.reset.clone(),
+            goes_on,
+        }),
+        (None, Some(wait)) if standing == Some(api::Standing::Limited) => Some(api::SessionLimit {
+            resets_at: wait.until_ms,
+            reset: None,
+            goes_on: true,
+        }),
+        (None, _) => None,
+    };
     api::Session {
         id: entry.id.to_string(),
         lineage: entry.lineage.to_string(),
@@ -140,7 +162,7 @@ pub fn session(
             waiting_for(entry.state)
         },
         background: background(entry.state, member.background.as_ref()),
-        standing: standing(member),
+        standing,
         request: member
             .request
             .as_ref()
@@ -149,13 +171,7 @@ pub fn session(
         saved_request,
         exited: member.exited,
         failure: member.failure.clone().filter(|_| !failure_over(member)),
-        limit: member.limit.as_ref().map(|limit| api::SessionLimit {
-            resets_at: limit
-                .resets_at
-                .and_then(|seconds| u64::try_from(seconds).ok())
-                .map(|seconds| seconds.saturating_mul(1_000)),
-            reset: limit.reset.clone(),
-        }),
+        limit,
         active_at: member.active_at,
         agent: entry.delegation.as_ref().map(|delegation| api::Agent {
             id: delegation.agent.to_string(),
@@ -223,6 +239,7 @@ pub(super) fn provider_id(provider: Provider) -> &'static str {
         Provider::Codex => "codex",
         Provider::Antigravity => "antigravity",
         Provider::Muse => "muse",
+        Provider::OpenCode => "opencode",
     }
 }
 
@@ -459,24 +476,96 @@ fn plan(snapshot: &chat::Snapshot) -> Vec<api::PlanStep> {
 /// A conversation's failure as the phone says it. A phone can't sign in to an
 /// account, so a rejected Claude or Codex login names where to, in place of
 /// the provider's own instructions.
-fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
+fn failure_text<'a>(
+    provider: Provider,
+    message: &'a str,
+    restart: Option<&chat::Command>,
+) -> Cow<'a, str> {
     if provider == Provider::Codex && chat::requires_sign_in(provider, message) {
         return Cow::Borrowed(
             "Codex sign-in is no longer valid. Sign in to the account on your computer to continue.",
         );
     }
+    if provider == Provider::Claude
+        && let Some(login) = ClaudeLogin::parse(message)
+    {
+        return Cow::Owned(claude_login_text(login));
+    }
     if let Some(blocked) = blocked_text(provider, message) {
         return Cow::Owned(blocked);
+    }
+    let structured = restart.is_some()
+        || message.starts_with(chat::failure::PROVIDER_EXITED)
+        || message.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY);
+    if structured && let Some(failure) = chat::failure::Failure::parse(provider, message) {
+        if failure.kind == chat::failure::FailureKind::Authentication {
+            return Cow::Owned(join_sentence(
+                &failure.summary,
+                "Sign in to the account on your computer to continue.",
+            ));
+        }
+        // A bare exit without a stated stderr reason gets a short restart
+        // explanation with the next action; exits that carry a specific cause
+        // or stderr reason keep that reason so actionable detail is not lost.
+        if failure.kind == chat::failure::FailureKind::Exited
+            && failure.action.is_empty()
+            && !failure.summary.contains(": ")
+            && let Some(command) = restart
+        {
+            return Cow::Borrowed(bare_restart_failure(command));
+        }
+        return Cow::Owned(join_sentence(&failure.summary, failure.action));
+    }
+    if let Some(command) = restart
+        && is_bare_exit_summary(provider, message)
+    {
+        return Cow::Borrowed(bare_restart_failure(command));
     }
     if provider == Provider::Codex {
         return Cow::Borrowed(codex_words(message));
     }
-    let login = (provider == Provider::Claude)
-        .then(|| ClaudeLogin::parse(message))
-        .flatten();
-    let Some(login) = login else {
-        return Cow::Borrowed(chat::failure::reported_text(message));
+    Cow::Borrowed(chat::failure::reported_text(message))
+}
+
+fn bare_restart_failure(command: &chat::Command) -> &'static str {
+    match command {
+        chat::Command::Prompt { .. } | chat::Command::Slash { .. } => {
+            "The agent couldn't start. Your message wasn't sent. Send it again to retry."
+        }
+        _ => "The agent couldn't start. Try again or open this chat on your computer.",
+    }
+}
+
+fn is_bare_exit_summary(provider: Provider, message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed == "The reopened conversation stopped as soon as it started" {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix(provider.label()) else {
+        return false;
     };
+    !rest.contains(": ")
+        && (rest.starts_with(" quit unexpectedly with code ")
+            || matches!(
+                rest,
+                " was force-stopped" | " was stopped" | " crashed" | " stopped unexpectedly"
+            ))
+}
+
+fn join_sentence(summary: &str, action: &str) -> String {
+    let summary = summary.trim();
+    let action = action.trim();
+    if action.is_empty() {
+        return summary.to_owned();
+    }
+    if summary.ends_with(['.', '!', '?', '\u{2026}']) {
+        format!("{summary} {action}")
+    } else {
+        format!("{summary}. {action}")
+    }
+}
+
+fn claude_login_text(login: ClaudeLogin) -> String {
     let action = match login {
         ClaudeLogin::Expired | ClaudeLogin::SignedOut | ClaudeLogin::Refused => {
             "Sign in to the account on your computer to continue."
@@ -484,7 +573,22 @@ fn failure_text(provider: Provider, message: &str) -> Cow<'_, str> {
         ClaudeLogin::External => login.action(),
         ClaudeLogin::Unrenewed => "Try again, or open this chat on your computer.",
     };
-    Cow::Owned(format!("{}. {action}", login.summary()))
+    join_sentence(login.summary(), action)
+}
+
+fn indicates_failed_standing(provider: Provider, message: &str) -> bool {
+    if let Some(failure) = chat::failure::Failure::parse(provider, message) {
+        return !matches!(
+            failure.kind,
+            chat::failure::FailureKind::AccountLimit
+                | chat::failure::FailureKind::Interrupted
+                | chat::failure::FailureKind::CommandOutOfMemory
+        );
+    }
+    message.starts_with(chat::failure::PROVIDER_EXITED)
+        || message.starts_with(chat::failure::PROVIDER_OUT_OF_MEMORY)
+        || message.starts_with("Cannot start ")
+        || is_bare_exit_summary(provider, message)
 }
 
 /// What the phone says of a request the provider's service turned down, as the
@@ -1397,8 +1501,9 @@ impl ResumeNote {
 pub struct Mirror {
     /// Names the conversation's permission modes.
     pub(super) provider: Provider,
-    /// A failed start leaves its reason beside the unsent draft.
-    pub(super) resume_failure: Option<String>,
+    /// A failed start leaves its reason beside the unsent draft, with whether
+    /// the header should show Failed (usage-limit exits keep limit status).
+    resume_failure: Option<(String, bool)>,
     resume_note: Option<ResumeNote>,
     /// Where its steps name their paths from.
     place: Place,
@@ -1437,8 +1542,16 @@ impl Mirror {
         }
     }
 
+    pub(super) fn restart_refused(&mut self, command: &chat::Command, error: &mut api::Error) {
+        let failed = !matches!(
+            chat::failure::Failure::parse(self.provider, &error.message),
+            Some(failure) if failure.kind == chat::failure::FailureKind::AccountLimit
+        );
+        error.message = failure_text(self.provider, &error.message, Some(command)).into_owned();
+        self.resume_failure = Some((error.message.clone(), failed));
+    }
+
     pub(super) fn resumed(&mut self, note: Option<String>) {
-        self.resume_failure = None;
         self.resume_note = note.map(|text| ResumeNote {
             anchor: ResumeAnchor::Latest,
             row: Arc::new(system_message("cagents:resume-note", text)),
@@ -1456,7 +1569,19 @@ impl Mirror {
     ) -> Option<api::ConversationUpdate> {
         let mut state = conversation_state(snapshot);
         let error = snapshot.error.as_deref();
-        if let Some(message) = error {
+        // A change notification can reattach to the same stopped or parked
+        // agent. Only a running snapshot tells us the restart took effect.
+        let resumable = resumable(snapshot);
+        if !resumable {
+            self.resume_failure = None;
+        }
+        if let Some((message, failed)) = &self.resume_failure {
+            state.error = Some(message.clone());
+            state.last_active = None;
+            if *failed {
+                state.standing = Some(api::Standing::Failed);
+            }
+        } else if let Some(message) = error {
             // The daemon's word on the permission mode stands below whatever
             // failed, and is kept there.
             let reported = chat::failure::without_mode_notice(message).unwrap_or(message);
@@ -1471,15 +1596,14 @@ impl Mirror {
             let said = provider_said
                 .then(|| named_failure(self.provider, reported))
                 .flatten()
-                .map_or_else(|| failure_text(self.provider, reported), Cow::Owned);
+                .map_or_else(|| failure_text(self.provider, reported, None), Cow::Owned);
             state.error = Some(format!("{said}{mode_notice}"));
-        }
-        if !snapshot.exited {
-            self.resume_failure = None;
-        }
-        if let Some(message) = &self.resume_failure {
-            state.error = Some(message.clone());
-            state.last_active = None;
+            if resumable
+                && !snapshot.provider_parked
+                && indicates_failed_standing(self.provider, reported)
+            {
+                state.standing = Some(api::Standing::Failed);
+            }
         }
         let held_end = self.ended;
         self.ended = snapshot.finished_at.map(|at| match self.ended {

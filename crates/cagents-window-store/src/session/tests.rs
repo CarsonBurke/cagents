@@ -289,6 +289,7 @@ fn workspace() -> WorkspaceState {
         kept_chat_drafts: HashMap::new(),
         unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
+        drafted_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),

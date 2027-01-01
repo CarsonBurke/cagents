@@ -1016,6 +1016,14 @@ impl Cagents {
         {
             return change;
         }
+        if matches!(
+            field,
+            SettingsField::DeleteFinishedWorktrees
+                | SettingsField::DeleteFinishedWorktreesAfterHours
+        ) && let Some(change) = self.worktree_cleanup_on_device(field, &value)
+        {
+            return change;
+        }
         self.settings_ui.pending.remove(&field);
         self.settings_ui.draft.set(field, value.clone());
         match settings_update(&self.settings, field, &value) {
@@ -1558,13 +1566,18 @@ impl Cagents {
         self.settings_persistence.kept_copy = kept;
         let new_chats = self.new_chat_defaults();
         let previous = std::mem::take(&mut self.settings);
-        // This computer's trusted projects aren't shown in a device's window,
-        // so nothing there may change them.
+        // This computer's trusted projects and finished-worktree deletion
+        // settings aren't shown in a device's window, so nothing there may
+        // change them.
         if self.settings_ui.device_trust.is_some() {
             self.settings.trust_projects_in_chats = previous.trust_projects_in_chats;
             self.settings
                 .project_trust
                 .clone_from(&previous.project_trust);
+            self.settings.delete_finished_worktrees = previous.delete_finished_worktrees;
+            self.settings.delete_finished_worktrees_after_hours =
+                previous.delete_finished_worktrees_after_hours;
+            self.settings.managed_worktree_directory = previous.managed_worktree_directory.clone();
         }
         // A second reset asked for while the first is still being saved goes
         // back to what was there before either.

@@ -537,6 +537,33 @@ pub(super) fn save_workspace_transaction(
         changed |= generation != stored.generation;
         card_generations.insert(*card_id, generation);
     }
+    // A queue may name more messages than the draft accepted. Keep just the
+    // IDs its recipient saved, after both open and closed cards have settled.
+    let mut drafted = HashMap::new();
+    if !state.drafted_chat_queues.is_empty() {
+        for card in &state.cards {
+            let Some(receipt) = state.drafted_chat_queues.get(&card.id) else {
+                continue;
+            };
+            if offered_cards.refused.contains_key(&card.id)
+                || refused.iter().any(
+                    |error| matches!(error, StoreError::Card { card: id, .. } if *id == card.id),
+                )
+                || (!card.existence.is_open() && !kept_drafts.contains_key(&card.id))
+            {
+                continue;
+            }
+            if let Some(saved) = receipt.for_save(state, card) {
+                drafted.insert(card.id, saved);
+            }
+        }
+    }
+    let key = drafted_queues_key(&workspace_id);
+    if !drafted.is_empty() || metadata(transaction, &key)?.is_some_and(|old| old != "{}") {
+        let before = transaction.total_changes();
+        set_chat_metadata(transaction, &key, &drafted, &unrestored)?;
+        changed |= transaction.total_changes() != before;
+    }
     // A final receipt can be suppressed only after its destination can be
     // recovered from this same commit. In particular, a separately refused
     // card or a not-yet-saved reopen placeholder cannot consume the queue.

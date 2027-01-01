@@ -29,6 +29,7 @@ use super::{
 mod device_trust;
 mod font_picker;
 mod keyboard_page;
+mod worktree_cleanup;
 
 pub use device_trust::{DeviceAnswers, Trust, reset_trust_detail};
 pub use font_picker::{FontFocus, FontPicker, FontPickerAction, FontPickerEffect};
@@ -37,6 +38,10 @@ pub use keyboard_page::{
     key_listener, reassign_button, shortcut_button,
 };
 use keyboard_page::{Shown, keyboard_groups};
+pub use worktree_cleanup::{
+    DeviceWorktreeCleanup, OtherComputerCleanup, OtherComputerStatus, OtherComputers,
+    WorktreeCleanup, format_wait_hours,
+};
 
 #[derive(Debug, Clone)]
 pub enum Action {
@@ -59,6 +64,23 @@ pub enum Action {
     },
     /// Asks the window's device again which projects it trusts.
     ReadDeviceTrust,
+    /// Asks the window's device again about automatic finished-worktree deletion.
+    ReadDeviceWorktreeCleanup,
+    /// Checks automatic finished-worktree deletion on other saved computers.
+    CheckOtherComputersWorktreeCleanup,
+    /// Turns automatic finished-worktree deletion on or off for one saved computer.
+    SetOtherComputerWorktreeCleanupEnabled {
+        device: String,
+        enabled: bool,
+    },
+    /// Sets the wait period before deleting finished worktrees on one saved computer.
+    SetOtherComputerWorktreeCleanupAfterHours {
+        device: String,
+        after_hours: u16,
+    },
+    /// Applies this computer's finished-worktree deletion policy to every
+    /// reachable Linux computer.
+    ApplyWorktreeCleanupToAllComputers,
     ResetSettings,
     SetDefaultAccount(account::AccountId),
     SetAutomaticAccount(agent::Provider),
@@ -832,6 +854,7 @@ fn default_account_choice<'a>(
     .keywords(match provider {
         Provider::Codex => "chatgpt openai",
         Provider::Claude => "anthropic",
+        Provider::OpenCode => "opencode sst anomaly",
         _ => "",
     })
 }
@@ -857,6 +880,8 @@ pub struct SettingsContext<'a> {
     pub project_trust: Trust<'a>,
     /// This computer's settings file can't say which projects chats trust.
     pub trust_unreadable: bool,
+    /// Automatic finished-worktree deletion for this computer or the window's device.
+    pub worktree_cleanup: WorktreeCleanup<'a>,
     pub updates: UpdateSummary,
     /// How CEF browser frames are currently drawn, if a CEF host has reported it.
     pub browser_frames: Option<Cow<'a, str>>,
@@ -1386,18 +1411,7 @@ vec![settings_group("", "", fields),            settings_group(
                             None => daemon_setting(stale_after, context.device),
                         },
                     )
-                    // Only Linux can say that no other program uses a folder.
-                    .chain(cfg!(target_os = "linux").then(|| {
-                        daemon_setting(
-                            toggle(
-                                SettingsField::DeleteFinishedWorktrees,
-                                "A day after the pull request merges, if nothing is unsaved or in use. Branches stay.",
-                                draft.delete_finished_worktrees,
-                            )
-                            .keywords("clean up cleanup merged landed remove disk space automatic delete_finished_worktrees"),
-                            context.device,
-                        )
-                    }))
+                    .chain(context.worktree_cleanup.settings(draft))
                     .collect(),
                 ),
                 settings_group(
@@ -3262,6 +3276,10 @@ mod keyboard_table_tests {
                 device,
                 answers: DeviceAnswers::Unreached { again: false },
             };
+            context.worktree_cleanup = WorktreeCleanup::Device {
+                device,
+                status: DeviceWorktreeCleanup::Unreached { again: false },
+            };
         }
         let mut element = settings_layout(category, &draft, query, &context, width);
         let mut tree = Tree::new(element.as_widget());
@@ -3299,6 +3317,9 @@ mod keyboard_table_tests {
                 .collect(),
             project_trust: Trust::Here(Vec::new()),
             trust_unreadable: false,
+            worktree_cleanup: WorktreeCleanup::Here {
+                other_computers: OtherComputers::None,
+            },
             updates: UpdateSummary {
                 status: String::new(),
                 failed: false,
@@ -4631,6 +4652,8 @@ mod keyboard_table_tests {
             SettingsField::ManagedWorktreeDirectory,
             #[cfg(target_os = "linux")]
             SettingsField::DeleteFinishedWorktrees,
+            #[cfg(target_os = "linux")]
+            SettingsField::DeleteFinishedWorktreesAfterHours,
             SettingsField::CreditCagentsInCommits,
             SettingsField::ResumeSessionsAfterReboot,
             SettingsField::RelaunchAgentsOnUpgrade,

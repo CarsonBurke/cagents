@@ -47,6 +47,7 @@ mod update;
 mod usage;
 mod work;
 mod workspace;
+mod worktree_cleanup;
 mod worktrees;
 
 /// One exact reservation may ask this connection’s daemon to choose its path.
@@ -510,6 +511,9 @@ fn dispatch(
         }
         Some(crate::device_service::project_trust::v1::Request::CAPABILITY) => {
             project_trust::answer_v1(host, client_id, frame, proof)
+        }
+        Some(crate::device_service::worktree_cleanup::Request::CAPABILITY) => {
+            worktree_cleanup::answer(host, client_id, frame, proof)
         }
         Some(PhoneWatching::CAPABILITY) => device::phone_watching(host, client_id, frame, proof),
         Some(PresentNotices::CAPABILITY) => {

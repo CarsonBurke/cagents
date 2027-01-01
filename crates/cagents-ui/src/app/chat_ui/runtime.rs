@@ -1033,22 +1033,27 @@ impl Runtime {
         {
             self.restored_queue = None;
         }
-        let restored = RestoredWaiting::collect_queues(queues, delivery, returned, |message| {
-            // The conversation also shows a message that may not have gone,
-            // which it can't keep: the draft can.
-            let doubted = chat::may_not_have_gone_id(&message.id);
-            let wanted = !self.queue_taken_back(&message.id)
-                && (!queue_message_in_history(snapshot, message)
-                    || snapshot.items.iter().any(|item| item.id == doubted));
-            if message.editable {
-                let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
-                    source,
-                    ids: Vec::new(),
-                });
-                receipt_changed |= receipt.remember(&message.id);
-            }
-            wanted
-        });
+        let restored = RestoredWaiting::collect_queues(
+            queues,
+            delivery,
+            Some((self.target.card, returned)),
+            |message| {
+                // The conversation also shows a message that may not have gone,
+                // which it can't keep: the draft can.
+                let doubted = chat::may_not_have_gone_id(&message.id);
+                let wanted = !self.queue_taken_back(&message.id)
+                    && (!queue_message_in_history(snapshot, message)
+                        || snapshot.items.iter().any(|item| item.id == doubted));
+                if message.editable {
+                    let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                        source,
+                        ids: Vec::new(),
+                    });
+                    receipt_changed |= receipt.remember(&message.id);
+                }
+                wanted
+            },
+        );
         if let Some((text, attachments, notice)) = restored {
             self.insert_recovered_queue(&text, attachments);
             self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
@@ -1159,10 +1164,14 @@ impl Runtime {
         messages: Vec<chat::QueuedMessage>,
         returned: &mut ReturnedQueueMessages,
     ) {
+        let mut source = self.session.clone();
+        if source.launch.session_id.is_none() {
+            source.launch.session_id = self.snapshot.session_id.clone();
+        }
         if let Some((text, attachments, notice)) = RestoredWaiting::collect_queues(
-            &[QueueForDraft::of(&self.session, &messages)],
+            &[QueueForDraft::of(&source, &messages)],
             RecoveredDelivery::Uncertain,
-            returned,
+            Some((self.target.card, returned)),
             |_| true,
         ) {
             if !text.is_empty() || !attachments.is_empty() {
@@ -1224,6 +1233,22 @@ impl Runtime {
         followup.until_connected = until_connected;
         followup.sent = until_connected
             .then(|| prompt::LocalPrompt::new(followup.text.clone(), followup.attachments.clone()));
+        // A fresh send on the way to another client's replacement must
+        // not carry messages held for the previous provider. Keep them in
+        // the box once the newly sent text leaves it. Doubtful deliveries
+        // already wait separately for the reader.
+        if until_connected && self.lost_attachment() && self.followups_stopped {
+            let earlier: Vec<_> = self
+                .followups
+                .extract_if(.., |held| {
+                    held.restored != Some(update_held::Restored::Doubtful)
+                })
+                .collect();
+            if !earlier.is_empty() {
+                let (text, attachments) = combine_followups(earlier.iter());
+                self.take_back(&text, attachments, PromptMode::Queue);
+            }
+        }
         self.followups.push(followup);
         // Written since any stop, it goes, and what waited for the reader
         // goes with it.
@@ -5569,8 +5594,6 @@ impl Runtime {
             }
         }
         let calendar = crate::ui_controls::Calendar::now();
-        let mut stamp_cache: HashMap<u64, Option<((String, String), Option<jiff::Timestamp>)>> =
-            HashMap::new();
         let mut changes = self.stamps_change_at;
         for position in returning.iter().copied().chain(start..end) {
             let index = newest - position;
@@ -5579,15 +5602,7 @@ impl Runtime {
             if let Some(cached) = cache.get_mut(key)
                 && cached.stamp.as_ref().map(|stamp| stamp.0) != item.at
             {
-                let stamp = item.at.and_then(|at| {
-                    let entry = stamp_cache.entry(at / 1_000).or_insert_with(|| {
-                        recorded_message_stamp(at, &calendar)
-                            .map(|((_, label, full), next)| ((label, full), next))
-                    });
-                    entry
-                        .as_ref()
-                        .map(|((label, full), next)| ((at, label.clone(), full.clone()), *next))
-                });
+                let stamp = item.at.and_then(|at| recorded_message_stamp(at, &calendar));
                 changes = sooner(changes, stamp.as_ref().and_then(|(_, changes)| *changes));
                 cached.stamp = stamp.map(|(stamp, _)| stamp);
                 if is_parent {
