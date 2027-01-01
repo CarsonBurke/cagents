@@ -35,6 +35,20 @@ fn in_progress_rows<'a>(
     super::in_progress_rows(&model.projects, &model.other_folders, &state.nav, compact)
 }
 
+fn in_progress_section_of(
+    rows: &[InProgressRow<'_>],
+    state: &SidebarState,
+) -> Element<'static, SidebarAction> {
+    in_progress_section(
+        rows,
+        &state.nav,
+        &BTreeSet::new(),
+        state.drawn_followed_card(),
+        false,
+        false,
+    )
+}
+
 fn header_selection(
     project: &SidebarProject,
     state: &SidebarState,
@@ -14447,10 +14461,9 @@ fn attention_rows_show_why_they_are_listed_never_the_work_spinner() {
     )));
 }
 
-/// Two working panes in one project read apart: each Working row
-/// names the project and the checkout its pane runs in, and is drawn as
-/// every other row is, its kind first and its work in the indicator slot,
-/// where the header keeps its count too.
+/// Two working panes in one project read apart: each Working row names the
+/// checkout its pane runs in, under the project's name, and is drawn as every
+/// other row is, its kind first and its work in the indicator slot.
 #[test]
 fn in_progress_rows_say_where_they_are() {
     use crate::agent::{Activity, ActivityState, Provider};
@@ -14485,8 +14498,7 @@ fn in_progress_rows_say_where_they_are() {
     }
 
     let rows = in_progress_rows(&model, &state, false);
-    let section =
-        || in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = || in_progress_section_of(&rows, &state);
     let mut element = section();
     let mut tree = Tree::new(element.as_widget());
     let node = element.as_widget_mut().layout(
@@ -14496,33 +14508,27 @@ fn in_progress_rows_say_where_they_are() {
     );
     let mut grid = Vec::new();
     navigation_rows(Layout::new(&node), &mut grid);
-    assert_eq!(grid.len(), 3, "the header and two rows");
-    let status = grid[0].1[2];
-    let chevron = grid[0].1[3];
-    let count = drawn_texts(section(), 260.0)
-        .into_iter()
-        .find(|(text, _)| text == "2")
-        .expect("the header's count")
-        .1;
-    let label = grid[0].1[1];
+    assert_eq!(grid.len(), 2, "the two rows");
+    let drawn = drawn_texts(section(), 260.0);
+    let text = |wanted: &str| {
+        let found: Vec<_> = drawn.iter().filter(|(text, _)| text == wanted).collect();
+        assert_eq!(found.len(), 1, "{wanted}: {drawn:?}");
+        found[0].1
+    };
+    // The project is named once, above its rows, which say only their checkout.
+    let (header, count, heading) = (text("Working"), text("2"), text("Cagents"));
     assert!(
-        label.contains(count.center()) && count.x + count.width <= status.x,
-        "the count follows the label, as the Worktrees header's does: {count:?} in {label:?}"
+        header.x + header.width <= count.x,
+        "the count follows the label"
     );
-    assert!(
-        chevron.x >= status.x + status.width,
-        "disclosure chevron sits on the right: {chevron:?} after {status:?}"
-    );
-    // The header's disclosure chevron sits at the trailing edge where its
-    // rows' spinners end.
-    for (_, slots) in &grid[1..] {
-        assert_eq!(
-            slots[2].x + slots[2].width,
-            chevron.x + chevron.width,
-            "one trailing column"
-        );
-        assert_eq!(slots[2].width, ROW_STATUS_WIDTH);
+    assert!(header.y < heading.y && heading.y < grid[0].0.y);
+    assert!((header.x - heading.x).abs() < 0.5, "one leading edge");
+    for checkout in [main.label(), feature.label()] {
+        text(&format!(" · {checkout}"));
     }
+    // Every row's spinner is in one trailing column.
+    assert_eq!(grid[0].1[2].width, ROW_STATUS_WIDTH);
+    assert_eq!(grid[0].1[2].x, grid[1].1[2].x);
     assert!(draws_work_spinner(&section()));
 
     state.set_agent_activity(root, project, main.id, activity(ActivityState::Idle));
@@ -14532,6 +14538,62 @@ fn in_progress_rows_say_where_they_are() {
         names.iter().any(|name| name == "Working, 1 agent working"),
         "{names:?}"
     );
+}
+
+/// Working rows of several projects stand under each project's name, in the
+/// list's order, and a pane outside them under Other folders. Folded, none of
+/// them is named, and the header's spinner speaks for them.
+#[test]
+fn in_progress_rows_stand_under_their_project() {
+    use crate::agent::{Activity, ActivityState, Provider};
+    let mut checkout = worktree(40, "main", false);
+    checkout.path = "/repo/santa".into();
+    let other = SidebarProject::new(
+        project_id(2),
+        RepositoryId(Uuid::from_u128(11)),
+        "Santa".into(),
+        "/repo/santa".into(),
+        vec![checkout],
+        Vec::new(),
+    );
+    let mut model = SidebarModel::ready(SidebarMode::Expanded, vec![project(), other]);
+    let cards = [201, 202, 203, 204].map(|id| CardId::from_uuid(Uuid::from_u128(id)));
+    let first = model.projects[0].worktrees[0].clone();
+    let second = model.projects[1].worktrees[0].clone();
+    let durable = pane_workspace(&[
+        (cards[0], &first.path),
+        (cards[1], &second.path),
+        (cards[2], &first.path),
+        (cards[3], Path::new("/srv/notes")),
+    ]);
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    let working = || Activity::new(Provider::Codex, ActivityState::Working);
+    for (card, project, worktree) in [
+        (cards[0], project_id(1), first.id),
+        (cards[1], project_id(2), second.id),
+        (cards[2], project_id(1), first.id),
+    ] {
+        state.set_agent_activity(card, project, worktree, working());
+    }
+    state.set_card_activity(cards[3], working());
+    refresh_attention(&mut state, &mut model, &durable);
+
+    let headings = |state: &SidebarState| {
+        let rows = in_progress_rows(&model, state, false);
+        assert_eq!(rows.len(), 4);
+        drawn_texts(in_progress_section_of(&rows, state), 260.0)
+            .into_iter()
+            .map(|(text, _)| text)
+            .filter(|text| ["Cagents", "Santa", OTHER_FOLDERS].contains(&text.as_str()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(headings(&state), ["Cagents", "Santa", OTHER_FOLDERS]);
+
+    state.apply(&SidebarAction::ToggleInProgress);
+    assert!(headings(&state).is_empty());
+    let rows = in_progress_rows(&model, &state, false);
+    assert!(draws_work_spinner(&in_progress_section_of(&rows, &state)));
 }
 
 #[test]
@@ -14589,7 +14651,7 @@ fn in_progress_and_pane_rows_carry_provider_marks() {
     // Working channel row renders its members' counted mark rather than a
     // generic channel icon.
     let rows = in_progress_rows(&model, &state, false);
-    let section = in_progress_section(&rows, &state.nav, state.drawn_followed_card(), false, false);
+    let section = in_progress_section_of(&rows, &state);
     let texts: Vec<String> = drawn_texts(section, 260.0)
         .into_iter()
         .map(|(text, _)| text)

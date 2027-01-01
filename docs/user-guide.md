@@ -3648,9 +3648,11 @@ dropped, a notice says how many. Closing the terminal deletes its output.
 - Ctrl-click an HTTP or HTTPS address, an OSC 8 link, or a compiler
   `path:line:column` location to open it using the configured link behavior.
 - Ctrl-click a local `file://` address in a terminal, or follow one in chat,
-  to open an editor beside the current pane. HTML opens as source; **Preview HTML**
-  opens the saved file in the integrated browser, or the system browser
-  where that is unavailable.
+  to open an editor beside the current pane. HTML opens as source; **Open in
+  browser** opens the saved file in the integrated browser, or the system
+  browser where that is unavailable. A page on another computer is copied to
+  this one and opens in the system browser, without files beside it that it
+  loads, such as images and style sheets.
 
 ### Close a terminal
 
@@ -3706,9 +3708,9 @@ dropped, a notice says how many. Closing the terminal deletes its output.
   failure stays until you deal with it.
 - The window's title starts with how many agents wait for you, as in **(2) Fix
   login**, so a task switcher or window list shows it too.
-- **Show projects needing attention** also lists agents at work, folded under
-  **Working** at the end of the list until you open it. One that finished isn't
-  listed there, whatever it left running.
+- **Show projects needing attention** also lists agents at work, by project,
+  folded under **Working** at the end of the list until you open it. One that
+  finished isn't listed there, whatever it left running.
 - Looking at a pane reads only that pane, not every chat in the worktree.
 - An agent that ended its turn with something still running says so wherever
   it is shown, and names it: **Waiting for a background command: cargo build**

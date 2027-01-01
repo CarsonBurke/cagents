@@ -2493,7 +2493,7 @@ impl Cagents {
                 }
             }
             Message::OpenDocumentLink(card, uri) => self.open_document_link(Some(card), &uri),
-            Message::PreviewLocalFile(card) => self.preview_local_file(card),
+            Message::OpenPageInBrowser(card) => self.open_page_in_browser(card),
             Message::OpenTerminalOutput(intent) => intent.open(self),
             Message::ExternalLinkOpened(result) => {
                 if let Err(error) = result {

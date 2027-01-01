@@ -621,7 +621,7 @@ pub enum Message {
     },
     OpenLink(CardId, Url, LinkOpenGesture),
     OpenDocumentLink(CardId, String),
-    PreviewLocalFile(CardId),
+    OpenPageInBrowser(CardId),
     OpenTerminalOutput(Box<terminal_end_ui::OutputIntent>),
     ExternalLinkOpened(Result<(), String>),
     /// A file link opened in its system application: the file's name,
