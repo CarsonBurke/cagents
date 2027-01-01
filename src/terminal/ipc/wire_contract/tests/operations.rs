@@ -91,6 +91,7 @@ fn operations() -> Vec<(Capability, fn() -> Traced)> {
         ResolveExistingChat,
         RoutingUsage,
         SearchFiles,
+        SendAsking,
         SendOnce,
         SessionListing,
         SessionListingV2,

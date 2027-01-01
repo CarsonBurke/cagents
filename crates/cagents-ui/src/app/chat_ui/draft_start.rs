@@ -3980,14 +3980,22 @@ impl Cagents {
         let before = ProjectionInputs::capture(self, scope);
         let task = self.handle_chat_ui(action);
         let outdated = matches!(scope, LocalScope::Card(card) if self.chat_row_outdated(card));
+        let projection = before.projection(
+            &ProjectionInputs::capture(self, scope),
+            card.as_ref(),
+            scope.card(self),
+        );
         let projection = if outdated {
-            Projection::Full
+            let is_chat = scope
+                .card(self)
+                .is_some_and(|card| matches!(card.kind, CardKind::Chat(_)));
+            if is_chat {
+                projection.widen(Projection::SidebarStatus)
+            } else {
+                Projection::Full
+            }
         } else {
-            before.projection(
-                &ProjectionInputs::capture(self, scope),
-                card.as_ref(),
-                scope.card(self),
-            )
+            projection
         };
         (task, Some(projection))
     }

@@ -195,16 +195,20 @@ pub(in crate::app) fn row_headline<'a>(
     // What was missed waits for the reader, so it doesn't run by itself.
     let pending = schedules
         .into_iter()
-        .map(|schedule| (schedule, unmissed(schedule, now)))
-        .filter(|(_, (jobs, wakeup))| !jobs.is_empty() || wakeup.is_some())
-        .map(|(schedule, _)| schedule)
+        .filter_map(|schedule| {
+            let (jobs, wakeup) = unmissed(schedule, now);
+            (!jobs.is_empty() || wakeup.is_some()).then_some((
+                schedule,
+                jobs.len(),
+                wakeup.is_some(),
+            ))
+        })
         .collect::<Vec<_>>();
     let what = match pending.as_slice() {
         [] => return None,
-        [one] => {
-            let (jobs, wakeup) = unmissed(one, now);
-            let (jobs, wakeups) = (jobs.len(), usize::from(wakeup.is_some()));
-            if jobs + wakeups == 1 {
+        [(one, jobs, has_wakeup)] => {
+            let wakeups = usize::from(*has_wakeup);
+            if *jobs + wakeups == 1 {
                 return headline(one, now);
             }
             let count = |n: usize, one: &str, many: &str| match n {
@@ -213,7 +217,7 @@ pub(in crate::app) fn row_headline<'a>(
                 n => Some(format!("{n} {many}")),
             };
             [
-                count(jobs, "job", "jobs"),
+                count(*jobs, "job", "jobs"),
                 count(wakeups, "wakeup", "wakeups"),
             ]
             .into_iter()
@@ -226,11 +230,11 @@ pub(in crate::app) fn row_headline<'a>(
     Some(
         match pending
             .iter()
-            .filter_map(|schedule| schedule.next_run(now))
+            .filter_map(|(schedule, _, _)| schedule.next_run(now))
             .min()
         {
             Some(at) => format!("{what} · {}", next(at, now)),
-            None if pending.iter().all(|schedule| schedule.paused) => {
+            None if pending.iter().all(|(schedule, _, _)| schedule.paused) => {
                 format!("{what} · {PAUSED}")
             }
             None => what,
@@ -249,15 +253,13 @@ pub(in crate::app) fn changes_at(schedule: &Schedule, now: u64) -> Option<u64> {
     let due = |at: u64| (!schedule.paused).then(|| due(at));
     // A run on an earlier day already shows its date and keeps it.
     // What was missed today gains its date as the day ends too.
-    let midnight = schedule
+    let needs_midnight = schedule
         .next_run(now)
-        .filter(|&at| !schedule.paused && (at > now || same_day(at, now)))
-        .or_else(|| {
-            missed(schedule, now)
-                .into_iter()
-                .find(|&at| same_day(at, now))
-        })
-        .and_then(|_| next_midnight(now));
+        .is_some_and(|at| !schedule.paused && (at > now || same_day(at, now)))
+        || missed(schedule, now)
+            .into_iter()
+            .any(|at| same_day(at, now));
+    let midnight = needs_midnight.then(|| next_midnight(now)).flatten();
     schedule
         .pending_jobs(now)
         .flat_map(|job| {

@@ -40,7 +40,7 @@ pub(crate) fn reads_stdin(argv: &[String]) -> bool {
         return false;
     };
     match &cli.command {
-        TopCommand::Send(send) => send.message.reads_stdin(),
+        TopCommand::Send(send) => send.send.message.reads_stdin(),
         TopCommand::Ask(ask) => ask.send.message.reads_stdin(),
         TopCommand::Reply(reply) => reply.message.reads_stdin(),
         TopCommand::Agent {
@@ -86,7 +86,9 @@ pub(crate) fn coordination(argv: &[String], stdin: Text) -> Option<Kind> {
         None => text(prompt.text, prompt.prompt_file),
     };
     Some(match cli.command {
-        TopCommand::Send(send) => message(OutboundKind::Send, send.to, send.message, false),
+        TopCommand::Send(send) => {
+            message(OutboundKind::Send, send.send.to, send.send.message, false)
+        }
         TopCommand::Ask(ask) => message(OutboundKind::Ask, ask.send.to, ask.send.message, true),
         TopCommand::Reply(reply) => {
             message(OutboundKind::Reply, reply.id, reply.message, reply.wait)
