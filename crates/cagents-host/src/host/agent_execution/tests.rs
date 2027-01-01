@@ -254,8 +254,10 @@ fn isolated_child(
     if own_programs {
         let tools = root.join("tools");
         std::fs::create_dir(&tools).unwrap();
-        // What the fixture's launcher and the daemon need of the computer's.
-        for name in ["busctl", "dirname", "git", "env", "sh"] {
+        // What the fixture's launcher and the daemon need of the computer's,
+        // and what fish's startup files run. Fedora looks up the package of a
+        // missing one, which can outlast the daemon's wait for the shell.
+        for name in ["busctl", "cat", "dirname", "env", "git", "mkdir", "sh"] {
             let system = Path::new("/usr/bin").join(name);
             if system.exists() {
                 std::os::unix::fs::symlink(system, tools.join(name)).unwrap();
