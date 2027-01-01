@@ -1026,6 +1026,16 @@ fn a_run_that_could_not_be_read_is_read_again_in_its_bots_place() {
     // Reading on in the history leaves the run where it was opened.
     answer_run(&mut app, run, None);
     drop(app.update(Message::AutomationUi(Action::MoreHistory)));
+    if let Some((sequence, response)) =
+        crate::automation_ui::test_support::nothing(&app.automation_ui)
+    {
+        drop(app.update(Message::AutomationReceived {
+            sequence,
+            result: Arc::new(Ok(response)),
+            receipt_source: None,
+            open_from: None,
+        }));
+    }
     settle(&mut app);
     assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(bot)));
     try_again(&mut app);
