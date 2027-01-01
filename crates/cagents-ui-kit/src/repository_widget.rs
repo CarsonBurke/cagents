@@ -13,6 +13,7 @@ use std::{
 #[path = "editor_widget.rs"]
 pub mod text_editor;
 
+pub mod agent_instructions;
 mod conflicts;
 mod device_host;
 mod diff_find;

@@ -70,11 +70,9 @@ are listed there too, if there are any.
 - To list worktrees under their projects as well, turn on **Settings →
   Experimental → Worktrees in the sidebar**.
 - **Open folder** also accepts folders without Git. Click a project's row to
-  open it. Once something is listed under it, the row folds and unfolds instead:
-  a channel or an open pane for a repository, a channel for a folder without Git.
-  To open the project itself then, search for it in the command palette: a
-  repository's main checkout is under **Open worktree**, and a folder without Git
-  under **Open project**. The Files
+  open [its page](#open-a-projects-page), and the arrow at the row's end to
+  fold or unfold what is under it. A repository's main checkout is also in the
+  command palette, under **Open worktree**. The Files
   panel lists children as you expand directories; Git actions appear only for Git
   projects. Folder projects survive restarts. After `git init` in the
   folder, the open project gains its Git features in place, keeping its name,
@@ -215,6 +213,36 @@ What the project forbids still holds where the agent has a way to be told, and c
   agent's files, checkout and branch don't change, only where it is shown. Its
   tab then carries a project mark, and its tooltip and the chat's footer say
   where it works, such as "Works in api · main". Move it back the same way.
+
+### Open a project's page
+
+Click a project in the sidebar, press **Enter** on it, or choose it in the
+command palette. The arrow at the end of its row folds and unfolds what is
+under it. In the compact sidebar, right-click the project and choose
+**Collapse** or **Expand**. Clicking a project that couldn't be read and has
+nothing under it reads it again instead.
+
+- **Agent instructions** shows the `AGENTS.md` and `CLAUDE.md` of the project's
+  main folder as they are there now, including changes you haven't committed.
+  **Edit** opens a file in an editor pane. If one only links to the other,
+  imports it or is a copy of it, the page says so and shows the text once. For a
+  link that leads out of the project, the page shows where it leads, and
+  **Open** opens that file.
+- **Add** makes a file the project doesn't have yet. If the project has the
+  other one, the new file leads there, so there is one text to keep: a new
+  `CLAUDE.md` imports `AGENTS.md`, and a new `AGENTS.md` links to `CLAUDE.md`.
+  If it has neither, or the other one already imports it, the new file is empty
+  and opens for you to write.
+- **New chats here** has the account that the project's new chats start on, if
+  you have several with a provider, and whether they
+  [trust the project](#trust-a-project-in-chats).
+- **Location** has the project's main folder and where its commits are shared.
+- **Remove** takes the project out of cagents. Its folder and files
+  stay.
+
+In a window that works with another device, the page shows and edits that
+device's files. To add a file there, or to open one that is outside the project,
+use cagents on that device or ask an agent.
 
 ### Read and order the project list
 

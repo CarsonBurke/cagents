@@ -3252,6 +3252,7 @@ impl Cagents {
             }
             Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
+                self.leave_project_page();
                 self.forget_project_trust_answers();
                 self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
@@ -3286,6 +3287,7 @@ impl Cagents {
                 self.apply_setting_input(field, value)
             }
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
+            Message::ProjectPage(action) => self.update_project_page(action),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::DeviceWorktreeCleanup(action) => self.update_device_worktree_cleanup(action),
             Message::SettingsDraftChanged { field, value } => {
@@ -4480,6 +4482,7 @@ impl Cagents {
         let installs = projection_stage!("installs", self.sync_installs());
         let bot_place = projection_stage!("bot_place", self.sync_bot_place());
         let start_page = projection_stage!("start_page", self.sync_start_page());
+        let project_page = projection_stage!("project_page", self.sync_project_page());
         let device_trust =
             projection_stage!("device_project_trust", self.sync_device_project_trust());
         let device_worktree_cleanup = projection_stage!(
@@ -4513,6 +4516,7 @@ impl Cagents {
             form_models,
             installs,
             bot_place,
+            project_page,
             start_page,
             device_trust,
             takeover_reveal,

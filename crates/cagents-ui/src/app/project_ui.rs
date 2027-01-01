@@ -1715,6 +1715,7 @@ impl Cagents {
         };
         self.refresh_sidebar_channels();
         let worktree_owners = self.refresh_sidebar_worktree_panes();
+        let page = self.close_page_of_gone(id);
         self.persist();
         // The heading had the keyboard while the project's sessions closed.
         // Where that brought another pane to the front, the pane takes it.
@@ -1731,6 +1732,7 @@ impl Cagents {
         Task::batch([
             select,
             keyboard,
+            page,
             worktree_owners,
             self.lifecycle_sweep(),
             self.sync_chrome(),
