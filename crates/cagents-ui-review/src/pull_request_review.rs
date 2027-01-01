@@ -79,6 +79,8 @@ struct QuestionIds {
     review: widget::Id,
     /// That popover, where the keyboard goes with it.
     review_popup: widget::Id,
+    /// What scrolls in it.
+    review_scroll: widget::Id,
     /// The existing-checkout offer's answers, asked beneath the summary
     /// while the review popover may ask its own.
     offer_dismiss: widget::Id,
@@ -104,6 +106,7 @@ impl Default for QuestionIds {
             submit: widget::Id::unique(),
             review: widget::Id::unique(),
             review_popup: widget::Id::unique(),
+            review_scroll: widget::Id::unique(),
             offer_dismiss: widget::Id::unique(),
             offer_confirm: widget::Id::unique(),
             more: widget::Id::unique(),

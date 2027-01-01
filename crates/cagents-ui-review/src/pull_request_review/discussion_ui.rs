@@ -2873,7 +2873,7 @@ impl State {
         };
         let anchor = crate::interaction::tooltip(button, tip);
         let popup = (self.discussion.review_open && !modal_open).then(|| self.review_popup());
-        let element = crate::ui_controls::popover(
+        let element = crate::ui_controls::scrolling_popover(
             anchor,
             popup,
             widget::popover::Position::BelowEnd {
@@ -3157,13 +3157,14 @@ impl State {
             None => rows.into(),
         };
         // A low window has less room than it takes.
-        widget::container(widget::scrollable(
-            widget::container(rows)
-                .padding(space::S)
-                .class(design::transparent()),
+        widget::container(crate::ui_controls::popover_scroll(
+            rows,
+            self.question_ids.review_scroll.clone(),
+            f32::INFINITY,
+            space::M,
         ))
         .id(self.question_ids.review_popup.clone())
-        .width(Length::Fixed(REVIEW_POPUP_WIDTH))
+        .width(crate::ui_controls::scrolling_width(REVIEW_POPUP_WIDTH))
         .into()
     }
 

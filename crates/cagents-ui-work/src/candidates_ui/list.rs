@@ -37,8 +37,8 @@ use crate::{
         self, Calendar, CheckState as Checked, ChecksSummary, Close, FadeText, Holds, Icon,
         MarkSweep, hover_reveal, icon_button,
         listbox::{listbox, option_id, walked_option_of},
-        mark_sweep, owned, placeholder, pointer_moves_focus, popover, popover_choice, row_mark,
-        trailing_keeping, trailing_yielding,
+        mark_sweep, owned, placeholder, pointer_moves_focus, popover_choice, popover_scroll,
+        row_mark, scrolling_popover, scrolling_width, trailing_keeping, trailing_yielding,
     },
     work::{CheckState, Item, PullRequest, Review, Size, WorkSession as _, holders::SendBack},
     work_ui::{self, CardRef, Toned, sized_glyph},
@@ -415,7 +415,7 @@ impl<'a> View<'a> {
             Some(only) => Action::OpenReview(only),
             None => Action::ReviewsMenu(!open),
         }));
-        Some(popover(
+        Some(scrolling_popover(
             anchor,
             open.then(|| self.review_choices(reviews)),
             widget::popover::Position::Bottom,
@@ -1507,7 +1507,7 @@ fn menu_button<'a>(
     .class(ui_controls::control_style(open, None))
     .padding([space::XS, space::S])
     .on_press_maybe(toggle);
-    popover(
+    scrolling_popover(
         tooltip(anchor, tip),
         content,
         position,
@@ -1695,12 +1695,17 @@ pub(super) fn selected_list(state: &State) -> Element<'_, Action> {
     menu_list(widget::column::with_children(entries), REVIEWS_WIDTH)
 }
 
-/// A menu's `rows`, `width` wide, scrolling where the window is too short.
+/// The `rows` of a menu that [`scrolling_popover`] frames, as wide as a menu
+/// of `width`, scrolling where the window is too short.
 fn menu_list<'a>(rows: impl Into<Element<'a, Action>>, width: f32) -> Element<'a, Action> {
-    widget::container(design::scrolled(rows).height(Length::Shrink))
-        .width(width + design::SCROLLBAR_GUTTER)
-        .class(design::transparent())
-        .into()
+    widget::container(popover_scroll(
+        rows,
+        widget::Id::new("candidates-menu-rows"),
+        f32::INFINITY,
+        space::XS,
+    ))
+    .width(scrolling_width(width))
+    .into()
 }
 
 /// An open pull request, and how far what GitHub last said of it still holds.

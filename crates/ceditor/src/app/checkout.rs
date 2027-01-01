@@ -610,12 +610,11 @@ impl Editor {
                     .into(),
             );
             return Some(dialog_overlay(
-                dialog_surface(
-                    widget::container(design::scrolled(
-                        widget::column::with_children(rows).spacing(12),
-                    ))
-                    .max_height(480.0),
+                cagents_ui_kit::dialog_ui::scrolling_surface(
+                    widget::column::with_children(rows).spacing(12),
                     640.0,
+                    512.0,
+                    Length::Shrink,
                 ),
                 Message::Checkout(Action::Cancel),
             ));

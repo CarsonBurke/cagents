@@ -2102,6 +2102,7 @@ impl cosmic::Application for StartupError {
         let rows = vec![
             cosmic::widget::container(cagents_ui_kit::design::title(title))
                 .padding(margin)
+                .class(cagents_ui_kit::design::transparent())
                 .into(),
             cosmic::widget::scrollable(
                 cosmic::widget::container(

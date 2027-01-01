@@ -779,7 +779,8 @@ impl Cagents {
                                     .wrapping(iced::widget::text::Wrapping::Word)
                                     .width(Length::Fill),
                             )
-                            .padding([space::S, space::M]),
+                            .padding([space::S, space::M])
+                            .class(design::transparent()),
                         ))
                         .class(design::surface(
                             Some(design::sunken),
