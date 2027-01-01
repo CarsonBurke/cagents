@@ -16042,6 +16042,7 @@ fn the_permission_menu_leaves_a_request_to_its_card() {
 /// one is picked, where it can be stopped.
 #[test]
 fn a_codex_turn_that_keeps_access_says_so_beside_stop() {
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
     let (mut app, card, target) = codex_in_a_turn("readOnly");
     let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
     snapshot.permission_mode = None;
@@ -16053,15 +16054,123 @@ fn a_codex_turn_that_keeps_access_says_so_beside_stop() {
     for mode in ["readOnly", "workspaceWrite"] {
         let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
         snapshot.next_permission_mode = Some(mode.into());
+        snapshot.granted_access = Some(GrantedAccess {
+            holder: GrantHolder::Turn,
+            turn_mode: Some("readOnly".into()),
+            workspace_edits: mode == "workspaceWrite",
+        });
         let runtime = chat_runtime(&app, card);
         let shown = super::test_support::texts(
             &mut runtime.permissions_view(true, 520.0, None),
             iced::Size::new(520.0, 1600.0),
         );
-        let keeps = "Work already given access keeps it until it ends.";
-        assert!(shown.iter().any(|text| text == keeps), "{shown:?}");
+        let keeps = "This turn keeps the access it was given until it ends.";
+        let note = shown.iter().find(|text| text.starts_with(keeps)).unwrap();
+        assert_eq!(
+            note.contains("Files in this chat’s folder can change now."),
+            mode == "workspaceWrite",
+            "{shown:?}"
+        );
         assert!(runtime.permission_controls(true).contains(&stop));
     }
+}
+
+#[test]
+fn changing_the_next_mode_while_idle_keeps_the_warning_about_a_subagent() {
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    let runtime = app.chat_runtime_mut(target).unwrap();
+    runtime.permission_picker = true;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.busy = false;
+    snapshot.permission_mode = None;
+    snapshot.next_permission_mode = Some("readOnly".into());
+    snapshot.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Subagents,
+        turn_mode: None,
+        workspace_edits: false,
+    });
+    drop(app.handle_chat_ui(Action::PermissionMode(
+        target,
+        "workspaceWrite".into(),
+        true,
+    )));
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.chosen_permission_mode(), Some("workspaceWrite"));
+    assert_eq!(
+        runtime.turn_keeps_mode().as_deref(),
+        Some("A subagent keeps its earlier access until it finishes.")
+    );
+    assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_SUBAGENT_BLOCKER));
+}
+
+#[test]
+fn a_later_turn_cannot_stop_an_earlier_subagents_access() {
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    let (mut app, card, target) = codex_in_a_turn("readOnly");
+    let stop = card_control_id(card, permissions::STOP_TURN_CONTROL);
+    for busy in [false, true] {
+        let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+        snapshot.busy = busy;
+        snapshot.permission_mode = None;
+        snapshot.next_permission_mode = Some("readOnly".into());
+        snapshot.granted_access = Some(GrantedAccess {
+            holder: GrantHolder::Subagents,
+            turn_mode: busy.then(|| "readOnly".into()),
+            workspace_edits: false,
+        });
+        snapshot.subagents.clear();
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.turn_keeps_mode().as_deref(),
+            Some("A subagent keeps its earlier access until it finishes.")
+        );
+        assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_SUBAGENT_BLOCKER));
+        assert!(!runtime.permission_controls(true).contains(&stop));
+        let shown = super::test_support::texts(
+            &mut runtime.permissions_view(true, 520.0, None),
+            iced::Size::new(520.0, 1600.0),
+        );
+        assert!(
+            shown.iter().any(|text| text.contains("A subagent")),
+            "{shown:?}"
+        );
+        assert!(!shown.iter().any(|text| text == "Stop this turn"));
+    }
+    for (mode, current, label) in [
+        ("yolo", Some("yolo"), "YOLO"),
+        ("workspaceWrite", None, "Workspace write"),
+    ] {
+        let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+        snapshot.granted_access.as_mut().unwrap().turn_mode = Some(mode.into());
+        snapshot.permission_mode = current.map(str::to_owned);
+        let runtime = chat_runtime(&app, card);
+        assert_eq!(
+            runtime.turn_keeps_mode(),
+            Some(format!(
+                "This turn keeps {label}. A subagent keeps its earlier access until it finishes."
+            ))
+        );
+        assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_BOTH_BLOCKER));
+        assert!(!runtime.permission_controls(true).contains(&stop));
+    }
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.granted_access.as_mut().unwrap().holder = GrantHolder::Both;
+    let runtime = chat_runtime(&app, card);
+    assert_eq!(runtime.handoff_blocker(), Some(PERMISSION_BOTH_BLOCKER));
+    assert!(!runtime.permission_controls(true).contains(&stop));
+    // An older host only knows that some work kept its grant.
+    let snapshot = Arc::make_mut(&mut app.chat_runtime_mut(target).unwrap().snapshot);
+    snapshot.granted_access = None;
+    assert_eq!(
+        chat_runtime(&app, card).handoff_blocker(),
+        Some(PERMISSION_GRANT_BLOCKER)
+    );
+    assert!(
+        !chat_runtime(&app, card)
+            .permission_controls(true)
+            .contains(&stop)
+    );
 }
 
 /// The settings pages' add buttons say why they are greyed out: an empty

@@ -9458,6 +9458,18 @@ fn a_turn_that_edits_is_offered_no_edits() {
     assert!(!offered(&runtime));
     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("untrusted/read-only".into());
     assert!(offered(&runtime));
+
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = None;
+    snapshot.granted_access = Some(chat::permission_mode::GrantedAccess {
+        holder: chat::permission_mode::GrantHolder::Subagents,
+        turn_mode: Some("workspaceWrite".into()),
+        workspace_edits: false,
+    });
+    assert!(!offered(&runtime));
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.granted_access.as_mut().unwrap().turn_mode = Some("readOnly".into());
+    assert!(offered(&runtime));
 }
 
 /// A mode that nobody can name is said to be Codex's own, and only once that

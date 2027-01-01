@@ -1312,7 +1312,12 @@ impl Runtime {
 
     /// Whether the turn under way can change files, whatever the next one may.
     fn turn_may_edit(&self) -> bool {
-        let mode = self.snapshot.permission_mode.as_deref();
+        // A grant to a subagent can hide the parent's own mode.
+        let mode = self
+            .snapshot
+            .permission_mode
+            .as_deref()
+            .or_else(|| self.snapshot.granted_access.as_ref()?.turn_mode.as_deref());
         self.snapshot.busy
             && mode.is_some_and(|mode| !chat::permission_mode::codex_reads_only(mode))
     }

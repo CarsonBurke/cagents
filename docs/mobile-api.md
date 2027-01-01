@@ -992,7 +992,10 @@ catalog changes. Keep the last one a watch sent:
   at once, and the `description` of the mode the turn keeps says that it is in
   force until the turn ends, unless `YOLO` leaves no difference to notice.
   Where the turn, or a subagent that outlasts it, was given further access that
-  it keeps, the `description` of the mode chosen says that instead.
+  it keeps, the `description` of the mode chosen says that instead. The bridge
+  names the turn or subagent when it knows which one has the extra access,
+  even before a reconnect has listed the subagents. It also says when choosing
+  Workspace write already lets the turn change files in the chat's folder.
   Choosing that one again takes the choice back.
 - With `slash_commands`, `commands` are the provider's own, named without
   their `/`, and `conversation.send` resolves a message as the desktop

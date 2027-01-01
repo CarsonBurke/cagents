@@ -1470,6 +1470,52 @@ fn a_permission_mode_chosen_during_a_turn_shows_at_once() {
         items: Vec::new(),
     }];
     assert_eq!(catalog(&given, provider).permission_modes, modes);
+    // A reported grant can precede the child list. A change of its holder
+    // alone also changes the explanation shown by the phone.
+    use chat::permission_mode::{GrantHolder, GrantedAccess};
+    given.subagents.clear();
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Subagents,
+        turn_mode: None,
+        workspace_edits: false,
+    });
+    let changed = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        changed.permission_modes[1].description,
+        "A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = true;
+    given.permission_mode = Some("yolo".into());
+    given.granted_access.as_mut().unwrap().turn_mode = Some("yolo".into());
+    let both = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(
+        both.permission_modes[0].description,
+        "This turn keeps YOLO. A subagent keeps its earlier access until it finishes."
+    );
+    given.busy = false;
+    given.permission_mode = None;
+    given.granted_access = None;
+    let cleared = mirror.update("s", &given, false).unwrap().catalog.unwrap();
+    assert_eq!(cleared.permission_modes, usual);
+    given.busy = true;
+    given
+        .capabilities
+        .permission_modes
+        .push("workspaceWrite".into());
+    given.next_permission_mode = Some("workspaceWrite".into());
+    given.granted_access = Some(GrantedAccess {
+        holder: GrantHolder::Turn,
+        turn_mode: Some("readOnly".into()),
+        workspace_edits: true,
+    });
+    assert!(
+        catalog(&given, provider)
+            .permission_modes
+            .iter()
+            .any(|mode| mode
+                .description
+                .contains("Files in this chat’s folder can change now."))
+    );
     mirror.update("s", &held, false).unwrap();
 
     // What a turn that asks is asked about goes by YOLO at once.
