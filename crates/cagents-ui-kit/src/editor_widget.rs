@@ -39,10 +39,10 @@ use cosmic::iced::advanced::{
     text::{self, Ellipsize, LineHeight, Text, Wrapping},
     widget::{self, Widget, operation},
 };
+use cosmic::iced::widget::scrollable;
 pub use cosmic::iced::widget::text_editor::{
     Action, Binding, Cursor, Edit, KeyPress, Line, LineEnding, Motion, Position, Selection,
 };
-use cosmic::iced::widget::scrollable;
 use cosmic::iced::widget::text_editor::{Catalog, Status, Style, StyleFn};
 use cosmic::iced::{
     Border, Element, Event, Length, Padding, Pixels, Point, Rectangle, Size, Vector, alignment,
@@ -3668,10 +3668,7 @@ where
         if state.scrollbar_grab.is_some() || state.horizontal_grab.is_some() {
             return mouse::Interaction::Scroller;
         }
-        let Some(point) = cursor
-            .position()
-            .filter(|point| _viewport.contains(*point))
-        else {
+        let Some(point) = cursor.position().filter(|point| _viewport.contains(*point)) else {
             return mouse::Interaction::default();
         };
         // The rails lie in the padding around the text.

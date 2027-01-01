@@ -2279,8 +2279,7 @@ fn a_deferred_inspector_leaves_the_pane_only_its_toggle() {
     assert!(app.pane_shows_inspector_toggle(card));
     let toggle = mounted_toggle(&app, card, narrow).expect("the toggle is drawn");
     assert!(
-        (narrow.width - (toggle.x + toggle.width))
-            <= CORNER_INSET + 0.5,
+        (narrow.width - (toggle.x + toggle.width)) <= CORNER_INSET + 0.5,
         "at the pane's right edge: {toggle:?}"
     );
     assert!((toggle.y - TOGGLE_INSET).abs() <= 0.5, "{toggle:?}");
