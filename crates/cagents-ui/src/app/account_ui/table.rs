@@ -1049,6 +1049,11 @@ fn heading<'a>(
         );
     }
     controls.push(provider_menu(state, provider));
+    let actions_width = if controls.len() > 1 {
+        HEADING_ACTIONS_WIDTH
+    } else {
+        ACTIONS_WIDTH
+    };
     let controls = widget::row::with_children(controls)
         .spacing(design::GRID_UNIT)
         .align_y(Alignment::Center);
@@ -1066,10 +1071,10 @@ fn heading<'a>(
                 )
             })
             .collect();
-        // The heading's controls are wider than a row's, so they take
-        // their room from the last title's cell rather than moving it.
+        // When the heading has a second control beside its menu, it takes the
+        // extra room from the last title's cell rather than shifting columns.
         if let Some((width, _)) = cells.last_mut() {
-            *width -= HEADING_ACTIONS_WIDTH - ACTIONS_WIDTH;
+            *width = (*width - (actions_width - ACTIONS_WIDTH)).max(0.0);
         }
     }
     line(
@@ -1079,10 +1084,10 @@ fn heading<'a>(
         name.into(),
         cells,
         widget::container(controls)
-            .width(HEADING_ACTIONS_WIDTH)
+            .width(actions_width)
             .align_x(iced::alignment::Horizontal::Right)
             .into(),
-        HEADING_ACTIONS_WIDTH,
+        actions_width,
         design::ROW_HEIGHT,
     )
 }
