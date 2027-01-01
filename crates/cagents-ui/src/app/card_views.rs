@@ -337,7 +337,10 @@ impl Cagents {
                 self.cards.get(&id),
                 Some(CardRuntime::Repository(runtime)) if runtime.selected_path().is_some()
             );
-        let browser_external_only = self.browser_is_external_only();
+        // A page still showing keeps its controls should the integrated
+        // browser become unavailable behind it.
+        #[cfg(target_os = "linux")]
+        let browser_external_only = browser_runtime.is_none() && self.browser_is_external_only();
         let browser_toolbar: Option<Element<'a, Message>> = browser_session.map(|session| {
             #[cfg(target_os = "linux")]
             if !browser_external_only {
@@ -532,7 +535,6 @@ impl Cagents {
                 ));
                 return widget::column::with_children(rows).into();
             }
-            let _ = browser_external_only;
             let agent_indicator = self.browser_agent_indicator(id, session.id);
             let address = chrome
                 .map(|chrome| chrome.caption.as_str())
@@ -1297,6 +1299,26 @@ mod browser_toolbar_tests {
             app.durable.cards[0].kind, saved_before,
             "saved browser descriptor must be preserved when integrated browser is unavailable"
         );
+    }
+
+    #[test]
+    fn a_live_page_keeps_its_toolbar_when_the_browser_becomes_unavailable() {
+        let (mut app, card) = super::super::tests::app_showing_a_page();
+        let missing = MissingWaylandProtocols::from_advertised([]);
+        drop(app.browser_factory_unavailable(BrowserUnavailable::MissingProtocols(missing)));
+        assert!(app.browser_is_external_only());
+        assert!(matches!(
+            app.cards.get(&card),
+            Some(CardRuntime::Browser(_))
+        ));
+
+        let (buttons, _, _) = control_names_and_text(&app, card);
+        for kept in ["Back", "Forward", "Reload"] {
+            assert!(
+                buttons.iter().any(|(label, _)| label == kept),
+                "a live page should keep {kept}: {buttons:?}"
+            );
+        }
     }
 
     #[test]

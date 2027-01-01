@@ -178,8 +178,14 @@ impl Downloads {
         self.0.clear();
     }
 
-    fn has_clearable(&self) -> bool {
-        self.0.iter().any(|download| download.stage.clearable())
+    /// Whether clearing them together saves anything over the one row's own
+    /// Dismiss.
+    fn several_clearable(&self) -> bool {
+        self.0
+            .iter()
+            .filter(|download| download.stage.clearable())
+            .nth(1)
+            .is_some()
     }
 
     fn all_clearable(&self) -> bool {
@@ -695,7 +701,7 @@ impl Cagents {
             "Clear completed"
         };
         let header: Option<Element<'_, Message>> =
-            self.browser_downloads.has_clearable().then(|| {
+            self.browser_downloads.several_clearable().then(|| {
                 widget::container(
                     widget::row::with_children(vec![
                         crate::design::caption("Downloads")
@@ -1630,6 +1636,15 @@ mod tests {
             },
         ));
         drop(app.update_browser_download(Action::Saved(saved, Ok(saved_target))));
+
+        // One row has its own Dismiss.
+        let buttons = strip_buttons(&app);
+        assert!(
+            !buttons
+                .iter()
+                .any(|(label, _, _)| label == "Clear completed" || label == "Dismiss all"),
+            "no bulk-clear button for a single clearable row: {buttons:?}"
+        );
 
         let failed = DownloadId::fixture(502);
         drop(started(&mut app, failed, true));
