@@ -1757,6 +1757,68 @@ fn copying_soft_wrapped_rows_preserves_spaces_and_hard_breaks() {
     );
 }
 
+/// `text` as the grid holds it: a wide character's second cell is blank, and
+/// so is a cell where `text` has a `\0`.
+fn wide_cells(text: &str, wrapped: bool) -> Arc<RowSnapshot> {
+    let mut cells = Vec::new();
+    for character in text.chars() {
+        if character == '\0' {
+            cells.push(CellSnapshot::default());
+            continue;
+        }
+        cells.push(CellSnapshot {
+            text: CellText::new(&character.to_string()),
+            ..CellSnapshot::default()
+        });
+        if unicode_width::UnicodeWidthChar::width(character) == Some(2) {
+            cells.push(CellSnapshot::default());
+        }
+    }
+    Arc::new(RowSnapshot {
+        cells,
+        wrapped,
+        hyperlinks: Vec::new(),
+    })
+}
+
+/// A wide character with one cell left to it goes on in the next row, and the
+/// cell it leaves blank is no space the program printed.
+#[test]
+fn copying_a_line_broken_before_a_wide_character_adds_no_space() {
+    let rows = vec![wide_cells("日本語\0", true), wide_cells("文字 x", false)];
+    let grid = selection_grid(&rows, 7);
+    assert_eq!(selection_text(grid, (at(7, 0), at(8, 5))), "日本語文字 x");
+    // Nor is it one where the view ends with its row.
+    let last = selection_grid(&rows[..1], 7);
+    assert_eq!(selection_text(last, (at(7, 0), at(7, 6))), "日本語");
+    // One that fits to the edge leaves no cell, and a blank one before
+    // anything else is a space.
+    let rows = vec![wide_cells("a日本語", true), wide_cells("文字", false)];
+    let grid = selection_grid(&rows, 7);
+    assert_eq!(selection_text(grid, (at(7, 0), at(8, 3))), "a日本語文字");
+    let rows = vec![wide_cells("word\0", true), wide_cells("next", false)];
+    let grid = selection_grid(&rows, 5);
+    assert_eq!(selection_text(grid, (at(7, 0), at(8, 3))), "word next");
+}
+
+#[test]
+fn a_link_broken_before_a_wide_character_is_one_link() {
+    let snapshot = RenderSnapshot {
+        lines: vec![
+            wide_cells("see docs/a\0", true),
+            wide_cells("界.md now", false),
+        ]
+        .into(),
+        ..RenderSnapshot::empty()
+    };
+    for (row, column) in [(0, 6), (0, 10), (1, 0), (1, 1), (1, 4)] {
+        let link = links::at(&snapshot, row, column, std::path::Path::new("/repo"))
+            .unwrap_or_else(|| panic!("a link at {row}:{column}"));
+        assert_eq!(link.url.as_str(), "file:///repo/docs/a%E7%95%8C.md");
+        assert_eq!(link.spans, vec![(0, 4, 11), (1, 0, 5)]);
+    }
+}
+
 /// Mac keyboards have no Insert key, so macOS binds no Insert chords.
 #[cfg(target_os = "linux")]
 #[test]
