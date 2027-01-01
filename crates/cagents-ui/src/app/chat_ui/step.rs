@@ -177,19 +177,6 @@ pub(super) fn expanded_row_container<'a>(
         .into()
 }
 
-/// Whether `content` is a `"Context compacted"` boundary notice rather than
-/// an ordinary tool or delivery row.
-pub(super) fn is_compaction_notice(content: &ItemContent) -> bool {
-    matches!(
-        content,
-        ItemContent::Delivery {
-            kind: chat::DeliveryKind::Notice,
-            summary,
-            ..
-        } if summary.trim() == "Context compacted"
-    )
-}
-
 /// The rail a turn's steps hang from, and the space between it and them.
 ///
 /// A continuous hairline down the left of the strip is what turns a list of
@@ -1398,10 +1385,10 @@ impl Runtime {
         })
     }
 
-    /// Renders a `"Context compacted"` notice as a structural horizontal-rule
-    /// boundary divider rather than as another tool row. If the provider
-    /// attached a compaction summary body, clicking the centred label discloses
-    /// it in the standard expanded-row surface.
+    /// Renders the [notice of a compaction](chat::COMPACTED_NOTICE) as a
+    /// structural horizontal-rule boundary divider rather than as another tool
+    /// row. If the provider attached a compaction summary body, clicking the
+    /// centred label discloses it in the standard expanded-row surface.
     pub(super) fn compaction_divider_view(
         &self,
         item: &chat::Item,
@@ -1413,7 +1400,7 @@ impl Runtime {
             ItemContent::Delivery { body, .. } if !body.trim().is_empty()
         );
         let open = has_body && self.row_expanded(item);
-        let label = design::description("Context compacted")
+        let label = design::description(chat::COMPACTED_NOTICE)
             .width(Length::Shrink)
             .wrapping(iced::widget::text::Wrapping::None)
             .class(cosmic::theme::Text::Custom(design::timeline_text));
@@ -1623,7 +1610,7 @@ impl Runtime {
         settings: markdown::Settings,
         status: Option<disclosure::Status>,
     ) -> Element<'static, Message> {
-        if is_compaction_notice(&item.content) {
+        if chat::is_compacted_notice(&item.content) {
             return self.compaction_divider_view(item, cached, settings);
         }
         // Where the turn was stopped: a marker with nothing to disclose and

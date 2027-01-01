@@ -348,6 +348,33 @@ impl Rollout {
         (items, finished)
     }
 
+    /// Whether Codex took turns back at some time, which the
+    /// [items](Self::read) don't say: they still have those turns.
+    pub fn took_turns_back(&self) -> std::io::Result<bool> {
+        // In a message these quotes would be escaped.
+        const RECORD: &[u8] = b"\"type\":\"thread_rolled_back\"";
+        let finder = memchr::memmem::Finder::new(RECORD);
+        let mut reader = self.span(0, self.bytes());
+        let mut buffer = vec![0; 256 * 1024];
+        let mut kept = 0;
+        loop {
+            let read = match reader.read(&mut buffer[kept..]) {
+                Ok(0) => return Ok(false),
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            let end = kept + read;
+            if finder.find(&buffer[..end]).is_some() {
+                return Ok(true);
+            }
+            // The record can begin at the end of what was read.
+            let rest = end.saturating_sub(RECORD.len() - 1);
+            buffer.copy_within(rest..end, 0);
+            kept = end - rest;
+        }
+    }
+
     /// What the turn did after the message its sender gave the ID `message`
     /// (`clientUserMessageId`), or `None` if it isn't there.
     pub fn after_message(&self, message: &str) -> std::io::Result<Option<After>> {
@@ -1681,7 +1708,7 @@ fn parse_rows(
                 (
                     Role::System,
                     notice(
-                        "Context compacted",
+                        crate::chat::COMPACTED_NOTICE,
                         payload["message"].as_str().unwrap_or_default(),
                     ),
                 ),
@@ -2420,6 +2447,29 @@ mod tests {
         }
         assert_eq!(read.concat(), whole);
         assert!(pages.earlier().unwrap().is_empty());
+    }
+
+    /// Wherever in the file it stands, and never for what a message says.
+    #[test]
+    fn a_rollout_says_that_turns_were_taken_back() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("rollout.jsonl");
+        let back =
+            json!({"type":"event_msg","payload":{"type":"thread_rolled_back","num_turns":1}})
+                .to_string();
+        let quoted = message("user", &back).to_string();
+        for before in [0, 1, 256 * 1024 - back.len() / 2, 600 * 1024] {
+            for (record, taken) in [(&back, true), (&quoted, false)] {
+                let padding = "x".repeat(before);
+                std::fs::write(&path, format!("{padding}\n{record}\n{{}}\n")).unwrap();
+                let rollout = Rollout::open(&path).unwrap();
+                assert_eq!(
+                    rollout.took_turns_back().unwrap(),
+                    taken,
+                    "{before}: {record}"
+                );
+            }
+        }
     }
 
     #[test]

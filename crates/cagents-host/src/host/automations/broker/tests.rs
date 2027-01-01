@@ -1900,20 +1900,26 @@ impl OneChat {
 
     /// Starts a run and hands it to its agent.
     fn start(&self, now: u64) -> crate::agent_execution::Accepted {
+        self.start_with(None, now)
+    }
+
+    /// Starts a run with the `input` its trigger brought.
+    fn start_with(&self, input: Option<&str>, now: u64) -> crate::agent_execution::Accepted {
+        let current = self.saved();
         let accepted = self
             .registry
             .lock()
             .unwrap()
             .claim_automation(
-                self.automation.id,
-                self.automation.execution_revision,
+                current.id,
+                current.execution_revision,
                 None,
                 Trigger::Manual {
                     request: Uuid::new_v4(),
                 },
                 None,
                 true,
-                None,
+                input,
                 now,
             )
             .unwrap()
@@ -2076,6 +2082,161 @@ fn an_automation_keeps_its_chat_once_its_provider_ended_after_a_run() {
     assert_eq!(fixture.release(first.id).reuse_agent, Some(first.agent));
     assert_eq!(fixture.firing(first.id).state, FiringState::Succeeded);
     assert_eq!(fixture.start(400).agent.id, first.agent);
+}
+
+/// A chat is sent the automation's instructions once, and then only what is
+/// new, for as long as its provider's record has them. Changed ones are sent
+/// whole again, and said to be in place of the others.
+#[test]
+fn a_chat_is_sent_its_instructions_once() {
+    use crate::chat::run_again;
+    if agent_execution::tests::isolated(
+        "host::automations::broker::tests::a_chat_is_sent_its_instructions_once",
+    )
+    .is_some()
+    {
+        return;
+    }
+    const RULES: &str = "Look at the release";
+    let fixture = OneChat::with(SessionMode::Reuse, Some(RULES));
+    std::fs::write(fixture.root.join("capture-user-frames"), "").unwrap();
+    let id = fixture.automation.id;
+    let message = |frame: &str| {
+        let frame: serde_json::Value = serde_json::from_str(frame).unwrap();
+        let content = &frame["message"]["content"];
+        content
+            .as_str()
+            .or_else(|| content[0]["text"].as_str())
+            .unwrap()
+            .to_owned()
+    };
+    let frames = || std::fs::read_to_string(fixture.root.join("user-frames")).unwrap();
+    // The fixture's provider keeps no conversation.
+    let agent = std::cell::Cell::new(None);
+    let save = |extra: &str| {
+        let chat = fixture.chat_id(agent.get().unwrap());
+        let handle = fixture.host.lock().unwrap().chats[&chat].handle();
+        let conversation = handle.confirmed_session_id().unwrap();
+        let project = fixture.automation.definition.agent.target.directory.clone();
+        let project: String = project
+            .to_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let history = fixture.root.join("home/.claude/projects").join(project);
+        std::fs::create_dir_all(&history).unwrap();
+        let mut parent = None::<String>;
+        let mut saved = String::new();
+        for line in frames().lines().chain((!extra.is_empty()).then_some(extra)) {
+            let uuid = Uuid::new_v4().to_string();
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            record["uuid"] = uuid.clone().into();
+            record["parentUuid"] = parent.into();
+            record["sessionId"] = conversation.clone().into();
+            record["timestamp"] = "2026-12-01T00:00:00Z".into();
+            saved.push_str(&format!("{record}\n"));
+            parent = Some(uuid);
+        }
+        std::fs::write(history.join(format!("{conversation}.jsonl")), saved).unwrap();
+    };
+    let mut now = 200;
+    let mut run = |input: Option<&str>| {
+        now += 100;
+        let accepted = fixture.start_with(input, now);
+        let run = agent_execution::tests::settled(&fixture.host, accepted.run.id);
+        assert_eq!(
+            run.state,
+            crate::agent_execution::State::Succeeded,
+            "{run:?}"
+        );
+        let first = agent.replace(Some(run.agent));
+        assert!(first.is_none_or(|first| first == run.agent), "one chat");
+        fixture.release(run.id);
+        // What is kept of the run is the whole of it.
+        let kept = fixture
+            .registry
+            .lock()
+            .unwrap()
+            .agent_request(run.id)
+            .unwrap();
+        (kept.prompt, message(frames().lines().last().unwrap()))
+    };
+
+    let (_, sent) = run(Some("v1 is out"));
+    assert_eq!(sent, format!("{RULES}\n\nv1 is out"));
+    let (_, sent) = run(None);
+    assert_eq!(sent, RULES, "nothing says that the chat has them");
+
+    save("");
+    let (kept, sent) = run(Some("v2 is out"));
+    assert_eq!(sent, run_again::of(id, Some("v2 is out")));
+    assert_eq!(kept, format!("{RULES}\n\nv2 is out"));
+    save("");
+    assert_eq!(run(None).1, run_again::of(id, None));
+
+    save(r#"{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"So far"}}"#);
+    assert_eq!(run(None).1, RULES, "the chat was summarized");
+
+    save("");
+    let edit = |prompt: &str| {
+        let mut registry = fixture.registry.lock().unwrap();
+        let (current, identity) = registry.automation_for_start(id).unwrap();
+        let mut definition = current.definition.clone();
+        definition.prompt = prompt.into();
+        let edited = registry
+            .edit_automation(id, current.revision, definition, 150, identity)
+            .unwrap();
+        if !edited.enabled {
+            registry
+                .set_automation_enabled(id, edited.revision, Some(fixture.due.clone()), true, 150)
+                .unwrap();
+        }
+    };
+    edit("Only report");
+    assert_eq!(run(None).1, run_again::replacing("Only report"));
+    save("");
+    assert_eq!(run(None).1, run_again::of(id, None));
+    edit(RULES);
+    save("");
+    assert_eq!(run(None).1, run_again::replacing(RULES));
+
+    // It can read them again, as it is told to where it has lost them, also
+    // without an open project, as the bots of none are.
+    let (authority, other) = {
+        let mut registry = fixture.registry.lock().unwrap();
+        let session = registry
+            .agent(agent.get().unwrap())
+            .unwrap()
+            .session
+            .unwrap()
+            .id();
+        let (own, identity) = registry.automation_for_start(id).unwrap();
+        let other = registry
+            .create_automation(own.definition.clone(), 160, identity)
+            .unwrap();
+        registry
+            .apply(&crate::workspace_model::ModelEdit::CloseProject {
+                repository: own.definition.agent.target.repository,
+            })
+            .unwrap();
+        (
+            registry.retained_agent_authority(session).unwrap(),
+            other.id,
+        )
+    };
+    let show = |id| {
+        service::process_under_control(
+            &fixture.host,
+            authority.clone(),
+            crate::automations::Request::Show { id },
+        )
+    };
+    let crate::automations::Response::Automation(own) = show(id).unwrap() else {
+        panic!("it is shown");
+    };
+    assert_eq!(own.definition.prompt, RULES);
+    assert!(show(other).is_err(), "another's are not its to read");
 }
 
 /// So can one that a daemon started since doesn't host.

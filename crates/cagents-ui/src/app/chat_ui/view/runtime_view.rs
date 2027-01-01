@@ -2883,7 +2883,7 @@ impl Runtime {
                 // The subagent's own messages to it open its exchanges; the
                 // rest of its work keeps the main transcript's rhythm.
                 let rhythm = if delivery {
-                    if step::is_compaction_notice(&item.content) {
+                    if chat::is_compacted_notice(&item.content) {
                         Rhythm::Block
                     } else {
                         Rhythm::Line

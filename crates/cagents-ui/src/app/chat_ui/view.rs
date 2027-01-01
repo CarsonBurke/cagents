@@ -1060,7 +1060,7 @@ impl Rhythm {
             (ItemContent::Text { .. } | ItemContent::Image { .. }, _) => Self::Block,
             // A compaction boundary divider separates the work before and after
             // compaction with full block breathing room, not tight line pitch.
-            (content, _) if step::is_compaction_notice(content) => Self::Block,
+            (content, _) if chat::is_compacted_notice(content) => Self::Block,
             // A step, or a notice the grouping placed among the prose, is
             // drawn as a step's row.
             _ => Self::Line,

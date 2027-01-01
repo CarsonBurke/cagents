@@ -7378,7 +7378,7 @@ fn synthetic_context_history_preserves_opaque_context_without_rewriting_source()
         vec!["raw-summary:0"]
     );
     assert!(
-        matches!(&contexts[0].content, ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body: original } if from.is_empty() && sender.is_empty() && summary == COMPACTED && original.as_bytes() == body.as_bytes())
+        matches!(&contexts[0].content, ItemContent::Delivery { kind: DeliveryKind::Notice, from, sender, summary, body: original } if from.is_empty() && sender.is_empty() && summary == crate::chat::COMPACTED_NOTICE && original.as_bytes() == body.as_bytes())
     );
     source.rewind().unwrap();
     let mut after = String::new();
