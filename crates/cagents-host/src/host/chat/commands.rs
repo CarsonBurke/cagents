@@ -1272,13 +1272,13 @@ pub(super) fn prepare_client_resume(
     source: Session,
     pane: Option<&crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<Session, ProtocolError> {
-    let expects_parked = upgrade_resolution::expects_parked_prepare(
+    let expects_stopped = upgrade_resolution::expects_stopped_prepare(
         &host.lock().unwrap_or_else(|p| p.into_inner()),
         client,
         &source,
     );
     if client != super::super::agent_execution::EXECUTION_CLIENT
-        && let Some(session) = codex_reconnect::reopen_parked(host, &source, pane, false)?
+        && let Some(session) = codex_reconnect::reopen_stopped(host, &source, pane, false)?
     {
         // The exact stopped lookup and explicit preparation share a
         // connection. Give its next Attach the ordinary same-epoch path.
@@ -1292,9 +1292,9 @@ pub(super) fn prepare_client_resume(
         }
         return Ok(session);
     }
-    if expects_parked {
+    if expects_stopped {
         return Err(retryable_unavailable(
-            "The paused Codex conversation changed before it could reopen. Try connecting again.",
+            "The stopped Codex conversation changed before it could reopen. Try connecting again.",
         ));
     }
     prepare_resume(host, source, pane, None, false)
