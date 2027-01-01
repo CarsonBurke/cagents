@@ -42,7 +42,7 @@ impl State {
         if firing.state.is_active() && run.chat_detached {
             page.push(crate::design::caption("This chat is now managed from its own pane.").into());
         }
-        if let Err(Some(reason)) = run_agent_for_open(run) {
+        if let Err(Some(reason)) = run_opens(run) {
             page.push(crate::design::caption(reason).into());
         }
         // One that moved to another account says so among its reasons.
@@ -255,9 +255,7 @@ fn run_actions<'a>(run: &RunDetail, busy: bool) -> Element<'a, Action> {
     let mut actions = vec![
         crate::ui_controls::button::secondary("Open agent")
             .id(open_run_agent_id(firing.id))
-            .on_press_maybe(
-                (!busy && run_agent_for_open(run).is_ok()).then_some(Action::OpenSession),
-            )
+            .on_press_maybe((!busy && run_opens(run).is_ok()).then_some(Action::OpenSession))
             .into(),
     ];
     // It goes with the run, so it is last: nothing moves under the pointer

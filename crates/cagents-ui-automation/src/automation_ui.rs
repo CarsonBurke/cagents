@@ -543,6 +543,33 @@ fn run_agent_for_open(detail: &RunDetail) -> Result<&Agent, Option<&'static str>
     Ok(agent)
 }
 
+/// The run's agent if it was closed and its conversation is still kept, which
+/// then opens as a closed chat does.
+pub fn closed_run_chat(detail: &RunDetail) -> Option<&Agent> {
+    let agent = detail.agent.as_ref().filter(|agent| {
+        agent.closed
+            && agent.spec.surface == Surface::Chat
+            && agent.origin
+                == (Origin::Automation {
+                    id: detail.firing.automation,
+                })
+    })?;
+    let Some(crate::agent_execution::HostedSession::Chat(session)) = &agent.session else {
+        return None;
+    };
+    let conversation = session.launch.session_id.as_deref()?;
+    (!conversation.is_empty()).then_some(agent)
+}
+
+/// Whether the run's chat or terminal opens, or why not, as
+/// [`run_agent_for_open`] has it.
+fn run_opens(detail: &RunDetail) -> Result<(), Option<&'static str>> {
+    match run_agent_for_open(detail) {
+        Err(why) if closed_run_chat(detail).is_none() => Err(why),
+        _ => Ok(()),
+    }
+}
+
 fn can_cancel_run(detail: &RunDetail) -> bool {
     detail.firing.state.is_active() && !detail.chat_detached
 }
@@ -3336,7 +3363,7 @@ impl State {
             Action::CancelRun { automation, firing } => {
                 self.cancellable_run(*automation, *firing).is_some()
             }
-            Action::OpenSession => self.run.as_ref().and_then(openable_run_agent).is_some(),
+            Action::OpenSession => self.run.as_ref().is_some_and(|run| run_opens(run).is_ok()),
             Action::CancelEdit
             | Action::Save
             | Action::SaveAndEnable
@@ -6339,11 +6366,7 @@ impl State {
                 }
             }
             Action::OpenSession => {
-                if let Some(run) = self
-                    .run
-                    .as_ref()
-                    .filter(|run| openable_run_agent(run).is_some())
-                {
+                if let Some(run) = self.run.as_ref().filter(|run| run_opens(run).is_ok()) {
                     return self
                         .request(Pending::OpenRun, Request::ShowFiring { id: run.firing.id });
                 }

@@ -1,6 +1,8 @@
 use super::bot_place::BotPlace;
 use super::*;
-use crate::automation_ui::{Action, BotAction, Effect, TargetChoice, openable_run_agent};
+use crate::automation_ui::{
+    Action, BotAction, Effect, TargetChoice, closed_run_chat, openable_run_agent,
+};
 use cosmic::iced::futures::SinkExt;
 
 mod kept;
@@ -660,8 +662,26 @@ impl Cagents {
         None
     }
 
+    /// Opens the conversation of `agent`, which the run `firing` had and which
+    /// was closed since: as this window kept it, or else as its provider has it.
+    fn open_closed_run_chat(
+        &mut self,
+        agent: &crate::agent_execution::Agent,
+        firing: &crate::automations::Firing,
+    ) -> Task<Message> {
+        let card = CardId::from_uuid(agent.id.as_uuid());
+        self.bot_places.runs.insert(card, firing.automation);
+        if let Some(closed) = self.closed_pane(card).cloned()
+            && let Some(reopened) = self.try_reopen_closed_chat(&closed, true)
+        {
+            return reopened;
+        }
+        super::resume_ui::saved_chat_of_agent(agent, firing.name.clone())
+            .map_or_else(Task::none, |saved| self.resume_saved_conversation(saved))
+    }
+
     /// Reopens or mounts a live persistent bot's agent pane directly when
-    /// explicitly chosen from the sidebar. Clears any local close tombstone
+    /// explicitly chosen in the sidebar or a run. Clears any local close tombstone
     /// instead of rejecting automation panes, and returns `None` silently when
     /// a project-scoped bot's project/worktree is closed so `open_bot` can
     /// fall back to `open_automation(id)` without a stale red error toast.
@@ -1524,6 +1544,9 @@ impl Cagents {
                 {
                     return Task::none();
                 }
+                if let Some(agent) = closed_run_chat(&detail) {
+                    return self.open_closed_run_chat(agent, &detail.firing);
+                }
                 let Some(agent) = openable_run_agent(&detail) else {
                     self.status = Some(TransientNotice::warning(
                         Raised::Asked,
@@ -1531,7 +1554,16 @@ impl Cagents {
                     ));
                     return Task::none();
                 };
-                self.open_agent_pane(agent, " Its result remains available in run history.")
+                // One closed here comes back, as it does from the bot's row.
+                let card = CardId::from_uuid(agent.id.as_uuid());
+                let reopened = (self.closed_pane(card).is_some()
+                    || self.shared_views.closed.contains(&card))
+                .then(|| self.open_live_bot_agent(agent))
+                .flatten();
+                reopened
+                    .or_else(|| {
+                        self.open_agent_pane(agent, " Its result remains available in run history.")
+                    })
                     .unwrap_or_else(Task::none)
             }
             Some(Effect::ReviewProposal { id, revision }) => {
