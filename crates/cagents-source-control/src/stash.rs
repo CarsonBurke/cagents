@@ -37,6 +37,8 @@ pub(crate) struct Stashes<'a, E> {
 /// One entry of the list, newest first, as Git's own commands count them.
 struct Entry {
     oid: String,
+    parent: Option<String>,
+    untracked: Option<String>,
     unix_seconds: i64,
     subject: String,
 }
@@ -176,6 +178,11 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
                 let (branch, message) = described(&entry.subject);
                 Some(Stash {
                     oid: Oid::parse(&entry.oid).ok()?,
+                    parent: entry.parent.as_deref().and_then(|oid| Oid::parse(oid).ok()),
+                    untracked: entry
+                        .untracked
+                        .as_deref()
+                        .and_then(|oid| Oid::parse(oid).ok()),
                     branch,
                     message,
                     unix_seconds: entry.unix_seconds,
@@ -195,7 +202,7 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
             "-z",
             "--no-show-signature",
             "--encoding=UTF-8",
-            "--format=%H%x00%ct%x00%gs",
+            "--format=%H%x00%P%x00%ct%x00%gs",
         ];
         let output = self.repository.run_checked(
             &self
@@ -206,11 +213,17 @@ impl<'a, E: ProcessExecutor> Stashes<'a, E> {
         let listed = String::from_utf8_lossy(&output.stdout);
         let mut fields = listed.split('\0');
         let mut entries = Vec::new();
-        while let (Some(oid), Some(time), Some(subject)) =
-            (fields.next(), fields.next(), fields.next())
+        while let (Some(oid), Some(parents), Some(time), Some(subject)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
         {
+            let mut parents = parents.split_whitespace();
+            let parent = parents.next().map(str::to_owned);
+            let _index = parents.next();
+            let untracked = parents.next().map(str::to_owned);
             entries.push(Entry {
                 oid: oid.to_owned(),
+                parent,
+                untracked,
                 unix_seconds: time.parse().unwrap_or_default(),
                 subject: subject.to_owned(),
             });

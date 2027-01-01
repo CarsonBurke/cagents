@@ -97,6 +97,9 @@ pub(super) struct CloseIntent {
     /// shared terminal whose worker this window never saw: what runs it may
     /// be another window's.
     leaves_running: bool,
+    /// Whether this terminal belongs to a chat/agent rather than a standalone
+    /// shell, so active-process close copy only mentions a chat when one exists.
+    belongs_to_chat: bool,
     restore_keyboard_nav: bool,
 }
 
@@ -139,8 +142,10 @@ impl CloseIntent {
             UNCONFIRMED_LEAVING_CLOSE
         } else if self.unconfirmed {
             UNCONFIRMED_CLOSE
-        } else {
+        } else if self.belongs_to_chat {
             "Closing stops what this terminal, or the chat it belongs to, is still running."
+        } else {
+            "Closing stops what is still running in this terminal."
         })
     }
 
@@ -1287,6 +1292,7 @@ impl Cagents {
                 leaves_running: false,
                 active: uncertain && !probe_only,
                 detail: None,
+                belongs_to_chat: self.holds_agent(card),
                 restore_keyboard_nav: self.core.keyboard_nav(),
             });
             if self
@@ -1450,6 +1456,7 @@ impl Cagents {
             probe_only: false,
             generation: 0,
             restore_card: self.workspace.focused(),
+            belongs_to_chat: self.holds_agent(card),
             restore_keyboard_nav: self.core.keyboard_nav(),
             pending: false,
             active: detail.is_none(),
@@ -1484,6 +1491,7 @@ impl Cagents {
             probe_only: false,
             generation: 0,
             restore_card: self.workspace.focused(),
+            belongs_to_chat: self.holds_agent(card),
             restore_keyboard_nav: self.core.keyboard_nav(),
             pending: false,
             active: false,
@@ -2418,24 +2426,25 @@ impl Cagents {
         // the cancel id so focus traversal stays one rule for both shapes.
         // Keeping the pane stays the focused, first choice; closing beside
         // processes Close couldn't rule out is the deliberate one.
-        let buttons = if intent.offers_leaving() {
-            vec![super::dialog_ui::confirmation_actions(
+        let actions = if intent.offers_leaving() {
+            super::dialog_ui::confirmation_actions(
                 crate::ui_controls::button::secondary("Keep pane")
                     .id(cancel_id())
                     .on_press_maybe((!intent.pending).then_some(Message::CancelTerminalClose)),
                 crate::ui_controls::button::destructive("Close anyway")
                     .id(confirm_id())
                     .on_press_maybe((!intent.pending).then_some(Message::ConfirmTerminalClose)),
-            )]
+            )
         } else if intent.detail.is_some() {
-            vec![
-                crate::ui_controls::button::primary("Dismiss")
+            super::dialog_ui::closing_actions(
+                None,
+                [crate::ui_controls::button::primary("Dismiss")
                     .id(cancel_id())
                     .on_press_maybe((!intent.pending).then_some(Message::CancelTerminalClose))
-                    .into(),
-            ]
+                    .into()],
+            )
         } else {
-            vec![super::dialog_ui::confirmation_actions_beside(
+            super::dialog_ui::confirmation_actions_beside(
                 intent
                     .offers_dont_ask_again()
                     .then(|| self.dont_ask_again_control(QUESTION, !intent.pending)),
@@ -2447,14 +2456,14 @@ impl Cagents {
                     .on_press_maybe(
                         (!intent.pending && intent.active).then_some(Message::ConfirmTerminalClose),
                     ),
-            )]
+            )
         };
         // A long reason the daemon kept the pane scrolls; the answers stay
         // in reach.
         Some(super::dialog_ui::confirmation_surface(
             intent.question(),
             widget::column::with_children(rows).spacing(space::M),
-            widget::row::with_children(buttons).spacing(space::S),
+            actions,
             560.0,
         ))
     }
@@ -2520,13 +2529,13 @@ fn format_unconfirmed_exited_detail(
     const LISTED_PROCESSES: usize = 5;
     if processes.is_empty() {
         tracing::warn!(%reason, "exited terminal cleanup remained unconfirmed with no listed processes");
-        return "This terminal's shell exited, but Cagents couldn't confirm that its background processes ended, so it won't stop them. Try closing again, or close the pane anyway to leave them running.".to_owned();
+        return "The shell has ended, but background processes may still be running. Close the pane anyway to leave them running, or keep it open and try again.".to_owned();
     }
     let mut lines = vec![
         if processes.iter().all(|process| process.proved) {
-            "This terminal's shell ended, but these processes run as another user, so Cagents can't stop them:"
+            "The shell has ended, but these processes run as another user and can't be stopped here:"
         } else {
-            "This terminal's shell exited, but Cagents can't prove these processes belong to it, so it won't stop them:"
+            "The shell has ended, but these processes may still be running in the background and won't be stopped:"
         }
         .to_owned(),
     ];
@@ -2550,7 +2559,7 @@ fn format_unconfirmed_exited_detail(
     }
     lines.push(String::new());
     lines.push(
-        "End them yourself and close again, or close the pane anyway to leave them running."
+        "Stop them yourself and try again, or close the pane anyway to leave them running."
             .to_owned(),
     );
     lines.join("\n")
@@ -3036,6 +3045,7 @@ pub(super) fn release_owed_terminal(
         allow_active: release.allow_active,
         unconfirmed: false,
         leaves_running: false,
+        belongs_to_chat: false,
         restore_keyboard_nav: false,
     };
     // A terminal whose connection was lost is only ever proved gone, as a

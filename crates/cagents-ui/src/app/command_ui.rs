@@ -216,6 +216,7 @@ impl Cagents {
                     action,
                     crate::command_ui::Action::New
                         | crate::command_ui::Action::Edit
+                        | crate::command_ui::Action::Duplicate
                         | crate::command_ui::Action::EditSaved(_)
                         | crate::command_ui::Action::Select(_)
                 ) {

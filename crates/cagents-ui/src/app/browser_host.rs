@@ -301,11 +301,13 @@ impl Cagents {
         }
     }
 
+    pub(super) fn browser_is_external_only(&self) -> bool {
+        BrowserCapability::current() == BrowserCapability::ExternalOnly
+            || self.browser_unavailable_reason().is_some()
+    }
+
     pub(super) fn browser_host_load(&self, card: CardId) -> LoadState {
-        if BrowserCapability::current() == BrowserCapability::ExternalOnly {
-            return LoadState::Unavailable;
-        }
-        if self.browser_unavailable_reason().is_some() {
+        if self.browser_is_external_only() {
             return LoadState::Unavailable;
         }
         match self.cards.get(&card) {

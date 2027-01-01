@@ -44,9 +44,21 @@ pub(super) fn lasting(seconds: u32) -> String {
 
 /// What an agent of `provider` started with permission `mode` is said to have.
 pub fn permission_label(provider: Provider, mode: Option<&str>) -> &str {
-    mode.map_or("The agent's default", |mode| {
+    mode.map_or(crate::launch_form::DEFAULT, |mode| {
         permission_mode::spec_label(provider, mode)
     })
+}
+
+/// How a recorded change is named in the UI, mapping internal "Precheck" terms
+/// to "First command" without changing `LifecycleCause::label` on the wire.
+pub(super) fn change_cause_label(cause: crate::automations::LifecycleCause) -> &'static str {
+    use crate::automations::LifecycleCause;
+    match cause {
+        LifecycleCause::PrecheckInterrupted => "First command interrupted",
+        LifecycleCause::PrecheckRecovered => "First command cleanup recovered",
+        LifecycleCause::PrecheckPaused => "Paused after first command",
+        other => other.label(),
+    }
 }
 
 /// What becomes of runs that come while the one before waits for an answer.
@@ -161,7 +173,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         | Pending::SaveFolder(_)
         | Pending::ResumeFolder(_) => "Updating bot…",
         Pending::History { .. } => "Loading run history…",
-        Pending::Lifecycle { .. } => "Loading lifecycle…",
+        Pending::Lifecycle { .. } => "Loading changes…",
         Pending::ViewRun(_) | Pending::RefreshRun { background: false } => "Loading run…",
         Pending::OpenRun => "Opening agent…",
         // Of the background reads only the automation's own draws progress,
@@ -170,7 +182,7 @@ pub(super) fn progress_label(pending: Pending) -> &'static str {
         Pending::RefreshList | Pending::RefreshLoadedList(_) => "Refreshing bots…",
         Pending::RefreshAutomation => "Refreshing bot…",
         Pending::PauseCause { .. } | Pending::RefreshLifecycle { .. } | Pending::Agreed { .. } => {
-            "Loading lifecycle…"
+            "Loading changes…"
         }
         Pending::RefreshHistory { .. } | Pending::RefreshOlderHistory { .. } => {
             "Refreshing run history…"

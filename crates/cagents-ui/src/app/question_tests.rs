@@ -629,6 +629,8 @@ fn open(question: Question) -> Opened {
             key,
             stash: crate::repository::Stash {
                 oid: crate::repository::Oid::parse("1".repeat(40)).unwrap(),
+                parent: None,
+                untracked: None,
                 branch: None,
                 message: "notes.md".into(),
                 unix_seconds: 0,
@@ -1258,6 +1260,14 @@ fn only_skippable_questions_are_routine() {
         .filter_map(Question::skippable)
         .collect::<Vec<_>>();
     assert_eq!(routine, settings::Confirmation::ALL);
+    for question in [Question::DeleteChannel, Question::DeleteSidebarSelection] {
+        assert_eq!(
+            question.consequence(),
+            Consequence::Requested,
+            "{question:?} has no undo and must always confirm without Don't ask again"
+        );
+        assert_eq!(question.skippable(), None);
+    }
     for question in [
         Question::StopSendingFirstMessage,
         Question::DiscardUnsentMessage,

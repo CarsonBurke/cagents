@@ -452,6 +452,9 @@ pub(super) struct FilteredProject<'a> {
     pub(super) drawn_followed_card: Option<CardId>,
     /// Where the project's name gives way when it does not fit.
     pub(super) name_edge: crate::ui_controls::FadeEdge,
+    /// Whether the list has another project to move this one past, in an
+    /// order that is the projects' own.
+    pub(super) movable: bool,
 }
 
 /// Stable O(N) partition placing non-grouped members before grouped ones.
@@ -903,6 +906,7 @@ pub(super) fn filtered_projects<'a>(
                             nav,
                             drawn_followed_card,
                             name_edge: Default::default(),
+                            movable: false,
                         },
                     ));
             }
@@ -1023,6 +1027,7 @@ pub(super) fn filtered_projects<'a>(
                     nav,
                     drawn_followed_card,
                     name_edge: Default::default(),
+                    movable: false,
                 },
             ))
         })
@@ -1356,15 +1361,20 @@ pub(super) enum InProgressItem<'a> {
     Card(&'a SidebarCard),
 }
 
-impl InProgressRow<'_> {
-    /// Where the row is, as its suffix and accessible name say: the project,
-    /// and for a pane the checkout or the folder it runs in.
-    pub(super) fn place(self) -> String {
-        let within = match self.item {
+impl<'a> InProgressRow<'a> {
+    /// Where a pane runs in its project, or else its folder, as its row says
+    /// after its title under the project's name.
+    pub(super) fn within(self) -> Option<&'a str> {
+        match self.item {
             InProgressItem::Card(card) => card.place(self.project),
             InProgressItem::Channel(_) => None,
-        };
-        match (self.project, within) {
+        }
+    }
+
+    /// Where the row is, as its tooltip and accessible name say: the project,
+    /// and for a pane the checkout or the folder it runs in.
+    pub(super) fn place(self) -> String {
+        match (self.project, self.within()) {
             (Some(project), Some(within)) => format!("{} › {within}", project.name),
             (Some(project), None) => project.name.clone(),
             (None, within) => within.unwrap_or(OTHER_FOLDERS).to_owned(),

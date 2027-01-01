@@ -240,13 +240,15 @@ pub(crate) fn types(event: &cosmic::iced::Event) -> bool {
             modifiers,
             ..
         }) => {
-            !is_chord(*modifiers)
-                && (matches!(
-                    key,
-                    Key::Named(Named::Enter | Named::Backspace | Named::Delete)
-                ) || text
-                    .as_ref()
-                    .is_some_and(|text| !text.is_empty() && !text.chars().any(char::is_control)))
+            crate::text_selection::deletion_motion_for(*modifiers, key, cfg!(target_os = "macos"))
+                .is_some()
+                || (!is_chord(*modifiers)
+                    && (matches!(
+                        key,
+                        Key::Named(Named::Enter | Named::Backspace | Named::Delete)
+                    ) || text.as_ref().is_some_and(|text| {
+                        !text.is_empty() && !text.chars().any(char::is_control)
+                    })))
         }
         Event::InputMethod(event) => matches!(
             event,
@@ -6050,6 +6052,46 @@ fn draw_tip<Message>(
             &layout.bounds(),
         );
     });
+}
+
+#[cfg(test)]
+mod menu_typing_tests {
+    use super::types;
+    use cosmic::iced::{
+        Event,
+        keyboard::{self, Key, Location, Modifiers, key::Named},
+    };
+
+    #[test]
+    fn open_menu_blocks_word_and_line_deletion_chords() {
+        let press = |named: Named, modifiers: Modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+        let word_mod = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        assert!(types(&press(Named::Backspace, Modifiers::empty())));
+        assert!(types(&press(Named::Backspace, word_mod)));
+        assert!(types(&press(Named::Delete, word_mod)));
+        if cfg!(target_os = "macos") {
+            assert!(types(&press(Named::Backspace, Modifiers::LOGO)));
+            assert!(types(&press(Named::Delete, Modifiers::LOGO)));
+        }
+        // Unrelated navigation keys still pass through.
+        assert!(!types(&press(Named::Tab, Modifiers::empty())));
+    }
 }
 
 #[cfg(test)]
