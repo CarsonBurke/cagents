@@ -266,11 +266,12 @@ impl Runtime {
         before: Option<Element<'a, Message>>,
         line: TaskLine,
     ) -> Element<'a, Message> {
-        let words = closing_words(line.words(), matches!(line.stand, Stand::Refused(_)));
+        let said = line.words();
+        let refused = matches!(line.stand, Stand::Refused(_));
         let region = crate::ui_controls::hover_reveal::Region::new();
         let words: Element<'a, Message> = match line.stop {
             Some(item) => crate::ui_controls::trailing(
-                words,
+                closing_words(said, refused),
                 crate::ui_controls::hover_reveal::reveal(
                     self.stop_button(&line.name, item, stop_task_control)
                         .tip_above(),
@@ -278,7 +279,9 @@ impl Runtime {
                 ),
                 step::GAP_XS,
             ),
-            None => words,
+            None if refused => closing_words(said, true),
+            // No Stop has a tooltip to name the command in.
+            None => closing_words_whole(said),
         };
         let row = widget::row::with_children(before.into_iter().chain([words]).collect::<Vec<_>>())
             .spacing(step::GAP_S)
@@ -448,6 +451,26 @@ fn closing_words<'a>(words: String, failed: bool) -> Element<'a, Message> {
             .class(cosmic::theme::Text::Custom(design::timeline_text))
             .into()
     }
+}
+
+/// [`closing_words`] whose tooltip has them whole where the line cuts them
+/// short.
+fn closing_words_whole<'a>(words: String) -> Element<'a, Message> {
+    let cut = std::rc::Rc::new(std::cell::Cell::new(false));
+    let shown = crate::ui_controls::FadeText::transcript(words.replace(['\n', '\r'], " "))
+        .class(cosmic::theme::Text::Custom(design::timeline_text))
+        .reports_cut(cut.clone());
+    crate::interaction::tooltip_above_live(
+        shown,
+        || 0,
+        move || {
+            if cut.get() {
+                words.clone().into()
+            } else {
+                String::new().into()
+            }
+        },
+    )
 }
 
 /// What the agent called `task`, in full.
@@ -800,6 +823,65 @@ mod tests {
             first(&app, true),
             (String::new(), Some("Stopping npm run dev…".to_owned()), 0)
         );
+    }
+
+    /// A command that is stopping has no Stop whose tooltip names it, so its
+    /// line says it whole itself where there is no room for all of it.
+    #[test]
+    fn a_stopping_command_cut_short_has_its_words_in_a_tooltip() {
+        use crate::app::chat_ui::test_support::laid_out;
+        use iced::advanced::{Layout, Shell, clipboard};
+
+        let (mut app, card, target, handle) = left_app(true);
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.left_running = left(&[(
+                Some("server"),
+                "npm run dev -- --host 0.0.0.0 --port 4173 --strictPort",
+            )]);
+        });
+        drop(app.handle_chat_ui(Action::StopTask(target, "server".into())));
+        let runtime = chat_runtime(&app, card);
+        let renderer = crate::app::tests::headless_renderer();
+        let opens = |width: f32| {
+            let (_, words) = runtime.closing_activity(false, None).unwrap();
+            let closing = runtime.closing_tasks(words, runtime.task_lines(), true);
+            assert!(closing.lead.is_some());
+            let mut row = runtime.closing_tasks_row(
+                TurnStateGlyph::Icon(Icon::AgentBackground),
+                closing,
+                None,
+            );
+            let size = iced::Size::new(width, 200.0);
+            let viewport = iced::Rectangle::with_size(size);
+            let (mut tree, node) = laid_out(&mut row, &renderer, size);
+            // Over the first of the words.
+            let cursor =
+                iced::mouse::Cursor::Available(iced::Point::new(70.0, node.bounds().center_y()));
+            let start = Instant::now();
+            for at in [start, start + Duration::from_millis(500)] {
+                row.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Window(iced::window::Event::RedrawRequested(at)),
+                    Layout::new(&node),
+                    cursor,
+                    &renderer,
+                    &mut clipboard::Null,
+                    &mut Shell::new(&mut Vec::new()),
+                    &viewport,
+                );
+            }
+            row.as_widget_mut()
+                .overlay(
+                    &mut tree,
+                    Layout::new(&node),
+                    &renderer,
+                    &viewport,
+                    iced::Vector::ZERO,
+                )
+                .is_some()
+        };
+        assert!(opens(160.0));
+        assert!(!opens(2_000.0), "it would say again what the line shows");
     }
 
     /// The inspector lists what runs whatever else the agent does, with a
