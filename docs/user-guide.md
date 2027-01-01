@@ -406,8 +406,10 @@ determine which models and permissions are available.
   reach those results.
   **Enter** runs the highlighted result, and **Shift+Enter** edits a
   highlighted saved command.
-  Keyboard settings let you record a chord, remove it, or reset a command;
-  conflicts name the command that already uses the chord.
+  In **Settings → Keyboard**, press a shortcut's keys to change them. Point at
+  its row to add another or remove one; a changed row has **Undo changes**. If
+  another command already uses the keys, its name is shown and you can take
+  them from it.
 
 ### Change how wide panes are
 

@@ -74,6 +74,8 @@ mod focus_report;
 pub use focus_report::{FocusedControl, focus_reported};
 mod reveal_start;
 pub use reveal_start::reveal_start;
+mod press_beyond;
+pub use press_beyond::press_beyond;
 mod second_press;
 pub use second_press::closes_whole;
 #[cfg(any(test, feature = "test-support"))]

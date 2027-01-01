@@ -1086,10 +1086,6 @@ impl Cagents {
             let query = format!("{query}{text}");
             return Some(self.update_palette(super::palette_ui::Action::Query(query)));
         }
-        if self.palette.is_open() {
-            // A shortcut being recorded reads every key itself.
-            return None;
-        }
         let draft = self.chrome_ui.rename_draft()?;
         let draft = if self.chrome_popup.overlay_was_shown {
             format!("{draft}{text}")
@@ -2278,24 +2274,6 @@ pub(super) mod tests {
         assert_eq!(
             shown_surface(&app).map(|(shows, _)| shows),
             Some(Shows::Popup(Popup::NewTab))
-        );
-    }
-
-    /// The palette's key filter, its shortcut recorder, keeps the surface.
-    #[test]
-    fn the_shortcut_recorder_keeps_the_palettes_surface() {
-        let _surfaces = WithSurfaces::on();
-        let mut app = sized_app();
-        drop(app.update_palette(PaletteAction::Open));
-        let surface = show_overlay(&mut app);
-        drop(app.chrome_popup_surface_opened(surface));
-        drop(app.update_palette(PaletteAction::FilterKey));
-        drop(app.reconcile_chrome_popup(Task::none()));
-        assert!(app.palette_records_keys());
-        assert_eq!(shown_surface(&app), Some((Shows::Overlay, surface)));
-        assert!(
-            app.window_overlay_type_ahead(&typed("k")).is_none(),
-            "the recorder reads its keys itself"
         );
     }
 

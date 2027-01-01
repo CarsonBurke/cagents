@@ -431,6 +431,8 @@ impl Cagents {
                         | palette_ui::Action::KeyboardLeft
                         | palette_ui::Action::Record(_)
                         | palette_ui::Action::FilterKey
+                        | palette_ui::Action::CancelKeys
+                        | palette_ui::Action::LeaveKeys(_)
                         | palette_ui::Action::Query(_)
                         | palette_ui::Action::QueryEntered
                         | palette_ui::Action::Scrolled { .. }
@@ -3228,6 +3230,7 @@ impl Cagents {
             Message::ContextInspector(action) => self.handle_context_inspector_action(action),
             Message::SelectSettingsCategory(category) => {
                 self.forget_project_trust_answers();
+                self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.font_picker.close();
                 self.settings_ui.search.clear();
@@ -3237,6 +3240,7 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SettingsSearchChanged(query) => {
+                self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.font_picker.close();
                 self.settings_ui.shortcut_conflict_layout = cagents_ui_settings::ConflictLayout::Active;
@@ -3244,6 +3248,7 @@ impl Cagents {
                 crate::settings_widgets::reveal_content_start()
             }
             Message::SelectConflictLayout(layout) => {
+                self.palette.stop_listening();
                 self.palette.clear_pressed_key_filter();
                 self.settings_ui.font_picker.close();
                 self.settings_ui.category = SettingsCategory::Keyboard;
@@ -3251,10 +3256,18 @@ impl Cagents {
                 self.settings_ui.search = "conflicts".into();
                 crate::settings_widgets::reveal_content_start()
             }
-            Message::SettingsChanged { field, value } => self.apply_setting_input(field, value),
+            Message::SettingsChanged { field, value } => {
+                if SettingsField::SHORTCUTS.contains(&field) {
+                    self.palette.stop_listening();
+                }
+                self.apply_setting_input(field, value)
+            }
             Message::TrustProject { project, trusted } => self.trust_project(project, trusted),
             Message::DeviceProjectTrust(action) => self.update_device_project_trust(action),
             Message::SettingsDraftChanged { field, value } => {
+                if SettingsField::SHORTCUTS.contains(&field) {
+                    self.palette.stop_listening();
+                }
                 self.settings_ui.font_picker.on_draft_changed(field, &value);
                 self.queue_setting_input(field, value)
             }
