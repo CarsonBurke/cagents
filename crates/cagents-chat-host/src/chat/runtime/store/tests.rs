@@ -5236,6 +5236,8 @@ fn a_reused_window_is_what_a_new_one_would_be_after_any_change() {
         store.apply(event).unwrap();
         presented = store.window_reusing(&mut presented).unwrap().items;
         let copies = store.copy_projection.clone();
+        // Nothing that was counted for the rows before helps the new one.
+        store.presented_cursors.clear();
         let new = store.window().unwrap();
         assert_eq!(presented, new.items);
         assert_eq!(copies, store.copy_projection);
