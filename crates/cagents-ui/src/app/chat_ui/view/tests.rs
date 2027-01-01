@@ -6315,7 +6315,7 @@ fn a_chats_beginning_is_marked_once_it_has_left_the_view() {
         assert_eq!(row, same);
         assert!((was - is).abs() <= 1.0, "{row} moved from {was} to {is}");
     }
-    reader.frame().scroll_to(0.0);
+    assert_eq!(reader.frame().wheel(10_000.0).top, 0.0);
     for _ in 0..2 {
         let mut frame = reader.frame();
         assert_eq!(frame.read().top, 0.0);
