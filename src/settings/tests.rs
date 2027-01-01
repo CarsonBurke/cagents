@@ -1213,40 +1213,45 @@ fn sidebar_worktree_preferences_round_trip_default_and_merge_per_project() {
 fn worktree_branch_prefixes_round_trip_merge_and_validate() {
     let directory = tempfile::tempdir().unwrap();
     let path = path_in(&directory);
-    let first = crate::model::ProjectId::new();
-    let second = crate::model::ProjectId::new();
+    let (first, second) = (Path::new("/first"), Path::new("/second"));
+    let id = crate::model::ProjectId::new;
     let base = AppSettings::default();
 
     let mut legacy = toml::Value::try_from(&base).unwrap();
-    legacy
-        .as_table_mut()
-        .unwrap()
-        .remove("worktree_branch_prefixes");
+    for name in ["project_branch_prefixes", "worktree_branch_prefixes"] {
+        legacy.as_table_mut().unwrap().remove(name);
+    }
     let legacy: AppSettings = legacy.try_into().unwrap();
+    assert!(legacy.project_branch_prefixes.is_empty());
     assert!(legacy.worktree_branch_prefixes.is_empty());
 
     save(&path, &base).unwrap();
     let mut one = base.clone();
-    one.set_worktree_branch_prefix(first, "agent/");
+    assert!(one.set_worktree_branch_prefix(id(), first, "agent/"));
+    assert!(!one.set_worktree_branch_prefix(id(), first, "agent/"));
     save_merged(&path, &base, &one).unwrap();
     let mut two = base.clone();
-    two.set_worktree_branch_prefix(second, "wip-");
+    assert!(two.set_worktree_branch_prefix(id(), second, "wip-"));
     save_merged(&path, &base, &two).unwrap();
+    // Every window has IDs of its own for the same projects.
     let saved = load(&path).unwrap();
-    assert_eq!(saved.worktree_branch_prefix(first), Some("agent/"));
-    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+    assert_eq!(saved.worktree_branch_prefix(id(), first), Some("agent/"));
+    assert_eq!(saved.worktree_branch_prefix(id(), second), Some("wip-"));
 
     let mut cleared = saved.clone();
-    cleared.set_worktree_branch_prefix(first, "   ");
+    assert!(cleared.set_worktree_branch_prefix(id(), first, "   "));
+    assert!(!cleared.set_worktree_branch_prefix(id(), first, ""));
     save_merged(&path, &saved, &cleared).unwrap();
     let saved = load(&path).unwrap();
-    assert_eq!(saved.worktree_branch_prefix(first), None);
-    assert_eq!(saved.worktree_branch_prefix(second), Some("wip-"));
+    assert_eq!(saved.worktree_branch_prefix(id(), first), None);
+    assert_eq!(saved.worktree_branch_prefix(id(), second), Some("wip-"));
 
     for good in ["", "   ", "agent/", "team/feat/", "wip-"] {
         assert!(is_valid_worktree_branch_prefix(good), "{good:?}");
         let mut settings = AppSettings::default();
-        settings.worktree_branch_prefixes.insert(first, good.into());
+        settings
+            .project_branch_prefixes
+            .insert("/first".into(), good.into());
         assert!(settings.validate().is_ok(), "{good:?}");
     }
     for bad in [
@@ -1261,8 +1266,49 @@ fn worktree_branch_prefixes_round_trip_merge_and_validate() {
     ] {
         assert!(!is_valid_worktree_branch_prefix(bad), "{bad:?}");
         let mut settings = AppSettings::default();
-        settings.worktree_branch_prefixes.insert(first, bad.into());
+        settings
+            .project_branch_prefixes
+            .insert("/first".into(), bad.into());
         assert!(settings.validate().is_err(), "{bad:?}");
+    }
+}
+
+/// A prefix saved by the ID one window has for a project still counts there,
+/// and is for every window once that window saves the project's prefix again,
+/// even unchanged.
+#[test]
+fn a_branch_prefix_saved_by_a_windows_own_id_moves_to_the_projects_folder() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = path_in(&directory);
+    let repository = Path::new("/repo");
+    let (own, other) = (
+        crate::model::ProjectId::new(),
+        crate::model::ProjectId::new(),
+    );
+    fs::write(
+        &path,
+        format!(
+            "schema_version = {SETTINGS_SCHEMA_VERSION}\n\n\
+             [worktree_branch_prefixes]\n\"{own}\" = \"agent/\"\n"
+        ),
+    )
+    .unwrap();
+
+    let base = load(&path).unwrap();
+    assert_eq!(base.worktree_branch_prefix(own, repository), Some("agent/"));
+    assert_eq!(base.worktree_branch_prefix(other, repository), None);
+
+    let mut cleared = base.clone();
+    assert!(cleared.set_worktree_branch_prefix(own, repository, ""));
+    assert_eq!(cleared.worktree_branch_prefix(own, repository), None);
+
+    let mut window = base.clone();
+    assert!(window.set_worktree_branch_prefix(own, repository, "agent/"));
+    save_merged(&path, &base, &window).unwrap();
+    let saved = load(&path).unwrap();
+    assert!(saved.worktree_branch_prefixes.is_empty());
+    for id in [own, other] {
+        assert_eq!(saved.worktree_branch_prefix(id, repository), Some("agent/"));
     }
 }
 
