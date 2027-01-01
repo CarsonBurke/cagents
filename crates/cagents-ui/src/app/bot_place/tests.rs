@@ -3,6 +3,7 @@ use super::*;
 use crate::automation_ui::{Effect, test_support::automation};
 use crate::automations::{FiringState, Response, Summary};
 use crate::model::{ProjectChannel, WorkspaceDestination};
+use crate::sidebar::SelectionRow;
 
 fn bot(name: &str) -> Summary {
     let mut row = automation().summary(None);

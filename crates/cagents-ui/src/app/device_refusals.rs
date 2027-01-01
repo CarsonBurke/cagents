@@ -229,7 +229,7 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::BotSearchChanged(_)
         | A::OpenBot(_)
         | A::TogglePinBot { .. }
-        | A::NewBot
+        | A::NewBot { .. }
         | A::AddBuiltinBot(_)
         | A::Bots(_)
         | A::NextDecision
