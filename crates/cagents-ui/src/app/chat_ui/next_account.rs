@@ -2,6 +2,9 @@
 //! composer's footer, and the chat's next message takes it there. Until then
 //! nothing has happened to the chat, so picking the account it runs on again
 //! undoes the choice.
+//!
+//! A chat whose account was removed goes on by itself, with its next message,
+//! on the account a new chat in its folder would start on.
 
 use super::*;
 
@@ -13,6 +16,8 @@ pub(super) struct NextAccount {
     label: String,
     /// The chat as that account would launch it.
     session: chat::Session,
+    /// The person picked it, so the chat keeps it.
+    chosen: bool,
     /// The commands the person was told the move ends, and went on.
     ends: Option<crate::agent::background::Tasks>,
     /// Why the messages that wait here don't go there by themselves.
@@ -82,6 +87,40 @@ impl QueueMove {
 }
 
 impl NextAccount {
+    /// `runtime`'s chat as `account` would launch it.
+    fn of(
+        runtime: &Runtime,
+        account: Account,
+        label: Option<String>,
+        chosen: bool,
+    ) -> Result<Self, String> {
+        use account::routing::Hold;
+
+        let mut session = runtime.session.account_successor();
+        bind_chat_account(&mut session.launch.recipe, &account)
+            .map_err(|error| format!("Couldn’t move this chat to that account. {error}"))?;
+        if chosen {
+            Hold::Pinned.record(&mut session.launch.recipe);
+        } else if Hold::recorded(&session.launch.recipe).is_none() {
+            Hold::Preferred.record(&mut session.launch.recipe);
+        }
+        if !chat::is_account_recovery(&runtime.session, &session) {
+            return Err(
+                "This chat can’t move to that account while keeping its launch settings.".into(),
+            );
+        }
+        Ok(Self {
+            account,
+            label: label.unwrap_or_else(|| "the other account".into()),
+            session,
+            chosen,
+            ends: None,
+            hold: None,
+            held_since: 0,
+            seen: Vec::new(),
+        })
+    }
+
     pub(super) fn recipe(&self) -> &LaunchRecipe {
         &self.session.launch.recipe
     }
@@ -346,26 +385,190 @@ impl Cagents {
                 self.account_ui.model_label(launch.provider, model)
             ));
         }
-        let mut session = runtime.session.account_successor();
-        bind_chat_account(&mut session.launch.recipe, &account)
-            .map_err(|error| format!("Couldn’t move this chat to that account. {error}"))?;
-        account::routing::Hold::Pinned.record(&mut session.launch.recipe);
-        if !chat::is_account_recovery(&runtime.session, &session) {
-            return Err(
-                "This chat can’t move to that account while keeping its launch settings.".into(),
-            );
+        NextAccount::of(runtime, account, self.account_label(id), true).map(Some)
+    }
+
+    /// Whether `card` shows a chat that stays open while its account is
+    /// removed, and goes on with another one at its next message. One that
+    /// works, or left something running, would lose that.
+    pub(in crate::app) fn chat_goes_on_elsewhere(&self, card: CardId) -> bool {
+        let Some(CardKind::Chat(session)) = self.card_state(card).map(|state| &state.kind) else {
+            return false;
+        };
+        matches!(session.launch.provider, Provider::Claude | Provider::Codex)
+            && session.terminal.is_none()
+            && (session.launch.session_id.is_some() || session.is_unstarted())
+            && !self.chat_start_pending(card)
+            && self.chat_working_session(card).is_none()
+            && !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                if runtime.would_lose_schedule())
+            // The daemon can stop an idle Codex and open its chat again only
+            // on Linux.
+            && (cfg!(target_os = "linux")
+                || session.launch.provider != Provider::Codex
+                || !matches!(self.cards.get(&card), Some(CardRuntime::Chat(runtime))
+                    if runtime.handle().is_some_and(|handle| !handle.snapshot().exited)))
+    }
+
+    /// The account each draft shown here would start on.
+    pub(in crate::app) fn chat_draft_accounts(&self) -> Vec<(Target, AccountId)> {
+        self.cards
+            .values()
+            .filter_map(|runtime| match runtime {
+                CardRuntime::Chat(runtime) if runtime.is_draft() => {
+                    let launch = &runtime.session.launch;
+                    let account = self.chat_account(launch.provider, &launch.recipe)?;
+                    Some((runtime.target, account))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Moves those of `drafts` whose account is no longer listed to the one a
+    /// new chat in their folder would start on.
+    pub(in crate::app) fn leave_removed_accounts(
+        &mut self,
+        drafts: Vec<(Target, AccountId)>,
+    ) -> Task<Message> {
+        let moves = drafts.into_iter().filter_map(|(target, account)| {
+            if self
+                .known_account(&account)
+                .is_some_and(|account| self.routing_account_listed(&account))
+            {
+                return None;
+            }
+            let runtime = self.chat_runtime(target)?;
+            let launch = &runtime.session.launch;
+            if !matches!(launch.provider, Provider::Claude | Provider::Codex) {
+                return None;
+            }
+            let next = self.account_for_work_in(
+                launch.provider,
+                &launch.recipe.working_directory,
+                runtime.chosen_model().id,
+            )?;
+            match self.select_chat_draft_account(target, &next, true) {
+                Ok(task) => Some(task),
+                Err((_, reason)) => {
+                    // Its first message says so, with the accounts to choose.
+                    tracing::warn!(%reason, "a draft stays on a removed account");
+                    None
+                }
+            }
+        });
+        Task::batch(moves.collect::<Vec<_>>())
+    }
+
+    /// Whether the account `runtime`'s chat ran on is among those removed from
+    /// this computer, which its daemon hasn't had to say yet.
+    fn own_account_removed(&self, runtime: &Runtime) -> bool {
+        let launch = &runtime.session.launch;
+        self.card_device(runtime.target.card) == crate::device::DeviceKey::Primary
+            && self
+                .chat_account(launch.provider, &launch.recipe)
+                .is_some_and(|_| !self.chat_account_is_listed(launch.provider, &launch.recipe))
+    }
+
+    /// Where `card`'s chat goes on, once its daemon said that its own account
+    /// was removed.
+    fn account_after_removal(&self, card: CardId) -> Option<(Account, bool)> {
+        self.chat_ui
+            .removed_accounts
+            .contains(&card)
+            .then(|| self.account_to_go_on_with(card))
+            .flatten()
+    }
+
+    /// The account that `card`'s chat, whose own was removed, goes on with:
+    /// the one picked for it, or the one a new chat there would start on.
+    /// `None` where there is none, or where going there failed and the person
+    /// decides.
+    fn account_to_go_on_with(&self, card: CardId) -> Option<(Account, bool)> {
+        if self.chat_ui.failed_moves.contains(&card) {
+            return None;
         }
-        Ok(Some(NextAccount {
-            label: self
-                .account_label(id)
-                .unwrap_or_else(|| "the other account".into()),
-            account,
-            session,
-            ends: None,
-            hold: None,
-            held_since: 0,
-            seen: Vec::new(),
-        }))
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get(&card) else {
+            return None;
+        };
+        let launch = &runtime.session.launch;
+        if !matches!(launch.provider, Provider::Claude | Provider::Codex)
+            || launch.session_id.is_none()
+            || runtime.is_draft()
+            || runtime.closed_elsewhere
+        {
+            return None;
+        }
+        if let Some(next) = &runtime.next_account
+            && self.routing_account_listed(&next.account)
+        {
+            return Some((next.account.clone(), next.chosen));
+        }
+        let own = self.chat_account(launch.provider, &launch.recipe);
+        self.account_for_work_in(
+            launch.provider,
+            &launch.recipe.working_directory,
+            runtime.chosen_model().id,
+        )
+        // The list can be behind the daemon that just refused this one.
+        .filter(|account| own != Some(account.id()))
+        .map(|account| (account, false))
+    }
+
+    /// Whether `card`'s chat goes on by itself although its account was
+    /// removed, so that there is nothing to tell or ask about it.
+    pub(super) fn goes_on_after_removal(&self, card: CardId) -> bool {
+        self.account_after_removal(card).is_some()
+    }
+
+    /// Has the composer of `card`'s chat, whose account was removed, show the
+    /// account that its next message goes to.
+    pub(super) fn show_account_after_removal(&mut self, card: CardId) {
+        let Some((account, chosen)) = self.account_to_go_on_with(card) else {
+            return;
+        };
+        let label = self.account_label(&account.id());
+        if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card) {
+            runtime.next_account = NextAccount::of(runtime, account, label, chosen).ok();
+        }
+    }
+
+    /// Starts `target`'s chat on another account where its own was removed,
+    /// with its history. What waits for its agent goes there. `None` where the
+    /// chat doesn't go on by itself.
+    pub(super) fn go_on_after_removal(&mut self, target: Target) -> Option<Task<Message>> {
+        let card = target.card;
+        self.chat_runtime(target)?;
+        let (account, chosen) = self.account_after_removal(card)?;
+        // Its own account, should that still come back, comes too late.
+        self.chat_ui.restorable_accounts.remove(&card);
+        Some(self.change_chat_account(card, account.id(), chosen, None))
+    }
+
+    /// Takes what waited for the start `attempted`, refused because its
+    /// account was removed, along to the account the chat goes on with.
+    /// `None` where nothing waited or the chat doesn't go on by itself.
+    pub(super) fn message_goes_on_after_removal(
+        &mut self,
+        attempted: Target,
+    ) -> Option<Task<Message>> {
+        if !self.goes_on_after_removal(attempted.card) {
+            return None;
+        }
+        let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&attempted.card) else {
+            return None;
+        };
+        let target = runtime.target;
+        let pending = runtime.take_idle_resume(attempted);
+        if pending.is_none() && !runtime.holds_until_connected() {
+            return None;
+        }
+        let moving = self.go_on_after_removal(target);
+        if let Some(pending) = pending {
+            // Says so where nothing started.
+            self.run_once_started(target, pending, true);
+        }
+        moving.filter(|_| self.chat_start_pending(target.card))
     }
 
     /// Sends what `target`'s composer holds on the account picked for it.
@@ -380,6 +583,11 @@ impl Cagents {
         self.leave_removed_choice(target);
         let runtime = self.chat_runtime(target)?;
         let next = runtime.next_account.as_ref()?;
+        // Nothing runs there to move from. Opened again, it goes on with
+        // `next`.
+        if self.own_account_removed(runtime) {
+            return None;
+        }
         let text = runtime.composer.text();
         if mode != PromptMode::Send
             || self.chat_start_pending(target.card)
@@ -394,8 +602,9 @@ impl Cagents {
         }
         let account = next.account.clone();
         let revision = runtime.revision;
+        let chosen = next.chosen;
         let refusal = match runtime.lost_on_move(next, true) {
-            None => return Some(self.send_on_account(target, account, revision, mode, true)),
+            None => return Some(self.send_on_account(target, account, revision, mode, chosen)),
             Some(LostOnMove::Schedule(why)) => why,
             Some(LostOnMove::Background(why, left)) => {
                 if let Some(next) = self
@@ -509,6 +718,9 @@ impl Cagents {
             || self.shared_views.reopening.is_some()
             || self.chat_has_reopening_attachment(target.card);
         let names = self.queue_move(target)?;
+        if self.own_account_removed(self.chat_runtime(target)?) {
+            return None;
+        }
         let runtime = self.chat_card_runtime_mut(target)?;
         let latest = runtime.handle()?.snapshot();
         let next = runtime.next_account.as_ref()?;
@@ -558,7 +770,7 @@ impl Cagents {
             ),
             (None, None) => (None, None),
         };
-        let account = next.account.id();
+        let (account, chosen) = (next.account.id(), next.chosen);
         if let Some(next) = &mut runtime.next_account {
             next.hold = None;
             if ends.is_some() {
@@ -575,13 +787,12 @@ impl Cagents {
         let send = AutomaticSend {
             revision: runtime.revision,
             mode: PromptMode::Send,
-            chosen: true,
             queue: true,
             settings: SendSettings::shown(runtime),
             cancel: SwitchCancel::default(),
             cancelled: None,
         };
-        let moving = self.change_chat_account(target.card, account, Some(send));
+        let moving = self.change_chat_account(target.card, account, chosen, Some(send));
         if !self.chat_start_pending(target.card)
             && let Some(runtime) = self.chat_card_runtime_mut(target)
         {
@@ -594,6 +805,21 @@ impl Cagents {
             runtime.hold_queue_from_move(format!("This chat couldn't move to {label}."));
         }
         Some(moving)
+    }
+
+    /// The started chats whose daemon hasn't refused them their own account,
+    /// each with whether that was removed.
+    fn chats_by_own_account(&self) -> Vec<(Target, bool)> {
+        self.cards
+            .iter()
+            .filter(|(card, _)| !self.chat_ui.removed_accounts.contains(card))
+            .filter_map(|(_, card)| match card {
+                CardRuntime::Chat(runtime) if self.can_pick_next_account(runtime) => {
+                    Some((runtime.target, self.own_account_removed(runtime)))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     /// Gives up the account picked for `target`'s next message once it was
@@ -619,6 +845,20 @@ impl Cagents {
         let Some(next) = runtime.forget_next_account() else {
             return false;
         };
+        // Its own is gone as well, and it goes on with another.
+        if self.chat_ui.removed_accounts.contains(&target.card)
+            || self
+                .chat_runtime(target)
+                .is_some_and(|runtime| self.own_account_removed(runtime))
+        {
+            self.show_account_after_removal(target.card);
+        }
+        let Some(runtime) = self.chat_runtime_mut(target) else {
+            return true;
+        };
+        if runtime.next_account.is_some() {
+            return true;
+        }
         runtime.note_waiting_message(match own {
             Some(own) => format!("{} was removed, so this chat stays on {own}.", next.label),
             None => format!("{} was removed.", next.label),
@@ -626,8 +866,11 @@ impl Cagents {
         true
     }
 
-    /// Has every chat give up an account picked for it that was removed, here
-    /// or in another window.
+    /// Has the composer of every chat show the account its next message goes
+    /// to now that the accounts changed: one picked for it may have been
+    /// removed, here or in another window, or the chat's own. Chats that had
+    /// nowhere to go on pick up a newly added account and drop their stale
+    /// removal error.
     pub(in crate::app) fn leave_removed_choices(&mut self) -> Task<Message> {
         let picked: Vec<Target> = self
             .cards
@@ -640,9 +883,38 @@ impl Cagents {
             })
             .collect();
         let mut tasks = Vec::new();
+        for (target, removed) in self.chats_by_own_account() {
+            let Some(runtime) = self.chat_runtime_mut(target) else {
+                continue;
+            };
+            match &runtime.next_account {
+                None if removed => self.show_account_after_removal(target.card),
+                // Its own was restored before anything went elsewhere.
+                Some(next) if !next.chosen && !removed => {
+                    runtime.forget_next_account();
+                }
+                _ => {}
+            }
+        }
         for target in picked {
             if self.leave_removed_choice(target) {
                 tasks.push(self.dispatch_queued(target));
+            }
+        }
+        let waiting: Vec<CardId> = self.chat_ui.removed_accounts.iter().copied().collect();
+        for card in waiting {
+            let needs_account = matches!(
+                self.cards.get(&card),
+                Some(CardRuntime::Chat(runtime)) if runtime.next_account.is_none()
+            );
+            if needs_account && self.goes_on_after_removal(card) {
+                self.show_account_after_removal(card);
+                if let Some(CardRuntime::Chat(runtime)) = self.cards.get_mut(&card)
+                    && runtime.next_account.is_some()
+                {
+                    runtime.error = None;
+                    runtime.connect = saved_view::Connect::default();
+                }
             }
         }
         Task::batch(tasks)
