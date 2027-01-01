@@ -4291,11 +4291,11 @@ impl Cagents {
         }
     }
 
-    /// `action` for the chat as it is now, where it was typed just as its chat
-    /// came back. Dropped, the next Enter would send the message without it.
-    /// What moves the caret or steps through the message goes along, so that
-    /// what follows lands where it was typed. A Send doesn't: it was for the
-    /// connection it was pressed under.
+    /// `action` for the chat as it is now, where it was typed, pasted or
+    /// dropped just as its chat came back. The next Enter would otherwise send
+    /// the message with that part missing. What moves the caret or steps
+    /// through the message goes along, so that what follows lands where it was
+    /// typed. A Send doesn't: it was for the connection it was pressed under.
     fn follow_typing(&self, mut action: Action) -> Action {
         if let Action::Composer(target, _)
         | Action::ComposerUp(target)
@@ -4303,7 +4303,9 @@ impl Cagents {
         | Action::ComposerUndo(target, _)
         | Action::HistoryOlder(target)
         | Action::HistoryNewer(target)
-        | Action::AcceptSuggestion(target, _) = &mut action
+        | Action::AcceptSuggestion(target, _)
+        | Action::Paste(target)
+        | Action::Dropped(target, _) = &mut action
             && let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card)
             && runtime.typed_as == Some(*target)
         {
