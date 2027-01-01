@@ -39,6 +39,7 @@ mod formatting;
 pub mod import_review;
 mod more_menu;
 mod page;
+mod request_review;
 mod rows;
 mod run_page;
 mod run_result;
@@ -53,6 +54,7 @@ pub use bot_action::{
     runs_as_agreed,
 };
 use bot_action::{Agreement, Asked, OnPage, ReadFirst};
+pub(crate) use bot_page::{Fact, agent_line, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
 pub use devices_row::DevicesRead;
@@ -64,6 +66,7 @@ pub use formatting::{
     open_run_agent_id, permission_allows, permission_label, remove_opener_id, run_button_id,
     schedule_description, when_description,
 };
+pub use request_review::{RequestReview, starts_by};
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};

