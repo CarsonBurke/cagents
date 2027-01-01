@@ -4167,8 +4167,8 @@ struct NavigationListState {
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
-    /// Rows read, or whose waiting agent carried on, while the Attention
-    /// filter listed them, with how each was dealt with. They stay listed,
+    /// Rows read, or whose waiting agent or bot carried on, while the
+    /// Attention filter listed them, with how each was dealt with. They stay listed,
     /// dimmed, until the user hides them or changes the filter, so dealing
     /// with a row does not pull it, and often its whole project, out from
     /// under the pointer. Never holds [`Listing::Live`].
@@ -4548,11 +4548,20 @@ impl NavigationListState {
         )
     }
 
+    /// How the Attention filter lists the row of a project's bot.
+    fn bot_listing(&self, bot: &SidebarBot) -> Listing {
+        match self.kept_in_attention(SelectionRow::Bot(bot.id)) {
+            Some(kept) if !bot.needs_attention() => kept,
+            _ => Listing::Live,
+        }
+    }
+
     /// Whether the Attention list names `bot` under its project.
     fn lists_bot(&self, bot: &SidebarBot) -> bool {
+        let row = SelectionRow::Bot(bot.id);
         self.held_in_list(
-            SelectionRow::Bot(bot.id),
-            bot.needs_attention(),
+            row,
+            bot.needs_attention() || self.retained_in_attention(row),
             bot.end == Some(crate::bot::End::WaitsForInput),
         )
     }

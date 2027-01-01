@@ -466,10 +466,26 @@ fn with_bot_context_menu(
     crate::interaction::context_menu_lazy(content, move || items(&HashMap::new(), bot_menu(&bot)))
 }
 
-/// A bot's row, which is the same under its project and among the bots. Unless
-/// `compact`, it shows its pin on hover and focus where a bot can be pinned.
+/// The room a bot's name keeps from the project named after it.
+const NAME_KEEPS: f32 = 120.0;
+
+/// [`bot_row_listed`], for a bot that is listed for what it is now.
 pub(super) fn bot_row(
     bot: &SidebarBot,
+    query: &str,
+    compact: bool,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    bot_row_listed(bot, Listing::Live, None, query, compact, modal_open)
+}
+
+/// A bot's row, which is the same under its project and among the bots. Unless
+/// `compact`, it shows its pin on hover and focus where a bot can be pinned,
+/// and `project` after a name that doesn't tell it from another.
+pub(super) fn bot_row_listed(
+    bot: &SidebarBot,
+    listing: Listing,
+    project: Option<&str>,
     query: &str,
     compact: bool,
     modal_open: bool,
@@ -487,14 +503,16 @@ pub(super) fn bot_row(
         )
     };
     let badges = bot_rail_badges(bot);
-    let muted = bot.end.is_some_and(|end| end.off_label().is_some()) && badges.news.is_none();
+    let muted = listing != Listing::Live
+        || bot.end.is_some_and(|end| end.off_label().is_some()) && badges.news.is_none();
     let tip = bot_tooltip(bot, None);
+    let name = format!("{tip}{}", listing.accessible_suffix());
     if compact {
         let chip = bot_chip(&bot.name, BOT_CHIP_RAIL, muted);
         let control = grid
             .control(grid.rail(chip, badges), bot.selected)
             .id(bot_row_focus_id(bot.id))
-            .name(tip.clone())
+            .name(name)
             .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
             .acts_on_press(true);
         return with_bot_context_menu(
@@ -520,14 +538,24 @@ pub(super) fn bot_row(
             ink.text_class(),
             TitleWeight::Row,
         ))
-        .width(Length::Fill)
-        .into();
+        .width(Length::Fill);
+    let label = match project {
+        Some(project) => crate::ui_controls::trailing_apart(
+            label,
+            crate::ui_controls::fade_text(project.to_owned())
+                .size(design::text_description())
+                .class(theme::Text::Custom(design::muted_text)),
+            space::S,
+            NAME_KEEPS,
+        ),
+        None => label.into(),
+    };
     let chip = bot_chip(&bot.name, BOT_CHIP_EXPANDED, muted);
     let row_content = grid.content(chip, Some(label), bot_end(bot, modal_open));
     let control = grid
         .control(row_content, bot.selected)
         .id(bot_row_focus_id(bot.id))
-        .name(tip.clone())
+        .name(name)
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
         .acts_on_press(true);
     let mut row = mount(beyond_name(
@@ -1200,6 +1228,7 @@ fn request_row(
 /// sidebar is in Bot Mode.
 pub(super) fn bot_mode_list(
     bots: &[SidebarBot],
+    projects: &[SidebarProject],
     list: &BotList,
     nav: &NavigationListState,
     compact: bool,
@@ -1289,6 +1318,29 @@ pub(super) fn bot_mode_list(
         .filter(|key| query.finds(builtin::name(key), []))
         .collect();
 
+    // Of two with one name, the row says which project each works in.
+    let mut names = HashSet::new();
+    let repeated: HashSet<&str> = bots
+        .iter()
+        .map(|bot| bot.name.as_str())
+        .filter(|name| !names.insert(*name))
+        .collect();
+    let row = |bot: &SidebarBot| {
+        let project = bot
+            .project
+            .filter(|_| repeated.contains(bot.name.as_str()))
+            .and_then(|id| projects.iter().find(|project| project.id == id))
+            .map(|project| project.name.as_str());
+        bot_row_listed(
+            bot,
+            Listing::Live,
+            project,
+            &nav.bot_query,
+            false,
+            modal_open,
+        )
+    };
+
     // Under a key each, so that a held press or the keyboard stays with its bot
     // as others come and go above it.
     let mut rows: Vec<(Row, Element<'static, SidebarAction>)> =
@@ -1340,10 +1392,7 @@ pub(super) fn bot_mode_list(
     if listed_pins {
         rows.push((Row::Heading("Pinned"), group_heading("Pinned")));
         for bot in pinned {
-            rows.push((
-                Row::Bot(bot.id),
-                bot_row(bot, &nav.bot_query, false, modal_open),
-            ));
+            rows.push((Row::Bot(bot.id), row(bot)));
         }
     }
     if !more.is_empty() {
@@ -1352,10 +1401,7 @@ pub(super) fn bot_mode_list(
             rows.push((Row::Heading("More bots"), group_heading("More bots")));
         }
         for bot in more {
-            rows.push((
-                Row::Bot(bot.id),
-                bot_row(bot, &nav.bot_query, false, modal_open),
-            ));
+            rows.push((Row::Bot(bot.id), row(bot)));
         }
     }
     let searches_rest = !query.is_empty() && list.reads_rest;

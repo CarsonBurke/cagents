@@ -417,6 +417,32 @@ fn a_bots_own_channel_is_its_place_and_no_ordinary_channel() {
     assert_eq!(listed(&app), [channel, runs]);
 }
 
+/// The key of a project that was opened as a folder, and again once that was a
+/// repository, differs from the one a bot was saved with.
+#[test]
+fn a_bot_is_listed_under_the_project_of_its_main_checkout() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("alpha");
+    let repository = folder.join(".git");
+    for (project, saved) in [(&repository, &folder), (&folder, &repository)] {
+        let (mut app, ..) = on_a_channel(root.path());
+        app.sidebar_model.projects[0].repository = project.clone();
+        let id = app.sidebar_model.projects[0].id;
+        let mut bots = ["Same", "Other"].map(bot);
+        for (bot, saved) in bots.iter_mut().zip([saved, &root.path().join("beta/.git")]) {
+            bot.project_agnostic = false;
+            bot.repository = Some(saved.clone());
+        }
+        list(&mut app, &bots);
+        let listed = |id| {
+            let mut rows = app.sidebar_model.bots.iter();
+            rows.find(|row| row.id == id).unwrap().project
+        };
+        assert_eq!(listed(bots[0].id), Some(id), "{saved:?} in {project:?}");
+        assert_eq!(listed(bots[1].id), None);
+    }
+}
+
 #[test]
 fn the_switcher_goes_between_channels_and_bots() {
     use crate::workspace::FocusDirection;
