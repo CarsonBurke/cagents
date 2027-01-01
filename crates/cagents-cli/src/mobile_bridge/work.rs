@@ -1146,7 +1146,7 @@ fn offered(settings: &AppSettings, accounts: &Accounts) -> Vec<Provider> {
         .filter(|provider| {
             provider.has_native_chat()
                 && settings.uses_provider(*provider)
-                && accounts.computer.installed.get(provider) != Some(&false)
+                && accounts.computer.lacks(*provider).is_none()
         })
         .collect()
 }

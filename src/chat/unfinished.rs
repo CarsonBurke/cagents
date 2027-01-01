@@ -104,9 +104,11 @@ pub enum Request {
 /// The chats left unfinished once the request took effect.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
+    #[serde(serialize_with = "crate::agent::for_older::known_entries")]
     pub chats: Vec<Chat>,
     /// Chats whose facts are not all known yet, as after the daemon starts.
-    /// Any other chat missing from `chats` left nothing unfinished.
+    /// Any other chat missing from `chats` left nothing unfinished, or runs an
+    /// agent this client predates.
     #[serde(default)]
     pub unchecked: Vec<TerminalId>,
     /// Chats the person settled whose next turn has not started. A session
@@ -118,7 +120,11 @@ pub struct Reply {
     /// stay stopped with
     /// [`LimitWaitChange::Stop`](crate::terminal_ipc::named::LimitWaitChange::Stop).
     /// None from a daemon that predates it, which would refuse that.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "crate::agent::for_older::known_entries"
+    )]
     pub waiting: Vec<Chat>,
     /// Those of `waiting`, by their chat, that go on only once a later version
     /// of cagents is back.
