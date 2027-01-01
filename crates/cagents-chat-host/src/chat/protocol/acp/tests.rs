@@ -1421,7 +1421,7 @@ fn a_permission_is_declined_by_its_kind_never_its_label() {
                 "options": [
                     {"optionId": "yes", "name": "Allow", "kind": "allow_once"},
                     // A refusal whose label reads like consent.
-                    {"optionId": "allow", "name": "Allow (not really)", "kind": "reject_once"},
+                    {"optionId": "allow", "name": "Allow\r\n \n  (not really)", "kind": "reject_once"},
                     {"optionId": "never", "name": "Never", "kind": "reject_always"}]}}))
         .unwrap();
     let request = step
@@ -6082,6 +6082,55 @@ fn an_answer_offered_twice_is_offered_once_and_an_unclear_one_not_at_all() {
         .unwrap();
     assert_eq!(request.actions.len(), 1);
     assert!(request.subject.as_ref().unwrap().notes.is_empty());
+    // These names look alike on a button, but the agent sent two
+    // different offers for one ID. Joining lines must not accept them.
+    let repeated = ask(json!([
+        {"optionId": "ok", "name": "Allow once", "kind": "allow_once"},
+        {"optionId": "ok", "name": "Allow\nonce", "kind": "allow_once"}
+    ]));
+    assert_eq!(
+        only_write(&repeated)["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    // Different IDs can still read alike after joining the agent's lines.
+    // The one-time answer must be distinguishable from the lasting one.
+    let alike = ask(json!([
+        {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+        {"optionId": "forever", "name": "Allow\nonce", "kind": "allow_always"},
+        {"optionId": "no", "name": "This\nproject", "kind": "reject_once"},
+        {"optionId": "never", "name": "This project", "kind": "reject_always"},
+        {"optionId": "again", "name": "This project", "kind": "reject_always"}
+    ]));
+    let request = alike
+        .events
+        .iter()
+        .find_map(|event| match event {
+            Event::Request(request) => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        request.subject.as_ref().unwrap().allows.as_deref(),
+        Some("once")
+    );
+    assert_eq!(
+        request
+            .actions
+            .iter()
+            .map(|action| (action.id.as_str(), action.label.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("once", "Allow once"),
+            ("forever", "Always allow"),
+            ("no", "Deny · This project"),
+            ("never", "Always deny · This project"),
+            ("again", "Always deny · This project (2)"),
+        ]
+    );
+    assert_eq!(
+        request.actions[1].description,
+        chat::ACP_LASTING_DESCRIPTION
+    );
     let step = ask(json!([
         allow,
         {"optionId": "ok", "name": "Reject", "kind": "reject_once"}
@@ -8886,12 +8935,16 @@ fn a_parent_reply_keeps_its_childs_approval_without_answering_it() {
     assert!(step.events.contains(&Event::Waiting(false)));
 }
 
-/// Muse reports no subagents: a call ID with a session ID before its colon
-/// is one of its own steps.
+/// An ACP profile with `subagents: false` keeps every step on the parent,
+/// even when a call ID carries a UUID before a colon.
 #[test]
 fn an_agent_without_subagents_keeps_every_step() {
+    static NO_SUBAGENTS: Profile = Profile {
+        subagents: false,
+        ..TEST_PROFILE_INIT
+    };
     let mut acp = adapter(&[], None);
-    acp.profile = &muse::PROFILE;
+    acp.profile = &NO_SUBAGENTS;
     let session = ready(&mut acp);
     prompt(&mut acp, "Go on.");
     let step = acp
@@ -8903,6 +8956,195 @@ fn an_agent_without_subagents_keeps_every_step() {
     assert!(listed(&step).is_empty());
     assert!(child_steps(&step).is_empty());
     assert_eq!(items(&step)[0].id, format!("tool:{CHILD}:call_1"));
+}
+
+/// Muse's `subagent_spawn` lists the subagent, correlates `subagent_id` to
+/// child steps and follow-up messages, and settles on a pushed `subagent_result`
+/// report delivery.
+#[test]
+fn muse_subagent_spawn_tracks_child_steps_addresses_and_delivers_reports() {
+    let mut acp = adapter(&[], None);
+    acp.profile = &muse::PROFILE;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let _ = acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    let session = acp.session.clone().unwrap();
+    let _turn = prompt(&mut acp, "Delegate verification to a Muse subagent.");
+
+    // 1. Spawn subagent via Muse's `subagent_spawn`.
+    let spawn = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_spawn_1",
+                "name": "subagent_spawn",
+                "title": "Run subagent_spawn",
+                "kind": "other",
+                "status": "in_progress",
+                "rawInput": {
+                    "task_name": "verifier",
+                    "subagent_type": "reviewer",
+                    "objective": "Run the test suite and report."
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&spawn),
+        [(
+            "tool:muse_spawn_1",
+            "reviewer",
+            Some(ToolStatus::Running),
+            Some(false)
+        )]
+    );
+
+    // 2. Completion returns `subagent_id` and `agent_path`.
+    let _ = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": "muse_spawn_1",
+                "status": "completed",
+                "rawOutput": {
+                    "subagent_id": CHILD,
+                    "agent_path": "/root/verifier"
+                }
+            }),
+        ))
+        .unwrap();
+
+    // 3. A child step prefixed with `<subagent_id>:<call_id>` routes directly
+    //    to `tool:muse_spawn_1`.
+    let child_step = acp
+        .receive(update(
+            &session,
+            child_command(CHILD, "call_9", "cargo test", "in_progress"),
+        ))
+        .unwrap();
+    assert_eq!(child_steps(&child_step).len(), 1);
+    assert_eq!(child_steps(&child_step)[0].0, "tool:muse_spawn_1");
+
+    // 4. `subagent_send_message` rewrites `subagent_id` to the listed ID.
+    let send = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_msg_1",
+                "name": "subagent_send_message",
+                "title": "Run subagent_send_message",
+                "kind": "other",
+                "status": "completed",
+                "rawInput": {
+                    "subagent_id": CHILD,
+                    "message": "Check edge cases too."
+                }
+            }),
+        ))
+        .unwrap();
+    let send_item = items(&send)[0];
+    let ItemContent::Tool { input, .. } = &send_item.content else {
+        panic!("expected tool item");
+    };
+    let parsed_input: Value = serde_json::from_str(input).unwrap();
+    assert_eq!(parsed_input["subagent_id"], "tool:muse_spawn_1");
+
+    // 5. Pushed `subagent_result` arrives during the live turn, renders as a
+    //    Report delivery correlated to `tool:muse_spawn_1`, and settles it.
+    let report = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "user_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("<subagent_result subagent_id=\"{CHILD}\" task_name=\"verifier\"><summary>Tests green</summary><result>All 42 tests passed.</result></subagent_result>")
+                },
+                "_meta": {
+                    "dev.muse": {
+                        "source": "subagent_result",
+                        "subagent_id": CHILD
+                    }
+                }
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&report),
+        [(
+            "tool:muse_spawn_1",
+            "",
+            Some(ToolStatus::Succeeded),
+            Some(false)
+        )]
+    );
+    let delivery = items(&report)
+        .into_iter()
+        .find(|item| matches!(item.content, ItemContent::Delivery { .. }))
+        .expect("subagent_result delivery item");
+    assert_eq!(
+        delivery.content,
+        ItemContent::Delivery {
+            kind: chat::DeliveryKind::Report,
+            from: "verifier".into(),
+            sender: "tool:muse_spawn_1".into(),
+            summary: "Tests green".into(),
+            body: "All 42 tests passed.".into(),
+        }
+    );
+}
+
+#[test]
+fn muse_subagent_cancel_settles_live_subagent() {
+    let mut acp = adapter(&[], None);
+    acp.profile = &muse::PROFILE;
+    let initialize = acp.initialize().unwrap();
+    let opened = acp
+        .receive(reply(only_write(&initialize), muse_initialize()))
+        .unwrap();
+    let _ = acp.receive(reply(only_write(&opened), muse_new())).unwrap();
+    let session = acp.session.clone().unwrap();
+    let _turn = prompt(&mut acp, "Spawn and cancel a subagent.");
+
+    let _ = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_spawn_2",
+                "name": "subagent_spawn",
+                "status": "completed",
+                "rawInput": {"task_name": "scout", "objective": "Search repo"},
+                "rawOutput": {"subagent_id": CHILD}
+            }),
+        ))
+        .unwrap();
+    let cancelled = acp
+        .receive(update(
+            &session,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "muse_cancel_1",
+                "name": "subagent_cancel",
+                "status": "completed",
+                "rawInput": {"subagent_id": CHILD, "reason": "Superseded"}
+            }),
+        ))
+        .unwrap();
+    assert_eq!(
+        listed(&cancelled),
+        [(
+            "tool:muse_spawn_2",
+            "",
+            Some(ToolStatus::Stopped),
+            Some(false)
+        )]
+    );
 }
 
 /// A pending `invoke_subagent`, such as one awaiting the reader's approval,

@@ -2130,7 +2130,14 @@ def is_daemon_program_process(proc, daemon_programs, runtime_dir=None):
 def runtime_directory(root):
     """The root's XDG_RUNTIME_DIR, which `scripts/rehearse-update init --runtime-in-memory` puts in memory."""
     root = Path(root)
-    return Path("/dev/shm", f"{root.name}-rt") if (root / "runtime-in-memory").is_file() else root / "rt"
+    if not (root / "runtime-in-memory").is_file():
+        return root / "rt"
+    runtime = Path("/dev/shm", f"{root.name}-rt")
+    try:
+        taken = (runtime / ".rehearse-update").read_text(encoding="utf-8") not in ("", f"{root}\n")
+    except FileNotFoundError:
+        taken = False
+    return root / "rt" if taken else runtime
 
 
 def filesystem_type(path):

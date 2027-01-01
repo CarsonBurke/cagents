@@ -359,6 +359,7 @@ pub(super) fn apply_projected_event(
             state.plan_turn = None;
             state.permission_mode = None;
             state.next_permission_mode = None;
+            state.granted_access = None;
             state.refused_permission_mode = None;
             state.left_to_do = None;
             state.permissions = None;
@@ -418,6 +419,7 @@ pub(super) fn apply_projected_event(
             }
             state.next_permission_mode = mode;
         }
+        Event::GrantedAccess(access) => state.granted_access = access,
         Event::PermissionModeRefused(mode) => state.refused_permission_mode = Some(mode),
         Event::LeftToDo(left) => state.left_to_do = Some(left),
         Event::PermissionSettings(settings) => state.permissions = Some(settings),

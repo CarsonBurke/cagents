@@ -7,9 +7,20 @@ each new chat.
 ## Add an account or sign in
 
 1. Open **Settings → Accounts** and choose **Open Accounts**.
-2. Choose **Add account**, then the agent, and finish signing in the way it asks.
-   To add a login that already has its own folder, choose **Existing Claude
-   home** or the one for your agent.
+2. Press **+** (**Add account**), then the agent, and finish signing in the way
+   it asks. An agent that isn't installed says **Install**, and pressing it
+   installs it.
+
+Codex signs in through your browser. To sign in on another device, choose **Use a
+code instead** in the new account's row. cagents uses a code by itself where the
+browser sign-in is taken, and for accounts on another computer.
+
+To add an agent's folder that you already have, choose **From a folder…**. Press
+one that cagents found in your home folder, or give the path and choose **Add**.
+cagents tells the agent by the files it leaves there as it runs, never by the
+sign-in itself, and asks you only when that isn't clear. On another computer it
+always asks.
+The folder stays where it is, and removing the account leaves it there.
 
 If a new account's sign-in doesn't finish, its tab offers to try again; closing
 the tab cancels it. If cagents can't check who signed in, or can't save the
@@ -592,10 +603,8 @@ New Codex homes share `config.toml` by default. This includes model and MCP
 configuration, but also `cli_auth_credentials_store`.
 Editing a shared file affects every account linked to it. That includes a model
 provider or address you add later, which then takes the work of those accounts
-too. In **Add account**, select
-**Keep a separate Codex configuration** before starting either Codex
-sign-in flow to create an independent copy instead. This does not alter existing
-accounts. The copy can then be edited independently.
+too. To give one account settings of its own, choose **Own settings** in its
+**⋯** menu; see [Own settings for a Codex account](#own-settings-for-a-codex-account).
 
 If your `config.toml`, or a profile in it, sets `model_provider`, `openai_base_url` or
 `chatgpt_base_url`, or if `forced_login_method` is `api`, a new account always gets
@@ -628,7 +637,8 @@ it on replaces the link with a copy of the shared file, so nothing changes until
 you edit one of them. Turning it off goes back to the shared file. cagents asks
 first if the account's own settings differ, because going back deletes them. It
 keeps the account's own settings where the shared file would send its work
-elsewhere, as described above.
+elsewhere, as described above, or where the shared file is in the account's own
+folder.
 
 ## Variables cagents removes
 
@@ -838,8 +848,8 @@ Your instructions and skills in `~/.gemini` and `~/.agents/skills` are there in
 each managed account too; see
 [Your instructions and skills in every account](#your-instructions-and-skills-in-every-account).
 
-In the Accounts pane, **Add account** offers Antigravity, a new sign-in or an
-existing home, as it does for Claude and Codex, and an account's menu offers
+In the Accounts pane, **Add account** offers Antigravity, by a new sign-in or
+from a folder, as it does for Claude and Codex, and an account's menu offers
 **Forget account**. Both a new sign-in and an existing home require agy
 1.5.22 or later on the device that owns the home. Unnamed accounts are numbered
 in the order they were added. You can rename them to tell them apart.

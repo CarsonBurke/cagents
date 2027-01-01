@@ -363,11 +363,25 @@ struct State {
     focus_known: bool,
     /// Whether the last layout narrowed the base row for its actions.
     revealed: bool,
+    /// Whether the hidden overlay action strip (`index == 1` of
+    /// `Kind::Actions`) has already processed a `Cursor::Unavailable` event
+    /// since it was last shown, so routine redraws and pointer moves can skip
+    /// it while it stays hidden and overlay-free.
+    actions_settled: bool,
+    /// Local layout cache for `Kind::Actions { reserve > 0.0 }` so hover/focus
+    /// reveal can re-lay out only the base row without invalidating the entire
+    /// sidebar subtree when the outer row size is unchanged.
+    actions_layout: Option<Box<ActionsLayout>>,
     /// Whether something in the row, such as a menu, was open the last
     /// time the window collected overlays.
     overlaid: Cell<bool>,
     header_node: Option<layout::Node>,
     scroll: Option<Box<FilterScrollState>>,
+}
+
+struct ActionsLayout {
+    limits: layout::Limits,
+    base_node: Option<layout::Node>,
 }
 
 impl State {
@@ -687,7 +701,11 @@ impl<'a> RowInteraction<'a> {
             .children
             .iter_mut()
             .zip(&mut tree.children)
-            .zip(layout.children())
+            .zip(child_layouts(
+                &self.kind,
+                tree.state.downcast_ref::<State>(),
+                layout,
+            ))
             .enumerate()
         {
             child
@@ -707,6 +725,58 @@ impl<'a> RowInteraction<'a> {
             .map(|bounds| bounds - (layout.position() - Point::ORIGIN));
         state.focus_within = focus.3;
         state.focus_known = true;
+    }
+
+    /// Re-lays out just the base row of a `Kind::Actions { reserve > 0.0 }`
+    /// when its hover/focus reveal changes. If the outer row dimensions are
+    /// unchanged (the normal case for single-line sidebar rows), caches the
+    /// updated base layout node locally and requests a redraw without
+    /// invalidating the surrounding layout or retained subtree.
+    fn sync_actions_layout(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        shell: &mut Shell<'_, SidebarAction>,
+    ) {
+        let Kind::Actions { reserve, .. } = self.kind else {
+            return;
+        };
+        if reserve <= 0.0 {
+            return;
+        }
+        let (want, limits) = {
+            let state = tree.state.downcast_ref::<State>();
+            let want = state.hovered || state.focused;
+            if want == state.revealed {
+                return;
+            }
+            (want, state.actions_layout.as_ref().map(|a| a.limits))
+        };
+        let Some(limits) = limits else {
+            shell.invalidate_layout();
+            return;
+        };
+        let next_reserve = if want { reserve } else { 0.0 };
+        let base = self.children[0].as_widget_mut().layout(
+            &mut tree.children[0],
+            renderer,
+            &limits.shrink(Size::new(next_reserve, 0.0)),
+        );
+        let size = layout.bounds().size();
+        if (base.size().width + next_reserve - size.width).abs() <= 0.5
+            && (base.size().height - size.height).abs() <= 0.5
+        {
+            let state = tree.state.downcast_mut::<State>();
+            state.revealed = want;
+            state.focus_known = false;
+            if let Some(actions_layout) = state.actions_layout.as_mut() {
+                actions_layout.base_node = Some(base);
+            }
+            shell.request_redraw();
+        } else {
+            shell.invalidate_layout();
+        }
     }
 
     fn header_at(&self, layout: Layout<'_>, point: Point) -> Option<super::SelectionRow> {
@@ -780,6 +850,13 @@ fn child_layouts<'a>(
         Kind::Group { viewport } => Some(viewport.0.get()),
         _ => None,
     };
+    let base_override = match kind {
+        Kind::Actions { .. } => state
+            .actions_layout
+            .as_ref()
+            .and_then(|actions| actions.base_node.as_ref()),
+        _ => None,
+    };
     layout.children().enumerate().map(move |(index, child)| {
         let child = if index == 0
             && let Some(top) = top
@@ -787,6 +864,11 @@ fn child_layouts<'a>(
             let node = state.header_node.as_ref().expect("group has been laid out");
             let header = sticky_header_bounds(layout.bounds(), node.size().height, top);
             Layout::with_offset(Vector::new(header.x, header.y), node)
+        } else if index == 0
+            && let Some(node) = base_override
+        {
+            let origin = layout.position() - Point::ORIGIN;
+            Layout::with_offset(Vector::new(origin.x, origin.y), node)
         } else {
             child
         };
@@ -834,7 +916,12 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             }
         }
         tree.diff_children(&mut self.children);
-        tree.state.downcast_mut::<State>().focus_known = false;
+        let state = tree.state.downcast_mut::<State>();
+        state.focus_known = false;
+        state.actions_settled = false;
+        if let Some(actions_layout) = state.actions_layout.as_mut() {
+            actions_layout.base_node = None;
+        }
         if let Kind::Reorder {
             ids,
             disabled,
@@ -877,6 +964,10 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             Kind::Actions { reserve, .. } if reserve > 0.0 => {
                 let state = tree.state.downcast_mut::<State>();
                 state.revealed = state.hovered || state.focused;
+                state.actions_layout = Some(Box::new(ActionsLayout {
+                    limits: *limits,
+                    base_node: None,
+                }));
                 if state.revealed { reserve } else { 0.0 }
             }
             _ => 0.0,
@@ -1063,14 +1154,11 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
         {
             sticky.0.set(viewport.y);
         }
-        let reserves = matches!(self.kind, Kind::Actions { reserve, .. } if reserve > 0.0);
-        let state = tree.state.downcast_mut::<State>();
         // A focus operation moves focus without a shell to ask for the
         // relayout that reveals the actions, so lay out what the last
         // layout did not show on the next event.
-        if reserves && (state.hovered || state.focused) != state.revealed {
-            shell.invalidate_layout();
-        }
+        self.sync_actions_layout(tree, layout, renderer, shell);
+        let state = tree.state.downcast_mut::<State>();
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers
@@ -1295,11 +1383,10 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             state.hovered = hovered;
             shell.request_redraw();
             // The base row is measured against a narrower space while the
-            // controls show, so revealing them is a relayout, not a repaint.
-            if reserves {
-                shell.invalidate_layout();
-            }
+            // controls show; re-lay it out locally when the row keeps its size.
+            self.sync_actions_layout(tree, layout, renderer, shell);
         }
+        let state = tree.state.downcast_mut::<State>();
         if matches!(self.kind, Kind::Reorder { enabled: true, .. }) {
             match event {
                 Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
@@ -1448,6 +1535,22 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             }
         }
         let show_actions = state.hovered || state.focused;
+        let is_actions = matches!(self.kind, Kind::Actions { .. });
+        let skip_hidden_actions = is_actions
+            && !show_actions
+            && state.actions_settled
+            && !state.overlaid.get()
+            && routine;
+        if is_actions {
+            if show_actions {
+                state.actions_settled = false;
+            } else if !skip_hidden_actions {
+                // This pass delivers `Cursor::Unavailable` to the hidden
+                // action strip; subsequent routine frames can skip it while
+                // it stays hidden and has no open overlay.
+                state.actions_settled = !state.overlaid.get();
+            }
+        }
         let group = matches!(self.kind, Kind::Group { .. });
         let header_bounds = child_layouts(&self.kind, state, layout)
             .next()
@@ -1479,9 +1582,9 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             .rev()
         {
             if index == 1
-                && matches!(self.kind, Kind::Actions { .. })
+                && is_actions
                 && !show_actions
-                && matches!(event, Event::Touch(_))
+                && (skip_hidden_actions || matches!(event, Event::Touch(_)))
             {
                 continue;
             }
@@ -1524,11 +1627,8 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     || over_tooltip_control(child, tree, layout, cursor, renderer));
         }
         if !routine {
-            let focused = tree.state.downcast_ref::<State>().focused;
             self.focus(tree, layout, renderer);
-            if reserves && tree.state.downcast_ref::<State>().focused != focused {
-                shell.invalidate_layout();
-            }
+            self.sync_actions_layout(tree, layout, renderer, shell);
         }
     }
 
@@ -1611,6 +1711,11 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
             sticky.0.set(viewport.y);
         }
         if matches!(self.kind, Kind::Group { .. }) {
+            if !layout.bounds().intersects(viewport)
+                && crate::ui_controls::ring_clip(layout.bounds(), viewport).is_none()
+            {
+                return;
+            }
             let mut layouts = child_layouts(&self.kind, state, layout);
             let header = layouts.next().unwrap();
             let members = layouts.next().unwrap();
@@ -1678,6 +1783,16 @@ impl Widget<SidebarAction, Theme, Renderer> for RowInteraction<'_> {
                     );
                 });
             }
+            return;
+        }
+        // Leaf rows scrolled completely outside the viewport draw nothing
+        // unless focus inside them may paint a ring onto the viewport edge.
+        if !matches!(
+            self.kind,
+            Kind::Reorder { .. } | Kind::FilteredScroll { .. }
+        ) && !state.focus_within
+            && !layout.bounds().intersects(viewport)
+        {
             return;
         }
         // Multi-selection shares the neutral row fill without a leading accent.

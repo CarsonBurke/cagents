@@ -437,6 +437,63 @@ impl Store {
         let tx = self.db.transaction().map_err(failed)?;
         recorded(&tx, from_ms, until_ms).map_err(failed)
     }
+
+    /// Finds one main (non-helper) transcript path for each requested session
+    /// ID present in the store, without decoding every transcript in the table.
+    pub fn transcript_paths(&self, sessions: &[&str]) -> Result<HashMap<String, PathBuf>, String> {
+        let mut found = HashMap::new();
+        if sessions.is_empty() {
+            return Ok(found);
+        }
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT path, place FROM transcripts
+                 WHERE helps IS NULL AND instr(CAST(path AS TEXT), ?1) > 0
+                 LIMIT 8",
+            )
+            .map_err(failed)?;
+        for &session in sessions {
+            if session.is_empty() || found.contains_key(session) {
+                continue;
+            }
+            let rows = statement
+                .query_map([session], |row| {
+                    Ok((path(row, 0)?, row.get::<_, Vec<u8>>(1)?))
+                })
+                .map_err(failed)?;
+            let mut fallback: Option<PathBuf> = None;
+            for row in rows {
+                let (transcript, place_bytes) = row.map_err(failed)?;
+                if transcript
+                    .components()
+                    .any(|part| part.as_os_str() == "subagents")
+                {
+                    continue;
+                }
+                let place: Place = postcard::from_bytes(&place_bytes).unwrap_or_default();
+                if place.is_helper() {
+                    continue;
+                }
+                if place.conversation().is_some_and(|id| id != session) {
+                    continue;
+                }
+                if transcript.is_file() {
+                    found.insert(session.to_owned(), transcript);
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(transcript);
+                }
+            }
+            if !found.contains_key(session)
+                && let Some(transcript) = fallback
+            {
+                found.insert(session.to_owned(), transcript);
+            }
+        }
+        Ok(found)
+    }
 }
 
 /// Opens a copy of the file, and reads what counting and reports read.

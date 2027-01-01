@@ -17,8 +17,19 @@ pub fn footed<'a, Message: 'a>(
     body: impl Into<Element<'a, Message>>,
     footer: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
+    footed_reserving(body, footer, 0.0)
+}
+
+/// Like [`footed`], but leaves the body at least `room` of the height,
+/// up to half the available space. For two scrollable regions where even
+/// a tall footer must leave enough of the body to read.
+pub fn footed_reserving<'a, Message: 'a>(
+    body: impl Into<Element<'a, Message>>,
+    footer: impl Into<Element<'a, Message>>,
+    room: f32,
+) -> Element<'a, Message> {
     Element::new(Pair {
-        arrangement: Arrangement::Footer,
+        arrangement: Arrangement::Footer(room),
         children: [body.into(), footer.into()],
     })
 }
@@ -36,7 +47,7 @@ pub fn with_inspector<'a, Message: 'a>(
 }
 
 enum Arrangement {
-    Footer,
+    Footer(f32),
     Inspector,
 }
 
@@ -49,14 +60,14 @@ struct Pair<'a, Message> {
 impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
     fn tag(&self) -> tree::Tag {
         match self.arrangement {
-            Arrangement::Footer => tree::Tag::stateless(),
+            Arrangement::Footer(_) => tree::Tag::stateless(),
             Arrangement::Inspector => tree::Tag::of::<ReservedKeys>(),
         }
     }
 
     fn state(&self) -> tree::State {
         match self.arrangement {
-            Arrangement::Footer => tree::State::None,
+            Arrangement::Footer(_) => tree::State::None,
             Arrangement::Inspector => tree::State::new(ReservedKeys::default()),
         }
     }
@@ -71,7 +82,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
 
     fn size(&self) -> Size<Length> {
         match self.arrangement {
-            Arrangement::Footer => Size::new(Length::Fill, Length::Shrink),
+            Arrangement::Footer(_) => Size::new(Length::Fill, Length::Shrink),
             Arrangement::Inspector => Size::new(Length::Fill, Length::Fill),
         }
     }
@@ -82,7 +93,7 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
         renderer: &Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        if let Arrangement::Inspector = self.arrangement {
+        let Arrangement::Footer(room) = self.arrangement else {
             return layout::flex::resolve(
                 layout::flex::Axis::Horizontal,
                 renderer,
@@ -95,25 +106,64 @@ impl<Message> Widget<Message, Theme, Renderer> for Pair<'_, Message> {
                 &mut self.children,
                 &mut tree.children,
             );
-        }
+        };
         let limits = limits.width(Length::Fill).height(Length::Shrink);
         let max = limits.max();
         let [body, footer] = &mut self.children;
         let [body_tree, footer_tree] = &mut tree.children[..] else {
             unreachable!("a pair has two children");
         };
-        let footer_limits = layout::Limits::with_compression(Size::ZERO, max, limits.compression());
-        let mut footer = footer
-            .as_widget_mut()
-            .layout(footer_tree, renderer, &footer_limits);
-        let body_limits = layout::Limits::with_compression(
-            Size::ZERO,
-            Size::new(max.width, (max.height - footer.size().height).max(0.0)),
-            limits.compression(),
-        );
-        let body = body
-            .as_widget_mut()
-            .layout(body_tree, renderer, &body_limits);
+        let reserve = room.max(0.0).min(max.height / 2.0);
+        let (body, mut footer) = if reserve > 0.0 {
+            let probe_limits = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(max.width, reserve),
+                limits.compression(),
+            );
+            let probe = body
+                .as_widget_mut()
+                .layout(body_tree, renderer, &probe_limits);
+            let reserved = probe.size().height.min(reserve);
+            let footer_limits = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(max.width, (max.height - reserved).max(0.0)),
+                limits.compression(),
+            );
+            let footer = footer
+                .as_widget_mut()
+                .layout(footer_tree, renderer, &footer_limits);
+            let body_max = (max.height - footer.size().height).max(0.0);
+            let body = if body_max > reserved + 0.5 {
+                let body_limits = layout::Limits::with_compression(
+                    Size::ZERO,
+                    Size::new(max.width, body_max),
+                    limits.compression(),
+                );
+                body.as_widget_mut()
+                    .layout(body_tree, renderer, &body_limits)
+            } else {
+                probe
+            };
+            (body, footer)
+        } else {
+            let footer_limits = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(max.width, max.height),
+                limits.compression(),
+            );
+            let footer = footer
+                .as_widget_mut()
+                .layout(footer_tree, renderer, &footer_limits);
+            let body_limits = layout::Limits::with_compression(
+                Size::ZERO,
+                Size::new(max.width, (max.height - footer.size().height).max(0.0)),
+                limits.compression(),
+            );
+            let body = body
+                .as_widget_mut()
+                .layout(body_tree, renderer, &body_limits);
+            (body, footer)
+        };
         footer.move_to_mut(Point::new(0.0, body.size().height));
         let size = limits.resolve(
             Length::Fill,

@@ -323,7 +323,6 @@ fn conversation_row(conversation: &Conversation) -> [String; 8] {
         .as_deref()
         .and_then(format::shown)
         .unwrap_or_default();
-    let cost = |microusd: Option<u64>| microusd.map(dollars).unwrap_or_default();
     [
         conversation_name(conversation),
         project,
@@ -331,8 +330,8 @@ fn conversation_row(conversation: &Conversation) -> [String; 8] {
         conversation_models(&conversation.models),
         percent(conversation.figures.share),
         short(conversation.figures.tokens.total()),
-        cost(conversation.figures.reported_microusd),
-        cost(conversation.figures.estimated_microusd),
+        reported_cost(&conversation.figures),
+        estimated_cost(&conversation.figures),
     ]
 }
 
@@ -390,6 +389,21 @@ fn group_name(group: &Group, by: Breakdown) -> String {
     }
 }
 
+fn reported_cost(figures: &Figures) -> String {
+    figures
+        .reported_microusd
+        .map(dollars)
+        .unwrap_or_else(|| "-".into())
+}
+
+fn estimated_cost(figures: &Figures) -> String {
+    match figures.estimated_microusd {
+        Some(microusd) => dollars(microusd),
+        None if figures.unpriced_tokens > 0 => "unknown".into(),
+        None => "-".into(),
+    }
+}
+
 fn row(name: String, figures: &Figures) -> [String; 8] {
     let count = |count: u64| {
         if count > 0 {
@@ -398,7 +412,6 @@ fn row(name: String, figures: &Figures) -> [String; 8] {
             String::new()
         }
     };
-    let cost = |microusd: Option<u64>| microusd.map(dollars).unwrap_or_default();
     [
         name,
         percent(figures.share),
@@ -406,8 +419,8 @@ fn row(name: String, figures: &Figures) -> [String; 8] {
         count(figures.helpers),
         count(figures.responses),
         short(figures.tokens.total()),
-        cost(figures.reported_microusd),
-        cost(figures.estimated_microusd),
+        reported_cost(figures),
+        estimated_cost(figures),
     ]
 }
 
@@ -1035,5 +1048,100 @@ mod tests {
         assert_eq!(unlimited["conversations"].as_array().unwrap().len(), 3);
         assert_eq!(unlimited["omitted_groups"], 0);
         assert_eq!(unlimited["omitted_conversations"], 0);
+    }
+
+    #[test]
+    fn unknown_and_not_applicable_costs_are_explicit_and_json_stays_compatible() {
+        let mut report = report();
+        // Group 0 has a reported cost covering all turns (estimated N/A -> "-").
+        report.groups[0].figures.reported_microusd = Some(500_000);
+        report.groups[0].figures.estimated_microusd = None;
+        report.groups[0].figures.unpriced_tokens = 0;
+        // Group 1 uses an unpriced model (no reported cost -> "-", estimated -> "unknown").
+        report.groups[1].figures.reported_microusd = None;
+        report.groups[1].figures.estimated_microusd = None;
+        report.groups[1].figures.unpriced_tokens = 12_000;
+        report.groups[1].figures.tokens.output = 12_000;
+        report.total.reported_microusd = Some(500_000);
+        report.total.estimated_microusd = None;
+        report.total.unpriced_tokens = 12_000;
+        report.unpriced = vec!["house-model".into()];
+        report.conversations = vec![
+            Conversation {
+                provider: Provider::Claude,
+                session: "c-reported".into(),
+                title: Some("Reported chat".into()),
+                hosted: true,
+                project: "shop".into(),
+                worktree: None,
+                models: vec!["claude-opus-5-6".into()],
+                from_ms: 0,
+                until_ms: 1,
+                figures: report.groups[0].figures,
+            },
+            Conversation {
+                provider: Provider::Claude,
+                session: "c-unpriced".into(),
+                title: Some("Unpriced chat".into()),
+                hosted: true,
+                project: "site".into(),
+                worktree: None,
+                models: vec!["house-model".into()],
+                from_ms: 0,
+                until_ms: 1,
+                figures: report.groups[1].figures,
+            },
+        ];
+
+        let rendered = shown(&report, None);
+        let shop_line = rendered
+            .lines()
+            .find(|line| line.starts_with("shop "))
+            .unwrap();
+        assert!(
+            shop_line.contains("$0.50") && shop_line.trim_end().ends_with("  -"),
+            "{rendered}"
+        );
+        let site_line = rendered
+            .lines()
+            .find(|line| line.starts_with("site "))
+            .unwrap();
+        assert!(
+            site_line.contains("  -  ") && site_line.trim_end().ends_with("unknown"),
+            "{rendered}"
+        );
+        let reported_chat = rendered
+            .lines()
+            .find(|line| line.starts_with("Reported chat"))
+            .unwrap();
+        assert!(
+            reported_chat.contains("$0.50") && reported_chat.trim_end().ends_with("  -"),
+            "{rendered}"
+        );
+        let unpriced_chat = rendered
+            .lines()
+            .find(|line| line.starts_with("Unpriced chat"))
+            .unwrap();
+        assert!(
+            unpriced_chat.contains("  -  ") && unpriced_chat.trim_end().ends_with("unknown"),
+            "{rendered}"
+        );
+
+        // When every row is unpriced with no reported cost, AT API PRICES still
+        // renders with "unknown" instead of disappearing.
+        let mut only_unpriced = report.clone();
+        only_unpriced.groups = vec![report.groups[1].clone()];
+        only_unpriced.total = report.groups[1].figures;
+        only_unpriced.conversations = vec![report.conversations[1].clone()];
+        let only_rendered = shown(&only_unpriced, None);
+        assert!(only_rendered.contains("AT API PRICES"), "{only_rendered}");
+        assert!(!only_rendered.contains("REPORTED COST"), "{only_rendered}");
+        assert!(only_rendered.contains("unknown"), "{only_rendered}");
+
+        // JSON schema stays backwards compatible (null microusd + integer unpriced_tokens).
+        let json = json_data(report, &query(), None).unwrap();
+        assert!(json["groups"][1]["figures"]["reported_microusd"].is_null());
+        assert!(json["groups"][1]["figures"]["estimated_microusd"].is_null());
+        assert_eq!(json["groups"][1]["figures"]["unpriced_tokens"], 12_000);
     }
 }

@@ -87,6 +87,14 @@ impl Homes {
         }
         let home = self.codex_home(key)?;
         let shared = std::path::absolute(system_home)?.join(FILE);
+        // Linked to a file of its own, the account would follow itself, and
+        // removing it would take the shared settings along.
+        if leads_into(&shared, &home) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Your shared config.toml is in this account's own folder",
+            ));
+        }
         if let Some(bytes) = read_configuration(&shared)?
             && redirects(&bytes).map_err(|_| {
                 // Nothing of the file goes into the message: it may hold a token.
@@ -133,6 +141,17 @@ fn links_to(file: &Path, shared: &Path) -> bool {
             || fs::canonicalize(file)
                 .is_ok_and(|file| fs::canonicalize(shared).is_ok_and(|shared| file == shared))
     })
+}
+
+/// Whether `file`, or what it links to, is in `folder`. A link may lead to a
+/// file that isn't there yet.
+fn leads_into(file: &Path, folder: &Path) -> bool {
+    let place = fs::canonicalize(file).or_else(|_| {
+        let parent = file.parent().unwrap_or(file);
+        let target = fs::read_link(file).map_or_else(|_| file.into(), |to| parent.join(to));
+        fs::canonicalize(target.parent().unwrap_or(&target))
+    });
+    place.is_ok_and(|place| fs::canonicalize(folder).is_ok_and(|folder| place.starts_with(folder)))
 }
 
 #[cfg(test)]
@@ -239,6 +258,27 @@ mod tests {
         assert!(refused.contains("would take this account's work"));
         assert!(!refused.contains("fixture.invalid"));
         assert!(fs::symlink_metadata(&made.file).unwrap().is_file());
+    }
+
+    /// A reader's `config.toml` may be a link to one account's own.
+    #[test]
+    fn an_account_whose_own_file_is_the_shared_one_keeps_it() {
+        let made = fixture(Some("model = \"one\"\n"), CodexConfig::Copy);
+        let shared = made.system.join(FILE);
+        let refuses = || {
+            let refused = made
+                .homes
+                .share_settings(made.key, &made.system, true)
+                .unwrap_err();
+            assert!(refused.to_string().contains("own folder"), "{refused}");
+        };
+        fs::remove_file(&shared).unwrap();
+        std::os::unix::fs::symlink(&made.file, &shared).unwrap();
+        refuses();
+        assert_eq!(fs::read_to_string(&made.file).unwrap(), "model = \"one\"\n");
+        fs::remove_file(&made.file).unwrap();
+        refuses();
+        assert!(fs::symlink_metadata(&made.file).is_err());
     }
 
     #[test]

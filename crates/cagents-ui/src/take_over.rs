@@ -25,6 +25,8 @@ use crate::app::Opening;
 const SERVED: Duration = Duration::from_secs(20);
 /// Between two looks for it.
 const LOOK: Duration = Duration::from_millis(50);
+/// Between checks of local readiness once the daemon is already verified.
+const READY_POLL: Duration = Duration::from_millis(10);
 const ANSWER: Duration = Duration::from_secs(2);
 /// For a program that was killed to be gone from what it held.
 const KILLED: Duration = Duration::from_secs(1);
@@ -82,44 +84,74 @@ impl Words {
     /// Also where the window belongs to another computer: that one's service
     /// goes to another version by itself, and this program speaks with it as
     /// with one that has.
-    pub fn take(&mut self, own: &Path) -> Result<Taken, Box<dyn std::error::Error>> {
-        let socket = cagents::terminal_ipc::local_daemon_socket_path()?;
-        self.take_once(SERVED, || {
-            any_version::hello(&socket, Instant::now() + ANSWER)
-                .is_ok_and(|service| serves(&service, own))
-        })
+    pub fn take(&mut self, own: &Path) -> Result<Taken, Box<dyn std::error::Error + Send + Sync>> {
+        self.take_when_ready(own, || true)
     }
 
-    fn take_once(
+    /// Waits until this computer's service is the one of `own` and `ready`
+    /// reports that pre-lease initialization (such as the withheld window,
+    /// renderer, and font scan) has finished, then says that this program is
+    /// ready and waits for the window.
+    pub fn take_when_ready(
+        &mut self,
+        own: &Path,
+        ready: impl FnMut() -> bool,
+    ) -> Result<Taken, Box<dyn std::error::Error + Send + Sync>> {
+        let socket = cagents::terminal_ipc::local_daemon_socket_path()?;
+        self.take_once_when_ready(
+            SERVED,
+            || {
+                any_version::hello(&socket, Instant::now() + ANSWER)
+                    .is_ok_and(|service| serves(&service, own))
+            },
+            ready,
+        )
+    }
+
+    fn take_once_when_ready(
         &mut self,
         within: Duration,
         mut served: impl FnMut() -> bool,
-    ) -> Result<Taken, Box<dyn std::error::Error>> {
+        mut ready: impl FnMut() -> bool,
+    ) -> Result<Taken, Box<dyn std::error::Error + Send + Sync>> {
         let until = Instant::now() + within;
         let mut given = None;
-        while !served() {
+        let mut daemon_ready = false;
+        while !(daemon_ready && (given.is_some() || ready())) {
+            if !daemon_ready && served() {
+                daemon_ready = true;
+                if given.is_some() || ready() {
+                    break;
+                }
+            }
             if Instant::now() >= until {
-                // Nobody else has a window that was given already, but the
-                // local daemon never confirmed this binary's version tree.
+                // Nobody else has a window that was given already, but either
+                // the local daemon never confirmed this binary's version tree
+                // or pre-lease preparation did not finish in time.
                 return given
                     .map(|facts| Taken {
                         facts,
-                        daemon_verified: false,
+                        daemon_verified: daemon_ready,
                     })
                     .ok_or_else(|| {
-                        "the background service of this version doesn't serve yet".into()
+                        if daemon_ready {
+                            "this window did not finish preparing in time".into()
+                        } else {
+                            "the background service of this version doesn't serve yet".into()
+                        }
                     });
             }
+            let step = if daemon_ready { READY_POLL } else { LOOK };
             if given.is_some() {
-                std::thread::sleep(LOOK);
+                std::thread::sleep(step);
             } else {
-                given = self.hear(Some(Instant::now() + LOOK))?;
+                given = self.hear(Some(Instant::now() + step))?;
             }
         }
         if let Some(facts) = given {
             return Ok(Taken {
                 facts,
-                daemon_verified: true,
+                daemon_verified: daemon_ready,
             });
         }
         // A host that is gone is heard of right after.
@@ -227,6 +259,18 @@ impl Hold {
     }
 }
 
+/// Deferred reveal of a takeover window once its visible panes have content
+/// (or a bounded wait expires).
+pub struct TakeoverReveal {
+    pub window: cosmic::iced::window::Id,
+    pub mode: cosmic::iced::window::Mode,
+    pub host: Speaker,
+    pub release_writes: Option<cagents_window_store::session::WriteHold>,
+    /// On macOS, whether the previous window was focused and this process
+    /// should activate once the replacement window has presented.
+    pub activate_on_macos: bool,
+}
+
 /// What a window needs to go to another program later.
 pub struct Succession {
     pub(crate) hold: std::sync::Arc<Hold>,
@@ -243,6 +287,10 @@ pub struct Succession {
     pub(crate) words: Option<Words>,
     /// What the program before said of the window.
     pub(crate) facts: Facts,
+    /// Present for a window taking over from another program, so succession
+    /// keeps the old window on screen until visible panes have content (within
+    /// a bounded deadline).
+    pub(crate) reveal: Option<TakeoverReveal>,
 }
 
 impl Succession {
@@ -253,6 +301,7 @@ impl Succession {
         after_crash: Option<String>,
         words: Option<Words>,
         facts: Facts,
+        reveal: Option<TakeoverReveal>,
     ) -> std::io::Result<Self> {
         let mut arguments = Vec::new();
         if let Some(device) = cagents::device::selected() {
@@ -271,6 +320,7 @@ impl Succession {
             after_crash,
             words,
             facts,
+            reveal,
         })
     }
 }
@@ -352,7 +402,9 @@ mod tests {
             looks > 2
         };
         assert_eq!(
-            orphan.take_once(SERVED, served).unwrap(),
+            orphan
+                .take_once_when_ready(SERVED, served, || true)
+                .unwrap(),
             Taken {
                 facts: Facts::new(),
                 daemon_verified: true,
@@ -365,7 +417,9 @@ mod tests {
         drop(host);
         let within = Duration::from_millis(100);
         assert_eq!(
-            orphan.take_once(within, || false).unwrap(),
+            orphan
+                .take_once_when_ready(within, || false, || true)
+                .unwrap(),
             Taken {
                 facts: Facts::new(),
                 daemon_verified: false,
@@ -374,6 +428,70 @@ mod tests {
         );
 
         let (mut waiting, _host) = words(false);
-        assert!(waiting.take_once(within, || false).is_err());
+        assert!(
+            waiting
+                .take_once_when_ready(within, || false, || true)
+                .is_err()
+        );
+    }
+
+    /// `Word::Ready` is withheld until both the target daemon serves and
+    /// pre-lease renderer initialization reports ready, and `Word::End`
+    /// cancels cleanly while waiting.
+    #[test]
+    fn ready_is_sent_only_after_pre_lease_preparation_finishes() {
+        let (mut guest, host_stream) = words(false);
+        let (host_speaker, mut host_listener) = window_words::on(host_stream).unwrap();
+        let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ready_flag = std::sync::Arc::clone(&ready);
+        let served_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served_counter = std::sync::Arc::clone(&served_calls);
+
+        let handle = std::thread::spawn(move || {
+            guest.take_once_when_ready(
+                Duration::from_secs(2),
+                move || {
+                    served_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    true
+                },
+                move || ready_flag.load(std::sync::atomic::Ordering::Acquire),
+            )
+        });
+
+        // While pre-lease init is still running, the host must not hear Ready.
+        assert!(matches!(
+            host_listener.hear(Some(Instant::now() + Duration::from_millis(40))),
+            Heard::Nothing
+        ));
+        assert_eq!(
+            served_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "daemon check is not polled again once verified"
+        );
+
+        ready.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(
+            host_listener.hear(Some(Instant::now() + Duration::from_secs(1))),
+            Heard::Word(Word::Ready, _)
+        ));
+        let facts = Facts::from_iter([("window".to_owned(), true.into())]);
+        host_speaker.say(Word::Yours(facts.clone())).unwrap();
+        let taken = handle.join().unwrap().unwrap();
+        assert_eq!(
+            taken,
+            Taken {
+                facts,
+                daemon_verified: true,
+            }
+        );
+
+        // Withdrawal while waiting for pre-lease readiness aborts cleanly.
+        let (mut guest, host_stream) = words(false);
+        let (host_speaker, _host_listener) = window_words::on(host_stream).unwrap();
+        host_speaker.say(Word::End).unwrap();
+        let err = guest
+            .take_once_when_ready(Duration::from_secs(1), || true, || false)
+            .unwrap_err();
+        assert!(err.is::<NotOurs>());
     }
 }

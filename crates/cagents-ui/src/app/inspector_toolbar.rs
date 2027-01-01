@@ -1,18 +1,19 @@
 //! The pane's checkout actions at the top of its inspector: a terminal in
-//! its folder, an editor on it, the file manager at it, and, for a chat,
-//! its changes in an editor beside it.
+//! its folder, an editor on it, its files, and, for a chat, its changes in
+//! an editor beside it.
 //!
 //! They have a line of their own beneath the inspector's title, which every
 //! width an inspector takes has room for. The menu at the line's end holds
-//! what is wanted now and then: the other editors found, copying the
-//! branch, and the folder's details where the title names the branch.
+//! what is wanted now and then: the other editors found, the file manager,
+//! copying the branch, and the folder's details where the title names the
+//! branch.
 //!
 //! A chat's inspector holds what its agent is doing, not the checkout's
 //! lists, so View changes opens them in the editor, where they are reviewed
 //! and committed, or, with none to review, the editor's source control,
 //! where the branch is pulled, pushed and published. Every other pane's
 //! inspector lists its checkout's changes and files itself, so it doesn't
-//! repeat them with an action.
+//! repeat the changes with an action, and Show files turns to its own list.
 
 use std::borrow::Cow;
 
@@ -87,9 +88,14 @@ pub enum Action {
         card: CardId,
         editor: String,
     },
-    /// The pane's folder in the file manager, or a device's own files in a
-    /// device window.
-    ShowFolder(CardId),
+    /// The pane's folder among the files of its checkout, on this computer
+    /// or a device alike: in the pane's own inspector where it lists them,
+    /// else in an editor beside the pane. See
+    /// [`Cagents::show_folder_files`].
+    ShowFiles(CardId),
+    /// The pane's folder in this computer's file manager, which reaches no
+    /// device's.
+    ShowInFileManager(CardId),
     /// The changes in the worktree the pane's conversation works in, else
     /// in its folder, in the editor beside it, from the first the
     /// conversation made, else the first uncommitted, else the first its
@@ -123,7 +129,7 @@ pub enum Action {
 pub(super) enum Kind {
     NewTerminal,
     OpenInEditor,
-    ShowFolder,
+    ShowFiles,
     ViewChanges,
 }
 
@@ -132,7 +138,7 @@ pub(super) enum Kind {
 pub(super) const ORDER: [Kind; 4] = [
     Kind::NewTerminal,
     Kind::OpenInEditor,
-    Kind::ShowFolder,
+    Kind::ShowFiles,
     Kind::ViewChanges,
 ];
 
@@ -183,10 +189,11 @@ impl Cagents {
         let mut entries = self.inspector_toolbar_entries(card, crate::device::is_remote());
         let short = self.bar_is_short(card);
         if short {
-            entries.retain(|entry| entry.kind != Kind::ShowFolder);
+            entries.retain(|entry| entry.kind != Kind::ShowFiles);
         }
         let menu = details.is_some()
             || short
+            || self.file_manager_shows(card, crate::device::is_remote())
             || !extras.commands.is_empty()
             || self.pane_place(card).branch.is_some()
             || entries.iter().any(holds_other_editors);
@@ -233,7 +240,7 @@ impl Cagents {
     }
 
     /// Whether `card`'s bar is too narrow for every icon a checkout's may
-    /// hold, so the file manager is in its menu instead. That goes by the
+    /// hold, so Show files is in its menu instead. That goes by the
     /// width alone: nothing moves as an arrow comes and goes.
     fn bar_is_short(&self, card: CardId) -> bool {
         const NEEDED: f32 = MOST_ICONS * (design::PRIMARY_CONTROL_SIZE + space::XXS)
@@ -306,8 +313,9 @@ impl Cagents {
     }
 
     /// The menu's items: the shown view's `commands`, each editor found by
-    /// name but the one the bar's icon opens, the file manager where the bar
-    /// has no room for it, then Copy branch and the folder's details.
+    /// name but the one the bar's icon opens, Show files where the bar has no
+    /// room for it, the file manager on this computer, then Copy branch and
+    /// the folder's details.
     fn inspector_menu_items(
         &self,
         card: CardId,
@@ -335,14 +343,21 @@ impl Cagents {
             );
         }
         if self.bar_is_short(card)
-            && let Some(folder) = entries
+            && let Some(files) = entries
                 .into_iter()
-                .find(|entry| entry.kind == Kind::ShowFolder)
+                .find(|entry| entry.kind == Kind::ShowFiles)
         {
-            items.push(match folder.press {
-                Ok(action) => menu_item(folder.icon, folder.title, action),
-                Err(reason) => unavailable_item(folder.icon, folder.title, reason),
+            items.push(match files.press {
+                Ok(action) => menu_item(files.icon, files.title, action),
+                Err(reason) => unavailable_item(files.icon, files.title, reason),
             });
+        }
+        if self.file_manager_shows(card, crate::device::is_remote()) {
+            items.push(menu_item(
+                Icon::Open.handle(),
+                "Show in file manager".to_owned(),
+                Action::ShowInFileManager(card),
+            ));
         }
         if self.pane_place(card).branch.is_some() {
             items.push(menu_item(
@@ -364,6 +379,14 @@ impl Cagents {
             ));
         }
         menu_list(Menu::Inspector(card), items)
+    }
+
+    /// Whether this computer's file manager can show `card`'s folder: not one
+    /// on a device, in a device's window (`remote`) or out of it.
+    fn file_manager_shows(&self, card: CardId, remote: bool) -> bool {
+        !remote
+            && self.card_elsewhere_device(card).is_none()
+            && self.quick_action_directory(card).is_some()
     }
 
     /// The folder `card`'s quick actions act in: the pane's own, or, for a
@@ -437,16 +460,11 @@ impl Cagents {
                         busy: false,
                     }
                 }
-                Kind::ShowFolder => Entry {
+                Kind::ShowFiles => Entry {
                     kind,
                     icon: Icon::OpenFolder.handle(),
-                    title: if remote {
-                        "Show in device files"
-                    } else {
-                        "Show in file manager"
-                    }
-                    .to_owned(),
-                    press: folder(Action::ShowFolder(card)),
+                    title: "Show files".to_owned(),
+                    press: folder(Action::ShowFiles(card)),
                     editors: 0,
                     busy: false,
                 },
@@ -527,15 +545,27 @@ impl Cagents {
                     ),
                 ])
             }
-            Action::ShowFolder(card) => {
-                let focus = self.leave_inspector_menu();
+            Action::ShowFiles(card) => {
+                let menu = self.pane_inspectors.close_menu();
                 let Some(directory) = self.quick_action_target(card) else {
-                    return focus;
+                    return return_to_menu(menu);
                 };
-                Task::batch([
-                    focus,
-                    self.handle_pull_request_ui(pull_request_ui::Action::OpenFolder(directory)),
-                ])
+                let show = self.show_folder_files(card, &directory);
+                // An editor that opens beside the pane takes the keyboard.
+                if self.workspace.focused() == Some(card) {
+                    Task::batch([show, return_to_menu(menu)])
+                } else {
+                    show
+                }
+            }
+            Action::ShowInFileManager(card) => {
+                let focus = self.leave_inspector_menu();
+                match self.quick_action_target(card) {
+                    Some(directory) if !crate::device::is_remote() => {
+                        Task::batch([focus, self.open_folder(directory)])
+                    }
+                    _ => focus,
+                }
             }
             Action::ViewChanges(card) => {
                 let menu = self.pane_inspectors.close_menu();
@@ -745,13 +775,15 @@ mod tests {
             Ok(Action::OpenInEditor { editor, .. }) if editor == "code"
         ));
 
-        // In a device window the folder opens in the device's files, and an
+        // In a device window the folder's files show as they do here, and an
         // editor that reaches the device opens it there.
         let entries = app.inspector_toolbar_entries(card, true);
         assert_eq!(kinds(&entries), ORDER[..3]);
         assert_eq!(reasons(&entries), [None, None, None]);
         assert_eq!(entries[1].title, "Open in VS Code");
-        assert_eq!(entries[2].title, "Show in device files");
+        assert_eq!(entries[2].title, "Show files");
+        assert!(app.file_manager_shows(card, false));
+        assert!(!app.file_manager_shows(card, true));
         let editors = std::mem::take(&mut app.sidebar_model.external_editors);
         assert_eq!(
             reasons(&app.inspector_toolbar_entries(card, true)),
@@ -793,6 +825,7 @@ mod tests {
                 "New terminal here",
                 "Open in VS Code",
                 "Open in Zed",
+                "Show files",
                 "Show in file manager",
                 "Copy branch",
                 "Show folder details",
@@ -815,7 +848,12 @@ mod tests {
         };
         assert_eq!(
             listed(&app),
-            ["Open in Zed", "Copy branch", "Show folder details"],
+            [
+                "Open in Zed",
+                "Show in file manager",
+                "Copy branch",
+                "Show folder details"
+            ],
             "what the bar shows isn't listed again"
         );
 
@@ -876,7 +914,7 @@ mod tests {
             .to_vec()
             .into();
         let card = app.workspace.focused().unwrap();
-        // Two editors, then the folder's details.
+        // Two editors, the file manager, then the folder's details.
         let mut menu = app.inspector_menu_items(card, Some(false), Vec::new());
         let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
         let mut tree = Tree::new(menu.as_widget());
@@ -978,6 +1016,6 @@ mod tests {
         assert_eq!(app.quick_action_directory(card), Some(bound.as_path()));
         let entries = app.inspector_toolbar_entries(card, true);
         assert!(matches!(entries[0].press, Ok(Action::NewTerminal(id)) if id == card));
-        assert!(matches!(entries[2].press, Ok(Action::ShowFolder(id)) if id == card));
+        assert!(matches!(entries[2].press, Ok(Action::ShowFiles(id)) if id == card));
     }
 }

@@ -1314,9 +1314,7 @@ fn a_project_whose_bookkeeping_is_not_watched_polls_only_its_due_worktrees() {
     let quiet = (0..300)
         .map(|index| polled_worktree(&format!("/repo/.worktrees/quiet-{index}"), at(94), None))
         .collect::<Vec<_>>();
-    shared
-        .session_activity
-        .insert(session.path.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(session.path.clone(), now_unix_ms());
     let worktrees = [
         edited.clone(),
         editing.clone(),
@@ -1371,9 +1369,7 @@ fn a_project_that_just_lost_a_watch_waits_before_it_reads_every_worktree() {
     let lost = start + 10 * IDLE_POLL;
     let quiet = polled_worktree("/repo/quiet", start, None);
     let session = polled_worktree("/repo/session", start, None);
-    shared
-        .session_activity
-        .insert(session.path.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(session.path.clone(), now_unix_ms());
     track_polled(&mut shared, vec![quiet.clone(), session.clone()], start).watched_until =
         Some(lost);
     let tracked = &shared.projects[Path::new("/repo")];
@@ -1421,9 +1417,7 @@ fn an_unwatched_worktree_polls_only_while_something_may_change_it() {
     // Its files are watched, so its edits arrive as events.
     let watched = polled_worktree("/repo/watched", start, Some(now_unix_ms()));
     let quiet = polled_worktree("/repo/quiet", start, None);
-    shared
-        .session_activity
-        .insert(session.path.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(session.path.clone(), now_unix_ms());
     let unwatched = BTreeSet::from([session.id, editing.id, quiet.id]);
     track_polled(
         &mut shared,
@@ -1501,9 +1495,7 @@ fn a_worktree_left_alone_is_read_again_less_often_when_someone_looks() {
     });
     let mut worked = asked_worktree("/repo/worked", start, None);
     worked.created_at_unix_ms = ago(30 * day);
-    shared
-        .session_activity
-        .insert(worked.path.clone(), ago(day).unwrap());
+    Arc::make_mut(&mut shared.session_activity).insert(worked.path.clone(), ago(day).unwrap());
     let mut forgotten = asked_worktree("/repo/forgotten", start, None);
     forgotten.created_at_unix_ms = ago(365 * day);
     let of_a_day = BTreeSet::from([edited.id, made.id, committed.id, worked.id]);
@@ -1703,9 +1695,7 @@ fn a_scanning_project_queues_its_polls_only_after_the_scan_publishes() {
     let start = Instant::now();
     let edited = polled_worktree("/repo/edited", start, Some(now_unix_ms()));
     let quiet = polled_worktree("/repo/quiet", start, None);
-    shared
-        .session_activity
-        .insert(edited.path.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(edited.path.clone(), now_unix_ms());
     track_polled(&mut shared, vec![edited.clone(), quiet], start).scanning = true;
     let due = start + ACTIVE_POLL;
 
@@ -1737,9 +1727,7 @@ fn a_pending_scan_waits_for_its_spacing_rather_than_the_poll() {
     let mut shared = handle.shared();
     let start = Instant::now();
     let edited = polled_worktree("/repo/edited", start, Some(now_unix_ms()));
-    shared
-        .session_activity
-        .insert(edited.path.clone(), now_unix_ms());
+    Arc::make_mut(&mut shared.session_activity).insert(edited.path.clone(), now_unix_ms());
     track_polled(&mut shared, vec![edited], start);
     assert_eq!(shared.until_scan(start), Some(ACTIVE_POLL));
 

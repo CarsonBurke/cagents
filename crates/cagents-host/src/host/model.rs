@@ -455,6 +455,12 @@ impl ReadonlySnapshot<'_> {
         usage::conversations_ran(self.db)
     }
 
+    pub(in crate::host) fn automation_names(
+        &self,
+    ) -> Result<std::collections::HashMap<uuid::Uuid, String>, String> {
+        usage::automation_names(self.db)
+    }
+
     pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {
         views::names_directory(self.db, directories)
     }

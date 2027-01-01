@@ -55,10 +55,11 @@ pub use view::{
 use view::{
     DIFF_MARKER_WIDTH, DIFF_ROW_PADDING, DiffAnnotationMeasure, DiffFold, DiffHorizontalContent,
     DiffScrollGeometry, DiffScrollObserver, DiffScrollPolicy, DiffViewportReport, DrawnCode,
-    completion_row, diff_fold_row, diff_model_view, diff_model_view_with_review, diff_surface,
-    diff_surface_with_review, disk_comparison_view, editable_document_view, editor_surface,
-    find_strip, inline_diff_row, inline_diff_row_with_review, pdf_document_view, replace_field_key,
-    split_diff_row, split_diff_row_with_review, staging_choices,
+    FileView, completion_row, diff_fold_row, diff_model_view, diff_model_view_with_review,
+    diff_surface, diff_surface_with_review, disk_comparison_view, editable_document_view,
+    editor_surface, file_views, find_strip, inline_diff_row, inline_diff_row_with_review,
+    pdf_document_view, replace_field_key, split_diff_row, split_diff_row_with_review,
+    staging_choices,
 };
 use view::{
     DiffReviewContext, DiffTypography, corresponding_change, corresponding_row, diff_row_lines,
@@ -1980,6 +1981,11 @@ impl EditorDocument {
             self.language = LanguageSource::Content { stale: true };
             self.sync_language();
         }
+    }
+
+    /// Whether there is a rendering of the text to read besides the text.
+    fn has_preview(&self) -> bool {
+        self.markdown || preview::standalone(&self.path)
     }
 
     fn set_markdown(&mut self, markdown: bool) {

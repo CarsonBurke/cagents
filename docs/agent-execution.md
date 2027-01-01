@@ -612,7 +612,7 @@ person may. What it does there is its own:
 - A channel it opens for a candidate has an agent's name, which the person's
   own replaces.
 - Nothing it does marks a candidate or an item as seen by the person. Only the
-  person's window and phone do that.
+  person's phone does that.
 - A run the queue starts has its automation's permissions, whoever queued the
   item.
 
@@ -910,6 +910,22 @@ hint: `cagents transcript 7c0f --before 8ff57ea212` reads the page before
 ```
 
 A page holds the last `--limit` messages (10 by default, at most 200): user messages, assistant text, messages delivered by other sessions and reports from subagents. Notices between them, including Claude's compaction summaries and Codex's compaction markers, come along. Each run of consecutive tool calls folds into one line with counts, failures and edited paths; `--tools` lists every call with clipped output instead. Messages are clipped to 2,000 bytes and notices to 600, with the omitted size shown; `--full` keeps them whole, except that a Codex command's output is kept to 64 KiB, and that a message or tool output too large for a page, which carries at most 512 KiB, is cut, with the omitted size shown. The page lists oldest first, so the newest message is last. Each entry's text is indented under its label, so text that quotes another transcript cannot read as an entry. A failure is summarized in one line. A listing of one channel, and a transcript's heading, show only a session's own title, never its channel's. Its last line, when older messages remain, gives the command for the previous page with the same options. Its `--before` cursor is the first ten hexadecimal digits of the SHA-256 of the oldest entry's ID, which stays valid as the conversation grows; the provider's IDs share long prefixes, so a prefix of them would not do. `--before` also takes an entry ID. `--json` returns the session as a listing's row, the entries oldest first and `earlier`, the cursor for `--before`, which `--fields` keeps beside the selected entries. Each entry is named by its cursor and has a `kind` (`user`, `assistant`, `message`, `report`, `notice`, `tool` or `tools`) with what that kind carries, and `at` when the daemon saw it or the provider recorded it; `omitted` counts the bytes clipped from its `text`. A forked Codex thread includes the history it replays from its parent; Codex's own instructions and environment context are left out. Reasoning never appears, and tool output appears only with `--tools`. A provider CLI in a terminal is read from the conversation it is resuming or was last seen in, which also names it. After the agent exits, its conversation stays readable, whether the terminal started the agent itself or someone typed it into a shell, until cagents recognizes another agent in that terminal, the terminal is retired or, for an agent typed into a shell, the daemon restarts. When a conversation has since gone on in another session, its ID names the running one. Antigravity's conversation is the one whose presence lock it holds. Before an agent has a conversation cagents can identify, such as before its first message, the refusal says so. When a refusal comes from a daemon of another build than the command's, it also says so. Omp conversations cannot be read yet.
+
+These options show a part of the conversation instead of its last messages. They combine with each other and with `--tools`, `--full`, `--json` and `--fields`:
+
+- `--since WHEN` and `--until WHEN` keep what was said in between, both ends included. `WHEN` is how long ago (`30m`, `2h`, `3d`), a time (`14:00` is the last time the clock said so, `2026-12-30 14:00`, or one with an offset) or an entry ID. `--since` without a number of messages shows all of the stretch that fits in 24 KB, the newest of it when it doesn't.
+- `--from WHO` keeps what one party said: `person` (also by `cagents send` from their own shell), `agent`, or another session by its name or ID.
+- `--grep TEXT` shows where the messages contain the text, whatever its case. Each match is a line with its entry ID, its time and up to 200 bytes around the match, for the newest 20 matches or `-n` of them. `-C N` shows each match with N messages on each side instead, each under its entry ID, matches marked `>` and a `--` where messages are left out. With `--tools` it also searches commands and their output. `--regex` takes the text as a regular expression, in which `^` and `$` match at each line and `(?-i)` minds case. Notices, such as compaction summaries, are not searched: they repeat what was said elsewhere.
+- `--first N` shows the oldest N messages, or matches, instead of the newest.
+
+```sh
+cagents transcript 7c0f --from person -n 1        # what the person asked last
+cagents transcript 7c0f --since 30m               # the last half hour
+cagents transcript 7c0f --grep 'retry loop' -C 2  # where it was discussed
+cagents transcript 7c0f --since 8ff57ea212 --first 10  # on from an entry
+```
+
+The daemon reads back from the end and stops once it has what was asked for, so recent parts take no longer than a page. A search that takes more than 15 seconds stops and says how far back it got. Whatever is left out, the last line gives the command that goes on. With `--json`, entries shown around matches have `matched` where they are one, `earlier` is the cursor for `--before`, `later` the next entry after `--first` when there are newer ones, and `out_of_time` with `reached`, in Unix seconds, says that the read stopped early. A background service older than these options refuses them, naming the update; it still shows pages.
 
 `--follow` (`-f`) prints the newest page and then each entry once the provider saves it, reading every two seconds, until the provider exits or the session is closed. While a turn runs, the calls that end the page are held back until they finish, or until a message follows them. With `--json`, or `--fields`, each entry is printed as a line of its own, and a last line in the usual envelope says how it ended (`data.ended`: `exited` or `closed`).
 

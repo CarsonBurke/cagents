@@ -2,7 +2,8 @@
 //! transcript says it: "Finished 5 min ago", "Stopped 2 min ago". The
 //! desktop and the phone read it from here, so they say the same.
 
-use super::Snapshot;
+use super::{Item, Role, Snapshot, ToolStatus};
+use std::sync::Arc;
 
 /// How the conversation's last turn ended, as its stamp and status say it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +71,26 @@ impl TurnOutcome {
             outcome => format!("{} {when}", outcome.label()),
         }
     }
+}
+
+/// The newest time in the last exchange of `items`. A provider may not
+/// say when each message came, but an earlier exchange's time would pass
+/// for this one's.
+pub fn last_active(items: &[Arc<Item>]) -> Option<u64> {
+    for item in items.iter().rev() {
+        // What cagents says of the conversation is no part of its work, and
+        // a step seen running here stopped as its provider went, which may
+        // be long after its last work. One read from history has no start.
+        if item.role == Role::System
+            || (item.started_at.is_some() && item.content.status() == Some(ToolStatus::Stopped))
+        {
+            continue;
+        }
+        if item.at.is_some() || item.role == Role::User {
+            return item.at;
+        }
+    }
+    None
 }
 
 /// Whether the conversation in `snapshot` has come to rest, so its last

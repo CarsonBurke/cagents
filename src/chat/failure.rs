@@ -12,6 +12,7 @@ fn provider_marker(provider: Provider) -> (&'static str, &'static str) {
         Provider::Omp => ("provider-error:omp", "Oh My Pi"),
         Provider::Antigravity => ("provider-error:antigravity", "Antigravity"),
         Provider::Muse => ("provider-error:muse", "Muse"),
+        Provider::OpenCode => ("provider-error:opencode", "OpenCode"),
     }
 }
 
@@ -399,6 +400,9 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
 /// The daemon's answer about a chat that it no longer holds, as once a bot's
 /// run ended. A connection attached to that chat gets nothing else.
 pub const NOT_HOSTED: &str = "Exact native chat is not hosted; explicit recovery is required";
+
+/// The daemon still has this chat ID, but this connection has no subscription.
+pub const NOT_ATTACHED: &str = "Client is not attached to this chat";
 
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
@@ -1046,6 +1050,7 @@ impl<'a> Failure<'a> {
             Provider::Omp => "Oh My Pi",
             Provider::Antigravity => "Antigravity",
             Provider::Muse => "Muse",
+            Provider::OpenCode => "OpenCode",
         };
         // What stopped is the provider's program, named as the stopped
         // chat's controls name it, rather than its service.
@@ -1886,13 +1891,18 @@ pub const HISTORY_NOT_KEPT: &str =
 pub const HISTORY_NOT_KEPT_PAUSED: &str =
     "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
 
-/// Whether a reader was refused with `reason` only because no agent is there
-/// to read those messages: they were not kept as it stopped, or it died and
-/// its helper serves nothing more. Asking again can't help until one runs.
+/// Said when a reader goes to messages of a chat that has ended, and what its
+/// provider saved of it is gone. No agent can bring them back either.
+pub const HISTORY_NOT_SAVED: &str = "These messages are no longer saved.";
+
+/// Whether a reader was refused with `reason` only because nothing there can
+/// read those messages: they were not kept as the agent stopped, it died and
+/// its helper serves nothing more, or what its provider saved is gone. Asking
+/// again can't help, at least until an agent runs.
 pub fn history_not_kept(reason: &str) -> bool {
     matches!(
         reason,
-        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | delivery::CLOSING_INPUT
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | HISTORY_NOT_SAVED | delivery::CLOSING_INPUT
     )
 }
 

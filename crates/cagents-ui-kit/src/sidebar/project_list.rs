@@ -1220,14 +1220,17 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         }
     }
     let query = project_filter_query(nav, compact);
+    let prepared = (!query.is_empty()).then(|| crate::search_match::PreparedQuery::new(&query));
     let unavailable = props
         .unavailable_projects
         .iter()
         .filter(|project| {
-            query.is_empty()
-                || search_score(&fold(&project.name), query.as_ref()).is_some()
-                || search_score(&fold(&project.repository.to_string_lossy()), query.as_ref())
-                    .is_some()
+            prepared.as_ref().is_none_or(|prepared| {
+                prepared.score(&fold(&project.name)).is_some()
+                    || prepared
+                        .score(&fold(&project.repository.to_string_lossy()))
+                        .is_some()
+            })
         })
         .collect::<Vec<_>>();
     let other_folders = other_folder_rows(&props.other_folders, nav, compact);
@@ -2893,8 +2896,7 @@ pub(super) fn ordered_members<T>(
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
-        let primary = primary_worktree_id(project);
-        members.sort_by_key(|entry| member_is_grouped(primary, row(entry)));
+        super::chrome::stable_partition_grouped(members, project, row);
     }
 }
 
@@ -2908,24 +2910,53 @@ enum Member {
 }
 
 impl Member {
+    /// Where `item` is in the slice it was borrowed from.
+    fn place<T>(items: &[T], item: &T) -> usize {
+        let offset = std::ptr::from_ref(item).addr() - items.as_ptr().addr();
+        let place = offset / size_of::<T>();
+        debug_assert!(std::ptr::eq(&items[place], item));
+        place
+    }
+
     /// The rows `listed` has, one kind after another.
     fn all(listed: &FilteredProject<'_>) -> Vec<Self> {
-        /// Where `item` is in the slice it was borrowed from.
-        fn place<T>(items: &[T], item: &T) -> usize {
-            let offset = std::ptr::from_ref(item).addr() - items.as_ptr().addr();
-            let place = offset / size_of::<T>();
-            debug_assert!(std::ptr::eq(&items[place], item));
-            place
-        }
         let project = listed.project;
         let channels = listed.channels.iter();
         let worktrees = listed.worktrees.iter();
         let cards = listed.cards.iter();
         channels
-            .map(|channel| Self::Channel(place(&project.channels, channel)))
-            .chain(worktrees.map(|row| Self::Worktree(place(&project.worktrees, row))))
-            .chain(cards.map(|card| Self::Card(place(&project.panes, card))))
+            .map(|channel| Self::Channel(Self::place(&project.channels, channel)))
+            .chain(worktrees.map(|row| Self::Worktree(Self::place(&project.worktrees, row))))
+            .chain(cards.map(|card| Self::Card(Self::place(&project.panes, card))))
             .collect()
+    }
+
+    /// The rows `listed` has while a search is active, merged from their
+    /// already-ranked lists in O(N) without rescoring or sorting.
+    fn all_ranked(listed: &FilteredProject<'_>) -> Vec<Self> {
+        let project = listed.project;
+        super::chrome::merge_ranked_members(
+            listed
+                .channels
+                .iter()
+                .zip(&listed.channel_ranks)
+                .map(|(channel, &rank)| {
+                    (Self::Channel(Self::place(&project.channels, channel)), rank)
+                }),
+            listed
+                .worktrees
+                .iter()
+                .zip(&listed.worktree_ranks)
+                .map(|(row, &rank)| (Self::Worktree(Self::place(&project.worktrees, row)), rank)),
+            listed
+                .cards
+                .iter()
+                .zip(&listed.card_ranks)
+                .map(|(card, &rank)| (Self::Card(Self::place(&project.panes, card)), rank)),
+            project,
+            listed.nav,
+            |member| member.row(project),
+        )
     }
 
     fn row(self, project: &SidebarProject) -> SelectionRow {
@@ -2933,6 +2964,16 @@ impl Member {
             Self::Channel(at) => SelectionRow::Channel(project.channels[at].id),
             Self::Worktree(at) => SelectionRow::Worktree(project.id, project.worktrees[at].id),
             Self::Card(at) => SelectionRow::Card(project.panes[at].id),
+        }
+    }
+
+    fn focus_id(self, project: &SidebarProject) -> Id {
+        match self {
+            Self::Channel(at) => project.channels[at].open_id.clone(),
+            Self::Worktree(at) => {
+                worktree_row_id("worktree.open", project.id, project.worktrees[at].id)
+            }
+            Self::Card(at) => project.panes[at].open_id.clone(),
         }
     }
 }
@@ -3021,12 +3062,31 @@ pub(super) struct FoundIn<'a> {
     top: f32,
 }
 
+fn selection_row_culled_key(row: SelectionRow) -> u64 {
+    const fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let fold_uuid = |uuid: uuid::Uuid| -> u64 {
+        let bits = uuid.as_u128();
+        mix(bits as u64 ^ (bits >> 64) as u64)
+    };
+    match row {
+        SelectionRow::Project(id) => mix(1 ^ fold_uuid(id.as_uuid())),
+        SelectionRow::Channel(id) => mix(2 ^ fold_uuid(id.as_uuid())),
+        SelectionRow::Worktree(project, id) => {
+            mix(3 ^ fold_uuid(project.as_uuid()).rotate_left(17) ^ fold_uuid(id.as_uuid()))
+        }
+        SelectionRow::Card(id) => mix(4 ^ fold_uuid(id.as_uuid())),
+    }
+}
+
 fn found_rows(
     members: Vec<Member>,
     views: &MemberViews<'_>,
     list: FoundIn<'_>,
 ) -> Element<'static, SidebarAction> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let MemberViews {
         project,
         selection,
@@ -3034,12 +3094,10 @@ fn found_rows(
         ..
     } = *views;
     let selected_undeletable = views.menus.selected_undeletable;
-    let rows: Vec<_> = members.iter().map(|member| member.row(project)).collect();
-    let keys = rows.iter().map(|row| {
-        let mut hasher = DefaultHasher::new();
-        row.hash(&mut hasher);
-        hasher.finish()
-    });
+    let keys: Vec<u64> = members
+        .iter()
+        .map(|member| selection_row_culled_key(member.row(project)))
+        .collect();
     let props = Rc::clone(list.props);
     let project = props
         .projects
@@ -3047,19 +3105,22 @@ fn found_rows(
         .iter()
         .position(|listed| listed.id == project.id)
         .expect("the project is one of the list's");
-    let column = crate::ui_controls::culled_column(keys.collect(), move |at| {
+    let members = Rc::new(members);
+    let build_props = Rc::clone(&props);
+    let build_members = Rc::clone(&members);
+    let column = crate::ui_controls::culled_column(keys, move |at| {
         MemberViews {
-            project: &props.projects.projects[project],
-            nav: &props.nav,
+            project: &build_props.projects.projects[project],
+            nav: &build_props.nav,
             menus: ProjectMenus {
                 selected_undeletable,
-                ..props.project_menus()
+                ..build_props.project_menus()
             },
             selection,
-            drawn_followed_card: props.drawn_followed_card,
+            drawn_followed_card: build_props.drawn_followed_card,
             modal_open,
         }
-        .view(members[at])
+        .view(build_members[at])
     })
     .estimate(WORKTREE_ROW_HEIGHT)
     .section(list.top + PROJECT_HEADER_HEIGHT);
@@ -3068,7 +3129,7 @@ fn found_rows(
         column.into()
     } else {
         column
-            .controls(move |at| selection_row_focus_id(rows[at]))
+            .controls(move |at| members[at].focus_id(&props.projects.projects[project]))
             .into()
     }
 }
@@ -3396,10 +3457,15 @@ pub(super) fn project_view<'a>(
             drawn_followed_card: project.drawn_followed_card,
             modal_open,
         };
-        let mut members = Member::all(project);
-        ordered_members(&mut members, entity, nav, false, |member| {
-            member.row(entity)
-        });
+        let members = if !project_filter_query(nav, false).is_empty() {
+            Member::all_ranked(project)
+        } else {
+            let mut members = Member::all(project);
+            ordered_members(&mut members, entity, nav, false, |member| {
+                member.row(entity)
+            });
+            members
+        };
         if let Some(found) = found {
             column = column.push(found_rows(members, &views, found));
         } else if has_worktree_group(entity, nav) {
@@ -3650,42 +3716,51 @@ fn compact_project<'a>(
     {
         column = column.push(row);
     }
-    let mut members = Vec::new();
-    let drawn_channels: Vec<&SidebarChannel> = project
+    let searching_compact = !project_filter_query(nav, true).is_empty();
+    let drawn_channels: Vec<(&SidebarChannel, usize)> = project
         .channels
         .iter()
-        .copied()
-        .filter(|channel| expanded && compact_rail_shows_channel(nav, channel))
+        .enumerate()
+        .filter(|(_, channel)| expanded && compact_rail_shows_channel(nav, channel))
+        .map(|(index, &channel)| {
+            (
+                channel,
+                project
+                    .channel_ranks
+                    .get(index)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+        })
         .collect();
-    for channel in &drawn_channels {
-        members.push((
-            SelectionRow::Channel(channel.id),
-            RowInteraction::selectable(
-                channel_view(
-                    entity,
-                    channel,
-                    nav.channel_listing(channel),
-                    nav.shown_attention(channel.attention),
-                    modal_open,
-                    true,
-                    nav.rows.group_size(SelectionRow::Channel(channel.id)),
-                    &nav.query,
-                    nav.channel_offers(channel.id),
-                ),
-                SelectionRow::Channel(channel.id),
-                nav,
-                !modal_open && channel.deletion != Some(RowDeletion::Deleting),
+    let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
+        let row = SelectionRow::Channel(channel.id);
+        let element = RowInteraction::selectable(
+            channel_view(
+                entity,
+                channel,
+                nav.channel_listing(channel),
+                nav.shown_attention(channel.attention),
+                modal_open,
+                true,
+                nav.rows.group_size(row),
+                &nav.query,
+                nav.channel_offers(channel.id),
             ),
-        ));
-    }
-    for &worktree in project
+            row,
+            nav,
+            !modal_open && channel.deletion != Some(RowDeletion::Deleting),
+        );
+        ((row, element), rank)
+    });
+    let worktree_elements = project
         .worktrees
         .iter()
-        .filter(|worktree| expanded && compact_rail_shows_worktree(nav, entity.id, worktree))
-    {
-        members.push((
-            SelectionRow::Worktree(entity.id, worktree.id),
-            RowInteraction::selectable(
+        .enumerate()
+        .filter(|(_, worktree)| expanded && compact_rail_shows_worktree(nav, entity.id, worktree))
+        .map(|(index, &worktree)| {
+            let row = SelectionRow::Worktree(entity.id, worktree.id);
+            let element = RowInteraction::selectable(
                 worktree_view(
                     entity,
                     worktree,
@@ -3696,31 +3771,62 @@ fn compact_project<'a>(
                     project.menus,
                     nav.worktree_row_state(entity.id, worktree.id),
                     true,
-                    nav.rows
-                        .group_size(SelectionRow::Worktree(entity.id, worktree.id)),
+                    nav.rows.group_size(row),
                     &nav.query,
                     !nav.hide_worktree_changes_icons,
                 ),
-                SelectionRow::Worktree(entity.id, worktree.id),
+                row,
                 nav,
                 !modal_open && worktree.deletion != Some(RowDeletion::Deleting),
-            ),
-        ));
-    }
-    for card in project.cards.iter().filter(|_| expanded) {
-        members.push((
-            SelectionRow::Card(card.id),
-            card_view(
-                Some(entity),
-                card,
-                nav,
-                project.drawn_followed_card,
-                modal_open,
-                true,
-            ),
-        ));
-    }
-    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
+            );
+            let rank = project
+                .worktree_ranks
+                .get(index)
+                .copied()
+                .unwrap_or(usize::MAX);
+            ((row, element), rank)
+        });
+    let card_elements =
+        project
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|_| expanded)
+            .map(|(index, &card)| {
+                let row = SelectionRow::Card(card.id);
+                let element = card_view(
+                    Some(entity),
+                    card,
+                    nav,
+                    project.drawn_followed_card,
+                    modal_open,
+                    true,
+                );
+                let rank = project.card_ranks.get(index).copied().unwrap_or(usize::MAX);
+                ((row, element), rank)
+            });
+    let members = if searching_compact {
+        super::chrome::merge_ranked_members(
+            channel_elements,
+            worktree_elements,
+            card_elements,
+            entity,
+            nav,
+            |(row, _)| *row,
+        )
+    } else {
+        let mut members: Vec<_> = channel_elements
+            .chain(worktree_elements)
+            .chain(card_elements)
+            .map(|(entry, _)| entry)
+            .collect();
+        ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
+        members
+    };
+    let drawn_channels: Vec<&SidebarChannel> = drawn_channels
+        .into_iter()
+        .map(|(channel, _)| channel)
+        .collect();
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its

@@ -207,6 +207,22 @@ it does read, so the check for a text that nests too deep sees what it will.
 
 Remove this when upstream lets a `Text` be built from its spans.
 
+## Math in Markdown, drawn by the application (cagents #12237)
+
+`parse_with_raw_code` and `parse_with_raw_code_and_ranges` take a `ReadMath`,
+which makes the `Run` that shows each piece of math between dollar signs. The
+parser reads math only when it is given one, so `parse` and `OPTIONS` are as
+they were. A `Run` can now be `Drawn`: its text is laid out as one clear
+`Span::inline_box` of a given width and line height, and the application draws
+over it. `Text::drawn` lists those runs with their span's index. What is drawn
+stays opaque here, so this crate knows nothing of TeX.
+
+Why: upstream has no math at all, and a file's preview showed the TeX of every
+formula. crates/cagents-ui-kit/src/code_fence/math.rs reads the formulas and
+`text_selection::Rich` draws them. Coverage: `code_fence::math::tests` there.
+
+Remove this when upstream lets an application read and draw math itself.
+
 ## Smooth mouse-wheel notch animation (cagents #3501)
 
 `Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)

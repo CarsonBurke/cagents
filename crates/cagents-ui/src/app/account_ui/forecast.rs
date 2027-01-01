@@ -636,7 +636,7 @@ fn chart_data(
 }
 
 /// A forecast's verdict in words: a few for a table cell, a sentence for
-/// its tooltip, and whether it warns.
+/// its tooltip.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct VerdictWords {
     pub short: String,
@@ -645,12 +645,10 @@ pub(super) struct VerdictWords {
     /// and reset are shown just above: `Weekly forecast: lasts until reset
     /// · pace ≈ 11% a day`.
     pub line: String,
-    pub warning: bool,
 }
 
-/// How soon a run-out has to come for its words to warn: within a day,
-/// when a reader can still act on it today. One days away is stated in the
-/// ordinary tone, since its words already say it comes before the reset.
+/// How soon a run-out has to come for the heading of a provider's folded
+/// accounts to say so: within a day, when a reader can still act on it today.
 const URGENT: u64 = 86_400;
 
 /// Whether running out at `at` is near enough, as of `now`, to warn of.
@@ -740,20 +738,10 @@ impl Reading {
     }
 }
 
-/// Where a limit is heading, beside an account to choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::app) struct Outlook {
-    /// When it runs out, if it does before its reset: `out in ≈ 3 h`.
-    pub runs_out: Option<String>,
-    /// Whether that time belongs beside the shorter limit's figure.
-    pub shorter: bool,
-    pub detail: String,
-}
-
-/// The first limit to run out, or what the leading one has left where
-/// neither will. Never describe the previous period while waiting for a
-/// fresh forecast.
-pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<Outlook> {
+/// Where the first limit to run out is heading, or the leading one where
+/// neither will, for the tip of an account to choose. Never describe the
+/// previous period while waiting for a fresh forecast.
+pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<String> {
     let [lead, short] = windows.map(|window| {
         window.filter(|window| {
             window.resets_at.is_none_or(|reset| reset > now)
@@ -768,20 +756,13 @@ pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option
     let shorter =
         runs_out_at(short).is_some_and(|at| runs_out_at(lead).is_none_or(|later| at < later));
     let forecast = if shorter { short? } else { lead? };
-    let runs_out = match forecast.verdict {
-        Verdict::Unknown { .. } | Verdict::Exhausted { .. } => return None,
-        Verdict::RunsOut { at, .. } if at <= now => Some("out now".to_owned()),
-        Verdict::RunsOut { at, .. } => Some(format!(
-            "out {}",
-            cagents_ui_accounts::forecast::approximate_moment(at, now)
-        )),
-        _ => None,
-    };
-    Some(Outlook {
-        runs_out,
-        shorter,
-        detail: verdict_words(forecast, now)?.detail,
-    })
+    if matches!(
+        forecast.verdict,
+        Verdict::Unknown { .. } | Verdict::Exhausted { .. }
+    ) {
+        return None;
+    }
+    Some(verdict_words(forecast, now)?.detail)
 }
 
 /// `forecast`'s verdict in words as of `now`, Unix seconds, or `None` when
@@ -800,11 +781,10 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             )
         })
         .unwrap_or_default();
-    let words = |short: String, detail: String, warning, verdict: String| VerdictWords {
+    let words = |short: String, detail: String, verdict: String| VerdictWords {
         short,
         detail,
         line: format!("Weekly forecast: {verdict}"),
-        warning,
     };
     let next_reset = |resets_at: Option<u64>| match resets_at {
         Some(reset) => format!("resets {}", moment(reset)),
@@ -823,13 +803,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             } else {
                 "Not enough readings yet for a forecast.".into()
             },
-            false,
             "too soon to tell".into(),
         ),
         Verdict::Exhausted { resets_at } => words(
             "Spent".into(),
             format!("Nothing is left until it {}.", next_reset(resets_at)),
-            true,
             "spent until it resets".into(),
         ),
         Verdict::LastsUntilReset { resets_at } => words(
@@ -839,13 +817,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                 basis(forecast),
                 next_reset(resets_at)
             ),
-            false,
             format!("lasts until reset{pace}"),
         ),
         Verdict::Idle => words(
             "Not in use".into(),
             "It is not being drawn on.".into(),
-            false,
             "not in use".into(),
         ),
         Verdict::RunsOut {
@@ -883,7 +859,6 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             words(
                 short,
                 format!("{}, {runs_out}{range}.{reset}", basis(forecast)),
-                urgent(at, now),
                 format!("{}{pace}", runs_out.trim_start_matches("it ")),
             )
         }
@@ -902,8 +877,6 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                     format!("runs out {}", runs_out_when(earliest, now))
                 }
             ),
-            // Possible, not expected: stated, not warned of.
-            false,
             format!("may run out before it resets{pace}"),
         ),
     })
@@ -1046,7 +1019,6 @@ mod tests {
             lasts.line,
             "Weekly forecast: lasts until reset · pace ≈\u{a0}9% a day"
         );
-        assert!(!lasts.warning);
         assert!(
             lasts.detail.starts_with(
                 "At ≈\u{a0}9% of the weekly usage limit a day, some is left when it resets "
@@ -1073,7 +1045,6 @@ mod tests {
             soon.line,
             "Weekly forecast: runs out in ≈\u{a0}3\u{a0}h · pace ≈\u{a0}9% a day"
         );
-        assert!(soon.warning, "within a day, it warns");
         // The range is as approximate as the verdict, not to the minute.
         assert!(
             soon.detail
@@ -1103,8 +1074,6 @@ mod tests {
             later.detail
         );
         assert!(!later.detail.contains("between"));
-        // Days away, its words say when without warning.
-        assert!(!later.warning);
 
         let may = verdict_words(
             &weekly(
@@ -1118,7 +1087,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(may.short, "May run out");
-        assert!(!may.warning, "a possibility is stated, not warned of");
 
         let unknown = verdict_words(
             &weekly(
@@ -1184,7 +1152,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_limit_to_run_out_is_the_one_the_picker_names() {
+    fn the_first_limit_to_run_out_is_the_one_a_choice_describes() {
         let running_out = |in_seconds| Verdict::RunsOut {
             at: NOW + in_seconds,
             earliest: NOW + in_seconds,
@@ -1197,19 +1165,20 @@ mod tests {
             verdict: running_out(1_800),
             ..week.clone()
         };
-        let earliest = |week: &WindowForecast, session: &WindowForecast| {
-            outlook([Some(week), Some(session)], NOW).unwrap()
+        let names = |week: &WindowForecast, session: &WindowForecast, limit: &str| {
+            let detail = outlook([Some(week), Some(session)], NOW).unwrap();
+            assert!(detail.contains(limit), "{detail}");
         };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         week.verdict = running_out(300);
-        assert!(!earliest(&week, &session).shorter);
+        names(&week, &session, "weekly usage limit");
         week.verdict = Verdict::LastsUntilReset { resets_at: None };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         session.resets_at = Some(NOW);
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
         session.resets_at = None;
         session.observed_at = NOW - account::schedule::DISPLAY_STALE_AFTER / 1_000 - 1;
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
     }
 
     const NOW_MS: u64 = NOW * 1_000;

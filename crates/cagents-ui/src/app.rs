@@ -61,6 +61,7 @@ mod device_source_watch;
 mod device_statuses;
 mod device_ui;
 mod device_update_ui;
+mod device_worktree_cleanup;
 pub(crate) mod dialog_ui;
 mod dispatch;
 #[cfg(test)]
@@ -144,6 +145,36 @@ use repository_load::*;
 use routing::*;
 use streams::*;
 pub use succession::{window_of, window_presented};
+
+/// Window and platform events that must not be dropped while a takeover window
+/// is still preparing before `Cagents::init` runs, and that `Cagents` also
+/// observes once running.
+pub fn early_window_message(event: &iced::Event, event_window: window::Id) -> Option<Message> {
+    match event {
+        iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
+            Some(Message::KeyboardLayoutChanged(event_window, layout.clone()))
+        }
+        iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
+            Message::WindowScaleFactorChanged(event_window, *scale_factor),
+        ),
+        iced::Event::Window(window::Event::CloseRequested) => {
+            Some(Message::WindowCloseRequested(event_window))
+        }
+        iced::Event::Window(window::Event::Closed) => Some(Message::WindowClosed(event_window)),
+        iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
+            refresh_ui::Action::Focused(event_window, true),
+        )),
+        iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
+            refresh_ui::Action::Focused(event_window, false),
+        )),
+        iced::Event::Window(window::Event::Occluded(occluded)) => Some(Message::RefreshUi(
+            refresh_ui::Action::Occluded(event_window, *occluded),
+        )),
+        iced::Event::Window(event) => window_geometry_message(event, event_window),
+        iced::Event::PlatformSpecific(_) => window_edge_message(event, event_window),
+        _ => None,
+    }
+}
 use terminal_launch::*;
 pub(super) use terminal_launch::{Relaunch, fresh_terminal_session, terminal_relaunch_plan};
 pub use terminal_launch::{RestoredAgentAttachment, StartedTerminal, TerminalStartIntent};
@@ -452,6 +483,8 @@ pub struct Cagents {
     card_indices: card_index::CardIndex,
     palette: palette_ui::State,
     quick_chat: chat_ui::composer_box::State,
+    page_boxes: chat_ui::page_box::State,
+    selection_chat: chat_ui::selection_box::State,
     recently_closed: Vec<(CardState, Option<WorkspaceDestination>)>,
     /// Where each open pane is on screen and what its runtime holds. Both
     /// describe this window's run only, so they live here rather than in the
@@ -1711,6 +1744,8 @@ impl Application for Cagents {
         let mut settings_ui = settings_ui::State::from_settings(&settings);
         settings_ui.device_trust = crate::device::selected()
             .map(|device| device_project_trust::State::new(device.name.clone()));
+        settings_ui.device_worktree_cleanup = crate::device::selected()
+            .map(|device| device_worktree_cleanup::State::new(device.name.clone()));
         let shared_views = shared_views::State::for_workspace(&durable);
         let project_ui = project_ui::State::for_workspace(&durable, &projects);
         let workspace_history = crate::tab_history::TabHistory::from_recent(
@@ -1737,6 +1772,8 @@ impl Application for Cagents {
             card_indices: card_index::CardIndex::default(),
             palette: palette_ui::State::default(),
             quick_chat: Default::default(),
+            page_boxes: Default::default(),
+            selection_chat: Default::default(),
             recently_closed: Vec::new(),
             presence: HashMap::new(),
             lifecycle: LifecycleManager::new(LifecycleBudget {
@@ -2154,6 +2191,7 @@ impl Application for Cagents {
             part!("computer wake", self.computer_wake_subscription()),
             Subscription::run(crate::desktop_cursor_blink::stream).map(Message::CursorBlink),
             Subscription::run(crate::code_fence::updates).map(|()| Message::MarkdownFencesReady),
+            Subscription::run(cagents_ui_kit::math::updates).map(|()| Message::FormulasDrawn),
             part!("refresh", self.refresh_subscription()),
             part!("review request", self.review_request_subscription()),
             part!("git", self.git_subscription()),
@@ -2243,31 +2281,6 @@ impl Application for Cagents {
                     key_filter::admit(&event, captured)
                         .then_some(Message::KeyEvent { event, captured })
                 }
-                iced::Event::Window(window::Event::KeyboardLayoutChanged(layout)) => {
-                    Some(Message::KeyboardLayoutChanged(event_window, layout))
-                }
-                iced::Event::Window(window::Event::Rescaled(scale_factor)) => Some(
-                    Message::WindowScaleFactorChanged(event_window, scale_factor),
-                ),
-                iced::Event::Window(window::Event::CloseRequested) => {
-                    Some(Message::WindowCloseRequested(event_window))
-                }
-                iced::Event::Window(window::Event::Closed) => {
-                    Some(Message::WindowClosed(event_window))
-                }
-                iced::Event::Window(window::Event::Focused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, true),
-                )),
-                iced::Event::Window(window::Event::Unfocused) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Focused(event_window, false),
-                )),
-                iced::Event::Window(window::Event::Occluded(occluded)) => Some(Message::RefreshUi(
-                    refresh_ui::Action::Occluded(event_window, occluded),
-                )),
-                iced::Event::Window(event) => window_geometry_message(&event, event_window),
-                event @ iced::Event::PlatformSpecific(_) => {
-                    window_edge_message(&event, event_window)
-                }
                 // What shows the event first may take it, as a page in the
                 // browser does.
                 iced::Event::Mouse(iced::mouse::Event::ButtonPressed(button))
@@ -2283,7 +2296,7 @@ impl Application for Cagents {
                         _ => None,
                     }
                 }
-                _ => None,
+                event => early_window_message(&event, event_window),
             }),
         ];
         if self.refresh_ui.focused && self.left_in_front() {
@@ -2414,11 +2427,6 @@ impl Application for Cagents {
         if crate::ui_trace::is_opening() && !self.visible_panes_opening() {
             crate::ui_trace::opened();
         }
-        // Formulas are rasterized a texel to a device pixel of this window.
-        cagents_ui_transcript::chat_ui::math::set_pixel_scale(effective_surface_scale(
-            self.window_geometry.scale_factor,
-            self.settings.ui_scale,
-        ));
         let sidebar_mode = self.projects_sidebar_mode();
         let sidebar_part = crate::ui_trace::part(crate::ui_trace::Phase::View, "sidebar");
         let sidebar = sidebar::view_in_window(
@@ -2538,10 +2546,7 @@ impl Application for Cagents {
                 widget::Id::new("device.switch.advice.said"),
                 switch_advice,
             ),
-            crate::interaction::said(
-                widget::Id::new("worktree.deletion.said"),
-                self.project_ui.failure_said(),
-            ),
+            self.project_ui.deletion_announcements(),
         ])
         .width(Length::Fill)
         .height(Length::Fill)
@@ -2597,6 +2602,7 @@ impl Application for Cagents {
                 #[cfg(not(target_os = "linux"))]
                 self.workspace_switcher()
             })
+            .or_else(|| self.unshown_workspace_switcher())
             .unwrap_or_else(|| iced::widget::Space::new().into());
         // The keyboard stays with the palette, a rename or the box, wherever it
         // is drawn: a press beneath it gives no control there the focus. Once
@@ -2721,6 +2727,7 @@ impl Application for Cagents {
         let places_page = (self.dispatching == 0 && !moves_only_camera)
             .then(|| self.places_page_if_owed())
             .flatten();
+        let strip = self.workspace_view_generation;
         self.dispatching += 1;
         let task = self.dispatch_message(message);
         self.dispatching -= 1;
@@ -2742,6 +2749,11 @@ impl Application for Cagents {
                 Task::batch([task, slots])
             }
             None => task,
+        };
+        let task = if self.dispatching == 0 && self.workspace_view_generation != strip {
+            Task::batch([task, self.rest_new_strip()])
+        } else {
+            task
         };
         if let Some(before) = places_page
             && self

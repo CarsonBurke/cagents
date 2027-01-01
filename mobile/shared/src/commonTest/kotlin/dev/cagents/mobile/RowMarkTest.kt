@@ -76,6 +76,28 @@ class RowMarkTest {
     }
 
     @Test
+    fun anAutoResumingLimitIsQuietUsageWaitBelowWorking() {
+        val waiting = session("wait", Activity.Idle, failure = "Usage limit reached").copy(
+            standing = AgentStanding.Limited,
+            limit = SessionLimit(1_000, goesOn = true),
+        )
+        val stuck = session("stuck", Activity.Idle, failure = "Usage limit reached").copy(
+            standing = AgentStanding.Limited,
+            limit = SessionLimit(1_000, goesOn = false),
+        )
+        val working = session("working", Activity.Working)
+        val background = session("bg", Activity.Working).copy(standing = AgentStanding.Background)
+        assertEquals(RowState.UsageWait, mark(waiting).state)
+        assertFalse(mark(waiting).needsYou)
+        // Quiet usage waits rank below active work, above background, and below stuck limits.
+        assertEquals(RowState.Working to "working", mark(waiting, working).let { it.state to it.about?.id })
+        assertEquals(RowState.UsageWait to "wait", mark(waiting, background).let { it.state to it.about?.id })
+        assertEquals(RowState.Limited to "stuck", mark(waiting, stuck).let { it.state to it.about?.id })
+        // Subagents still working on an auto-resuming chat keep UsageWait rather than flashing yellow.
+        assertEquals(RowState.UsageWait, mark(waiting.copy(activity = Activity.Working)).state)
+    }
+
+    @Test
     fun whatGoesOnWithoutTheAgentIsNotWork() {
         val waits = session("waits", Activity.Working).copy(standing = AgentStanding.Background, background = "Running cargo test")
         val server = session("server").copy(standing = AgentStanding.LeftRunning)

@@ -250,10 +250,9 @@ impl Project {
         changed: &BTreeSet<WorktreeId>,
         interest: &dyn Fn(WorktreeId) -> Interest,
     ) -> Result<Self, String> {
-        let polling = filesystem(&common_dir)
-            .map_err(|error| error.to_string())?
-            .omits_events()
-            .then(|| REMOTE_EVENTS.to_owned());
+        let common_fs = filesystem(&common_dir).map_err(|error| error.to_string())?;
+        let polling = common_fs.omits_events().then(|| REMOTE_EVENTS.to_owned());
+        let common_reports_rewrites = common_fs.reports_rewrites();
         let retained = previous
             .into_iter()
             .flat_map(|previous| &previous.worktrees)
@@ -327,31 +326,44 @@ impl Project {
             } else {
                 None
             };
-            let census = match old.filter(|old| {
+            let unchanged_index = old.filter(|old| {
                 old.git_dir == git_dir
                     && old.interest.watches_files()
-                    && index.is_some_and(|identity| {
-                        old.index == index
-                            || index::matches_census(
-                                &index_path,
-                                identity,
-                                record.head_oid.as_deref(),
-                                &old.census,
-                            )
-                    })
-            }) {
-                Some(old) => old.census.clone(),
-                None => {
-                    let paths = git
-                        .index_paths(&record.path, cancellation)
-                        .map_err(|error| error.to_string())?;
-                    Census::new(
-                        paths.paths.iter().map(|path| path.as_os_str().as_bytes()),
-                        paths.gitlinks,
-                        directories.get_or_insert_with(|| {
-                            Directories::of(retained.values().map(|worktree| &worktree.census))
-                        }),
+                    && index.is_some()
+                    && old.index == index
+            });
+            let census = if let Some(old) = unchanged_index {
+                old.census.clone()
+            } else {
+                let prior = old
+                    .filter(|old| old.git_dir == git_dir && old.interest.watches_files())
+                    .map(|old| &old.census);
+                match index.and_then(|identity| {
+                    index::read_census(
+                        &index_path,
+                        identity,
+                        record.head_oid.as_deref(),
+                        prior,
+                        &mut directories,
+                        || Directories::of(retained.values().map(|worktree| &worktree.census)),
                     )
+                }) {
+                    Some(index::IndexCensus::Unchanged) => prior
+                        .expect("unchanged index census requires a prior census")
+                        .clone(),
+                    Some(index::IndexCensus::Built(census)) => census,
+                    None => {
+                        let paths = git
+                            .index_paths(&record.path, cancellation)
+                            .map_err(|error| error.to_string())?;
+                        Census::new(
+                            paths.paths.iter().map(|path| path.as_os_str().as_bytes()),
+                            paths.gitlinks,
+                            directories.get_or_insert_with(|| {
+                                Directories::of(retained.values().map(|worktree| &worktree.census))
+                            }),
+                        )
+                    }
                 }
             };
             let worktree_polling = if census.submodules {
@@ -370,8 +382,14 @@ impl Project {
                 polling: worktree_polling,
             });
         }
-        let administration = LinkedAdministration::read(&common_dir, &worktrees)
-            .map_err(|error| error.to_string())?;
+        let administration = LinkedAdministration::read_or_reuse(
+            &common_dir,
+            &worktrees,
+            previous.map(|project| project.worktrees.as_slice()),
+            previous.and_then(|project| project.administration.as_ref()),
+            common_reports_rewrites,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             id,
             common_dir,

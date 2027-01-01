@@ -1,4 +1,5 @@
-//! An answer's Markdown as the parser has to be handed it.
+//! Markdown as the parser has to be handed it: an agent's answer, or a
+//! document's [math](rewrite_math) alone.
 //!
 //! The local Markdown parser preserves the pinned document semantics, and
 //! three document-oriented choices would lose text from an agent's answer:
@@ -44,6 +45,19 @@
 //! closes; until then it is shown as written, with its backslash, and when
 //! it closes the caller is told to parse again from where it opened, which
 //! is in the paragraph still being parsed.
+
+use std::{borrow::Cow, ops::Range};
+
+use pulldown_cmark::{Event, Options, Parser, Tag};
+
+/// A parse that grows with the text it is handed.
+pub trait Growing {
+    /// Reads `text`, which follows what was read before.
+    fn push_str(&mut self, text: &str);
+    /// Reads `text` in place of what was read from byte `from` on. Returns
+    /// `false` when that is too far back, and nothing was changed.
+    fn replace_from(&mut self, from: usize, text: &str) -> bool;
+}
 
 /// What a line end inside display math is handed over as, so that the math
 /// stays on one line of Markdown. The parser turns it back into the line end.
@@ -121,7 +135,7 @@ impl Source {
         &mut self,
         body: &str,
         open: bool,
-        markdown: &mut super::markdown::Content,
+        markdown: &mut impl Growing,
     ) -> Option<String> {
         match self.advance_append(body, open) {
             Step::Append(text) => {
@@ -258,6 +272,60 @@ pub fn rewrite(body: &str) -> String {
     }
 }
 
+/// `document` with its math as the parser is to be given it, and all else as
+/// it is: front matter, code and HTML are a document's own. The parser, which
+/// reads it with `options`, says what is code: a line of an answer is read
+/// as it arrives, but all of a document is here.
+///
+/// Its lines stay lines, but for the ends of those in display math, which are
+/// [`LINE`] and [`CRLF`].
+pub fn rewrite_math(document: &str, options: Options) -> Cow<'_, str> {
+    if !["\\(", "\\[", "$$"]
+        .iter()
+        .any(|delimiter| document.contains(delimiter))
+    {
+        return Cow::Borrowed(document);
+    }
+    let mut blocks = Blocks {
+        math_only: true,
+        ..Blocks::default()
+    };
+    let mut verbatim = verbatim(document, options).into_iter().peekable();
+    let mut text = String::with_capacity(document.len() + 64);
+    let mut at = 0;
+    for line in document.split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        while verbatim.next_if(|block| block.end <= start).is_some() {}
+        blocks.verbatim = verbatim
+            .peek()
+            .filter(|block| block.start < at)
+            .map(|block| block.start.checked_sub(start));
+        let beyond = Beyond {
+            complete: line.ends_with('\n'),
+            open: false,
+            following: &document[at..],
+        };
+        blocks.line(line, beyond, &mut text);
+    }
+    Cow::Owned(text)
+}
+
+/// Where `document` has blocks whose text is not Markdown: code, and front
+/// matter.
+fn verbatim(document: &str, options: Options) -> Vec<Range<usize>> {
+    Parser::new_ext(document, options)
+        .into_offset_iter()
+        .filter(|(event, _)| {
+            matches!(
+                event,
+                Event::Start(Tag::CodeBlock(_) | Tag::MetadataBlock(_))
+            )
+        })
+        .map(|(_, range)| range)
+        .collect()
+}
+
 /// What is known of the answer beyond the line being read.
 #[derive(Clone, Copy)]
 struct Beyond<'a> {
@@ -330,6 +398,12 @@ struct Blocks {
     /// Whether the paragraph so far has a dollar sign that math written in
     /// TeX's delimiters, handed over in dollar signs, could pair with.
     dollars: bool,
+    /// Whether only math is rewritten; see [`rewrite_math`].
+    math_only: bool,
+    /// When only math is rewritten, where the block of code or front matter
+    /// that the line is in starts, from the start of the line, or `None` if
+    /// it started on a line before.
+    verbatim: Option<Option<usize>>,
 }
 
 /// Display math that runs on over the lines after the one that opened it.
@@ -366,6 +440,8 @@ impl Default for Blocks {
             span: 0,
             display: None,
             dollars: false,
+            math_only: false,
+            verbatim: None,
         }
     }
 }
@@ -421,7 +497,7 @@ impl Blocks {
             }
             match &mut self.indented {
                 Some(blanks) => *blanks += 1,
-                None => out.push_str(line),
+                _ => out.push_str(line),
             }
             self.blank = true;
             self.span = 0;
@@ -429,7 +505,26 @@ impl Blocks {
             return Read::Final;
         }
         let indent = indentation(text);
-        if let Some(blanks) = self.indented {
+        if let Some(start) = self.verbatim {
+            // Only the markers before the block are the Markdown's.
+            if quote == 0
+                && let Some(markers) = start.and_then(|start| text.get(..start))
+            {
+                let (item, content) = list_prefix(markers);
+                self.items.retain(|column| *column <= indent);
+                if item {
+                    self.items.push(content);
+                }
+            }
+            out.push_str(line);
+            self.blank = false;
+            self.span = 0;
+            self.dollars = false;
+            return Read::Final;
+        }
+        if self.math_only {
+            // An indented line that is not code is prose.
+        } else if let Some(blanks) = self.indented {
             if indent >= 4 {
                 out.extend(std::iter::repeat_n('\n', blanks));
                 out.push_str(outdented(text));
@@ -457,7 +552,7 @@ impl Blocks {
         let content_indent = indentation(&text[content..]);
         let column = content - quoted + content_indent;
         let trimmed = text[content..].trim_start();
-        let opener = fence_opener(trimmed);
+        let opener = fence_opener(trimmed).filter(|_| !self.math_only);
         // The list items of a quote are not followed: their columns are
         // counted from the quote's marker, and the quote ends with them.
         if quote == 0 {
@@ -533,11 +628,13 @@ impl Blocks {
                 .then_some(beyond.following),
             quote,
             content_start: Some(text.len() - trimmed.len()),
+            math_only: self.math_only,
         };
         self.blank = false;
         self.ended_block = (trimmed.is_empty() || (can_open_block && single_line_block(trimmed)))
             .then_some(if item { column } else { item_indent });
-        let read = if let Some(rest) = text.strip_prefix("---")
+        let read = if !self.math_only
+            && let Some(rest) = text.strip_prefix("---")
             && rest.trim().is_empty()
         {
             // Four dashes are the same separator, or the same underline of a
@@ -547,7 +644,8 @@ impl Blocks {
             out.push_str(if complete { "----" } else { "---" });
             out.push_str(rest);
             Read::Final
-        } else if let Some(rest) = text.strip_prefix("+++")
+        } else if !self.math_only
+            && let Some(rest) = text.strip_prefix("+++")
             && self.span == 0
         {
             // Front matter in the other spelling. Pluses mean nothing else at
@@ -613,6 +711,7 @@ impl Blocks {
             following: Some(beyond.following),
             quote,
             content_start: None,
+            math_only: self.math_only,
         };
         if !display.closed {
             // Shown as text until it closes, with nothing in it read as the
@@ -907,6 +1006,8 @@ struct Prose<'a> {
     /// this is the whole line. Display math opened there with `$$` may run on
     /// over the lines after it.
     content_start: Option<usize>,
+    /// Whether only math is rewritten; see [`rewrite_math`].
+    math_only: bool,
 }
 
 /// Writes a line of prose with every `<` that would start a tag escaped.
@@ -1050,6 +1151,8 @@ fn inline(
                 let (link, line_break) = (autolink(&bytes[at..]), line_break(&bytes[at..]));
                 if let Scan::Whole(length) = link {
                     at += length;
+                } else if prose.math_only {
+                    at += 1;
                 } else if let Scan::Whole(length) = line_break {
                     out.push_str(&text[copied..at]);
                     // A standalone <br> at a block start would make the parser
@@ -1106,19 +1209,22 @@ enum Math {
 /// in one line, have what makes it math rather than a word in brackets. `\(`
 /// holding nothing but words, as in "\( and \)", is not math either.
 fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) -> Math {
-    if closer != Closer::Dollars && (dollars || !free(&text[..at])) {
+    if closer != Closer::Dollars && dollars {
         return Math::Not;
     }
     let start = at + 2;
     let mut tex = Tex::default();
-    let Some(end) = tex.read(&text[start..], closer, prose.complete || !prose.open) else {
+    let end = tex.read(&text[start..], closer, prose.complete || !prose.open);
+    if !tex.valid || (closer != Closer::Dollars && !free(&text[..at])) {
+        return Math::Not;
+    }
+    let Some(end) = end else {
         // Inline math is one line, and display math over several starts with
         // its delimiter on a line to itself.
-        if !tex.valid
-            || closer == Closer::Parenthesis
+        if closer == Closer::Parenthesis
             || (closer == Closer::Bracket && !text[start..].trim().is_empty())
         {
-            return if tex.valid && !prose.complete && prose.open {
+            return if !prose.complete && prose.open {
                 Math::Unknown
             } else {
                 Math::Not
@@ -1156,7 +1262,10 @@ fn math(text: &str, at: usize, closer: Closer, prose: Prose<'_>, dollars: bool) 
                     || (prose.content_start == Some(at) && text[end..].trim().is_empty())
             }
         }
-        && super::math::typeset(source, closer == Closer::Bracket).is_some();
+        // TeX in a document that can't be typeset is still shown as written,
+        // where Markdown would take the backslashes from its delimiters.
+        && (super::math::typeset(source, closer == Closer::Bracket).is_some()
+            || (prose.math_only && source.contains(['\\', '^', '_'])));
     if math { Math::Inline(end) } else { Math::Not }
 }
 
@@ -1168,7 +1277,9 @@ fn free(before: &str) -> bool {
     let Some(last) = before.chars().next_back() else {
         return true;
     };
-    let word = before
+    // No address is longer, and a line may be one word.
+    let near = before.ceil_char_boundary(before.len().saturating_sub(4096));
+    let word = before[near..]
         .rsplit(char::is_whitespace)
         .next()
         .unwrap_or_default();
@@ -1248,7 +1359,9 @@ fn display_closes(
 }
 
 /// TeX read up to the delimiter that closes it, as the parser will read the
-/// math it is handed: braces balanced, and no `$` or backtick inside.
+/// math it is handed: braces balanced, and no `$` or backtick inside. Nor
+/// can the delimiter that opened it be, so of several, the last before the
+/// closer opens the math, and a line full of them is read through once.
 #[derive(Debug, Clone, Copy)]
 struct Tex {
     depth: usize,
@@ -1275,6 +1388,9 @@ impl Tex {
                 b'\\' if bytes.get(at + 1).is_some_and(u8::is_ascii_punctuation) => {
                     match (closer, bytes[at + 1]) {
                         (Closer::Parenthesis, b')') | (Closer::Bracket, b']') => return Some(at),
+                        (Closer::Parenthesis, b'(') | (Closer::Bracket, b'[') => {
+                            self.valid = false;
+                        }
                         _ => at += 2,
                     }
                     continue;

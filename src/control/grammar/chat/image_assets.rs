@@ -2,13 +2,19 @@
 #[command(defer = true)]
 pub enum ImageAssetCommand {
     /// List private image receipts and the space they use.
-    #[command(after_help = "Never prints image bytes or source paths. Lists the newest first.")]
+    #[command(
+        alias = "ls",
+        after_help = "Never prints image bytes or source paths. Lists the newest first."
+    )]
     List {
         #[arg(long, value_name = "N", help = crate::control::grammar::LIMIT_HELP)]
         limit: Option<usize>,
     },
     /// Remove one exact image receipt.
-    #[command(after_help = "Drafts and saved history may lose that image.")]
+    #[command(
+        alias = "rm",
+        after_help = "Drafts and saved history may lose that image."
+    )]
     Remove {
         /// Exact image receipt UUID from image-assets list.
         id: uuid::Uuid,
