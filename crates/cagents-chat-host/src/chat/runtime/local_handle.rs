@@ -546,7 +546,6 @@ impl LocalHandle {
                     indices: BTreeMap::new(),
                     retired: Retired::default(),
                     retained: 0,
-                    catalog_bytes: actor::CatalogBytes::default(),
                     history_error: None,
                     login_recovery: None,
                     change_files: Default::default(),

@@ -3710,7 +3710,6 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        self.catalog_bytes.forget(&event);
         match &event {
             Event::TurnStarted => {
                 state.scheduled_turn = std::mem::take(&mut self.pending_scheduled_turn);
@@ -3747,9 +3746,9 @@ impl Actor {
     }
 
     pub(super) fn account_projection(&mut self, state: &mut Snapshot) -> bool {
-        self.retained = presentation_bytes_cached(state, &mut self.catalog_bytes);
+        self.retained = presentation_bytes(state);
         if self.retained > STATE_LIMIT && trim_presentation(state, self.retained - TRIMMED_STATE) {
-            let trimmed = presentation_bytes_cached(state, &mut self.catalog_bytes);
+            let trimmed = presentation_bytes(state);
             tracing::warn!(
                 bytes = self.retained,
                 trimmed,
@@ -4041,7 +4040,7 @@ fn step_becomes_busy_after(events: &[Event]) -> bool {
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
 
 /// Whether `event` only adds text to an item a listed subagent already has,
-/// as nearly every event of a working subagent does. [`presentation_bytes_cached`]
+/// as nearly every event of a working subagent does. [`presentation_bytes`]
 /// leaves items out, so beyond the digits of a length its count can't grow,
 /// and counting means writing out everything else the chat keeps. One that
 /// lists a subagent or an item is counted.
@@ -4060,76 +4059,13 @@ fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
 
 /// Whether `event` only names the conversation the chat already has, as Claude
 /// does before the content of every frame, and so for every word it streams.
-/// It leaves what [`presentation_bytes_cached`] counts as it was.
+/// It leaves what [`presentation_bytes`] counts as it was.
 fn repeats_identity(state: &Snapshot, event: &Event) -> bool {
     matches!(event, Event::Session { id, title: None }
         if state.session_id.as_deref() == Some(id.as_str()))
 }
 
-/// The lengths, as JSON, of the large lists a chat keeps that seldom change.
-#[derive(Default)]
-pub(super) struct CatalogBytes {
-    pub(super) models: Option<usize>,
-    pub(super) commands: Option<usize>,
-    pub(super) skills: Option<usize>,
-}
-
-impl CatalogBytes {
-    /// Forgets the lengths of the lists that applying `event` replaces.
-    fn forget(&mut self, event: &Event) {
-        match event {
-            Event::Models { .. } => self.models = None,
-            Event::Commands(_) => self.commands = None,
-            Event::Skills(_) => self.skills = None,
-            Event::Reset { .. } => *self = Self::default(),
-            _ => {}
-        }
-    }
-}
-
-fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
-    let mut counter = ByteCounter(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
-}
-
 /// How much a chat keeps in memory besides its transcript, which is on disk.
-///
-/// Counts the lists in `cache` once: each is left out as `[]` while the rest
-/// is written out.
-fn presentation_bytes_cached(state: &mut Snapshot, cache: &mut CatalogBytes) -> usize {
-    const EMPTY_ARRAY_BYTES: usize = 2;
-    let items = std::mem::take(&mut state.items);
-    let child_items: Vec<_> = state
-        .subagents
-        .iter_mut()
-        .map(|agent| std::mem::take(&mut agent.items))
-        .collect();
-    // Owned edit summaries have their own item/byte budgets; they do not
-    // count toward the provider's request/model identity budget.
-    let file_changes = std::mem::take(&mut state.file_changes);
-    let models = std::mem::take(&mut state.models);
-    let commands = std::mem::take(&mut state.commands);
-    let skills = std::mem::take(&mut state.skills);
-    let models_bytes = *cache.models.get_or_insert_with(|| json_bytes(&models));
-    let commands_bytes = *cache.commands.get_or_insert_with(|| json_bytes(&commands));
-    let skills_bytes = *cache.skills.get_or_insert_with(|| json_bytes(&skills));
-    let base = json_bytes(&*state);
-    state.skills = skills;
-    state.commands = commands;
-    state.models = models;
-    state.file_changes = file_changes;
-    state.items = items;
-    for (agent, items) in state.subagents.iter_mut().zip(child_items) {
-        agent.items = items;
-    }
-    base.saturating_add(models_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
-        .saturating_add(commands_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
-        .saturating_add(skills_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
-}
-
-/// What [`presentation_bytes_cached`] comes to, with nothing cached.
-#[cfg(test)]
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
     let child_items: Vec<_> = state
@@ -4343,70 +4279,5 @@ mod trim_tests {
                 detail: "Later".into(),
             },
         ]));
-    }
-
-    #[test]
-    fn a_chat_is_counted_right_after_any_of_its_lists_is_replaced() {
-        let mut state = Snapshot::default();
-        let mut cache = CatalogBytes::default();
-        let models = |count: usize| Event::Models {
-            models: (0..count)
-                .map(|index| crate::chat::Model {
-                    id: format!("model-{index}"),
-                    label: format!("Model {index}"),
-                    reasoning: vec!["low".into(), "high".into()],
-                })
-                .collect(),
-            selected: None,
-            reasoning: None,
-            acp_reasoning_observed: None,
-        };
-        let commands = |count: usize| {
-            Event::Commands(
-                (0..count)
-                    .map(|index| crate::chat::SlashCommand {
-                        name: format!("command-{index}"),
-                        description: format!("What command {index} does"),
-                    })
-                    .collect(),
-            )
-        };
-        let skills = |count: usize| {
-            Event::Skills(
-                (0..count)
-                    .map(|index| crate::chat::Skill {
-                        name: format!("skill-{index}"),
-                        description: format!("What skill {index} is for"),
-                        invocation: format!("/skill-{index}"),
-                    })
-                    .collect(),
-            )
-        };
-        let status = || Event::Status {
-            busy: true,
-            detail: "Working".into(),
-        };
-        for event in [
-            models(24),
-            commands(60),
-            skills(80),
-            status(),
-            models(3),
-            models(0),
-            commands(0),
-            skills(5),
-            status(),
-            Event::Reset {
-                reason: "A new conversation".into(),
-            },
-            status(),
-        ] {
-            cache.forget(&event);
-            apply_event(&mut state, &mut BTreeMap::new(), event);
-            assert_eq!(
-                presentation_bytes_cached(&mut state, &mut cache),
-                presentation_bytes(&mut state)
-            );
-        }
     }
 }
