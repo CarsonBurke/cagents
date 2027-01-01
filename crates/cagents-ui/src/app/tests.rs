@@ -19269,6 +19269,10 @@ fn restored_editor_startup_focus_follows_the_loaded_surface() {
     let _ = app.update(Message::Repository(RepositoryAction::CloseFind {
         card: pane,
     }));
+    // Only a file with a preview has one to show.
+    let (markdown, _) = RepositoryRuntime::open_fixture(pane, "notes.md", "# Notes\n");
+    app.cards
+        .insert(pane, CardRuntime::Repository(Box::new(markdown)));
     let _ = app.update(Message::Repository(RepositoryAction::ApplyMarkdownMode {
         card: pane,
         preview: true,
