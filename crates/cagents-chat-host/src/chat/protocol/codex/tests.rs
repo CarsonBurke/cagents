@@ -4153,6 +4153,58 @@ fn a_model_without_fast_mode_follows_a_pending_request_to_turn_it_off() {
     assert_eq!(adapter.selected.as_deref(), Some("slow"));
 }
 
+/// An account can start its chats in fast mode, and one without a message yet
+/// has no switch to turn that off.
+#[test]
+fn a_new_chat_takes_a_model_without_fast_mode_at_its_normal_speed() {
+    let mut adapter = adapter();
+    adapter.materialized = false;
+    adapter.models.push(Model {
+        id: "slow".into(),
+        label: "Slow".into(),
+        reasoning: vec!["high".into()],
+    });
+    adapter.fast_models.insert("model".into());
+    adapter.service_tier = Some("fast".into());
+    let chosen = adapter
+        .command(Command::SetModel {
+            model: "slow".into(),
+            reasoning: Some("high".into()),
+        })
+        .unwrap();
+    assert_eq!(chosen.writes.len(), 1);
+    assert_eq!(chosen.writes[0]["method"], "thread/settings/update");
+    assert_eq!(
+        chosen.writes[0]["params"],
+        json!({"threadId":"thread-exact","serviceTier":null,"model":"slow","effort":"high"})
+    );
+    // The message needn't wait for the answer, and isn't priced as fast.
+    let sent = adapter
+        .command(Command::Prompt {
+            text: "Hello".into(),
+            attachments: Vec::new(),
+            mode: PromptMode::Send,
+        })
+        .unwrap();
+    assert_eq!(sent.writes[0]["method"], "turn/start");
+    assert_eq!(sent.writes[0]["params"]["model"], "slow");
+    assert!(
+        adapter
+            .pending
+            .values()
+            .any(|pending| matches!(pending, Pending::Turn { tier: None, .. }))
+    );
+    let slowed = adapter
+        .receive(json!({"id":chosen.writes[0]["id"],"result":{}}))
+        .unwrap();
+    assert!(
+        slowed
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::FastMode(value) if !value.enabled()))
+    );
+}
+
 #[test]
 fn fast_mode_applies_staged_model_and_effort_with_the_tier() {
     let mut adapter = adapter();

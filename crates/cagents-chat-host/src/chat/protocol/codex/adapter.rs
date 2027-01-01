@@ -782,11 +782,16 @@ impl Adapter for Codex {
                 // lands: only one is pending at a time, and a model chosen
                 // right after asking to turn it off is the one meant for
                 // the slower tier.
-                let fast = self.pending.values().find_map(|pending| match pending { Pending::FastMode { enabled, .. } => Some(*enabled), _ => None }).unwrap_or(self.service_tier.as_deref() == Some("fast"));
-                if fast && !self.fast_models.contains(&model) { return Err("Turn off fast mode before selecting a Codex model that does not support it".into()); }
+                let too_fast = self.next_tier().as_deref() == Some("fast") && !self.fast_models.contains(&model);
+                // An account can start its chats fast. The model for a first
+                // message is chosen before anyone saw that, so the chat takes
+                // it at the speed the model has.
+                let slows = too_fast && !self.materialized && !self.activity.is_busy() && !self.fast_mode_pending();
+                if too_fast && !slows { return Err("Turn off fast mode before selecting a Codex model that does not support it".into()); }
                 if reasoning.as_ref().is_some_and(|r| !selected.reasoning.contains(r)) { return Err("The model does not advertise this reasoning effort".into()); }
                 self.selected = Some(model); self.reasoning = reasoning; self.selection_dirty = true;
                 self.model_events(&mut step);
+                if slows { self.set_fast_mode(false, &mut step)?; }
                 if self.goal_has_turns_to_come() { self.change_goal_model(&mut step); } else { step.events.push(self.choice_waits()); }
                 self.change_running_model(&mut step);
             }
@@ -794,23 +799,10 @@ impl Adapter for Codex {
                 if !self.capabilities().fast_mode {
                     return Err("The selected Codex model does not advertise fast mode".into());
                 }
-                if self.pending.values().any(|pending| matches!(pending, Pending::FastMode { .. })) {
+                if self.fast_mode_pending() {
                     return Err("Codex fast mode change is already pending".into());
                 }
-                let mut params = json!({"threadId":self.thread,"serviceTier":if enabled {Some("fast")} else {None}});
-                // Model selection is normally staged until the next prompt.
-                // Apply that same choice with its tier so the server never
-                // validates fast against the previous model instead.
-                if self.selection_dirty {
-                    params["model"] = json!(self.selected);
-                    params["effort"] = json!(self.reasoning);
-                }
-                self.call(&mut step, "thread/settings/update", params, Pending::FastMode {
-                    enabled, revision: self.service_tier_revision,
-                    model: self.selection_dirty.then(|| self.selected.clone()).flatten(),
-                    reasoning: self.reasoning.clone(),
-                })?;
-                self.idle_retirement.changed_settings = true;
+                self.set_fast_mode(enabled, &mut step)?;
             }
             Command::SetPermissionMode { mode } => self.choose_mode(mode, false, &mut step)?,
             Command::Compact => {
@@ -1152,7 +1144,7 @@ impl Codex {
                         notification_revision: self.notification_revision,
                         model: self.selected.clone(),
                         reasoning: self.reasoning.clone(),
-                        tier: self.service_tier.clone(),
+                        tier: self.next_tier(),
                         early: BTreeMap::new(),
                         terminal_ids_overflowed: false,
                     },
@@ -1196,6 +1188,51 @@ impl Codex {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn fast_mode_pending(&self) -> bool {
+        self.pending
+            .values()
+            .any(|pending| matches!(pending, Pending::FastMode { .. }))
+    }
+
+    /// The tier as it will be once a change already asked for lands.
+    fn next_tier(&self) -> Option<String> {
+        self.pending
+            .values()
+            .find_map(|pending| match pending {
+                Pending::FastMode { enabled, .. } => Some(enabled.then(|| "fast".into())),
+                _ => None,
+            })
+            .unwrap_or_else(|| self.service_tier.clone())
+    }
+
+    fn set_fast_mode(&mut self, enabled: bool, step: &mut Step) -> Result<(), String> {
+        let tier = enabled.then_some("fast");
+        let mut params = json!({"threadId":self.thread,"serviceTier":tier});
+        // Model selection is normally staged until the next prompt.
+        // Apply that same choice with its tier so the server never
+        // validates fast against the previous model instead.
+        if self.selection_dirty {
+            params["model"] = json!(self.selected);
+            params["effort"] = json!(self.reasoning);
+        }
+        self.call(
+            step,
+            "thread/settings/update",
+            params,
+            Pending::FastMode {
+                enabled,
+                revision: self.service_tier_revision,
+                model: self
+                    .selection_dirty
+                    .then(|| self.selected.clone())
+                    .flatten(),
+                reasoning: self.reasoning.clone(),
+            },
+        )?;
+        self.idle_retirement.changed_settings = true;
         Ok(())
     }
 
