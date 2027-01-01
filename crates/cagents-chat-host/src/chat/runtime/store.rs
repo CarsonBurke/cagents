@@ -8,6 +8,7 @@ mod find;
 mod gathering;
 #[cfg(test)]
 pub(crate) mod history_test;
+pub(super) mod saved;
 mod text_copy;
 mod unread;
 use super::observed_at;
@@ -3354,7 +3355,6 @@ impl Store {
             }
         }
     }
-    #[cfg(test)]
     pub(super) fn window(&mut self) -> Result<Window, String> {
         self.window_reusing(&mut Vec::new())
     }

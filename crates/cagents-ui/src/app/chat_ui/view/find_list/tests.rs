@@ -87,6 +87,7 @@ fn view_in_with_clearance(
         vec![],
         None,
         1.0,
+        None,
     )
 }
 

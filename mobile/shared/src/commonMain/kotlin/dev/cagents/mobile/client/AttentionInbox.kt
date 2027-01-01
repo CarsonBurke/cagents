@@ -225,8 +225,9 @@ data class AttentionInbox(
                 }
             val reported = outcomes.mapNotNullTo(HashSet()) { it.session?.id }
             // A problem the provider reported, such as a usage limit, with no notice for it.
+            // A chat that goes on by itself once usage returns asks nothing of the person.
             val problems = sessions
-                .filter { !it.failure.isNullOrBlank() && !it.exited && !it.atWork }
+                .filter { !it.failure.isNullOrBlank() && !it.exited && !it.atWork && it.limit?.goesOn != true }
                 .filter { it.id !in asking && it.id !in reported }
                 .mapNotNull { session ->
                     if (quietKey(session.id) in dismissed) return@mapNotNull null

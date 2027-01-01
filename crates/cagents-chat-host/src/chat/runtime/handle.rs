@@ -417,6 +417,14 @@ impl Handle {
     ) -> Result<bool, String> {
         RemoteActor::inspect_abandoned(record, proof)
     }
+    /// [`Self::inspect_abandoned_actor`] for each of `records`, with one look
+    /// at the running processes for all of them.
+    pub fn inspect_abandoned_actors<'a>(
+        records: impl IntoIterator<Item = &'a crate::daemon::holder_registry::Record>,
+        proof: &crate::model::HostSessionProof,
+    ) -> Vec<Result<bool, String>> {
+        RemoteActor::inspect_each_abandoned(records, proof)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn retired_actor_receipt(
         record: &crate::daemon::holder_registry::Record,
@@ -1134,7 +1142,7 @@ impl Handle {
     ) -> Result<chat::TextCopyPage, String> {
         match &self.0 {
             Owner::Local(local) => local.text_copy(source, offset),
-            Owner::Remote(remote) => remote.call("text_copy", serde_json::json!([source, offset])),
+            Owner::Remote(remote) => remote.text_copy(source, offset),
         }
     }
     pub fn history_is_covered_by(&self, reloaded: &Store) -> Result<bool, String> {

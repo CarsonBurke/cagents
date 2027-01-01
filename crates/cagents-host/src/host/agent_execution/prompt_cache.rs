@@ -228,7 +228,11 @@ impl Calibration {
         let requested_at = activity.requested_at?;
         let assumed = match provider {
             Provider::Codex => model.and_then(codex_ttl),
-            Provider::Claude | Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+            Provider::Claude
+            | Provider::Omp
+            | Provider::Antigravity
+            | Provider::Muse
+            | Provider::OpenCode => None,
         };
         let (ttl_ms, basis) = match (activity.ttl_ms, provider) {
             (Some(ttl_ms), _) => (ttl_ms, TtlBasis::Reported),
@@ -341,8 +345,9 @@ fn write_document(path: &Path, document: &Document) -> std::io::Result<()> {
         .prefix(".prompt-cache.")
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))
         .tempfile_in(directory)?;
+    // Reconstructible prompt-cache TTL calibration cache in `cache_dir()`;
+    // atomic rename prevents torn reads without paying an fsync per sample.
     temporary.write_all(&bytes)?;
-    temporary.as_file().sync_all()?;
     temporary.persist(path).map_err(|error| error.error)?;
     Ok(())
 }

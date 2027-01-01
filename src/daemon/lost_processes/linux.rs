@@ -93,6 +93,56 @@ pub(super) fn census_in(
     })
 }
 
+/// Of each helper with its provider in `lost`, whether nothing of it runs any
+/// longer: whether its [`census`] would be empty but for processes that only
+/// wait to be collected. One look at the machine's processes serves them all.
+/// `false` also when that can't be told.
+///
+/// Every helper has to be gone before the call. One that still ran could start
+/// something behind the look.
+#[cfg(feature = "host")]
+pub fn each_ended<'a>(lost: impl IntoIterator<Item = (&'a Process, &'a Process)>) -> Vec<bool> {
+    each_ended_in(Path::new("/proc"), lost)
+}
+
+#[cfg(feature = "host")]
+fn each_ended_in<'a>(
+    proc: &Path,
+    lost: impl IntoIterator<Item = (&'a Process, &'a Process)>,
+) -> Vec<bool> {
+    // The session and the group that each may have left something in. One of a
+    // reused ID is its new owner's.
+    let left: Vec<Result<_, String>> = lost
+        .into_iter()
+        .map(|(helper, provider)| {
+            Ok((
+                id_kept(proc, helper)?.then_some(helper.pid),
+                id_kept(proc, provider)?.then_some(provider.pid),
+            ))
+        })
+        .collect();
+    let mut sessions = std::collections::HashSet::new();
+    let mut groups = std::collections::HashSet::new();
+    let looked = left.iter().any(Result::is_ok)
+        && scan(proc, |_, _, stat| {
+            if !stat.zombie {
+                sessions.insert(stat.session);
+                groups.insert(stat.group);
+            }
+            Ok(None)
+        })
+        .is_ok();
+    left.into_iter()
+        .map(|left| {
+            looked
+                && left.is_ok_and(|(session, group)| {
+                    session.is_none_or(|session| !sessions.contains(&session))
+                        && group.is_none_or(|group| !groups.contains(&group))
+                })
+        })
+        .collect()
+}
+
 /// Every process proved to be `pane`'s Codex provider because its arguments
 /// name the conversation's own listener directory, and the members of each
 /// one's process group when it leads it. `named` lists those providers.
@@ -378,6 +428,122 @@ mod tests {
             format!("Name:\todd\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
         )
         .unwrap();
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    fn many_have_ended_as_the_census_of_each_says() {
+        let root = tempfile::tempdir_in("/var/tmp").unwrap();
+        let process = |pid, start| Process { pid, start };
+        // Nothing is left of the first two.
+        let mut lost = vec![
+            (process(100, 50), process(101, 60)),
+            (process(110, 50), process(111, 60)),
+        ];
+        // A tool in the provider's group, one in the helper's session, and a
+        // provider that still runs.
+        lost.push((process(120, 50), process(121, 60)));
+        stat(root.path(), 122, 121, 9, 70);
+        lost.push((process(130, 50), process(131, 60)));
+        stat(root.path(), 132, 132, 130, 70);
+        lost.push((process(140, 50), process(141, 60)));
+        stat(root.path(), 141, 141, 140, 60);
+        // Only waiting to be collected.
+        lost.push((process(150, 50), process(151, 60)));
+        stat(root.path(), 151, 151, 150, 60);
+        let exited = root.path().join("151/stat");
+        let shown = std::fs::read_to_string(&exited).unwrap();
+        std::fs::write(&exited, shown.replace(") S ", ") Z ")).unwrap();
+        // Others have its IDs now.
+        lost.push((process(160, 50), process(161, 60)));
+        stat(root.path(), 160, 160, 160, 700);
+        stat(root.path(), 161, 161, 161, 700);
+
+        let ended = || {
+            each_ended_in(
+                root.path(),
+                lost.iter().map(|(helper, root)| (helper, root)),
+            )
+        };
+        let census = lost
+            .iter()
+            .map(|(helper, provider)| {
+                census_in(root.path(), helper, provider)
+                    .unwrap()
+                    .iter()
+                    .all(|survivor| survivor.zombie)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(census, [true, true, false, false, false, true, true]);
+        assert_eq!(ended(), census);
+
+        // What can't be read may be of any of them.
+        std::fs::create_dir_all(root.path().join("170")).unwrap();
+        std::fs::write(root.path().join("170/stat"), "170 no-close").unwrap();
+        assert_eq!(ended(), [false; 7]);
+        assert!(each_ended_in(root.path(), []).is_empty());
+    }
+
+    #[cfg(feature = "host")]
+    #[test]
+    #[ignore = "process-scan measurement; run individually with --ignored --nocapture"]
+    fn measure_each_ended_vs_per_chat() {
+        fn io_reads() -> (u64, u64) {
+            let text = std::fs::read_to_string("/proc/thread-self/io").unwrap();
+            let value = |key| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix(key))
+                    .unwrap()
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (value("rchar:"), value("syscr:"))
+        }
+        const LOST: usize = 50;
+        let lost: Vec<(Process, Process)> = (0..LOST)
+            .map(|index| {
+                let base = i32::MAX - (index as i32) * 2;
+                (
+                    Process {
+                        pid: base,
+                        start: 1,
+                    },
+                    Process {
+                        pid: base - 1,
+                        start: 1,
+                    },
+                )
+            })
+            .collect();
+        let (r0, s0) = io_reads();
+        let t0 = std::time::Instant::now();
+        let alone: Vec<bool> = lost
+            .iter()
+            .map(|(helper, provider)| {
+                census(helper, provider)
+                    .unwrap()
+                    .iter()
+                    .all(|survivor| survivor.zombie)
+            })
+            .collect();
+        let before_elapsed = t0.elapsed();
+        let (r1, s1) = io_reads();
+
+        let t1 = std::time::Instant::now();
+        let together = each_ended(lost.iter().map(|(helper, provider)| (helper, provider)));
+        let after_elapsed = t1.elapsed();
+        let (r2, s2) = io_reads();
+
+        assert_eq!(alone, vec![true; LOST]);
+        assert_eq!(together, alone);
+        eprintln!(
+            "lost_processes ({LOST} lost chats): before={before_elapsed:?} (rchar={}, syscr={}) -> after={after_elapsed:?} (rchar={}, syscr={})",
+            r1 - r0,
+            s1 - s0,
+            r2 - r1,
+            s2 - s1
+        );
     }
 
     #[test]

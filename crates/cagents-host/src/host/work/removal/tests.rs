@@ -514,7 +514,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
             if judged.get() > allowed {
                 return Err("no longer allowed".into());
             }
-            Ok(())
+            Ok(std::time::Duration::from_secs(24 * 60 * 60))
         };
         handle.remove_finished(
             &fixture.host,
@@ -532,7 +532,7 @@ fn a_finished_worktree_goes_only_if_nothing_would_miss_it() {
         error
     };
 
-    let error = stays(3, "changed within the last day");
+    let error = stays(3, "changed too recently");
     assert!(matches!(error, Stays::Until(_)));
     passed.set(std::time::Duration::from_secs(48 * 60 * 60));
     stays(0, "no longer allowed");

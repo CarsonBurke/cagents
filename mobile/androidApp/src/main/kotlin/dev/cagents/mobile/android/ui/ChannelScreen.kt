@@ -370,11 +370,12 @@ private fun Tabs(
         val conversation = showingView.conversation?.takeIf { showsConversation(showing) && it.loaded }
         val state = RowMark.stateOf(showing, dismissed)
         val failed = state == RowState.Failed
-        val limit = if (state == RowState.Limited) limitHeadline(showing, rememberLocalClock()) ?: stateText(showing) else null
+        val usageWait = state == RowState.UsageWait
+        val limit = if (state == RowState.Limited || usageWait) limitHeadline(showing, rememberLocalClock()) ?: stateText(showing) else null
         if (conversation != null) {
-            SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog, showing.standing)
+            SessionHeading.of(showingView, conversation.state, note, failed, limit, conversation.catalog, showing.standing, usageWait = usageWait)
         } else {
-            SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit)
+            SessionHeading.of(showing, note, kind = "Terminal".takeIf { showsTerminal(showing) }, failed = failed, limit = limit, usageWait = usageWait)
         }
     }
     val computer: @Composable () -> String? = { whereItRuns(vm, showingView)?.let { "on $it" } }
@@ -601,7 +602,7 @@ private fun TabsSheet(
             Column(Modifier.selectableGroup()) {
                 place.tabs.forEachIndexed { index, session ->
                     val state = RowMark.stateOf(session, dismissed)
-                    val limit = if (state == RowState.Limited) limitHeadline(session, rememberLocalClock()) else null
+                    val limit = if (state == RowState.Limited || state == RowState.UsageWait) limitHeadline(session, rememberLocalClock()) else null
                     val current = session.id == selected
                     ListItem(
                         leadingContent = {

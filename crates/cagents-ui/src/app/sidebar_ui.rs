@@ -367,7 +367,6 @@ impl Cagents {
                 | SidebarAction::ToggleSection { key, .. }
                 | SidebarAction::SetChangeListMode { key, .. }
                 | SidebarAction::ToggleChangeDirectory { key, .. }
-                | SidebarAction::ChangePage { key, .. }
                 | SidebarAction::CommitMessageChanged { key, .. }
                 | SidebarAction::AmendChanged { key, .. }
                 | SidebarAction::ChangeGroup { key, .. }
@@ -668,7 +667,7 @@ impl Cagents {
                 if self.reviews_pull_request(project_id, number) {
                     self.review_pull_request(project_id, number, false)
                 } else {
-                    self.open_pull_request_on_github(url)
+                    self.open_clicked_link(url)
                 }
             }
             SidebarAction::NewWorktree {
@@ -952,7 +951,6 @@ impl Cagents {
             | SidebarAction::SetChangesTab { .. }
             | SidebarAction::ToggleSourceControlPanel { .. }
             | SidebarAction::SetChangeListMode { .. }
-            | SidebarAction::ChangePage { .. }
             | SidebarAction::ChangeGroup { .. }
             | SidebarAction::SelectChanges { .. }
             | SidebarAction::ClearPickedChanges { .. }
@@ -1413,11 +1411,14 @@ impl Cagents {
                 iced::widget::operation::focus(sidebar::attention_filter_focus_id())
                     .map(cosmic::Action::App)
             }
-            SidebarAction::SearchChanged(query) => Task::batch([
-                self.save_window_view_soon(),
-                self.settle_device_statuses_search(&query),
-                self.load_searched_bots(),
-            ]),
+            SidebarAction::SearchChanged(query) => {
+                self.prune_sidebar_row_selection();
+                Task::batch([
+                    self.save_window_view_soon(),
+                    self.settle_device_statuses_search(&query),
+                    self.load_searched_bots(),
+                ])
+            }
             SidebarAction::SetFilter(_)
             | SidebarAction::ToggleProject(_)
             | SidebarAction::ToggleWorktrees(_) => self.save_window_view_soon(),

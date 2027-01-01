@@ -183,6 +183,11 @@ impl<'a, Message> CulledColumn<'a, Message> {
 struct State {
     /// Measured row heights, by key, at `width` and `typography`.
     heights: HashMap<u64, f32>,
+    /// When every measured height matches this value, `tops` needs no hash
+    /// lookups while `unmeasured` agrees with it.
+    uniform_height: Option<f32>,
+    /// True once two rows have been measured with different heights.
+    heights_vary: bool,
     /// The sum of `heights`, for their mean.
     measured: f32,
     /// The height assumed for rows not yet measured.
@@ -353,6 +358,23 @@ impl State {
 
     fn measure(&mut self, key: u64, height: f32) {
         self.measured += height - self.heights.insert(key, height).unwrap_or(0.0);
+        if !self.heights_vary {
+            match self.uniform_height {
+                None => self.uniform_height = Some(height),
+                Some(uniform) if (height - uniform).abs() > 0.01 => {
+                    self.uniform_height = None;
+                    self.heights_vary = true;
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    fn is_uniform(&self, unmeasured: f32) -> bool {
+        self.heights.is_empty()
+            || self
+                .uniform_height
+                .is_some_and(|uniform| (uniform - unmeasured).abs() <= 0.01)
     }
 
     /// Assumes the mean measured height for unmeasured rows, once it has
@@ -372,6 +394,8 @@ impl State {
 
     fn forget_heights(&mut self) {
         self.heights.clear();
+        self.uniform_height = None;
+        self.heights_vary = false;
         self.measured = 0.0;
         self.assumed = None;
     }
@@ -383,6 +407,10 @@ impl State {
             let live: HashSet<u64> = keys.iter().copied().collect();
             self.heights.retain(|key, _| live.contains(key));
             self.measured = self.heights.values().sum();
+            if self.heights.is_empty() {
+                self.uniform_height = None;
+                self.heights_vary = false;
+            }
         }
     }
 }
@@ -425,9 +453,17 @@ impl<Message> CulledColumn<'_, Message> {
         let mut tops = Vec::with_capacity(self.keys.len() + 1);
         let unmeasured = state.unmeasured(self.estimate);
         let mut y = 0.0;
-        for key in &self.keys {
-            tops.push(y);
-            y += state.height(*key, unmeasured) + self.spacing;
+        if state.is_uniform(unmeasured) {
+            let step = unmeasured + self.spacing;
+            for _ in 0..self.keys.len() {
+                tops.push(y);
+                y += step;
+            }
+        } else {
+            for key in &self.keys {
+                tops.push(y);
+                y += state.height(*key, unmeasured) + self.spacing;
+            }
         }
         tops.push(y);
         tops
@@ -573,6 +609,8 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
             state.typography = typography;
         }
         state.prune(&self.keys);
+        let unmeasured_before = state.unmeasured(self.estimate);
+        let uniform_before = state.is_uniform(unmeasured_before);
         let tops = self.tops(state);
         // Choose the window around where the viewport will be once it has
         // followed the row being read.
@@ -623,8 +661,17 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledColumn<'_, Message> {
         }
         state.reassume();
         // Place rows by the measured heights, which may differ from the
-        // estimates the window was chosen by.
-        let tops = self.tops(state);
+        // estimates the window was chosen by. When every row stayed at the
+        // same uniform height, the first `tops` pass is already exact.
+        let unmeasured_after = state.unmeasured(self.estimate);
+        let tops = if uniform_before
+            && state.is_uniform(unmeasured_after)
+            && (unmeasured_after - unmeasured_before).abs() <= 0.01
+        {
+            tops
+        } else {
+            self.tops(state)
+        };
         // A target rather than a distance: the scrollable may have clamped
         // its offset to content that shrank, as under a filter, and a
         // distance from there would land elsewhere.
@@ -2285,5 +2332,36 @@ mod tests {
         built.borrow_mut().clear();
         settle(&mut ui, &mut renderer, mouse::Cursor::Unavailable);
         assert!(built.borrow().is_empty(), "{:?}", built.borrow());
+    }
+
+    #[test]
+    fn uniform_height_fast_path_falls_back_when_a_row_measures_differently() {
+        let mut harness = Harness::new(column_of(120, Rc::default(), |_| ROW));
+        let state = harness.tree.state.downcast_ref::<State>();
+        assert!(state.is_uniform(state.unmeasured(ROW)));
+        let total = harness.node.size().height;
+        assert!(
+            (total - (120.0 * ROW + 119.0 * SPACING)).abs() < 0.5,
+            "{total}"
+        );
+
+        // Switching row 1 to a taller height disables the uniform fast path
+        // and updates total height and subsequent row placement accurately.
+        harness.element = column_of(
+            120,
+            Rc::default(),
+            |index| {
+                if index == 1 { ROW * 2.0 } else { ROW }
+            },
+        );
+        harness.tree.diff(harness.element.as_widget_mut());
+        harness.relayout();
+        let state = harness.tree.state.downcast_ref::<State>();
+        assert!(!state.is_uniform(state.unmeasured(ROW)));
+        let row2_top = harness.top_of(2).expect("row 2 mounted");
+        assert!(
+            (row2_top - (ROW + SPACING + ROW * 2.0 + SPACING)).abs() < 0.5,
+            "row 2 should sit beneath taller row 1: {row2_top}"
+        );
     }
 }

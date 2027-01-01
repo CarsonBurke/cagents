@@ -1065,22 +1065,28 @@ internal fun NewWorkSheet(
                     Hint(if (channelFixed) "The channel is made; the chat starts in it." else "Kept as it was, in case the computer made it.")
                 }
                 resolved?.replaced?.takeIf { it.isNotEmpty() }?.let { StandIns(it) }
-                progress.error?.let { message ->
-                    SheetProblem(message)
-                    // What may have been made can be left behind, when it can't be found or finished.
-                    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.End) {
-                        if (mayHaveMade && !busy && started == null) {
-                            TextButton(onClick = { confirmStartOver = true }) { Text("Start over") }
-                        }
-                        TextButton(onClick = start, enabled = canStart) { Text("Try again") }
-                    }
-                }
                 val reload = { project?.let { run.options.load(it, worktree, again = true) } }
                 // The checkout may be why, such as a worktree removed since.
                 val fromMain = { choices = choices.copy(checkout = CheckoutChoice.Main) }.takeIf { newChannel && !placeFixed && worktree != null }
+                val recovery = newWorkRecovery(
+                    startError = progress.error,
+                    optionsError = optionsState.error.takeIf { project != null },
+                    canStart = canStart,
+                    canReload = !optionsState.loading && project != null,
+                    canStartOver = mayHaveMade && !busy && started == null,
+                    canUseMainCheckout = fromMain != null,
+                )
+                recovery?.let {
+                    NewWorkRecoveryCard(
+                        recovery = it,
+                        onRetry = if (it.refreshesOptions) ({ reload(); Unit }) else start,
+                        onStartOver = if (it.canStartOver) ({ confirmStartOver = true }) else null,
+                        onUseMainCheckout = if (it.canUseMainCheckout) fromMain else null,
+                    )
+                }
                 when {
                     project == null -> Unit
-                    options == null && optionsState.error != null -> LoadProblem(optionsState.error!!, fromMain) { reload() }
+                    options == null && optionsState.error != null -> Unit
                     options == null -> Row(
                         Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(horizontal = 16.dp).semantics { liveRegion = LiveRegionMode.Polite },
                         verticalAlignment = Alignment.CenterVertically,
@@ -1109,9 +1115,8 @@ internal fun NewWorkSheet(
                         resolved.changes(options).takeIf { it.isNotEmpty() }?.let { Hint(it.joinToString(" · ")) }
                     }
                 }
-                if (options != null) {
-                    optionsState.error?.let { LoadProblem(it, fromMain) { reload() } }
-                    if (optionsState.loading) LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
+                if (options != null && optionsState.loading) {
+                    LinearProgressIndicator(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp))
                 }
                 // Under way, the request answers or fails by itself; "once connected" would contradict "Starting".
                 if (!live && options != null && !starting) Hint("You can start once $where is connected.")
@@ -1500,27 +1505,100 @@ internal fun SheetProblem(message: String) {
     }
 }
 
-/** Why what can start couldn't be found out, with a way to ask again, or [onMain] in the main checkout instead. */
+/**
+ * Unified error recovery for [NewWorkSheet], so a failed start whose options
+ * reload also fails never stacks two error cards or shows two identical
+ * "Try again" buttons.
+ */
+internal data class NewWorkRecovery(
+    val primary: String,
+    val secondary: String? = null,
+    val refreshesOptions: Boolean,
+    val canStartOver: Boolean = false,
+    val canUseMainCheckout: Boolean = false,
+    val actionEnabled: Boolean = true,
+) {
+    val actionLabel: String get() = if (refreshesOptions) "Refresh options" else "Try again"
+}
+
+/**
+ * Decides the one error card and recovery action [NewWorkSheet] shows; null
+ * when neither starting nor loading options failed.
+ */
+internal fun newWorkRecovery(
+    startError: String?,
+    optionsError: String?,
+    canStart: Boolean,
+    canReload: Boolean,
+    canStartOver: Boolean,
+    canUseMainCheckout: Boolean,
+): NewWorkRecovery? = when {
+    startError != null && optionsError != null -> NewWorkRecovery(
+        primary = startError,
+        secondary = if (optionsError == startError) "Couldn't refresh options." else "Couldn't refresh options: $optionsError",
+        refreshesOptions = true,
+        canStartOver = canStartOver,
+        canUseMainCheckout = canUseMainCheckout,
+        actionEnabled = canReload,
+    )
+    startError != null -> NewWorkRecovery(
+        primary = startError,
+        refreshesOptions = false,
+        canStartOver = canStartOver,
+        actionEnabled = canStart,
+    )
+    optionsError != null -> NewWorkRecovery(
+        primary = optionsError,
+        refreshesOptions = true,
+        canUseMainCheckout = canUseMainCheckout,
+        actionEnabled = canReload,
+    )
+    else -> null
+}
+
+/** Single error card for [NewWorkSheet] with one clear recovery action. */
 @Composable
-internal fun LoadProblem(message: String, onMain: (() -> Unit)? = null, onRetry: () -> Unit) {
+private fun NewWorkRecoveryCard(
+    recovery: NewWorkRecovery,
+    onRetry: () -> Unit,
+    onStartOver: (() -> Unit)?,
+    onUseMainCheckout: (() -> Unit)?,
+) {
     Surface(
         color = MaterialTheme.colorScheme.errorContainer,
         contentColor = MaterialTheme.colorScheme.onErrorContainer,
         shape = RoundedCornerShape(12.dp),
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 12.dp),
     ) {
-        FlowRow(
-            Modifier.padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            horizontalArrangement = Arrangement.End,
-            itemVerticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                message,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.weight(1f).padding(vertical = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
-            )
-            onMain?.let { TextButton(onClick = it) { Text("Use the main checkout", color = LocalContentColor.current) } }
-            TextButton(onClick = onRetry) { Text("Try again", color = LocalContentColor.current) }
+        Column(Modifier.padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 4.dp)) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 120.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(end = 8.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(recovery.primary, style = MaterialTheme.typography.bodyMedium)
+                recovery.secondary?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                itemVerticalAlignment = Alignment.CenterVertically,
+            ) {
+                onStartOver?.let { TextButton(onClick = it) { Text("Start over", color = LocalContentColor.current) } }
+                onUseMainCheckout?.let { TextButton(onClick = it) { Text("Use the main checkout", color = LocalContentColor.current) } }
+                TextButton(onClick = onRetry, enabled = recovery.actionEnabled) {
+                    Text(
+                        recovery.actionLabel,
+                        color = LocalContentColor.current.copy(alpha = if (recovery.actionEnabled) 1f else 0.38f),
+                    )
+                }
+            }
         }
     }
 }

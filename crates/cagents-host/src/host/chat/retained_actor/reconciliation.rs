@@ -1,6 +1,7 @@
 //! Startup loss reconciliation, ended-actor collection, and retired receipt compaction.
 
 use super::*;
+use crate::host::steps;
 
 /// Name passed to `InputPayload::Once` for a retained-helper run submission.
 pub(in crate::host) fn run_claim_name(run: crate::model::RunId, claim_id: uuid::Uuid) -> String {
@@ -166,48 +167,25 @@ pub(in crate::host) fn retained_runs(host: &SharedHost) -> crate::host::model::R
                 continue;
             };
             let names: Vec<String> = group.iter().map(|send| send.once_name.clone()).collect();
-            let (taken_list, pending_list) = match handle.taken_and_pending(&names) {
-                Ok(answer) => answer,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        session = %session_id,
-                        actor = %actor_instance,
-                        "cannot query surviving helper for sending_retained claims"
-                    );
-                    continue;
-                }
-            };
-            let mut taken_set: BTreeSet<String> = taken_list.into_iter().collect();
-            let mut pending_set: BTreeSet<String> = pending_list.into_iter().collect();
-            let mut rpc_failed = false;
-            if !pending_set.is_empty() {
-                let deadline = Instant::now() + Duration::from_millis(200);
-                while !pending_set.is_empty() && Instant::now() < deadline {
-                    std::thread::sleep(
-                        Duration::from_millis(25)
-                            .min(deadline.saturating_duration_since(Instant::now())),
-                    );
-                    let query: Vec<String> = pending_set.iter().cloned().collect();
-                    match handle.taken_and_pending(&query) {
-                        Ok((now_taken, still_pending)) => {
-                            taken_set.extend(now_taken);
-                            pending_set = still_pending.into_iter().collect();
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                session = %session_id,
-                                actor = %actor_instance,
-                                "cannot re-check pending sending_retained claims with surviving helper"
-                            );
-                            rpc_failed = true;
-                            break;
-                        }
+            let (taken_list, pending_list) =
+                match steps::asking(|| handle.taken_and_pending(&names)) {
+                    Ok(answer) => answer,
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            session = %session_id,
+                            actor = %actor_instance,
+                            "cannot query surviving helper for sending_retained claims"
+                        );
+                        continue;
                     }
-                }
-            }
-            if let Err(error) = handle.refresh_retained_state() {
+                };
+            let taken_set: BTreeSet<String> = taken_list.into_iter().collect();
+            // The helper may still be deciding about one. Its run stays as it
+            // is, and the courier asks again: nobody is served meanwhile.
+            let pending_set: BTreeSet<String> = pending_list.into_iter().collect();
+            let mut rpc_failed = false;
+            if let Err(error) = steps::asking(|| handle.refresh_retained_state()) {
                 tracing::warn!(
                     %error,
                     session = %session_id,
@@ -608,8 +586,10 @@ pub(in crate::host) fn reconcile_startup_losses(host: &SharedHost) -> Result<(),
     let Ok(registry) = crate::host::agent_execution::registry(host) else {
         return Ok(());
     };
-    crate::host::state::side_by_side::each(&actors, |target| {
-        finish_startup_loss(host, &registry, target);
+    steps::asking(|| {
+        crate::host::state::side_by_side::each(&actors, |target| {
+            finish_startup_loss(host, &registry, target);
+        });
     });
     Ok(())
 }
@@ -1046,6 +1026,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
         if page.is_empty() {
             return Ok(());
         }
+        let mut exited = Vec::new();
         for ownership in page {
             after = Some(ownership.actor());
             // Runtime receipts from another boot are unavailable evidence, not
@@ -1078,11 +1059,16 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                         .completed_execution_instance_for_process(retired.source())
                         .is_some()
                 {
-                    crate::host::agent_execution::stopped(host, retired.source())?;
+                    steps::saving(|| {
+                        crate::host::agent_execution::stopped(host, retired.source())
+                    })?;
+                    steps::settled(|settling| settling.chats += 1);
                 }
                 continue;
             }
-            let retirement = match inspect_or_retire_dead_discovery(ownership.owner(), &proof) {
+            let retirement = match steps::asking(|| {
+                inspect_or_retire_dead_discovery(ownership.owner(), &proof)
+            }) {
                 Ok(retirement) => retirement,
                 Err(error) => {
                     require_daemon_lease(
@@ -1099,99 +1085,7 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 }
             };
             if matches!(retirement, RetirementInspection::ExitedUnproved) {
-                if ownership.is_pending() {
-                    let id = ownership.source().id;
-                    let owned_by_daemon = {
-                        let state = host.lock().unwrap_or_else(|p| p.into_inner());
-                        if state.shutting_down() || state.proof() != &proof {
-                            return Err(
-                                "Daemon ownership changed during retained retirement reconciliation"
-                                    .into(),
-                            );
-                        }
-                        state.native_actor_startups.contains_key(&id)
-                            || state.chat_spawning.contains_key(&id)
-                            || state.chats.contains_key(&id)
-                    };
-                    // Keep the census row while any agent, launch or pane still
-                    // names this allocation, so close and resume checks retain
-                    // owner evidence instead of falling back to an unproved loss.
-                    let named = owned_by_daemon || {
-                        let store = registry.lock().unwrap_or_else(|p| p.into_inner());
-                        store.agent_for_session(id)?.is_some()
-                            || store.has_agent_launch_for_session(id)?
-                            || store.chat_pane_descriptor(id)?.is_some()
-                    };
-                    if !named {
-                        match Handle::inspect_abandoned_actor(ownership.owner(), &proof) {
-                            Ok(true) => {
-                                let identity = chat::runtime::ActorIdentity {
-                                    instance: ownership.actor(),
-                                    record: ownership.owner().clone(),
-                                };
-                                let forgotten = registry
-                                    .lock()
-                                    .unwrap_or_else(|p| p.into_inner())
-                                    .forget_uninstalled_native_actor_checked(
-                                        &identity,
-                                        ownership.source(),
-                                    );
-                                match forgotten {
-                                    Ok(()) => {
-                                        if let Err(error) =
-                                            chat::native_holder::retire_abandoned(ownership.owner())
-                                        {
-                                            tracing::warn!(
-                                                actor = %ownership.actor(),
-                                                %error,
-                                                "Abandoned uninstalled helper record was not retired"
-                                            );
-                                        }
-                                        continue;
-                                    }
-                                    Err(ActorMutationError::Storage(error)) => return Err(error),
-                                    Err(ActorMutationError::ActorLocal(error)) => {
-                                        require_daemon_lease(
-                                            host,
-                                            &proof,
-                                            "Daemon ownership changed during retained retirement reconciliation",
-                                        )?;
-                                        tracing::warn!(
-                                            actor = %ownership.actor(),
-                                            %error,
-                                            "Pending uninstalled actor was not forgotten; exact ownership remains retained"
-                                        );
-                                        continue;
-                                    }
-                                }
-                            }
-                            Ok(false) => {}
-                            Err(error) => {
-                                require_daemon_lease(
-                                    host,
-                                    &proof,
-                                    "Daemon ownership changed during retained retirement reconciliation",
-                                )?;
-                                tracing::warn!(
-                                    actor = %ownership.actor(),
-                                    %error,
-                                    "Pending actor abandonment could not be confirmed; exact ownership remains retained"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                }
-                // This actor remains unavailable, but its unproved exit does
-                // not make unrelated agents or daemon startup unavailable.
-                // Do not enter the live cleanup branch or commit retirement.
-                tracing::warn!(actor=%ownership.actor(), "Retained helper exited without verified retirement; exact ownership remains retained");
-                if Handle::inspect_abandoned_actor(ownership.owner(), &proof).unwrap_or(false) {
-                    crate::host::agent_execution::note_interrupted_provider_ended(
-                        host,
-                        ownership.source(),
-                    );
-                }
+                exited.push(ownership);
                 continue;
             }
             if matches!(retirement, RetirementInspection::Running) {
@@ -1295,8 +1189,8 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 // before the helper did. Finish it through its attachment.
                 // One that still fails holds back only its own conversation,
                 // whose resume tries again.
-                match finish_retired_cleanup(host, ownership.owner().terminal) {
-                    Ok(true) => {}
+                match steps::saving(|| finish_retired_cleanup(host, ownership.owner().terminal)) {
+                    Ok(true) => steps::settled(|settling| settling.chats += 1),
                     Ok(false) => {
                         tracing::warn!(actor=%ownership.actor(), "A retired helper is still attached; its retirement was left uncommitted");
                     }
@@ -1306,19 +1200,21 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
                 }
                 continue;
             }
-            let committed = registry
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .commit_native_actor_retirement_checked(
-                    ownership.actor(),
-                    ownership.owner(),
-                    &receipt.source,
-                    receipt
-                        .launch_account_scope
-                        .as_ref()
-                        .map_err(String::as_str),
-                    receipt.confirmed_session.as_deref(),
-                );
+            let committed = steps::saving(|| {
+                registry
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .commit_native_actor_retirement_checked(
+                        ownership.actor(),
+                        ownership.owner(),
+                        &receipt.source,
+                        receipt
+                            .launch_account_scope
+                            .as_ref()
+                            .map_err(String::as_str),
+                        receipt.confirmed_session.as_deref(),
+                    )
+            });
             match committed {
                 Ok(()) => {}
                 Err(ActorMutationError::Storage(error)) => return Err(error),
@@ -1339,9 +1235,127 @@ pub(in crate::host) fn reconcile_retired_actors(host: &SharedHost) -> Result<(),
             // The receipt proves the process ended. Record that like any other
             // stop, so its agent stays open and a resumed successor can adopt
             // it this boot, not only after the next startup.
-            crate::host::agent_execution::stopped(host, &receipt.source)?;
+            steps::saving(|| crate::host::agent_execution::stopped(host, &receipt.source))?;
+            steps::settled(|settling| settling.chats += 1);
+        }
+        settle_unproved_exits(host, &registry, &proof, &exited)?;
+    }
+}
+
+/// Settles the actors of a census page whose helper ended without proof of
+/// its retirement. Each stays owned, except a pending one that nothing names.
+///
+/// A daemon killed together with its agents leaves one for every chat, and each
+/// later daemon of this boot finds them again, so they share one look at the
+/// running processes.
+fn settle_unproved_exits(
+    host: &SharedHost,
+    registry: &crate::host::agent_execution::SharedRegistry,
+    proof: &HostSessionProof,
+    exited: &[crate::host::model::NativeActorOwnership],
+) -> Result<(), String> {
+    if exited.is_empty() {
+        return Ok(());
+    }
+    let abandoned =
+        Handle::inspect_abandoned_actors(exited.iter().map(|ownership| ownership.owner()), proof);
+    for (ownership, abandoned) in exited.iter().zip(abandoned) {
+        // Keep the census row while any agent, launch or pane still names this
+        // allocation, so close and resume checks retain owner evidence instead
+        // of falling back to an unproved loss.
+        if ownership.is_pending() && !allocation_named(host, registry, proof, ownership)? {
+            match &abandoned {
+                Ok(true) => {
+                    let identity = chat::runtime::ActorIdentity {
+                        instance: ownership.actor(),
+                        record: ownership.owner().clone(),
+                    };
+                    let forgotten = registry
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .forget_uninstalled_native_actor_checked(&identity, ownership.source());
+                    match forgotten {
+                        Ok(()) => {
+                            if let Err(error) =
+                                chat::native_holder::retire_abandoned(ownership.owner())
+                            {
+                                tracing::warn!(
+                                    actor = %ownership.actor(),
+                                    %error,
+                                    "Abandoned uninstalled helper record was not retired"
+                                );
+                            }
+                        }
+                        Err(ActorMutationError::Storage(error)) => return Err(error),
+                        Err(ActorMutationError::ActorLocal(error)) => {
+                            require_daemon_lease(
+                                host,
+                                proof,
+                                "Daemon ownership changed during retained retirement reconciliation",
+                            )?;
+                            tracing::warn!(
+                                actor = %ownership.actor(),
+                                %error,
+                                "Pending uninstalled actor was not forgotten; exact ownership remains retained"
+                            );
+                        }
+                    }
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    require_daemon_lease(
+                        host,
+                        proof,
+                        "Daemon ownership changed during retained retirement reconciliation",
+                    )?;
+                    tracing::warn!(
+                        actor = %ownership.actor(),
+                        %error,
+                        "Pending actor abandonment could not be confirmed; exact ownership remains retained"
+                    );
+                    continue;
+                }
+            }
+        }
+        // This actor remains unavailable, but its unproved exit does
+        // not make unrelated agents or daemon startup unavailable.
+        // Do not enter the live cleanup branch or commit retirement.
+        tracing::warn!(actor=%ownership.actor(), "Retained helper exited without verified retirement; exact ownership remains retained");
+        if abandoned.unwrap_or(false) {
+            crate::host::agent_execution::note_interrupted_provider_ended(host, ownership.source());
         }
     }
+    Ok(())
+}
+
+/// Whether this daemon, an agent, a launch or a pane still names the
+/// allocation that a pending actor was started for.
+fn allocation_named(
+    host: &SharedHost,
+    registry: &crate::host::agent_execution::SharedRegistry,
+    proof: &HostSessionProof,
+    ownership: &crate::host::model::NativeActorOwnership,
+) -> Result<bool, String> {
+    let id = ownership.source().id;
+    {
+        let state = host.lock().unwrap_or_else(|p| p.into_inner());
+        if state.shutting_down() || state.proof() != proof {
+            return Err(
+                "Daemon ownership changed during retained retirement reconciliation".into(),
+            );
+        }
+        if state.native_actor_startups.contains_key(&id)
+            || state.chat_spawning.contains_key(&id)
+            || state.chats.contains_key(&id)
+        {
+            return Ok(true);
+        }
+    }
+    let store = registry.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(store.agent_for_session(id)?.is_some()
+        || store.has_agent_launch_for_session(id)?
+        || store.chat_pane_descriptor(id)?.is_some())
 }
 
 #[cfg(test)]

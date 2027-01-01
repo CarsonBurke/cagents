@@ -89,6 +89,7 @@ import dev.cagents.mobile.client.placeOf
 import dev.cagents.mobile.client.problemText
 import dev.cagents.mobile.client.standingText
 import dev.cagents.mobile.protocol.Activity
+import dev.cagents.mobile.protocol.AgentStanding
 import dev.cagents.mobile.protocol.Session
 import dev.cagents.mobile.protocol.Surface as SessionSurface
 import kotlinx.coroutines.launch
@@ -644,7 +645,7 @@ private fun SidebarRow(
     dimmed: Boolean = false,
 ) {
     val failed = mark.state == RowState.Failed
-    val limited = mark.state == RowState.Limited
+    val limited = mark.state == RowState.Limited || mark.state == RowState.UsageWait
     val about = mark.about.takeIf { mark.needsYou || limited }
     // Only a limit says when, which takes the time.
     val clock = if (about?.limit != null && (failed || limited)) rememberLocalClock() else null
@@ -721,6 +722,7 @@ fun stateText(session: Session): String = when {
         Ask.Consent -> "Asks for your consent"
         else -> "Waiting for you"
     }
+    session.standing == AgentStanding.Limited && session.limit?.goesOn == true -> "Waiting for usage"
     else -> standingText(session.standing, session.background) ?: activityText(session.activity)
 }
 

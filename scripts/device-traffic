@@ -244,6 +244,11 @@ def messages(path, formats, wire):
             continue
         for kind, stream, payload in half.frames():
             if kind == DATA:
+                if direction == 0 and stream in first:
+                    # Only a device that takes all of them is told more
+                    # before it says so.
+                    words, at = first.pop(stream)
+                    yield from said(0, stream, words, at)
                 yield from said(direction, stream, payload, when)
             elif kind in CONTROL:
                 size = FRAME.size + len(payload)

@@ -3202,3 +3202,146 @@ fn each_underline_shape_is_drawn_as_itself() {
         underline_marks(Underline::Dashed, 8, 1.0)
     );
 }
+
+#[test]
+fn tui_alternate_screen_scrolling_reuses_moved_rows_without_reshaping() {
+    let geometry = shape_cache_geometry("");
+    let make_line = |index: usize| {
+        row(&format!(
+            "  src/module_{index:03}.rs:{index:04} | compiling target with realistic terminal output"
+        ))
+    };
+    let mut cache = ShapeCache::default();
+    let mut rows: Vec<Arc<RowSnapshot>> = (0..50).map(make_line).collect();
+    // Alternate screen / scroll-region / scrollback-at-cap: scroll offset stays 0.
+    cache.scroll_to(0);
+    cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 120);
+    assert_eq!(cache.shaped_rows_last_refresh, 50);
+
+    let reused_started = std::time::Instant::now();
+    for frame in 0..40 {
+        let before = shaped_buffers(&cache);
+        // Simulate 1-line TUI scroll with fixed top header (row 0) and bottom
+        // status bar (row 49): rows 2..49 shift to 1..48, row 48 gets new text.
+        let mut next = Vec::with_capacity(50);
+        next.push(Arc::new((*rows[0]).clone()));
+        for existing in &rows[2..49] {
+            next.push(Arc::new((**existing).clone()));
+        }
+        next.push(make_line(50 + frame));
+        next.push(Arc::new((*rows[49]).clone()));
+        rows = next;
+
+        cache.scroll_to(0);
+        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 120);
+        assert_eq!(
+            cache.shaped_rows_last_refresh, 1,
+            "only the single newly exposed line should reshape on TUI scroll"
+        );
+        let after = shaped_buffers(&cache);
+        assert!(Arc::ptr_eq(&before[0], &after[0]), "header reused");
+        assert!(Arc::ptr_eq(&before[49], &after[49]), "footer reused");
+        for slot in 1..48 {
+            assert!(
+                Arc::ptr_eq(&before[slot + 1], &after[slot]),
+                "shifted row {slot} must keep its shaped buffer"
+            );
+        }
+        assert!(!Arc::ptr_eq(&before[1], &after[48]));
+    }
+    let reused_elapsed = reused_started.elapsed();
+
+    // Baseline: shaping all 50 rows fresh for 40 frames (previous behavior when offset == 0).
+    let fresh_started = std::time::Instant::now();
+    for _ in 0..40 {
+        let mut cold = ShapeCache::default();
+        cold.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 120);
+        assert_eq!(cold.shaped_rows_last_refresh, 50);
+    }
+    let fresh_elapsed = fresh_started.elapsed();
+    eprintln!(
+        "TUI 50-row scroll x40 frames: moved-row reuse={reused_elapsed:?} vs full reshape={fresh_elapsed:?}"
+    );
+}
+
+#[test]
+fn background_and_decoration_changes_reuse_shaped_buffers_while_glyph_changes_reshape() {
+    let geometry = shape_cache_geometry("");
+    let mut cache = ShapeCache::default();
+    let base = row("highlighted line");
+    cache.refresh(&geometry, DEFAULT_FONT_SIZE, &[Arc::clone(&base)], 80);
+    assert_eq!(cache.shaped_rows_last_refresh, 1);
+    let baseline = shaped_buffers(&cache);
+
+    // Background, underline, strikethrough, overline, blink, wrapped, and
+    // hyperlinks are painted outside cosmic-text buffers and must not reshape.
+    let mut decorated = (*base).clone();
+    decorated.wrapped = true;
+    decorated.hyperlinks.push(cagents::terminal::HyperlinkSpan {
+        start: 0,
+        end: 5,
+        uri: "https://example.test".into(),
+    });
+    for cell in &mut decorated.cells {
+        cell.background = Rgb {
+            red: 40,
+            green: 50,
+            blue: 60,
+        };
+        cell.style.underline = Underline::Curly;
+        cell.style.strikethrough = true;
+        cell.style.overline = true;
+        cell.style.blink = true;
+    }
+    cache.refresh(&geometry, DEFAULT_FONT_SIZE, &[Arc::new(decorated)], 80);
+    assert_eq!(cache.shaped_rows_last_refresh, 0);
+    assert!(Arc::ptr_eq(&baseline[0], &shaped_buffers(&cache)[0]));
+
+    // Foreground, bold, italic, faint, and invisible all change glyph output.
+    for mutate in [
+        Box::new(|row: &mut RowSnapshot| {
+            row.cells[0].foreground = Rgb {
+                red: 255,
+                green: 0,
+                blue: 0,
+            };
+        }) as Box<dyn Fn(&mut RowSnapshot)>,
+        Box::new(|row: &mut RowSnapshot| row.cells[0].style.bold = true),
+        Box::new(|row: &mut RowSnapshot| row.cells[0].style.italic = true),
+        Box::new(|row: &mut RowSnapshot| row.cells[0].style.faint = true),
+        Box::new(|row: &mut RowSnapshot| row.cells[0].style.invisible = true),
+    ] {
+        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &[Arc::clone(&base)], 80);
+        let before = shaped_buffers(&cache);
+        let mut changed = (*base).clone();
+        mutate(&mut changed);
+        cache.refresh(&geometry, DEFAULT_FONT_SIZE, &[Arc::new(changed)], 80);
+        assert_eq!(cache.shaped_rows_last_refresh, 1);
+        assert!(!Arc::ptr_eq(&before[0], &shaped_buffers(&cache)[0]));
+    }
+}
+
+#[test]
+fn duplicate_and_shrunk_rows_reuse_moved_buffers_without_losing_distinct_slots() {
+    let geometry = shape_cache_geometry("");
+    let mut cache = ShapeCache::default();
+    let rows = vec![
+        row("--------"),
+        row("alpha"),
+        row("--------"),
+        row("beta"),
+        row("gamma"),
+    ];
+    cache.refresh(&geometry, DEFAULT_FONT_SIZE, &rows, 80);
+    assert_eq!(cache.shaped_rows_last_refresh, 5);
+    let before = shaped_buffers(&cache);
+
+    // Shrink from 5 rows to 3 while shifting the surviving lines up.
+    let shrunk = vec![row("--------"), row("beta"), row("gamma")];
+    cache.refresh(&geometry, DEFAULT_FONT_SIZE, &shrunk, 80);
+    assert_eq!(cache.shaped_rows_last_refresh, 0);
+    let after = shaped_buffers(&cache);
+    assert!(Arc::ptr_eq(&before[0], &after[0]));
+    assert!(Arc::ptr_eq(&before[3], &after[1]));
+    assert!(Arc::ptr_eq(&before[4], &after[2]));
+}

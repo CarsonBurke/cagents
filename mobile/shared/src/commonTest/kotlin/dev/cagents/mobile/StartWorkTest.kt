@@ -32,8 +32,10 @@ import dev.cagents.mobile.client.modelRow
 import dev.cagents.mobile.client.modelRows
 import dev.cagents.mobile.client.promptProblem
 import dev.cagents.mobile.client.reasoningLabel
+import dev.cagents.mobile.client.savedModelLabel
 import dev.cagents.mobile.client.standing
 import dev.cagents.mobile.client.worktreeBranch
+import dev.cagents.mobile.protocol.AccountUsageState
 import dev.cagents.mobile.protocol.Allowance
 import dev.cagents.mobile.protocol.Call
 import dev.cagents.mobile.protocol.Feature
@@ -1132,7 +1134,30 @@ class StartWorkTest {
         assertEquals("Max 20x · Weekly: 0% left · resets in 2 h", left(0, limited = true))
         assertEquals("Limited", StartAccount("a", limited = true).standing(now))
         assertEquals("Signed out", StartAccount("a", signedOut = true).standing(now))
+        assertEquals("Usage not read yet", StartAccount("a", usageState = AccountUsageState.Unread).standing(now))
+        assertEquals("Max 20x · Usage not read yet", StartAccount("a", plan = "Max 20x", usageState = AccountUsageState.Unread).standing(now))
+        assertEquals("Usage unavailable", StartAccount("a", usageState = AccountUsageState.Unavailable).standing(now))
+        assertEquals("Usage not reported", StartAccount("a", usageState = AccountUsageState.Unreported).standing(now))
         assertNull(StartAccount("a").standing(now))
+    }
+
+    @Test
+    fun savedConversationModelsAreFormattedCleanlyAndPlaceholdersHidden() {
+        assertEquals("Sonnet 4.5", savedModelLabel("claude-sonnet-4-5-20250929"))
+        assertEquals("Opus 4.6", savedModelLabel("claude-opus-4-6"))
+        assertEquals("Opus 4.6 1m", savedModelLabel("claude-opus-4-6-1m"))
+        assertEquals("Haiku 4.5", savedModelLabel("claude-haiku-4-5-20251001"))
+        assertEquals("3.5 Sonnet", savedModelLabel("claude-3-5-sonnet-20241022"))
+        assertEquals("GPT-5.4", savedModelLabel("gpt-5.4"))
+        assertEquals("GPT-4 32k", savedModelLabel("gpt-4-32k"))
+        assertEquals("GPT-5.3 Codex", savedModelLabel("gpt-5.3-codex"))
+        assertEquals("Gemini 2.5 Pro", savedModelLabel("gemini-2.5-pro"))
+        assertEquals("Opus 5.6", savedModelLabel("Opus 5.6"))
+        assertEquals("Opus 5.6", savedModelLabel("Default (Opus 5.6)"))
+        assertEquals("Sonnet 4.5", savedModelLabel("Default (claude-sonnet-4-5-20250929)"))
+        for (unknown in listOf(null, "", "   ", "default", "Default model", "Default (recommended)", "Default (   )", "Set in Claude's settings")) {
+            assertNull(savedModelLabel(unknown), "expected null for $unknown")
+        }
     }
 
     @Test

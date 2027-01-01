@@ -804,6 +804,7 @@ fn unresolved_admin_link_checks_back_off_until_the_target_is_ready() {
     let link = project.common_dir.join("worktrees/unresolved");
     project.administration = Some(LinkedAdministration {
         root: (0, 1),
+        root_stamp: None,
         pending: BTreeMap::new(),
         unresolved_links: BTreeMap::from([(link.clone(), (0, 2))]),
     });
@@ -916,6 +917,7 @@ fn blocked_link_probe_leaves_other_projects_registerable_and_monitor_stoppable()
     let link = blocked.common_dir.join("worktrees/unresolved");
     blocked.administration = Some(LinkedAdministration {
         root: (0, 1),
+        root_stamp: None,
         pending: BTreeMap::new(),
         unresolved_links: BTreeMap::from([(link.clone(), (0, 2))]),
     });
@@ -1161,13 +1163,16 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
     let read = reader(&service, magic::EXT4, &common, &records);
 
     let plan = read(None).unwrap();
-    assert_eq!(
-        recording.take(),
-        ["ls-files"; 3],
-        "one index read per checkout, and no Git process for its directories"
+    assert!(
+        recording.take().is_empty(),
+        "regular indexes and worktree markers are read directly without spawning Git"
     );
     for (worktree, record) in plan.worktrees.iter().zip(&records) {
         assert_eq!(worktree.root, record.path);
+        assert_eq!(
+            worktree.tracks(&record.path.join("src/main.rs")),
+            Some(Tracked::File)
+        );
         assert_eq!(
             worktree.git_dir,
             system.git_dir(&record.path, &cancellation).unwrap(),
@@ -1176,6 +1181,12 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
         assert_eq!(
             system.common_dir(&record.path, &cancellation).unwrap(),
             common
+        );
+    }
+    for worktree in &plan.worktrees[1..] {
+        assert!(
+            share(&worktree.census, &plan.worktrees[0].census),
+            "identical worktrees share one directory tree even on initial direct read"
         );
     }
 
@@ -1196,10 +1207,10 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
         assert_eq!(now.index != before.index, now.root == other);
     }
 
-    // A rename keeps the entry count and still needs a new census.
+    // A rename keeps the entry count and builds a new census directly from the index.
     git(&other, &["mv", "src/main.rs", "src/lib.rs"]);
     let renamed = read(Some(&edited)).unwrap();
-    assert_eq!(recording.take(), ["ls-files"]);
+    assert!(recording.take().is_empty());
     let renamed_other = renamed
         .worktrees
         .iter()
@@ -1211,11 +1222,11 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
         Some(Tracked::File)
     );
 
-    // Adding a path also reads just the one index.
+    // Adding a path also reads just the one index directly.
     std::fs::write(other.join("README.md"), "").unwrap();
     git(&other, &["add", "README.md"]);
     let staged = read(Some(&renamed)).unwrap();
-    assert_eq!(recording.take(), ["ls-files"]);
+    assert!(recording.take().is_empty());
     let staged_other = staged
         .worktrees
         .iter()
@@ -1226,8 +1237,8 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
         Some(Tracked::File)
     );
 
-    // A path becoming a gitlink has the same name and entry count, but
-    // the worktree now needs to poll for changes inside that submodule.
+    // A path becoming a gitlink has the same name and entry count, and
+    // direct parsing still detects the submodule mode so polling turns on.
     let head = records
         .iter()
         .find_map(|record| record.head_oid.as_deref())
@@ -1235,7 +1246,7 @@ fn replans_use_git_only_for_indexes_with_a_new_census() {
     let gitlink = format!("160000,{head},README.md");
     git(&other, &["update-index", "--cacheinfo", &gitlink]);
     let with_gitlink = read(Some(&staged)).unwrap();
-    assert_eq!(recording.take(), ["ls-files"]);
+    assert!(recording.take().is_empty());
     let with_gitlink = with_gitlink
         .worktrees
         .iter()
@@ -1288,17 +1299,19 @@ fn indexes_requiring_git_fall_back_to_a_census_read() {
     let read = reader(&service, magic::EXT4, &common, &records);
     let before = read(None).unwrap();
     recording.take();
-    let check_fallback = |before: &Project| {
+    let check_replan = |before: &Project, expected_git: &[&str]| {
         let after = read(Some(before)).unwrap();
-        assert_eq!(recording.take(), ["ls-files"]);
+        assert_eq!(recording.take(), expected_git);
         for (now, old) in after.worktrees.iter().zip(&before.worktrees) {
             assert!(share(&now.census, &old.census));
         }
         after
     };
+    // Index v4 uses prefix compression, which the direct reader decodes without Git.
     git(&linked, &["update-index", "--index-version", "4"]);
-    let compressed = check_fallback(&before);
+    let compressed = check_replan(&before, &[]);
 
+    // Split indexes carry a required lowercase extension and still fall back to Git.
     git(&linked, &["update-index", "--index-version", "2"]);
     git(
         &linked,
@@ -1309,7 +1322,240 @@ fn indexes_requiring_git_fall_back_to_a_census_read() {
             "--split-index",
         ],
     );
-    check_fallback(&compressed);
+    check_replan(&compressed, &["ls-files"]);
+}
+
+#[test]
+fn v4_indexes_build_and_match_censuses_including_multibyte_strip_varints() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let (common, records) = repository(&directory);
+    let linked = directory.join("linked");
+
+    // Create a path > 160 bytes followed lexicographically by a short path so
+    // the index v4 strip-length varint spans multiple bytes (> 127).
+    let deep = "a/".repeat(80);
+    std::fs::create_dir_all(linked.join(&deep)).unwrap();
+    std::fs::write(linked.join(&deep).join("deep.rs"), "deep").unwrap();
+    std::fs::write(linked.join("b.rs"), "short").unwrap();
+    git(&linked, &["add", "."]);
+    git(&linked, &["update-index", "--index-version", "4"]);
+    git(&linked, &["update-index", "--skip-worktree", "b.rs"]);
+
+    let recording = Arc::new(Recording::default());
+    let service = RepositoryService::new("git", recording.clone());
+    let read = reader(&service, magic::EXT4, &common, &records);
+
+    let initial = read(None).unwrap();
+    assert!(recording.take().is_empty(), "v4 initial read avoids Git");
+    let linked_wt = initial
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.root == linked)
+        .unwrap();
+    assert_eq!(
+        linked_wt.tracks(&linked.join(&deep).join("deep.rs")),
+        Some(Tracked::File)
+    );
+    assert_eq!(linked_wt.tracks(&linked.join("b.rs")), Some(Tracked::File));
+
+    // Content edit on a v4 index hits the unchanged fast path.
+    std::fs::write(linked.join(&deep).join("deep.rs"), "edited").unwrap();
+    git(&linked, &["add", &format!("{deep}deep.rs")]);
+    let edited = read(Some(&initial)).unwrap();
+    assert!(recording.take().is_empty());
+    for (now, old) in edited.worktrees.iter().zip(&initial.worktrees) {
+        assert!(share(&now.census, &old.census));
+    }
+
+    // Adding a path to a v4 index builds the new census directly in one pass.
+    std::fs::write(linked.join("c.rs"), "new").unwrap();
+    git(&linked, &["add", "c.rs"]);
+    let added = read(Some(&edited)).unwrap();
+    assert!(recording.take().is_empty());
+    let added_wt = added
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.root == linked)
+        .unwrap();
+    assert_eq!(added_wt.tracks(&linked.join("c.rs")), Some(Tracked::File));
+    assert_eq!(
+        added_wt.tracks(&linked.join(&deep).join("deep.rs")),
+        Some(Tracked::File)
+    );
+}
+
+#[test]
+fn linked_administration_reuses_unchanged_worktrees_dir_and_invalidates_on_change() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let (common, records) = repository(&directory);
+    let recording = Arc::new(Recording::default());
+    let service = RepositoryService::new("git", recording.clone());
+    let read = reader(&service, magic::EXT4, &common, &records);
+
+    let first = read(None).unwrap();
+    let first_admin = first.administration.as_ref().unwrap();
+    assert!(first_admin.root_stamp.is_some());
+    assert!(first_admin.pending.is_empty());
+
+    // Unchanged `.git/worktrees` reuses the cached administration entry.
+    let second = read(Some(&first)).unwrap();
+    assert_eq!(second.administration, first.administration);
+    assert_eq!(
+        second.administration.as_ref().unwrap().root_stamp,
+        first_admin.root_stamp
+    );
+
+    // Creating a new unlisted directory under `.git/worktrees` changes `nlink`
+    // and timestamps immediately, invalidating the cached stamp.
+    let pending_dir = common.join("worktrees/pending-wt");
+    std::fs::create_dir(&pending_dir).unwrap();
+    let third = read(Some(&second)).unwrap();
+    let third_admin = third.administration.as_ref().unwrap();
+    assert!(third_admin.pending.contains_key(&pending_dir));
+    assert_ne!(third_admin.root_stamp, first_admin.root_stamp);
+
+    // Removing the pending directory clears `pending` on the next scan.
+    std::fs::remove_dir(&pending_dir).unwrap();
+    let fourth = read(Some(&third)).unwrap();
+    assert!(fourth.administration.as_ref().unwrap().pending.is_empty());
+
+    // A symlink inside `.git/worktrees` resolving to a known worktree disables
+    // `root_stamp` caching so target disappearance is never missed.
+    let known_target = fourth
+        .worktrees
+        .iter()
+        .find(|worktree| worktree.git_dir.starts_with(common.join("worktrees")))
+        .unwrap()
+        .git_dir
+        .clone();
+    let alias_link = common.join("worktrees/alias-known");
+    std::os::unix::fs::symlink(&known_target, &alias_link).unwrap();
+    let with_symlink = read(Some(&fourth)).unwrap();
+    let symlink_admin = with_symlink.administration.as_ref().unwrap();
+    assert!(symlink_admin.pending.is_empty());
+    assert!(symlink_admin.unresolved_links.is_empty());
+    assert!(symlink_admin.root_stamp.is_none());
+}
+
+#[test]
+fn corrupt_index_with_huge_entry_count_falls_back_without_oom() {
+    let directory = tempfile::tempdir().unwrap();
+    let fake_head = "0".repeat(40);
+    for version in [2u32, 3u32, 4u32] {
+        let index_path = directory.path().join(format!("corrupt-v{version}.index"));
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DIRC");
+        bytes.extend_from_slice(&version.to_be_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_be_bytes());
+        // Trailing 20-byte SHA-1 checksum placeholder.
+        bytes.extend_from_slice(&[0u8; 20]);
+        std::fs::write(&index_path, &bytes).unwrap();
+
+        let identity = FileIdentity::of(&index_path).unwrap();
+        let mut dirs = None;
+        assert!(
+            index::read_census(
+                &index_path,
+                identity,
+                Some(&fake_head),
+                None,
+                &mut dirs,
+                Directories::default,
+            )
+            .is_none(),
+            "v{version} corrupt huge count must return None without OOM"
+        );
+    }
+}
+
+#[test]
+#[ignore = "measurement benchmark for #12118 git-watch direct index census parsing"]
+fn measure_index_census_reads() {
+    let directory = tempfile::tempdir().unwrap();
+    let directory = directory.path().canonicalize().unwrap();
+    let repo = directory.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    for dir in 0..80 {
+        let sub = repo.join(format!("pkg_{dir:03}/src"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for file in 0..50 {
+            std::fs::write(sub.join(format!("mod_{file:03}.rs")), "pub fn f() {}\n").unwrap();
+        }
+    }
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial 4000 files"]);
+    let head = git(&repo, &["rev-parse", "HEAD"]).trim().to_owned();
+    let index_path = repo.join(".git/index");
+    let system = RepositoryService::system("git");
+    let cancellation = CancellationToken::default();
+
+    for version in [2u32, 4u32] {
+        git(
+            &repo,
+            &["update-index", "--index-version", &version.to_string()],
+        );
+        let size = std::fs::metadata(&index_path).unwrap().len();
+        let identity = FileIdentity::of(&index_path).unwrap();
+
+        let git_start = Instant::now();
+        let mut git_paths = None;
+        for _ in 0..20 {
+            git_paths = Some(system.index_paths(&repo, &cancellation).unwrap());
+        }
+        let git_ms = git_start.elapsed().as_secs_f64() * 1000.0;
+        let git_count = git_paths.as_ref().unwrap().paths.len();
+
+        let direct_build_start = Instant::now();
+        let mut built = None;
+        for _ in 0..20 {
+            let mut dirs = None;
+            match index::read_census(
+                &index_path,
+                identity,
+                Some(&head),
+                None,
+                &mut dirs,
+                Directories::default,
+            ) {
+                Some(index::IndexCensus::Built(census)) => built = Some(census),
+                _ => panic!("expected Built census for v{version}"),
+            }
+        }
+        let direct_build_ms = direct_build_start.elapsed().as_secs_f64() * 1000.0;
+        let built = built.unwrap();
+        assert_eq!(built.files, git_count);
+
+        let direct_match_start = Instant::now();
+        for _ in 0..20 {
+            let mut dirs = None;
+            assert!(matches!(
+                index::read_census(
+                    &index_path,
+                    identity,
+                    Some(&head),
+                    Some(&built),
+                    &mut dirs,
+                    Directories::default,
+                ),
+                Some(index::IndexCensus::Unchanged)
+            ));
+        }
+        let direct_match_ms = direct_match_start.elapsed().as_secs_f64() * 1000.0;
+
+        eprintln!(
+            "v{version} ({git_count} files, {size} bytes) x20: \
+             git ls-files={git_ms:.1}ms (20 spawns) | \
+             direct build={direct_build_ms:.1}ms (0 spawns, {:.1}x) | \
+             direct match={direct_match_ms:.1}ms (0 spawns, {:.1}x)",
+            git_ms / direct_build_ms,
+            git_ms / direct_match_ms,
+        );
+    }
 }
 
 #[test]
@@ -1350,7 +1596,17 @@ fn extended_and_sha256_indexes_keep_their_census_unless_conflicted() {
         std::fs::write(linked.join("new.rs"), "").unwrap();
         git(&linked, &["add", "-N", "new.rs"]);
         let intended = read(Some(&skipped)).unwrap();
-        assert_eq!(recording.take(), ["ls-files"], "{object_format}");
+        assert!(recording.take().is_empty(), "{object_format}");
+        assert_eq!(
+            intended
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.root == linked)
+                .unwrap()
+                .tracks(&linked.join("new.rs")),
+            Some(Tracked::File),
+            "{object_format}"
+        );
         // Restaging beside the intent-to-add entry parses its flag.
         std::fs::write(linked.join("src/main.rs"), "restaged").unwrap();
         let restaged = git(&linked, &["hash-object", "-w", "src/main.rs"]);
@@ -1439,12 +1695,16 @@ fn worktrees_watched_for_metadata_alone_never_read_their_index() {
         assert!(plan.metadata.contains(&record.path));
     }
 
-    // Someone starts working in one: only its index is read, without a
-    // change naming it, and the watcher asks for a read once it watches.
+    // Someone starts working in one: only its index is read directly without
+    // spawning Git, and the watcher asks for a read once it watches.
     let worked = records[1].id;
     let warm = read(Some(&cold), &BTreeSet::new(), Some(worked));
-    assert_eq!(recording.take(), ["ls-files"]);
+    assert!(recording.take().is_empty());
     let promoted = warm.worktrees.iter().find(|w| w.id == worked).unwrap();
+    assert_eq!(
+        promoted.tracks(&records[1].path.join("src/main.rs")),
+        Some(Tracked::File)
+    );
     let before = cold.worktrees.iter().find(|w| w.id == worked).unwrap();
     assert!(promoted.needs_read_after(Some(before)));
     let projects = BTreeMap::from([(id, Arc::new(warm.clone()))]);

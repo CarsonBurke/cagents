@@ -186,6 +186,7 @@ impl Cagents {
         // key only when its composer didn't take it.
         #[allow(unused_mut)]
         let mut holds = self.inputs_blocked_over_quick_chat()
+            || self.palette_records_keys()
             || self.chrome_ui.workspace_preview.is_some()
             || self.chat_picker_owns_keyboard();
         #[cfg(target_os = "linux")]

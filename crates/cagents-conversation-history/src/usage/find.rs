@@ -49,7 +49,8 @@ fn folders(root: &Root) -> impl Iterator<Item = PathBuf> {
         Provider::Claude => &["projects"],
         Provider::Codex => &["sessions", "archived_sessions"],
         Provider::Omp => &["sessions"],
-        // ACP providers keep no transcript with figures in it.
+        Provider::Muse => &["sessions"],
+        // Other ACP providers keep no transcript with figures in it.
         _ => &[],
     };
     names.iter().map(move |name| {
@@ -156,9 +157,12 @@ fn collect(
                 collect(root, &entry.path(), depth - 1, left, cancel, found);
             }
         } else if kind.is_file()
-            && Path::new(&entry.file_name())
-                .extension()
-                .is_some_and(|extension| extension == "jsonl")
+            && match root.provider {
+                Provider::Muse => entry.file_name() == "session.jsonl",
+                _ => Path::new(&entry.file_name())
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl"),
+            }
             && let Ok(metadata) = entry.metadata()
         {
             found.push(transcript(root, entry.path(), &metadata));
@@ -193,22 +197,38 @@ fn transcript(root: &Root, path: PathBuf, metadata: &std::fs::Metadata) -> Trans
 /// original was written, so that alone doesn't tell them apart.
 pub fn order(mut transcripts: Vec<Transcript>) -> VecDeque<Transcript> {
     transcripts.sort_by_key(|transcript| std::cmp::Reverse(transcript.modified_ms));
-    let mut copies: HashMap<PathBuf, Vec<Transcript>> = HashMap::new();
+    let mut copies: HashMap<(Provider, PathBuf), Vec<Transcript>> = HashMap::new();
     let mut names = Vec::with_capacity(transcripts.len());
     for transcript in transcripts {
-        let name = PathBuf::from(transcript.path.file_name().unwrap_or_default());
-        copies.entry(name.clone()).or_default().push(transcript);
-        names.push(name);
+        let key = match transcript.provider {
+            Provider::Muse => muse_conversation(&transcript.path)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| transcript.path.clone()),
+            _ => PathBuf::from(transcript.path.file_name().unwrap_or_default()),
+        };
+        let group = (transcript.provider, key);
+        copies.entry(group.clone()).or_default().push(transcript);
+        names.push(group);
     }
     let mut ordered = VecDeque::with_capacity(names.len());
-    for name in names {
+    for group in names {
         // The latest takes its earlier copies with it.
-        if let Some(mut copies) = copies.remove(&name) {
+        if let Some(mut copies) = copies.remove(&group) {
             copies.sort_by_key(|copy| (copy.there_ms(), copy.created_ms, copy.modified_ms));
             ordered.extend(copies);
         }
     }
     ordered
+}
+
+/// The conversation a Muse `session.jsonl` belongs to, by its parent folder
+/// name (`sessions/YYYY/MM/DD/<uuid>/session.jsonl`).
+pub fn muse_conversation(path: &Path) -> Option<&str> {
+    if path.file_name().and_then(|name| name.to_str()) != Some("session.jsonl") {
+        return None;
+    }
+    let id = path.parent()?.file_name()?.to_str()?;
+    (id.len() == 36 && uuid::Uuid::try_parse(id).is_ok()).then_some(id)
 }
 
 /// The conversation a Claude transcript belongs to, by its path: its own is

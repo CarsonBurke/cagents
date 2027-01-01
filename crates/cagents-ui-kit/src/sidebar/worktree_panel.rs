@@ -1881,21 +1881,35 @@ fn files_section_parts<'a>(
     // File browsing is always a tree: the flat list exists only for
     // diff/change review. A text filter still flattens to matching files.
     let flat = !folded.is_empty();
-    let (visible, hidden, notice): (Vec<&FileRow>, usize, Option<Cow<'_, str>>) =
+    let collect_visible = |rows: &'a [FileRow], is_flat: bool| -> Vec<&'a FileRow> {
+        if is_flat {
+            return rows
+                .iter()
+                .filter(|row| !row.directory && row.chrome.folded.contains(folded.as_ref()))
+                .collect();
+        }
+        let mut out = Vec::new();
+        let mut skip_below: Option<usize> = None;
+        for row in rows {
+            if let Some(depth) = skip_below {
+                if row.depth > depth {
+                    continue;
+                }
+                skip_below = None;
+            }
+            out.push(row);
+            if row.directory && !state.worktree_view.expanded_directories.contains(&row.path) {
+                skip_below = Some(row.depth);
+            }
+        }
+        out
+    };
+    let (visible, hidden, notice): (Vec<&'a FileRow>, usize, Option<Cow<'_, str>>) =
         match &source.file_search {
             FileSearch::Pending { query }
                 if fold(query.trim()).as_ref() == folded.as_ref() && !folded.is_empty() =>
             {
-                let (visible, hidden) = file_row_page(
-                    &source.files,
-                    &state.worktree_view.expanded_directories,
-                    &folded,
-                    true,
-                    false,
-                    state.worktree_view.files_page,
-                );
-                let hidden = hidden.saturating_sub(visible.len());
-                (visible, hidden, None)
+                (collect_visible(&source.files, true), 0, None)
             }
             FileSearch::Ready {
                 query,
@@ -1913,14 +1927,7 @@ fn files_section_parts<'a>(
                 (Vec::new(), 0, Some(Cow::Borrowed(message.as_str())))
             }
             _ => {
-                let (visible, hidden) = file_row_page(
-                    &source.files,
-                    &state.worktree_view.expanded_directories,
-                    &folded,
-                    flat,
-                    false,
-                    state.worktree_view.files_page,
-                );
+                let visible = collect_visible(&source.files, flat);
                 let notice = if source.folder && source.reloading && flat {
                     // These rows belong to the previous read. The header already
                     // says the folder search is still running.
@@ -1937,24 +1944,52 @@ fn files_section_parts<'a>(
                     None
                 }
                 .map(Cow::Borrowed);
-                let hidden = if flat {
-                    hidden.saturating_sub(visible.len())
-                } else {
-                    hidden
-                };
-                (visible, hidden, notice)
+                (visible, 0, notice)
             }
         };
-    let page = if flat {
-        0
+    let mut ignored_errors: Vec<Element<'a, SidebarAction>> = Vec::new();
+    if !flat && !source.ignored_directory_errors.is_empty() {
+        for row in &visible {
+            if !row.directory || !state.worktree_view.expanded_directories.contains(&row.path) {
+                continue;
+            }
+            if let Some(error) = source.ignored_directory_errors.get(&row.path) {
+                ignored_errors.push(
+                    widget::container(
+                        design::caption(format!(
+                            "Could not list {}: {error} Collapse and expand the folder to retry.",
+                            row.path.display()
+                        ))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::Word),
+                    )
+                    .padding([0.0, space::S])
+                    .width(Length::Fill)
+                    .into(),
+                );
+            }
+        }
+    }
+    let index = if flat {
+        crate::sticky_tree::TreeIndex::flat(
+            visible
+                .iter()
+                .map(|row| source_control_model::change_tree_row_key(false, &row.path))
+                .collect(),
+        )
     } else {
-        state
-            .worktree_view
-            .files_page
-            .min(hidden.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS)
+        crate::sticky_tree::TreeIndex::from_entries(visible.iter().map(|row| {
+            crate::sticky_tree::TreeEntry {
+                key: source_control_model::change_tree_row_key(row.directory, &row.path),
+                depth: row.depth,
+                directory: row.directory,
+            }
+        }))
     };
-    let mut rows = widget::column::with_capacity(visible.len());
-    for row in visible {
+    let visible = std::rc::Rc::new(visible);
+    let build_visible = std::rc::Rc::clone(&visible);
+    let disabled_context = modal_open || source.reloading || source.busy();
+    let build_row = move |at: usize| -> Element<'a, SidebarAction> {
+        let row = build_visible[at];
         let chrome = &row.chrome;
         let action = if row.directory {
             SidebarAction::ToggleDirectory {
@@ -1980,12 +2015,12 @@ fn files_section_parts<'a>(
         );
         let row_button = panel_row(
             &*chrome.accessible_name,
-            if flat || page > 0 { 0 } else { row.depth },
+            if flat { 0 } else { row.depth },
             widget::row::with_children(vec![
                 widget::container(file_icon)
                     .center_x(Length::Fixed(ROW_ICON_WIDTH))
                     .into(),
-                if flat || page > 0 {
+                if flat {
                     flat_file_label(&row.path, row.ignored)
                 } else {
                     crate::ui_controls::file_label(&*chrome.label)
@@ -2019,39 +2054,60 @@ fn files_section_parts<'a>(
         } else {
             row_button
         };
-        rows = rows.push(file_context_controls(
-            identity,
-            key,
-            row,
-            menus,
-            modal_open || source.reloading || source.busy(),
-        ));
-        if expanded && let Some(error) = source.ignored_directory_errors.get(&row.path) {
-            rows = rows.push(
-                widget::container(
-                    design::caption(format!(
-                        "Could not list {}: {error} Collapse and expand the folder to retry.",
-                        row.path.display()
-                    ))
-                    .wrapping(cosmic::iced::widget::text::Wrapping::Word),
-                )
-                .padding([0.0, space::S])
-                .width(Length::Fill),
-            );
-        }
-    }
-    let list = widget::column::with_children(vec![
-        rows.into(),
-        slot((flat && hidden > 0).then(|| {
-            design::caption(format!(
-                "{} more {} not shown — narrow the filter.",
-                grouped_count(hidden as u64),
-                if hidden == 1 { "file" } else { "files" }
-            ))
-            .wrapping(cosmic::iced::widget::text::Wrapping::Word)
-            .into()
-        })),
-    ]);
+        file_context_controls(identity, key, row, menus, disabled_context)
+    };
+    let rows: Element<'a, SidebarAction> = if menus.file_management {
+        let find_visible = std::rc::Rc::clone(&visible);
+        let emit_visible = std::rc::Rc::clone(&visible);
+        let worktree_id = key.worktree_id;
+        crate::sticky_tree::culled_rows_with_custom_target(
+            Cow::Owned(index),
+            PANEL_ROW_HEIGHT,
+            crate::sticky_tree::CustomTarget {
+                find: Box::new(move |operation| {
+                    let mut lookup = FileRowLookup {
+                        worktree_id,
+                        target: None,
+                    };
+                    operation.custom(None, cosmic::iced::Rectangle::default(), &mut lookup);
+                    let target = lookup.target?;
+                    find_visible.iter().position(|row| row.path == target)
+                }),
+                enter: Box::new(move |at, bounds, operation| {
+                    let mut enter = FileRowMarker::Enter {
+                        worktree_id,
+                        path: emit_visible[at].path.clone(),
+                    };
+                    operation.custom(None, bounds, &mut enter);
+                }),
+                exit: Box::new(|_, bounds, operation| {
+                    let mut exit = FileRowMarker::Exit;
+                    operation.custom(None, bounds, &mut exit);
+                }),
+            },
+            build_row,
+        )
+    } else {
+        crate::sticky_tree::culled_rows(
+            Cow::Owned(index),
+            PANEL_ROW_HEIGHT,
+            None::<fn(usize) -> crate::interaction::RowMark>,
+            build_row,
+        )
+    };
+    let mut list_children = Vec::with_capacity(ignored_errors.len() + 2);
+    list_children.extend(ignored_errors);
+    list_children.push(rows);
+    list_children.push(slot((flat && hidden > 0).then(|| {
+        design::caption(format!(
+            "{} more {} not shown — narrow the filter.",
+            grouped_count(hidden as u64),
+            if hidden == 1 { "file" } else { "files" }
+        ))
+        .wrapping(cosmic::iced::widget::text::Wrapping::Word)
+        .into()
+    })));
+    let list = widget::column::with_children(list_children);
     FilesParts {
         filter: state.worktree_view.files_filter_open.then_some(filter),
         notice: notice.map(|notice| {
@@ -2060,11 +2116,6 @@ fn files_section_parts<'a>(
                 .into()
         }),
         list: list.into(),
-        pager: if flat {
-            None
-        } else {
-            file_pager(state, key, hidden, modal_open)
-        },
     }
 }
 
@@ -2175,17 +2226,15 @@ fn searched_extent(stop: crate::repository_widget::SearchStop) -> String {
 }
 
 /// The tracked-file tree in pieces, laid out either filling a pane with the
-/// rows scrolling between the options and the pager, or at natural height
-/// for a region that scrolls as a whole.
+/// rows scrolling beneath the filter and notice, or at natural height for a
+/// region that scrolls as a whole.
 struct FilesParts<'a> {
     /// The filter, while it is open.
     filter: Option<Element<'a, SidebarAction>>,
     /// Why results are empty, incomplete, or still loading.
     notice: Option<Element<'a, SidebarAction>>,
-    /// The rows, then what a flat filter left out.
+    /// The virtualized rows, then what a capped folder search left out.
     list: Element<'a, SidebarAction>,
-    /// Previous and Next, while the rows run to more than one page.
-    pager: Option<Element<'a, SidebarAction>>,
 }
 
 impl<'a> FilesParts<'a> {
@@ -2215,20 +2264,14 @@ impl<'a> FilesParts<'a> {
                 .height(Length::Fill),
                 design::base,
             ),
-            slot(self.pager.map(|pager| {
-                widget::container(pager)
-                    .padding(space::XS)
-                    .width(Length::Fill)
-                    .into()
-            })),
         ])
         .height(Length::Fill)
         .into()
     }
 
-    /// At its natural height, with no scrollable of its own, the pager
-    /// after the rows it turns. What is absent leaves no gap; each part keeps
-    /// its slot, so the rows' state survives the filter opening.
+    /// At its natural height, with no scrollable of its own. What is absent
+    /// leaves no gap; each part keeps its slot, so the rows' state survives
+    /// the filter opening.
     fn natural(self) -> Element<'a, SidebarAction> {
         let spaced = |part: Element<'a, SidebarAction>| -> Element<'a, SidebarAction> {
             widget::container(part)
@@ -2240,12 +2283,6 @@ impl<'a> FilesParts<'a> {
             slot(self.filter.map(spaced)),
             slot(self.notice.map(spaced)),
             self.list,
-            slot(self.pager.map(|pager| {
-                widget::container(pager)
-                    .padding([space::XS, 0.0, 0.0, 0.0])
-                    .width(Length::Fill)
-                    .into()
-            })),
         ])
         .width(Length::Fill)
         .into()
@@ -2280,77 +2317,7 @@ fn flat_file_label<'a>(path: &'a RepoPath, faint: bool) -> Element<'a, SidebarAc
     }
 }
 
-/// Previous and Next through `total` file rows, if they run to more than
-/// one page.
-fn file_pager<'a>(
-    state: &SidebarState,
-    key: &ActiveWorktreeKey,
-    total: usize,
-    disabled: bool,
-) -> Option<Element<'a, SidebarAction>> {
-    if total <= MAX_VISIBLE_FILE_ROWS {
-        return None;
-    }
-    let last = total.saturating_sub(1) / MAX_VISIBLE_FILE_ROWS;
-    let page = state.worktree_view.files_page.min(last);
-    let action = |page| {
-        gated(
-            SidebarAction::FilesPage {
-                key: key.clone(),
-                page,
-            },
-            disabled,
-        )
-    };
-    Some(pager(
-        format!(
-            "{}–{} of {total}",
-            page * MAX_VISIBLE_FILE_ROWS + 1,
-            ((page + 1) * MAX_VISIBLE_FILE_ROWS).min(total)
-        ),
-        (page > 0).then(|| action(page - 1)).flatten(),
-        (page < last).then(|| action(page + 1)).flatten(),
-    ))
-}
-
-/// Turns the pages of a long list: the range shown, between the controls
-/// for the pages before and after it, as the editor's and PDF viewer's
-/// pagers do.
-pub(super) fn pager<'a>(
-    range: String,
-    previous: Option<SidebarAction>,
-    next: Option<SidebarAction>,
-) -> Element<'a, SidebarAction> {
-    widget::row::with_children(vec![
-        crate::ui_controls::icon_button(Icon::ChevronLeft, "Previous page")
-            .on_press_maybe(previous)
-            .into(),
-        design::caption(range)
-            .width(Length::Fill)
-            .align_x(Alignment::Center)
-            .into(),
-        crate::ui_controls::icon_button(Icon::ChevronRight, "Next page")
-            .on_press_maybe(next)
-            .into(),
-    ])
-    .spacing(space::XS)
-    .align_y(Alignment::Center)
-    .into()
-}
-
 /// One bounded page of browsable file rows and the total visible row count.
-///
-/// Flat mode and queries show file paths without directory rows. Tree mode
-/// shows only the children of expanded directories: everything starts
-/// collapsed, so a whole project tree renders as its top level until the user
-/// opens folders. Change review uses its own collapsed state below.
-///
-/// At most [`MAX_VISIBLE_FILE_ROWS`] references are ever collected. This runs
-/// on every view rebuild, including rebuilds caused by terminal output the
-/// panel has nothing to do with, so a worktree of a hundred thousand tracked
-/// paths must not make a frame fill - and drop - a hundred-thousand-entry
-/// vector to render four hundred rows. Counting the remainder allocates
-/// nothing.
 #[cfg(test)]
 pub(super) fn visible_file_rows<'a>(
     rows: &'a [FileRow],
@@ -2362,6 +2329,7 @@ pub(super) fn visible_file_rows<'a>(
     file_row_page(rows, expanded, folded_query, flat, expand_all, 0)
 }
 
+#[cfg(test)]
 pub(super) fn file_row_page<'a>(
     rows: &'a [FileRow],
     expanded: &BTreeSet<RepoPath>,
@@ -2439,25 +2407,13 @@ fn in_run(folder: &RepoPath, outermost: &RepoPath, innermost: &RepoPath) -> bool
 }
 
 /// Change trees start expanded. A folded directory hides its descendants
-/// without walking a second copy of the tree or allocating hidden rows.
-#[cfg(test)]
+/// without allocating a second copy of the tree.
 pub(super) fn visible_change_rows<'a>(
     rows: &'a [FileRow],
     collapsed: Option<&BTreeSet<RepoPath>>,
     flat: bool,
 ) -> (Vec<&'a FileRow>, usize) {
-    change_row_page(rows, collapsed, flat, 0)
-}
-
-/// Mount one bounded page, while retaining the complete change model.
-pub(super) fn change_row_page<'a>(
-    rows: &'a [FileRow],
-    collapsed: Option<&BTreeSet<RepoPath>>,
-    flat: bool,
-    page: usize,
-) -> (Vec<&'a FileRow>, usize) {
-    let mut visible = Vec::with_capacity(rows.len().min(MAX_VISIBLE_CHANGE_ROWS));
-    let mut count = 0;
+    let mut visible = Vec::new();
     let mut skip_below = None;
     for row in rows {
         if flat && row.directory {
@@ -2469,12 +2425,7 @@ pub(super) fn change_row_page<'a>(
             }
             skip_below = None;
         }
-        if count >= page.saturating_mul(MAX_VISIBLE_CHANGE_ROWS)
-            && visible.len() < MAX_VISIBLE_CHANGE_ROWS
-        {
-            visible.push(row);
-        }
-        count += 1;
+        visible.push(row);
         if !flat
             && row.directory
             && collapsed.is_some_and(|paths| is_folded(paths, &row.path, &row.innermost))
@@ -2482,49 +2433,78 @@ pub(super) fn change_row_page<'a>(
             skip_below = Some(row.depth);
         }
     }
-    if visible.is_empty() && count > 0 && page > 0 {
-        return change_row_page(rows, collapsed, flat, (count - 1) / MAX_VISIBLE_CHANGE_ROWS);
-    }
-    (visible, count)
+    let total = visible.len();
+    (visible, total)
 }
 
-fn change_pager<'a>(
-    state: &SidebarState,
-    key: &ActiveWorktreeKey,
-    scope: ChangeTreeScope,
-    total: usize,
-    modal_open: bool,
-) -> Element<'a, SidebarAction> {
-    if total <= MAX_VISIBLE_CHANGE_ROWS {
-        return cosmic::iced::widget::Space::new().height(0).into();
+/// View over a change or branch tree's visible rows. Borrows precomputed
+/// indices when nothing is folded or in flat mode so `view()` allocates
+/// nothing on steady frames.
+enum VisibleChangeTree<'a> {
+    All(&'a [FileRow]),
+    Flat {
+        tree: &'a [FileRow],
+        indices: &'a [usize],
+    },
+    Filtered {
+        tree: &'a [FileRow],
+        indices: Vec<usize>,
+    },
+}
+
+impl<'a> VisibleChangeTree<'a> {
+    fn select(
+        tree: &'a [FileRow],
+        tree_index: &'a crate::sticky_tree::TreeIndex,
+        flat_indices: &'a [usize],
+        flat_index: &'a crate::sticky_tree::TreeIndex,
+        collapsed: Option<&BTreeSet<RepoPath>>,
+        flat: bool,
+    ) -> (Self, Cow<'a, crate::sticky_tree::TreeIndex>) {
+        if flat {
+            return (
+                Self::Flat {
+                    tree,
+                    indices: flat_indices,
+                },
+                Cow::Borrowed(flat_index),
+            );
+        }
+        let Some(collapsed) = collapsed.filter(|paths| !paths.is_empty()) else {
+            return (Self::All(tree), Cow::Borrowed(tree_index));
+        };
+        let mut indices = Vec::with_capacity(tree.len());
+        let mut skip_below = None;
+        for (idx, row) in tree.iter().enumerate() {
+            if let Some(depth) = skip_below {
+                if row.depth > depth {
+                    continue;
+                }
+                skip_below = None;
+            }
+            indices.push(idx);
+            if row.directory && is_folded(collapsed, &row.path, &row.innermost) {
+                skip_below = Some(row.depth);
+            }
+        }
+        let index = crate::sticky_tree::TreeIndex::from_entries(indices.iter().map(|&idx| {
+            let row = &tree[idx];
+            crate::sticky_tree::TreeEntry {
+                key: source_control_model::change_tree_row_key(row.directory, &row.path),
+                depth: row.depth,
+                directory: row.directory,
+            }
+        }));
+        (Self::Filtered { tree, indices }, Cow::Owned(index))
     }
-    let last = total.saturating_sub(1) / MAX_VISIBLE_CHANGE_ROWS;
-    let page = state
-        .worktree_view
-        .change_pages
-        .get(&scope)
-        .copied()
-        .unwrap_or(0)
-        .min(last);
-    let action = |target| {
-        gated(
-            SidebarAction::ChangePage {
-                key: key.clone(),
-                scope,
-                page: target,
-            },
-            modal_open,
-        )
-    };
-    pager(
-        format!(
-            "{}–{} of {total}",
-            page * MAX_VISIBLE_CHANGE_ROWS + 1,
-            ((page + 1) * MAX_VISIBLE_CHANGE_ROWS).min(total)
-        ),
-        (page > 0).then(|| action(page - 1)).flatten(),
-        (page < last).then(|| action(page + 1)).flatten(),
-    )
+
+    fn get(&self, position: usize) -> &'a FileRow {
+        match self {
+            Self::All(tree) => &tree[position],
+            Self::Flat { tree, indices } => &tree[indices[position]],
+            Self::Filtered { tree, indices } => &tree[indices[position]],
+        }
+    }
 }
 
 /// The tree/flat switch for a list of changed files, as one action that
@@ -2764,6 +2744,19 @@ fn changes_section<'a>(
             .align_y(Alignment::Center)
             .into()
         });
+        let section_count = if overflow && expanded && !group.is_empty() {
+            let shown = group.rows().len();
+            let omitted = usize::try_from(source.untracked_overflow_count).unwrap_or(usize::MAX);
+            let total = shown.saturating_add(omitted);
+            Some(if source.untracked_overflow_at_least {
+                RowCount::at_least(total)
+            } else {
+                RowCount::exact(total)
+            })
+        } else {
+            (group.area != ChangeArea::Untracked || expanded && !overflow)
+                .then(|| RowCount::exact(group.rows().len()))
+        };
         column = column.push(panel_section(
             &source.key,
             section,
@@ -2775,16 +2768,33 @@ fn changes_section<'a>(
             // A count matters most while the rows are not drawn: a bare
             // "Unstaged" does not say it is folding forty files away. A
             // folded Untracked group was not walked, so it has no count.
-            (group.area != ChangeArea::Untracked || expanded && !overflow)
-                .then(|| RowCount::exact(group.rows().len())),
+            section_count,
             expanded,
             modal_open,
             actions,
             || {
-                if overflow {
+                if overflow && group.is_empty() {
                     design::caption(
                         "Too many files to list. If they don't belong in the repository, add their folder to .gitignore.",
                     )
+                    .into()
+                } else if overflow {
+                    let plus = if source.untracked_overflow_at_least {
+                        "+"
+                    } else {
+                        ""
+                    };
+                    let notice = format!(
+                        "Showing first {} untracked files ({}{} more). If they don't belong in the repository, add their folder to .gitignore.",
+                        group.rows().len(),
+                        source.untracked_overflow_count,
+                        plus,
+                    );
+                    widget::column::with_children(vec![
+                        change_group_view(state, source, group, picked, menus, modal_open, scope),
+                        design::caption(notice).into(),
+                    ])
+                    .spacing(4)
                     .into()
                 } else if group.is_empty() {
                     let noun = match group.area {
@@ -2968,26 +2978,35 @@ fn branch_changes_section<'a>(
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Branch;
     let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
-    let (tree, total) = change_row_page(
+    let (visible, index) = VisibleChangeTree::select(
         &branch.tree,
+        &branch.tree_index,
+        &branch.flat_indices,
+        &branch.flat_index,
         collapsed,
         flat,
-        state
-            .worktree_view
-            .change_pages
-            .get(&scope)
-            .copied()
-            .unwrap_or(0),
     );
-    let mut rows = Vec::with_capacity(tree.len());
-    for file in tree {
-        if file.directory {
-            let folded =
-                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
-            rows.push(crate::sticky_tree::Row {
-                depth: file.depth,
-                directory: true,
-                element: RowInteraction::listed(
+    let visible = std::rc::Rc::new(visible);
+    let mark_visible = std::rc::Rc::clone(&visible);
+    let key = &source.key;
+    let rows = crate::sticky_tree::culled_rows(
+        index,
+        PANEL_ROW_HEIGHT,
+        Some(move |at| {
+            let file = mark_visible.get(at);
+            let kind = if file.directory {
+                RowKind::Folder
+            } else {
+                RowKind::Item
+            };
+            review_row_mark(key, &ReviewScope::Branch, kind, &file.path)
+        }),
+        move |at| {
+            let file = visible.get(at);
+            if file.directory {
+                let folded =
+                    collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
+                return RowInteraction::listed(
                     panel_folder_row(
                         format!("Folder {}", file.innermost.display()),
                         file.depth,
@@ -3016,63 +3035,60 @@ fn branch_changes_section<'a>(
                         &file.path,
                     ),
                     None,
+                );
+            }
+            let Ok(index) = branch
+                .rows
+                .binary_search_by(|row| row.entry.path.cmp(&file.path))
+            else {
+                return widget::Space::new()
+                    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+                    .into();
+            };
+            let row = &branch.rows[index];
+            let tone = match row.entry.kind {
+                ChangeKind::Added => BadgeTone::Success,
+                _ => BadgeTone::Neutral,
+            };
+            let button = panel_row(
+                &*row.label,
+                if flat { 0 } else { file.depth },
+                widget::row::with_children(vec![
+                    crate::file_icon::icon(row.entry.path.as_path()).into(),
+                    if row.entry.old_path.is_some() {
+                        crate::ui_controls::file_label(&*row.label)
+                            .width(Length::Fill)
+                            .into()
+                    } else if flat {
+                        flat_file_label(&row.entry.path, false)
+                    } else {
+                        crate::ui_controls::file_label(row.entry.path.file_name())
+                            .width(Length::Fill)
+                            .into()
+                    },
+                    semantic_caption(&*row.status, tone),
+                    design::caption(&*row.counts).into(),
+                ])
+                .spacing(space::XS)
+                .align_y(Alignment::Center),
+                Some(SidebarAction::OpenBranchFile {
+                    key: source.key.clone(),
+                    path: row.entry.path.clone(),
+                    old_path: row.entry.old_path.clone(),
+                    base_ref: branch.base_ref.clone(),
+                    head: branch.head.clone(),
+                    merge_base: branch.merge_base.clone(),
+                }),
+                matches!(&state.worktree_view.panel_selection,
+                    Some(PanelSelection {
+                        path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
+                    }) if path == &row.entry.path && base_ref == &branch.base_ref
+                        && head == &branch.head && merge_base == &branch.merge_base
                 ),
-            });
-            continue;
-        }
-        let Ok(index) = branch
-            .rows
-            .binary_search_by(|row| row.entry.path.cmp(&file.path))
-        else {
-            continue;
-        };
-        let row = &branch.rows[index];
-        let tone = match row.entry.kind {
-            ChangeKind::Added => BadgeTone::Success,
-            _ => BadgeTone::Neutral,
-        };
-        let button = panel_row(
-            &*row.label,
-            if flat { 0 } else { file.depth },
-            widget::row::with_children(vec![
-                crate::file_icon::icon(row.entry.path.as_path()).into(),
-                if row.entry.old_path.is_some() {
-                    crate::ui_controls::file_label(&*row.label)
-                        .width(Length::Fill)
-                        .into()
-                } else if flat {
-                    flat_file_label(&row.entry.path, false)
-                } else {
-                    crate::ui_controls::file_label(row.entry.path.file_name())
-                        .width(Length::Fill)
-                        .into()
-                },
-                semantic_caption(&*row.status, tone),
-                design::caption(&*row.counts).into(),
-            ])
-            .spacing(space::XS)
-            .align_y(Alignment::Center),
-            Some(SidebarAction::OpenBranchFile {
-                key: source.key.clone(),
-                path: row.entry.path.clone(),
-                old_path: row.entry.old_path.clone(),
-                base_ref: branch.base_ref.clone(),
-                head: branch.head.clone(),
-                merge_base: branch.merge_base.clone(),
-            }),
-            matches!(&state.worktree_view.panel_selection,
-                Some(PanelSelection {
-                    path, basis: Some(DiffBasis::MergeBaseToHead { base_ref, head, merge_base })
-                }) if path == &row.entry.path && base_ref == &branch.base_ref
-                    && head == &branch.head && merge_base == &branch.merge_base
-            ),
-            modal_open,
-            Some(Cow::Borrowed(&*row.label)),
-        );
-        rows.push(crate::sticky_tree::Row {
-            depth: file.depth,
-            directory: false,
-            element: RowInteraction::listed(
+                modal_open,
+                Some(Cow::Borrowed(&*row.label)),
+            );
+            RowInteraction::listed(
                 button,
                 review_row_mark(
                     &source.key,
@@ -3081,13 +3097,10 @@ fn branch_changes_section<'a>(
                     &row.entry.path,
                 ),
                 None,
-            ),
-        });
-    }
-    column = column.push(crate::sticky_tree::rows(rows, PANEL_ROW_HEIGHT));
-    column
-        .push(change_pager(state, &source.key, scope, total, modal_open))
-        .into()
+            )
+        },
+    );
+    column.push(rows).into()
 }
 
 fn change_group_view<'a>(
@@ -3102,28 +3115,39 @@ fn change_group_view<'a>(
     let flat = state.change_list_mode() == FileListMode::Flat;
     let scope = ChangeTreeScope::Area(group.area);
     let collapsed = state.worktree_view.collapsed_change_directories.get(&scope);
-    let (tree, total) = change_row_page(
+    let (visible, index) = VisibleChangeTree::select(
         &group.tree,
+        &group.tree_index,
+        &group.flat_indices,
+        &group.flat_index,
         collapsed,
         flat,
-        state
-            .worktree_view
-            .change_pages
-            .get(&scope)
-            .copied()
-            .unwrap_or(0),
     );
+    let visible = std::rc::Rc::new(visible);
+    let mark_visible = std::rc::Rc::clone(&visible);
+    let key = &source.key;
+    let area = group.area;
+    let section = PanelSection::for_area(area);
     // The disclosure header above this view already carries the group's name,
-    // its count, and its commands; the body is only the rows.
-    let mut rows = Vec::with_capacity(tree.len());
-    for file in tree {
-        if file.directory {
-            let folded =
-                collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
-            rows.push(crate::sticky_tree::Row {
-                depth: file.depth,
-                directory: true,
-                element: RowInteraction::listed(
+    // its count, and its commands; the body is only the virtualized rows.
+    crate::sticky_tree::culled_rows(
+        index,
+        PANEL_ROW_HEIGHT,
+        Some(move |at| {
+            let file = mark_visible.get(at);
+            let kind = if file.directory {
+                RowKind::Folder
+            } else {
+                RowKind::Item
+            };
+            change_row_mark(key, section, kind, &file.path)
+        }),
+        move |at| {
+            let file = visible.get(at);
+            if file.directory {
+                let folded =
+                    collapsed.is_some_and(|paths| is_folded(paths, &file.path, &file.innermost));
+                RowInteraction::listed(
                     panel_folder_row(
                         format!("Folder {}", file.innermost.display()),
                         file.depth,
@@ -3152,13 +3176,9 @@ fn change_group_view<'a>(
                         &file.path,
                     ),
                     None,
-                ),
-            });
-        } else if let Some(row) = group.visible_path(&file.path) {
-            rows.push(crate::sticky_tree::Row {
-                depth: file.depth,
-                directory: false,
-                element: change_row_view(
+                )
+            } else if let Some(row) = group.visible_path(&file.path) {
+                change_row_view(
                     state,
                     source,
                     group.area,
@@ -3169,14 +3189,14 @@ fn change_group_view<'a>(
                     if flat { 0 } else { file.depth },
                     !flat,
                     panel_scope,
-                ),
-            });
-        }
-    }
-    let mut column =
-        widget::column::with_children(vec![crate::sticky_tree::rows(rows, PANEL_ROW_HEIGHT)]);
-    column = column.push(change_pager(state, &source.key, scope, total, modal_open));
-    column.into()
+                )
+            } else {
+                widget::Space::new()
+                    .height(Length::Fixed(PANEL_ROW_HEIGHT))
+                    .into()
+            }
+        },
+    )
 }
 
 fn change_row_view<'a>(
@@ -5662,6 +5682,13 @@ pub fn discard_confirm_id() -> Id {
     stable_id("discard.confirm")
 }
 
+/// Probe handed to widget operations by a virtualized Files tree so
+/// [`focus_and_reveal_file_row`] can locate and focus an unmounted file row.
+struct FileRowLookup {
+    worktree_id: WorktreeId,
+    target: Option<RepoPath>,
+}
+
 /// Marker emitted around each rendered file-tree row during widget operations
 /// so focus can return to a specific path without assigning every row a named
 /// [`Id`] (which would make `Tree::take_all_named` sweep hundreds of rows).
@@ -5857,7 +5884,6 @@ fn all_visible_file_rows<'a>(
             .files
             .iter()
             .filter(|row| !row.directory && row.chrome.folded.contains(folded.as_ref()))
-            .take(MAX_VISIBLE_FILE_ROWS)
             .collect();
         return (rows, true);
     }
@@ -5878,21 +5904,16 @@ fn all_visible_file_rows<'a>(
     (visible, false)
 }
 
-/// The 0-based page that shows `target` in the Files panel under `state`'s
-/// current filter and expanded directories, or `None` when `target` is absent,
-/// collapsed beneath a closed folder, or filtered out.
+/// Returns `Some(0)` when `target` is visible in the virtualized Files tree
+/// under `state`'s current filter and expanded directories, or `None` when
+/// `target` is absent, collapsed beneath a closed folder, or filtered out.
 pub fn file_row_page_for(
     state: &SidebarState,
     source: &SourceControlModel,
     target: &RepoPath,
 ) -> Option<usize> {
-    let (visible, flat) = all_visible_file_rows(state, source);
-    let index = visible.iter().position(|row| &row.path == target)?;
-    Some(if flat {
-        0
-    } else {
-        index / MAX_VISIBLE_FILE_ROWS
-    })
+    let (visible, _) = all_visible_file_rows(state, source);
+    visible.iter().any(|row| &row.path == target).then_some(0)
 }
 
 /// Surviving neighbor rows to focus after `deleted` (and any descendants of it)
@@ -5974,6 +5995,8 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
         fallback: Option<Id>,
         in_target: bool,
         bounds: Option<cosmic::iced::Rectangle>,
+        inset_stack: Vec<f32>,
+        top_inset: f32,
     }
     impl<T: 'static> Operation<T> for FocusFileRow {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -5985,6 +6008,26 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
             _: cosmic::iced::Rectangle,
             state: &mut dyn std::any::Any,
         ) {
+            if let Some(lookup) = state.downcast_mut::<FileRowLookup>() {
+                if lookup.worktree_id == self.worktree_id {
+                    lookup.target = Some(self.path.clone());
+                }
+                return;
+            }
+            if let Some(inset) = state.downcast_ref::<crate::sticky_tree::RevealInset>() {
+                match *inset {
+                    crate::sticky_tree::RevealInset::Enter(height) => {
+                        self.inset_stack.push(height);
+                    }
+                    crate::sticky_tree::RevealInset::Pinned => {
+                        self.inset_stack.push(0.0);
+                    }
+                    crate::sticky_tree::RevealInset::Exit => {
+                        self.inset_stack.pop();
+                    }
+                }
+                return;
+            }
             match state.downcast_ref::<FileRowMarker>() {
                 Some(FileRowMarker::Enter { worktree_id, path }) => {
                     self.in_target = *worktree_id == self.worktree_id && *path == self.path;
@@ -6004,6 +6047,7 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
             if self.in_target && self.bounds.is_none() {
                 state.focus();
                 self.bounds = Some(bounds);
+                self.top_inset = self.inset_stack.iter().copied().sum();
             } else {
                 state.unfocus();
             }
@@ -6013,6 +6057,7 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
                 operation::Outcome::Chain(Box::new(RevealFileRow {
                     scroll_id: self.scroll_id.clone(),
                     bounds,
+                    top_inset: self.top_inset,
                 }))
             } else if let Some(fallback) = &self.fallback {
                 operation::Outcome::Chain(Box::new(FocusFallback {
@@ -6026,6 +6071,7 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
     struct RevealFileRow {
         scroll_id: Id,
         bounds: cosmic::iced::Rectangle,
+        top_inset: f32,
     }
     impl<T> Operation<T> for RevealFileRow {
         fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<T>)) {
@@ -6045,7 +6091,7 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
             let row = self.bounds - translation;
             let delta = reveal_scroll(
                 row.y - bounds.y..row.y - bounds.y + row.height,
-                0.0,
+                self.top_inset,
                 bounds.height,
                 content.height,
                 translation.y,
@@ -6086,6 +6132,8 @@ pub fn focus_and_reveal_file_row<T: Send + 'static>(
         fallback,
         in_target: false,
         bounds: None,
+        inset_stack: Vec::new(),
+        top_inset: 0.0,
     })
 }
 

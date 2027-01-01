@@ -289,6 +289,9 @@ pub(super) enum NoticeKey {
     /// Closing this chat with something unsent, which was kept. The chat
     /// taking that back withdraws it.
     KeptDraft(CardId),
+    /// A helper (such as dictation or the browser) is from a different version
+    /// of cagents than this window. Reopening the window resolves it.
+    WindowVersionMismatch,
     /// Something asked for that has to wait. The end of the wait withdraws it.
     Wait(Wait),
 }
@@ -1399,13 +1402,14 @@ pub(super) fn save_health_views<'a>(
     health: &'a SaveHealthState,
     card_title: impl Fn(CardId) -> Option<&'a str>,
     recovery: Option<Element<'a, Message>>,
+    reopening: bool,
 ) -> Vec<Element<'a, Message>> {
     let path = health.database_path.as_deref().map_or_else(
         || "unavailable (the data directory could not be resolved)".to_owned(),
         |path| path.display().to_string(),
     );
     let refused = save_quarantine_view(health, &path, card_title, recovery);
-    save_lane_view(health, path)
+    save_lane_view(health, path, reopening)
         .into_iter()
         .chain(refused)
         .collect()
@@ -1552,6 +1556,7 @@ pub(super) fn save_quarantine_view<'a>(
 pub(super) fn save_lane_view(
     health: &SaveHealthState,
     path: String,
+    reopening: bool,
 ) -> Option<Element<'_, Message>> {
     let last_success = last_success_label(health.last_successful_flush_at_unix_ms);
     let (severity, title, detail, guidance, action): (
@@ -1646,9 +1651,16 @@ pub(super) fn save_lane_view(
             NoticeSeverity::Error,
             "Changes in this window can't be saved".to_owned(),
             format!("Database: {path}\nLast saved: {last_success}"),
-            "Copy anything you haven't sent or saved, then restart cagents. Your chats and terminals keep running."
+            "Copy anything you haven't sent or saved before reopening. Your chats and terminals keep running."
                 .into(),
-            None,
+            Some(notice_surface_busy_action(
+                "Reopen window",
+                "Reopening…",
+                reopening,
+                "Reopen this window",
+                widget::Id::new("session-save.reopen"),
+                Message::ReopenWindow,
+            )),
         ),
     };
     Some(notice_surface(
@@ -1806,6 +1818,27 @@ mod tests {
         assert!(
             popover_dismiss.x >= popover_body.x + popover_body.width,
             "Dismiss stays inline beside multi-line notice in popover: body={popover_body:?}, dismiss={popover_dismiss:?}"
+        );
+    }
+
+    #[test]
+    fn writer_unavailable_notice_offers_reopen_window_action() {
+        let state = SaveHealthState::writer_unavailable(Some(PathBuf::from("/tmp/session.db")));
+        let view = save_lane_view(&state, "/tmp/session.db".to_owned(), false)
+            .expect("writer unavailable notice");
+        let message = dialog_ui::tests::enter_control(view, widget::Id::new("session-save.reopen"));
+        assert!(matches!(message, Message::ReopenWindow), "{message:?}");
+
+        let mut view = save_lane_view(&state, "/tmp/session.db".to_owned(), false)
+            .expect("writer unavailable notice");
+        let texts = chat_ui::test_support::texts(&mut view, Size::new(500.0, 400.0));
+        assert!(
+            texts.iter().any(|text| text == "Reopen window"),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|text| text.contains("restart cagents")),
+            "guidance must not tell the user to manually restart: {texts:?}"
         );
     }
 }

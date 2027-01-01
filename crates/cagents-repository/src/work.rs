@@ -451,6 +451,192 @@ impl<S: Clone> Board<S> {
     }
 }
 
+impl<S: PartialEq> Board<S> {
+    /// Whether `self` and `other` are equal apart from `generated_at_unix_ms`,
+    /// without cloning the board.
+    pub fn same_except_generated_at(&self, other: &Self) -> bool {
+        let Self {
+            generated_at_unix_ms: _,
+            stale_after_days,
+            projects,
+            items,
+            linear_unavailable,
+        } = self;
+        *stale_after_days == other.stale_after_days
+            && *projects == other.projects
+            && *items == other.items
+            && *linear_unavailable == other.linear_unavailable
+    }
+
+    /// Allocation-free equivalent of
+    /// `self.without_read_times() == other.without_read_times()`.
+    pub fn same_without_read_times(&self, other: &Self) -> bool {
+        let Self {
+            generated_at_unix_ms: _,
+            stale_after_days,
+            projects,
+            items,
+            linear_unavailable,
+        } = self;
+        *stale_after_days == other.stale_after_days
+            && *linear_unavailable == other.linear_unavailable
+            && projects.len() == other.projects.len()
+            && items.len() == other.items.len()
+            && projects
+                .iter()
+                .zip(&other.projects)
+                .all(|(left, right)| left.same_without_read_times(right))
+            && items
+                .iter()
+                .zip(&other.items)
+                .all(|(left, right)| left.same_without_read_times(right))
+    }
+}
+
+impl Project {
+    fn same_without_read_times(&self, other: &Self) -> bool {
+        let Self {
+            repository,
+            name,
+            root,
+            base,
+            scanned_at_unix_ms,
+            scan_error,
+            forge,
+        } = self;
+        *repository == other.repository
+            && *name == other.name
+            && *root == other.root
+            && *base == other.base
+            && scanned_at_unix_ms.is_some() == other.scanned_at_unix_ms.is_some()
+            && *scan_error == other.scan_error
+            && forge.same_without_read_times(&other.forge)
+    }
+}
+
+impl Forge {
+    fn same_without_read_times(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Pending, Self::Pending) | (Self::NotGitHub, Self::NotGitHub) => true,
+            (Self::Unavailable { reason: left }, Self::Unavailable { reason: right }) => {
+                left == right
+            }
+            (
+                Self::Synced {
+                    at_unix_ms: _,
+                    error: left,
+                },
+                Self::Synced {
+                    at_unix_ms: _,
+                    error: right,
+                },
+            ) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl<S: PartialEq> Item<S> {
+    fn same_without_read_times(&self, other: &Self) -> bool {
+        let Self {
+            project,
+            project_name,
+            key,
+            branch,
+            worktree,
+            head,
+            comparison,
+            dirty,
+            pull_request,
+            linear,
+            sessions,
+            last_activity,
+            error,
+            column,
+            derived,
+            pinned,
+            head_comparison,
+            subject,
+            summary,
+            size,
+        } = self;
+        *project == other.project
+            && *project_name == other.project_name
+            && *key == other.key
+            && *branch == other.branch
+            && *worktree == other.worktree
+            && *head == other.head
+            && *comparison == other.comparison
+            && *dirty == other.dirty
+            && match (pull_request, &other.pull_request) {
+                (Some(left), Some(right)) => left.same_without_read_times(right),
+                (None, None) => true,
+                _ => false,
+            }
+            && *linear == other.linear
+            && *sessions == other.sessions
+            && *last_activity == other.last_activity
+            && *error == other.error
+            && *column == other.column
+            && *derived == other.derived
+            && *pinned == other.pinned
+            && *head_comparison == other.head_comparison
+            && *subject == other.subject
+            && *summary == other.summary
+            && *size == other.size
+    }
+}
+
+impl PullRequest {
+    fn same_without_read_times(&self, other: &Self) -> bool {
+        let Self {
+            number,
+            title,
+            url,
+            state,
+            draft,
+            head_oid,
+            contains_local_head,
+            checks,
+            review,
+            updated_at,
+            read,
+            size,
+            created_at,
+            mergeable,
+        } = self;
+        *number == other.number
+            && *title == other.title
+            && *url == other.url
+            && *state == other.state
+            && *draft == other.draft
+            && *head_oid == other.head_oid
+            && *contains_local_head == other.contains_local_head
+            && *checks == other.checks
+            && *review == other.review
+            && *updated_at == other.updated_at
+            && match (read, other.read) {
+                (
+                    Some(Read {
+                        at_unix_ms: _,
+                        reader: left,
+                        checks_at_unix_ms: _,
+                    }),
+                    Some(Read {
+                        at_unix_ms: _,
+                        reader: right,
+                        checks_at_unix_ms: _,
+                    }),
+                ) => *left == right,
+                (None, None) => true,
+                _ => false,
+            }
+            && *size == other.size
+            && *created_at == other.created_at
+            && *mergeable == other.mergeable
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
     /// The project's key in the shared workspace model (its Git common dir).

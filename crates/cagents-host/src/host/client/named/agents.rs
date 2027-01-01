@@ -445,6 +445,41 @@ fn session_listing(
         .map_err(|error| super::super::agent_acceptance_refusal(error.into()))
 }
 
+pub(super) fn find_in_transcript(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::agent_execution::{Operation, transcript::Query};
+    let FindInTranscript { authority, wanted } = payload::<FindInTranscript>(frame)?;
+    let refused = |error: String| super::super::agent_acceptance_refusal(error.into());
+    let conversation = {
+        let gate = control_gate(host);
+        let _shared = gate.shared();
+        // Admitted as the baseline read of the same conversation is.
+        admit_shared_request(
+            host,
+            client_id,
+            &ClientRequest::Agent {
+                authority: authority.clone(),
+                operation: Operation::Transcript(Query {
+                    session: wanted.session.clone(),
+                    before: wanted.before.clone(),
+                    limit: wanted.limit,
+                    tools: wanted.tools,
+                    full: wanted.full,
+                }),
+            },
+        )?;
+        crate::host::agent_execution::locate_transcript(host, &authority, &wanted.session)
+            .map_err(refused)?
+    };
+    // The file is read without the gate, which can take seconds.
+    let found = conversation.find(host, &wanted).map_err(refused)?;
+    reply::<FindInTranscript>(frame, proof, Recorded(found), Vec::new())
+}
+
 pub(super) fn hook_activity(
     host: &SharedHost,
     client_id: ClientId,
