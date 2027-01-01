@@ -2108,7 +2108,8 @@ fn a_reported_plan_stays_in_the_subtitle_without_moving_usage_or_actions() {
     }
 }
 
-/// What the status bar's accounts list says new chats start on.
+/// What the status bar's accounts list says new chats start on, by its
+/// control, which is named for the agent after the label drawn beside it.
 fn new_chats_start_on(app: &Cagents) -> Option<String> {
     use iced::advanced::mouse;
     use iced::runtime::{UserInterface, user_interface::Cache};
@@ -2127,7 +2128,7 @@ fn new_chats_start_on(app: &Cagents) -> Option<String> {
         .map(|node| node.node())
         .find(|node| {
             node.label()
-                .is_some_and(|label| label.starts_with("New chats start on"))
+                .is_some_and(|label| label.starts_with("New chats start on, "))
         })
         .and_then(|node| node.value().map(str::to_owned))
 }
