@@ -472,10 +472,8 @@ impl Draft {
                 widget::column::with_capacity(2)
                     .spacing(space::S)
                     .push(
-                        widget::container(
-                            widget::scrollable(whole(revealed.unwrap_or(text))).width(Length::Fill),
-                        )
-                        .max_height(INSTRUCTIONS_MAX_HEIGHT),
+                        widget::container(crate::design::scrolled(whole(revealed.unwrap_or(text))))
+                            .max_height(INSTRUCTIONS_MAX_HEIGHT),
                     )
                     .push_maybe(hides.then(|| crate::design::description(crate::hidden_text::NOTE)))
                     .into()
