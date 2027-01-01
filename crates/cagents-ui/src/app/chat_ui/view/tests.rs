@@ -7929,9 +7929,10 @@ fn a_one_command_strip_stays_on_one_line_with_its_duration_in_view() {
     };
     let (runtime, _handle) = frame_cost::live_runtime(std::slice::from_ref(&item));
     let turn = &runtime.turns[0];
-    // The leading `cd` is taken off: the row names what ran there.
+    // The `cd` and the variable are taken off: the row names what ran there.
     assert!(
-        turn.summary.starts_with("Ran f=transcript.jsonl;"),
+        turn.summary
+            .starts_with("Ran echo \"### USER PROMPTS\"; jq "),
         "{}",
         turn.summary
     );
