@@ -133,7 +133,7 @@ pub(super) fn shorten(lines: &mut Vec<String>) {
 }
 
 /// `line` without terminal control sequences, its tabs as spaces.
-fn without_escapes(line: &str) -> String {
+pub fn without_escapes(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut characters = line.chars().peekable();
     while let Some(character) = characters.next() {

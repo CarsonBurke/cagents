@@ -93,7 +93,7 @@ impl Action {
             | Self::ComposerUndo(..)
             | Self::DiscardClosedDraft(..)
             | Self::AppendProviderDraft(_)
-            | Self::RetryEarlierHistory(_)
+            | Self::RetryHistory(_)
             | Self::ChangeLimitWait(..)
             | Self::PermissionRetry(..)
             | Self::PermissionDismiss(..)
@@ -426,6 +426,8 @@ impl Cagents {
         // or the window brings the chat back by itself.
         let connecting = self.chat_opens_to_page(attempted.card)
             || self.chat_reconnects_quietly(attempted.card)
+            || self.start_superseded(attempted)
+            || self.chat_came_back_otherwise(attempted)
             || (self.start_carries_message(attempted.card)
                 && self
                     .chat_ui
@@ -521,10 +523,7 @@ impl Cagents {
             && (runtime.resume_failed
                 || (runtime.disconnected
                     && runtime.connect == saved_view::Connect::Failed
-                    && matches!(
-                        runtime.rejoin,
-                        reattach::Rejoin::Left | reattach::Rejoin::Lingering
-                    )))
+                    && runtime.rejoin.is_for_the_reader()))
         {
             // The line that says it didn't start again says this too, and its
             // Retry sends the message.

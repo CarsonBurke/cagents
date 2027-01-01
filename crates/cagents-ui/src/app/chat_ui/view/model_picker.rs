@@ -290,14 +290,7 @@ pub(super) fn model_rows<'a>(
 /// `provider` by: what its models are listed under, or the agent that runs
 /// them.
 pub(super) fn names_provider(provider: Provider, needle: &str) -> bool {
-    let names: &[&str] = match provider {
-        Provider::Codex => &["chatgpt", "codex", "openai"],
-        Provider::Claude => &["claude", "anthropic"],
-        Provider::Omp => &["other models", "omp"],
-        Provider::Antigravity => &["antigravity", "agy", "gemini", "google"],
-        Provider::Muse => &["muse", "meta"],
-    };
-    names.iter().any(|name| {
+    provider.search_aliases().iter().any(|name| {
         name.starts_with(needle) || name.split(' ').any(|word| word.starts_with(needle))
     })
 }
@@ -474,7 +467,7 @@ pub(super) fn model_rail<'a>(
                 &format!("chat-model-rail-{provider:?}"),
             ))
             .selected(selected)
-            .class(crate::ui_controls::option_row_style(selected))
+            .class(crate::sidebar::sidebar_button_style(selected))
             .padding(0)
             .width(MODEL_RAIL_TILE)
             .height(MODEL_RAIL_TILE)

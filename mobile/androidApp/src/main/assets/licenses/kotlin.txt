@@ -1,0 +1,5 @@
+Kotlin collections are derived from GWT.
+Copyright 2007–2008 Google Inc.
+
+Kotlin’s unsigned integer utilities are derived from Guava’s UnsignedLongs.
+Copyright 2011 The Guava Authors.

@@ -81,6 +81,10 @@ data object WorkRoute : NavKey
 @Serializable
 data object SettingsRoute : NavKey
 
+/** The list or one library. Both are available before pairing a computer. */
+@Serializable
+data class LicensesRoute(val library: String? = null) : NavKey
+
 /**
  * One conversation, opened from [from]'s list. Each list keeps its own
  * conversation beside it on a wide screen, so the same conversation can be
@@ -185,7 +189,11 @@ class Navigator(
     }
 
     fun push(key: NavKey) {
-        stacks.getValue(destination).add(key)
+        val stack = stacks.getValue(destination)
+        // Returning to Settings restores the reader. Jumping to a computer
+        // from another tab or a pairing link must lead Back to its list.
+        if (key is ComputerRoute || key is PairingRoute) stack.removeAll { it is LicensesRoute }
+        stack.add(key)
     }
 
     /** Opens [session] on [computer] beside the showing list, in place of a conversation already open there. */

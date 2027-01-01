@@ -122,8 +122,8 @@ fn stewarding(queue: &Queue, item: &Item, projects: &[Project]) -> api::Stewardi
 
 /// What to do about work that no automation takes, for a person who sees only
 /// the phone.
-const NOTHING_STARTS: &str = "Nothing works on it until you turn on an automation on the \
-     computer that starts when the steward queue has items";
+const NOTHING_STARTS: &str = "Nothing works on it until you turn on PR merger on the \
+     computer, or another automation that starts when the steward queue has items";
 
 /// Nothing works on `entry` or will, so that marking its item queues it again.
 fn ended(entry: &Entry) -> bool {

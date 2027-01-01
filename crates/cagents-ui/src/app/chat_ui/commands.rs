@@ -108,6 +108,8 @@ pub(super) struct PendingCommand {
     /// page request at all. The transcript says so at the edge the rows will
     /// appear at, so it has to know which edge is waiting.
     pub(super) page: Option<view::Page>,
+    /// Whether this moves the loaded window, and so is awaited there.
+    pub(super) moves_window: bool,
     /// The step of a queued first message this command takes, if it is one.
     pub(super) queued: Option<QueuedStep>,
     /// The reader's message this command carries out of the composer.
@@ -190,6 +192,7 @@ impl PendingCommand {
                 Command::LoadLater => Some(view::Page::Newer),
                 _ => None,
             },
+            moves_window: false,
             queued: None,
             outgoing: None,
             carried: None,
@@ -1088,8 +1091,22 @@ impl Commands {
     /// Whether all that is on its way, if anything, moves the reader through
     /// the conversation. Nothing is lost by connecting without its answer.
     pub(super) fn only_reads_history(&self) -> bool {
+        self.pending_change().is_none()
+    }
+
+    /// The first request we must hear back about before replacing this connection.
+    pub(super) fn pending_change(&self) -> Option<&PendingCommand> {
         self.iter()
-            .all(|pending| pending.page.is_some() || pending.seeks())
+            .find(|pending| pending.page.is_none() && !pending.seeks())
+    }
+
+    /// The first live request already sent to the actor that must settle
+    /// before resuming it, ignoring history reads and put-off commands.
+    pub(super) fn live_pending_change(&self) -> Option<&PendingCommand> {
+        self.in_flight
+            .iter()
+            .chain(&self.ahead)
+            .find(|pending| !pending.is_put_off() && pending.page.is_none() && !pending.seeks())
     }
 
     /// Whether a draft's first message is with the daemon, which has yet to
@@ -2433,21 +2450,7 @@ impl Runtime {
             self.scroll_memory.cancel_preserve(pending.id);
         }
         if pending.page.is_some() || pending.seeks() {
-            self.page_request = None;
-            self.earlier_asked = None;
-            self.later_asked = None;
-            self.sought = None;
-            self.scroll_memory.no_window_comes();
-            // Stop the failed request's own continuation.
-            // A newer gesture still gets to choose the next window.
-            if self.deferred_page != Some(HistoryNavigation::Seek) {
-                self.scroll_memory.release(scroll::Edge::Start);
-                self.scroll_memory.cancel_landing();
-                self.scroll_memory.give_up_return();
-                if self.deferred_page == Some(HistoryNavigation::ContinueSeek) {
-                    self.deferred_page = None;
-                }
-            }
+            self.history_request_failed();
         }
         let Some(outgoing) = pending.take_unsent() else {
             return false;
@@ -2832,11 +2835,17 @@ impl Runtime {
         if snapshot.permission_mode.as_deref() == Some(next) {
             return None;
         }
+        // A new local choice or outgoing message doesn't revoke the
+        // existing grant, even while the provider is taking that choice.
+        if snapshot.granted_access.is_some()
+            && (snapshot.busy || snapshot.waiting_on_subagent_access())
+        {
+            return Some(next);
+        }
         if !snapshot.busy {
-            // A subagent can outlast the turn with more access than the mode.
-            return (snapshot.permission_mode.is_none()
-                && snapshot.next_permission_mode.as_deref() == Some(next)
-                && snapshot.a_subagent_runs())
+            // With an older host, wait for the reported choice and child.
+            return (snapshot.next_permission_mode.as_deref() == Some(next)
+                && snapshot.waiting_on_subagent_access())
             .then_some(next);
         }
         // A turn that a message sent after the choice begins has it already.
@@ -2855,12 +2864,34 @@ impl Runtime {
             self.session.launch.provider,
             self.snapshot.permission_mode.as_deref(),
             self.permission_mode_from_next_turn()?,
+            self.snapshot.granted_access.as_ref(),
         )
     }
 
     /// Whether the turn under way can be stopped to have the mode chosen at once.
     pub(super) fn stop_brings_mode(&self) -> bool {
-        self.snapshot.busy && self.turn_keeps_mode().is_some()
+        let snapshot = &self.snapshot;
+        let next_skips = snapshot
+            .next_permission_mode
+            .as_deref()
+            .is_some_and(chat::permission_mode::skips_approvals);
+        // A busy turn can be newer than a subagent's grant. An older host
+        // cannot tell us whose grant it is, so don't promise to end it.
+        snapshot.busy
+            && snapshot.granted_access.as_ref().map_or_else(
+                || snapshot.permission_mode.is_some(),
+                |access| {
+                    access.holder == chat::permission_mode::GrantHolder::Turn
+                        || (next_skips
+                            && access.turn_mode.as_deref().is_some_and(|mode| {
+                                chat::permission_mode::never_asks(
+                                    self.session.launch.provider,
+                                    mode,
+                                )
+                            }))
+                },
+            )
+            && self.turn_keeps_mode().is_some()
     }
 
     /// The reader's own message this window draws in the transcript ahead of
@@ -3106,8 +3137,9 @@ mod tests {
                 }];
                 assert!(runtime.restore_confirmed_queue(
                     &Snapshot::default(),
-                    &queue,
+                    &[QueueForDraft::unnamed(&queue)],
                     RecoveredDelivery::for_provider_exit(crate::agent::Provider::Omp),
+                    &mut Default::default(),
                 ));
                 assert_eq!(runtime.composer.text(), expected);
                 assert!(runtime.attachments.is_empty());

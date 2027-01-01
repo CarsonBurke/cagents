@@ -547,6 +547,7 @@ impl Renderer {
                 placed.images = self.image.prepare(
                     &self.engine.image_pipeline,
                     &self.engine.device,
+                    &self.engine.queue,
                     &mut self.staging_belt,
                     encoder,
                     &mut self.image_cache.borrow_mut(),

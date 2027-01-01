@@ -11,7 +11,7 @@
 
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -115,14 +115,18 @@ impl Default for QuestionIds {
 pub use cagents::pull_request_checkout as checkout;
 pub use cagents::review_cache as cache;
 pub use checkout::CheckoutTarget;
+pub use description::Page;
+pub mod activity;
 mod cache_saves;
 pub mod checkout_ui;
 mod description;
 pub mod discussion;
 pub mod discussion_ui;
 pub mod file_pages;
+pub mod issues;
 mod merging;
 mod more_menu;
+mod page_header;
 mod quotation;
 pub mod request_ui;
 mod stewarding;
@@ -350,6 +354,8 @@ pub enum Action {
         action: Box<Action>,
     },
     Discussion(discussion_ui::Action),
+    Activity(activity::Action),
+    Issues(issues::Action),
     SetSource(Option<ReviewSource>),
     Cached {
         generation: u64,
@@ -414,6 +420,8 @@ pub enum Action {
     /// the two after it may follow an open at once: they apply once the
     /// review has loaded, and only to the pull request with that number.
     ShowDescription(u64),
+    /// Shows another page of the open pull request.
+    ShowPage(u64, Page),
     /// Shows a pull request's changes: the open file while it isn't viewed,
     /// or else the first that isn't.
     ReviewChanges(u64),
@@ -492,6 +500,8 @@ impl Action {
                         | discussion_ui::Action::Reanchored { .. }
                 )
         ) || matches!(self, Self::Description(action) if action.is_completion())
+            || matches!(self, Self::Activity(action) if action.is_completion())
+            || matches!(self, Self::Issues(action) if action.is_completion())
     }
 }
 
@@ -522,6 +532,8 @@ pub enum Effect {
     NextChange,
     PreviousChange,
     OpenUrl(Url),
+    /// The page on GitHub of what is open here, which opens there.
+    OpenPage(Url),
     Checkout(CheckoutTarget),
     OpenCheckout(PathBuf),
     /// Which pull request is under review changed; `None` after `Close`.
@@ -559,6 +571,8 @@ pub enum Effect {
     Steward(crate::steward_ui::Command),
     /// Put what the person wrote about it in an agent's chat.
     AskAgent(AgentAsk),
+    /// The same of an issue, answered with [`issues::Action::HandedOver`].
+    AskAboutIssue(IssueAsk),
     /// Put this quote of the open pull request in an agent's chat.
     AskAbout(String),
     /// Go through the list the pull request was opened from.
@@ -589,6 +603,19 @@ impl Effect {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentAsk {
     pub target: ReviewTarget,
+    /// Their own words, which may be none.
+    pub text: String,
+}
+
+/// What a person has to say to an agent about an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueAsk {
+    pub repository: GitHubRepoKey,
+    pub number: u64,
+    /// The issue's address, as [`PullRequestKey::issue_url`] writes it.
+    pub url: String,
+    /// The project's checkout, where a chat about it works.
+    pub worktree: PathBuf,
     /// Their own words, which may be none.
     pub text: String,
 }
@@ -893,6 +920,10 @@ pub struct State {
     landing: Option<description::Landing>,
     /// The description, in shells that show one while no file is open.
     description: Option<description::Description>,
+    /// What its other pages show.
+    activity: activity::Activity,
+    /// The repository's issues, which the pane can list instead.
+    issues: issues::Issues,
     git: ReviewGit,
     /// Set by shells that list through this state rather than their own.
     source: Option<ReviewSource>,
@@ -978,6 +1009,8 @@ pub struct State {
     /// The next read brings the discussion too, whether or not GitHub says it
     /// changed.
     force_conversation: bool,
+    /// Whether the next load is to read the activity however lately it was.
+    activity_asked_for: bool,
     authority_revision: u64,
     range: Option<PullRequestRange>,
     files: Vec<ReviewFile>,
@@ -1045,6 +1078,8 @@ impl State {
         if let Some(description) = &mut self.description {
             description.restyle(theme);
         }
+        self.activity.restyle(theme);
+        self.issues.restyle(theme);
     }
 
     fn adopt_cache(&mut self, snapshot: cache::Snapshot) {
@@ -1282,6 +1317,8 @@ impl State {
             restore_selection: None,
             landing: None,
             description: None,
+            activity: activity::Activity::default(),
+            issues: issues::Issues::default(),
             git,
             source: None,
             list: ListState::Idle,
@@ -1331,6 +1368,7 @@ impl State {
             context: None,
             loaded_snapshot: None,
             force_conversation: true,
+            activity_asked_for: false,
             authority_revision: 0,
             range: None,
             files: Vec::new(),
@@ -1385,9 +1423,11 @@ impl State {
         self.browser_lapse = None;
         self.open_error = None;
         self.host_ready_cache = None;
+        self.issues.clear();
         let closed = self.close();
         self.last_opened = None;
         match self.source {
+            Some(_) if self.issues.shown => ActionTask::batch([closed, self.load_issues(false)]),
             Some(_) => ActionTask::batch([closed, self.load_list()]),
             None => closed,
         }
@@ -1407,6 +1447,7 @@ impl State {
             if !self.browser_query.trim().is_empty() {
                 self.search_request.arm_catch_up(now);
             }
+            self.issues.arm_catch_up(now);
         }
         if self.target.is_some() {
             self.arm_review_catch_up(now);
@@ -1483,6 +1524,9 @@ impl State {
         let source = self.source.as_ref()?;
         let host = source.repository.authority();
         let host_ready = self.cached_host_ready(&host, wall_now, now);
+        if self.shows_issues() {
+            return self.issues.next_due(host_ready);
+        }
         let open = self.list_request.next_due(host_ready);
         let search = if self.search_request.loading || self.search_refresh_eligible() {
             self.search_request.next_due(host_ready)
@@ -1511,6 +1555,7 @@ impl State {
     }
 
     /// Whether what is shown of the open pull request is being read again.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn review_is_refreshing(&self) -> bool {
         self.refreshing
     }
@@ -1592,16 +1637,6 @@ impl State {
         self.range.as_ref()
     }
 
-    /// The pull request on show, the commit whose changes are and when GitHub
-    /// was asked for them. A cached review, which can be older than what
-    /// the person was told of, has none until it does.
-    pub fn shown_commit(&self) -> Option<(&PullRequest, &str, u64)> {
-        let pull_request = &self.target.as_ref()?.pull_request;
-        let range = self.range.as_ref()?;
-        let as_of = self.shown_as_of_ms?;
-        (self.load == LoadState::Ready).then_some((pull_request, range.head.as_str(), as_of))
-    }
-
     pub fn selected(&self) -> Option<&RepoPath> {
         self.selected.as_ref()
     }
@@ -1623,6 +1658,19 @@ impl State {
         self.opening
             .or_else(|| self.open_error.as_ref().map(|(number, _)| *number))
             .filter(|_| self.target.is_none())
+    }
+
+    /// Where the pane is, as its tab says it: the title of the pull request or
+    /// issue being read, or the list that is shown.
+    pub fn tab_title(&self) -> &str {
+        match (&self.target, self.opening) {
+            (Some(target), _) => &target.pull_request.title,
+            (None, Some(number)) => self
+                .listed_pull_request(number)
+                .map_or("Pull request", |listed| &listed.title),
+            (None, None) if self.issues.shown => self.issues_tab_title(),
+            (None, None) => "Pull requests",
+        }
     }
 
     /// Whether the pane is on a pull request rather than its list.
@@ -1681,6 +1729,9 @@ pub struct AppliedRepositoryEffects {
     pub repository_tasks: Vec<iced::Task<crate::repository_widget::RepositoryAction>>,
     /// External URLs to open in the shell's browser or system opener.
     pub open_urls: Vec<Url>,
+    /// The page on GitHub to open there of what is open here, if any (last
+    /// wins).
+    pub open_page: Option<Url>,
     /// Pull-request checkout requested by the review, if any (last wins).
     pub checkout: Option<CheckoutTarget>,
     /// Existing checkout directory the user asked to open, if any (last wins).
@@ -1696,6 +1747,8 @@ pub struct AppliedRepositoryEffects {
     pub steward: Option<crate::steward_ui::Command>,
     /// What the person wants to ask an agent, if anything (last wins).
     pub ask_agent: Option<AgentAsk>,
+    /// What they want to ask one about an issue, if anything (last wins).
+    pub ask_about_issue: Option<IssueAsk>,
     /// The quote the person wants to ask an agent about, if any (last wins).
     pub ask_about: Option<String>,
     /// What the person did as they go through a list, if anything (last wins).
@@ -1728,6 +1781,7 @@ impl State {
         let mut applied = AppliedRepositoryEffects {
             repository_tasks: Vec::new(),
             open_urls: Vec::new(),
+            open_page: None,
             checkout: None,
             open_checkout: None,
             selection_changed: None,
@@ -1735,6 +1789,7 @@ impl State {
             merge: None,
             steward: None,
             ask_agent: None,
+            ask_about_issue: None,
             ask_about: None,
             triage: None,
             refused: None,
@@ -1798,6 +1853,7 @@ impl State {
                     }
                 }
                 Effect::OpenUrl(url) => applied.open_urls.push(url),
+                Effect::OpenPage(url) => applied.open_page = Some(url),
                 Effect::Checkout(target) => applied.checkout = Some(target),
                 Effect::OpenCheckout(path) => applied.open_checkout = Some(path),
                 Effect::SelectionChanged(number) => applied.selection_changed = Some(number),
@@ -1805,6 +1861,7 @@ impl State {
                 Effect::Merge(asked) => applied.merge = Some(asked),
                 Effect::Steward(command) => applied.steward = Some(command),
                 Effect::AskAgent(ask) => applied.ask_agent = Some(ask),
+                Effect::AskAboutIssue(ask) => applied.ask_about_issue = Some(ask),
                 Effect::AskAbout(quote) => applied.ask_about = Some(quote),
                 Effect::Triage(triage) => applied.triage = Some(triage),
                 Effect::Refused(said) => applied.refused = Some(said),
@@ -2017,7 +2074,13 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action) -> ActionTask {
+        let described = self.shows_description();
         let task = self.update_inner(action);
+        let activity = if !described && self.shows_description() {
+            self.refresh_activity(false)
+        } else {
+            ActionTask::none()
+        };
         self.keep_early_text();
         let generation = self.generation;
         let authority_revision = self.authority_revision;
@@ -2037,7 +2100,15 @@ impl State {
         let page = self.load_file_page(false);
         self.open_if_known();
         let limit = self.limit_mark_wait();
-        ActionTask::batch([task, reveal, describe, page, limit, self.persist_cache()])
+        ActionTask::batch([
+            task,
+            activity,
+            reveal,
+            describe,
+            page,
+            limit,
+            self.persist_cache(),
+        ])
     }
 
     fn update_inner(&mut self, action: Action) -> ActionTask {
@@ -2123,6 +2194,8 @@ impl State {
                 self.update(*action)
             }
             Action::Discussion(action) => self.update_discussion(action),
+            Action::Activity(action) => self.update_activity(action),
+            Action::Issues(action) => self.update_issues(action),
             Action::SetSource(source) => self.set_source(source),
             Action::BrowserFocused => self.refresh_if_due(Instant::now()),
             Action::LoadList => self.load_list(),
@@ -2281,7 +2354,7 @@ impl State {
                     return ActionTask::none();
                 }
                 self.refreshing = false;
-                self.load_started = None;
+                let load_started = self.load_started.take();
                 // The next one waits its turn from here, so that a slow read
                 // isn't followed by another at once.
                 self.last_refresh = Some(Instant::now());
@@ -2298,6 +2371,10 @@ impl State {
                                     && self.discussion.is_read_as(&loaded.context.viewer)
                                     && same_diff_authority(&loaded.context, &previous.context)
                             });
+                        // Something was said or done since the last read of it.
+                        let touched = self.loaded_snapshot.as_ref().is_some_and(|previous| {
+                            previous.discussion_stamp != loaded.discussion_stamp
+                        });
                         self.loaded_snapshot = Some(loaded.clone());
                         self.adopt(&loaded);
                         if let Some(reader) = loaded.reader
@@ -2320,7 +2397,11 @@ impl State {
                             }
                         }
                         self.look_for_pictures_again();
-                        let comparing = self.start_comparisons();
+                        let mut comparing = self.start_comparisons();
+                        if touched {
+                            comparing =
+                                ActionTask::batch([comparing, self.activity_touched(load_started)]);
+                        }
                         if let Some(shown) = self.show_discussion_ahead() {
                             return ActionTask::batch([comparing, shown]);
                         }
@@ -2391,10 +2472,8 @@ impl State {
                     closed
                 }
             }
-            Action::ShowDescription(number) => {
-                self.show_description(number);
-                ActionTask::none()
-            }
+            Action::ShowDescription(number) => self.show_page_of(number, Page::Conversation),
+            Action::ShowPage(number, page) => self.show_page_of(number, page),
             Action::ReviewChanges(number) => {
                 self.go_on_to(number, description::Landing::Changes);
                 ActionTask::none()
@@ -2419,8 +2498,12 @@ impl State {
             Action::Steward(command) => {
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
-                // Its chat takes the keyboard.
-                let leaves = matches!(command, crate::steward_ui::Command::OpenAgent(..));
+                // What it opens takes the keyboard.
+                let leaves = matches!(
+                    command,
+                    crate::steward_ui::Command::OpenAgent(..)
+                        | crate::steward_ui::Command::OpenPrMerger
+                );
                 self.effects.push(Effect::Steward(command));
                 let back = self.leave_more_menu();
                 if leaves { ActionTask::none() } else { back }
@@ -2610,6 +2693,7 @@ impl State {
             return ActionTask::none();
         }
         let closed = self.close();
+        self.leave_issues();
         self.opening = Some(number);
         self.last_opened = Some(number);
         self.open_error = None;
@@ -3005,6 +3089,7 @@ impl State {
             return ActionTask::none();
         }
         self.reset_target();
+        self.leave_issues();
         self.open_error = None;
         if let Some(index) = self.parked_discussions.iter().position(|(saved, _)| {
             saved.repository.same_repository(&target.repository)
@@ -3013,6 +3098,7 @@ impl State {
         }) {
             self.discussion = self.parked_discussions.swap_remove(index).1;
             self.discussion.restyle(self.syntax_theme);
+            self.place_threads();
             self.cache_dirty |= self.discussion.has_unwritten_drafts();
         }
         self.target = Some(target);
@@ -3098,6 +3184,7 @@ impl State {
         if let Some(description) = &mut self.description {
             description.clear();
         }
+        self.activity.clear();
         self.landing = self
             .description
             .is_none()
@@ -3199,6 +3286,9 @@ impl State {
 
     fn refresh_if_due(&mut self, now: Instant) -> ActionTask {
         let _ = self.abandon_stuck_reads(now, REVIEW_LOAD_LIMIT);
+        if self.shows_issues() {
+            return self.refresh_issues_if_due(now);
+        }
         if self.target.is_none()
             && self.source.as_ref().is_some_and(|source| {
                 self.api
@@ -3271,6 +3361,7 @@ impl State {
 
     fn refresh_mode(&mut self, manual: bool) -> ActionTask {
         self.force_conversation |= manual;
+        self.activity_asked_for |= manual;
         if self.target.is_none() || self.discussion_is_busy() {
             return ActionTask::none();
         }
@@ -3359,7 +3450,9 @@ impl State {
             },
             |action| action,
         );
-        ActionTask::batch([review, discussion])
+        let asked_for = std::mem::take(&mut self.activity_asked_for);
+        let activity = self.refresh_activity(asked_for);
+        ActionTask::batch([review, discussion, activity])
     }
 
     /// Installs a load without undoing mutations which were pending or settled
@@ -3770,17 +3863,6 @@ impl State {
     /// request is being looked up, its number shows here, and it can be
     /// closed or opened on GitHub.
     pub fn header<'a>(&'a self, modal_open: bool, preparing_checkout: bool) -> Element<'a, Action> {
-        self.header_with(false, modal_open, preparing_checkout)
-    }
-
-    /// [`Self::header`], whose menu also has [`Self::description_control`]
-    /// where `with_sections`.
-    pub fn header_with<'a>(
-        &'a self,
-        with_sections: bool,
-        modal_open: bool,
-        preparing_checkout: bool,
-    ) -> Element<'a, Action> {
         let Some((repository, number)) = self.subject() else {
             return widget::Space::new().into();
         };
@@ -3824,42 +3906,61 @@ impl State {
             .width(Length::Fill),
             tip,
         );
-        // The review reads itself again on its own, so there is no control
-        // for it, only this spinner while a read runs. It has a permanent
-        // slot: mounting it only while busy would move the named controls
-        // after it by an index, and iced reconciles named children by the
-        // index their name held last frame.
-        let activity: Element<'_, Action> = widget::container(if self.is_reading() {
+        widget::row::with_children(vec![
+            self.back_control(modal_open),
+            identity,
+            self.reading_slot(),
+            self.header_controls(false, modal_open, preparing_checkout),
+        ])
+        .spacing(space::S)
+        .align_y(Alignment::Center)
+        .padding(Padding::from([0.0, space::M]))
+        .height(design::HEADER_CONTENT_HEIGHT)
+        .width(Length::Fill)
+        .into()
+    }
+
+    fn back_control(&self, modal_open: bool) -> Element<'_, Action> {
+        icon_button(Icon::ChevronLeft, "Back to pull requests")
+            .on_press_maybe((!modal_open).then_some(Action::Close))
+            .into()
+    }
+
+    /// Turns while the review is read. It reads itself again on its own, so
+    /// there is no control for it. The slot is permanent: mounting it only
+    /// while busy would move the named controls after it by an index, and iced
+    /// reconciles named children by the index their name held last frame.
+    fn reading_slot(&self) -> Element<'_, Action> {
+        widget::container(if self.is_reading() {
             crate::ui_controls::activity_spinner(14.0, design::muted_icon_color)
         } else {
             widget::Space::new().into()
         })
         .center(Length::Fixed(ROW_ICON_WIDTH))
-        .into();
-        let back = icon_button(Icon::ChevronLeft, "Back to pull requests")
-            .on_press_maybe((!modal_open).then_some(Action::Close))
-            .into();
-        let controls = crate::ui_controls::toolbar_actions(vec![
+        .into()
+    }
+
+    /// The menu of what else can be done with the pull request, which also has
+    /// the description's sections where `with_sections`, and its page on
+    /// GitHub.
+    fn header_controls(
+        &self,
+        with_sections: bool,
+        modal_open: bool,
+        preparing_checkout: bool,
+    ) -> Element<'_, Action> {
+        let page = match &self.target {
+            Some(target) => Some(target.pull_request.url.clone()),
+            None => self.subject().and_then(|(repository, number)| {
+                Url::parse(&repository.pull_request_url(number)).ok()
+            }),
+        };
+        crate::ui_controls::toolbar_actions(vec![
             self.more_control(with_sections, modal_open, preparing_checkout),
             icon_button(Icon::PopOut, "Open on GitHub")
-                .on_press_maybe(
-                    pull_request
-                        .map_or_else(
-                            || Url::parse(&repository.pull_request_url(number)).ok(),
-                            |found| Some(found.url.clone()),
-                        )
-                        .filter(|_| !modal_open)
-                        .map(Action::OpenUrl),
-                )
+                .on_press_maybe(page.filter(|_| !modal_open).map(Action::OpenUrl))
                 .into(),
-        ]);
-        widget::row::with_children(vec![back, identity, activity, controls])
-            .spacing(space::S)
-            .align_y(Alignment::Center)
-            .padding(Padding::from([0.0, space::M]))
-            .height(design::HEADER_CONTENT_HEIGHT)
-            .width(Length::Fill)
-            .into()
+        ])
     }
 
     /// Whether the pull request is being looked up or read.
@@ -3900,19 +4001,8 @@ impl State {
                 detail,
             ),
         ];
-        if let Some(viewer) = &self.cached_viewer {
-            rows.push(
-                design::caption(format!("Cached for {viewer} · read only"))
-                    .wrapping(iced::widget::text::Wrapping::Word)
-                    .into(),
-            );
-        }
-        // Nothing can be counted or reviewed of one that never loaded.
-        let unread = matches!(self.load, LoadState::Failed(_))
-            && self.files.is_empty()
-            && !self.has_discussion_authority()
-            && self.pending_count() == 0;
-        if !unread {
+        rows.extend(self.cached_note());
+        if !self.never_loaded() {
             rows.push(
                 widget::row::with_capacity(3)
                     .push(
@@ -3929,7 +4019,7 @@ impl State {
                     })
                     .into(),
             );
-            rows.extend(self.merge_notes(modal_open));
+            rows.extend(self.merge_notes());
         }
         rows.extend(self.steward_note());
         if let Some(confirmation) = self.existing_checkout_view(modal_open) {
@@ -3940,6 +4030,24 @@ impl State {
             .padding(Padding::from([space::M, space::M]))
             .width(Length::Fill)
             .into()
+    }
+
+    /// Says that what shows is a kept copy, and whose.
+    fn cached_note(&self) -> Option<Element<'_, Action>> {
+        self.cached_viewer.as_ref().map(|viewer| {
+            design::caption(format!("Cached for {viewer} · read only"))
+                .wrapping(iced::widget::text::Wrapping::Word)
+                .into()
+        })
+    }
+
+    /// Whether nothing of it can be counted, merged or reviewed, as it never
+    /// loaded.
+    fn never_loaded(&self) -> bool {
+        matches!(self.load, LoadState::Failed(_))
+            && self.files.is_empty()
+            && !self.has_discussion_authority()
+            && self.pending_count() == 0
     }
 
     /// Viewed files over all files.
@@ -3990,37 +4098,14 @@ impl State {
             .into()
     }
 
-    /// What the pane's main area says of a pull request that is still being
-    /// looked up, or that couldn't be. The side panel says why a lookup
-    /// failed, so this does only while the panel is hidden. `None` when there
-    /// is nothing to say.
-    pub fn opening_page(
-        &self,
-        panel_hidden: bool,
-        modal_open: bool,
-    ) -> Option<Element<'_, Action>> {
-        let page = |title: String| crate::ui_controls::placeholder(title).icon(Icon::PullRequest);
-        if let Some(number) = self.opening {
-            return Some(page(format!("Loading #{number}")).into());
-        }
-        let (number, reason) = self.open_error.as_ref().filter(|_| panel_hidden)?;
-        let ready = |action: Action| (!modal_open).then_some(action);
-        let ways_out = widget::row::with_capacity(2)
-            .spacing(space::S)
-            .push(
-                crate::ui_controls::button::secondary("Try again")
-                    .on_press_maybe(ready(self.open_again(*number))),
-            )
-            .push_maybe(self.page_of(*number).map(|url| {
-                crate::ui_controls::button::quiet("Open on GitHub")
-                    .on_press_maybe(ready(Action::OpenUrl(url)))
-            }));
-        Some(
-            page(format!("Couldn’t open #{number}"))
-                .detail(reason.clone())
-                .action(ways_out)
-                .into(),
-        )
+    /// What the pane says beneath the header of a pull request that is still
+    /// being looked up. The list says why a lookup failed.
+    pub fn opening_page(&self) -> Option<Element<'_, Action>> {
+        self.opening.map(|number| {
+            crate::ui_controls::placeholder(format!("Loading #{number}"))
+                .icon(Icon::PullRequest)
+                .into()
+        })
     }
 
     /// Whether a rate limit holds every read of the open pull request until
@@ -4244,7 +4329,6 @@ impl State {
             );
         }
         widget::column::with_capacity(5)
-            .push_maybe(self.description_row(modal_open))
             .push(toolbar)
             .push(widget::container(widget::column::with_children(status)).padding([0.0, space::M]))
             .push(list)
@@ -4932,6 +5016,11 @@ impl State {
     }
 
     pub fn browser<'a>(&'a self, modal_open: bool) -> Element<'a, Action> {
+        self.browser_across(0.0, modal_open)
+    }
+
+    /// The [`Self::browser`] of a pane `width` wide.
+    pub fn browser_across<'a>(&'a self, width: f32, modal_open: bool) -> Element<'a, Action> {
         let Some(source) = &self.source else {
             let reason = design::caption(self.unavailable_reason.as_deref().unwrap_or(NO_SOURCE))
                 .wrapping(iced::widget::text::Wrapping::Word)
@@ -4948,6 +5037,9 @@ impl State {
                 .padding(space::M)
                 .into();
         };
+        if self.shows_issues() {
+            return self.issue_browser(width, modal_open);
+        }
         let host_limited = self
             .api
             .polling_rate_limit(&source.repository.authority())
@@ -5103,6 +5195,7 @@ impl State {
         );
         let find = crate::ui_controls::field::clearable(
             crate::ui_controls::field::search("Search title, #123, @author", &self.browser_query)
+                .id(self.search_id())
                 .on_input(Action::BrowserQuery),
             &self.browser_query,
             (!modal_open).then(|| Action::BrowserQuery(String::new())),
@@ -5114,11 +5207,8 @@ impl State {
                 ListState::Ready(loaded_rows) => {
                     let loaded = loaded_rows.len();
                     if self.browser_filter == BrowserFilter::All && count == loaded {
-                        if self.list_cursor.is_some() {
-                            Some(format!("{count} open · more on GitHub"))
-                        } else {
-                            Some(format!("{count} open"))
-                        }
+                        // All of them are there to see, or to load.
+                        None
                     } else {
                         Some(format!("{count} matching · {loaded} loaded"))
                     }
@@ -5129,34 +5219,26 @@ impl State {
                 ListState::Idle | ListState::Loading | ListState::Failed(_) => None,
             }
         };
-        let controls = widget::column::with_capacity(4)
-            .push(find)
-            .push(
-                crate::ui_controls::field::select(
-                    &BrowserFilter::ALL,
-                    Some(self.browser_filter as usize),
-                    Action::BrowserFilterIndex,
-                )
-                .name("Filter pull requests"),
-            )
-            .push_maybe(count_caption.map(design::caption))
-            .push_maybe(self.requests.status().map(design::caption))
-            .spacing(space::S)
-            .padding(space::M);
-        let mut column = widget::column::with_children(vec![controls.into()]);
-        if let Ok(number) = query.trim_start_matches('#').parse::<u64>()
-            && number > 0
-        {
-            column = column.push(
-                widget::container(
-                    crate::ui_controls::button::secondary(format!("Open #{number}"))
-                        .on_press_maybe((!modal_open).then_some(Action::BrowserFenced {
-                            generation: self.browser_generation,
-                            action: Box::new(Action::OpenNumber(number)),
-                        })),
-                )
-                .padding([0.0, space::M]),
-            );
+        let filter = crate::ui_controls::field::select(
+            &BrowserFilter::ALL,
+            Some(self.browser_filter as usize),
+            Action::BrowserFilterIndex,
+        )
+        .name("Filter pull requests");
+        let notes = count_caption
+            .into_iter()
+            .chain(self.requests.status(self.browser_filter).map(Into::into))
+            .collect();
+        let controls = self.list_controls(width, find, filter.into(), notes, modal_open);
+        let mut column = widget::column::with_children(vec![controls]);
+        if let Some(number) = number_in(&query) {
+            column = column.push(opens_number(
+                number,
+                (!modal_open).then_some(Action::BrowserFenced {
+                    generation: self.browser_generation,
+                    action: Box::new(Action::OpenNumber(number)),
+                }),
+            ));
         }
         let mut column = column.push(list);
         let search_error =
@@ -5281,6 +5363,21 @@ impl State {
     }
 }
 
+/// The number a search is for, as `41` or `#41`.
+fn number_in(query: &str) -> Option<u64> {
+    let number = query.trim().trim_start_matches('#').parse::<u64>().ok()?;
+    (number > 0).then_some(number)
+}
+
+/// What opens `number` whether or not a list has it.
+fn opens_number<'a>(number: u64, press: Option<Action>) -> Element<'a, Action> {
+    widget::container(
+        crate::ui_controls::button::secondary(format!("Open #{number}")).on_press_maybe(press),
+    )
+    .padding([0.0, space::M])
+    .into()
+}
+
 /// Why the browser may not ask GitHub now, if the host's budget forbids it.
 fn browser_paused(api: &dyn GitHubReviewApi, source: &ReviewSource) -> Option<String> {
     (!api.polling_ready(&source.repository.authority(), true)).then(|| {
@@ -5392,7 +5489,35 @@ fn merge_browser_rows(
     }
 }
 
-type FactTone = fn(&cosmic::Theme) -> iced::widget::text::Style;
+/// The color of a row's fact, the most pressing first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FactTone {
+    Failed,
+    /// It waits for someone.
+    Waits,
+    Good,
+}
+
+impl FactTone {
+    fn text(self) -> cosmic::theme::Text {
+        cosmic::theme::Text::Custom(match self {
+            Self::Failed => design::destructive_text,
+            Self::Waits => design::warning_text,
+            Self::Good => design::success_text,
+        })
+    }
+}
+
+/// The one fact of a row that takes its color: the most pressing, and the first
+/// of several alike.
+fn colored_fact(facts: &[(Cow<'_, str>, Option<FactTone>)]) -> Option<usize> {
+    facts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, (_, tone))| Some((tone.as_ref()?, index)))
+        .min()
+        .map(|(_, index)| index)
+}
 
 /// Whether GitHub reports merge conflicts on `pull_request` through either its
 /// mergeability or merge-state status.
@@ -5463,7 +5588,7 @@ fn browser_row<'a>(
         facts.push((Cow::Borrowed("Draft"), None));
     }
     if conflicts {
-        facts.push((Cow::Borrowed("Conflicts"), Some(design::destructive_text)));
+        facts.push((Cow::Borrowed("Conflicts"), Some(FactTone::Failed)));
     }
     let requested = if open && holds.request.shows(WorktreePullRequestState::Open) {
         review_request
@@ -5471,14 +5596,14 @@ fn browser_row<'a>(
         None
     };
     if let Some(label) = requested {
-        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+        facts.push((Cow::Borrowed(label), Some(FactTone::Waits)));
     }
     if let Some(review) = review
         && (requested.is_none() || review != crate::work::Review::Required)
     {
         let tone: Option<FactTone> = match review {
-            crate::work::Review::Approved => Some(design::success_text),
-            crate::work::Review::ChangesRequested => Some(design::destructive_text),
+            crate::work::Review::Approved => Some(FactTone::Good),
+            crate::work::Review::ChangesRequested => Some(FactTone::Waits),
             crate::work::Review::Required => None,
         };
         facts.push((
@@ -5487,15 +5612,16 @@ fn browser_row<'a>(
         ));
     }
     let checks: Option<(&'static str, Option<FactTone>)> = match checks {
-        CheckStatus::Passing => Some(("Checks passing", Some(design::success_text))),
+        CheckStatus::Passing => Some(("Checks passing", Some(FactTone::Good))),
         CheckStatus::Pending => Some(("Checks pending", None)),
-        CheckStatus::Failing => Some(("Checks failing", Some(design::destructive_text))),
+        CheckStatus::Failing => Some(("Checks failing", Some(FactTone::Failed))),
         CheckStatus::Unknown => None,
     };
     if let Some((label, tone)) = checks {
         facts.push((Cow::Borrowed(label), tone));
     }
     BrowserRow {
+        opens: "Review pull request",
         number: pull_request.number,
         title: &pull_request.title,
         glyph,
@@ -5529,9 +5655,10 @@ fn request_row<'a>(
         facts.push((Cow::Borrowed("Draft"), None));
     }
     if let Some(label) = review_request {
-        facts.push((Cow::Borrowed(label), Some(design::warning_text)));
+        facts.push((Cow::Borrowed(label), Some(FactTone::Waits)));
     }
     BrowserRow {
+        opens: "Review pull request",
         number: entry.number,
         title: &entry.title,
         glyph: crate::ui_controls::pull_request_state_glyph(Some(state), ROW_ICON_SIZE),
@@ -5544,6 +5671,8 @@ fn request_row<'a>(
 
 /// What a row of the browser shows, whichever read it came from.
 struct BrowserRow<'a> {
+    /// What a press does, for its name.
+    opens: &'static str,
     number: u64,
     title: &'a str,
     glyph: Element<'a, Action>,
@@ -5556,6 +5685,7 @@ struct BrowserRow<'a> {
 impl<'a> BrowserRow<'a> {
     fn view(self, on_press: Option<Action>) -> Element<'a, Action> {
         let Self {
+            opens,
             number,
             title,
             glyph,
@@ -5565,7 +5695,8 @@ impl<'a> BrowserRow<'a> {
         } = self;
         let mut line = String::new();
         let mut tints = Vec::new();
-        for (label, tone) in facts {
+        let colored = colored_fact(&facts);
+        for (index, (label, tone)) in facts.into_iter().enumerate() {
             if label.is_empty() {
                 continue;
             }
@@ -5574,8 +5705,8 @@ impl<'a> BrowserRow<'a> {
             }
             let start = line.len();
             line.push_str(&label);
-            if let Some(tone) = tone {
-                tints.push((start..line.len(), cosmic::theme::Text::Custom(tone)));
+            if let Some(tone) = tone.filter(|_| colored == Some(index)) {
+                tints.push((start..line.len(), tone.text()));
             }
         }
         let mut tip = crate::interaction::RichTip::new(title.to_owned());
@@ -5610,8 +5741,8 @@ impl<'a> BrowserRow<'a> {
                 button::custom(content)
                     .class(sidebar_button_style(selected))
                     .name(match status {
-                        Some(status) => format!("Review pull request #{number} {title}, {status}"),
-                        None => format!("Review pull request #{number} {title}"),
+                        Some(status) => format!("{opens} #{number} {title}, {status}"),
+                        None => format!("{opens} #{number} {title}"),
                     })
                     .selected(selected)
                     .current(selected)
@@ -5987,8 +6118,8 @@ fn load_review(
     let (initial, mut header, remote, mut early) = if previous.is_some() {
         (api.review_refresh(&key, cancellation), None, None, None)
     } else {
-        // What GitHub says of a pull request it won't show is said at once, or
-        // on a device, when it has done what it was already sent.
+        // Report GitHub's refusal without waiting for the header or
+        // speculative fetch, even when they are running on a device.
         let (beside, _tie) = cancellation.child();
         let beside = &beside;
         std::thread::scope(|scope| {
@@ -6175,6 +6306,12 @@ pub struct ScriptedApi {
     pub merge_base_calls: std::sync::atomic::AtomicUsize,
     pub search_pages: std::sync::Mutex<std::collections::VecDeque<PullRequestPage>>,
     pub searches: std::sync::Mutex<Vec<(String, Option<String>)>>,
+    /// Pages of issues, in the order they are answered with.
+    pub issue_pages: std::sync::Mutex<std::collections::VecDeque<crate::github::IssuePage>>,
+    /// Whether open ones were asked for, the search and the cursor.
+    pub issue_reads: std::sync::Mutex<Vec<(bool, String, Option<String>)>>,
+    /// Every issue there is; any other number is a pull request's.
+    pub issues: std::sync::Mutex<Vec<crate::github::IssueDetail>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -6199,12 +6336,66 @@ impl ScriptedApi {
             merge_base_calls: Default::default(),
             search_pages: Default::default(),
             searches: Default::default(),
+            issue_pages: Default::default(),
+            issue_reads: Default::default(),
+            issues: Default::default(),
         }
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl GitHubReviewApi for ScriptedApi {
+    fn issue_page(
+        &self,
+        _repository: &GitHubRepoKey,
+        open: bool,
+        search: &str,
+        cursor: Option<&str>,
+        _cancellation: &CancellationToken,
+    ) -> Result<crate::github::IssuePage, crate::github::GitHubError> {
+        self.issue_reads
+            .lock()
+            .unwrap()
+            .push((open, search.to_owned(), cursor.map(str::to_owned)));
+        Ok(self
+            .issue_pages
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(crate::github::IssuePage {
+                issues: Vec::new(),
+                next_cursor: None,
+            }))
+    }
+
+    fn issue(
+        &self,
+        _repository: &GitHubRepoKey,
+        number: u64,
+        _cancellation: &CancellationToken,
+    ) -> Result<Option<crate::github::IssueDetail>, crate::github::GitHubError> {
+        let issues = self.issues.lock().unwrap();
+        Ok(issues
+            .iter()
+            .find(|issue| issue.issue.number == number)
+            .cloned())
+    }
+
+    fn set_issue_state(
+        &self,
+        _repository: &GitHubRepoKey,
+        id: &str,
+        state: crate::work::IssueState,
+        _cancellation: &CancellationToken,
+    ) -> Result<ReviewMutationOutcome<()>, crate::github::GitHubError> {
+        for issue in self.issues.lock().unwrap().iter_mut() {
+            if issue.id == id {
+                issue.issue.state = state;
+            }
+        }
+        Ok(ReviewMutationOutcome::Applied(()))
+    }
+
     fn search_pull_requests(
         &self,
         _repository: &GitHubRepoKey,

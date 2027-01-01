@@ -173,6 +173,7 @@ impl Adapter for Claude {
             .chain(self.idle_result_deadline())
             .chain(self.stranded_deadline())
             .chain(self.send_now_deadline())
+            .chain(self.command_move_deadline())
             .chain(self.restart_deadline())
             .min()
     }
@@ -181,6 +182,9 @@ impl Adapter for Claude {
             return Some(step);
         }
         if let Some(step) = self.expire_send_now(now) {
+            return Some(step);
+        }
+        if let Some(step) = self.move_awaited_command(now) {
             return Some(step);
         }
         if self.bypass_awaited && self.change_given_up_at().is_some_and(|at| at <= now) {
@@ -372,13 +376,18 @@ impl Adapter for Claude {
             return None;
         }
         // Summary avoids per-category token-counting calls on CLI versions
-        // that support it. Older CLIs only see this request when shown.
-        let step = self
-            .control(json!({
-                "subtype": "get_context_usage", "detail": "summary", "_cagents_automatic": true,
-            }))
-            .ok()?;
+        // that support it. Older CLIs only see this request when shown; retries
+        // omit `detail` so a CLI that rejects it is not probed repeatedly.
+        let mut request = json!({
+            "subtype": "get_context_usage",
+            "_cagents_automatic": true,
+        });
+        if self.context_usage_retries == 0 {
+            request["detail"] = json!("summary");
+        }
+        let step = self.control(request).ok()?;
         self.context_usage_stale = false;
+        self.context_usage_retry_at = None;
         Some(step)
     }
 
@@ -415,7 +424,16 @@ impl Adapter for Claude {
             })
             .and_then(|history| history.tail.as_ref()?.retry_at)
             .map(super::super::MetadataWake::retry);
-        title.into_iter().chain(tail).reduce(|a, b| a.with(b))
+        let context = self
+            .ready
+            .then_some(self.context_usage_retry_at)
+            .flatten()
+            .map(super::super::MetadataWake::retry);
+        title
+            .into_iter()
+            .chain(tail)
+            .chain(context)
+            .reduce(|a, b| a.with(b))
     }
     fn set_visible(&mut self, visible: bool) {
         if let Some(titles) = &mut self.titles {
@@ -442,6 +460,16 @@ impl Adapter for Claude {
         }
         if self.activity.is_busy() {
             return None;
+        }
+        if self.ready
+            && self
+                .context_usage_retry_at
+                .is_some_and(|at| at <= Instant::now())
+        {
+            self.context_usage_retry_at = None;
+            if self.usage.context_budget() == 0 {
+                self.context_usage_stale = true;
+            }
         }
         if self.history_rest.wake().is_some() {
             return self.earlier_page_read();

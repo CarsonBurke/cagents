@@ -1328,6 +1328,62 @@ fn compaction_queue_never_transfers_to_a_replacement_actor() {
     assert_eq!(fixture.actor.compaction_count(), 0);
 }
 
+/// The daemon ends only once nothing holds a chat it replaced, and its
+/// services keep the courier's handle until then.
+#[test]
+fn a_stopped_courier_lets_go_of_a_replaced_chat_with_a_queued_compaction() {
+    use crate::agent_execution::{Compaction, CompactionState, Operation, Reply};
+    use crate::chat::runtime::courier_tests::RequestRaceFixture;
+    let Delivering {
+        courier: kept,
+        host,
+        registry,
+        session,
+        actor,
+        _directory,
+        ..
+    } = Delivering::new(&[]);
+    host.lock()
+        .unwrap()
+        .services
+        .set_execution_registry(Some(registry));
+    let compact = || {
+        let operation = Operation::Compact(session.to_string());
+        super::super::process(&host, Authority::default(), operation)
+    };
+    let courier = Courier {
+        handle: kept.clone(),
+        thread: None,
+    };
+    actor.set_persons_queue(true);
+    let queued = Reply::Compact(Compaction {
+        session,
+        state: CompactionState::Queued,
+    });
+    assert_eq!(compact().unwrap(), queued);
+
+    let replaced = actor.handle.compaction_owner();
+    let successor = RequestRaceFixture::new();
+    host.lock()
+        .unwrap()
+        .chats
+        .get_mut(&session)
+        .unwrap()
+        .set_handle_for_test(successor.handle.clone());
+    drop(actor);
+    assert!(kept.has_pending_compaction(session));
+    assert!(
+        replaced.upgrade().is_some(),
+        "its compaction still holds it"
+    );
+    drop(courier);
+    assert!(replaced.upgrade().is_none());
+
+    // Nor does a request that comes later hold one that nothing will compact.
+    assert!(compact().is_err());
+    assert!(!kept.has_pending_compaction(session));
+}
+
 impl Delivering {
     /// `bodies` are written oldest first.
     fn new(bodies: &[&str]) -> Self {
@@ -3822,6 +3878,7 @@ fn mail_for_a_linked_computers_session_reaches_it_while_that_computer_relays() {
             title: None,
             device: None,
             id: None,
+            asks: false,
         };
         let outgoing = Outgoing {
             to: To::Sender(asked.id.to_string()),
@@ -4137,6 +4194,97 @@ fn changes_to_the_sessions_are_counted_apart_from_mail() {
     posted.wait_past_either(sessions, far);
     posted.wait_past(before.mail, far);
     assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+/// A sender that asked to be told of what waking a chat costs is told before
+/// anything of its message is kept. Everyone else's message is left as ever,
+/// and so is one already kept under the same ID.
+#[test]
+fn a_message_that_would_wake_a_cold_chat_asks_its_sender_first() {
+    const HOUR: u64 = 3600 * 1000;
+    let directory = tempfile::tempdir().unwrap();
+    let host = crate::host::service::test_host();
+    assert!(host.lock().unwrap().install_model(
+        crate::host::model::Registry::at(&directory.path().join("model.sqlite3")).unwrap()
+    ));
+    let store = registry(&host).unwrap();
+    let proof = host.lock().unwrap().proof().clone();
+    let session = TerminalId::new();
+    let source = crate::chat::Session {
+        id: session,
+        proof: Some(proof),
+        terminal: None,
+        native_continuity: Default::default(),
+        owned_codex_listener: None,
+        launch: crate::chat::Launch {
+            provider: crate::agent::Provider::Claude,
+            recipe: crate::model::LaunchRecipe::shell("/fixture".into()).unwrap(),
+            session_id: None,
+            draft_model: None,
+        },
+    };
+    let (handle, helper) = crate::chat::runtime::Handle::fixture_scripted(
+        &source,
+        Err("fixture has no account".into()),
+    );
+    let active = super::super::now() - 14 * HOUR;
+    {
+        let mut script = helper.script.lock().unwrap();
+        script.finished_at = Some(active);
+        script.prompt_cache.requested_at = Some(active);
+        script.prompt_cache.ttl_ms = Some(HOUR);
+        script.context_tokens = Some(160_000);
+    }
+    handle.refresh_retained_state().unwrap();
+    host.lock().unwrap().chats.insert(
+        session,
+        crate::host::chat::Record {
+            console_recipe: None,
+            paired_terminal: None,
+            source_process: None,
+            completion_observed: false,
+            stream: crate::host::chat::presentation::ChatStream::shared(
+                handle,
+                uuid::Uuid::new_v4(),
+                &source,
+                Default::default(),
+                Default::default(),
+            ),
+        },
+    );
+
+    let leave = |id: MessageId, asks: bool| {
+        let sender = Sender {
+            origin: Origin::User,
+            session: None,
+            title: None,
+            device: None,
+            id: Some(id),
+            asks,
+        };
+        let outgoing = Outgoing {
+            to: To::Session(session.to_string()),
+            body: "Which branch?".into(),
+            wait_ms: None,
+        };
+        leave_as(&host, &Authority::default(), sender, outgoing)
+    };
+    let id = MessageId::new();
+    let Err(AcceptanceError::WakesCold {
+        session: cold,
+        cost,
+    }) = leave(id, true)
+    else {
+        panic!("a cold chat is asked about");
+    };
+    assert_eq!(cold, session);
+    assert_eq!(cost.context_tokens, 160_000);
+    assert_eq!(cost.inactive_ms / HOUR, 14);
+    assert!(store.lock().unwrap().message(id).unwrap().is_none());
+
+    leave(id, false).unwrap();
+    assert!(store.lock().unwrap().message(id).unwrap().is_some());
+    leave(id, true).unwrap();
 }
 
 /// A relayed reply whose peer has no readable label in `device-trust.json`
@@ -4604,8 +4752,17 @@ fn recover_claims_settles_deferred_sending_retained_runs() {
     }));
 
     // 1. While pending on the helper, courier defers and keeps SendingRetained intact.
+    //    It asks again soon, and then less and less often.
     helper.script.lock().unwrap().pending_names = vec![once_name.clone()];
-    assert!(courier.recover_claims(&host).is_some());
+    let asks_again_in = || {
+        let before = super::super::now();
+        courier.recover_claims(&host).unwrap() - before
+    };
+    let first = asks_again_in();
+    let second = asks_again_in();
+    let soon = UNDECIDED_SEND_RETRY.as_millis() as u64;
+    assert!((soon..RETRY.as_millis() as u64).contains(&first), "{first}");
+    assert!(second >= soon * 2, "{second}");
     assert!(
         !registry
             .lock()

@@ -1723,40 +1723,6 @@ pub(super) fn formula_bytes(
     bytes
 }
 
-/// `ranges` widened to the whole of each formula they touch: a formula is
-/// one box, washed whole or not at all, as it copies whole.
-pub(super) fn whole_formulas<'a>(
-    ranges: &'a [std::ops::Range<usize>],
-    formulas: &[std::ops::Range<usize>],
-) -> std::borrow::Cow<'a, [std::ops::Range<usize>]> {
-    let touched = |range: &std::ops::Range<usize>| {
-        let first = formulas.partition_point(|formula| formula.end <= range.start);
-        formulas[first..]
-            .iter()
-            .take_while(|formula| formula.start < range.end)
-            .fold(None, |whole: Option<std::ops::Range<usize>>, formula| {
-                Some(whole.map_or(formula.clone(), |whole| whole.start..formula.end))
-            })
-            .filter(|_| !range.is_empty())
-    };
-    if !ranges.iter().any(|range| touched(range).is_some()) {
-        return std::borrow::Cow::Borrowed(ranges);
-    }
-    let mut widened: Vec<std::ops::Range<usize>> = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let range = match touched(range) {
-            Some(whole) => range.start.min(whole.start)..range.end.max(whole.end),
-            None => range.clone(),
-        };
-        match widened.last_mut() {
-            Some(last) if !range.is_empty() && range.start <= last.end => {
-                last.end = last.end.max(range.end);
-            }
-            _ => widened.push(range),
-        }
-    }
-    std::borrow::Cow::Owned(widened)
-}
 /// Paints a paragraph shaped on the UI thread from `spans`: its inline
 /// surfaces, Find `matches` and `selection` washes, decorations, pull request
 /// glyphs and formulas, then its glyphs.
@@ -1805,7 +1771,7 @@ fn paint_shaped(
             renderer,
             theme,
             paragraph,
-            &whole_formulas(ranges, &formulas),
+            &math::whole(ranges, &formulas),
             translation,
             current,
         );
@@ -1814,7 +1780,7 @@ fn paint_shaped(
         paint_ranges(
             renderer,
             paragraph,
-            &whole_formulas(&[selection], &formulas),
+            &math::whole(&[selection], &formulas),
             translation,
             design::selection_wash(theme),
         );
@@ -1867,69 +1833,20 @@ fn paint_shaped(
         }
     }
     if let Some(inlines) = inlines {
-        draw_formulas(
+        math::draw_all(
             renderer,
             paragraph.buffer(),
             spans,
-            inlines,
+            &inlines.formulas,
             translation,
             formula_room,
             size,
             defaults.text_color,
             *viewport,
+            defaults.scale_factor,
         );
     }
     renderer.fill_paragraph(paragraph, position, defaults.text_color, *viewport);
-}
-
-/// Draws the formulas `inlines` places among the spans laid out in
-/// `buffer`, whose origin is at `origin`, each over its box where it starts,
-/// on its line's baseline, scaled to fit `room` when it is wider.
-pub(super) fn draw_formulas(
-    renderer: &mut cosmic::Renderer,
-    buffer: &iced::advanced::graphics::text::cosmic_text::Buffer,
-    spans: &[Span<'static, markdown::Uri>],
-    inlines: &markdown::Inlines,
-    origin: iced::Vector,
-    room: f32,
-    size: iced::Pixels,
-    text_color: iced::Color,
-    clip: Rectangle,
-) {
-    if inlines.formulas.is_empty() {
-        return;
-    }
-    let mut drawn = vec![false; inlines.formulas.len()];
-    for run in buffer.layout_runs() {
-        if run.line_top + run.line_height + origin.y < clip.y
-            || run.line_top + origin.y > clip.y + clip.height
-        {
-            continue;
-        }
-        for glyph in run.glyphs {
-            let Ok(found) = inlines
-                .formulas
-                .binary_search_by_key(&glyph.metadata, |(span, _)| *span)
-            else {
-                continue;
-            };
-            // The box is the formula's first glyph; the rest take no room.
-            if std::mem::replace(&mut drawn[found], true) {
-                continue;
-            }
-            let span = spans.get(glyph.metadata);
-            math::draw(
-                renderer,
-                &inlines.formulas[found].1,
-                origin.x + glyph.x.min(glyph.x + glyph.w),
-                origin.y + run.line_y,
-                room,
-                span.and_then(|span| span.size).unwrap_or(size).0,
-                math::ink(span.and_then(|span| span.color), text_color),
-                clip,
-            );
-        }
-    }
 }
 
 impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
@@ -2208,20 +2125,9 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
             && formula.display
             && let Some(span) = self.spans.get(*span_index)
         {
-            let text_size = span.size.unwrap_or(self.size).0;
-            let fit = formula.fit_scale(room.get(), text_size);
-            if (fit - 1.0).abs() >= f32::EPSILON {
-                let line = match iced::widget::text::LineHeight::default() {
-                    iced::widget::text::LineHeight::Relative(line) => line,
-                    iced::widget::text::LineHeight::Absolute(_) => 1.3,
-                };
+            if let Some(fitted) = formula.fitted(span, room.get(), self.size) {
                 let mut scaled = self.spans.to_vec();
-                scaled[*span_index] = span
-                    .clone()
-                    .inline_box(formula.advance() * fit)
-                    .line_height(iced::widget::text::LineHeight::Relative(
-                        formula.line_height_scaled(line, fit),
-                    ));
+                scaled[*span_index] = fitted;
                 scaled.into()
             } else {
                 self.spans.clone()

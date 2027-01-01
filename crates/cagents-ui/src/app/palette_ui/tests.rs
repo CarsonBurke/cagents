@@ -75,44 +75,28 @@ fn a_dialog_a_palette_entry_opens_hands_tab_back_when_it_closes() {
     assert!(app.core.keyboard_nav(), "the reader's choice is restored");
 }
 
-/// The row Enter takes stands off the row under the pointer: it is
-/// tinted with the accent, the hovered row only with the text color, so
-/// the two differ in hue and the hovered one is nearer a plain row, in
-/// the light theme as in the dark, where neutral shades sit close.
+/// One result is highlighted, whichever of the pointer and the keys moved
+/// last: the pointer moves the row Enter takes and draws nothing of its own.
 #[test]
-fn the_selected_row_stands_off_a_hovered_one() {
-    let fill = |style: cosmic::widget::button::Style| match style.background {
-        Some(cosmic::iced::Background::Color(color)) => color,
-        _ => cosmic::iced::Color::TRANSPARENT,
-    };
+fn the_pointer_moves_the_row_enter_takes() {
     for theme in [cosmic::Theme::light(), cosmic::Theme::dark()] {
-        let cosmic::theme::Button::Custom { active, .. } = palette_row_style(true) else {
+        let cosmic::theme::Button::Custom { hovered, .. } = sidebar::navigation_row_style(false)
+        else {
             unreachable!("palette rows are custom styled");
         };
-        let cosmic::theme::Button::Custom { hovered, .. } = palette_row_style(false) else {
-            unreachable!("palette rows are custom styled");
-        };
-        // Over the palette's surface, as drawn.
-        let ground = crate::design::floating_fill(&theme);
-        let over = |fill: cosmic::iced::Color| crate::design::mix(ground, fill, fill.a);
-        let chroma = |color: cosmic::iced::Color| {
-            color.r.max(color.g).max(color.b) - color.r.min(color.g).min(color.b)
-        };
-        let plain = over(cosmic::iced::Color::TRANSPARENT);
-        let hovered = over(fill(hovered(false, &theme)));
-        let selected = over(fill(active(false, &theme)));
-        assert!(
-            chroma(selected) > chroma(hovered) + 0.04,
-            "the selected row is tinted, the hovered one neutral: {selected:?}, {hovered:?}"
-        );
-        let distance = |a: cosmic::iced::Color, b: cosmic::iced::Color| {
-            ((a.r - b.r).powi(2) + (a.g - b.g).powi(2) + (a.b - b.b).powi(2)).sqrt()
-        };
-        assert!(
-            distance(hovered, plain) < distance(selected, hovered),
-            "plain {plain:?}, hovered {hovered:?}, selected {selected:?}"
-        );
+        assert_eq!(hovered(false, &theme).background, None);
     }
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    drop(app.update(Message::Palette(Action::Open)));
+    assert_eq!(app.selected_palette_index(), Some(0));
+    drop(app.update(Message::Palette(Action::Pointed(1))));
+    assert_eq!(app.selected_palette_index(), Some(1));
+    drop(app.step_palette_selection(ListStep::Next));
+    assert_eq!(
+        app.selected_palette_index(),
+        Some(2),
+        "the keys go on from it"
+    );
 }
 
 #[test]
@@ -148,7 +132,7 @@ fn a_focused_row_draws_the_focus_ring_apart_from_its_selection_fill() {
     for selected in [false, true] {
         let cosmic::theme::Button::Custom {
             active, hovered, ..
-        } = palette_row_style(selected)
+        } = sidebar::navigation_row_style(selected)
         else {
             unreachable!("palette rows are custom styled");
         };
@@ -620,15 +604,20 @@ fn a_press_beyond_the_palette_only_closes_it() {
 }
 
 #[test]
-fn a_dismissal_cancels_a_shortcut_being_recorded() {
+fn opening_the_palette_ends_a_shortcut_being_recorded() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app.settings.keyboard_shortcuts.clone();
-    drop(app.update(Message::Palette(Action::Record(
-        SettingsField::ShortcutCommandPalette,
-    ))));
-    assert!(app.palette.is_open() && app.palette_records_keys());
+    drop(
+        app.update(Message::Palette(Action::Record(Recording::another(
+            SettingsField::ShortcutCommandPalette,
+        )))),
+    );
+    assert!(app.palette_records_keys());
+    assert!(!app.palette.is_open(), "the settings draw it");
+    drop(app.update(Message::Palette(Action::Open)));
+    assert!(app.palette.is_open() && !app.palette_records_keys());
     drop(app.update(Message::Palette(Action::Dismiss)));
-    assert!(!app.palette.is_open() && !app.palette_records_keys());
+    assert!(!app.palette.is_open());
     assert_eq!(app.settings.keyboard_shortcuts, before);
     // Nothing open, a stray dismissal changes nothing.
     drop(app.update(Message::Palette(Action::Dismiss)));
@@ -1079,27 +1068,6 @@ fn captured_new_tab_shortcut_creates_a_thread_once_and_respects_modals() {
     }
 }
 
-#[test]
-fn closing_shortcut_recording_dismisses_the_modal_and_preserves_the_binding() {
-    let mut app = super::super::tests::context_inspector_test_app(true);
-    let before = app
-        .settings_ui
-        .draft
-        .shortcut_value(Command::CommandPalette)
-        .unwrap()
-        .to_owned();
-    let _ = app.update_palette(Action::Record(SettingsField::ShortcutCommandPalette));
-    assert!(app.palette.is_open());
-    let _ = app.update_palette(Action::Close);
-    assert!(!app.palette.is_open());
-    assert_eq!(
-        app.settings_ui
-            .draft
-            .shortcut_value(Command::CommandPalette)
-            .unwrap(),
-        before
-    );
-}
 /// An application page has no inspector, so the palette offers no
 /// command to toggle one there.
 #[test]
@@ -1308,8 +1276,8 @@ fn what_is_typed_finds_what_it_means_first() {
         ("next workspace", "Next channel or worktree"),
         ("previous workspace", "Previous channel or worktree"),
         ("fix login", "Open channel: Fix the login page · cagents"),
-        ("new worktree", "New worktree…"),
-        ("worktree", "New worktree…"),
+        ("new worktree", "New worktree"),
+        ("worktree", "New worktree"),
         ("browser", super::super::start_ui::NEW_BROWSER),
         ("copy path", "Copy path"),
         ("onboard", "Open channel: New onboarding · cagents"),
@@ -1633,10 +1601,10 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let empty = context_inspector_test_app(false);
     assert!(offers(&empty, NEW_BROWSER), "a page needs nothing open");
     for idle in [
-        "New worktree…",
+        "New worktree",
         "Copy path",
         "Close other panes",
-        "Fork chat…",
+        "Fork chat",
     ] {
         assert!(!offers(&empty, idle), "{idle}: nothing is open");
     }
@@ -1648,7 +1616,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
     let (_, _, message) = app
         .palette_entries()
         .into_iter()
-        .find(|(label, ..)| label.as_str() == "New worktree…")
+        .find(|(label, ..)| label.as_str() == "New worktree")
         .unwrap();
     assert!(matches!(
         message,
@@ -1656,7 +1624,7 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
             if project_id == project.id && repository == project.repository
     ));
     app.sidebar_model.projects[0].kind = ProjectKind::Folder;
-    assert!(!offers(&app, "New worktree…"), "a folder has no worktrees");
+    assert!(!offers(&app, "New worktree"), "a folder has no worktrees");
     // An application page works in no folder.
     drop(app.open_utility_card(CardKind::Settings));
     assert!(!offers(&app, "Copy path"));
@@ -1673,11 +1641,11 @@ fn a_menu_s_command_is_offered_only_where_it_applies() {
 
     let mut chat = context_inspector_test_app(false);
     let card = draft_chat(&mut chat);
-    assert!(!offers(&chat, "Fork chat…"), "nothing was said yet");
+    assert!(!offers(&chat, "Fork chat"), "nothing was said yet");
     set_forkable(&mut chat, card, false);
-    assert!(offers(&chat, "Fork chat…"));
+    assert!(offers(&chat, "Fork chat"));
     set_forkable(&mut chat, card, true);
-    assert!(!offers(&chat, "Fork chat…"), "a turn is under way");
+    assert!(!offers(&chat, "Fork chat"), "a turn is under way");
 }
 
 #[test]
@@ -3399,5 +3367,110 @@ fn deleting_slash_on_large_workspace_virtualizes_results_without_rebuilding_cand
         buttons,
         built.len(),
         "only the virtualized viewport window of rows should mount"
+    );
+}
+
+#[test]
+fn palette_offers_rename_and_delete_for_active_channel_only() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let has_label = |app: &Cagents, label: &str| {
+        app.palette_entries()
+            .into_iter()
+            .any(|(entry_label, _, _)| entry_label == label)
+    };
+    assert!(!has_label(&app, "Rename channel"));
+    assert!(!has_label(&app, "Delete channel"));
+
+    let project_id = ProjectId::new();
+    let channel_id = crate::model::ChannelId::new();
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            project_id,
+            crate::repository::RepositoryId::new(),
+            "Acme".into(),
+            "/tmp/acme".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel_id,
+            project_id,
+            title: "Release".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            checkout: None,
+            cards: Vec::new(),
+            focused: None,
+        });
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel_id);
+
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Rename channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::RenameChannel(id)) if *id == channel_id
+                )
+        }),
+        "Rename channel should be offered for the active channel"
+    );
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Delete channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::DeleteChannel { channel_id: id })
+                        if *id == channel_id
+                )
+        }),
+        "Delete channel should be offered for the active channel"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn palette_gates_import_browser_logins_and_relabels_new_browser_when_unavailable() {
+    use crate::capability::{BrowserUnavailable, MissingWaylandProtocols};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "New browser" && matches!(message, Message::NewBrowser)
+        }),
+        "integrated Linux build should offer New browser when available"
+    );
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Import browser logins"
+                && matches!(
+                    message,
+                    Message::BrowserImport(browser_import_ui::Action::Open)
+                )
+        }),
+        "integrated Linux build should offer Import browser logins when available"
+    );
+
+    let missing = MissingWaylandProtocols::from_advertised([]);
+    drop(app.browser_factory_unavailable(BrowserUnavailable::MissingProtocols(missing)));
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Open in system browser" && matches!(message, Message::NewBrowser)
+        }),
+        "unavailable Linux browser should relabel New browser to Open in system browser"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(label, _, _)| label == "New browser" || label == "Import browser logins"),
+        "unavailable Linux browser must hide New browser and Import browser logins"
     );
 }

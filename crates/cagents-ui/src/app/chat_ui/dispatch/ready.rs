@@ -466,12 +466,15 @@ impl Cagents {
                     // A provider that ended took its queue with it,
                     // whichever daemon starts the next one.
                     let previous = runtime.latest_snapshot();
-                    offered_again = previous.exited
+                    let detached = runtime.lost_attachment();
+                    offered_again = (previous.exited || detached)
                         && runtime.session.id == session.id
                         && runtime.session.owned_codex_listener.is_some();
                     let mut asked_back = Vec::new();
-                    let ended =
-                        previous.exited || runtime.resume_failed || resumed_source.is_some();
+                    let ended = previous.exited
+                        || detached
+                        || runtime.resume_failed
+                        || resumed_source.is_some();
                     // One daemon goes on from another under the same proof, by
                     // its turn. Only a provider in a process of its own lives
                     // on, and one started in its place counts its turns anew.
@@ -486,9 +489,10 @@ impl Cagents {
                         };
                     // What went over the lost connection goes again, where the
                     // chat can tell what it has.
-                    let goes_again = runtime.reconnects_quietly()
-                        || runtime.commands.has_put_off()
-                        || runtime.commands.awaits_chat();
+                    let goes_again = !detached
+                        && (runtime.reconnects_quietly()
+                            || runtime.commands.has_put_off()
+                            || runtime.commands.awaits_chat());
                     if ended || other_daemon {
                         runtime.end_recalls(&previous);
                         for message in runtime.waiting_messages_in(&previous) {
@@ -688,14 +692,16 @@ impl Cagents {
                     if stopped_in_place || offered_again {
                         restored_waiting |= runtime.restore_confirmed_queue(
                             &snapshot,
-                            &waiting,
+                            &[QueueForDraft::of(&runtime.session, &waiting)],
                             RecoveredDelivery::Uncertain,
+                            &mut self.chat_ui.returned_queue_messages,
                         );
                     } else {
-                        runtime.restore_waiting(waiting);
+                        runtime.restore_waiting(waiting, &mut self.chat_ui.returned_queue_messages);
                     }
                     if !completed_here {
-                        restored_waiting |= runtime.restore_exited_queue();
+                        restored_waiting |=
+                            runtime.restore_exited_queue(&mut self.chat_ui.returned_queue_messages);
                     }
                 }
                 if let Some(CardRuntime::Chat(runtime)) = self.cards.get(&target.card) {
@@ -759,12 +765,12 @@ impl Cagents {
                     self.restore_completed_chat_queues(target.card, completed, true);
                 // The draft that now holds them and the queue saved
                 // without them are written together.
-                if title.is_some_and(|title| self.adopt_conversation_title(target, title))
-                    || restored_waiting
-                    || draft_echo_settled
-                    || accepted_changed
-                {
+                let title_changed =
+                    title.is_some_and(|title| self.adopt_conversation_title(target, title));
+                if restored_waiting || draft_echo_settled {
                     self.persist();
+                } else if title_changed || accepted_changed {
+                    self.persist_reconstructible();
                 }
                 if let Some((name, source)) = channel_name {
                     self.publish_observed_channel_name(target, name, source);
@@ -1225,6 +1231,23 @@ impl Cagents {
                     failure.recovery = chat::Recovery::Blocked;
                     failure.message = unnamed_agent_conversation(&attempt.session);
                 }
+                // The daemon refuses to join a chat it doesn't have as firmly
+                // as one it won't let in. Nothing is running that this window
+                // has to be let in to, so it is a saved chat like any other,
+                // which a message goes on with.
+                if failure.recovery == chat::Recovery::Blocked
+                    && attempt.intent == chat::Intent::RestoreExisting
+                    && self.card_never_attached(target.card)
+                    && reattach::says_not_running(&failure.message)
+                {
+                    failure.recovery = chat::Recovery::Retry;
+                }
+                // A message sent while this only asked to join the chat goes
+                // on waiting: the next attempt starts the agent for it.
+                let restores_next = self.join_becomes_restore(target, &failure);
+                if restores_next {
+                    failure.recovery = chat::Recovery::Retry;
+                }
                 let blocked = if unnamed_agent {
                     Some(blocked_recovery::Reopen::UnnamedAgent)
                 } else if account_source.is_none()
@@ -1240,6 +1263,8 @@ impl Cagents {
                         .is_some()
                 {
                     Some(blocked_recovery::Reopen::ProjectClosed(attempt.intent))
+                } else if self.join_refused(target, &attempt, &failure) {
+                    Some(blocked_recovery::Reopen::NotAttached)
                 } else {
                     blocked_recovery::Reopen::of(failure.recovery)
                 };
@@ -1279,19 +1304,49 @@ impl Cagents {
                 } else {
                     self.chat_ui.fresh_offers.remove(&target.card);
                 }
+                // The window goes on asking for a chat that it was to attach
+                // by itself. One that isn't running has nothing to attach.
+                let coming_up = failure.is_ownership_changing();
+                // No daemon has answered for it yet, so restoring it is still
+                // owed and is done once one is there.
+                let owed = matches!(
+                    attempt.intent,
+                    chat::Intent::Restore | chat::Intent::RestoreExisting
+                ) && failure.recovery == chat::Recovery::Unreached
+                    && self
+                        .card_endpoint(target.card)
+                        .is_ok_and(|endpoint| !endpoint.is_remote());
+                let asks_again = (owed
+                    || matches!(
+                        failure.recovery,
+                        chat::Recovery::Retry | chat::Recovery::Busy | chat::Recovery::Unresponsive
+                    ))
+                    && !account_removed
+                    && attempt.shared_attachment.is_none()
+                    && !attempt.upgrade_unsaved
+                    && matches!(
+                        attempt.intent,
+                        chat::Intent::Restore | chat::Intent::RestoreExisting
+                    )
+                    && !reattach::says_not_running(&failure.message);
                 // A chat that only couldn't be reached, or that stopped with
                 // its service, still has its saved conversation to read, so
                 // it opens as one that isn't connected rather than as a pane
                 // that failed.
                 // One another window handed over, or whose place couldn't be
                 // saved, was reached: that failure stays the pane's own.
-                if matches!(
-                    failure.recovery,
-                    chat::Recovery::Retry
-                        | chat::Recovery::DaemonLost
-                        | chat::Recovery::UpdateStopped
-                        | chat::Recovery::AfterRestart
-                ) && !account_removed
+                if (owed
+                    || matches!(
+                        failure.recovery,
+                        chat::Recovery::Retry
+                            | chat::Recovery::Busy
+                            | chat::Recovery::Unresponsive
+                            | chat::Recovery::DaemonLost
+                            | chat::Recovery::UpdateStopped
+                            | chat::Recovery::RecheckOwner
+                            | chat::Recovery::AfterRestart
+                    ))
+                    && !account_removed
                     && attempt.shared_attachment.is_none()
                     && !attempt.upgrade_unsaved
                     && matches!(
@@ -1300,11 +1355,13 @@ impl Cagents {
                             | chat::Intent::RestoreExisting
                             | chat::Intent::RetryStart
                     )
-                    && self.opens_unconnected(target.card, &attempt.session)
+                    && (self.opens_unconnected(target.card, &attempt.session)
+                        || (asks_again && self.opens_to_connect(target.card, &attempt.session)))
+                    || (blocked == Some(blocked_recovery::Reopen::NotAttached)
+                        && self.opens_to_connect(target.card, &attempt.session))
                 {
                     self.open_unconnected_chat(target, attempt.session.clone());
                 }
-                let coming_up = failure.is_ownership_changing();
                 let switch_notice = if let Some(CardRuntime::Chat(runtime)) =
                     self.cards.get_mut(&target.card)
                 {
@@ -1321,11 +1378,18 @@ impl Cagents {
                     runtime.resume_failed =
                         attempt.intent == chat::Intent::Resume && runtime.resumes_in_place();
                     runtime.set_disconnected(!runtime.resume_failed);
+                    // One its reader asked for, or sent a message with, says
+                    // that it failed and offers Retry.
+                    let asks_again = asks_again
+                        && matches!(
+                            runtime.connect,
+                            saved_view::Connect::Unasked | saved_view::Connect::Restoring
+                        );
                     if failure.recovery == chat::Recovery::Fresh {
                         // Connecting again wouldn't help, so the pane's line
                         // offers a new chat instead.
                         runtime.connect = saved_view::Connect::default();
-                    } else {
+                    } else if !restores_next {
                         runtime.connect.fail();
                     }
                     runtime.retry_saved_view();
@@ -1340,6 +1404,7 @@ impl Cagents {
                             failure.recovery,
                             chat::Recovery::Fresh
                                 | chat::Recovery::Blocked
+                                | chat::Recovery::RecheckOwner
                                 | chat::Recovery::AfterRestart
                                 | chat::Recovery::Account(_)
                                 | chat::Recovery::AccountSwitchSourceClosed
@@ -1348,19 +1413,24 @@ impl Cagents {
                     {
                         runtime.clear_stop_on_return();
                     }
-                    self.end_idle_resume(target);
-                    let given_up = if quiet {
+                    if restores_next {
+                        self.restore_for_message(target);
+                    } else {
+                        self.end_idle_resume(target);
+                    }
+                    let given_up = if quiet || restores_next {
                         Task::none()
                     } else {
                         self.observe_agent_activity_for_card(target.card, None);
                         self.give_up_put_off(target)
                     };
-                    let coming_up = if coming_up {
-                        self.chat_still_coming_up(target.card, Instant::now())
+                    let again = if asks_again || coming_up {
+                        let answered = !owed && failure.recovery != chat::Recovery::Unresponsive;
+                        self.chat_not_let_in(target.card, answered, Instant::now())
                     } else {
                         Task::none()
                     };
-                    Task::batch([given_up, coming_up])
+                    Task::batch([given_up, again])
                 } else if matches!(
                     self.card_state(target.card).map(|state| &state.kind),
                     Some(CardKind::Chat(_))
@@ -1378,7 +1448,11 @@ impl Cagents {
                             message: failure.message.clone(),
                         },
                     );
-                    if update_refused || blocked.is_some_and(blocked_recovery::Reopen::reopens) {
+                    let elsewhere =
+                        self.card_elsewhere(target.card) || crate::device::selected().is_some();
+                    if update_refused
+                        || blocked.is_some_and(|reopen| reopen.reopens_from(elsewhere))
+                    {
                         // The pane says what the update did to it and
                         // offers what works now, so an error that it
                         // could not reopen would only alarm.

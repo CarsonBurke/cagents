@@ -282,7 +282,7 @@ pub fn read_pull_request_branch(
     if lands {
         let why = if to.same {
             "it is the branch work lands on. Put your commits on a branch of their own first: \
-             choose New worktree from this branch… in the worktree's menu"
+             choose “New worktree from this branch” in the worktree's menu"
                 .to_owned()
         } else {
             format!(

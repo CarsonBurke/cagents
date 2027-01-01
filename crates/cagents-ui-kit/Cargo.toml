@@ -34,6 +34,8 @@ unicode-casefold.workspace = true
 unicode-linebreak.workspace = true
 unicode-segmentation.workspace = true
 unicode-width.workspace = true
+# Glyph outlines for math, from the KaTeX fonts; the UI graph already has it.
+ab_glyph = "0.2.32"
 async-channel.workspace = true
 async-lsp = { version = "0.2.4", default-features = false, features = ["omni-trait", "tracing"] }
 blake3.workspace = true
@@ -65,14 +67,17 @@ libc.workspace = true
 # Pinned to the version `async-lsp` 0.2.4 depends on so protocol types unify.
 lsp-types = "0.95"
 notify.workspace = true
-# Named for its default features alone, which the transcript's math fonts turn
-# on. With them, and `wayland-client`'s below, every UI command compiles the
-# same Iced, libcosmic and kit; `check:isolation` compares the commands.
-phf.workspace = true
 pulldown-cmark.workspace = true
 # Draws the code a phone scans to pair. Without default features it has no
 # dependencies; only the UI resolves it.
 qrcode = { version = "0.15", default-features = false, features = ["std"] }
+# Math typesetting: RaTeX, a Rust port of KaTeX, with KaTeX's fonts embedded.
+# Without mhchem, whose chemistry notation brings two regex engines.
+ratex-font = "0.1.16"
+ratex-katex-fonts = "0.1.16"
+ratex-layout = { version = "0.1.16", default-features = false }
+ratex-parser = { version = "0.1.16", default-features = false }
+ratex-types = "0.1.16"
 mermaid-rs-renderer = { version = "0.3.1", default-features = false }
 resvg = { version = "0.45.1", default-features = false, features = ["text"] }
 # 0.21.2 stopped recursing into each element, which overflowed the stack.
@@ -83,6 +88,8 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
+# Math rasters; the UI graph already has it, through libcosmic.
+tiny-skia = "0.11.4"
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 tracing.workspace = true
@@ -99,8 +106,13 @@ libcosmic = { workspace = true, features = ["wayland", "x11"] }
 ashpd = { workspace = true, features = ["tokio", "wayland", "open_uri", "settings", "trash"] }
 # Reads the command line of a desktop entry; already in the lockfile through cc.
 shlex = "2.0.1"
-# Named for what the application turns on, as `phf` is.
+# Named for what the application turns on, so that every UI command compiles
+# the same Iced, libcosmic and kit; `check:isolation` compares the commands.
 wayland-client = { workspace = true, features = ["system"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+# Says where the fonts are; already in the resolved graph through fontdb.
+fontconfig-parser = { version = "0.5.8", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Moves a file or folder to the Trash; winit already links these versions.
@@ -111,6 +123,8 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 cagents-source-control = { path = "../cagents-source-control", features = ["ui"] }
 # The shared library's test fixtures, which these tests also use.
 cagents = { path = "../..", default-features = false, features = ["ui", "test-support"] }
+# Tests of the vendored syntect inspect the same expression trees as its parser.
+fancy-regex = "0.22.0"
 # What the vendored syntect says about patterns is checked against it.
 regex-syntax = "0.8"
 tokio = { workspace = true, features = ["test-util"] }

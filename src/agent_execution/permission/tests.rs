@@ -24,8 +24,9 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
                     assert!(
                         matches!(
                             (level, provider),
-                            (PortablePermission::ReadOnly, Provider::Muse | Provider::Omp)
+                            (PortablePermission::ReadOnly, Provider::Omp)
                                 | (PortablePermission::Edit, Provider::Muse)
+                                | (_, Provider::OpenCode)
                         ),
                         "unexpected refusal for {provider:?} {name}: {message}"
                     );
@@ -45,9 +46,15 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
         (Provider::Claude, "plan"),
         (Provider::Codex, "untrusted/read-only"),
         (Provider::Codex, "on-request/read-only"),
+        (Provider::Muse, crate::agent::muse::READ_ONLY),
     ] {
         let ceiling = Ceiling::confirmed(provider, Some(mode));
-        for child in [Provider::Claude, Provider::Codex, Provider::Antigravity] {
+        for child in [
+            Provider::Claude,
+            Provider::Codex,
+            Provider::Antigravity,
+            Provider::Muse,
+        ] {
             let named = PortablePermission::ReadOnly.resolve(child).unwrap();
             assert_eq!(
                 ceiling.child(child, Some(named)).as_deref(),
@@ -76,6 +83,93 @@ fn portable_permissions_resolve_without_escalating_and_respect_ceilings() {
 }
 
 #[test]
+fn muse_portable_permissions_cover_acp_and_terminal_launch_paths() {
+    use crate::agent::muse::READ_ONLY as MUSE_READ_ONLY;
+    use crate::chat::{apply_acp_permission_mode, apply_terminal_permission_mode};
+    use crate::model::LaunchRecipe;
+
+    assert_eq!(
+        PortablePermission::ReadOnly.resolve(Provider::Muse),
+        Ok(MUSE_READ_ONLY)
+    );
+    assert_eq!(
+        PortablePermission::Ask.resolve(Provider::Muse),
+        Ok("manual")
+    );
+    assert_eq!(
+        PortablePermission::Full.resolve(Provider::Muse),
+        Ok("bypassPermissions")
+    );
+    let edit_err = PortablePermission::Edit
+        .resolve(Provider::Muse)
+        .unwrap_err();
+    assert!(
+        edit_err.contains("edit-only"),
+        "Edit must remain explicitly refused for Muse: {edit_err}"
+    );
+
+    let blank = || LaunchRecipe {
+        program: "muse".into(),
+        arguments: Vec::new(),
+        working_directory: "/work".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+
+    // ACP launch path: ReadOnly maps to dontAsk + --disable-write --disable-shell.
+    let mut acp_ro = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_ro,
+        Provider::Muse,
+        MUSE_READ_ONLY
+    ));
+    assert_eq!(
+        acp_ro.arguments,
+        [
+            "--approval-mode",
+            "dontAsk",
+            "--disable-write",
+            "--disable-shell"
+        ]
+    );
+
+    // ACP launch path: Ask -> untrusted, Full -> never.
+    let mut acp_ask = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_ask,
+        Provider::Muse,
+        "manual"
+    ));
+    assert_eq!(acp_ask.arguments, ["--approval-mode", "untrusted"]);
+
+    let mut acp_full = blank();
+    assert!(apply_acp_permission_mode(
+        &mut acp_full,
+        Provider::Muse,
+        "bypassPermissions"
+    ));
+    assert_eq!(acp_full.arguments, ["--approval-mode", "never"]);
+
+    // Terminal handoff path: Ask and Full translate cleanly; ReadOnly is explicitly refused
+    // because Muse's TUI has no `denyUnmatched`/`dontAsk` mode.
+    let mut term_ask = blank();
+    assert!(apply_terminal_permission_mode(&mut term_ask, Provider::Muse, Some("manual")).is_ok());
+    assert_eq!(term_ask.arguments, ["--approval-mode", "untrusted"]);
+
+    let mut term_full = blank();
+    assert!(
+        apply_terminal_permission_mode(&mut term_full, Provider::Muse, Some("bypassPermissions"))
+            .is_ok()
+    );
+    assert_eq!(term_full.arguments, ["--approval-mode", "never"]);
+
+    let mut term_ro = blank();
+    assert!(
+        apply_terminal_permission_mode(&mut term_ro, Provider::Muse, Some(MUSE_READ_ONLY)).is_err()
+    );
+}
+
+#[test]
 fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
     let providers = [
         Provider::Omp,
@@ -83,6 +177,7 @@ fn a_stated_ceiling_reads_back_as_the_same_ceiling() {
         Provider::Codex,
         Provider::Antigravity,
         Provider::Muse,
+        Provider::OpenCode,
     ];
     let mut ceilings = vec![Ceiling::unknown()];
     for provider in providers {
@@ -181,6 +276,7 @@ fn every_rankable_mode_reaches_its_tier() {
         (Provider::Antigravity, "acceptEdits", AutoEdit),
         (Provider::Antigravity, "accept-edits", AutoEdit),
         (Provider::Antigravity, "auto", AutoRun),
+        (Provider::Muse, "dontAsk/read-only", ReadOnly),
         (Provider::Muse, "dontAsk", Ask),
         (Provider::Muse, "manual", Ask),
         (Provider::Muse, "untrusted", Ask),
@@ -800,7 +896,7 @@ fn an_omitted_mode_never_exceeds_the_lead() {
                 assert!(
                     Mode::strictest(provider)
                         .iter()
-                        .all(|mode| mode.reach() > lead.tier()),
+                        .all(|mode| mode.reach(provider) > lead.tier()),
                     "{lead:?} starting {provider:?}"
                 );
                 continue;
@@ -818,11 +914,11 @@ fn an_omitted_mode_never_exceeds_the_lead() {
             if lead.provider != Some(provider) {
                 let highest = Mode::strictest(provider)
                     .iter()
-                    .map(|mode| mode.reach())
+                    .map(|mode| mode.reach(provider))
                     .filter(|reach| *reach <= lead.tier())
                     .max();
                 assert_eq!(
-                    Some(mode.reach()),
+                    Some(mode.reach(provider)),
                     highest,
                     "{lead:?} starting {provider:?}"
                 );
@@ -2781,6 +2877,217 @@ fn omp_write_gives_edits_and_takes_a_lead_where_nothing_asks() {
             .child(Provider::Omp, Some("write"))
             .is_ok()
     );
+}
+
+/// OpenCode runs commands without asking in every mode it has, so only a
+/// session where nothing asks starts one, or an OpenCode agent in a mode no
+/// looser than its own.
+#[test]
+fn only_a_lead_where_nothing_asks_starts_opencode() {
+    for (provider, mode) in [
+        (Provider::Claude, "plan"),
+        (Provider::Claude, "dontAsk"),
+        (Provider::Claude, "default"),
+        (Provider::Claude, "acceptEdits"),
+        (Provider::Claude, "auto"),
+        (Provider::Codex, "untrusted/read-only"),
+        (Provider::Codex, "never/workspace-write"),
+        (Provider::Antigravity, "default"),
+        (Provider::Muse, "manual"),
+        (Provider::Omp, "always-ask"),
+        (Provider::Omp, "write"),
+    ] {
+        let lead = Ceiling::confirmed(provider, Some(mode));
+        for requested in [None, Some("plan"), Some("default"), Some("build")] {
+            assert!(
+                lead.child(Provider::OpenCode, requested).is_err(),
+                "{provider:?} {mode} {requested:?}"
+            );
+        }
+    }
+    assert!(
+        Ceiling::unknown()
+            .child(Provider::OpenCode, Some("plan"))
+            .is_err()
+    );
+    assert_eq!(
+        Ceiling::confirmed(Provider::Claude, Some("default")).child(Provider::OpenCode, None),
+        Err("This agent runs in default mode, and OpenCode has no mode that strict, so it can't start one.".into())
+    );
+    let free = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    assert_eq!(
+        free.child(Provider::OpenCode, None).as_deref(),
+        Ok("default")
+    );
+    assert!(free.child(Provider::OpenCode, Some("plan")).is_ok());
+
+    // Its own children compare exactly, and it gives no other provider's
+    // agent more than asking: its settings may make it ask.
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    let plan = Ceiling::confirmed(Provider::OpenCode, Some("plan"));
+    assert_eq!(
+        build.child(Provider::OpenCode, None).as_deref(),
+        Ok("default")
+    );
+    assert!(build.child(Provider::OpenCode, Some("plan")).is_ok());
+    assert_eq!(plan.child(Provider::OpenCode, None).as_deref(), Ok("plan"));
+    assert!(plan.child(Provider::OpenCode, Some("default")).is_err());
+    assert_eq!(
+        build.child(Provider::Claude, None).as_deref(),
+        Ok("default")
+    );
+    assert!(build.child(Provider::Claude, Some("acceptEdits")).is_err());
+    assert_eq!(plan.child(Provider::Claude, None).as_deref(), Ok("plan"));
+    assert_eq!(asks(Provider::OpenCode, "default"), None);
+}
+
+/// Nor does a terminal running OpenCode get round that.
+#[cfg(feature = "host")]
+#[test]
+fn an_opencode_terminal_needs_a_lead_where_nothing_asks() {
+    let terminal = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "opencode".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    let claude = Ceiling::confirmed(Provider::Claude, Some("default"));
+    assert_eq!(
+        claude.terminal_child(&terminal(&["--agent", "plan"])),
+        Err("This agent runs in default mode, so it can't start a terminal running OpenCode in plan mode. Ask the person to start the terminal.".into())
+    );
+    let free = Ceiling::confirmed(Provider::Claude, Some("bypassPermissions"));
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    for (arguments, from_build) in [
+        (&["--agent", "build"][..], true),
+        (&["--agent", "plan"], true),
+        // Its settings choose the agent.
+        (&[], false),
+        // One of the person's own.
+        (&["--agent", "reviewer"], false),
+        // Approves what the mode would ask about.
+        (&["--agent", "build", "--auto"], false),
+    ] {
+        let terminal = terminal(arguments);
+        assert!(claude.terminal_child(&terminal).is_err(), "{arguments:?}");
+        assert_eq!(free.terminal_child(&terminal), Ok(()), "{arguments:?}");
+        assert_eq!(
+            build.terminal_child(&terminal).is_ok(),
+            from_build,
+            "{arguments:?}"
+        );
+    }
+}
+
+/// An OpenCode session in an agent cagents doesn't know may be held to less
+/// than Build is, so it starts no OpenCode agent of its own.
+#[cfg(feature = "host")]
+#[test]
+fn an_opencode_session_in_an_unknown_agent_starts_no_opencode() {
+    let launched = |arguments: &[&str]| crate::model::LaunchRecipe {
+        program: "opencode".into(),
+        arguments: arguments.iter().map(|&argument| argument.into()).collect(),
+        working_directory: "/".into(),
+        environment: Default::default(),
+        unset_environment: Default::default(),
+    };
+    for arguments in [&[][..], &["--agent", "build"], &["--agent", "plan"]] {
+        let recipe = launched(arguments);
+        for ceiling in [
+            Ceiling::conversation(Provider::OpenCode, Some("reviewer"), &recipe),
+            Ceiling::ended_conversation(Provider::OpenCode, "reviewer", &recipe),
+        ] {
+            assert_eq!(ceiling.tier(), Tier::Ask, "{arguments:?}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    ceiling.child(Provider::OpenCode, requested).is_err(),
+                    "{arguments:?} {requested:?}"
+                );
+            }
+        }
+    }
+    // One that confirmed its mode goes by that.
+    assert_eq!(
+        Ceiling::conversation(Provider::OpenCode, Some("default"), &launched(&[]))
+            .child(Provider::OpenCode, None)
+            .as_deref(),
+        Ok("default")
+    );
+    // A terminal goes by its command line, and its settings choose the agent
+    // when that names none.
+    assert!(
+        Ceiling::launched(&launched(&[]))
+            .child(Provider::OpenCode, None)
+            .is_err()
+    );
+    assert_eq!(
+        Ceiling::launched(&launched(&["--agent", "plan"]))
+            .child(Provider::OpenCode, None)
+            .as_deref(),
+        Ok("plan")
+    );
+}
+
+/// An OpenCode terminal stays within the agent that started it, also once
+/// that runs in a stricter mode than it did.
+#[test]
+fn an_opencode_session_under_another_agent_gives_no_more_than_that_one_does() {
+    let lead = |mode| Ceiling::confirmed(Provider::Claude, Some(mode));
+    for (mode, tier, claude) in [
+        ("default", Tier::Ask, "default"),
+        ("plan", Tier::ReadOnly, "plan"),
+    ] {
+        let own = Ceiling::confirmed(Provider::OpenCode, Some(mode));
+        for strict in ["default", "acceptEdits", "auto"] {
+            let held = own.clone().within(lead(strict));
+            assert_eq!(held.tier(), tier, "{mode} {strict}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    held.child(Provider::OpenCode, requested).is_err(),
+                    "{mode} {strict} {requested:?}"
+                );
+            }
+            assert_eq!(held.child(Provider::Claude, None).as_deref(), Ok(claude));
+            assert_eq!(Ceiling::from_stated(&held.stated()), Ok(held));
+        }
+        // Where nothing asks the lead, it keeps its own mode.
+        assert_eq!(own.clone().within(lead("bypassPermissions")), own);
+
+        // So it does not under an OpenCode agent cagents doesn't know,
+        // whichever of the two started the other, and whoever started both.
+        let unknown = Ceiling::confirmed(Provider::OpenCode, Some("reviewer"));
+        let bypass = lead("bypassPermissions");
+        for held in [
+            own.clone().within(unknown.clone()),
+            unknown.clone().within(own.clone()),
+            own.clone().within(unknown.clone()).within(bypass.clone()),
+            own.clone().within(bypass.clone()).within(unknown.clone()),
+            own.clone().within(bypass).within(lead("default")),
+        ] {
+            assert_eq!(held.tier(), tier, "{held:?}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    held.child(Provider::OpenCode, requested).is_err(),
+                    "{held:?} {requested:?}"
+                );
+            }
+        }
+    }
+    // Between its own modes, the stricter one counts.
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    let plan = Ceiling::confirmed(Provider::OpenCode, Some("plan"));
+    assert_eq!(build.clone().within(plan.clone()), plan);
+    assert_eq!(plan.clone().within(build), plan);
+
+    // Oh My Pi's `write` reaches further than its tier too.
+    let write = Ceiling::confirmed(Provider::Omp, Some("write"));
+    let held = write.clone().within(lead("acceptEdits"));
+    assert_eq!(held.tier(), Tier::AutoEdit);
+    assert!(held.child(Provider::Omp, Some("write")).is_err());
+    assert_eq!(held.child(Provider::Omp, None).as_deref(), Ok("always-ask"));
+    let yolo = Ceiling::confirmed(Provider::Omp, Some("yolo"));
+    assert_eq!(write.clone().within(yolo), write);
 }
 
 #[test]

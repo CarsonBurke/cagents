@@ -57,6 +57,12 @@ const MAX_LINKED_ADMIN_ENTRIES: usize = 8192;
 /// before evicting for it again. Capacity can return in another process
 /// meanwhile, but every eviction rewatches and rescans all content.
 const EVICTION_RETRY: Duration = Duration::from_secs(10 * 60);
+/// How often a watched worktree that is not [`Interest::Inspected`] reports
+/// paths the index does not track (such as an ignored log written beside
+/// tracked files). Only `git status` tells untracked and ignored files apart,
+/// so pacing inside the monitor keeps noisy writes from running Git or waking
+/// the owner on every write.
+pub const UNTRACKED_PACE: Duration = Duration::from_secs(15);
 
 #[cfg(target_os = "linux")]
 fn directory_budget() -> usize {
@@ -244,10 +250,9 @@ impl Project {
         changed: &BTreeSet<WorktreeId>,
         interest: &dyn Fn(WorktreeId) -> Interest,
     ) -> Result<Self, String> {
-        let polling = filesystem(&common_dir)
-            .map_err(|error| error.to_string())?
-            .omits_events()
-            .then(|| REMOTE_EVENTS.to_owned());
+        let common_fs = filesystem(&common_dir).map_err(|error| error.to_string())?;
+        let polling = common_fs.omits_events().then(|| REMOTE_EVENTS.to_owned());
+        let common_reports_rewrites = common_fs.reports_rewrites();
         let retained = previous
             .into_iter()
             .flat_map(|previous| &previous.worktrees)
@@ -321,31 +326,44 @@ impl Project {
             } else {
                 None
             };
-            let census = match old.filter(|old| {
+            let unchanged_index = old.filter(|old| {
                 old.git_dir == git_dir
                     && old.interest.watches_files()
-                    && index.is_some_and(|identity| {
-                        old.index == index
-                            || index::matches_census(
-                                &index_path,
-                                identity,
-                                record.head_oid.as_deref(),
-                                &old.census,
-                            )
-                    })
-            }) {
-                Some(old) => old.census.clone(),
-                None => {
-                    let paths = git
-                        .index_paths(&record.path, cancellation)
-                        .map_err(|error| error.to_string())?;
-                    Census::new(
-                        paths.paths.iter().map(|path| path.as_os_str().as_bytes()),
-                        paths.gitlinks,
-                        directories.get_or_insert_with(|| {
-                            Directories::of(retained.values().map(|worktree| &worktree.census))
-                        }),
+                    && index.is_some()
+                    && old.index == index
+            });
+            let census = if let Some(old) = unchanged_index {
+                old.census.clone()
+            } else {
+                let prior = old
+                    .filter(|old| old.git_dir == git_dir && old.interest.watches_files())
+                    .map(|old| &old.census);
+                match index.and_then(|identity| {
+                    index::read_census(
+                        &index_path,
+                        identity,
+                        record.head_oid.as_deref(),
+                        prior,
+                        &mut directories,
+                        || Directories::of(retained.values().map(|worktree| &worktree.census)),
                     )
+                }) {
+                    Some(index::IndexCensus::Unchanged) => prior
+                        .expect("unchanged index census requires a prior census")
+                        .clone(),
+                    Some(index::IndexCensus::Built(census)) => census,
+                    None => {
+                        let paths = git
+                            .index_paths(&record.path, cancellation)
+                            .map_err(|error| error.to_string())?;
+                        Census::new(
+                            paths.paths.iter().map(|path| path.as_os_str().as_bytes()),
+                            paths.gitlinks,
+                            directories.get_or_insert_with(|| {
+                                Directories::of(retained.values().map(|worktree| &worktree.census))
+                            }),
+                        )
+                    }
                 }
             };
             let worktree_polling = if census.submodules {
@@ -364,8 +382,14 @@ impl Project {
                 polling: worktree_polling,
             });
         }
-        let administration = LinkedAdministration::read(&common_dir, &worktrees)
-            .map_err(|error| error.to_string())?;
+        let administration = LinkedAdministration::read_or_reuse(
+            &common_dir,
+            &worktrees,
+            previous.map(|project| project.worktrees.as_slice()),
+            previous.and_then(|project| project.administration.as_ref()),
+            common_reports_rewrites,
+        )
+        .map_err(|error| error.to_string())?;
         Ok(Self {
             id,
             common_dir,
@@ -468,19 +492,21 @@ impl Project {
         change.membership |= discovery;
     }
 
-    /// Checkouts with at least one installed content watch. A partially
-    /// covered checkout can still lose events for the directories we saw.
+    /// Checkouts whose files are covered by installed content watches (leaving
+    /// out worktrees in `unwatched`, such as those beyond the watch budget).
     /// Limiting the search to newly acquired watches identifies which
     /// checkouts need a catch-up read after an ordinary plan change.
     fn watched_files(
         &self,
         registered: &BTreeMap<PathBuf, RegisteredPath>,
+        unwatched: &BTreeSet<WorktreeId>,
         only_acquired: bool,
     ) -> BTreeSet<WorktreeId> {
         self.worktrees
             .iter()
             .filter(|worktree| {
                 worktree.interest.watches_files()
+                    && !unwatched.contains(&worktree.id)
                     && (registered
                         .range(worktree.root.clone()..)
                         .take_while(|(path, _)| path.starts_with(&worktree.root))
@@ -498,6 +524,56 @@ impl Project {
             })
             .map(|worktree| worktree.id)
             .collect()
+    }
+
+    /// Which watched worktrees of this project could have missed events
+    /// because the watch at `watch` was retired:
+    ///
+    /// - A content watch inside a worktree (`worktree.tracks(watch) == Some(Tracked::Directory)`)
+    ///   affects only that worktree, never siblings or an enclosing checkout
+    ///   whose census does not track it (such as `.worktrees/<name>`).
+    /// - A watch at or above a worktree's root (`worktree.root.starts_with(watch)`)
+    ///   affects the watched worktrees beneath it (such as a renamed parent
+    ///   directory or a retired enclosing recursive root).
+    /// - A worktree's private metadata watch (such as `git_dir/rebase-merge`
+    ///   or `common_dir/worktrees/<name>`) affects only that worktree, never
+    ///   siblings or shared metadata paths (`refs`, `reftable`, `worktrees`).
+    fn worktrees_affected_by_watch(
+        &self,
+        watch: &Path,
+        watched: &BTreeSet<WorktreeId>,
+    ) -> BTreeSet<WorktreeId> {
+        let mut affected = BTreeSet::new();
+        for worktree in &self.worktrees {
+            if !watched.contains(&worktree.id) {
+                continue;
+            }
+            if worktree.tracks(watch) == Some(Tracked::Directory)
+                || worktree.root.starts_with(watch)
+            {
+                affected.insert(worktree.id);
+            }
+        }
+        let shared_metadata = watch
+            .strip_prefix(&self.common_dir)
+            .ok()
+            .is_some_and(|rel| {
+                rel.starts_with("refs")
+                    || rel.starts_with("reftable")
+                    || rel == Path::new("worktrees")
+            });
+        if !shared_metadata
+            && let Some(owner) = self
+                .worktrees
+                .iter()
+                .filter(|worktree| watch.starts_with(&worktree.git_dir))
+                .max_by_key(|worktree| worktree.git_dir.components().count())
+                .map(|worktree| worktree.id)
+            && watched.contains(&owner)
+        {
+            affected.insert(owner);
+        }
+        affected
     }
 
     /// What `event` changed. `moved` compares the shared configuration with
@@ -657,7 +733,7 @@ impl Project {
                         change.membership |= appeared || matches!(event.kind, EventKind::Remove(_));
                     }
                     change.topology |= path == &worktree.root;
-                } else if worktree.interest == Interest::Inspected
+                } else if worktree.interest.watches_files()
                     && path
                         .parent()
                         .is_some_and(|parent| worktree.tracks(parent) == Some(Tracked::Directory))
@@ -708,9 +784,10 @@ fn access_only(event: &Event) -> bool {
 pub struct Change {
     /// Worktrees whose own files, index or `HEAD` changed.
     pub worktrees: BTreeSet<WorktreeId>,
-    /// [`Interest::Inspected`] worktrees where a path the index does not
-    /// track changed in a tracked directory. Nothing the index or `HEAD`
-    /// describes moved, so status without untracked files stands.
+    /// Watched worktrees where a path the index does not track changed in a
+    /// tracked directory. Nothing the index or `HEAD` describes moved, so
+    /// status without untracked files stands. Worktrees other than
+    /// [`Interest::Inspected`] are paced at [`UNTRACKED_PACE`].
     pub untracked: BTreeSet<WorktreeId>,
     /// Shared refs changed: a commit, fetch or branch update. Any
     /// worktree's comparison may have moved, but its status only where its
@@ -792,6 +869,35 @@ impl Change {
             && unwatched.is_none()
     }
 
+    fn is_empty(&self) -> bool {
+        // Destructured so a new field must be judged here.
+        let Self {
+            worktrees,
+            untracked,
+            references,
+            configuration,
+            rescan,
+            topology,
+            membership,
+            directories,
+            error,
+            coverage,
+            recoverable: _,
+            unwatched,
+        } = self;
+        worktrees.is_empty()
+            && untracked.is_empty()
+            && !references
+            && !configuration
+            && !rescan
+            && !topology
+            && !membership
+            && !directories
+            && error.is_none()
+            && coverage.is_none()
+            && unwatched.is_none()
+    }
+
     pub fn merge(&mut self, other: Self) {
         self.worktrees.extend(other.worktrees);
         self.untracked.extend(other.untracked);
@@ -815,7 +921,18 @@ impl Change {
     }
 }
 
-#[derive(Default)]
+/// Per-worktree pacing state for untracked events in watched worktrees that
+/// are not [`Interest::Inspected`].
+#[derive(Debug, Clone, Copy)]
+struct UntrackedPace {
+    /// When this worktree was last notified to its owner (for an untracked
+    /// change, or a tracked change that superseded a deferred untracked one).
+    last_emitted: Instant,
+    /// When an untracked event suppressed during the pace window is due to
+    /// be delivered.
+    due: Option<Instant>,
+}
+
 struct Pending {
     projects: BTreeMap<ProjectId, Arc<Project>>,
     roots: BTreeMap<PathBuf, BTreeSet<ProjectId>>,
@@ -831,6 +948,33 @@ struct Pending {
     quota_rearm: BTreeSet<PathBuf>,
     quota_unknown: BTreeSet<ProjectId>,
     retired: BTreeSet<PathBuf>,
+    untracked_pace: Duration,
+    untracked_paced: BTreeMap<(ProjectId, WorktreeId), UntrackedPace>,
+}
+
+impl Default for Pending {
+    fn default() -> Self {
+        Self::with_untracked_pace(UNTRACKED_PACE)
+    }
+}
+
+impl Pending {
+    fn with_untracked_pace(untracked_pace: Duration) -> Self {
+        Self {
+            projects: BTreeMap::new(),
+            roots: BTreeMap::new(),
+            watched_files: BTreeMap::new(),
+            changes: BTreeMap::new(),
+            settings: BTreeMap::new(),
+            faulted: false,
+            watches: WatchOwners::default(),
+            quota_rearm: BTreeSet::new(),
+            quota_unknown: BTreeSet::new(),
+            retired: BTreeSet::new(),
+            untracked_pace,
+            untracked_paced: BTreeMap::new(),
+        }
+    }
 }
 
 type OwnersByPath = BTreeMap<PathBuf, BTreeSet<ProjectId>>;
@@ -880,6 +1024,7 @@ impl WatchOwners {
 #[derive(Default)]
 struct Configuration {
     projects: Vec<Arc<Project>>,
+    reconfigure: bool,
     stopped: bool,
 }
 
@@ -928,13 +1073,135 @@ impl Pending {
         self.changes.retain(|id, _| projects.contains_key(id));
         self.settings.retain(|id, _| projects.contains_key(id));
         self.watched_files.retain(|id, _| projects.contains_key(id));
+        self.untracked_paced.retain(|(id, worktree_id), _| {
+            projects.get(id).is_some_and(|project| {
+                project.worktrees.iter().any(|worktree| {
+                    worktree.id == *worktree_id
+                        && worktree.interest.watches_files()
+                        && worktree.interest != Interest::Inspected
+                })
+            })
+        });
         (
             std::mem::replace(&mut self.projects, projects),
             std::mem::replace(&mut self.roots, roots),
         )
     }
 
-    fn retire_watches(&mut self, event: &Event) -> bool {
+    fn next_untracked_deadline(&self) -> Option<Instant> {
+        self.untracked_paced
+            .values()
+            .filter_map(|pace| pace.due)
+            .min()
+    }
+
+    /// Updates pacing when `worktrees` are already being emitted to the owner
+    /// (for example after registration or a tracked change), cancelling any
+    /// deferred untracked notification for them.
+    fn note_emitted(&mut self, project: ProjectId, worktrees: &BTreeSet<WorktreeId>, now: Instant) {
+        for &worktree in worktrees {
+            if let Some(pace) = self.untracked_paced.get_mut(&(project, worktree)) {
+                pace.last_emitted = now;
+                pace.due = None;
+            }
+        }
+    }
+
+    /// Applies [`UNTRACKED_PACE`] to non-[`Interest::Inspected`] entries of
+    /// `change.untracked`. Returns whether a newly deferred entry moved the
+    /// earliest untracked deadline earlier so the coordinator loop must wake.
+    fn pace_untracked(
+        &mut self,
+        id: ProjectId,
+        project: &Project,
+        change: &mut Change,
+        now: Instant,
+    ) -> bool {
+        let before_deadline = self.next_untracked_deadline();
+        for &worktree in &change.worktrees {
+            change.untracked.remove(&worktree);
+            if let Some(pace) = self.untracked_paced.get_mut(&(id, worktree)) {
+                pace.last_emitted = now;
+                pace.due = None;
+            }
+        }
+        if change.untracked.is_empty() {
+            return false;
+        }
+        let pending_already = self.changes.get(&id);
+        let untracked = std::mem::take(&mut change.untracked);
+        for worktree_id in untracked {
+            let Some(worktree) = project
+                .worktrees
+                .iter()
+                .find(|worktree| worktree.id == worktree_id)
+            else {
+                continue;
+            };
+            if worktree.interest == Interest::Inspected {
+                change.untracked.insert(worktree_id);
+                self.untracked_paced.remove(&(id, worktree_id));
+                continue;
+            }
+            if !worktree.interest.watches_files() {
+                continue;
+            }
+            // If an undrained read for this worktree is already waiting, this
+            // write will be seen by that read without arming a trailing timer
+            // or waking the owner again.
+            if pending_already.is_some_and(|pending| {
+                pending.worktrees.contains(&worktree_id) || pending.untracked.contains(&worktree_id)
+            }) {
+                if let Some(pace) = self.untracked_paced.get_mut(&(id, worktree_id)) {
+                    pace.last_emitted = now;
+                }
+                continue;
+            }
+            match self.untracked_paced.get_mut(&(id, worktree_id)) {
+                Some(pace) if now < pace.last_emitted + self.untracked_pace => {
+                    pace.due
+                        .get_or_insert(pace.last_emitted + self.untracked_pace);
+                }
+                _ => {
+                    change.untracked.insert(worktree_id);
+                    self.untracked_paced.insert(
+                        (id, worktree_id),
+                        UntrackedPace {
+                            last_emitted: now,
+                            due: None,
+                        },
+                    );
+                }
+            }
+        }
+        let after_deadline = self.next_untracked_deadline();
+        after_deadline.is_some_and(|after| before_deadline.is_none_or(|before| after < before))
+    }
+
+    /// Emits deferred untracked notifications whose pace window has elapsed,
+    /// pruning expired idle entries. Returns whether any change was queued.
+    fn flush_untracked(&mut self, now: Instant) -> bool {
+        let mut flushed = false;
+        let pace_window = self.untracked_pace;
+        let projects = &self.projects;
+        let changes = &mut self.changes;
+        self.untracked_paced.retain(|&(id, worktree_id), pace| {
+            if !projects.contains_key(&id) {
+                return false;
+            }
+            if pace.due.is_some_and(|due| due <= now) {
+                changes.entry(id).or_default().untracked.insert(worktree_id);
+                pace.last_emitted = now;
+                pace.due = None;
+                flushed = true;
+                return true;
+            }
+            pace.due.is_some() || now < pace.last_emitted + pace_window
+        });
+        flushed
+    }
+
+    fn retire_watches(&mut self, event: &Event, now: Instant) -> bool {
         if !matches!(
             event.kind,
             EventKind::Remove(RemoveKind::Any | RemoveKind::Folder | RemoveKind::Other)
@@ -942,31 +1209,52 @@ impl Pending {
         ) {
             return false;
         }
-        let mut affected = BTreeSet::new();
+        let mut affected: BTreeMap<ProjectId, Vec<PathBuf>> = BTreeMap::new();
         for path in &event.paths {
             for watch in self.watches.invalidated_by(path) {
                 if self.retired.insert(watch.clone()) {
-                    affected.extend(self.watches.paths[watch].iter().copied());
+                    for &id in &self.watches.paths[watch] {
+                        affected.entry(id).or_default().push(watch.clone());
+                    }
                 }
             }
         }
         let mut changed = false;
-        for id in affected {
-            if self.projects.contains_key(&id) {
-                let mut change =
-                    Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
-                change.coverage = Some(false);
-                change.recoverable = true;
-                self.changes.entry(id).or_default().merge(change);
-                changed = true;
-            }
+        for (id, watches) in affected {
+            let worktrees = {
+                let Some(project) = self.projects.get(&id) else {
+                    continue;
+                };
+                let mut worktrees = BTreeSet::new();
+                if let Some(watched) = self.watched_files.get(&id) {
+                    for watch in &watches {
+                        worktrees.extend(project.worktrees_affected_by_watch(watch, watched));
+                    }
+                }
+                worktrees
+            };
+            self.note_emitted(id, &worktrees, now);
+            let mut change = Change::recovering(worktrees);
+            change.coverage = Some(false);
+            change.recoverable = true;
+            self.changes.entry(id).or_default().merge(change);
+            changed = true;
         }
         changed
     }
 
+    #[cfg(test)]
     fn event(&mut self, event: notify::Result<Event>) -> bool {
+        self.event_at(event, Instant::now()).0
+    }
+
+    /// Handles a watcher event at `now`. Returns `(notify_owner, wake_loop)`:
+    /// `notify_owner` says whether changes are ready to drain, and `wake_loop`
+    /// says whether an earlier untracked pace deadline needs the coordinator
+    /// thread to adjust its sleep timeout.
+    fn event_at(&mut self, event: notify::Result<Event>, now: Instant) -> (bool, bool) {
         if event.as_ref().is_ok_and(access_only) {
-            return false;
+            return (false, false);
         }
         if let Err(error) = &event {
             if matches!(error.kind, notify::ErrorKind::MaxFilesWatch) {
@@ -994,7 +1282,10 @@ impl Pending {
                 self.faulted = true;
             }
         }
-        let mut changed = event.as_ref().is_ok_and(|event| self.retire_watches(event));
+        let mut changed = event
+            .as_ref()
+            .is_ok_and(|event| self.retire_watches(event, now));
+        let mut wake_loop = false;
         let affected = match &event {
             Ok(event) if !event.need_rescan() => event
                 .paths
@@ -1007,21 +1298,27 @@ impl Pending {
             _ => self.projects.keys().copied().collect(),
         };
         for id in affected {
-            let Some(project) = self.projects.get(&id) else {
+            let Some(project) = self.projects.get(&id).cloned() else {
                 continue;
             };
             let change = if let Ok(event) = &event
                 && !event.need_rescan()
             {
-                project.changed_by(event, || {
-                    Settings::moved(&project.common_dir, self.settings.entry(id))
-                })
+                project
+                    .changed_by(event, || {
+                        Settings::moved(&project.common_dir, self.settings.entry(id))
+                    })
+                    .and_then(|mut change| {
+                        wake_loop |= self.pace_untracked(id, &project, &mut change, now);
+                        (!change.is_empty()).then_some(change)
+                    })
             } else {
                 // Writes it doesn't know of may lie between what the
                 // configuration was and what the next event finds.
                 self.settings.remove(&id);
                 let mut change =
                     Change::recovering(self.watched_files.get(&id).cloned().unwrap_or_default());
+                self.note_emitted(id, &change.worktrees, now);
                 if let Err(error) = &event {
                     // Its owner registers the plan again for this, no faster
                     // than it retries any failure.
@@ -1038,7 +1335,7 @@ impl Pending {
                 changed = true;
             }
         }
-        changed
+        (changed, wake_loop)
     }
 
     fn rearm(&mut self, watches: WatchOwners) -> (Rearm, WatchOwners) {
@@ -1453,9 +1750,41 @@ impl Monitor {
         )
     }
 
+    #[cfg(test)]
+    fn with_watcher_and_pace<W: Watcher + Send + 'static>(
+        wake: impl Fn() + Send + Sync + 'static,
+        budget: Option<usize>,
+        untracked_pace: Duration,
+        create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
+        + Send
+        + 'static,
+    ) -> std::io::Result<Self> {
+        Self::with_watcher_options(
+            wake,
+            budget,
+            untracked_pace,
+            create,
+            LinkProbeRegistry::default(),
+            |path| std::fs::metadata(path).is_ok_and(|target| target.is_dir()),
+        )
+    }
+
     fn with_watcher_and_link_probe<W: Watcher + Send + 'static>(
         wake: impl Fn() + Send + Sync + 'static,
         budget: Option<usize>,
+        create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
+        + Send
+        + 'static,
+        probes: LinkProbeRegistry,
+        is_directory: impl Fn(&Path) -> bool + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::with_watcher_options(wake, budget, UNTRACKED_PACE, create, probes, is_directory)
+    }
+
+    fn with_watcher_options<W: Watcher + Send + 'static>(
+        wake: impl Fn() + Send + Sync + 'static,
+        budget: Option<usize>,
+        untracked_pace: Duration,
         mut create: impl FnMut(Box<dyn FnMut(notify::Result<Event>) + Send>) -> notify::Result<W>
         + Send
         + 'static,
@@ -1463,10 +1792,11 @@ impl Monitor {
         is_directory: impl Fn(&Path) -> bool + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
         let (commands, requests) = mpsc::sync_channel(1);
+        let wake_loop = commands.clone();
         let configuration = Arc::new(Mutex::new(Configuration::default()));
         let desired_configuration = configuration.clone();
         let wake = Arc::new(wake);
-        let pending = Arc::new(Mutex::new(Pending::default()));
+        let pending = Arc::new(Mutex::new(Pending::with_untracked_pace(untracked_pace)));
         let state = pending.clone();
         let is_directory = Arc::new(is_directory);
         let thread = thread::Builder::new()
@@ -1475,9 +1805,16 @@ impl Monitor {
                 let mut create_watcher = || {
                     let events = state.clone();
                     let signal = wake.clone();
+                    let wake_loop = wake_loop.clone();
                     create(Box::new(move |event: notify::Result<Event>| {
                         let mut pending = events.lock().unwrap_or_else(|p| p.into_inner());
-                        if pending.event(event) {
+                        let (notify_owner, wake_coordinator) =
+                            pending.event_at(event, Instant::now());
+                        drop(pending);
+                        if wake_coordinator {
+                            let _ = wake_loop.try_send(());
+                        }
+                        if notify_owner {
                             signal();
                         }
                     }))
@@ -1493,7 +1830,8 @@ impl Monitor {
                 let mut links = LinkChecks::default();
                 loop {
                     // A stream of configuration messages must still leave
-                    // time for due probes. Always receive again after a batch.
+                    // time for due probes and paced untracked changes. Always
+                    // receive again after a batch.
                     if links
                         .deadline()
                         .is_some_and(|deadline| deadline <= Instant::now())
@@ -1513,7 +1851,20 @@ impl Monitor {
                             wake();
                         }
                     }
-                    let request = match links.deadline() {
+                    let (flushed_untracked, untracked_deadline) = {
+                        let mut pending = state.lock().unwrap_or_else(|p| p.into_inner());
+                        let flushed = pending.flush_untracked(Instant::now());
+                        let next = pending.next_untracked_deadline();
+                        (flushed, next)
+                    };
+                    if flushed_untracked {
+                        wake();
+                    }
+                    let deadline = match (links.deadline(), untracked_deadline) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    };
+                    let request = match deadline {
                         Some(deadline) => requests
                             .recv_timeout(deadline.saturating_duration_since(Instant::now())),
                         None => requests
@@ -1526,11 +1877,14 @@ impl Monitor {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     let projects = {
-                        let configuration = desired_configuration
+                        let mut configuration = desired_configuration
                             .lock()
                             .unwrap_or_else(|p| p.into_inner());
                         if configuration.stopped {
                             break;
+                        }
+                        if !std::mem::take(&mut configuration.reconfigure) {
+                            continue;
                         }
                         configuration.projects.clone()
                     };
@@ -1610,14 +1964,16 @@ impl Monitor {
                         .copied()
                         .collect::<BTreeSet<_>>();
                     drop(old_watches);
+                    let empty = BTreeSet::new();
                     let mut watched_files = projects
                         .iter()
                         .map(|(&id, project)| {
+                            let planned_unwatched = unwatched.get(&id).unwrap_or(&empty);
                             (
                                 id,
                                 (
-                                    project.watched_files(&registered, false),
-                                    project.watched_files(&registered, true),
+                                    project.watched_files(&registered, planned_unwatched, false),
+                                    project.watched_files(&registered, planned_unwatched, true),
                                 ),
                             )
                         })
@@ -1701,6 +2057,9 @@ impl Monitor {
                             .remove(&id)
                             .or_else(|| content_failures.remove(&id));
                         change.unwatched = metadata_covered.then(|| now_unwatched.clone());
+                        let now = Instant::now();
+                        pending.note_emitted(id, &change.worktrees, now);
+                        pending.note_emitted(id, &change.untracked, now);
                         pending.changes.entry(id).or_default().merge(change);
                         pending.watched_files.insert(id, watched);
                         was_unwatched.insert(id, now_unwatched);
@@ -1726,10 +2085,10 @@ impl Monitor {
     }
 
     pub fn configure(&self, projects: Vec<Arc<Project>>) {
-        self.configuration
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .projects = projects;
+        let mut configuration = self.configuration.lock().unwrap_or_else(|p| p.into_inner());
+        configuration.projects = projects;
+        configuration.reconfigure = true;
+        drop(configuration);
         let _ = self.commands.try_send(());
     }
 

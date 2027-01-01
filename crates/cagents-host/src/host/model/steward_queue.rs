@@ -56,7 +56,7 @@ pub(super) const STEWARDS: &str = "json_type(a.record, '$.definition.steward_que
 /// Undoes [`migrate`] for an older daemon, which knows no steward queue. As
 /// the merges' conversion does, each automation the queue starts becomes a
 /// removed one, its history kept, with a schedule it never runs on, and its
-/// runs read as runs started by hand.
+/// runs read as runs started by hand. The built-in among them is forgotten.
 pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
     let stewards = |column: &str, path: &str| {
         format!("json_valid({column}) AND json_type({column}, '{path}.steward_queue') = 'object'")
@@ -90,6 +90,9 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
             never = super::automations::NEVER,
         ));
     }
+    batch.push_str(&super::automations::forget_builtin(
+        crate::automations::builtin::PR_MERGER,
+    ));
     tx.execute_batch(&batch).map_err(|error| error.to_string())
 }
 

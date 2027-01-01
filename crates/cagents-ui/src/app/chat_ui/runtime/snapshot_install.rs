@@ -199,6 +199,7 @@ impl Runtime {
             self.follow_agents_hold();
             return TranscriptPass::Skipped;
         }
+        self.observe_requested_page(&snapshot);
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
@@ -240,7 +241,7 @@ impl Runtime {
     }
 
     /// Note the turn in which `snapshot`'s plan changed, returning whether the
-    /// installed snapshot's plan was pinned. Uses the host's `plan_turn` when
+    /// installed snapshot's plan was shown. Uses the host's `plan_turn` when
     /// reported, falling back to local change tracking for older daemons.
     pub(in crate::app) fn observe_plan(&mut self, snapshot: &Snapshot) -> bool {
         let pinned = self.snapshot.pinned_plan(self.plan_turn).is_some();
@@ -262,7 +263,7 @@ impl Runtime {
             self.plan_turn = snapshot.turn_generation;
         }
         if !pinned || snapshot.pinned_plan(self.plan_turn).is_none() || replaced {
-            self.plan_collapsed = false;
+            self.plan_finished_shown = false;
         }
         pinned
     }
@@ -314,10 +315,9 @@ impl Runtime {
         source_clock: Option<chat::client::SourceClock>,
     ) -> TranscriptPass {
         let plan_was_pinned = self.observe_plan(&snapshot);
+        self.observe_other_readers(&snapshot);
+        self.observe_history_returning(&snapshot);
         let page_requested = self.page_request.is_some();
-        if snapshot.history.unfetched != self.snapshot.history.unfetched {
-            self.earlier_page_failed = None;
-        }
         self.scroll_memory.latest_source(
             self.page_request
                 .filter(|(page, _)| *page == view::Page::Latest)
@@ -365,7 +365,7 @@ impl Runtime {
             stamp.outcome = stamp.outcome.since(&snapshot);
         }
         let last_active = (snapshot.finished_at.is_none() && !snapshot.busy)
-            .then(|| LastActive::of(&snapshot.items))
+            .then(|| chat::turn_outcome::last_active(&snapshot.items))
             .flatten();
         if self.last_active.as_ref().map(|active| active.at) != last_active {
             self.last_active = last_active.and_then(|at| {
@@ -760,6 +760,8 @@ impl Runtime {
         let turns = (grouping_dirty
             || plan_was_pinned != snapshot.pinned_plan(self.plan_turn).is_some()
             || working_on_newest(&self.snapshot) != working_on_newest(&snapshot)
+            || self.asked_steps()
+                != asked_steps::AskedSteps::read(&snapshot, self.session.launch.provider)
             || !turn::same_structure(&self.snapshot.items, &snapshot.items)
             || !same_agents(&self.snapshot.subagents, &snapshot.subagents))
         .then(|| {

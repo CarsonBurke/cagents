@@ -287,7 +287,7 @@ impl Records {
 
 /// When a step ended by its CortexStepMetadata, or was created: its fields 8
 /// and 1, each a google.protobuf.Timestamp.
-fn step_time(metadata: &[u8]) -> Option<u64> {
+pub(super) fn step_time(metadata: &[u8]) -> Option<u64> {
     let time = field(metadata, 8).or_else(|| field(metadata, 1))?;
     let seconds = number(time, 1)?;
     // A whole second leaves its nanoseconds out.

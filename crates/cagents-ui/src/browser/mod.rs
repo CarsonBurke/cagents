@@ -20,6 +20,7 @@ mod subsurface;
 mod types;
 mod widget;
 
+pub(crate) use cef::HOST_VERSION_MISMATCH;
 #[cfg(test)]
 pub(crate) use cef::HostedPage;
 pub use cef::PageWindow;

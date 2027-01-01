@@ -1421,7 +1421,9 @@ impl Cagents {
                 return Some(reason.into());
             }
         }
-        None
+        pull_request_review::issues::restart_blocker().map(|blocker| {
+            pull_request_review::issues::unposted(blocker).map_or(blocker.into(), Into::into)
+        })
     }
 
     /// What keeps this window from the update whose review is asked again.

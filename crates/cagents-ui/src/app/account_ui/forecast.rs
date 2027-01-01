@@ -49,6 +49,14 @@ impl ChartRange {
         }
     }
 
+    /// The range that reaches furthest.
+    pub fn longest() -> Self {
+        Self::ALL
+            .into_iter()
+            .max_by_key(|range| range.days())
+            .unwrap_or_default()
+    }
+
     /// The range that reaches `days`, or the default where none does.
     pub fn from_days(days: u32) -> Self {
         Self::ALL
@@ -135,17 +143,16 @@ pub struct ProviderForecast {
     pub learning: Option<(u64, u64)>,
     /// The pooled weekly chart, where any account has history.
     pub chart: Option<Arc<UsageChartData>>,
-    /// Unix seconds of the latest reading any pooled account's history
-    /// holds, however old, so a card without a chart can tell no history
-    /// from none lately.
-    pub latest_reading: Option<u64>,
+    /// Whether the longest range has a chart where the one chosen has none,
+    /// so the chart's place can tell nothing to chart from nothing in range.
+    pub charts_further_back: bool,
 }
 
 impl ProviderForecast {
-    /// Whether there is any usage history, though maybe none within the
-    /// range the chart covers.
+    /// Whether there is anything to chart, though maybe only over a longer
+    /// range than the one chosen.
     pub fn has_history(&self) -> bool {
-        self.chart.is_some() || self.latest_reading.is_some()
+        self.chart.is_some() || self.charts_further_back
     }
 }
 
@@ -201,16 +208,46 @@ fn window_of(snapshot: &UsageSnapshot, kind: WindowKind) -> Option<&account::Usa
     )
 }
 
+/// The account capacity routing puts first for each provider's next
+/// conversation as of `now`, Unix milliseconds, where it goes by figures.
+/// Unlike [`Forecasts::next_up`] it need not be worth recommending: every
+/// account may be behind its pace, and one of them still comes first.
+pub(super) fn leads(inputs: &[Input], now: u64) -> BTreeMap<Provider, AccountId> {
+    inputs
+        .iter()
+        .map(|input| input.account.provider)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|provider| {
+            Some((
+                provider,
+                first_by_capacity(inputs, provider, now)?.0.account,
+            ))
+        })
+        .collect()
+}
+
 /// The account with the most to spare among the listed accounts of
 /// `provider` in `inputs`, as of `now`, Unix milliseconds: the one
-/// [`routing::route_command`] picks by capacity, where it has at least two to
-/// choose between, chose on figures rather than for want of them, judged it
-/// safe, and the winner is ahead of its window's pace.
+/// [`first_by_capacity`] finds, where it is judged safe and is ahead of its
+/// window's pace.
 ///
 /// This is advice. The pane knows nothing of the conversations each account
 /// is running, which the daemon's own choice counts, so it must not claim
 /// the next conversation starts here.
 fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
+    // Behind its window's pace, the best is still not worth recommending.
+    first_by_capacity(inputs, provider, now)
+        .filter(|(next, safe)| {
+            *safe && next.remaining_basis_points > next.window_remaining_basis_points
+        })
+        .map(|(next, _)| next)
+}
+
+/// The listed account of `provider` that [`routing::route_command`] picks by
+/// capacity, and whether it is judged safe, where it has at least two to
+/// choose between and chose on figures rather than for want of them.
+fn first_by_capacity(inputs: &[Input], provider: Provider, now: u64) -> Option<(NextUp, bool)> {
     let accounts: Vec<CommandAccount> = inputs
         .iter()
         .filter(|input| {
@@ -248,19 +285,17 @@ fn next_up(inputs: &[Input], provider: Provider, now: u64) -> Option<NextUp> {
     let Ok(RoutingBasis::Capacity(score)) = &chosen.outcome else {
         return None;
     };
-    let window_remaining_basis_points = score.time_left_basis_points(now);
-    // Behind its window's pace, the best is still not worth recommending.
-    if !score.safe() || score.spare_basis_points() <= window_remaining_basis_points {
-        return None;
-    }
     evaluation
         .alternatives()
         .any(|(candidate, _)| candidate.outcome.is_ok())
-        .then(|| NextUp {
-            account: chosen.account.clone(),
-            remaining_basis_points: score.spare_basis_points(),
-            window_remaining_basis_points,
-            window: score.window,
+        .then(|| {
+            let next = NextUp {
+                account: chosen.account.clone(),
+                remaining_basis_points: score.spare_basis_points(),
+                window_remaining_basis_points: score.time_left_basis_points(now),
+                window: score.window,
+            };
+            (next, score.safe())
         })
 }
 
@@ -455,16 +490,29 @@ fn forecast(
                     })
                 })
                 .collect();
-            let latest_reading = chart_members
-                .iter()
-                .filter_map(|member| Some(member.history?.points.last()?.until))
-                .max();
             let plot = chart::plot(&chart_members, now_secs, range.seconds(), range.seconds());
             let run_out = match pool.verdict {
                 PoolVerdict::RunsOut { at } => Some(at),
                 _ => None,
             };
             let chart = chart_data(&plot, &names, run_out, now_secs);
+            // Asked of the plot itself: it leaves out a reading newer than
+            // its last step, so the first one of all is not yet a chart. Only
+            // an observed sample strictly before the chosen range's start
+            // counts as history further back, so coarser-grid aliasing on a
+            // brand-new reading does not claim "nothing from the last 3 days".
+            let longest = ChartRange::longest();
+            let charts_further_back = chart.is_none()
+                && range != longest
+                && chart::plot(
+                    &chart_members,
+                    now_secs,
+                    longest.seconds(),
+                    longest.seconds(),
+                )
+                .samples
+                .iter()
+                .any(|(at, sample)| *at < plot.start && matches!(sample, Sample::Observed { .. }));
             let accounts = members.into_iter().map(|(id, _)| id).collect();
             (
                 provider,
@@ -474,7 +522,7 @@ fn forecast(
                     pace,
                     learning,
                     chart,
-                    latest_reading,
+                    charts_further_back,
                 },
             )
         })
@@ -621,7 +669,7 @@ fn chart_data(
 }
 
 /// A forecast's verdict in words: a few for a table cell, a sentence for
-/// its tooltip, and whether it warns.
+/// its tooltip.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct VerdictWords {
     pub short: String,
@@ -630,12 +678,10 @@ pub(super) struct VerdictWords {
     /// and reset are shown just above: `Weekly forecast: lasts until reset
     /// · pace ≈ 11% a day`.
     pub line: String,
-    pub warning: bool,
 }
 
-/// How soon a run-out has to come for its words to warn: within a day,
-/// when a reader can still act on it today. One days away is stated in the
-/// ordinary tone, since its words already say it comes before the reset.
+/// How soon a run-out has to come for the heading of a provider's folded
+/// accounts to say so: within a day, when a reader can still act on it today.
 const URGENT: u64 = 86_400;
 
 /// Whether running out at `at` is near enough, as of `now`, to warn of.
@@ -725,20 +771,10 @@ impl Reading {
     }
 }
 
-/// Where a limit is heading, beside an account to choose.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(in crate::app) struct Outlook {
-    /// When it runs out, if it does before its reset: `out in ≈ 3 h`.
-    pub runs_out: Option<String>,
-    /// Whether that time belongs beside the shorter limit's figure.
-    pub shorter: bool,
-    pub detail: String,
-}
-
-/// The first limit to run out, or what the leading one has left where
-/// neither will. Never describe the previous period while waiting for a
-/// fresh forecast.
-pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<Outlook> {
+/// Where the first limit to run out is heading, or the leading one where
+/// neither will, for the tip of an account to choose. Never describe the
+/// previous period while waiting for a fresh forecast.
+pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option<String> {
     let [lead, short] = windows.map(|window| {
         window.filter(|window| {
             window.resets_at.is_none_or(|reset| reset > now)
@@ -753,20 +789,13 @@ pub(super) fn outlook(windows: [Option<&WindowForecast>; 2], now: u64) -> Option
     let shorter =
         runs_out_at(short).is_some_and(|at| runs_out_at(lead).is_none_or(|later| at < later));
     let forecast = if shorter { short? } else { lead? };
-    let runs_out = match forecast.verdict {
-        Verdict::Unknown { .. } | Verdict::Exhausted { .. } => return None,
-        Verdict::RunsOut { at, .. } if at <= now => Some("out now".to_owned()),
-        Verdict::RunsOut { at, .. } => Some(format!(
-            "out {}",
-            cagents_ui_accounts::forecast::approximate_moment(at, now)
-        )),
-        _ => None,
-    };
-    Some(Outlook {
-        runs_out,
-        shorter,
-        detail: verdict_words(forecast, now)?.detail,
-    })
+    if matches!(
+        forecast.verdict,
+        Verdict::Unknown { .. } | Verdict::Exhausted { .. }
+    ) {
+        return None;
+    }
+    Some(verdict_words(forecast, now)?.detail)
 }
 
 /// `forecast`'s verdict in words as of `now`, Unix seconds, or `None` when
@@ -785,11 +814,10 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             )
         })
         .unwrap_or_default();
-    let words = |short: String, detail: String, warning, verdict: String| VerdictWords {
+    let words = |short: String, detail: String, verdict: String| VerdictWords {
         short,
         detail,
         line: format!("Weekly forecast: {verdict}"),
-        warning,
     };
     let next_reset = |resets_at: Option<u64>| match resets_at {
         Some(reset) => format!("resets {}", moment(reset)),
@@ -808,13 +836,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             } else {
                 "Not enough readings yet for a forecast.".into()
             },
-            false,
             "too soon to tell".into(),
         ),
         Verdict::Exhausted { resets_at } => words(
             "Spent".into(),
             format!("Nothing is left until it {}.", next_reset(resets_at)),
-            true,
             "spent until it resets".into(),
         ),
         Verdict::LastsUntilReset { resets_at } => words(
@@ -824,13 +850,11 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                 basis(forecast),
                 next_reset(resets_at)
             ),
-            false,
             format!("lasts until reset{pace}"),
         ),
         Verdict::Idle => words(
             "Not in use".into(),
             "It is not being drawn on.".into(),
-            false,
             "not in use".into(),
         ),
         Verdict::RunsOut {
@@ -868,7 +892,6 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
             words(
                 short,
                 format!("{}, {runs_out}{range}.{reset}", basis(forecast)),
-                urgent(at, now),
                 format!("{}{pace}", runs_out.trim_start_matches("it ")),
             )
         }
@@ -887,8 +910,6 @@ pub(super) fn verdict_words(forecast: &WindowForecast, now: u64) -> Option<Verdi
                     format!("runs out {}", runs_out_when(earliest, now))
                 }
             ),
-            // Possible, not expected: stated, not warned of.
-            false,
             format!("may run out before it resets{pace}"),
         ),
     })
@@ -1031,7 +1052,6 @@ mod tests {
             lasts.line,
             "Weekly forecast: lasts until reset · pace ≈\u{a0}9% a day"
         );
-        assert!(!lasts.warning);
         assert!(
             lasts.detail.starts_with(
                 "At ≈\u{a0}9% of the weekly usage limit a day, some is left when it resets "
@@ -1058,7 +1078,6 @@ mod tests {
             soon.line,
             "Weekly forecast: runs out in ≈\u{a0}3\u{a0}h · pace ≈\u{a0}9% a day"
         );
-        assert!(soon.warning, "within a day, it warns");
         // The range is as approximate as the verdict, not to the minute.
         assert!(
             soon.detail
@@ -1088,8 +1107,6 @@ mod tests {
             later.detail
         );
         assert!(!later.detail.contains("between"));
-        // Days away, its words say when without warning.
-        assert!(!later.warning);
 
         let may = verdict_words(
             &weekly(
@@ -1103,7 +1120,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(may.short, "May run out");
-        assert!(!may.warning, "a possibility is stated, not warned of");
 
         let unknown = verdict_words(
             &weekly(
@@ -1169,7 +1185,7 @@ mod tests {
     }
 
     #[test]
-    fn the_first_limit_to_run_out_is_the_one_the_picker_names() {
+    fn the_first_limit_to_run_out_is_the_one_a_choice_describes() {
         let running_out = |in_seconds| Verdict::RunsOut {
             at: NOW + in_seconds,
             earliest: NOW + in_seconds,
@@ -1182,19 +1198,20 @@ mod tests {
             verdict: running_out(1_800),
             ..week.clone()
         };
-        let earliest = |week: &WindowForecast, session: &WindowForecast| {
-            outlook([Some(week), Some(session)], NOW).unwrap()
+        let names = |week: &WindowForecast, session: &WindowForecast, limit: &str| {
+            let detail = outlook([Some(week), Some(session)], NOW).unwrap();
+            assert!(detail.contains(limit), "{detail}");
         };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         week.verdict = running_out(300);
-        assert!(!earliest(&week, &session).shorter);
+        names(&week, &session, "weekly usage limit");
         week.verdict = Verdict::LastsUntilReset { resets_at: None };
-        assert!(earliest(&week, &session).shorter);
+        names(&week, &session, "session usage limit");
         session.resets_at = Some(NOW);
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
         session.resets_at = None;
         session.observed_at = NOW - account::schedule::DISPLAY_STALE_AFTER / 1_000 - 1;
-        assert_eq!(earliest(&week, &session).runs_out, None);
+        names(&week, &session, "some is left");
     }
 
     const NOW_MS: u64 = NOW * 1_000;
@@ -1315,14 +1332,12 @@ mod tests {
             None
         );
         // Routing's pick, when even it is behind its window's pace: 50% left
-        // with 71% of its week to go, against 30% with 86%.
+        // with 71% of its week to go, against 30% with 86%. It still leads.
+        let behind = [input(1, 0.5, 5 * DAY), input(2, 0.7, 6 * DAY)];
+        assert_eq!(next_up(&behind, Provider::Claude, NOW_MS), None);
         assert_eq!(
-            next_up(
-                &[input(1, 0.5, 5 * DAY), input(2, 0.7, 6 * DAY)],
-                Provider::Claude,
-                NOW_MS
-            ),
-            None
+            leads(&behind, NOW_MS),
+            BTreeMap::from([(Provider::Claude, behind[0].id.clone())])
         );
         // Another provider's accounts are not this one's.
         assert_eq!(
@@ -1412,7 +1427,7 @@ mod tests {
             pace: Some(0.09 / 86_400.0),
             learning: None,
             chart: None,
-            latest_reading: None,
+            charts_further_back: false,
         };
         let name = |_: &AccountId| Some("work".to_owned());
         let outlook =
@@ -1524,12 +1539,57 @@ mod tests {
             .expect("pool summary is still computed from snapshots");
         assert!(provider.chart.is_none());
         assert!(provider.learning.is_none());
-        assert!(provider.latest_reading.is_none());
+        assert!(!provider.has_history());
         assert_eq!(
             pool_outlook(provider, NOW, |_| Some("account".into())),
             None,
             "unsupported device must not claim history is still warming up"
         );
+    }
+
+    #[test]
+    fn there_is_history_once_some_range_can_chart_it() {
+        use crate::account::history::{AccountHistory, Point, UsageHistory, WindowHistory};
+        let read = |from: u64, until: u64| {
+            let mut account = input(1, 0.4, 3 * DAY);
+            account.cache_key = Some("claude:/home".into());
+            let mut readings = AccountHistory::default();
+            readings.windows.insert(
+                "weekly".into(),
+                WindowHistory {
+                    kind: WindowKind::Weekly,
+                    label: "Weekly".into(),
+                    span_secs: Some(7 * DAY),
+                    points: vec![Point {
+                        from,
+                        until,
+                        used: 4_000,
+                        resets_at: Some((NOW + 3 * DAY) as i64),
+                    }],
+                },
+            );
+            let mut history = UsageHistory::default();
+            history.accounts.insert("claude:/home".into(), readings);
+            let forecasts = compute_from_remote_result(
+                vec![account],
+                Ok(Some(history)),
+                &Forecasts::default(),
+                NOW_MS,
+                ChartRange::ThreeDays,
+            );
+            let provider = &forecasts.providers[&Provider::Claude];
+            (provider.chart.is_some(), provider.has_history())
+        };
+        // The first reading of all, newer than the chart's last step, and a
+        // recent reading (`NOW - 4320`, aligned with the 7-day 42-minute grid
+        // but missed by the 3-day 18-minute grid) must not claim history
+        // further back.
+        assert_eq!(read(NOW, NOW), (false, false));
+        assert_eq!(read(NOW - 4_320, NOW - 4_320), (false, false));
+        assert_eq!(read(NOW - 2 * DAY, NOW), (true, true));
+        // Only the longer range reaches this one, and no range that one.
+        assert_eq!(read(NOW - 6 * DAY, NOW - 5 * DAY), (false, true));
+        assert_eq!(read(NOW - 20 * DAY, NOW - 19 * DAY), (false, false));
     }
 
     #[test]

@@ -1,0 +1,40 @@
+{
+  "client": {
+    "Container": "cagents::terminal::ipc::named::AccountOwnSettings"
+  },
+  "server": {
+    "Container": "cagents::account::home::own_settings::OwnSettings"
+  },
+  "containers": {
+    "cagents::account::home::own_settings::OwnSettings": {
+      "Struct": [
+        [
+          "own",
+          "Bool"
+        ],
+        [
+          "differs",
+          "Bool"
+        ]
+      ]
+    },
+    "cagents::terminal::ipc::named::AccountOwnSettings": {
+      "Struct": [
+        [
+          "key",
+          "Bytes"
+        ],
+        [
+          "own",
+          {
+            "Option": "Bool"
+          }
+        ],
+        [
+          "discard",
+          "Bool"
+        ]
+      ]
+    }
+  }
+}

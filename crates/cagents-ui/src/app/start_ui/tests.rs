@@ -99,7 +99,7 @@ fn a_first_run_offers_one_folder_button_and_a_fix_for_every_agent() {
         1
     );
     assert!(
-        buttons.contains(&"Clone a repository…".to_owned()),
+        buttons.contains(&"Clone a repository".to_owned()),
         "{buttons:?}"
     );
     assert!(
@@ -344,7 +344,7 @@ fn a_repository_can_be_cloned_beside_the_projects_there_are() {
     let mut view = app.start_page_view(Page::Choose);
     let size = iced::Size::new(900.0, 1_600.0);
     let nodes = accessible_nodes(&mut view, &headless_renderer(), size);
-    for button in ["Open another folder…", "Clone a repository…"] {
+    for button in ["Open another folder", "Clone a repository"] {
         assert!(
             nodes.iter().any(|node| node.node().label() == Some(button)),
             "{button}"
@@ -1015,10 +1015,16 @@ fn a_window_that_could_not_read_its_layout_says_so() {
     assert!(!welcomes(&app));
     let (buttons, texts) = page(&app);
     assert!(
-        texts.iter().any(|text| text.contains("Restart cagents")),
+        texts
+            .iter()
+            .any(|text| text.contains("saved layout couldn’t be opened")),
         "{texts:?}"
     );
-    assert!(buttons.iter().any(|name| name == "Open folder…"));
+    assert!(
+        buttons.iter().any(|name| name == "Reopen window"),
+        "{buttons:?}"
+    );
+    assert!(buttons.iter().any(|name| name == "Open folder"));
 }
 
 /// An agent whose home was never created is signed out to a new chat as it
@@ -1121,7 +1127,7 @@ fn a_second_press_of_check_again_starts_nothing() {
 }
 
 /// Pressing Escape or Cancel closes the inline clone form on the start page
-/// and returns keyboard focus to the "Clone a repository…" button.
+/// and returns keyboard focus to the "Clone a repository" button.
 #[test]
 fn clone_form_closes_on_escape_and_returns_focus_to_opener() {
     let mut app = app_with(&[(Provider::Claude, UsageStatus::Ok)]);
@@ -1163,5 +1169,103 @@ fn clone_form_closes_on_escape_and_returns_focus_to_opener() {
     assert_eq!(
         crate::app::tests::task_focuses(dismissed, &opener),
         (true, false)
+    );
+}
+
+#[test]
+fn every_agent_off_routes_open_settings_directly_to_accounts() {
+    let mut app = app_with(&[]);
+    for provider in Account::REPORTED {
+        app.account_ui.set_uses_for_test(provider, false);
+    }
+    app.settings_ui.category = SettingsCategory::Appearance;
+
+    let (buttons, texts) = page(&app);
+    assert!(
+        texts.contains(&"Every agent is turned off.".to_owned()),
+        "{texts:?}"
+    );
+    assert!(buttons.contains(&"Open Settings".to_owned()), "{buttons:?}");
+
+    let view = app.start_page_view(Page::First);
+    let message =
+        dialog_ui::tests::enter_control(view, widget::Id::new("start.open-accounts-settings"));
+    assert!(
+        matches!(
+            message,
+            Message::Palette(palette_ui::Action::OpenSettingsPage(
+                SettingsCategory::Accounts
+            ))
+        ),
+        "Open Settings must route to Accounts, got {message:?}"
+    );
+    drop(app.update(message));
+    assert_eq!(app.settings_ui.category, SettingsCategory::Accounts);
+}
+
+#[test]
+fn unreadable_saved_layout_offers_reopen_window_button() {
+    let mut app = app_with(&[(Provider::Claude, UsageStatus::Ok)]);
+    app.session = None;
+    app.save_health = Some(SaveHealthState::writer_unavailable(None));
+    assert_eq!(app.start_page(), Some(Page::First));
+
+    let (buttons, texts) = page(&app);
+    assert!(
+        buttons.contains(&"Reopen window".to_owned()),
+        "unreadable layout must offer Reopen window button: {buttons:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("Restart cagents")),
+        "unreadable layout must not tell the user to manually restart: {texts:?}"
+    );
+
+    let view = app.start_page_view(Page::First);
+    let message = dialog_ui::tests::enter_control(view, widget::Id::new("start.reopen-window"));
+    assert!(matches!(message, Message::ReopenWindow), "{message:?}");
+    drop(app.update(message));
+    assert!(app.window_exit.reopen_dispatched);
+}
+
+#[test]
+fn project_chooser_offers_show_sidebar_when_more_projects_exist_and_sidebar_collapsed() {
+    let mut app = app_with(&[(Provider::Claude, UsageStatus::Ok)]);
+    let template = sidebar::test_support::panel_model().projects[0].clone();
+    app.sidebar_model.projects = (0..=PROJECTS)
+        .map(|index| {
+            let mut project = template.clone();
+            project.id = ProjectId::new();
+            project.name = format!("project-{index}");
+            project.repository = PathBuf::from(format!("/fixture/project-{index}"));
+            project
+        })
+        .collect();
+    app.active_workspace = None;
+    app.set_projects_collapsed(true);
+    assert_eq!(app.start_page(), Some(Page::Choose));
+
+    let (buttons, texts) = page(&app);
+    assert!(
+        buttons.contains(&"Show sidebar".to_owned()),
+        "collapsed sidebar with >{PROJECTS} projects must offer Show sidebar: {buttons:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text.contains("Pick one from the sidebar")),
+        "must not tell the user to pick from a hidden sidebar: {texts:?}"
+    );
+
+    let view = app.start_page_view(Page::Choose);
+    let message = dialog_ui::tests::enter_control(view, widget::Id::new("start.show-sidebar"));
+    assert!(matches!(message, Message::Start(Action::ShowSidebar)));
+    drop(app.update(message));
+    assert!(!app.chrome_ui.projects_collapsed);
+
+    // Once expanded, the Show sidebar button disappears.
+    let (buttons, _) = page(&app);
+    assert!(
+        !buttons.contains(&"Show sidebar".to_owned()),
+        "expanded sidebar must not repeat Show sidebar: {buttons:?}"
     );
 }

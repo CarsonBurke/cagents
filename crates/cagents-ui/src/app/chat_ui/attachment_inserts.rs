@@ -2699,7 +2699,7 @@ impl Cagents {
                     runtime.attachment_inserts.unsent = None;
                     runtime.aim_empty_draft();
                 }
-                if self.quick_chat.card(target.card).is_some() {
+                if self.is_boxed_draft(target.card) {
                     return self.save_unsent_text_soon();
                 }
             }

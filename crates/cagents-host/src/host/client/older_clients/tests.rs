@@ -95,16 +95,21 @@ fn the_range_and_the_listed_older_protocols_are_served() {
         assert_eq!(older_client(listed.protocol), Some(*listed));
         assert!(listed.only_cli(), "{} is in the range", listed.protocol);
     }
-    assert!((OLDEST_PROTOCOL..PROTOCOL_VERSION).all(|protocol| {
-        older_client(protocol)
-            .is_some_and(|client| client.protocol == protocol && !client.only_cli())
-    }));
+    assert!(
+        (OLDEST_PROTOCOL..PROTOCOL_VERSION)
+            .filter(|&protocol| crate::terminal_ipc::speaks_protocol(protocol))
+            .all(|protocol| {
+                older_client(protocol)
+                    .is_some_and(|client| client.protocol == protocol && !client.only_cli())
+            })
+    );
     for protocol in [
         0,
         77,
         119,
         127,
         317,
+        333,
         OLDEST_PROTOCOL - 1,
         PROTOCOL_VERSION + 1,
         u16::MAX,
@@ -287,7 +292,10 @@ fn older_clients_are_never_sent_a_provider_they_predate() {
         ..client
     };
     for provider in Provider::ALL {
-        let known = !matches!(provider, Provider::Antigravity | Provider::Muse);
+        let known = !matches!(
+            provider,
+            Provider::Antigravity | Provider::Muse | Provider::OpenCode
+        );
         let activity = Some(Activity::new(provider, ActivityState::Working));
         let mut terminal = TerminalDescriptor::relaunchable(
             crate::model::TerminalId::new(),

@@ -333,7 +333,7 @@ fn slash_lists_saved_commands_and_the_ways_to_make_them() {
         .into_iter()
         .map(|(label, _, _)| label)
         .collect();
-    for label in ["Review", "Tidy up", "New command…", "Manage commands"] {
+    for label in ["Review", "Tidy up", "New command", "Manage commands"] {
         assert!(
             labels.iter().any(|candidate| candidate == label),
             "{labels:?}"
@@ -379,12 +379,7 @@ fn making_a_command_does_not_put_that_ahead_of_running_one() {
         .collect();
     assert_eq!(
         labels,
-        [
-            "Review",
-            "Tidy up",
-            "New command\u{2026}",
-            "Manage commands"
-        ]
+        ["Review", "Tidy up", "New command", "Manage commands"]
     );
 }
 
@@ -1641,7 +1636,7 @@ fn a_filled_in_pull_request_stays_with_its_project() {
 }
 
 /// Opening `/` commands with a loaded but empty catalog says "No saved
-/// commands yet." above "New command…" and "Manage commands", rather than
+/// commands yet." above "New command" and "Manage commands", rather than
 /// looking as if commands failed to load.
 #[test]
 fn empty_loaded_command_catalog_says_so_above_new_command() {
@@ -1656,7 +1651,7 @@ fn empty_loaded_command_catalog_says_so_above_new_command() {
         texts.iter().any(|text| text == "No saved commands yet."),
         "{texts:?}"
     );
-    assert!(texts.iter().any(|text| text == "New command…"), "{texts:?}");
+    assert!(texts.iter().any(|text| text == "New command"), "{texts:?}");
     assert!(
         texts.iter().any(|text| text == "Manage commands"),
         "{texts:?}"

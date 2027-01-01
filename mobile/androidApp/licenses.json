@@ -1,0 +1,459 @@
+[
+  {
+    "name": "Aho-Corasick and memchr",
+    "license": "MIT License",
+    "texts": ["gallant"],
+    "includedIn": "RaTeX",
+    "components": ["aho-corasick", "memchr"]
+  },
+  {
+    "name": "AndroidX Biometric",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["androidx.biometric:biometric-compose:1.4.0", "androidx.biometric:biometric:1.4.0"]
+  },
+  {
+    "name": "AndroidX Core and utilities",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.activity:activity-compose:1.13.0",
+      "androidx.activity:activity-ktx:1.13.0",
+      "androidx.activity:activity:1.13.0",
+      "androidx.annotation:annotation-experimental:1.5.1",
+      "androidx.annotation:annotation-jvm:1.9.1",
+      "androidx.collection:collection-jvm:1.5.0",
+      "androidx.collection:collection-ktx:1.5.0",
+      "androidx.concurrent:concurrent-futures-ktx:1.1.0",
+      "androidx.concurrent:concurrent-futures:1.1.0",
+      "androidx.core:core-backported-fixes:1.0.0",
+      "androidx.core:core-ktx:1.18.0",
+      "androidx.core:core-viewtree:1.0.0",
+      "androidx.core:core:1.18.0",
+      "androidx.cursoradapter:cursoradapter:1.0.0",
+      "androidx.documentfile:documentfile:1.0.0",
+      "androidx.emoji2:emoji2:1.4.0",
+      "androidx.exifinterface:exifinterface:1.4.2",
+      "androidx.localbroadcastmanager:localbroadcastmanager:1.0.0",
+      "androidx.profileinstaller:profileinstaller:1.4.0",
+      "androidx.tracing:tracing-android:1.3.0",
+      "androidx.tracing:tracing-ktx:1.3.0",
+      "androidx.versionedparcelable:versionedparcelable:1.1.1"
+    ]
+  },
+  {
+    "name": "AndroidX Lifecycle and Architecture",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.arch.core:core-common:2.2.0",
+      "androidx.arch.core:core-runtime:2.2.0",
+      "androidx.lifecycle:lifecycle-common-java8:2.11.0",
+      "androidx.lifecycle:lifecycle-common-jvm:2.11.0",
+      "androidx.lifecycle:lifecycle-livedata-core-ktx:2.11.0",
+      "androidx.lifecycle:lifecycle-livedata-core:2.11.0",
+      "androidx.lifecycle:lifecycle-livedata:2.11.0",
+      "androidx.lifecycle:lifecycle-process:2.11.0",
+      "androidx.lifecycle:lifecycle-runtime-android:2.11.0",
+      "androidx.lifecycle:lifecycle-runtime-compose-android:2.11.0",
+      "androidx.lifecycle:lifecycle-runtime-ktx-android:2.11.0",
+      "androidx.lifecycle:lifecycle-service:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel-android:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel-compose-android:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel-ktx:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel-navigation3-android:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel-savedstate-android:2.11.0",
+      "androidx.lifecycle:lifecycle-viewmodel:2.11.0",
+      "androidx.savedstate:savedstate-android:1.4.0",
+      "androidx.savedstate:savedstate-compose-android:1.4.0",
+      "androidx.savedstate:savedstate-ktx:1.4.0",
+      "androidx.startup:startup-runtime:1.1.1"
+    ]
+  },
+  {
+    "name": "AndroidX Views",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.appcompat:appcompat-resources:1.2.0",
+      "androidx.appcompat:appcompat:1.2.0",
+      "androidx.autofill:autofill:1.0.0",
+      "androidx.customview:customview-poolingcontainer:1.0.0",
+      "androidx.customview:customview:1.0.0",
+      "androidx.drawerlayout:drawerlayout:1.0.0",
+      "androidx.dynamicanimation:dynamicanimation:1.0.0",
+      "androidx.fragment:fragment:1.6.2",
+      "androidx.graphics:graphics-path:1.0.1",
+      "androidx.interpolator:interpolator:1.0.0",
+      "androidx.legacy:legacy-support-core-utils:1.0.0",
+      "androidx.loader:loader:1.0.0",
+      "androidx.print:print:1.0.0",
+      "androidx.transition:transition:1.6.0",
+      "androidx.vectordrawable:vectordrawable-animated:1.1.0",
+      "androidx.vectordrawable:vectordrawable:1.1.0",
+      "androidx.viewpager:viewpager:1.0.0",
+      "androidx.window:window-core-android:1.5.0",
+      "androidx.window:window:1.5.0"
+    ]
+  },
+  {
+    "name": "ASN.1 (asn-one)",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.hierynomus:asn-one:0.6.0"]
+  },
+  {
+    "name": "AutoValue annotations",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.auto.value:auto-value-annotations:1.6.3"]
+  },
+  {
+    "name": "Boost Math",
+    "license": "Boost Software License 1.0",
+    "texts": ["boost"],
+    "includedIn": "Kotlin standard library",
+    "components": ["Boost Math"]
+  },
+  {
+    "name": "Bouncy Castle",
+    "license": "Bouncy Castle License",
+    "texts": ["bouncycastle"],
+    "modules": [
+      "org.bouncycastle:bcpkix-jdk18on:1.84",
+      "org.bouncycastle:bcprov-jdk18on:1.84",
+      "org.bouncycastle:bcutil-jdk18on:1.84"
+    ]
+  },
+  {
+    "name": "Bytes",
+    "license": "MIT License",
+    "texts": ["bytes"],
+    "includedIn": "RaTeX",
+    "components": ["bytes"]
+  },
+  {
+    "name": "CameraX",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.camera.featurecombinationquery:featurecombinationquery:1.7.0",
+      "androidx.camera.viewfinder:viewfinder-core:1.5.1",
+      "androidx.camera:camera-camera2-pipe:1.7.0",
+      "androidx.camera:camera-camera2:1.7.0",
+      "androidx.camera:camera-common:1.7.0",
+      "androidx.camera:camera-core:1.7.0",
+      "androidx.camera:camera-lifecycle:1.7.0",
+      "androidx.camera:camera-video:1.7.0",
+      "androidx.camera:camera-view:1.7.0"
+    ]
+  },
+  {
+    "name": "Checker Framework qualifiers",
+    "license": "MIT License",
+    "texts": ["checker-qual"],
+    "modules": ["org.checkerframework:checker-qual:3.43.0"]
+  },
+  {
+    "name": "Combine",
+    "license": "MIT License",
+    "texts": ["combine"],
+    "includedIn": "RaTeX",
+    "components": ["combine"]
+  },
+  {
+    "name": "Dagger",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.dagger:dagger:2.59"]
+  },
+  {
+    "name": "Error Prone annotations",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.errorprone:error_prone_annotations:2.41.0"]
+  },
+  {
+    "name": "Fancy Regex",
+    "license": "MIT License",
+    "texts": ["fancy-regex"],
+    "includedIn": "RaTeX",
+    "components": ["fancy-regex"]
+  },
+  {
+    "name": "Gson",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.code.gson:gson:2.13.2"]
+  },
+  {
+    "name": "Guava",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "com.google.guava:failureaccess:1.0.2",
+      "com.google.guava:guava:33.3.1-android",
+      "com.google.guava:listenablefuture:9999.0-empty-to-avoid-conflict-with-guava"
+    ]
+  },
+  {
+    "name": "J2ObjC annotations",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.j2objc:j2objc-annotations:3.0.0"]
+  },
+  {
+    "name": "Jakarta Dependency Injection",
+    "license": "Apache License 2.0",
+    "texts": ["jakarta-inject", "apache-2.0"],
+    "modules": ["jakarta.inject:jakarta.inject-api:2.0.1"]
+  },
+  {
+    "name": "Java Dependency Injection",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["javax.inject:javax.inject:1"]
+  },
+  {
+    "name": "JetBrains annotations",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["org.jetbrains:annotations:23.0.0"]
+  },
+  {
+    "name": "Jetpack Compose",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.compose.animation:animation-android:1.11.4",
+      "androidx.compose.animation:animation-core-android:1.11.4",
+      "androidx.compose.foundation:foundation-android:1.11.4",
+      "androidx.compose.foundation:foundation-layout-android:1.11.4",
+      "androidx.compose.runtime:runtime-android:1.11.4",
+      "androidx.compose.runtime:runtime-annotation-android:1.11.4",
+      "androidx.compose.runtime:runtime-retain-android:1.11.4",
+      "androidx.compose.runtime:runtime-saveable-android:1.11.4",
+      "androidx.compose.ui:ui-android:1.11.4",
+      "androidx.compose.ui:ui-geometry-android:1.11.4",
+      "androidx.compose.ui:ui-graphics-android:1.11.4",
+      "androidx.compose.ui:ui-text-android:1.11.4",
+      "androidx.compose.ui:ui-tooling-android:1.11.4",
+      "androidx.compose.ui:ui-tooling-data-android:1.11.4",
+      "androidx.compose.ui:ui-tooling-preview-android:1.11.4",
+      "androidx.compose.ui:ui-unit-android:1.11.4",
+      "androidx.compose.ui:ui-util-android:1.11.4"
+    ]
+  },
+  {
+    "name": "Jetpack Media3",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.media3:media3-common:1.9.0",
+      "androidx.media3:media3-container:1.9.0",
+      "androidx.media3:media3-muxer:1.9.0"
+    ]
+  },
+  {
+    "name": "Jetpack Navigation",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.navigation3:navigation3-runtime-android:1.1.4",
+      "androidx.navigation3:navigation3-ui-android:1.1.4",
+      "androidx.navigationevent:navigationevent-android:1.1.2",
+      "androidx.navigationevent:navigationevent-compose-android:1.1.2"
+    ]
+  },
+  {
+    "name": "JSpecify",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["org.jspecify:jspecify:1.0.0"]
+  },
+  {
+    "name": "JSR-305 annotations",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.code.findbugs:jsr305:3.0.2"]
+  },
+  {
+    "name": "KaTeX fonts",
+    "license": "SIL Open Font License 1.1",
+    "texts": ["katex"],
+    "includedIn": "RaTeX",
+    "components": ["KaTeX fonts"]
+  },
+  {
+    "name": "Kotlin AtomicFU",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["org.jetbrains.kotlinx:atomicfu-jvm:0.33.0"]
+  },
+  {
+    "name": "Kotlin coroutines",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0",
+      "org.jetbrains.kotlinx:kotlinx-coroutines-core-jvm:1.11.0"
+    ]
+  },
+  {
+    "name": "Kotlin serialization",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "org.jetbrains.kotlinx:kotlinx-serialization-core-jvm:1.11.0",
+      "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm:1.11.0"
+    ]
+  },
+  {
+    "name": "Kotlin standard library",
+    "license": "Apache License 2.0",
+    "texts": ["kotlin", "apache-2.0"],
+    "modules": ["org.jetbrains.kotlin:kotlin-stdlib:2.4.0"]
+  },
+  {
+    "name": "libyuv",
+    "license": "BSD 3-Clause License",
+    "texts": ["libyuv"],
+    "includedIn": "CameraX",
+    "components": ["libyuv"]
+  },
+  {
+    "name": "Material Design for Compose",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.compose.material3.adaptive:adaptive-android:1.3.0",
+      "androidx.compose.material3.adaptive:adaptive-layout-android:1.3.0",
+      "androidx.compose.material3.adaptive:adaptive-navigation-android:1.3.0",
+      "androidx.compose.material3.adaptive:adaptive-navigation3-android:1.3.0",
+      "androidx.compose.material3:material3-adaptive-navigation-suite-android:1.4.0",
+      "androidx.compose.material3:material3-android:1.4.0",
+      "androidx.compose.material:material-icons-core-android:1.7.8",
+      "androidx.compose.material:material-icons-extended-android:1.7.8",
+      "androidx.compose.material:material-ripple-android:1.11.4"
+    ]
+  },
+  {
+    "name": "Protocol Buffers",
+    "license": "BSD 3-Clause License",
+    "texts": ["protobuf"],
+    "modules": ["com.google.protobuf:protobuf-java:4.33.6"]
+  },
+  {
+    "name": "RaTeX",
+    "license": "MIT License",
+    "texts": ["ratex"],
+    "modules": ["io.github.erweixin:ratex-android:0.1.16"]
+  },
+  {
+    "name": "RaTeX native libraries",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "includedIn": "RaTeX",
+    "components": [
+      "addr2line",
+      "bit-set",
+      "bit-vec",
+      "cesu8",
+      "cfg-if",
+      "gimli",
+      "hashbrown",
+      "itoa",
+      "jni",
+      "jni-sys",
+      "log",
+      "miniz_oxide",
+      "regex",
+      "regex-automata",
+      "regex-lite",
+      "regex-syntax",
+      "Rust standard library",
+      "rustc-demangle",
+      "serde",
+      "serde_core",
+      "serde_json",
+      "siphasher",
+      "thiserror",
+      "tinyvec"
+    ]
+  },
+  {
+    "name": "Room and SQLite",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": [
+      "androidx.room:room-common-jvm:2.7.0",
+      "androidx.room:room-runtime-android:2.7.0",
+      "androidx.sqlite:sqlite-android:2.5.0",
+      "androidx.sqlite:sqlite-framework-android:2.5.0"
+    ]
+  },
+  {
+    "name": "Rust PHF",
+    "license": "MIT License",
+    "texts": ["phf"],
+    "includedIn": "RaTeX",
+    "components": ["phf", "phf_shared"]
+  },
+  {
+    "name": "SLF4J",
+    "license": "MIT License",
+    "texts": ["slf4j"],
+    "modules": ["org.slf4j:slf4j-api:2.0.17", "org.slf4j:slf4j-nop:2.0.17"]
+  },
+  {
+    "name": "SSHJ",
+    "license": "Apache License 2.0",
+    "texts": ["sshj", "apache-2.0"],
+    "modules": ["com.hierynomus:sshj:0.41.2"]
+  },
+  {
+    "name": "ThreeTenBP",
+    "license": "BSD 3-Clause License",
+    "texts": ["threetenbp"],
+    "includedIn": "Kotlin standard library",
+    "components": ["ThreeTenBP"]
+  },
+  {
+    "name": "Tink",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["com.google.crypto.tink:tink:1.24.0"]
+  },
+  {
+    "name": "Unicode normalization",
+    "license": "Apache License 2.0 and Unicode License v3",
+    "texts": ["unicode", "apache-2.0"],
+    "includedIn": "RaTeX",
+    "components": ["unicode-normalization"]
+  },
+  {
+    "name": "UnifiedPush",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["org.unifiedpush.android:connector:3.3.6", "org.unifiedpush.android:embedded-fcm-distributor:3.1.0"]
+  },
+  {
+    "name": "WorkManager",
+    "license": "Apache License 2.0",
+    "texts": ["apache-2.0"],
+    "modules": ["androidx.work:work-runtime:2.12.0"]
+  },
+  {
+    "name": "ZMIJ",
+    "license": "MIT License",
+    "texts": ["zmij"],
+    "includedIn": "RaTeX",
+    "components": ["zmij"]
+  },
+  {
+    "name": "ZXing",
+    "license": "Apache License 2.0",
+    "texts": ["barcode4j", "apache-2.0"],
+    "modules": ["com.google.zxing:core:3.5.4"]
+  }
+]

@@ -1059,28 +1059,33 @@ impl Cagents {
         ])
     }
 
-    pub(super) fn preview_local_file(&mut self, card: CardId) -> Task<Message> {
+    pub(super) fn open_page_in_browser(&mut self, card: CardId) -> Task<Message> {
         let Some(CardRuntime::Repository(runtime)) = self.cards.get(&card) else {
             return Task::none();
         };
         let Some(path) = runtime.selected_path() else {
             return Task::none();
         };
-        // The preview loads the page from this computer's disk.
-        if runtime.files_on_device() {
-            return Task::none();
-        }
         if runtime.blocks_navigation() {
             self.status = Some(TransientNotice::warning(
                 Raised::Asked,
-                "Save the file before previewing it",
+                "Save the file before opening it in the browser",
             ));
             return Task::none();
         }
-        let Ok(url) = Url::from_file_path(runtime.descriptor.worktree.join(path)) else {
+        let page = runtime.descriptor.worktree.join(path);
+        // The integrated browser reads this computer's disk, so a device's
+        // page is copied here for the system's browser.
+        if runtime.files_on_device() {
+            if self.refuse_card_elsewhere(card) {
+                return Task::none();
+            }
+            return self.open_device_file_in_system(page, Some(card));
+        }
+        let Ok(url) = Url::from_file_path(page) else {
             return Task::none();
         };
-        // Preview is explicit; bypass the normal file-link route back to source.
+        // The press is explicit; bypass the normal file-link route back to source.
         self.add_browser(url)
     }
 }
@@ -2431,6 +2436,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_issue_link_opens_it_here_and_its_page_on_github_opens_there() {
+        use super::super::chat_ui::Action;
+        use crate::pull_request_review::{self, issues};
+
+        let url = "https://github.com/o/r/issues/9";
+        let (mut app, _project, target, opened) = pull_request_link_app(&[7]);
+        app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
+        drop(app.handle_chat_ui(Action::OpenDocumentFrom(
+            target,
+            Some(PathBuf::from("/repo/.chat")),
+            url.into(),
+        )));
+        let card = app
+            .pull_requests_card(Path::new("/repo"))
+            .expect("the project's pane opens");
+        let Some(CardRuntime::PullRequests(pane)) = app.cards.get(&card) else {
+            panic!("expected the project's pane");
+        };
+        assert_eq!(pane.review.open_issue(), Some(9));
+        assert!(opened.lock().unwrap().is_empty());
+
+        let task = app.apply_pull_request_review(
+            card,
+            pull_request_review::Action::Issues(issues::Action::OnGitHub),
+        );
+        settle(&mut app, task).await;
+        assert_eq!(*opened.lock().unwrap(), [Url::parse(url).unwrap()]);
+    }
+
+    #[tokio::test]
     async fn chat_links_for_unknown_remote_non_pr_or_subpage_fall_back_to_external_url() {
         use super::super::chat_ui::Action;
 
@@ -2439,7 +2474,8 @@ mod tests {
         app.settings.pull_request_open_target = PullRequestOpenTarget::Review;
         for url in [
             "https://github.com/other/repo/pull/7",
-            "https://github.com/o/r/issues/7",
+            "https://github.com/other/repo/issues/7",
+            "https://github.com/o/r/issues/7#issuecomment-1",
             "https://github.com/o/r",
             "https://github.com/o/r/pull/7/files",
             "https://github.com/o/r/pull/7/checks",

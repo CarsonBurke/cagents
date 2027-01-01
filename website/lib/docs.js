@@ -110,7 +110,7 @@ export const DOC_GROUPS = [
         summary: "Find an earlier chat and continue it, also after a restart, and keep a copy of your history.",
         search: {
           title: "Resume and back up agent chats",
-          description: "Continue an earlier Claude Code, Codex, Antigravity, Muse or Oh My Pi chat in cagents, resume stopped ones after a restart, and back up your history.",
+          description: "Continue an earlier Claude Code, Codex, Antigravity, Muse, Oh My Pi or OpenCode chat in cagents, resume stopped ones after a restart, and back up your history.",
         },
       },
       terminals: {

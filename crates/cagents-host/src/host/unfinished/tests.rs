@@ -657,8 +657,8 @@ fn a_change_that_could_not_be_written_is_written_later() {
         )
         .unwrap();
     let _ = handle.observe(&session(Some("conversation")), Some(true), None);
-    // Long enough for the writer to be refused at least once.
-    std::thread::sleep(WRITE_AGAIN * 3);
+    // The writer is refused.
+    handle.keep();
     let written = || -> i64 {
         other
             .query_row("SELECT count(*) FROM unfinished", [], |row| row.get(0))
@@ -941,6 +941,94 @@ fn what_someone_says_of_a_chat_is_on_disk_when_it_is_answered() {
         handle.serve(&host, Request::Settle(vec![chat.id]));
         assert_eq!(on_disk(&path, "unfinished WHERE state = 'settled'"), 1);
     });
+}
+
+/// A chat that takes up its work, or is done, says so in several changes.
+#[test]
+fn what_a_chat_reports_in_a_row_is_written_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let an_hour = Duration::from_secs(60 * 60);
+    let (handle, writer) = Handle::gathering(&path, an_hour).unwrap();
+    let chat = session(None);
+    let mut latest = crate::chat::latest::Latest {
+        asked: "Rank the results".into(),
+        started_at: Some(1),
+        ..Default::default()
+    };
+    let _ = handle.observe(&chat, Some(true), None);
+    // As long as a writer that doesn't wait for more needs.
+    std::thread::sleep(Duration::from_millis(50));
+    handle.latest(chat.id, &latest);
+    assert_eq!(handle.lock().taken, 0);
+    // Whoever waits for it has it written then.
+    handle.keep();
+    assert_eq!(handle.lock().tried, 1);
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    assert_eq!(
+        on_disk(&path, "latest WHERE finished_at_unix_ms IS NULL"),
+        1
+    );
+
+    // So has a daemon that ends.
+    let _ = handle.observe(&chat, Some(false), None);
+    latest.finished_at = Some(2);
+    handle.latest(chat.id, &latest);
+    drop(writer);
+    assert_eq!(handle.lock().tried, 2);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+    assert_eq!(on_disk(&path, "latest WHERE finished_at_unix_ms = 2"), 1);
+}
+
+/// Until the writer has written as many times without being asked to.
+fn written(handle: &Handle, writes: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while handle.lock().tried < writes {
+        assert!(Instant::now() < deadline, "never written");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// An update may leave no time to wait for a write that begins at its end.
+#[test]
+fn a_daemon_that_leaves_writes_everything_at_once() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let an_hour = Duration::from_secs(60 * 60);
+    let (handle, _writer) = Handle::gathering(&path, an_hour).unwrap();
+    let chat = session(None);
+    let _ = handle.observe(&chat, Some(true), None);
+    handle.stop_gathering();
+    written(&handle, 1);
+    assert_eq!(on_disk(&path, "unfinished"), 1);
+    // What still happens until it is gone doesn't wait either.
+    let _ = handle.observe(&chat, Some(false), None);
+    written(&handle, 2);
+    assert_eq!(on_disk(&path, "unfinished"), 0);
+}
+
+/// Nobody has to wait for a change for it to be written.
+#[test]
+fn what_nobody_waits_for_is_written_all_the_same() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(FILE_NAME);
+    let chat = session(Some("conversation"));
+    {
+        let soon = Duration::from_millis(20);
+        let (handle, _writer) = Handle::gathering(&path, soon).unwrap();
+        let _ = handle.observe(&chat, Some(true), None);
+        written(&handle, 1);
+        assert_eq!(on_disk(&path, "unfinished"), 1);
+    }
+    // A mode somebody picks doesn't wait for anything else to change.
+    let an_hour = Duration::from_secs(60 * 60);
+    let (handle, _writer) = Handle::gathering(&path, an_hour).unwrap();
+    handle.pick_mode(chat.id, "conversation", "acceptEdits");
+    written(&handle, 1);
+    assert_eq!(
+        on_disk(&path, "picked_modes WHERE asked = 'acceptEdits'"),
+        1
+    );
 }
 
 /// A Stop on the thread that reads a connection waits for one write.

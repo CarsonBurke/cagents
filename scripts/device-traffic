@@ -24,8 +24,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 FORMATS = ROOT / "tests/fixtures/wire-formats"
 PIECE = struct.Struct(">dBI")
 FRAME = struct.Struct(">BII")
-HELLO, DATA, PACKED = 1, 5, 12
-CONTROL = {2: "stream open", 3: "stream opened", 4: "stream refused", 7: "stream eof", 8: "stream close"}
+HELLO, OPEN, OPENED, DATA, PACKED = 1, 2, 3, 5, 12
+CONTROL = {OPEN: "stream open", OPENED: "stream opened", 4: "stream refused", 7: "stream eof", 8: "stream close"}
 GREETING = b"cagents-multiplex"
 
 
@@ -221,6 +221,16 @@ def messages(path, formats, wire):
     halves = (Half(), Half())
     multiplexed = None
     streams = {}
+    # What came with the request for each stream, until the device says how
+    # much of it was taken.
+    first = {}
+
+    def said(way, stream, payload, at):
+        side = "server" if way else "client"
+        for began, ended, message in streams.setdefault(stream, Stream()).feed(way, payload, at):
+            name, request, body = formats.message(side, message)
+            yield began, ended, way, stream, name, request, len(message) + 4, zlib.crc32(body)
+
     for when, direction, data in pieces(path):
         wire.append((when, direction, data))
         half = halves[direction]
@@ -234,12 +244,21 @@ def messages(path, formats, wire):
             continue
         for kind, stream, payload in half.frames():
             if kind == DATA:
-                for began, ended, message in streams.setdefault(stream, Stream()).feed(direction, payload, when):
-                    side = "server" if direction else "client"
-                    name, request, body = formats.message(side, message)
-                    yield began, ended, direction, stream, name, request, len(message) + 4, zlib.crc32(body)
+                if direction == 0 and stream in first:
+                    # Only a device that takes all of them is told more
+                    # before it says so.
+                    words, at = first.pop(stream)
+                    yield from said(0, stream, words, at)
+                yield from said(direction, stream, payload, when)
             elif kind in CONTROL:
-                yield when, when, direction, stream, CONTROL[kind], None, FRAME.size + len(payload), 0
+                size = FRAME.size + len(payload)
+                if kind == OPEN:
+                    first[stream] = payload, when
+                    size = FRAME.size
+                elif kind == OPENED and stream in first:
+                    words, at = first.pop(stream)
+                    yield from said(0, stream, words[: int.from_bytes(payload[:4], "big")], at)
+                yield when, when, direction, stream, CONTROL[kind], None, size, 0
 
 
 def main():

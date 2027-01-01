@@ -186,6 +186,7 @@ impl Runtime {
             // Rows that are no longer drawn hear no pointer leave them, so
             // the hold the pointer took on them ends here instead.
             self.agents_hold = None;
+            self.scroll_memory.let_go();
             self.find_navigation.hide();
             self.preparation.clear_local();
             self.forget_local_presentations();
@@ -198,11 +199,15 @@ impl Runtime {
             self.forget_heard_limit();
             // An open viewer reads its picture again.
             self.read_pictures = self.image_viewer.is_some();
+            // What came while it was hidden is only looked at now.
+            self.history_space.window_granted();
+            self.scroll_memory.shown_again();
         }
         if !visible {
             self.drop_kept_place();
         }
         if changed && !visible {
+            self.history_space.drop_overdue();
             self.find_navigation.reader_left();
             // Behind a subagent's transcript it was out of sight already.
             if self.selected_subagent.is_none() {
@@ -718,6 +723,13 @@ impl Runtime {
             || self.branch_picker
     }
 
+    /// Whether the other answers of a request's card are shown in the
+    /// conversation. The composer keeps its keys meanwhile: what is written
+    /// there has nothing to do with them.
+    pub(in crate::app) fn shows_other_answers(&self) -> bool {
+        self.request_cards.open_choices().is_some()
+    }
+
     /// Closes the composer footer's menus, for another to open in their
     /// place.
     pub(in crate::app) fn close_footer_menus(&mut self) {
@@ -815,6 +827,7 @@ impl Runtime {
     /// provider that stopped by itself resumes only where its daemon says so.
     pub(in crate::app) fn resumes_in_place(&self) -> bool {
         self.session.proof.is_some()
+            && !self.lost_attachment()
             && !self.has_connected_saved_history(&self.snapshot)
             && (self.terminal_handoff_stopped
                 || self.resume_failed
@@ -937,10 +950,26 @@ impl Runtime {
             && (self.commands.permission_mode_coming()
                 || self.snapshot.next_permission_mode.is_some()))
         .then(|| {
-            if self.permission_mode_from_next_turn().is_some() {
-                PERMISSION_TURN_BLOCKER
-            } else {
-                PERMISSION_BLOCKER
+            use chat::permission_mode::GrantHolder;
+            let Some(next) = self.permission_mode_from_next_turn() else {
+                return PERMISSION_BLOCKER;
+            };
+            let Some(access) = &self.snapshot.granted_access else {
+                return if self.snapshot.permission_mode.is_none() {
+                    PERMISSION_GRANT_BLOCKER
+                } else {
+                    PERMISSION_TURN_BLOCKER
+                };
+            };
+            match access.holder {
+                GrantHolder::Turn => PERMISSION_TURN_BLOCKER,
+                GrantHolder::Both => PERMISSION_BOTH_BLOCKER,
+                GrantHolder::Subagents
+                    if access.turn_mode.as_deref().is_some_and(|mode| mode != next) =>
+                {
+                    PERMISSION_BOTH_BLOCKER
+                }
+                GrantHolder::Subagents => PERMISSION_SUBAGENT_BLOCKER,
             }
         })
     }

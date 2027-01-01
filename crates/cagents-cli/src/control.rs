@@ -339,6 +339,7 @@ impl AppError {
 fn error_exit_code(error: &AppError) -> ExitCode {
     match error.kind {
         "timeout" | "shutdown_timeout" => ExitCode::from(3),
+        messages::ASKS_FIRST => ExitCode::from(6),
         _ => ExitCode::FAILURE,
     }
 }
@@ -3700,7 +3701,7 @@ fn legacy_model_command_mutates(command: &TopCommand) -> bool {
         TopCommand::Terminal { command } => terminal_command_mutates(command),
         TopCommand::Project { command } => project_command_mutates(command),
         TopCommand::Channel { command } => channel_command_mutates(command),
-        TopCommand::Pane { .. } => true,
+        TopCommand::Pane { command } => pane_command_mutates(command),
         _ => false,
     }
 }
@@ -3799,6 +3800,10 @@ fn channel_command_mutates(command: &ChannelCommand) -> bool {
         | ChannelCommand::Close { .. } => true,
         ChannelCommand::List { .. } => false,
     }
+}
+
+fn pane_command_mutates(command: &PaneCommand) -> bool {
+    !matches!(command, PaneCommand::List { .. })
 }
 
 /// Runs a shared-project verb against the daemon's registry.

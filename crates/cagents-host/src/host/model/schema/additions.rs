@@ -58,6 +58,12 @@ const ADDITIONS: &[&str] = &[
          record TEXT NOT NULL,
          PRIMARY KEY(session, request_id)
      ) STRICT, WITHOUT ROWID",
+    // A conversation taken over from a terminal keeps the window's
+    // environment out of future launches. Never store that environment.
+    "CREATE TABLE IF NOT EXISTS terminal_conversations(
+         conversation BLOB PRIMARY KEY CHECK(length(conversation) = 32),
+         settings TEXT NOT NULL
+     ) STRICT, WITHOUT ROWID",
 ];
 
 fn statements() -> impl Iterator<Item = &'static str> {

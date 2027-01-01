@@ -997,6 +997,16 @@ impl WorktreePathIndex {
         None
     }
 
+    /// Whether no checkout holds `directory`: none listed now or before, and
+    /// none `retired` knows.
+    fn none_holds(&self, directory: &Path, retired: impl Fn(&Path) -> bool) -> bool {
+        !directory.ancestors().any(|ancestor| {
+            self.first_row.contains_key(ancestor)
+                || self.former.contains(ancestor)
+                || retired(ancestor)
+        })
+    }
+
     /// Every worktree row at `path`.
     pub(super) fn rows(&self, path: &Path) -> &[(ProjectId, WorktreeId)] {
         self.rows.get(path).map_or(&[], Vec::as_slice)
@@ -1438,6 +1448,7 @@ fn scope_descriptor(
         kept_chat_drafts: HashMap::new(),
         unsent_text: Default::default(),
         returned_chat_queues: Default::default(),
+        drafted_chat_queues: Default::default(),
         stopping_chats: Vec::new(),
         device_layouts: Default::default(),
         pending_chat_close_acknowledgements: Default::default(),
@@ -1530,10 +1541,10 @@ impl Cagents {
             // Nothing of the strip's camera belongs to the scope.
         } else if let Some(id) = self.durable.active_channel {
             self.channel_offsets
-                .insert(id, self.workspace.camera().offset());
+                .insert(id, self.workspace.resting_offset());
         } else if let Some(path) = &self.active_workspace {
             self.worktree_offsets
-                .insert(path.clone(), self.workspace.camera().offset());
+                .insert(path.clone(), self.workspace.resting_offset());
             if let Some(focused) = focused {
                 self.worktree_focus.insert(path.clone(), focused);
             } else {
@@ -2838,6 +2849,24 @@ impl Cagents {
         found
     }
 
+    /// The first project listing this exact checkout. A project folder
+    /// takes precedence over its own row, but not an earlier project's row
+    /// at the same path. A relocated Git directory is not a checkout.
+    pub(super) fn checkout_project(
+        &self,
+        path: &Path,
+    ) -> Option<(&SidebarProject, Option<&SidebarWorktree>)> {
+        let listed = self.first_worktree_at(path);
+        self.sidebar_model.projects.iter().find_map(|project| {
+            if project.kind == ProjectKind::Folder && project.repository == path {
+                return Some((project, None));
+            }
+            listed
+                .filter(|(owner, _)| owner.id == project.id)
+                .map(|(_, row)| (project, Some(row)))
+        })
+    }
+
     /// The first worktree at exactly `path` in Projects' order, and its
     /// project.
     pub(super) fn first_worktree_at(
@@ -2900,6 +2929,20 @@ impl Cagents {
             "{checkout:?}"
         );
         found
+    }
+
+    /// Whether `directory` is in no project: a folder of its own, rather than
+    /// one in a checkout that is or was listed. Until Projects has loaded (or
+    /// already lists a checkout), nothing can be said to lie outside them.
+    pub(super) fn lies_outside_projects(&self, directory: &Path) -> bool {
+        let projects_known = !self.worktree_paths.first_row.is_empty()
+            || (self.sidebar_model.data_state == crate::sidebar::SidebarDataState::Ready
+                && !self.sidebar_model.awaiting_device);
+        projects_known
+            && self.listed_checkout_holding(directory).is_none()
+            && self.worktree_paths.none_holds(directory, |path| {
+                self.channel_ui.retired_worktree_projects.contains_key(path)
+            })
     }
 
     /// The listed worktree, or folder project, that holds `directory`: the
@@ -3216,7 +3259,7 @@ impl Cagents {
             // into its parent root. Carry its camera/focus into that same scope.
             let key = if promoted { &path } else { previous };
             self.worktree_offsets
-                .insert(key.clone(), self.workspace.camera().offset());
+                .insert(key.clone(), self.workspace.resting_offset());
             if let Some(focused) = self.remembered_focus() {
                 self.worktree_focus.insert(key.clone(), focused);
             } else {
@@ -3326,12 +3369,12 @@ impl Cagents {
         self.workspace.resize_viewport(width);
         self.rehide_closing_panes();
         // Focus selects the initial position only on the first visit. Returning
-        // to a strip restores its actual offset, unless this window explicitly
+        // to a strip restores where it rested, unless this window explicitly
         // switched here and the saved offset leaves the focused pane unmounted
         // (offscreen), where it cannot take keyboard focus.
         let revealed = self.workspace.camera().target();
         let offset = offset.unwrap_or(revealed);
-        self.workspace.native_scroll(offset, width);
+        self.workspace.rest_at(offset);
         if self.shows_unasked().is_none()
             && let Some(focused) = self.workspace.focused()
             && !self
@@ -3339,7 +3382,7 @@ impl Cagents {
                 .visibility(focused)
                 .is_some_and(VisibilityClass::is_mounted)
         {
-            self.workspace.native_scroll(revealed, width);
+            self.workspace.rest_at(revealed);
         }
         // The cards this strip shows, and those the strip being left showed.
         // Every surface was just hidden, so a card on screen both before and
@@ -3386,6 +3429,18 @@ impl Cagents {
         // shown go now that it is.
         let returns_to_remove = self.remove_returned_chats();
         Task::batch([viewport, residency, source_control, returns_to_remove])
+    }
+
+    /// Shows the strip this update installed at rest. Nothing of it was drawn
+    /// before, so what else the update did there, such as going to a pane
+    /// chosen in the sidebar, has nowhere to slide from.
+    pub(super) fn rest_new_strip(&mut self) -> Task<Message> {
+        if !self.workspace.is_animating() {
+            return Task::none();
+        }
+        let resting = self.workspace.resting_offset();
+        let update = self.workspace.rest_at(resting);
+        self.apply_viewport(update, true, DurableChange::None)
     }
 
     /// Where a new terminal or conversation opens: the focused terminal's

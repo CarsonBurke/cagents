@@ -48,6 +48,7 @@ pub mod login_path;
 mod models;
 pub use models::read_models;
 mod muse;
+mod opencode;
 mod reset_consume;
 #[cfg(test)]
 mod reset_contract_tests;
@@ -894,6 +895,7 @@ async fn probe_cli(
             Ok(acp::probe_antigravity(account, program, search_path, deadline).await?)
         }
         Provider::Muse => Ok(muse::probe_muse(account, program, search_path).await?),
+        Provider::OpenCode => Ok(opencode::probe_opencode(account, program, search_path).await?),
     }
 }
 
@@ -1492,6 +1494,9 @@ async fn provider_version_inner(
                 .env_remove("MUSE_LAUNCHER_INSTALL")
                 .env("MUSE_NO_AUTO_UPDATE", "1")
                 .env("MUSE_LOGIN", "0");
+        }
+        Provider::OpenCode => {
+            command.env(crate::agent::opencode::DISABLE_AUTOUPDATE_ENV, "1");
         }
         Provider::Omp | Provider::Codex | Provider::Antigravity => {}
     }
@@ -2255,7 +2260,7 @@ async fn key_setting(account: &Account) -> Option<&'static str> {
         // Settings that can't be read say nothing either way.
         Provider::Claude => super::claude_settings::deciding(&home).ok().flatten(),
         Provider::Codex => super::codex_settings::deciding(&home).ok().flatten(),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
     })
     .await
     .ok()

@@ -72,7 +72,8 @@ impl WorktreePullRequestState {
             Self::Open => design::success_color,
             Self::Draft => design::muted_icon_color,
             Self::Merged => design::merged_color,
-            Self::Closed => design::destructive_color,
+            // It ended, as a pull request may: its glyph and name say how.
+            Self::Closed => design::muted_icon_color,
         }
     }
 
@@ -504,11 +505,12 @@ pub const fn review_label(review: Review) -> &'static str {
 /// How a review decision looks: a comment bubble, so the three read as one
 /// family apart from the checks' marks. A decision fills the bubble and cuts
 /// its mark out, a check or a cross, heavy enough to read at the compact size;
-/// a review still required leaves the bubble hollow.
+/// a review still required leaves the bubble hollow. Changes requested wait
+/// for someone to make them; they aren't a failure.
 pub const fn review_look(review: Review) -> (Icon, fn(&cosmic::Theme) -> Color) {
     match review {
         Review::Approved => (Icon::ReviewApproved, design::success_color),
-        Review::ChangesRequested => (Icon::ReviewChanges, design::destructive_color),
+        Review::ChangesRequested => (Icon::ReviewChanges, design::warning_color),
         Review::Required => (Icon::ReviewRequired, design::muted_icon_color),
     }
 }

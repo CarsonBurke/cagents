@@ -23,12 +23,13 @@ pub(super) use upgrade::reconcile_reopened_terminal_authority;
 pub(in crate::host) use upgrade::restore_upgrade_with_process_fixture;
 use upgrade::*;
 pub(super) use upgrade::{
-    DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal, finish_upgrade,
-    forget_deliberate_close, forget_deliberate_close_for_reopened, loses_carried_terminal,
-    prepare_preserving_upgrade, prepare_upgrade, preservation_directory_refusal,
-    restore_orphaned_holders, restore_orphaned_holders_preserving, restore_upgrade_with_digest,
-    retire_recovered_upgrade_chat, retire_stopped_upgrade_chat, retire_unattached_upgrade_chat,
-    stopped_upgrade_reason, terminal_checkpoint, terminal_input_busy, unresolved_checkpoint,
+    DeliberateClose, PairedCodex, RestoredUpgrade, confirmed_preparation_refusal,
+    finish_upgrade_until, forget_deliberate_close, forget_deliberate_close_for_reopened,
+    loses_carried_terminal, prepare_preserving_upgrade, prepare_upgrade,
+    preservation_directory_refusal, restore_orphaned_holders, restore_orphaned_holders_preserving,
+    restore_upgrade_with_digest, retire_recovered_upgrade_chat, retire_stopped_upgrade_chat,
+    retire_unattached_upgrade_chat, stopped_upgrade_reason, terminal_checkpoint,
+    terminal_input_busy, unresolved_checkpoint,
 };
 pub(in crate::host) use upgrade::{adopt_orphaned_holder, adopt_prepared_terminal};
 #[cfg(target_os = "macos")]
@@ -37,7 +38,7 @@ pub(super) use upgrade::{
     stage_installed_carried_terminals,
 };
 #[cfg(test)]
-pub(super) use upgrade::{prepare_upgrade_with, restore_upgrade};
+pub(super) use upgrade::{finish_upgrade, prepare_upgrade_with, restore_upgrade};
 mod removal;
 mod retention;
 pub(super) mod services;
@@ -1249,6 +1250,7 @@ pub(crate) struct HostLock {
     worktree_removals: super::worktree_removal::Reservations,
     worktree_restores: super::worktree_removal::Restores,
     unattended_removals: std::sync::Mutex<crate::process::CancellationToken>,
+    finished_worktrees_wake: std::sync::Mutex<Option<Arc<super::wake::Wake>>>,
     native_execution_observations: super::agent_execution::observations::Pending,
     native_actor_outcomes: super::chat::retained_actor::OutcomesBroker,
     exited_queue_archive: super::chat::queue_transfer::SharedArchive,
@@ -1338,6 +1340,7 @@ impl HostLock {
             worktree_removals,
             worktree_restores,
             unattended_removals: Default::default(),
+            finished_worktrees_wake: Default::default(),
             native_execution_observations,
             native_actor_outcomes,
             exited_queue_archive,
@@ -1525,6 +1528,30 @@ impl HostLock {
         self.unattended_removals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Registers or clears the wake handle of the finished-worktrees service.
+    pub(in crate::host) fn set_finished_worktrees_wake(
+        &self,
+        wake: Option<Arc<super::wake::Wake>>,
+    ) {
+        *self
+            .finished_worktrees_wake
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = wake;
+    }
+
+    /// Wakes the finished-worktrees service out of its idle wait when the
+    /// setting changes. Startup settle and per-item disk rest are unaffected.
+    pub(in crate::host) fn wake_finished_worktrees(&self) {
+        if let Some(wake) = self
+            .finished_worktrees_wake
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            wake.notify();
+        }
     }
 
     pub(in crate::host) fn worktree_removals(&self) -> &super::worktree_removal::Reservations {
@@ -2424,10 +2451,35 @@ pub(crate) struct HostState {
 /// Identifies a provider conversation in a specific account home for tracking
 /// terminal-originated account settings.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct TerminalConversationKey {
+pub(in crate::host) struct TerminalConversationKey {
     provider: crate::agent::Provider,
     session_id: String,
     session_root: Option<PathBuf>,
+}
+
+impl TerminalConversationKey {
+    pub(in crate::host) fn for_launch(launch: &crate::chat::Launch) -> Option<Self> {
+        Some(terminal_conversation_key(
+            launch.provider,
+            launch.session_id.as_deref()?,
+            &launch.recipe,
+        ))
+    }
+
+    /// The provider number is stable on the wire. Frame the variable-length
+    /// fields and keep non-UTF-8 home directories distinct.
+    pub(in crate::host) fn storage_id(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update((self.provider as u32).to_le_bytes());
+        hash.update((self.session_id.len() as u64).to_le_bytes());
+        hash.update(self.session_id.as_bytes());
+        if let Some(root) = &self.session_root {
+            hash.update([1]);
+            hash.update(root.as_os_str().as_encoded_bytes());
+        }
+        hash.finalize().into()
+    }
 }
 
 /// Account/environment provenance of a conversation that ran in a terminal.
@@ -2521,26 +2573,18 @@ fn canonicalize_with_missing_suffix(path: &std::path::Path) -> PathBuf {
     resolved
 }
 
+pub(in crate::host) fn conversation_root_variables(
+    provider: crate::agent::Provider,
+) -> &'static [&'static str] {
+    provider.ambient_root_env_vars()
+}
+
 fn terminal_conversation_root(
     provider: crate::agent::Provider,
     recipe: &crate::model::LaunchRecipe,
 ) -> Option<PathBuf> {
     let mut with_ambient = recipe.clone();
-    let ambient: &[&str] = match provider {
-        crate::agent::Provider::Codex => &["HOME", "CODEX_HOME"],
-        crate::agent::Provider::Claude => &["HOME", "CLAUDE_CONFIG_DIR"],
-        crate::agent::Provider::Omp => &[
-            "HOME",
-            "PI_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "OMP_PROFILE",
-            "PI_PROFILE",
-            "XDG_DATA_HOME",
-        ],
-        crate::agent::Provider::Muse => &["HOME", "XDG_DATA_HOME"],
-        crate::agent::Provider::Antigravity => &["HOME"],
-    };
-    for &name in ambient {
+    for &name in conversation_root_variables(provider) {
         if !with_ambient.environment.contains_key(name)
             && !with_ambient.unset_environment.contains(name)
             && let Ok(value) = std::env::var(name)
@@ -2947,22 +2991,28 @@ impl HostState {
 
     pub(in crate::host) fn forget_terminal_conversation_origin(
         &mut self,
-        provider: crate::agent::Provider,
-        session_id: &str,
-        recipe: &crate::model::LaunchRecipe,
+        key: &TerminalConversationKey,
     ) {
-        let key = terminal_conversation_key(provider, session_id, recipe);
-        self.terminal_conversation_origins.remove(&key);
+        self.terminal_conversation_origins.remove(key);
     }
 
+    #[cfg(test)]
     pub(in crate::host) fn terminal_conversation_origin(
         &self,
         provider: crate::agent::Provider,
         session_id: &str,
         recipe: &crate::model::LaunchRecipe,
     ) -> Option<TerminalConversationOrigin> {
-        let key = terminal_conversation_key(provider, session_id, recipe);
-        let mut found = self.terminal_conversation_origins.get(&key).cloned();
+        self.terminal_origin_for(&terminal_conversation_key(provider, session_id, recipe))
+    }
+
+    pub(in crate::host) fn terminal_origin_for(
+        &self,
+        key: &TerminalConversationKey,
+    ) -> Option<TerminalConversationOrigin> {
+        let provider = key.provider;
+        let session_id = key.session_id.as_str();
+        let mut found = self.terminal_conversation_origins.get(key).cloned();
         if matches!(found, Some(TerminalConversationOrigin::Exact(_))) {
             return found;
         }
@@ -2975,7 +3025,7 @@ impl HostState {
             };
             if crate::agent::Provider::from_program(&terminal_recipe.program) != Some(provider)
                 || provider.resume_id(&terminal_recipe.arguments) != Some(session_id)
-                || terminal_conversation_key(provider, session_id, &terminal_recipe) != key
+                || terminal_conversation_key(provider, session_id, &terminal_recipe) != *key
             {
                 continue;
             }
@@ -3174,7 +3224,8 @@ impl HostState {
                     || (record.handle().is_completed()
                         && !record.handle().owns_work()
                         && !record.handle().provider_parked()
-                        && !record.returning_terminal())
+                        && !record.returning_terminal()
+                        && !super::chat::resumes_ended(&record.handle()))
             })
         {
             return Err(not_found(chat));
@@ -3220,9 +3271,9 @@ impl HostState {
 
     /// Takes `id`'s record out of the host.
     ///
-    /// Dropping the last handle to a local actor waits for its worker, and the
-    /// worker's last update locks the host. A record dropped under the lock
-    /// can therefore stop the daemon for good.
+    /// Keep disposal of the record outside the lock. Dropping its last local
+    /// handle schedules a join. Where the caller needs proof of teardown,
+    /// close the exact handle explicitly without holding the host.
     #[must_use = "drop the record only after unlocking the host"]
     pub(super) fn remove_chat(&mut self, id: TerminalId) -> Option<super::chat::Record> {
         let record = self.chats.remove(&id)?;

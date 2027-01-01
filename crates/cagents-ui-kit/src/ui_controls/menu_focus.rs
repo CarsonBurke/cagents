@@ -15,8 +15,10 @@ use cosmic::iced::advanced::{
     Clipboard, Layout, Shell, Widget, layout, overlay, renderer,
     widget::{Id, Operation, Tree, operation, tree},
 };
-use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse, touch};
+use cosmic::iced::{Event, Length, Point, Rectangle, Size, Vector, keyboard, mouse};
 use cosmic::{Element, Renderer, Theme};
+
+use super::pointed::Pointer;
 
 /// `rows`, a menu's or a picker's rows, whose keyboard focus the pointer
 /// moves while one of them has it: the row the pointer comes over takes it
@@ -25,8 +27,13 @@ use cosmic::{Element, Renderer, Theme};
 ///
 /// A row spans the list, or nearly: a narrower control among the rows, such
 /// as a checkbox, an inline button or a row's own pop-out, is left to the
-/// keyboard, so hovering it never rings it. Nor does the pointer take the
+/// keyboard, so hovering it never rings it. While a select among the rows has
+/// its menu open, the pointer moves nothing: taking the keyboard would close
+/// that menu as the pointer crossed a row on its way there. Nor does the pointer take the
 /// keyboard to a row that can't be pressed, where no row would show it.
+///
+/// A list that opens beneath a resting pointer keeps the keyboard where it
+/// opened, and the row under the pointer shows nothing until that moves.
 ///
 /// Whichever last moved, the pointer or the keyboard, is the one the rows
 /// show: after a key, the row under a resting pointer is drawn as though the
@@ -47,10 +54,10 @@ struct PointerFocus<'a, Message> {
 }
 
 /// Whether a key other than a modifier has been pressed since the pointer
-/// last moved.
-#[derive(Default)]
+/// last moved, or it has yet to move since the list opened, and where it is.
 struct Driver {
     keyboard: bool,
+    pointer: Pointer,
 }
 
 /// Every focusable control in order: its bounds and whether the keyboard
@@ -59,6 +66,8 @@ struct Driver {
 struct Probe {
     controls: Vec<(Rectangle, bool)>,
     focused: Option<usize>,
+    /// Whether a select among them has its menu open.
+    choosing: bool,
 }
 
 /// How much of the list's width a control spans to count as one of its rows.
@@ -79,6 +88,11 @@ impl Operation for Probe {
             self.focused = Some(self.controls.len());
         }
         self.controls.push((bounds, state.is_focus_stop()));
+    }
+
+    // A select reports its state this way while its menu is open.
+    fn custom(&mut self, _id: Option<&Id>, _bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.choosing |= state.is::<super::select::State>();
     }
 }
 
@@ -123,7 +137,7 @@ impl<Message> PointerFocus<'_, Message> {
         self.content
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, &mut probe);
-        let Some(focused) = probe.focused else {
+        let Some(focused) = probe.focused.filter(|_| !probe.choosing) else {
             return false;
         };
         // A row reports what is inside it before itself, so the last
@@ -153,7 +167,10 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
     }
 
     fn state(&self) -> tree::State {
-        tree::State::new(Driver::default())
+        tree::State::new(Driver {
+            keyboard: true,
+            pointer: Pointer::default(),
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -214,6 +231,10 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
+        let driver = tree.state.downcast_mut::<Driver>();
+        // A list that opens beneath the pointer leaves the keyboard where it
+        // opened, until the pointer moves.
+        let moved = driver.pointer.moved(event);
         match event {
             // A modifier alone moves nothing, and is often held for a
             // click on the row under the pointer.
@@ -229,12 +250,11 @@ impl<Message> Widget<Message, Theme, Renderer> for PointerFocus<'_, Message> {
                     )
                 ) =>
             {
-                tree.state.downcast_mut::<Driver>().keyboard = true;
+                driver.keyboard = true;
             }
-            Event::Mouse(mouse::Event::CursorMoved { .. })
-            | Event::Touch(touch::Event::FingerMoved { .. }) => {
+            _ if moved => {
                 // The hover a key hid shows again.
-                if std::mem::take(&mut tree.state.downcast_mut::<Driver>().keyboard) {
+                if std::mem::take(&mut driver.keyboard) {
                     shell.request_redraw();
                 }
                 if let Some(position) = cursor.position_over(layout.bounds())
@@ -442,6 +462,11 @@ mod tests {
 
         focus(&mut element, &mut tree, Some(&rows[0]));
         assert_eq!(
+            move_to(&mut element, &mut tree, 74.0),
+            Some(rows[0].clone()),
+            "the list opened beneath it"
+        );
+        assert_eq!(
             move_to(&mut element, &mut tree, 75.0),
             Some(rows[2].clone())
         );
@@ -461,6 +486,80 @@ mod tests {
 
         focus(&mut element, &mut tree, None);
         assert_eq!(move_to(&mut element, &mut tree, 15.0), None);
+
+        // A narrow control gives the keyboard up to a row as another row does.
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Retarget {
+                target: 4,
+                index: 0,
+            },
+        );
+        assert_eq!(
+            move_to(&mut element, &mut tree, 46.0),
+            Some(rows[1].clone())
+        );
+    }
+
+    /// A select among the rows keeps the keyboard while its menu is open, and
+    /// gives it up to a row once that closes.
+    #[test]
+    fn the_pointer_leaves_the_keyboard_with_an_open_select() {
+        use crate::ui_controls::select;
+        let renderer = headless_renderer();
+        let mut element: Element<'static, usize> =
+            pointer_moves_focus(widget::column::with_children(vec![
+                widget::button::custom(widget::text("Row"))
+                    .height(30.0)
+                    .width(Length::Fill)
+                    .on_press(0)
+                    .into(),
+                select::select(vec!["Auto", "Work"], Some(0), |index| index).into(),
+            ]));
+        let mut tree = Tree::new(&element);
+        element.as_widget_mut().diff(&mut tree);
+        let viewport = Rectangle::new(Point::ORIGIN, Size::new(400.0, 200.0));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport.size()),
+        );
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut Retarget {
+                target: 1,
+                index: 0,
+            },
+        );
+        for (open, x, focused) in [(true, 10.0, 1), (true, 11.0, 1), (false, 12.0, 0)] {
+            let select = &mut tree.children[0].children[1];
+            let state = select.state.downcast_mut::<select::State>();
+            if open {
+                state.open(2, Some(0));
+            } else {
+                state.close();
+            }
+            let position = Point::new(x, 15.0);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(mouse::Event::CursorMoved { position }),
+                Layout::new(&node),
+                mouse::Cursor::Available(position),
+                &renderer,
+                &mut clipboard::Null,
+                &mut Shell::new(&mut Vec::new()),
+                &viewport,
+            );
+            let mut probe = Probe::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut probe);
+            assert_eq!(probe.focused, Some(focused), "open: {open}");
+        }
     }
 
     /// A key hides the hover of the row the pointer rests on, so the
@@ -508,9 +607,14 @@ mod tests {
                 repeat: false,
             })
         };
-        let moved = Event::Mouse(mouse::Event::CursorMoved { position });
+        let at = |x| {
+            Event::Mouse(mouse::Event::CursorMoved {
+                position: Point::new(x, 10.0),
+            })
+        };
 
-        assert!(!send(moved.clone()), "the pointer drives at first");
+        assert!(send(at(10.0)), "the list opened beneath it");
+        assert!(!send(at(11.0)), "moving, the pointer drives");
         assert!(
             !send(press(keyboard::key::Named::Shift)),
             "a modifier held for a click leaves the pointer driving"
@@ -519,6 +623,6 @@ mod tests {
             send(press(keyboard::key::Named::ArrowDown)),
             "a key takes over from the resting pointer"
         );
-        assert!(!send(moved), "moving the pointer gives it back");
+        assert!(!send(at(12.0)), "moving the pointer gives it back");
     }
 }

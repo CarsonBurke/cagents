@@ -425,7 +425,7 @@ impl Page {
                 let ready = !candidate.worktree_gone
                     && context.facts.worktrees.contains(&candidate.worktree)
                     && context.local;
-                let button = crate::ui_controls::button::primary("Open pull request…")
+                let button = crate::ui_controls::button::primary("Open pull request")
                     .icon(Icon::PullRequest.handle())
                     .on_press_maybe(
                         ready
@@ -549,7 +549,7 @@ impl Page {
                 items.push(
                     popover_item(
                         Icon::Delete.handle(),
-                        "Dismiss and delete worktree…",
+                        "Dismiss and delete worktree",
                         "",
                         Action::Discard {
                             delete_worktree: true,
@@ -969,7 +969,7 @@ impl Page {
                     Some(MailboxState::Pending) => ("Queued", design::muted_color),
                     Some(MailboxState::Delivered) => ("Delivered", design::success_color),
                     Some(MailboxState::Read) => ("Read", design::success_color),
-                    None => ("Message unavailable", design::warning_color),
+                    None => ("Message unavailable", design::muted_color),
                 };
                 (label.to_owned(), tone, None)
             }
@@ -1488,11 +1488,10 @@ impl Page {
             .align_y(Alignment::Center)
             .wrap();
         let gaps = self.comparison.ready().into_iter().flat_map(|comparison| {
-            comparison.gaps.iter().map(|gap| {
-                design::caption(gap.words())
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
-                    .into()
-            })
+            comparison
+                .gaps
+                .iter()
+                .map(|gap| design::caption(gap.words()).into())
         });
         let summary = widget::container(
             widget::column::with_children(std::iter::once(summary.into()).chain(gaps))
@@ -1961,14 +1960,7 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                            text_editor::Binding::Backspace
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteWordBackward)
             ));
         }
 
@@ -1978,14 +1970,7 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::Home),
-                            text_editor::Binding::Backspace
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteLineBackward)
             ));
         }
 
@@ -1995,31 +1980,17 @@ mod tests {
         ] {
             assert!(matches!(
                 binding,
-                Some(text_editor::Binding::Sequence(steps))
-                    if matches!(
-                        steps.as_slice(),
-                        [
-                            text_editor::Binding::Select(text_editor::Motion::End),
-                            text_editor::Binding::Delete
-                        ]
-                    )
+                Some(text_editor::Binding::DeleteLineForward)
             ));
         }
 
         assert!(matches!(
             composer_key_binding_for(focused(Named::Backspace, Modifiers::ALT), true, true),
-            Some(text_editor::Binding::Backspace)
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             draft_key_binding_for(focused(Named::Backspace, Modifiers::CTRL), false, false),
-            Some(text_editor::Binding::Sequence(steps))
-                if matches!(
-                    steps.as_slice(),
-                    [
-                        text_editor::Binding::Select(text_editor::Motion::WordLeft),
-                        text_editor::Binding::Backspace
-                    ]
-                )
+            Some(text_editor::Binding::DeleteWordBackward)
         ));
         assert!(matches!(
             composer_key_binding_for(

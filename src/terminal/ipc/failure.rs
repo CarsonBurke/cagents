@@ -7,6 +7,7 @@ pub(super) const TYPED_REFUSALS: u16 = 231;
 pub(super) const ACCOUNT_SWITCH_SOURCE_CLOSED: u16 = 240;
 pub(super) const TERMINAL_HANDOFF_SOURCE_CLOSED: u16 = 245;
 pub(super) const MANAGED_ACCOUNT_REMOVED: u16 = 266;
+pub(super) const UNTRACEABLE_CHAT_OWNER: u16 = 334;
 const INPUT_WORKER_CLOSED: &str = "the terminal worker has closed";
 const OUTPUT_COMPLETED: &str = "terminal output has completed";
 const SHUTDOWN_COMMITTED: &str = "The background service is stopping or updating, so it isn't taking requests. Try again in a moment.";
@@ -57,6 +58,7 @@ pub enum RetryAdvice {
     Retry,
     AfterStartupRecovery,
     Reopen,
+    RecheckOwner,
     AfterRestart,
     None,
 }
@@ -88,7 +90,8 @@ impl FailureClass {
         match self.reason {
             ProtocolErrorCode::StartupRecoveryHeld => RetryAdvice::AfterStartupRecovery,
             ProtocolErrorCode::UpdateRestartStopped => RetryAdvice::Reopen,
-            ProtocolErrorCode::UnprovenChatOwner => RetryAdvice::AfterRestart,
+            ProtocolErrorCode::UnprovenChatOwner => RetryAdvice::RecheckOwner,
+            ProtocolErrorCode::UntraceableChatOwner => RetryAdvice::AfterRestart,
             _ if self.retryable => RetryAdvice::Retry,
             _ => RetryAdvice::None,
         }
@@ -164,6 +167,7 @@ impl ProtocolErrorCode {
             AccountRegistryBusy
             | AccountLifecycleBusy
             | UnprovenChatOwner
+            | UntraceableChatOwner
             | TerminalCloseSourceConflict => InvalidRequest,
             StartupRecoveryHeld
             | UpdateRestartStopped

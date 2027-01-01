@@ -195,6 +195,16 @@ impl Icon {
     pub fn handle(self) -> Handle {
         HANDLES[self as usize].clone()
     }
+
+    /// The icon beside a computer's name: a display for the one the person
+    /// sits at, and a server for any other, also in that one's own window.
+    pub const fn computer(this_one: bool) -> Self {
+        if this_one {
+            Self::Display
+        } else {
+            Self::Server
+        }
+    }
 }
 
 impl From<Icon> for Handle {
@@ -292,6 +302,7 @@ pub fn provider_artwork(provider: crate::agent::Provider) -> (&'static [u8], boo
         Provider::Codex => (include_bytes!("../icons/codex.svg"), true),
         Provider::Antigravity => (include_bytes!("../icons/antigravity.svg"), false),
         Provider::Muse => (include_bytes!("../icons/muse.svg"), false),
+        Provider::OpenCode => (include_bytes!("../icons/opencode.svg"), true),
     }
 }
 
@@ -333,6 +344,12 @@ mod tests {
     }
 
     #[test]
+    fn only_this_computer_has_a_display() {
+        assert_eq!(Icon::computer(true), Icon::Display);
+        assert_eq!(Icon::computer(false), Icon::Server);
+    }
+
+    #[test]
     fn handles_follow_declaration_order() {
         for (index, icon) in Icon::ALL.iter().enumerate() {
             assert_eq!(*icon as usize, index, "{icon:?}");
@@ -356,7 +373,7 @@ mod tests {
     /// variant, so none is left behind to be drawn some other way.
     #[test]
     fn every_drawing_is_a_glyph() {
-        let providers = ["antigravity", "claude", "codex", "muse", "omp"];
+        let providers = ["antigravity", "claude", "codex", "muse", "omp", "opencode"];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/icons");
         let used: BTreeSet<&str> = Icon::ALL.iter().map(|icon| icon.file()).collect();
         let unused: Vec<String> = std::fs::read_dir(&dir)

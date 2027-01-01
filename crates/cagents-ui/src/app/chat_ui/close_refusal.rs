@@ -316,7 +316,6 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
                         "Process {}. Cagents can't prove it is this chat's, so it leaves it running. End it yourself if it is.",
                         process.process.pid
                     ))
-                    .class(cosmic::theme::Text::Custom(design::warning_text))
                     .into(),
                 );
             }
@@ -343,7 +342,6 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
                     left_rest.len(),
                     named_together(left_rest.iter().copied())
                 ))
-                .class(cosmic::theme::Text::Custom(design::warning_text))
                 .into(),
             );
         }
@@ -382,7 +380,7 @@ fn refusal_panel(refusal: &CloseRefusal, target: Target) -> Element<'_, Message>
         widget::container::Style {
             background: Some(iced::Background::Color(design::raised(theme))),
             border: iced::Border {
-                color: design::destructive_color(theme),
+                color: design::hairline(theme),
                 width: design::BORDER_WIDTH,
                 radius: design::RADIUS_S.into(),
             },

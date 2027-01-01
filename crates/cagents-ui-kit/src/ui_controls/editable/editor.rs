@@ -13,6 +13,8 @@ pub struct TextEditor<'a, Message> {
     id: Option<Id>,
     on_action: Option<Rc<dyn Fn(text_editor::Action) -> Message + 'a>>,
     on_cursor: Option<Rc<dyn Fn(text_editor::Cursor) -> Message + 'a>>,
+    custom_key_binding:
+        Option<Rc<dyn Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Message>> + 'a>>,
     read_only: bool,
     padding: Padding,
     padding_fade: Option<PaddingFade<'a>>,
@@ -49,6 +51,8 @@ struct PaddingFade<'a> {
     /// The surface a transparent editor is drawn on, or `None` for the
     /// editor's own background.
     surface: Option<Box<dyn Fn(&Theme) -> cosmic::iced::Color + 'a>>,
+    /// The opaque surface under the editor's own translucent background.
+    ground: fn(&Theme) -> cosmic::iced::Color,
 }
 struct EditorState {
     identity: State,
@@ -87,6 +91,7 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
             id: None,
             on_action: None,
             on_cursor: None,
+            custom_key_binding: None,
             read_only: false,
             // The native editor's own default.
             padding: Padding::new(5.0),
@@ -129,7 +134,32 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     /// the text is read-only and offered no way to replace it.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
+        self.install_key_binding();
         self
+    }
+
+    fn install_key_binding(&mut self) {
+        let read_only = self.read_only;
+        let custom = self.custom_key_binding.clone();
+        self.inner = std::mem::replace(
+            &mut self.inner,
+            cosmic::iced::widget::text_editor(self.content),
+        )
+        .key_binding(move |press| {
+            if !matches!(press.status, text_editor::Status::Focused { .. }) {
+                return None;
+            }
+            let binding = match &custom {
+                Some(binding) => binding(press),
+                None => text_editor::Binding::from_key_press(press),
+            }?;
+            if read_only && binding.is_edit() {
+                // Capture typing/editing keys without emitting actions or changing selection.
+                Some(text_editor::Binding::Sequence(Vec::new()))
+            } else {
+                Some(binding)
+            }
+        });
     }
     pub fn on_cursor(mut self, callback: impl Fn(text_editor::Cursor) -> Message + 'a) -> Self {
         self.on_cursor = Some(Rc::new(callback));
@@ -192,7 +222,8 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
     /// padding's inner edge.
     ///
     /// The fade takes the background of the editor's style in its current
-    /// status, which must be an opaque color; a gradient gets no fade. An end
+    /// status, over the pane or what [`Self::on_surface`] names where it is
+    /// translucent; a gradient gets no fade. An end
     /// with text past it fades across the padding and up to a line height
     /// into the text area, so the line at that edge shows that there is more
     /// at every scroll position. An end with nothing past it has no fade.
@@ -229,7 +260,17 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
             above,
             below,
             surface,
+            ground: crate::design::base,
         });
+        self
+    }
+    /// Names the opaque surface the editor stands on, such as a card's, for the
+    /// fade of an editor whose own background is translucent. The pane's is
+    /// taken otherwise.
+    pub fn on_surface(mut self, ground: fn(&Theme) -> cosmic::iced::Color) -> Self {
+        if let Some(fade) = &mut self.padding_fade {
+            fade.ground = ground;
+        }
         self
     }
     pub fn wrapping(mut self, wrapping: cosmic::iced::widget::text::Wrapping) -> Self {
@@ -245,11 +286,8 @@ impl<'a, Message: Clone + 'static> TextEditor<'a, Message> {
         mut self,
         binding: impl Fn(text_editor::KeyPress) -> Option<text_editor::Binding<Message>> + 'a,
     ) -> Self {
-        self.inner = self.inner.key_binding(move |press| {
-            matches!(press.status, text_editor::Status::Focused { .. })
-                .then(|| binding(press))
-                .flatten()
-        });
+        self.custom_key_binding = Some(Rc::new(binding));
+        self.install_key_binding();
         self
     }
     pub fn style(
@@ -541,7 +579,9 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextEditor<'
         let own = self.inner.current_style(theme);
         let color = match (&fade.surface, own.background) {
             (Some(surface), _) => surface(theme),
-            (None, cosmic::iced::Background::Color(color)) => color,
+            (None, cosmic::iced::Background::Color(color)) => {
+                crate::design::mix((fade.ground)(theme), color, color.a)
+            }
             (None, cosmic::iced::Background::Gradient(_)) => return,
         };
         let bounds = layout.bounds();
@@ -1836,5 +1876,260 @@ mod tests {
             takes(&mut long, -1.0);
         }
         assert!(!takes(&mut long, -1.0), "it ends at the bottom");
+    }
+
+    #[test]
+    fn plain_multiline_editors_support_word_deletion_punctuation_live_selection_rtl_and_read_only()
+    {
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+
+        let word_mod = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        let named_key = |named: key::Named, modifiers: Modifiers| {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: Key::Named(named),
+                modified_key: Key::Named(named),
+                physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                location: Location::Standard,
+                modifiers,
+                text: None,
+                repeat: false,
+            })
+        };
+
+        let run_editor = |initial: &str,
+                          read_only: bool,
+                          start_at_end: bool,
+                          events: Vec<Event>|
+         -> (String, Option<String>) {
+            let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+            let editor_id = Id::new("plain-form-editor-test");
+            let bounds = Size::new(400.0, 200.0);
+            let mut content = text_editor::Content::<Renderer>::with_text(initial);
+            if start_at_end {
+                content.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+            }
+
+            let mut cache = Cache::new();
+            let mut first = true;
+            for event in events {
+                let mut editor = TextEditor::new("Description", &content)
+                    .id(editor_id.clone())
+                    .on_action(|action| action);
+                if read_only {
+                    editor = editor.read_only();
+                }
+                let mut ui =
+                    UserInterface::build(Element::from(editor), bounds, cache, &mut renderer);
+                if first {
+                    ui.operate(
+                        &renderer,
+                        &mut operation::focusable::focus::<()>(editor_id.clone()),
+                    );
+                    first = false;
+                }
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    std::slice::from_ref(&event),
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                cache = ui.into_cache();
+                for action in messages {
+                    content.perform(action);
+                }
+            }
+            (content.text(), content.selection())
+        };
+
+        // 1. Plain form TextEditor (no custom key_binding): Ctrl+Backspace after punctuation & spaces.
+        let (text, _) = run_editor(
+            "hello,   world!",
+            false,
+            true,
+            vec![
+                named_key(key::Named::Backspace, word_mod), // removes "!"
+                named_key(key::Named::Backspace, word_mod), // removes "world"
+                named_key(key::Named::Backspace, word_mod), // removes ",   "
+            ],
+        );
+        assert_eq!(text.trim_end_matches('\n'), "hello");
+
+        // 2. Ctrl+Delete from start, edges, and existing selection deleted without expanding.
+        let (text, _) = run_editor(
+            "   foo(bar) baz",
+            false,
+            false,
+            vec![
+                named_key(key::Named::Backspace, word_mod), // at start: no-op
+                named_key(key::Named::Delete, word_mod),    // removes "   foo"
+                named_key(key::Named::Delete, word_mod),    // removes "("
+                named_key(key::Named::End, Modifiers::empty()),
+                named_key(key::Named::Delete, word_mod), // at end: no-op
+                named_key(key::Named::ArrowLeft, Modifiers::SHIFT), // select "z"
+                named_key(key::Named::Backspace, word_mod), // deletes only "z"
+            ],
+        );
+        assert_eq!(text.trim_end_matches('\n'), "bar) ba");
+
+        // 3. RTL line: Ctrl+Backspace deletes logical previous word ("שלוש"),
+        //    Ctrl+Delete from start deletes logical first word ("אחת").
+        let (text, _) = run_editor(
+            "אחת שתים שלוש",
+            false,
+            true,
+            vec![named_key(key::Named::Backspace, word_mod)],
+        );
+        assert_eq!(text.trim_end_matches('\n'), "אחת שתים ");
+
+        let (text, _) = run_editor(
+            "אחת שתים שלוש",
+            false,
+            false,
+            vec![named_key(key::Named::Delete, word_mod)],
+        );
+        assert_eq!(text.trim_end_matches('\n'), " שתים שלוש");
+
+        // 4. Read-only editor: Ctrl+Backspace neither edits nor selects a word.
+        let (text, selection) = run_editor(
+            "hello world",
+            true,
+            true,
+            vec![named_key(key::Named::Backspace, word_mod)],
+        );
+        assert_eq!(text.trim_end_matches('\n'), "hello world");
+        assert_eq!(selection, None);
+    }
+
+    /// A double or triple click on an empty line selects nothing, so the next
+    /// deletion still reaches across the line's edge, in form editors and in
+    /// the composer's and ceditor's alike.
+    #[test]
+    fn deletions_at_line_edges_also_work_after_a_click_that_selects_nothing() {
+        use crate::repository_widget::text_editor as editor_widget;
+        use cosmic::iced::advanced::widget::operation;
+        use cosmic::iced::keyboard::{self, Key, Location, Modifiers, key, key::Named};
+        use cosmic::iced::runtime::{UserInterface, user_interface::Cache};
+        use text_editor::Action;
+
+        const TEXT: &str = "one\n\ntwo";
+        const JOINED: &str = "one\ntwo";
+        let word = if cfg!(target_os = "macos") {
+            Modifiers::ALT
+        } else {
+            Modifiers::CTRL
+        };
+        let plain = Modifiers::empty();
+        let mut renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+
+        macro_rules! after {
+            ($content:ty, $editor:expr, $at:expr, $click:expr, $named:expr, $modifiers:expr) => {{
+                let mut content = <$content>::with_text(TEXT);
+                content.move_to(text_editor::Cursor {
+                    position: text_editor::Position {
+                        line: $at.0,
+                        column: $at.1,
+                    },
+                    selection: None,
+                });
+                if let Some(click) = $click.clone() {
+                    content.perform(click);
+                }
+                let id = Id::new("line-edge-deletion");
+                let mut ui = UserInterface::build(
+                    $editor(&content, id.clone()),
+                    Size::new(400.0, 200.0),
+                    Cache::new(),
+                    &mut renderer,
+                );
+                ui.operate(&renderer, &mut operation::focusable::focus::<()>(id));
+                let mut actions = Vec::new();
+                let _ = ui.update(
+                    &[Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: Key::Named($named),
+                        modified_key: Key::Named($named),
+                        physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+                        location: Location::Standard,
+                        modifiers: $modifiers,
+                        text: None,
+                        repeat: false,
+                    })],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut actions,
+                );
+                drop(ui);
+                for action in actions {
+                    content.perform(action);
+                }
+                content.text().trim_end_matches('\n').to_owned()
+            }};
+        }
+        fn form(content: &text_editor::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            TextEditor::new("Description", content)
+                .id(id)
+                .on_action(|action| action)
+                .into()
+        }
+        fn native(content: &editor_widget::Content<Renderer>, id: Id) -> Element<'_, Action> {
+            editor_widget::TextEditor::new(content)
+                .id(id)
+                .on_action(|action| action)
+                .key_binding(|press| editor_widget::default_bindings(press, false))
+                .into()
+        }
+
+        let clicks = [None, Some(Action::SelectWord), Some(Action::SelectLine)];
+        for (at, clicks, named, modifiers, expected) in [
+            // The empty line, which a click of any kind leaves unselected.
+            ((1, 0), &clicks[..], Named::Backspace, word, JOINED),
+            ((1, 0), &clicks[..], Named::Delete, word, JOINED),
+            ((1, 0), &clicks[..], Named::Backspace, plain, JOINED),
+            ((1, 0), &clicks[..], Named::Delete, plain, JOINED),
+            // The start and the end of a line with text.
+            ((2, 0), &clicks[..1], Named::Backspace, word, JOINED),
+            ((0, 3), &clicks[..1], Named::Delete, word, JOINED),
+            ((2, 0), &clicks[1..], Named::Backspace, word, "one"),
+            ((0, 3), &clicks[1..], Named::Delete, word, "\n\ntwo"),
+            // The edges of the text.
+            ((0, 0), &clicks[..1], Named::Backspace, word, TEXT),
+            ((2, 3), &clicks[..1], Named::Delete, word, TEXT),
+        ] {
+            for click in clicks {
+                let what = format!("{modifiers:?} {named:?} at {at:?} after {click:?}");
+                assert_eq!(
+                    after!(
+                        text_editor::Content<Renderer>,
+                        form,
+                        at,
+                        click,
+                        named,
+                        modifiers
+                    ),
+                    expected,
+                    "form editor: {what}"
+                );
+                assert_eq!(
+                    after!(
+                        editor_widget::Content<Renderer>,
+                        native,
+                        at,
+                        click,
+                        named,
+                        modifiers
+                    ),
+                    expected,
+                    "native editor: {what}"
+                );
+            }
+        }
     }
 }

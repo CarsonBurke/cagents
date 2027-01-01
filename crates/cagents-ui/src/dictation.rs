@@ -28,6 +28,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::companion::Product;
 
+/// Reported when the dictation helper beside this executable speaks another
+/// protocol version.
+pub const VERSION_MISMATCH: &str =
+    "Dictation is from a different version of cagents. Reopen this window to use it.";
+
 /// The model chosen in Settings, or the default one.
 pub fn chosen_model(id: &str) -> &'static Model {
     catalog::find(id)
@@ -405,10 +410,7 @@ async fn read_events(
         match event {
             Event::Hello { protocol, .. } if protocol != PROTOCOL => {
                 // Another build's helper: stop rather than misread it.
-                return Some(
-                    "Dictation is from a different version of cagents. Restart cagents to use it."
-                        .to_owned(),
-                );
+                return Some(VERSION_MISMATCH.to_owned());
             }
             Event::Hello { .. } => greeted = true,
             Event::Level { level: value, .. } => level.set(value),

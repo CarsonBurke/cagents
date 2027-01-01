@@ -284,7 +284,7 @@ fn start_publishing_inner(
             "This conversation was stopped for the update, and this start cannot continue it. Its saved files are kept; nothing was restarted.",
         ));
     }
-    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.parked.is_some()))
+    if (restores_stopped || reconnect.is_some_and(|reopen| reopen.stopped.is_some()))
         && super::super::agent_execution::mailbox::defers_for_update(host)
     {
         return Err(retryable_unavailable(
@@ -609,6 +609,11 @@ fn start_publishing_inner(
                 record.execution_instance(),
             );
             drop(state);
+            terminal_origin::attached(
+                host,
+                &session.launch,
+                &attachment.1.execution_environment().0,
+            )?;
             return current_session_snapshot(host, attachment.0, attachment.1, attachment.2)
                 .map(|response| StartPublication::Attached(response, None));
         }
@@ -687,10 +692,22 @@ fn start_publishing_inner(
     // Saved read-only history receives recorded removals, never fresh defaults
     // or transient execution credentials.
     let empty_execution_environment = BTreeMap::new();
+    let restore_actor = direct_resume
+        .is_some_and(|(_, resume, _)| resume.permission_mode.is_some() || restores_stopped);
+    let terminal_origin = if !saved_history_only
+        && !bypass_terminal_origin
+        && source.is_none()
+        && !restore_actor
+        && parked_codex.is_none()
+    {
+        terminal_origin::for_resume(host, recorded_process_launch, &execution_environment.0)?
+    } else {
+        None
+    };
     let mut resume_launch = None;
     let mut resume_environment = None;
     if let Some((original, resume, _)) = direct_resume
-        && (resume.permission_mode.is_some() || restores_stopped)
+        && (restore_actor || terminal_origin.is_some())
     {
         let mut launch = recorded_process_launch.clone();
         if let Some(mode) = &resume.permission_mode
@@ -723,47 +740,13 @@ fn start_publishing_inner(
         resume_environment = Some(environment);
         resume_launch = Some(launch);
     }
-    let terminal_origin = if !saved_history_only
-        && !bypass_terminal_origin
-        && source.is_none()
-        && resume_environment.is_none()
-        && direct_resume.is_none()
-        && restart_launch.is_none()
-        && parked_codex.is_none()
-        && session.terminal.is_none()
-        && let Some(session_id) = recorded_process_launch.session_id.as_deref()
-    {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .terminal_conversation_origin(
-                recorded_process_launch.provider,
-                session_id,
-                &recorded_process_launch.recipe,
-            )
-    } else {
-        None
-    };
-    let (terminal_launch, terminal_exact_environment, terminal_from_daemon) = match terminal_origin
-    {
-        Some(super::super::state::TerminalConversationOrigin::Exact(environment)) => {
-            let mut launch = recorded_process_launch.clone();
-            launch.recipe.unset_environment.clear();
-            (Some(launch), Some(environment.0), false)
-        }
-        Some(super::super::state::TerminalConversationOrigin::Daemon {
-            environment,
-            unset_environment,
-        }) => {
-            let mut launch = recorded_process_launch.clone();
-            launch.recipe.environment = environment;
-            launch.recipe.unset_environment = unset_environment;
-            (Some(launch), None, true)
-        }
-        None => (None, None, false),
-    };
+    let terminal_exact_environment = terminal_origin
+        .as_ref()
+        .and_then(|origin| origin.exact.as_ref());
+    let terminal_from_daemon = terminal_origin.is_some() && terminal_exact_environment.is_none();
     let effective_launch = resume_launch
         .as_ref()
-        .or(terminal_launch.as_ref())
+        .or_else(|| terminal_origin.as_ref().map(|origin| &origin.launch))
         .unwrap_or(recorded_process_launch);
     let effective_source = if saved_history_only {
         None
@@ -771,12 +754,19 @@ fn start_publishing_inner(
         resume_environment
             .as_ref()
             .or(source_execution.as_ref())
-            .or(terminal_exact_environment.as_ref())
+            .or(terminal_exact_environment)
     };
     let mut process_launch = prepare_native_process_launch(
         effective_launch,
         (!saved_history_only && source.is_none() && effective_source.is_none()).then(|| {
-            crate::model::agent_recovery::fresh_native_environment(session.launch.provider, false)
+            let mut daemon = crate::model::agent_recovery::fresh_native_environment(
+                session.launch.provider,
+                false,
+            );
+            if let Some(origin) = &terminal_origin {
+                origin.filter(&mut daemon);
+            }
+            daemon
         }),
         // A parked Codex chat or a conversation coming from a terminal was
         // eligible only under its own / daemon settings. The window can belong
@@ -792,6 +782,9 @@ fn start_publishing_inner(
         },
         effective_source,
     )?;
+    if let Some(origin) = &terminal_origin {
+        origin.check(host, &mut process_launch)?;
+    }
     if !saved_history_only && source.is_none() && terminal_exact_environment.is_none() {
         take_current_session(
             &mut process_launch.recipe,
@@ -811,8 +804,10 @@ fn start_publishing_inner(
     #[cfg(target_os = "linux")]
     let ambient_path = if source.is_none()
         && session.terminal.is_none()
-        && reconnect.is_none()
-        && execution.is_none()
+        && reconnect.map_or(
+            execution.is_none(),
+            codex_reconnect::Reconnect::refreshes_path,
+        )
         && resume_environment.is_none()
         && terminal_exact_environment.is_none()
         && !saved_history_only
@@ -1512,6 +1507,11 @@ fn start_publishing_inner(
                             managed_handoff = Some((registry, terminal));
                         }
                     }
+                    terminal_origin::remember(
+                        host,
+                        &session.launch,
+                        &process_launch.recipe.environment,
+                    )?;
                     stop_source(&handle, &mut frozen)?;
                     if let Some((registry, terminal)) = &managed_handoff {
                         registry
@@ -1521,6 +1521,11 @@ fn start_publishing_inner(
                             .map_err(retryable_unavailable)?;
                     }
                 }
+            } else if source_fresh.is_none() {
+                let shared = current_execution.unwrap_or_else(|| {
+                    crate::model::agent_recovery::settings_shared_with(&current_process)
+                });
+                terminal_origin::attached(host, &session.launch, &shared)?;
             }
         }
         if source_fresh.is_some() && pending_fresh.is_none() {
@@ -1565,7 +1570,7 @@ fn start_publishing_inner(
             require_codex_resume_environment(original, &spec, &recovery_environment)?;
         }
         if let Some(reconnect) = reconnect {
-            if let Some(parked) = &reconnect.parked {
+            if let Some(parked) = reconnect.parked() {
                 parked
                     .validate_launch(&spec, &recovery_environment)
                     .map_err(retryable_unavailable)?;
@@ -1795,6 +1800,7 @@ fn start_publishing_inner(
             )
         } else {
             let handle = Handle::start_owned(
+                &host.services().chat_workers(),
                 spec,
                 adapter,
                 initial,
@@ -1832,18 +1838,13 @@ fn start_publishing_inner(
             );
             let confirmed = confirmed.and_then(|()| {
                 reconnect
-                    .parked
-                    .as_ref()
+                    .parked()
                     .map_or(Ok(()), |parked| parked.validate_successor(&handle))
             });
             if let Err(failure) = confirmed {
-                if reconnect.parked.is_some() {
-                    handle.close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{failure}. Provider cleanup failed: {cleanup}"
-                        ))
-                    })?;
-                }
+                handle.close().map_err(|cleanup| {
+                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
+                })?;
                 return Err(retryable_unavailable(failure));
             }
         }
@@ -1903,6 +1904,11 @@ fn start_publishing_inner(
                         "Daemon shutdown cancelled fresh chat handoff",
                     ));
                 }
+                terminal_origin::remember(
+                    host,
+                    &session.launch,
+                    &process_launch.recipe.environment,
+                )?;
                 stop_source(&source, &mut frozen)
             });
             if let Err(failure) = committed {
@@ -2243,13 +2249,9 @@ fn start_publishing_inner(
             if let Err(failure) = reconnect.bind(store, &mut state, session, execution_instance) {
                 drop(state);
                 drop(publication_store);
-                if reconnect.parked.is_some() {
-                    record.handle().close().map_err(|cleanup| {
-                        retryable_unavailable(format!(
-                            "{failure}. Provider cleanup failed: {cleanup}"
-                        ))
-                    })?;
-                }
+                record.handle().close().map_err(|cleanup| {
+                    retryable_unavailable(format!("{failure}. Provider cleanup failed: {cleanup}"))
+                })?;
                 return Err(retryable_unavailable(failure));
             }
         }
@@ -2391,9 +2393,8 @@ fn start_publishing_inner(
             }
             return Err(retryable_unavailable(failure));
         }
-        // A window that showed a crashed chat connects to it again when its
-        // reader asks. That is when it puts what was queued back in the draft,
-        // and until then it sends nothing it holds.
+        // A window that showed a crashed chat must attach again. It needs
+        // the old queue for its draft, and must send nothing it held.
         if crashed_resume.is_none()
             && let Some(previous) = state.chats.get(&id)
         {
@@ -2413,6 +2414,7 @@ fn start_publishing_inner(
             );
             state.upgrade_chats.insert(id, sources);
         }
+        let mut released_held_followups = false;
         if let Some(previous) = &retired {
             host.exited_queue_archive()
                 .forget_resident(previous.execution_instance());
@@ -2420,6 +2422,20 @@ fn start_publishing_inner(
             // A phone's watch ends with the provider it was made for, and the
             // phone attaches again when told.
             state.mobile_chat_ended(id);
+            if crashed_resume.is_some() {
+                let previous_stream = previous.stream();
+                for &client in previous_stream.subscribers.keys() {
+                    released_held_followups |= state.held_followups.set_held(id, client, false);
+                }
+                // The map already names the new execution. Prompt readers
+                // still showing the old one to read once more, so they learn
+                // that their subscription ended. A hidden pane learns on show.
+                state.chat_presentation.broadcast_stream(
+                    &previous_stream,
+                    true,
+                    ServerMessage::ChatChanged { chat_id: id },
+                );
+            }
         }
         state.chat_added(id);
         if retrying.is_some_and(|retrying| {
@@ -2436,6 +2452,9 @@ fn start_publishing_inner(
         state.inventory_changed();
         drop(state);
         drop(retired);
+        if released_held_followups {
+            super::super::agent_execution::mailbox::wake(host);
+        }
         let saved = publication_store
             .map_or(Ok(()), super::super::model::HostWrites::settle)
             .inspect_err(|error| {

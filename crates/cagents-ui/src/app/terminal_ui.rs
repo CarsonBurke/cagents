@@ -38,6 +38,8 @@ pub enum Action {
     ConfirmPaste(CardId, bool),
     SelectAll(CardId),
     Clear(CardId),
+    NewTerminal(CardId),
+    OpenFolder(CardId),
     Refresh(CardId, u64),
 }
 
@@ -168,7 +170,9 @@ mod tests {
                 ("Paste", true),
                 ("Select all", true),
                 ("Clear scrollback", true),
-                ("Find…", true),
+                ("Find", true),
+                ("New terminal", true),
+                ("Open folder", false),
                 ("Open link", true),
                 ("Copy link", true),
             ]
@@ -179,6 +183,9 @@ mod tests {
             menu.iter().all(|(_, _, width)| *width == 241.0),
             "every row is the menu's width: {menu:?}"
         );
+        app.terminal_ui
+            .working_directories
+            .insert(card, PathBuf::from("/tmp/terminal-menu-folder"));
         app.terminal_ui.context = Some(Context {
             card,
             selection: Some(crate::terminal::SearchMatch {
@@ -194,10 +201,62 @@ mod tests {
         let menu = rows(&app);
         assert_eq!(menu[0].0, "Copy");
         assert!(menu[0].1, "a selection can be copied");
-        assert_eq!(menu.len(), 5, "no link, no link actions");
+        assert_eq!(menu.len(), 7, "no link, no link actions");
+        assert_eq!(
+            menu[5..7]
+                .iter()
+                .map(|(label, enabled, _)| (label.as_str(), *enabled))
+                .collect::<Vec<_>>(),
+            [("New terminal", true), ("Open folder", true)]
+        );
         assert!(
             menu.iter().all(|(_, _, width)| *width == 240.0),
             "the native menu's narrowest width: {menu:?}"
+        );
+    }
+
+    #[test]
+    fn terminal_menu_new_terminal_and_open_folder_close_menu_and_use_working_directory() {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        let directory = tempfile::tempdir().unwrap();
+        let card = CardId::new();
+        app.terminal_ui
+            .working_directories
+            .insert(card, directory.path().to_path_buf());
+        app.terminal_ui.context = Some(Context {
+            card,
+            selection: None,
+            link: None,
+            point: iced::Point::ORIGIN,
+            focus: None,
+        });
+        let props = app
+            .terminal_context_menu_props(card)
+            .expect("terminal context menu props");
+        assert!(props.can_open_folder);
+        let before = app.durable.cards.len();
+        drop(app.handle_terminal_find(Action::NewTerminal(card)));
+        assert!(app.terminal_ui.context.is_none());
+        assert_eq!(app.durable.cards.len(), before + 1);
+        let created = app.durable.cards.last().expect("new terminal card");
+        assert!(matches!(
+            &created.kind,
+            CardKind::Terminal(session) if session.launch.working_directory == directory.path()
+        ));
+
+        app.system_url_opener = file_manager::SystemUrlOpener::Recording(Arc::default());
+        app.terminal_ui.context = Some(Context {
+            card,
+            selection: None,
+            link: None,
+            point: iced::Point::ORIGIN,
+            focus: None,
+        });
+        let task = app.handle_terminal_find(Action::OpenFolder(card));
+        assert!(app.terminal_ui.context.is_none());
+        assert!(
+            iced::runtime::task::into_stream(task).is_some(),
+            "Open folder should schedule opening the terminal's working directory"
         );
     }
 
@@ -1514,6 +1573,7 @@ pub(super) struct TerminalContextMenuProps {
     pub(super) point_y_bits: u32,
     pub(super) selection: Option<crate::terminal::SearchMatch>,
     pub(super) link: Option<Url>,
+    pub(super) can_open_folder: bool,
 }
 
 impl TerminalContextMenuProps {
@@ -1601,7 +1661,16 @@ pub(super) fn terminal_menu_view(
         command("Paste", Action::PasteClipboard(card)),
         command("Select all", Action::SelectAll(card)),
         command("Clear scrollback", Action::Clear(card)),
-        command("Find…", Action::Open(card)),
+        command("Find", Action::Open(card)),
+        menu_divider(),
+        command("New terminal", Action::NewTerminal(card)),
+        menu_item(
+            "Open folder",
+            None,
+            context
+                .can_open_folder
+                .then_some(Message::TerminalFind(Action::OpenFolder(card))),
+        ),
     ];
     if let Some(link) = &context.link {
         items.push(menu_divider());
@@ -1737,6 +1806,27 @@ impl Cagents {
                 }
                 return crate::ui_controls::return_focus(opener).map(cosmic::Action::App);
             }
+            Action::NewTerminal(card) => {
+                self.terminal_ui.context = None;
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                let directory = self
+                    .terminal_context_directory(card)
+                    .or_else(|| self.terminal_directory())
+                    .unwrap_or_else(|| STARTING_DIRECTORY.clone());
+                return self.add_terminal(directory);
+            }
+            Action::OpenFolder(card) => {
+                self.terminal_ui.context = None;
+                if self.refuse_card_elsewhere(card) {
+                    return Task::none();
+                }
+                let Some(directory) = self.terminal_context_directory(card) else {
+                    return Task::none();
+                };
+                return self.handle_pull_request_ui(pull_request_ui::Action::OpenFolder(directory));
+            }
             action => action,
         };
         let card = match &action {
@@ -1756,7 +1846,10 @@ impl Cagents {
             | Action::SelectAll(card)
             | Action::Clear(card)
             | Action::Refresh(card, _) => *card,
-            Action::CloseContext(_) | Action::DismissContext(..) => unreachable!("handled above"),
+            Action::CloseContext(_)
+            | Action::DismissContext(..)
+            | Action::NewTerminal(_)
+            | Action::OpenFolder(_) => unreachable!("handled above"),
         };
         match &action {
             Action::Open(_) | Action::Close(_) => {
@@ -1793,7 +1886,10 @@ impl Cagents {
                 }
                 return Task::none();
             }
-            Action::CloseContext(_) | Action::DismissContext(..) => {
+            Action::CloseContext(_)
+            | Action::DismissContext(..)
+            | Action::NewTerminal(_)
+            | Action::OpenFolder(_) => {
                 unreachable!("handled above")
             }
             Action::Context(_, point, selection, link) => {
@@ -2150,6 +2246,14 @@ impl Cagents {
         })
     }
 
+    fn terminal_context_directory(&self, card: CardId) -> Option<PathBuf> {
+        self.terminal_ui
+            .working_directories
+            .get(&card)
+            .cloned()
+            .or_else(|| self.quick_action_directory(card).map(Path::to_path_buf))
+    }
+
     pub(super) fn terminal_context_menu_props(
         &self,
         card: CardId,
@@ -2164,6 +2268,7 @@ impl Cagents {
             point_y_bits: context.point.y.to_bits(),
             selection: context.selection,
             link: context.link.clone(),
+            can_open_folder: self.terminal_context_directory(card).is_some(),
         })
     }
 

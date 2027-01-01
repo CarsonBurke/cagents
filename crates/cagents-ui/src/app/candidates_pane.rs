@@ -8,13 +8,10 @@ use super::work_ui::transport;
 use super::*;
 use crate::agent::Provider;
 use crate::agent_execution::{Operation, Reply, directory::Scope};
-use crate::candidates::{
-    self as wire, CandidateId, Request, Response,
-    items::{ItemRef, ItemRequest, Look, MAX_ITEMS},
-};
+use crate::candidates::{self as wire, CandidateId, Request, Response};
 use crate::candidates_ui::{
-    Action, BranchKey, BranchPage, Dismissals, Effect, Halt, LIST_ID, Listed, Looks, MAX_LISTED,
-    Read, Session, TIMELINE_PAGE, git,
+    Action, BranchKey, BranchPage, Dismissals, Effect, Halt, LIST_ID, Listed, MAX_LISTED, Session,
+    TIMELINE_PAGE, git,
     page::{Action as PageAction, Effect as PageEffect, Shown},
 };
 use crate::work_ui::{CardRef, Destination};
@@ -25,16 +22,21 @@ const KEPT_ABOVE: f32 = 120.0;
 
 impl Cagents {
     pub(super) fn update_candidates_ui(&mut self, action: Action) -> Task<Message> {
+        if let Some(typed) = self.space_for_selection(&action) {
+            return typed;
+        }
         let answered: Vec<_> = match &action {
             Action::Dismissed { results, .. } => results.iter().map(|(id, _)| *id).collect(),
             _ => Vec::new(),
         };
+        self.note_list_used(&action);
         let task = self.apply_candidates_action(action);
         self.candidates_selection_ui.settle(&answered);
-        Task::batch([task, self.save_unsent_text_soon()])
+        let message = self.follow_selection();
+        Task::batch([task, message, self.save_unsent_text_soon()])
     }
 
-    fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
+    pub(super) fn apply_candidates_action(&mut self, action: Action) -> Task<Message> {
         // The schedule reads only what is on screen and due.
         if matches!(action, Action::Tick) {
             return self.candidates_caught_up();
@@ -351,9 +353,14 @@ impl Cagents {
 
     pub(super) fn candidates_effect(&mut self, effect: Effect) -> Task<Message> {
         match effect {
-            Effect::Focus(control) | Effect::Reveal(control) => {
+            Effect::Focus(control) => {
                 iced::widget::operation::focus(control).map(cosmic::Action::App)
             }
+            // End still has to show the last row if it kept the keyboard
+            // while the person scrolled away from it.
+            Effect::Reveal(control) => iced::widget::operation::focus(control)
+                .chain(crate::interaction::reveal_focused())
+                .map(cosmic::Action::App),
             Effect::RevealAfter(control) => {
                 crate::ui_controls::reveal_near_top(control, widget::Id::new(LIST_ID), KEPT_ABOVE)
                     .map(cosmic::Action::App)
@@ -371,22 +378,18 @@ impl Cagents {
             }
             Effect::Board(effect) => self.work_effect(effect),
             Effect::SavePullRequestFilter(filter) => self.save_candidates_filter(filter),
-            Effect::List(ticket, known) => {
-                let items = self.candidates_ui.items();
-                candidates_read(
-                    super::request_failure::Activity::ViewCandidates,
-                    move |client, authority| list(client, authority, known, items),
-                    move |result| Action::Listed(ticket, result),
-                )
-            }
+            Effect::List(ticket, known) => candidates_read(
+                super::request_failure::Activity::ViewCandidates,
+                move |client, authority| list(client, authority, known),
+                move |result| Action::Listed(ticket, result),
+            ),
             Effect::Page(effect) => self.candidate_page_effect(effect),
             Effect::Copy(text) => iced::clipboard::write(text).map(cosmic::Action::App),
+            Effect::Write(text) => self.write_about_selection(&text),
             Effect::OpenChat(chat) => {
                 self.handle_chat_ui(chat_ui::Action::OpenSession(chat.to_string()))
             }
             Effect::Settle(chats) => self.mark_chats_done(&chats),
-            Effect::Opened(read) => remember_read(read, Action::LookKept),
-            Effect::MarkRead(rows) => mark_read(rows),
             Effect::Steward(command, rows) => {
                 self.steward_command(command, steward_ui::Place::Candidates(rows))
             }
@@ -628,12 +631,7 @@ impl Cagents {
         let said = if !self.candidates_ui.ready() {
             "Open Candidates to go through its branches."
         } else if let Some(next) = self.candidates_ui.branch_beside(&shown, forward) {
-            let read = self.candidates_ui.opened(&next);
-            let opened = self.open_candidate_branch(&next);
-            return Task::batch([
-                read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
-                opened.unwrap_or_else(Task::none),
-            ]);
+            return self.open_candidate_branch(&next).unwrap_or_else(Task::none);
         } else if forward && self.candidates_ui.folds_branches() {
             "That’s the last branch in Candidates, but for the older ones folded away."
         } else if forward {
@@ -723,56 +721,6 @@ impl Cagents {
         Some(Task::none())
     }
 
-    /// Has the daemon remember the commit a pull request pane shows, once for
-    /// each, so that the list no longer has it as unread. One loaded out of
-    /// sight, or while the person is in another window, counts at the first
-    /// read once it is before them. A commit pushed while the pane stays open
-    /// counts only once they do something there: they may be elsewhere.
-    pub(super) fn pull_request_read(&mut self, card: CardId) -> Task<Message> {
-        if !self.refresh_ui.focused
-            || self.workspace.visibility(card) != Some(VisibilityClass::Visible)
-        {
-            return Task::none();
-        }
-        let Some(CardRuntime::PullRequests(pane)) = self.cards.get_mut(&card) else {
-            return Task::none();
-        };
-        if !pane.attended || pane.branch.is_some() {
-            return Task::none();
-        }
-        let Some((pull_request, commit, read_at)) = pane.review.shown_commit() else {
-            return Task::none();
-        };
-        // What a read already on its way brings is part of the same look.
-        pane.attended = pane.review.review_is_refreshing();
-        let now = (pull_request.url.to_string(), commit.to_owned());
-        if pane.read.as_ref() == Some(&now) {
-            return Task::none();
-        }
-        // What was pushed since GitHub answered isn't on show.
-        let look = Look {
-            at_unix_ms: read_at,
-            head: Some(now.1.clone()),
-        };
-        let item = ItemRef::of_pull_request(now.0.clone(), &pull_request.head_ref_name);
-        let read = Read {
-            items: vec![(item, look)],
-            filed: Vec::new(),
-        };
-        pane.read = Some(now);
-        self.candidates_ui.take_read(&read);
-        remember_read(read, Action::LookKept)
-    }
-
-    /// Opens a pull request where no pane here shows it.
-    pub(super) fn open_pull_request_on_github(&mut self, url: Url) -> Task<Message> {
-        let read = self.candidates_ui.opened_on_github(url.as_str());
-        Task::batch([
-            read.map_or_else(Task::none, |read| remember_read(read, Action::LookKept)),
-            self.open_clicked_link(url),
-        ])
-    }
-
     /// Remembers which work the view lists by its pull request.
     fn save_candidates_filter(
         &mut self,
@@ -825,18 +773,6 @@ impl Cagents {
             | PageEffect::Render { .. }) => {
                 read_git(effect, move |action| Message::CandidatesUi(page(action)))
             }
-            PageEffect::MarkViewed { id, through_ms } => candidates_read(
-                super::request_failure::Activity::ViewCandidates,
-                move |client, authority| {
-                    client
-                        .candidates(authority, Request::MarkViewed { id, through_ms })
-                        .map(drop)
-                },
-                // Being seen is the daemon's to remember; a failure costs
-                // only the next view's marks, so nothing answers it.
-                |_| Action::Refresh,
-            )
-            .discard(),
             PageEffect::Steward(command) => {
                 self.steward_command(command, steward_ui::Place::Candidate(visit))
             }
@@ -961,7 +897,7 @@ impl Cagents {
                 None => self.review_pull_request(project_id, number, false),
             };
         }
-        self.open_pull_request_on_github(url)
+        self.open_clicked_link(url)
     }
 
     /// The open project whose review pane opens pull request `number` linked
@@ -1128,7 +1064,6 @@ fn list(
     client: &mut crate::control::ControlClient,
     authority: crate::agent_execution::Authority,
     known: Option<wire::Revision>,
-    items: Vec<ItemRef>,
 ) -> Result<Option<Listed>, crate::control::ControlError> {
     let Some(revision) = changed_since(client, known)? else {
         return Ok(None);
@@ -1155,114 +1090,7 @@ fn list(
         }
     }
     candidates.truncate(MAX_LISTED);
-    let looks = looks(client, authority, items);
-    Ok(Some(
-        Listed::new(candidates, sessions(client), revision).with_looks(looks),
-    ))
-}
-
-/// The person's last look at each of `items`. Not knowing costs only the
-/// rows' unread marks, so a failure reads as a daemon that keeps none.
-fn looks(
-    client: &mut crate::control::ControlClient,
-    authority: crate::agent_execution::Authority,
-    items: Vec<ItemRef>,
-) -> Option<Looks> {
-    let mut looks = Looks::with_capacity(items.len());
-    for asked in items.chunks(MAX_ITEMS) {
-        let request = ItemRequest::Read {
-            items: asked.to_vec(),
-        };
-        let records = client
-            .candidate_items(authority.clone(), request)
-            .ok()
-            .flatten()
-            .filter(|records| records.len() == asked.len())?;
-        let seen = records.into_iter().map(|record| record.seen);
-        looks.extend(asked.iter().cloned().zip(seen));
-    }
-    Some(looks)
-}
-
-/// Has the daemon remember that the person has seen this work.
-fn remember_read(
-    read: Read,
-    answer: impl FnOnce(Result<(), String>) -> Action + Send + 'static,
-) -> Task<Message> {
-    candidates_request(
-        false,
-        transport::Purpose::Mutation,
-        super::request_failure::Activity::ChangeCandidates,
-        move |client, authority| send_read(client, &authority, read),
-        answer,
-    )
-}
-
-fn send_read(
-    client: &mut crate::control::ControlClient,
-    authority: &crate::agent_execution::Authority,
-    read: Read,
-) -> Result<(), crate::control::ControlError> {
-    for (item, look) in read.items {
-        let seen = ItemRequest::Seen {
-            item,
-            head: look.head,
-            at_unix_ms: Some(look.at_unix_ms),
-        };
-        client.candidate_items(authority.clone(), seen)?;
-    }
-    for (id, through_ms) in read.filed {
-        client.candidates(authority.clone(), Request::MarkViewed { id, through_ms })?;
-    }
-    Ok(())
-}
-
-/// Has the daemon mark the work of these rows as read, one row at a time.
-fn mark_read(rows: Vec<(CardRef, Read)>) -> Task<Message> {
-    let activity = super::request_failure::Activity::ChangeCandidates;
-    let scoped = transport::Context::capture().is_scoped();
-    let cards = rows.iter().map(|(card, _)| card.clone()).collect();
-    candidates_request(
-        false,
-        transport::Purpose::Mutation,
-        activity,
-        move |client, authority| {
-            Ok(refusals(
-                rows,
-                |read| send_read(client, &authority, read),
-                |error| super::request_failure::message(error, activity, scoped),
-            ))
-        },
-        move |result| Action::MarkedRead(cards, result),
-    )
-}
-
-/// Sends each row's request, and answers those that failed with the reason.
-/// What the daemon refuses holds up no other row. Once it doesn't answer, the
-/// rest fail with it rather than each wait as long.
-fn refusals<T>(
-    rows: Vec<(CardRef, T)>,
-    mut send: impl FnMut(T) -> Result<(), crate::control::ControlError>,
-    reason: impl Fn(crate::control::ControlError) -> String,
-) -> Vec<(CardRef, String)> {
-    let mut refused = Vec::new();
-    let mut unanswered: Option<String> = None;
-    for (card, request) in rows {
-        if let Some(reason) = &unanswered {
-            refused.push((card, reason.clone()));
-            continue;
-        }
-        let Err(error) = send(request) else {
-            continue;
-        };
-        let answered = matches!(error, crate::control::ControlError::Remote { .. });
-        let reason = reason(error);
-        if !answered {
-            unanswered = Some(reason.clone());
-        }
-        refused.push((card, reason));
-    }
-    refused
+    Ok(Some(Listed::new(candidates, sessions(client), revision)))
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -1419,7 +1247,13 @@ fn candidates_read<T: Send + 'static>(
     + 'static,
     answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
 ) -> Task<Message> {
-    candidates_request(false, transport::Purpose::Read, activity, request, answer)
+    candidates_request(
+        false,
+        transport::Purpose::Read,
+        activity,
+        request,
+        |result| Message::CandidatesUi(answer(result)),
+    )
 }
 
 /// Runs one blocking daemon change off the update thread.
@@ -1437,11 +1271,12 @@ fn candidates_change<T: Send + 'static>(
         transport::Purpose::Mutation,
         super::request_failure::Activity::ChangeCandidates,
         request,
-        answer,
+        |result| Message::CandidatesUi(answer(result)),
     )
 }
 
-fn candidates_request<T: Send + 'static>(
+/// Runs one blocking request of the daemon off the update thread.
+pub(super) fn candidates_request<T: Send + 'static>(
     may_start: bool,
     purpose: transport::Purpose,
     activity: super::request_failure::Activity,
@@ -1451,7 +1286,7 @@ fn candidates_request<T: Send + 'static>(
     ) -> Result<T, crate::control::ControlError>
     + Send
     + 'static,
-    answer: impl FnOnce(Result<T, String>) -> Action + Send + 'static,
+    answer: impl FnOnce(Result<T, String>) -> Message + Send + 'static,
 ) -> Task<Message> {
     let context = transport::Context::capture();
     let scoped = context.is_scoped();
@@ -1465,7 +1300,7 @@ fn candidates_request<T: Send + 'static>(
         .unwrap_or_else(|error| {
             Err(super::request_failure::Failure::of(activity, error).into_text())
         });
-        Message::CandidatesUi(answer(result))
+        answer(result)
     })
 }
 
@@ -1564,62 +1399,6 @@ mod tests {
 
         app.account_ui.set_provisional_for_test();
         assert!(!app.unusable_providers().contains(&Provider::Codex));
-    }
-
-    /// One row the daemon refuses holds up no other, and each keeps its own
-    /// reason. A daemon that stopped answering isn't asked for the rest.
-    #[test]
-    fn marking_as_read_tries_every_row_the_daemon_answers_for() {
-        use crate::control::ControlError;
-        let card = |id: u32| CardRef {
-            project: "/src/acme/.git".into(),
-            key: crate::work::ItemKey::Branch(format!("topic-{id}")),
-        };
-        let rows = || -> Vec<(CardRef, u32)> { (1..=4).map(|id| (card(id), id)).collect() };
-        let refusal = |id: u32| ControlError::Remote {
-            code: crate::terminal_ipc::ProtocolErrorCode::Internal,
-            message: format!("no {id}"),
-            retryable: false,
-        };
-        let said = |error: ControlError| match error {
-            ControlError::Remote { message, .. } => message,
-            error => error.to_string(),
-        };
-        let mut asked = Vec::new();
-        let refused = refusals(
-            rows(),
-            |id| {
-                asked.push(id);
-                if id % 2 == 0 {
-                    Err(refusal(id))
-                } else {
-                    Ok(())
-                }
-            },
-            said,
-        );
-        assert_eq!(asked, [1, 2, 3, 4]);
-        assert_eq!(
-            refused,
-            [(card(2), "no 2".to_owned()), (card(4), "no 4".to_owned())]
-        );
-
-        let mut asked = Vec::new();
-        let refused = refusals(
-            rows(),
-            |id| {
-                asked.push(id);
-                if id == 1 {
-                    Ok(())
-                } else {
-                    Err(ControlError::ConnectionClosed)
-                }
-            },
-            said,
-        );
-        assert_eq!(asked, [1, 2]);
-        let closed = ControlError::ConnectionClosed.to_string();
-        assert_eq!(refused, [2, 3, 4].map(|id| (card(id), closed.clone())));
     }
 
     fn filed() -> wire::Candidate {
@@ -2167,19 +1946,11 @@ mod tests {
                 first: true,
             },
         )));
-        let pr_ref = ItemRef::of_pull_request(url.to_owned(), "feature");
         let ticket = app.candidates_ui.reading_ticket().expect("a read");
-        let looks = HashMap::from([(pr_ref.clone(), None)]);
         drop(app.update_candidates_ui(Action::Listed(
             ticket,
-            Ok(Some(
-                Listed::new(vec![filed], Vec::new(), None).with_looks(Some(looks)),
-            )),
+            Ok(Some(Listed::new(vec![filed], Vec::new(), None))),
         )));
-        assert!(
-            app.candidates_ui.items().contains(&pr_ref),
-            "PR row is listed in Candidates"
-        );
         drop(app.open_candidates(Some(id)));
         assert_eq!(app.candidates_ui.page().map(|page| page.id()), Some(id));
         assert!(
@@ -2218,10 +1989,10 @@ mod tests {
     }
 
     #[test]
-    fn candidate_page_view_pull_request_falls_back_to_github_and_marks_read() {
+    fn candidate_page_view_pull_request_falls_back_to_github() {
         let url = "https://github.com/o/r/pull/7";
 
-        // Browser preference: skips the native review pane and marks the PR read.
+        // Browser preference: skips the native review pane.
         let (mut app, _) = crate::app::tests::pull_request_test_app(&[7]);
         app.settings.pull_request_open_target = PullRequestOpenTarget::Link;
         candidate_page_with_pr_board(&mut app, "/repo", 7, url);
@@ -2234,13 +2005,8 @@ mod tests {
         );
 
         assert!(app.pull_requests_card(Path::new("/repo")).is_none());
-        assert_eq!(
-            app.candidates_ui.opened_on_github(url),
-            None,
-            "opening on GitHub already recorded the read look"
-        );
 
-        // Closed project: skips the native review pane and marks the PR read.
+        // Closed project: skips the native review pane.
         let mut closed = crate::app::tests::context_inspector_test_app(false);
         closed.settings.pull_request_open_target = PullRequestOpenTarget::Review;
         candidate_page_with_pr_board(&mut closed, "/repo", 7, url);
@@ -2253,11 +2019,6 @@ mod tests {
         );
 
         assert!(closed.pull_requests_card(Path::new("/repo")).is_none());
-        assert_eq!(
-            closed.candidates_ui.opened_on_github(url),
-            None,
-            "fallback for a closed project still records the read look"
-        );
 
         // Different repository with the same PR number does not open `/repo`'s PR #7.
         let (mut other, _) = crate::app::tests::pull_request_test_app(&[7]);

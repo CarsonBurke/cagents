@@ -636,7 +636,10 @@ pub(super) fn prepare_resume(
     prepare_resume_source(host, source, origin, queue, require_open).inspect_err(|refusal| {
         // Its words can name a folder or an account; its code can't. An
         // unproven owner was logged with its reason where that was found.
-        if refusal.code != ProtocolErrorCode::UnprovenChatOwner {
+        if !matches!(
+            refusal.code,
+            ProtocolErrorCode::UnprovenChatOwner | ProtocolErrorCode::UntraceableChatOwner
+        ) {
             tracing::warn!(
                 name: "chat_resume_refused",
                 %chat,
@@ -650,7 +653,7 @@ pub(super) fn prepare_resume(
 }
 
 /// Refuses a chat whose last process, which left no record, may still run.
-/// Asking again finds the same until that process ends.
+/// Some conversations can only be proved free on a later boot.
 fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
     let running = match left {
         unrecorded::Left::Process { pid, .. } => Some(pid),
@@ -668,11 +671,18 @@ fn unproven_owner(source: &Session, left: &unrecorded::Left) -> ProtocolError {
         unrecorded::Left::Unread => chat::Unproven::Unread,
         unrecorded::Left::Nothing | unrecorded::Left::Untraceable => chat::Unproven::Untraceable,
     };
-    ProtocolError::new(
-        ProtocolErrorCode::UnprovenChatOwner,
-        chat::unproven_owner_refusal(source.launch.provider, found),
-        false,
-    )
+    owner_refusal(source.launch.provider, found)
+}
+
+/// Both an absent record and one without an end can leave the same uncertainty.
+pub(super) fn owner_refusal(provider: Provider, found: chat::Unproven<'_>) -> ProtocolError {
+    let code = match found {
+        chat::Unproven::Untraceable => ProtocolErrorCode::UntraceableChatOwner,
+        chat::Unproven::Process { .. } | chat::Unproven::Unread => {
+            ProtocolErrorCode::UnprovenChatOwner
+        }
+    };
+    ProtocolError::new(code, chat::unproven_owner_refusal(provider, found), false)
 }
 
 fn prepare_resume_source(
@@ -736,7 +746,7 @@ fn prepare_resume_source(
     // this daemon resumes the same way as one a daemon stop ended:
     // the exited actor is retired as a stop first, so the checks
     // below find its verified retirement rather than a present owner.
-    retained_actor::finish_exited_attachment_for_start(host, &source).map_err(setup_error)?;
+    retained_actor::finish_exited_attachment_for_resume(host, &source).map_err(setup_error)?;
     // An unnamed pane resumes the conversation its ended actors
     // confirmed, through the same checks as a named one; when they
     // confirmed none, every actor's end is already proved and the
@@ -1262,13 +1272,13 @@ pub(super) fn prepare_client_resume(
     source: Session,
     pane: Option<&crate::terminal_ipc::PaneResumeOrigin>,
 ) -> Result<Session, ProtocolError> {
-    let expects_parked = upgrade_resolution::expects_parked_prepare(
+    let expects_stopped = upgrade_resolution::expects_stopped_prepare(
         &host.lock().unwrap_or_else(|p| p.into_inner()),
         client,
         &source,
     );
     if client != super::super::agent_execution::EXECUTION_CLIENT
-        && let Some(session) = codex_reconnect::reopen_parked(host, &source, pane, false)?
+        && let Some(session) = codex_reconnect::reopen_stopped(host, &source, pane, false)?
     {
         // The exact stopped lookup and explicit preparation share a
         // connection. Give its next Attach the ordinary same-epoch path.
@@ -1282,9 +1292,9 @@ pub(super) fn prepare_client_resume(
         }
         return Ok(session);
     }
-    if expects_parked {
+    if expects_stopped {
         return Err(retryable_unavailable(
-            "The paused Codex conversation changed before it could reopen. Try connecting again.",
+            "The stopped Codex conversation changed before it could reopen. Try connecting again.",
         ));
     }
     prepare_resume(host, source, pane, None, false)

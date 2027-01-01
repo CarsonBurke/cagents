@@ -86,7 +86,7 @@ pub(super) fn fresh_session_inner(
         // An ACP agent opens a new session with no option of its own.
         // Antigravity's conversation follows the person's own settings when
         // its daemon starts it, on the machine that runs the agent.
-        Provider::Antigravity | Provider::Muse => {
+        provider => {
             if !provider.has_native_chat() {
                 return Err(provider.native_chat_refusal());
             }

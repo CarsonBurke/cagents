@@ -153,8 +153,6 @@ fn finished(worker: JoinHandle<UnixListener>) {
 }
 
 fn successful_user(peer: &mut UnixStream) {
-    let auth = authenticate(peer, &Authority::default());
-    accepted(peer, &auth);
     let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
     assert_eq!(operation.proof, Some(proof()));
     assert!(matches!(
@@ -194,7 +192,7 @@ fn a_definite_device_save_refusal_cannot_become_a_verification_candidate() {
 }
 
 #[test]
-fn user_request_keeps_readiness_and_authenticates_before_one_device_operation() {
+fn user_request_keeps_readiness_and_skips_authentication_before_one_device_operation() {
     let (_directory, socket, worker) = server(successful_user);
     let starts = Cell::new(0);
     assert_eq!(
@@ -245,13 +243,15 @@ fn a_history_check_stops_waiting_for_the_device_handshake_at_its_deadline() {
 fn a_history_check_stops_waiting_for_device_authentication_at_its_deadline() {
     use super::{ReadConnection, ReadFailure};
 
-    let (_directory, socket, worker) = server(|peer| {
-        let _ = authenticate(peer, &Authority::default());
+    let authority = Authority::session("fixture-history-scope".into());
+    let expected = authority.clone();
+    let (_directory, socket, worker) = server(move |peer| {
+        let _ = authenticate(peer, &expected);
         // Keep this exact connection open without acknowledging authentication.
     });
     let failure = ReadConnection::open_socket_until(
         &socket,
-        Authority::default(),
+        authority,
         PROTOCOL_VERSION,
         |_| panic!("the private peer supports the history read"),
         Instant::now() + Duration::from_secs(1),
@@ -271,8 +271,6 @@ fn later_history_requests_use_the_deadline_of_the_same_connection() {
     use super::{ReadConnection, ReadFailure};
 
     let (_directory, socket, worker) = server(|peer| {
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
         let first: ClientEnvelope = read_frame(peer).unwrap().unwrap();
         assert!(matches!(
             &first.request,
@@ -358,14 +356,12 @@ fn a_cancelled_file_copy_hangs_up_while_the_device_reads_the_file() {
     finished(worker);
 }
 
-/// Cancelling ends whatever a copy, the look at the device's file after it, or
-/// the check of what deleting a worktree would lose waits for: a device that
-/// doesn't greet as much as one that doesn't answer. The device isn't taken for
-/// one that went away. Runs in a process of its own, whose daemon socket is
-/// this test's.
+/// Cancelling a read ends the wait before or after the device greets,
+/// without marking the device unreachable. Runs in a process of its own
+/// whose daemon socket is this test's.
 #[cfg(feature = "ui")]
 #[test]
-fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
+fn a_cancelled_read_ends_before_and_after_the_device_greets() {
     use super::{
         file_download, request_observed_unless, request_worktree_deletion_unless,
         request_worktree_removal_check,
@@ -386,7 +382,7 @@ fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
         let child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "device_service::request_tests::a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets",
+                "device_service::request_tests::a_cancelled_read_ends_before_and_after_the_device_greets",
                 "--nocapture",
             ])
             .env_clear()
@@ -426,8 +422,17 @@ fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
     let older_check = |cancel: &CancellationToken| {
         request_worktree_removal_check("/device".into(), "feature".into(), cancel).is_err()
     };
+    let review = |cancel: &CancellationToken| {
+        let request = crate::repository::RepositoryRequest::Review {
+            worktree: "/device".into(),
+            operation: crate::repository::ReviewOperation::Remotes,
+        };
+        let operation = Operation::Repository(serde_json::to_string(&request).unwrap());
+        super::request_for_reader_unless(operation, cancel).is_err()
+    };
     let none = Capabilities::default();
-    let reads: [(&str, Capabilities, &dyn Fn(&CancellationToken) -> bool); 4] = [
+    let reads: [(&str, Capabilities, &dyn Fn(&CancellationToken) -> bool); 5] = [
+        ("review", none, &review),
         ("copy", none, &copy),
         ("look", none, &look),
         (
@@ -457,8 +462,6 @@ fn a_cancelled_copy_look_or_check_ends_before_and_after_the_device_greets() {
                             },
                         };
                         write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap();
-                        let auth = authenticate(&mut peer, &Authority::default());
-                        accepted(&mut peer, &auth);
                         let asked = FrameCodec::new(MAX_FRAME_BYTES)
                             .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
                             .unwrap()
@@ -575,8 +578,6 @@ fn a_device_mention_retires_the_connection_when_its_read_deadline_expires() {
                 },
             },
         );
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
         let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
         assert_eq!(operation.proof, Some(proof()));
         assert!(matches!(
@@ -661,8 +662,6 @@ fn scoped_request_keeps_captured_authority_through_selection_and_device_refusal(
 #[test]
 fn a_refusal_shown_to_its_reader_is_the_daemons_own_wording() {
     let (_directory, socket, worker) = server(move |peer| {
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
         let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
         reply(peer, &operation, denied());
     });
@@ -698,8 +697,6 @@ fn only_the_daemons_busy_refusal_reads_as_busy() {
         ),
     ] {
         let (_directory, socket, worker) = server(move |peer| {
-            let auth = authenticate(peer, &Authority::default());
-            accepted(peer, &auth);
             let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
             reply(peer, &operation, refusal);
         });
@@ -997,9 +994,9 @@ fn a_bridge_dropping_the_connection_unread_is_a_lost_device_connection() {
 }
 
 /// Cancelling stops named device requests (`request_named`) and file/image
-/// uploads before dialling, during handshake, during authentication, and while
-/// waiting for a reply, without marking the daemon as down. Runs in a process
-/// of its own whose daemon socket is this test's.
+/// uploads before dialling, during handshake, and while waiting for a reply,
+/// without marking the daemon as down. Runs in a process of its own whose
+/// daemon socket is this test's.
 #[cfg(feature = "ui")]
 #[test]
 fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
@@ -1051,7 +1048,6 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
     enum Stage {
         BeforeConnect,
         Handshake,
-        Authenticate,
         Reply,
     }
 
@@ -1102,12 +1098,7 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
     ];
 
     for (name, capabilities, run) in cases {
-        for stage in [
-            Stage::BeforeConnect,
-            Stage::Handshake,
-            Stage::Authenticate,
-            Stage::Reply,
-        ] {
+        for stage in [Stage::BeforeConnect, Stage::Handshake, Stage::Reply] {
             let cancellation = file_upload::Cancellation::default();
             match stage {
                 Stage::BeforeConnect => {
@@ -1121,13 +1112,13 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
                         "{name}: cancelled before connect must not dial"
                     );
                 }
-                Stage::Handshake | Stage::Authenticate | Stage::Reply => {
+                Stage::Handshake | Stage::Reply => {
                     thread::scope(|scope| {
                         scope.spawn(|| {
                             let mut peer = connected(&listener);
                             let hello: ClientEnvelope = read_frame(&mut peer).unwrap().unwrap();
                             assert!(matches!(&hello.request, ClientRequest::Connect { .. }));
-                            if !matches!(stage, Stage::Handshake) {
+                            if matches!(stage, Stage::Reply) {
                                 let welcome = ServerEnvelope {
                                     version: PROTOCOL_VERSION,
                                     request_id: Some(hello.request_id),
@@ -1140,29 +1131,25 @@ fn a_cancelled_named_request_or_upload_stops_before_during_and_after_connect() {
                                     },
                                 };
                                 write_frame(&mut peer, &capabilities.with_frame(welcome)).unwrap();
-                                let auth = authenticate(&mut peer, &Authority::default());
-                                if matches!(stage, Stage::Reply) {
-                                    accepted(&mut peer, &auth);
-                                    let asked = FrameCodec::new(MAX_FRAME_BYTES)
-                                        .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
-                                        .unwrap()
-                                        .unwrap();
-                                    match asked {
-                                        Frame::Baseline(asked) => assert!(matches!(
-                                            asked.request,
-                                            ClientRequest::DeviceOperation {
-                                                operation: Operation::StageFilePart(_)
-                                                    | Operation::StageImagePart(_)
-                                            }
-                                        )),
-                                        Frame::Named(asked) => assert!(matches!(
-                                            asked.capability(),
-                                            Some(
-                                                Capability::ProjectTrustV2
-                                                    | Capability::DeviceTerminalFilePart
-                                            )
-                                        )),
-                                    }
+                                let asked = FrameCodec::new(MAX_FRAME_BYTES)
+                                    .read_decoding(&mut peer, Frame::<ClientEnvelope>::decode)
+                                    .unwrap()
+                                    .unwrap();
+                                match asked {
+                                    Frame::Baseline(asked) => assert!(matches!(
+                                        asked.request,
+                                        ClientRequest::DeviceOperation {
+                                            operation: Operation::StageFilePart(_)
+                                                | Operation::StageImagePart(_)
+                                        }
+                                    )),
+                                    Frame::Named(asked) => assert!(matches!(
+                                        asked.capability(),
+                                        Some(
+                                            Capability::ProjectTrustV2
+                                                | Capability::DeviceTerminalFilePart
+                                        )
+                                    )),
                                 }
                             }
                             cancellation.cancel();
@@ -1229,11 +1216,9 @@ fn connect_unless_honors_cancellation_before_dial_and_right_after_connect() {
     assert!(before_dial.contains("cancelled"), "{before_dial}");
 
     // Cancellation arriving during local daemon readiness still rejects the
-    // connection right after authenticate, before any caller sends a request.
-    let (_directory, socket, worker) = server(|peer| {
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
-    });
+    // connection before any caller sends a request (and without sending a
+    // User Authenticate frame).
+    let (_directory, socket, worker) = server(|_| {});
     let during_ready = CancellationToken::new();
     let after_connect = super::connect_unless_at(
         &during_ready,
@@ -1578,8 +1563,6 @@ fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
 
     // A remote daemon error reply surfaces as ReaderError::Other.
     let (_directory, socket, worker) = server(|peer| {
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
         let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
         assert_eq!(operation.proof, Some(proof()));
         assert!(matches!(
@@ -1614,8 +1597,6 @@ fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
 
     // Dropping the stream after receiving the request surfaces as TransportDrop.
     let (_directory, socket, worker) = server(|peer| {
-        let auth = authenticate(peer, &Authority::default());
-        accepted(peer, &auth);
         let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
         assert_eq!(operation.proof, Some(proof()));
         peer.shutdown(std::net::Shutdown::Write).unwrap();
@@ -1633,4 +1614,114 @@ fn request_for_reader_typed_preserves_transport_drops_and_remote_answers() {
         matches!(dropped, ReaderError::TransportDrop(_)),
         "{dropped:?}"
     );
+}
+
+#[test]
+fn connect_described_with_socket_still_authenticates_scoped_authority() {
+    let authority = Authority::session("fixture-reusable-scope".into());
+    let expected = authority.clone();
+    let (_directory, socket, worker) = server(move |peer| {
+        let auth = authenticate(peer, &expected);
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            &operation.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &operation,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation { reply: home() },
+            },
+        );
+    });
+    let expected_socket = socket.clone();
+    let (connected_socket, mut client) = super::connect_described_with_socket(
+        authority,
+        false,
+        || Ok(socket),
+        || panic!("a scoped request must never start a daemon"),
+        super::refusable,
+    )
+    .unwrap();
+    assert_eq!(connected_socket, expected_socket);
+    assert_eq!(client.device_operation(Operation::Home).unwrap(), home());
+    drop(client);
+    finished(worker);
+}
+
+#[cfg(feature = "ui")]
+#[test]
+fn scoped_bounded_read_and_typed_reader_still_authenticate_before_operation() {
+    use super::{request_for_reader_typed_with, request_read_on_socket_until};
+
+    let authority = Authority::session("fixture-bounded-scope".into());
+    let expected = authority.clone();
+    let (_directory, socket, worker) = server(move |peer| {
+        let auth = authenticate(peer, &expected);
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            &operation.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &operation,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation { reply: home() },
+            },
+        );
+    });
+    assert_eq!(
+        request_read_on_socket_until(
+            &socket,
+            authority.clone(),
+            Operation::Home,
+            Instant::now() + Duration::from_secs(3),
+        )
+        .unwrap(),
+        home()
+    );
+    finished(worker);
+
+    let expected = authority.clone();
+    let (_directory, socket, worker) = server(move |peer| {
+        let auth = authenticate(peer, &expected);
+        accepted(peer, &auth);
+        let operation: ClientEnvelope = read_frame(peer).unwrap().unwrap();
+        assert_eq!(operation.proof, Some(proof()));
+        assert!(matches!(
+            &operation.request,
+            ClientRequest::DeviceOperation {
+                operation: Operation::Home
+            }
+        ));
+        reply(
+            peer,
+            &operation,
+            ServerMessage::Response {
+                response: ServerResponse::DeviceOperation { reply: home() },
+            },
+        );
+    });
+    assert_eq!(
+        request_for_reader_typed_with(
+            Operation::Home,
+            authority,
+            false,
+            || Ok(socket),
+            || panic!("a scoped request must never start a daemon"),
+        )
+        .unwrap(),
+        home()
+    );
+    finished(worker);
 }

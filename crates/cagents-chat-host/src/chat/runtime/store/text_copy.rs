@@ -58,19 +58,16 @@ impl Store {
         id: &str,
     ) -> Result<Option<TextCopySource>, StoreError> {
         self.db
-            .query_row(
-                "SELECT token,revision,bytes FROM copy_sources WHERE item=?1",
-                [id],
-                |row| {
-                    Ok(TextCopySource {
-                        cache: self.copy_cache,
-                        scope: TextCopyScope::Conversation,
-                        token: row.get(0)?,
-                        revision: row.get(1)?,
-                        bytes: row.get(2)?,
-                    })
-                },
-            )
+            .prepare_cached("SELECT token,revision,bytes FROM copy_sources WHERE item=?1")?
+            .query_row([id], |row| {
+                Ok(TextCopySource {
+                    cache: self.copy_cache,
+                    scope: TextCopyScope::Conversation,
+                    token: row.get(0)?,
+                    revision: row.get(1)?,
+                    bytes: row.get(2)?,
+                })
+            })
             .optional()
             .map_err(StoreError::from)
     }
@@ -79,11 +76,10 @@ impl Store {
     pub(super) fn copy_parent_prefix(&self, id: &str, text: &str) -> Result<bool, StoreError> {
         let Some((field, previous)) = self
             .db
-            .query_row(
-                "SELECT field,bytes FROM copy_sources WHERE item=?1",
-                [id],
-                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize)),
-            )
+            .prepare_cached("SELECT field,bytes FROM copy_sources WHERE item=?1")?
+            .query_row([id], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as usize))
+            })
             .optional()?
         else {
             return Ok(false);
@@ -108,17 +104,17 @@ impl Store {
         prefix: bool,
     ) -> Result<bool, StoreError> {
         let invalidated = !prefix
-            && db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM copy_sources WHERE item=?1)",
-                [id],
-                |row| row.get::<_, bool>(0),
-            )?;
+            && db
+                .prepare_cached("SELECT EXISTS(SELECT 1 FROM copy_sources WHERE item=?1)")?
+                .query_row([id], |row| row.get::<_, bool>(0))?;
         match source {
             Some((field, bytes)) => {
-                db.execute("INSERT INTO copy_sources(item,field,revision,bytes) VALUES(?1,?4,1,?2) ON CONFLICT(item) DO UPDATE SET revision=revision+?3,bytes=excluded.bytes,field=excluded.field",params![id,bytes as i64,i64::from(!prefix),field])?;
+                db.prepare_cached("INSERT INTO copy_sources(item,field,revision,bytes) VALUES(?1,?4,1,?2) ON CONFLICT(item) DO UPDATE SET revision=revision+?3,bytes=excluded.bytes,field=excluded.field")?
+                    .execute(params![id, bytes as i64, i64::from(!prefix), field])?;
             }
             None => {
-                db.execute("DELETE FROM copy_sources WHERE item=?1", [id])?;
+                db.prepare_cached("DELETE FROM copy_sources WHERE item=?1")?
+                    .execute([id])?;
             }
         }
         Ok(invalidated)
@@ -129,14 +125,13 @@ impl Store {
         bytes: usize,
     ) -> Result<(), StoreError> {
         // A suffix without an authoritative initial Item is not a full message.
-        db.execute(
-            "UPDATE copy_sources SET bytes=bytes+?2 WHERE item=?1",
-            params![id, bytes as i64],
-        )?;
+        db.prepare_cached("UPDATE copy_sources SET bytes=bytes+?2 WHERE item=?1")?
+            .execute(params![id, bytes as i64])?;
         Ok(())
     }
     pub(super) fn copy_remove(&mut self, ids: &[String]) -> Result<(), StoreError> {
-        let transaction = self.db.transaction()?;
+        self.gather()?;
+        let transaction = self.db.savepoint()?;
         let mut invalidated = false;
         for id in ids {
             invalidated |= transaction.execute("DELETE FROM copy_sources WHERE item=?1", [id])? > 0;

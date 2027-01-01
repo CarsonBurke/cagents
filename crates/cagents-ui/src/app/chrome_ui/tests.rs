@@ -53,7 +53,7 @@ fn the_palette_sends_what_the_tab_menu_sends() {
         }
         message => format!("{message:?}"),
     };
-    for wanted in ["Copy path", "Close other panes", "Fork chat…"] {
+    for wanted in ["Copy path", "Close other panes", "Fork chat"] {
         let in_palette = offered
             .iter()
             .find(|(label, ..)| label.as_str() == wanted)
@@ -248,7 +248,7 @@ fn a_tabs_close_button_takes_the_press_from_the_title_beneath_it() {
 
 #[test]
 fn narrow_header_mounts_readable_complete_tabs() {
-    for (width, expected) in [(640.0, 3), (900.0, 4)] {
+    for (width, expected) in [(640.0, 2), (900.0, 4)] {
         let app = tab_fixture(30, width);
         let (bounds, viewport) = mounted_header(&app, width);
         let visible = app
@@ -2139,7 +2139,7 @@ fn the_last_notice_going_moves_the_keyboard_off_its_control() {
         }),
         ("link cancel", |app| {
             let _ = app.update(Message::AccountUi(
-                super::super::account_ui::Action::LinkStart(crate::agent::Provider::Claude),
+                super::super::account_ui::Action::LinkStart,
             ));
             let _ = app.update(Message::AccountUi(
                 super::super::account_ui::Action::LinkReady {
@@ -4303,13 +4303,13 @@ fn arrow_keys_step_focus_in_list_popups() {
 
 #[test]
 fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
-    let mut app = tab_fixture(4, 900.0);
+    let mut app = tab_fixture(4, 400.0);
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
     assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
 
-    // Widening past NARROW_TITLEBAR_WIDTH closes the overflow popover so focus
-    // is never stranded in an unanchored menu.
+    // Widening until the tools fit closes the overflow popover so focus is
+    // never stranded in an unanchored menu.
     let generation = app.workspace_view_generation;
     drop(app.update(Message::Viewport {
         generation,
@@ -4325,11 +4325,54 @@ fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
     // Narrowing again allows opening the overflow menu and running an action.
     drop(app.update(Message::Viewport {
         generation,
-        event: WorkspaceViewportEvent::Resized(900.0),
+        event: WorkspaceViewportEvent::Resized(400.0),
     }));
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
     assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
     let _ = app.update_chrome(Action::RunOverflow(OverflowCommand::ToggleInspectors));
     assert_eq!(app.chrome_ui.popup, None);
+}
+
+#[test]
+fn title_bar_tools_show_wherever_two_tabs_can_be_read_beside_them() {
+    let shown = |app: &Cagents| !app.titlebar_overflow_folded();
+    // Half a 1920 px screen with the projects beside it, and a laptop's
+    // whole one: the tools are there, however many tabs there are.
+    for width in [700.0, 940.0] {
+        for count in [0, 1, 4, 20] {
+            assert!(
+                shown(&tab_fixture(count, width)),
+                "{count} tabs in {width} px"
+            );
+        }
+    }
+    assert!(!shown(&tab_fixture(1, 400.0)));
+
+    // At every width, tools that show leave two whole tabs beside them and a
+    // notice, which neither folds them nor brings them back.
+    let mut folded = 0;
+    for width in (400..1_000).step_by(20) {
+        let width = width as f32;
+        let mut app = tab_fixture(4, width);
+        // The header draws the window controls only for a window it knows.
+        app.core
+            .set_main_window_id(Some(cosmic::iced::window::Id::RESERVED));
+        let before = shown(&app);
+        app.notices
+            .record(TransientNotice::warning(Raised::Background, "Something"));
+        assert_eq!(shown(&app), before, "{width} px");
+        if !before {
+            folded += 1;
+            continue;
+        }
+        let (bounds, strip) = mounted_header(&app, width);
+        let second = app.workspace.order().nth(1).expect("a second tab");
+        let tab = bounds[&card_control_id(second, "tab").to_string()];
+        assert!(
+            tab.x + tab.width <= strip.x + strip.width + 0.1,
+            "{width} px cuts the second tab: {tab:?} in {strip:?}"
+        );
+    }
+    assert!(folded > 0, "the narrowest windows fold the tools");
 }

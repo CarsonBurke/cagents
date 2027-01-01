@@ -41,13 +41,19 @@ mod menu_focus;
 pub mod multi_select;
 mod named_group;
 pub use menu_focus::pointer_moves_focus;
+pub use pointed::pointed;
 pub mod listbox;
 mod option_mark;
 pub use option_mark::option_mark;
 pub mod option_row;
 mod owned;
+mod page;
+pub use page::{
+    COMPACT_PAGE_WIDTH, PAGE_WIDTH, TABLE_PAGE_WIDTH, page_column, page_gutter, page_top,
+};
 mod pane_toolbar;
 mod placeholder;
+mod pointed;
 mod popover;
 mod pull_request_state;
 mod qr_code;
@@ -73,9 +79,10 @@ pub use crate::moment::{Calendar, Recent, recorded_ms, timestamp_ms};
 pub use yielding::{yielding, yielding_to};
 
 pub use display::{
-    COUNT_BADGE_HEIGHT, CountShape, CountTone, badge, bounded_badge, change_counts, comment_card,
-    count_badge, count_badge_width_bound, count_pill, display_path, filter_count_badge,
-    home_folder, on_accent_color, path_from_home, sentence, time_caption,
+    COUNT_BADGE_HEIGHT, CountShape, CountTone, MONOGRAM, badge, bounded_badge, change_counts,
+    comment_card, count_badge, count_badge_width_bound, count_pill, display_path,
+    filter_count_badge, home_folder, monogram, on_accent_color, path_from_home, sentence,
+    time_caption,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use gauge::activity_animates;
@@ -87,6 +94,7 @@ pub use icon::{
     APPLICATION_ICON_SIZE, Icon, application_window_icon, ceditor_icon, ceditor_window_icon,
     passive_icon, project_icon, provider_artwork, provider_icon, tinted_icon,
 };
+pub(crate) use icon_button::chosen_ring;
 pub use icon_button::{
     FOCUS_RING_REACH, IconButton, activity_button, control_style, counted, floating_control_style,
     focus_ring, focus_ring_within, hover_fill, icon_button, inline_segmented_controls,
@@ -114,10 +122,10 @@ pub use popover::{
     Close, FocusStep, InWindow, MenuItem, SCROLLING_FRAME, Steer, choice_mark, dialog_in_window,
     enter_popover, escape_dismisses, focus_and_reveal, focus_from, focus_within, focused_control,
     keep_keyboard, menu_anchor, menu_choice, menu_divider, menu_frame, menu_frame_size, menu_item,
-    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_unavailable,
-    popover_menu, popover_scroll, popover_surface, return_focus, reveal_at_top, reveal_near_top,
-    scrolling_popover, scrolling_popover_surface, scrolling_width, surface_overlay_anchor,
-    surface_popover, take_left,
+    menu_rows, overlay_surface, popover, popover_choice, popover_item, popover_item_noted,
+    popover_item_unavailable, popover_menu, popover_scroll, popover_surface, return_focus,
+    reveal_at_top, reveal_near_top, scrolling_popover, scrolling_popover_surface,
+    scrolling_popover_width, scrolling_width, surface_overlay_anchor, surface_popover, take_left,
 };
 pub use pull_request_state::{
     CLOSED_HOLDS_FOR_MS, ChecksSummary, HeadMark, Holds, OPEN_HOLDS_FOR_MS, ReferenceKind,

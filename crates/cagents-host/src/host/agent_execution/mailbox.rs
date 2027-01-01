@@ -90,6 +90,10 @@ const RETRY: Duration = Duration::from_secs(15);
 /// something running. That is mostly a provider on its way out, so it looks
 /// soon, and then less and less often, up to [`RETRY`].
 const LOST_HELPER_RETRY: Duration = Duration::from_millis(500);
+/// When the courier first asks a helper again about a prompt that an earlier
+/// daemon gave it and that it is still deciding about. That mostly takes a
+/// moment, so it asks soon, and then less and less often, up to [`RETRY`].
+const UNDECIDED_SEND_RETRY: Duration = Duration::from_millis(250);
 const CLAIM_LOCK_RETRY: Duration = Duration::from_millis(50);
 const CLAIM_WARNING_INTERVAL: Duration = Duration::from_secs(300);
 /// Only used when the courier cannot start a thread to wait for an answer.
@@ -308,7 +312,7 @@ pub(in crate::host) fn post(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Delivery, AcceptanceError> {
-    let (delivery, _, exact_target) = leave(host, authority, outgoing, None)?;
+    let (delivery, _, exact_target) = leave(host, authority, outgoing, None, false)?;
     if let (Some(target), Some(courier)) = (exact_target, courier_handle(host))
         && delivery.sent.message.state == State::Pending
     {
@@ -395,7 +399,7 @@ pub(in crate::host) fn hand(
     authority: &Authority,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    hand_left(host, leave(host, authority, outgoing, None)?)
+    hand_left(host, leave(host, authority, outgoing, None, false)?)
 }
 
 /// [`hand`] for a sender that names the message itself, so that asking again
@@ -406,7 +410,18 @@ pub(in crate::host) fn hand_once(
     id: MessageId,
     outgoing: Outgoing,
 ) -> Result<Handed, AcceptanceError> {
-    hand_left(host, leave(host, authority, outgoing, Some(id))?)
+    hand_left(host, leave(host, authority, outgoing, Some(id), false)?)
+}
+
+/// [`hand_once`], refused with [`AcceptanceError::WakesCold`] where the
+/// message would wake its recipient at a cost worth asking its sender about.
+pub(in crate::host) fn hand_asking(
+    host: &SharedHost,
+    authority: &Authority,
+    id: MessageId,
+    outgoing: Outgoing,
+) -> Result<Handed, AcceptanceError> {
+    hand_left(host, leave(host, authority, outgoing, Some(id), true)?)
 }
 
 fn hand_left(
@@ -1276,6 +1291,7 @@ fn leave(
     authority: &Authority,
     outgoing: Outgoing,
     id: Option<MessageId>,
+    asks: bool,
 ) -> Result<(Delivery, Option<Vec<Member>>, Option<TerminalId>), AcceptanceError> {
     if let Some(reply) = device_reply(host, authority, &outgoing, id)? {
         return Ok((reply.send()?.record()?, None, None));
@@ -1290,6 +1306,7 @@ fn leave(
             title: None,
             device: None,
             id,
+            asks,
         },
         outgoing,
     )?;
@@ -1474,6 +1491,9 @@ struct Sender {
     /// The ID its sender, or the linked computer that relays it, gave the
     /// message, which is kept once however often it arrives.
     id: Option<MessageId>,
+    /// Whether nothing is left where the message would wake its recipient at
+    /// a cost worth asking about.
+    asks: bool,
 }
 
 fn leave_as(
@@ -1485,6 +1505,7 @@ fn leave_as(
         title: stated_title,
         device,
         id,
+        asks,
     }: Sender,
     outgoing: Outgoing,
 ) -> Result<(Delivery, Vec<Member>, Option<TerminalId>), AcceptanceError> {
@@ -1646,6 +1667,17 @@ fn leave_as(
             preferred_session,
         )
     };
+    // One kept already was left before its sender asks again.
+    if asks
+        && kept.is_none()
+        && let Some(member) = &recipient
+        && let Some(cost) = member.asked_about(now)
+    {
+        return Err(AcceptanceError::WakesCold {
+            session: member.session.id,
+            cost,
+        });
+    }
     // No one can answer before a session of it starts, or before its usage
     // limit resets, so the asker does not wait and a later reply is not held
     // for it.
@@ -2269,6 +2301,9 @@ struct WakeState {
     /// How long until the next look at a chat whose helper died and left
     /// something running, while there is one.
     lost_helper_wait: Option<Duration>,
+    /// How long the last pass left a prompt that its helper was still deciding
+    /// about.
+    undecided_send_wait: Option<Duration>,
     #[cfg(test)]
     fail_answer_spawn: bool,
     compactions: BTreeMap<TerminalId, compact::Pending>,
@@ -2580,6 +2615,15 @@ impl Drop for Courier {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        // Nothing dispatches these any more, and each holds its conversation.
+        // One replaced meanwhile would keep the daemon from ending, as others
+        // still have this courier's handle.
+        let compactions = std::mem::take(
+            &mut (self.handle.0.state.lock())
+                .unwrap_or_else(|p| p.into_inner())
+                .compactions,
+        );
+        drop(compactions);
     }
 }
 
@@ -2748,9 +2792,11 @@ impl Handle {
         if returned_pending {
             self.wake();
         }
+        let undecided_wait = self.undecided_send_wait(sending_recovery.undecided);
         if incomplete_32b || first_pass.deferred || query_deferred || sending_recovery.deferred {
+            let wait = undecided_wait.unwrap_or(RETRY);
             (
-                Some(super::now().saturating_add(RETRY.as_millis() as u64)),
+                Some(super::now().saturating_add(wait.as_millis() as u64)),
                 ((deferred_taking_up_any
                     || first_pass.deferred
                     || sending_recovery.deferred_taking_up)
@@ -2760,6 +2806,19 @@ impl Handle {
         } else {
             (None, None)
         }
+    }
+
+    /// How long until a helper is asked again about a prompt that it is still
+    /// deciding about, if there is one.
+    fn undecided_send_wait(&self, undecided: bool) -> Option<Duration> {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        let wait = undecided.then(|| {
+            state
+                .undecided_send_wait
+                .map_or(UNDECIDED_SEND_RETRY, |last| (last * 2).min(RETRY))
+        });
+        state.undecided_send_wait = wait;
+        wait
     }
 
     fn recover_sending_retained_claims(
@@ -2943,7 +3002,10 @@ impl Handle {
                                 recovery.deferred = true;
                             }
                         }
-                    } else if pending_set.contains(&send.once_name) || is_retained {
+                    } else if pending_set.contains(&send.once_name) {
+                        recovery.deferred = true;
+                        recovery.undecided = true;
+                    } else if is_retained {
                         recovery.deferred = true;
                     } else if still_healthy {
                         match self
@@ -3376,9 +3438,10 @@ impl Handle {
             std::mem::take(&mut *self.0.replanned.lock().unwrap_or_else(|p| p.into_inner()));
         let watchers = host.watchers();
         // A window lists what waits without attaching to it, and reads the list
-        // when it is told that something changed.
+        // when it is told that something changed; phones read it with sessions.
         if !replanned.is_empty() {
             watchers.notifications_changed();
+            watchers.mobile_sessions_changed();
         }
         for (id, subscribers) in streams {
             let limit = limits.get(&id).cloned().map(|mut limit| {
@@ -4906,6 +4969,8 @@ impl Handle {
 #[derive(Default)]
 struct RetainedSendRecovery {
     deferred: bool,
+    /// A helper is still deciding about a prompt.
+    undecided: bool,
     deferred_taking_up: bool,
     returned_unsent: bool,
     announced: bool,

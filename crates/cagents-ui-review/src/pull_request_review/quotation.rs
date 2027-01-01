@@ -11,8 +11,8 @@ use super::ReviewTarget;
 use crate::{
     chat::quotation::{self, Quoted},
     github::{
-        PullRequestCheck, PullRequestComment, PullRequestReviewThread, ReviewDiffSide,
-        merging::Standing,
+        FailedStep, LogPart, PullRequestCheck, PullRequestComment, PullRequestReviewThread,
+        ReviewDiffSide, merging::Standing,
     },
     github_markdown::without_comments,
     notifications::presentation,
@@ -109,6 +109,36 @@ pub(super) fn failed_checks(standing: &Standing, target: &ReviewTarget) -> Strin
     quote(&what, Quoted::Checks, number, &text)
 }
 
+/// What the steps of the check `check`, at `link`, that failed said. Of more
+/// than a quote holds, the end of each step is kept.
+pub(super) fn failed_log(
+    check: &str,
+    link: &url::Url,
+    steps: &[FailedStep],
+    target: &ReviewTarget,
+) -> String {
+    let mut text = format!("{}: failed\n{link}", name(check));
+    let share = Room {
+        lines: Room::WHOLE.lines / steps.len().max(1),
+        bytes: Room::WHOLE.bytes / steps.len().max(1),
+    };
+    for step in steps {
+        let named = name(&step.name);
+        if named.is_empty() {
+            text.push_str("\n\nIts log:\n");
+        } else {
+            let _ = write!(text, "\n\nStep {named}:\n");
+        }
+        text.push_str(&share.end_of(step));
+    }
+    quote(
+        "why 1 check failed",
+        Quoted::Checks,
+        target.pull_request.number,
+        &text,
+    )
+}
+
 /// `text` that others chose, on one line and with nothing unseen in it.
 fn name(text: &str) -> String {
     let shown: String = text
@@ -178,6 +208,55 @@ impl Room {
             lines: self.lines.checked_sub(text.lines().count() + 1)?,
             bytes: self.bytes.checked_sub(text.len() + 2)?,
         })
+    }
+
+    /// The last lines of `step` that fit, and first those about its problems,
+    /// which its earlier parts are.
+    fn end_of(self, step: &FailedStep) -> String {
+        let shown = |line: &str| -> String {
+            line.chars()
+                .filter(|character| !presentation::hides(*character))
+                .collect()
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for part in &step.parts {
+            match part {
+                LogPart::Lines(said) => lines.extend(said.iter().map(|line| shown(line))),
+                left_out => lines.push(left_out.to_string()),
+            }
+        }
+        let fits = |lines: &[String]| {
+            lines.len() <= self.lines
+                && lines.iter().map(|line| line.len() + 1).sum::<usize>() <= self.bytes
+        };
+        if fits(&lines) {
+            return lines.join("\n");
+        }
+        // Half from where its problems begin, and half from the end.
+        let half = Self {
+            lines: self.lines / 2,
+            bytes: self.bytes / 2,
+        };
+        let take = |lines: &mut dyn Iterator<Item = &String>| {
+            let mut room = half;
+            lines
+                .map_while(|line| {
+                    room.lines = room.lines.checked_sub(1)?;
+                    room.bytes = room.bytes.checked_sub(line.len() + 1)?;
+                    Some(line.clone())
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = take(&mut lines.iter());
+        let mut last = take(&mut lines[first.len()..].iter().rev());
+        last.reverse();
+        let out = lines.len() - first.len() - last.len();
+        format!(
+            "{}\n{}\n{}",
+            first.join("\n"),
+            LogPart::LeftOut(out),
+            last.join("\n")
+        )
     }
 
     /// As much of the beginning of `text` as fits, saying so where that isn't

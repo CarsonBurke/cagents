@@ -106,6 +106,7 @@ struct Metadata {
 const PREVIEW: Measure = Measure {
     line: 3_600,
     word: 1_410,
+    minimum: 0,
 };
 
 /// How much room a cell's content wants. A table cell holds inline text, which
@@ -1185,6 +1186,29 @@ mod tests {
     }
 
     #[test]
+    fn a_table_keeps_long_formulas_readable_even_beside_wrapped_text() {
+        use crate::chat_ui::{math, table_layout::column_widths};
+
+        let tex = "x^8 + 8x^7 + 28x^6 + 56x^5 + 70x^4 + 56x^3 + 28x^2 + 8x + 1";
+        let source = format!(
+            "| Power | Expansion | Notes |\n| --- | --- | --- |\n| 8 | $x$ and ${tex}$. | Many short words wrap beside it. |\n| 1 | $x+1$ | Two terms |\n"
+        );
+        let document = Document::new(Data::snapshot(&markdown::Content::parse(&source)), drop);
+        let measures = document.columns(&[0]);
+        let formula = math::typeset(tex, false).unwrap();
+        assert!(formula.advance() * math::DISPLAY_MIN_SCALE > 14.4);
+        assert_eq!(measures[0].minimum, 0);
+        assert_eq!(measures[2].minimum, 0);
+        for size in [12.0, 18.0, 30.0] {
+            let padding = 16.0;
+            let widths = column_widths(measures, size, padding, 240.0);
+            let scale = formula.fit_scale(widths[1] - padding, size);
+            assert!((math::DISPLAY_MIN_SCALE..0.8).contains(&scale), "{scale}");
+            assert!(widths.iter().sum::<f32>() > 240.0);
+        }
+    }
+
+    #[test]
     fn a_table_measures_each_column_by_its_widest_line_and_word() {
         let source = "| # | Draft PR | What it fixes |\n|---|---|---|\n| 1 | [#17752](https://github.com/o/r/pull/17752) | Batches deletes |\n| 12 | `MAIN-11849` | 表を直す supercalifragilistic words |\n";
         let document = Document::new(Data::snapshot(&markdown::Content::parse(source)), drop);
@@ -1193,16 +1217,19 @@ mod tests {
             [
                 Measure {
                     line: 126,
-                    word: 126
+                    word: 126,
+                    minimum: 0,
                 },
                 // Inline code, with its room.
                 Measure {
                     line: 590,
-                    word: 590
+                    word: 590,
+                    minimum: 0,
                 },
                 Measure {
                     line: 1_829,
-                    word: 978
+                    word: 978,
+                    minimum: 0,
                 },
             ],
         );

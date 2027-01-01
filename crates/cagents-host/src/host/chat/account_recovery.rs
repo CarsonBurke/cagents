@@ -706,14 +706,8 @@ pub(in crate::host) fn recover_account(
             execution_environment,
         )?;
         super::super::agent_execution::continuation::switched(host, source.id, successor);
+        terminal_origin::switched(host, &replacement_launch);
         let mut state = host.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(session_id) = replacement_launch.session_id.as_deref() {
-            state.forget_terminal_conversation_origin(
-                replacement_launch.provider,
-                session_id,
-                &replacement_launch.recipe,
-            );
-        }
         if state
             .direct_chat_resumes
             .get(&source.id)
@@ -861,15 +855,7 @@ pub(in crate::host) fn recover_account(
         *slot = taken_queue;
     }
     super::super::agent_execution::continuation::switched(host, source.id, successor);
-    if let Some(session_id) = replacement_launch.session_id.as_deref() {
-        host.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .forget_terminal_conversation_origin(
-                replacement_launch.provider,
-                session_id,
-                &replacement_launch.recipe,
-            );
-    }
+    terminal_origin::switched(host, &replacement_launch);
     Ok(response)
 }
 
