@@ -513,3 +513,24 @@ own settings rows get the same switch.
 `the_switch_shows_on_every_theme_and_accent` and
 `a_switch_is_small_and_keeps_its_rows_height` in
 `crates/cagents-ui-kit/src/ui_controls/field.rs` cover it.
+
+# Single-line `TextInput` editing, word boundaries, Tab focus, and Undo/Redo
+
+- `Value::previous_start_of_word` and `next_end_of_word` delegate to
+  `cosmic_text::{previous_word_boundary, next_word_boundary}`, matching
+  multi-line editors on punctuation runs, multiple spaces, and line breaks in
+  `keeps_lines` fields.
+- Pressing `Tab` or `Ctrl+Tab` on a regular `TextInput` without `on_tab` no
+  longer sets `state.is_read_only = true` (which previously locked typing and
+  `Ctrl+Backspace` while the field remained focused); only `is_editable_variant`
+  toggles read-only mode on plain `Tab`/`Escape`.
+- Clipboard, Enter, Escape, Backspace, and Delete chords require exact modifiers;
+  `Delete` always syncs `state.tracked_value`; no-op boundary deletes skip
+  redundant `on_input`; multi-char compose/emoji text is preserved; `Ctrl+Left`/
+  `Ctrl+Right` in masked (`is_secure`) fields jump to the ends.
+- Non-secure `TextInput` keeps a bounded per-field Undo/Redo history (`Ctrl+Z`,
+  `Ctrl+Shift+Z`, `Ctrl+Y`), cleared whenever external `value` or `is_secure`
+  changes.
+
+Covered by `ui_controls::editable::tests::single_line_fields_handle_word_deletion_punctuation_undo_masked_tab_and_keeps_lines`
+in `crates/cagents-ui-kit`.
