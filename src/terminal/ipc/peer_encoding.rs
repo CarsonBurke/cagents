@@ -51,6 +51,11 @@ pub const ANTIGRAVITY_AND_MUSE: u16 = 191;
 /// withheld for older peers.
 pub const OPENCODE: u16 = 336;
 
+/// The first protocol whose `Provider` names Mistral Vibe. A client before it
+/// has no encoding for `Provider::Vibe`, so messages naming it are refused or
+/// withheld for older peers.
+pub const MISTRAL_VIBE: u16 = 337;
+
 /// The first protocol whose account usage readings carry reset inventories and
 /// reported plan details. An earlier client is sent the reading without them.
 pub const PLAN_AND_RESET_READINGS: u16 = 184;

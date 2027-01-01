@@ -99,6 +99,7 @@ The answers belong to the computer the chats run on. In a window that works with
 | Codex | The project's `.codex` folder: its settings, MCP servers, hooks and command rules |
 | Muse | The project's own settings, skills, rules and hooks |
 | Antigravity, Oh My Pi, OpenCode | Nothing. They hold nothing back in a chat |
+| Mistral Vibe | Nothing. It goes by its own record of the folders you trust, which cagents doesn't change. A chat in a folder that isn't in it starts without the project's `.vibe` and `.agents` folders and its `AGENTS.md`, and says so. To have them, run `vibe` in that folder and trust it there |
 
 - cagents trusts the project for that one chat and doesn't change the agent's own record. Turning the setting off therefore leaves nothing to undo, and applies to chats started or resumed afterwards.
 - If you already answered in the agent, that answer stands, including one not to trust the project in Codex or Muse, unless you turned the project off in cagents. Off in cagents comes before a yes in the agent, also one for a folder above the project.
@@ -134,6 +135,7 @@ What the project forbids still holds where the agent has a way to be told, and c
 | Codex | Leaves out the project's `.codex` folder and `AGENTS.md`. A stricter sandbox mode or approval policy still applies, also when you resume the chat. If the project has command rules, Codex asks before most commands instead, unless you, or the agent that started the chat, chose its approval policy when starting it. Then the chat says that the rules don't hold. The project's skills may still be offered |
 | Muse | Leaves out hooks, MCP servers, settings and rules, unless you trusted the project in Muse. Withdraw that in Muse to stop them. Muse can't be told what the settings and rules forbid, so the chat says that this may not hold |
 | Antigravity, Oh My Pi, OpenCode | Leaves out nothing. They have no way to, and the chat says so |
+| Mistral Vibe | Leaves out nothing of a folder you trusted in Mistral Vibe, and the chat says so. To stop that, take the folder out of Mistral Vibe's `trusted_folders.toml` |
 
 - If a Claude Code settings file of the project can't be read, the chat starts without it and names it. The deny and ask rules, permission mode and sandbox in that file don't hold then.
 - A Claude Code chat doesn't start while the project forbids something with a password or key in it, or more than cagents can pass on. It names the file, and your message stays in the message box. Correct the file or turn the project on.
@@ -169,8 +171,8 @@ What the project forbids still holds where the agent has a way to be told, and c
   reading, or **Pull requests** or **Issues** for a list.
 - **Rename focused pane** (`F2`) gives a pane and its tab a name of your own.
 - Editor tabs use the ceditor mark; recognized agent terminals and chats
-  use their agent's mark. Antigravity (`agy`), Muse and OpenCode run as chats
-  too.
+  use their agent's mark. Antigravity (`agy`), Muse, OpenCode and Mistral Vibe
+  (`vibe`) run as chats too.
 
 ### Group chats in channels
 
@@ -2804,11 +2806,10 @@ at a time, and Enter, or click a chat to open it. **Home** and **End** work as i
 the [command palette](#command-palette).
 
 The list has the chats you closed and those your Claude, Codex, OMP, Antigravity,
-Muse and OpenCode accounts have on this computer, also from outside cagents. A
-chat goes on with its own account and folder; one that is already open takes you
-to its pane. A chat whose
-agent has ended in a terminal pane continues in chat in that pane's place, as
-**Switch to chat** on the pane does. Claude's own
+Muse, OpenCode and Mistral Vibe accounts have on this computer, also from outside
+cagents. A chat goes on with its own account and folder; one that is already open
+takes you to its pane. A chat whose agent has ended in a terminal pane continues
+in chat in that pane's place, as **Switch to chat** on the pane does. Claude's own
 resume list in a terminal leaves out chats you had here, so use this one for them.
 
 A closed chat with a message you didn't send says **Unsent message**, or **May
@@ -3304,8 +3305,9 @@ including the Claude Code and Oh My Pi copies you installed separately.
 
 ## Switching between terminal and chat
 
-Supported OMP, Claude, Codex, Antigravity, Muse and OpenCode terminals offer
-**Switch to chat**, and the New tab menu starts a chat without a terminal.
+Supported OMP, Claude, Codex, Antigravity, Muse, OpenCode and Mistral Vibe
+terminals offer **Switch to chat**, and the New tab menu starts a chat without a
+terminal.
 The focused tab has a switch button next to its close control; the same action
 is in its context menu. On a chat it is **Open in terminal**, which goes on with
 the chat in the agent's own terminal program. A chat that has not started starts
@@ -3313,8 +3315,8 @@ there, with the account and permissions you chose.
 
 The switch goes on with the same chat; it never copies it or picks another. If
 cagents can't tell which chat a terminal is in, the terminal stays as it is. For
-OMP, Claude and, except on macOS, Muse and OpenCode, resume the chat by name or
-ID in that terminal and try again.
+OMP, Claude and, except on macOS, Muse, OpenCode and Mistral Vibe, resume the
+chat by name or ID in that terminal and try again.
 
 - **OMP and Claude**: switching stops what the agent is doing, closes that side and
   goes on with the chat on the other. It asks first when cagents sees that work would stop: a
@@ -3331,6 +3333,8 @@ ID in that terminal and try again.
 - **OpenCode** switches the same way. A terminal offers **Switch to chat** only
   when it was started with `opencode --session ID`, and on macOS it can't
   switch. Before opening a chat in a terminal, choose **Build** or **Plan**.
+- **Mistral Vibe** switches the same way. A terminal offers **Switch to chat** only
+  when it was started with `vibe --resume ID`, and on macOS it can't switch.
 - **Codex** can switch while it answers, and keeps drafts and attachments, in a
   terminal you opened from a chat or that an agent runs in. If you typed `codex` in a
   shell, switching ends that Codex and its chat goes on in the chat view. It asks
@@ -3390,6 +3394,14 @@ A chat offers what its agent supports:
   mode.
   Messages sent while it works wait for the next turn. Sign in with
   `opencode auth login`.
+- **Mistral Vibe**: its models, thinking levels, approvals, `/compact`, `/log`,
+  `/retry`, stop, and images where it accepts them. Chats need the `vibe-acp`
+  program that is installed with `vibe`. A chat asks as the mode beside its
+  message box says, even if `bypass_tool_permissions` is on in your Mistral Vibe
+  settings; choose **Auto-approve** to be asked nothing. Mistral Vibe offers
+  **Smart approve** only to some accounts. Messages sent while it works wait for
+  the next turn. Sign in with `vibe --setup`. All its chats use that sign-in:
+  cagents can't add more Mistral Vibe accounts, and shows no usage limits for it.
 
 Usage and cost are what the agent reports.
 

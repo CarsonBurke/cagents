@@ -59,6 +59,7 @@ pub(super) const ADAPTER: ProviderAdapter = ProviderAdapter {
         "--remote",
         "--remote-auth-token-env",
     ],
+    new_conversation_options: &[],
     switches: &["--no-alt-screen", "--search", BYPASS_SWITCH],
     resume_flag: "resume",
     resume_precedes_options: true,

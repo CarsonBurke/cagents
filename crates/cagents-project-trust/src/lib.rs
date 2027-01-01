@@ -709,6 +709,8 @@ pub fn decide(
         Provider::Claude => claude::recorded(recipe, place),
         Provider::Codex => codex::recorded(recipe, place, Path::new(codex::SYSTEM)),
         Provider::Muse => muse::recorded(recipe, place),
+        // `vibe-acp` takes no answer on its command line, so Mistral Vibe goes
+        // by its own record: see `held_back`.
         _ => return Decision::ProvidersOwn,
     };
     match answered {
@@ -806,6 +808,15 @@ impl Brings {
     }
 }
 
+/// What a provider that goes by its own record alone, as Mistral Vibe does,
+/// holds back from a chat because that doesn't say to trust the project. `None`
+/// where it holds nothing back, or where that can't be told.
+pub fn held_back(provider: Provider, recipe: &LaunchRecipe, place: &Place) -> Option<Brings> {
+    (provider == Provider::Vibe && vibe::trusted(recipe) == Some(false))
+        .then(|| vibe::brings(recipe, place))
+        .filter(|brings| !brings.is_nothing())
+}
+
 /// What a chat of `provider` still runs of a project the person hasn't answered
 /// for. Codex and Muse hold hooks and MCP servers back until then.
 pub fn still_runs(provider: Provider, recipe: &LaunchRecipe) -> Option<String> {
@@ -900,6 +911,7 @@ pub fn brings(provider: Provider, recipe: &LaunchRecipe, place: &Place) -> Bring
         Provider::Claude => claude::Project::read(recipe, place).describe(),
         Provider::Codex => codex::brings(place),
         Provider::Muse => muse::brings(recipe, place),
+        Provider::Vibe => vibe::brings(recipe, place),
         _ => return Brings::default(),
     };
     if place.standing == Standing::Unreadable {
@@ -2528,6 +2540,105 @@ mod muse {
         ];
         Brings {
             found: found.into_iter().flatten().map(str::to_owned).collect(),
+            unread,
+        }
+    }
+}
+
+mod vibe {
+    use super::*;
+
+    const SETTINGS: &str = "Mistral Vibe settings";
+
+    fn record(recipe: &LaunchRecipe) -> Option<PathBuf> {
+        let home = directory_from(recipe, cagents::agent::vibe::HOME_VARIABLE)
+            .or_else(|| Some(directory_from(recipe, "HOME")?.join(".vibe")))?;
+        Some(home.join("trusted_folders.toml"))
+    }
+
+    /// Whether Mistral Vibe trusts the project, as it was told for the folder
+    /// the chat works in or for the closest one around it. It trusts none it
+    /// wasn't told of. `None` where its record can't be read.
+    pub(super) fn trusted(recipe: &LaunchRecipe) -> Option<bool> {
+        let record = codex::table(&record(recipe)?).ok()?;
+        let directory = fs::canonicalize(&recipe.working_directory)
+            .unwrap_or_else(|_| recipe.working_directory.clone());
+        let lists = |answer: &str, folder: &Path| {
+            record
+                .get(answer)
+                .and_then(toml::Value::as_array)
+                .is_some_and(|folders| {
+                    folders
+                        .iter()
+                        .any(|listed| listed.as_str().map(Path::new) == Some(folder))
+                })
+        };
+        Some(
+            directory
+                .ancestors()
+                .find_map(|folder| {
+                    lists("trusted", folder)
+                        .then_some(true)
+                        .or_else(|| lists("untrusted", folder).then_some(false))
+                })
+                .unwrap_or(false),
+        )
+    }
+
+    /// What Mistral Vibe reads from a project it trusts: its settings and
+    /// instructions around the folder it works in too, the rest only there.
+    pub(super) fn brings(recipe: &LaunchRecipe, place: &Place) -> Brings {
+        const FOLDERS: [(&str, &str); 6] = [
+            (".vibe/skills", "skills"),
+            (".agents/skills", "skills"),
+            (".vibe/agents", "agents"),
+            (".vibe/tools", "tools"),
+            (".vibe/plugins", "plugins"),
+            (".vibe/prompts", "prompts"),
+        ];
+        const FILES: [(&str, &str); 2] = [
+            (".vibe/hooks.toml", "hooks"),
+            (".vibe/skills.toml", "skills"),
+        ];
+        const FILES_AROUND: [(&str, &str); 2] = [
+            (".vibe/config.toml", SETTINGS),
+            ("AGENTS.md", "instructions"),
+        ];
+        let mut unread = BTreeSet::new();
+        let mut present = BTreeSet::new();
+        for directory in place.limiting() {
+            if super::off::is_home_around(recipe, place, directory) {
+                continue;
+            }
+            let here = directory == place.directory;
+            for (path, name) in FOLDERS.iter().filter(|_| here) {
+                if noted(&mut unread, has_entries(&directory.join(path))) {
+                    present.insert(*name);
+                }
+            }
+            for (path, name) in FILES.iter().filter(|_| here).chain(&FILES_AROUND) {
+                if noted(&mut unread, is_file(&directory.join(path))) {
+                    present.insert(*name);
+                }
+            }
+        }
+        // The ones that run something come first.
+        let found = [
+            SETTINGS,
+            "hooks",
+            "tools",
+            "plugins",
+            "agents",
+            "skills",
+            "prompts",
+            "instructions",
+        ];
+        Brings {
+            found: found
+                .into_iter()
+                .filter(|name| present.contains(name))
+                .map(str::to_owned)
+                .collect(),
             unread,
         }
     }
