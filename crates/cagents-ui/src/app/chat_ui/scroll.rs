@@ -863,6 +863,50 @@ pub(super) struct History<'a> {
 pub(super) struct Pivot {
     pub index: usize,
     pub items: usize,
+    /// The first of them that the page for the space before them can leave
+    /// out.
+    pub earlier_drops: usize,
+}
+
+impl Pivot {
+    /// Of a window that holds `snapshot`'s items, `index` being the middle
+    /// one. `None` where it holds none.
+    pub(super) fn of(snapshot: &Snapshot, index: usize) -> Option<Self> {
+        let items = snapshot.items.len();
+        (items > 0).then(|| Self {
+            index,
+            items,
+            earlier_drops: if snapshot.history.before == 0 {
+                // What comes before them is the provider's, and its page
+                // slides the window around the middle one.
+                (index + 1).min(items)
+            } else {
+                Self::drops_beside_earlier(snapshot)
+            },
+        })
+    }
+
+    /// Where the items start that no longer fit a window around the item
+    /// just before them. That one has a quarter of a window before it, which
+    /// ends at so many items or so many bytes, whichever comes first.
+    fn drops_beside_earlier(snapshot: &Snapshot) -> usize {
+        /// What the window charges for a row beside its text, generously.
+        const ROW: usize = 1024;
+        let items = &snapshot.items;
+        let by_count = items.len().saturating_sub(items.len() / 4 + 1);
+        // Nothing tells here how large that item is. It is taken for one that
+        // fills a row.
+        let mut room = chat::TRANSCRIPT_WINDOW_BYTES / 4 * 3 - chat::TRANSCRIPT_PART_BYTES - ROW;
+        items
+            .iter()
+            .take(by_count)
+            .take_while(|item| {
+                let left = room.checked_sub(item.content.byte_len().saturating_add(ROW));
+                room = left.unwrap_or(0);
+                left.is_some()
+            })
+            .count()
+    }
 }
 
 /// Which pages of history beyond the loaded window there are to fetch.
@@ -2302,18 +2346,18 @@ impl Anchor {
     /// on screen leaves out, as `subagent`'s transcript last laid them out.
     /// `items` is the window's ids, in order.
     ///
-    /// The window before this one leaves out the newest quarter, and the item
-    /// it is asked for by. The one after starts at the item in the middle.
+    /// The window before this one leaves out what [`Pivot::earlier_drops`]
+    /// says. The one after starts at the item in the middle.
     fn next_drops(
         &self,
         subagent: Option<&str>,
         items: &[(Id, impl AsRef<str>)],
-        middle: usize,
+        pivot: Pivot,
         page: view::Page,
     ) -> Option<f32> {
         let dropped = match page {
-            view::Page::Earlier => &items[items.len().saturating_sub(items.len() / 4 + 1)..],
-            view::Page::Newer | view::Page::Latest => &items[..middle.min(items.len())],
+            view::Page::Earlier => &items[pivot.earlier_drops.min(items.len())..],
+            view::Page::Newer | view::Page::Latest => &items[..pivot.index.min(items.len())],
         };
         let context = self
             .contexts
@@ -2948,7 +2992,7 @@ impl Anchored<'_> {
         let next_drops = scroll.space_shown().and_then(|page| {
             let pivot = self.history.pivot?;
             let items = self.items.items.get(..pivot.items)?;
-            anchor.next_drops(self.subagent_str(), items, pivot.index, page)
+            anchor.next_drops(self.subagent_str(), items, pivot, page)
         });
         scroll
             .with_kept(kept)

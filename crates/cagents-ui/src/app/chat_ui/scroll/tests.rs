@@ -4102,25 +4102,65 @@ fn the_kept_halves_end_at_the_rows_of_the_items_a_slide_drops() {
     });
     // The middle item is the prose: an earlier page drops step-2, drawn
     // above it, and a later page drops step-1, drawn on the same strip.
+    let pivot = Pivot {
+        index: 2,
+        items: 5,
+        earlier_drops: 3,
+    };
     let kept = anchor
-        .kept(None, &items, Pivot { index: 2, items: 5 })
+        .kept(None, &items, pivot)
         .expect("rows on both sides of the middle item");
     assert_eq!(kept.older_end, 100.0);
     assert_eq!(kept.newer_start, 400.0);
+    // A page for the space on screen is asked about the same rows.
+    let drops = |pivot, page| anchor.next_drops(None, &items[..5], pivot, page);
+    assert_eq!(drops(pivot, view::Page::Earlier), Some(100.0));
+    assert_eq!(drops(pivot, view::Page::Newer), Some(400.0));
+    let later = Pivot {
+        earlier_drops: 4,
+        ..pivot
+    };
+    assert_eq!(drops(later, view::Page::Earlier), Some(900.0));
     // Nothing is drawn yet for another transcript.
-    assert!(
-        anchor
-            .kept(Some("child"), &items, Pivot { index: 2, items: 5 })
-            .is_none()
-    );
+    assert!(anchor.kept(Some("child"), &items, pivot).is_none());
     // A held thumb asks only at the edge: a page landing mid-drag would
     // move the view under it.
     anchor.held = Some(Press::begin(mouse::Button::Left));
-    assert!(
-        anchor
-            .kept(None, &items, Pivot { index: 2, items: 5 })
-            .is_none()
-    );
+    assert!(anchor.kept(None, &items, pivot).is_none());
+}
+
+/// A page for the space before the window leaves out its newest quarter, or
+/// more where its items are large, as a window ends at its bytes too. One the
+/// provider still holds slides the window around its middle item (#12043).
+#[test]
+fn an_earlier_page_leaves_out_what_no_longer_fits_beside_it() {
+    let drops = |before: u64, sizes: &[usize]| {
+        let items = sizes.iter().enumerate().map(|(n, size)| {
+            let text = "x".repeat(*size);
+            let item = super::super::test_support::said(&n.to_string(), chat::Role::User, text);
+            std::sync::Arc::new(item)
+        });
+        let snapshot = Snapshot {
+            items: items.collect(),
+            history: chat::HistoryExtent {
+                before,
+                ..Default::default()
+            },
+            ..Snapshot::default()
+        };
+        Pivot::of(&snapshot, sizes.len() / 2).map(|pivot| pivot.earlier_drops)
+    };
+    assert_eq!(drops(50, &[]), None);
+    assert_eq!(drops(50, &[20; 128]), Some(95));
+    // Three quarters of a window's bytes, less a row, take 22 of these.
+    let large = [vec![100_000; 30], vec![20; 20]].concat();
+    assert_eq!(drops(50, &large), Some(22));
+    // The large ones are the newest quarter.
+    let large = [vec![20; 30], vec![100_000; 10]].concat();
+    assert_eq!(drops(50, &large), Some(29));
+    // Nothing before them is at hand.
+    assert_eq!(drops(0, &[20; 128]), Some(65));
+    assert_eq!(drops(0, &[20]), Some(1));
 }
 
 /// A wheel near a loaded edge asks once for the page there, and only when
