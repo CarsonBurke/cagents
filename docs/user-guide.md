@@ -3146,14 +3146,16 @@ the tab's menu to end the agent, which can take half a minute.
 
 ### Branches and child agents
 
-In a Codex or OMP chat, choose **Fork chat** in the message box's **+** menu to
-go on from an earlier point in a separate chat. With Codex, pick a completed
-turn or **Fork entire chat**. With OMP, pick one of your messages: the new chat
-starts before it, with that message as a draft to edit. A long one from further
-back than is loaded, a long one that starts like another, one with files or
-hidden characters, and any draft that OMP suggests by itself aren't put in the
-message box: choose **Append provider's suggested draft** to add them. Hidden
-characters are then written out.
+In a Claude, Codex or OMP chat, choose **Fork chat** in the message box's **+**
+menu to go on from an earlier point in a separate chat. With Codex, pick a
+completed turn or **Fork entire chat**. With Claude and OMP, pick one of your
+messages: the new chat starts before it, with that message as a draft to edit.
+Claude's list has the messages that the chat has loaded, so scroll up for older
+ones, and picking one is the same as its **Edit in new chat**, below. With OMP, a
+long one from further back than is loaded, a long one that starts like another,
+one with files or hidden characters, and any draft that OMP suggests by itself
+aren't put in the message box: choose **Append provider's suggested draft** to
+add them. Hidden characters are then written out.
 
 For OMP the same menu also changes when it reads messages you send while it works:
 **Read at next step** or **Wait until turn ends**. Press

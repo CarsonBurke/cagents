@@ -25842,6 +25842,54 @@ fn copying_for_an_edit() -> (Cagents, CardId, Target, Arc<ClientHandle>) {
     (app, card, target, live)
 }
 
+/// Claude Code can't say where a chat can be forked, so the chooser lists the
+/// person's own messages, newest first. Choosing one edits it in a new chat.
+#[test]
+fn a_claude_chat_forks_at_the_persons_own_messages() {
+    let (mut app, card, target, handle) = history_app_for(Provider::Claude);
+    let offered = |app: &Cagents| app.chat_fork_target(card).is_some();
+    handle.fixture_branches_before();
+    assert!(!offered(&app), "nothing was said yet");
+    publish(&mut app, target, &handle, |snapshot| {
+        let said = |record: u32, part: u32, role, words: &str| {
+            let id = format!("aaaaaaaa-0000-4000-8000-{record:012}:{part}");
+            item(id, role, text(words))
+        };
+        snapshot.has_earlier = false;
+        snapshot.items = vec![
+            said(1, 0, chat::Role::User, "First"),
+            said(2, 0, chat::Role::Assistant, "Done."),
+            said(3, 0, chat::Role::User, "Make it blue"),
+            said(3, 1, chat::Role::User, "and round"),
+            said(4, 0, chat::Role::Assistant, "It is blue."),
+        ];
+    });
+    assert!(offered(&app));
+    let runtime = chat_runtime(&app, card);
+    assert!(
+        runtime
+            .composer_action_rows(false, false)
+            .contains(&(ComposerRow::Fork, true))
+    );
+    let listed = runtime.forks_at_messages().collect::<Vec<_>>();
+    let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["Make it blue", "First"], "one row for each message");
+    let chosen = runtime.row_target(listed[0].1);
+
+    drop(app.handle_chat_ui(Action::BranchPicker(target, true)));
+    let runtime = chat_runtime(&app, card);
+    assert!(runtime.branch_picker);
+    assert!(runtime.commands.is_idle(), "Claude isn't asked for a list");
+
+    drop(app.handle_chat_ui(Action::EditInNewChat(target, chosen)));
+    let runtime = chat_runtime(&app, card);
+    assert!(!runtime.branch_picker && !runtime.composer_actions);
+    assert!(runtime.starting_edited());
+
+    publish(&mut app, target, &handle, |snapshot| snapshot.busy = true);
+    assert!(!offered(&app), "a turn is under way");
+}
+
 /// The conversation of `target` names the copy, as every window with it hears.
 fn name_copy(app: &mut Cagents, target: Target, live: &ClientHandle) {
     let mut snapshot = (*live.snapshot()).clone();

@@ -876,6 +876,28 @@ impl Runtime {
                             false,
                         ));
                     }
+                    let mut at_messages = false;
+                    for (label, item) in self.forks_at_messages() {
+                        at_messages = true;
+                        let row: Element<'_, Message> =
+                            menu_row(
+                                None,
+                                label.clone(),
+                                "",
+                                crate::ui_controls::FadeEdge::End,
+                                None,
+                                RowCurrent::Menu,
+                            )
+                            .name(label.clone())
+                            .on_press_maybe(enabled.then(|| {
+                                action(Action::EditInNewChat(target, self.row_target(item)))
+                            }))
+                            .into();
+                        fork_rows.push(crate::ui_controls::listbox::option(
+                            crate::interaction::tooltip(row, label),
+                            false,
+                        ));
+                    }
                     if !fork_rows.is_empty() {
                         let list = crate::interaction::overflow_fade_y(
                             widget::scrollable(crate::ui_controls::listbox::listbox(
@@ -899,7 +921,18 @@ impl Runtime {
                                 .into(),
                         );
                     }
-                    if snapshot.branch_points.is_empty() && self.goes_by_returning() {
+                    if at_messages && snapshot.has_earlier {
+                        choices.push(
+                            design::caption(
+                                "Scroll up in the chat to load earlier prompts to fork from.",
+                            )
+                            .into(),
+                        );
+                    }
+                    if snapshot.capabilities.branch
+                        && snapshot.branch_points.is_empty()
+                        && self.goes_by_returning()
+                    {
                         // Only the agent can list them, and opening this starts
                         // none.
                         let provider = self.session.launch.provider.label();

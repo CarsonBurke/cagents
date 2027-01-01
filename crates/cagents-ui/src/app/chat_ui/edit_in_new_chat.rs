@@ -227,6 +227,46 @@ impl Runtime {
             && (!self.snapshot.exited || self.goes_by_returning())
     }
 
+    /// Whether this conversation can be forked, at the places its agent lists
+    /// or at the reader's own messages.
+    pub(in crate::app) fn offers_fork(&self) -> bool {
+        self.snapshot.capabilities.branch || self.forks_at_messages().next().is_some()
+    }
+
+    /// The reader's messages that the Fork chooser lists, newest first, with
+    /// the name each has there. Only Claude Code's: it can't say where a
+    /// conversation can be forked, and copies one up to a message.
+    pub(super) fn forks_at_messages(&self) -> impl Iterator<Item = (String, &Arc<chat::Item>)> {
+        let provider = self.session.launch.provider;
+        let listed = provider == Provider::Claude
+            && !self.snapshot.capabilities.branch
+            && self.edits_messages();
+        let items = self.snapshot.items.as_slice();
+        let items = if listed { items } else { &[] };
+        items
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(move |(index, item)| {
+                // Any part of a message stands for all of it.
+                self.offers_edit(item)
+                    && !items[..*index]
+                        .iter()
+                        .rev()
+                        .take_while(|earlier| {
+                            earlier.reader_message()
+                                && history::one_message(provider, earlier, item)
+                        })
+                        .any(|earlier| matches!(earlier.content, ItemContent::Text { .. }))
+            })
+            .filter_map(|(_, item)| {
+                let ItemContent::Text { text, .. } = &item.content else {
+                    return None;
+                };
+                Some((account::clean_label(text)?, item))
+            })
+    }
+
     /// The whole of the reader's message that `row` shows, with the ID of its
     /// first item and whether it began the conversation. `None` when the
     /// conversation no longer has all of it.
@@ -317,6 +357,10 @@ impl Cagents {
             return Task::none();
         };
         let Some((item, prompt, began)) = runtime.message_at(row) else {
+            // The Fork chooser it was picked from would cover the note.
+            if let Some(runtime) = self.chat_runtime_mut(target) {
+                runtime.close_footer_menus();
+            }
             self.say_in_chat(card, NOT_WHOLE);
             return Task::none();
         };
@@ -484,7 +528,8 @@ impl Cagents {
     /// Says what to wait for before a message can be edited in a new chat.
     pub(super) fn refuse_edit(&mut self, target: Target) -> Task<Message> {
         self.chat_ui.editing.remove(&target.card);
-        if let Some(runtime) = self.chat_runtime(target) {
+        if let Some(runtime) = self.chat_runtime_mut(target) {
+            runtime.close_footer_menus();
             let waits = runtime.edit_waits_for();
             self.say_in_chat(target.card, waits);
         }

@@ -3068,11 +3068,11 @@ impl Cagents {
                 if !open {
                     return focus;
                 }
-                // Only its agent can list them, and looking starts none.
-                let listing = if self
-                    .chat_runtime(target)
-                    .is_some_and(Runtime::goes_by_returning)
-                {
+                // Only its agent can list them, where it can at all, and
+                // looking starts none.
+                let listing = if self.chat_runtime(target).is_some_and(|runtime| {
+                    runtime.goes_by_returning() || !runtime.snapshot.capabilities.branch
+                }) {
                     Task::none()
                 } else {
                     self.chat_send(target, Command::ListBranches, false)

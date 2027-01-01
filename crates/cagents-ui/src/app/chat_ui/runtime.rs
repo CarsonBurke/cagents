@@ -3413,7 +3413,7 @@ impl Runtime {
         transitioning: bool,
         waiting_for_workspace: bool,
     ) -> bool {
-        self.snapshot.capabilities.branch && self.is_settled(transitioning, waiting_for_workspace)
+        self.offers_fork() && self.is_settled(transitioning, waiting_for_workspace)
     }
 
     /// Whether another conversation can be started from this one now, however
@@ -3477,7 +3477,7 @@ impl Runtime {
                 available,
             ),
             (
-                snapshot.capabilities.branch,
+                self.offers_fork(),
                 ComposerRow::Fork,
                 self.can_fork(transitioning, waiting_for_workspace),
             ),
