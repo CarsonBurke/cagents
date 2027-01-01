@@ -5515,6 +5515,17 @@ impl RepositoryRuntime {
                 if document.dirty)
     }
 
+    /// The version of the file its editor last read or saved.
+    pub fn saved_version(&self) -> Option<blake3::Hash> {
+        match &self.document {
+            DocumentState::Editable(document)
+            | DocumentState::Loading {
+                predecessor: Some(document),
+            } => Some(document.disk_hash),
+            _ => None,
+        }
+    }
+
     /// The text of a buffer with unsaved changes, which the disk lacks.
     pub fn unsaved_text(&self) -> Option<String> {
         match &self.document {

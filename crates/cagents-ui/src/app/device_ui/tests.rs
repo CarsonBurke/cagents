@@ -4519,6 +4519,123 @@ fn a_copy_ends_with_the_pane_that_asked_and_with_the_window() {
     assert!(refresh.is_cancelled());
 }
 
+/// A pane's copy is of the file as saved: it says so when the pane holds
+/// edits it leaves out, and a press after a save copies the file again.
+#[test]
+fn a_panes_copy_says_it_leaves_unsaved_edits_out() {
+    use crate::repository_widget::{FileHost, RepositoryRuntime, SelectedDevice};
+
+    let pane = |make: fn(CardId) -> RepositoryRuntime| {
+        let mut app = super::super::tests::context_inspector_test_app(true);
+        let card = app.workspace.focused().unwrap();
+        let mut runtime = make(card);
+        runtime.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+        app.cards
+            .insert(card, CardRuntime::Repository(Box::new(runtime)));
+        (app, card)
+    };
+    let press = |app: &mut Cagents, card| {
+        drop(
+            app.update(Message::Repository(RepositoryAction::OpenInSystemApp {
+                card,
+            })),
+        );
+    };
+    let (mut app, card) = pane(RepositoryRuntime::dirty_fixture);
+    press(&mut app, card);
+    press(&mut app, card);
+    assert_eq!(app.external_opens.device_file_opens.len(), 1);
+    let (id, name) = app
+        .external_opens
+        .device_file_opens
+        .iter()
+        .map(|(id, open)| (*id, super::file_ui::file_name(open.source.path())))
+        .next()
+        .unwrap();
+    drop(app.update(Message::DeviceFileFetched(
+        id,
+        Ok(Box::new(super::file_ui::Fetched {
+            copy: format!("/cache/{name}").into(),
+            save_back: Some(Err(super::file_ui::ReadOnly::Outdated)),
+        })),
+    )));
+    let said = format!(
+        "Opened {name} as saved on the device, without your unsaved edits here; save first to \
+         include them. The copy is read-only: the device runs an older cagents that can't take \
+         edits back; update it from the device banner."
+    );
+    assert!(
+        app.notices
+            .recent()
+            .any(|entry| entry.notice.message == said)
+    );
+
+    // The pane saves while its first copy is on its way.
+    let (mut app, card) = pane(RepositoryRuntime::dirty_fixture);
+    press(&mut app, card);
+    let mut saved = RepositoryRuntime::clean_post_persist_warning_fixture(card);
+    saved.set_file_host(FileHost::Device(Arc::new(SelectedDevice)));
+    assert_ne!(
+        saved.saved_version(),
+        RepositoryRuntime::dirty_fixture(card).saved_version()
+    );
+    app.cards
+        .insert(card, CardRuntime::Repository(Box::new(saved)));
+    press(&mut app, card);
+    assert_eq!(app.external_opens.device_file_opens.len(), 2);
+}
+
+/// The dialog says how a copy it joined ends, whoever began it.
+#[test]
+fn the_dialog_hears_how_a_copy_it_joined_ends() {
+    let mut app = listed_files();
+    let path = PathBuf::from("/remote/project/report.pdf");
+    app.device_ui.open = false;
+    drop(app.open_device_file_in_system(path.clone(), None));
+    assert!(dialog_opens(&app).is_empty());
+    app.device_ui.open = true;
+    drop(app.update_device(Action::OpenListedInSystemApp("report.pdf".into())));
+    assert_eq!(dialog_opens(&app), [path]);
+    let id = *app.external_opens.device_file_opens.keys().next().unwrap();
+    drop(app.update(Message::DeviceFileFetched(
+        id,
+        Err("The device stopped answering.".into()),
+    )));
+    assert_eq!(
+        app.device_ui.notice.as_deref(),
+        Some("The device stopped answering.")
+    );
+}
+
+/// A version that showed files in the dialog hands over the one it had open.
+/// It opens in a pane, where edits left in it come back.
+#[test]
+fn the_file_an_older_dialog_had_open_opens_in_a_pane() {
+    let opened = |kept: serde_json::Value| {
+        let mut app = super::super::tests::context_inspector_test_app(false);
+        drop(app.reopen_files(serde_json::from_value(kept).unwrap()));
+        let pane = app.workspace.focused().and_then(|card| {
+            let CardKind::Repository(view) = &app.card_state(card)?.kind else {
+                return None;
+            };
+            Some(view.worktree.join(view.selected_file.as_ref()?))
+        });
+        (pane, app.device_ui.open)
+    };
+    let kept = |panel: &str, file: &str| {
+        serde_json::json!({
+            "device": null, "directory": "/remote/project", "file": file, "panel": panel,
+        })
+    };
+    assert_eq!(
+        opened(kept("Files", "logo.svg")),
+        (Some("/remote/project/logo.svg".into()), false)
+    );
+    for other in [kept("Changes", "logo.svg"), kept("Files", "../logo.svg")] {
+        assert_eq!(opened(other), (None, true));
+    }
+}
+
 /// A copy whose pane closes just as it arrives has nobody to open it, so it
 /// doesn't stay in the cache.
 #[tokio::test]

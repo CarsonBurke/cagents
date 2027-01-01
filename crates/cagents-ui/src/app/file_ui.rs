@@ -142,11 +142,22 @@ pub(super) struct DeviceFileOpen {
     /// the dialog while the dialog is open, since the window's notices can't
     /// be opened over it.
     pub(super) in_dialog: bool,
+    edited: EditedHere,
     /// The pane it was opened from, which ends the copy when it closes;
     /// none for a copy asked for elsewhere, or from more than one pane.
     pub(super) asker: Option<CardId>,
     /// Ends the copy when this open is forgotten.
     pub(super) fetch: FetchHold,
+}
+
+/// What the pane a copy was asked for in has of the file, when it edits it.
+#[derive(Clone, Copy, Debug, Default)]
+struct EditedHere {
+    /// The version the pane last read or saved, so a press after a save
+    /// copies the file again rather than joining a copy made before it.
+    saved: Option<blake3::Hash>,
+    /// Whether the pane holds unsaved edits, which the copy leaves out.
+    unsaved: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -218,14 +229,24 @@ fn read_only_reason(reason: &ReadOnly, device: &str) -> String {
     }
 }
 
-/// What the device dialog says once a copy it asked for has opened.
-fn dialog_opened(name: &str, device: &str, writable: Result<(), &ReadOnly>) -> String {
-    match writable {
-        Ok(()) => {
+/// What is said of a copy once it has opened. `unsaved` is whether the pane
+/// it was asked for in holds edits it leaves out.
+fn copy_opened(name: &str, device: &str, unsaved: bool, writable: Result<(), &ReadOnly>) -> String {
+    match (unsaved, writable) {
+        (false, Ok(())) => {
             format!("Opened {name} in this computer's app. Saves there go back to {device}.")
         }
-        Err(reason) => format!(
+        (false, Err(reason)) => format!(
             "Opened a read-only copy of {name}: {}.",
+            read_only_reason(reason, device)
+        ),
+        (true, Ok(())) => format!(
+            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
+             to include them. Saves in this computer's app go back to {device}."
+        ),
+        (true, Err(reason)) => format!(
+            "Opened {name} as saved on {device}, without your unsaved edits here; save first \
+             to include them. The copy is read-only: {}.",
             read_only_reason(reason, device)
         ),
     }
@@ -590,18 +611,42 @@ impl Cagents {
         self.copy_device_item_to_system(DeviceFileSource::File(path), true, None)
     }
 
+    /// What the pane `asker` has of the device's file at `path`.
+    fn edited_here(&self, asker: Option<CardId>, path: &Path) -> EditedHere {
+        match asker.and_then(|card| self.cards.get(&card)) {
+            Some(CardRuntime::Repository(runtime))
+                if runtime
+                    .selected_path()
+                    .is_some_and(|shown| runtime.descriptor.worktree.join(shown) == path) =>
+            {
+                EditedHere {
+                    saved: runtime.saved_version(),
+                    unsaved: runtime.is_dirty(),
+                }
+            }
+            _ => EditedHere::default(),
+        }
+    }
+
     fn copy_device_item_to_system(
         &mut self,
         source: DeviceFileSource,
         in_dialog: bool,
         asker: Option<CardId>,
     ) -> Task<Message> {
+        let edited = match &source {
+            DeviceFileSource::File(path) => self.edited_here(asker, path),
+            DeviceFileSource::ShownPage(_) => EditedHere::default(),
+        };
         if let Some((id, open)) = self
             .external_opens
             .device_file_opens
             .iter_mut()
-            .find(|(_, open)| open.source == source)
+            .find(|(_, open)| open.source == source && open.edited.saved == edited.saved)
         {
+            open.edited = edited;
+            // The dialog was told of the copy, so it is told how that ends.
+            open.in_dialog |= in_dialog;
             if open.asker != asker {
                 open.asker = None;
             }
@@ -619,6 +664,7 @@ impl Cagents {
             source: source.clone(),
             tenths: 0,
             in_dialog,
+            edited,
             asker,
             fetch: FetchHold::default(),
         };
@@ -739,23 +785,19 @@ impl Cagents {
                 let Some(writable) = save_back else {
                     return self.hand_to_system(&copy, in_dialog);
                 };
+                let unsaved = open.edited.unsaved;
+                let opened = copy_opened(
+                    &open.name,
+                    &open.device,
+                    unsaved,
+                    writable.as_ref().map(|_| ()),
+                );
                 if in_dialog && self.device_ui.open {
-                    self.device_ui.notice = Some(dialog_opened(
-                        &open.name,
-                        &open.device,
-                        writable.as_ref().map(|_| ()),
-                    ));
-                } else if let Err(reason) = &writable {
-                    // A file someone may expect to edit: say why its
-                    // copy is read-only.
-                    self.status = Some(TransientNotice::warning(
-                        Raised::Asked,
-                        format!(
-                            "Opened a read-only copy of {}: {}.",
-                            open.name,
-                            read_only_reason(reason, &open.device)
-                        ),
-                    ));
+                    self.device_ui.notice = Some(opened);
+                } else if unsaved || writable.is_err() {
+                    // A file someone may expect to edit, or to hold what
+                    // they typed.
+                    self.status = Some(TransientNotice::warning(Raised::Asked, opened));
                 }
                 if let Ok(writable) = writable {
                     self.watch_device_copy(copy.clone(), writable, in_dialog);

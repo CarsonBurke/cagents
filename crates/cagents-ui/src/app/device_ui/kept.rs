@@ -7,6 +7,11 @@ use super::*;
 pub(in crate::app) struct KeptFiles {
     device: Option<String>,
     directory: PathBuf,
+    /// The name in `directory` of the file the dialog itself held open, in
+    /// versions before files opened in panes. What was typed in it is kept
+    /// apart, and put back as its pane reads it.
+    #[serde(skip_serializing)]
+    file: Option<PathBuf>,
     #[serde(deserialize_with = "crate::sidebar::known_or_default")]
     panel: Panel,
 }
@@ -30,6 +35,7 @@ impl Cagents {
         Some(KeptFiles {
             device: selected_device(),
             directory: directory.clone(),
+            file: None,
             panel: state.panel,
         })
     }
@@ -60,6 +66,13 @@ impl Cagents {
     pub(in crate::app) fn reopen_files(&mut self, kept: KeptFiles) -> Task<Message> {
         if self.workspace_inputs_blocked() || kept.device != selected_device() {
             return Task::none();
+        }
+        if let Some(file) = kept.file.filter(|file| {
+            kept.panel == Panel::Files
+                && kept.directory.is_absolute()
+                && Some(file.as_os_str()) == file.file_name()
+        }) {
+            return self.open_file_in_pane(None, kept.directory.join(file), None);
         }
         let path = (!kept.directory.as_os_str().is_empty()).then_some(kept.directory);
         self.update_device(Action::OpenIn {

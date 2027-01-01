@@ -85,21 +85,34 @@ impl FileHost {
 
     /// Reads and classifies one file of `worktree`. `original` is the
     /// physical root an earlier read of this pane captured, which a local
-    /// read is held to.
+    /// read is held to, and `edited` the file the pane holds in an editor.
     pub(super) fn read(
         &self,
         worktree: &Path,
         path: &Path,
         tone: PdfTone,
         original: Option<Arc<crate::fs_safety::Root>>,
+        edited: Option<&Path>,
     ) -> Result<FileRead, FileIoError> {
         match self {
             Self::Local => crate::editor::read_file_at(worktree, path, tone, original),
             Self::Device(device) => {
+                let place = device.name().map(|name| {
+                    move |path: &Path| Place::new(Some(name.clone()), worktree.join(path))
+                });
+                // Edits to a picture's text, such as an SVG's, come back to
+                // an editor, and stay there as the file is read again.
+                let as_text = |source: &Path| {
+                    edited == Some(source)
+                        || place
+                            .as_ref()
+                            .is_some_and(|place| unsaved::find(&place(source)).is_some())
+                };
                 let result = Self::connect(device)
                     .map_err(FileIoError::DeviceLost)
                     .and_then(|mut session| {
-                        let read = device_host::read(session.as_mut(), worktree, path, tone);
+                        let read =
+                            device_host::read(session.as_mut(), worktree, path, tone, as_text);
                         match read {
                             Err(FileIoError::Device(message)) if session.lost() => {
                                 Err(FileIoError::DeviceLost(message))
@@ -111,11 +124,11 @@ impl FileHost {
                 if let Err(lost @ FileIoError::DeviceLost(_)) = result {
                     return Err(lost);
                 }
-                let unsaved = device.name().and_then(|name| {
+                let unsaved = place.and_then(|place| {
                     crate::editor::left_unsaved(
                         path,
                         result.as_ref().map(|(file, _)| file),
-                        |path| Place::new(Some(name.clone()), worktree.join(path)),
+                        place,
                         // The device's clock may differ from this one's.
                         |_| None,
                     )
@@ -323,6 +336,7 @@ mod tests {
                 worktree.path(),
                 Path::new("notes/plan.md"),
                 PdfTone::Original,
+                None,
                 None,
             )
             .unwrap();

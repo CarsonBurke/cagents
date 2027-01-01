@@ -4085,6 +4085,7 @@ fn file_task(
     let path = identity.path.clone();
     cosmic::task::future(async move {
         let result = tokio::task::spawn_blocking(move || {
+            let edited = retained_source.clone();
             let mut targets = vec![WatchTarget::File(worktree.join(&path))];
             // A dangling link read names the refused link, so it cannot
             // rediscover its old target. Keep watching the retained buffer's
@@ -4102,7 +4103,8 @@ fn file_task(
             // Accept only a read whose actual source was already watched.
             for _ in 0..4 {
                 let revision = watch.as_ref().map(FileWatch::revision);
-                let mut result = host.read(&worktree, &path, tone, original.clone());
+                let mut result =
+                    host.read(&worktree, &path, tone, original.clone(), edited.as_deref());
                 if let (Some(watch), Ok(read)) = (&watch, &result)
                     && let Some(source) = read.source()
                     && let source = WatchTarget::File(worktree.join(source))
