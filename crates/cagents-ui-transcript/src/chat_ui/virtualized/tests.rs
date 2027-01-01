@@ -1467,69 +1467,6 @@ fn hysteresis_retains_boundary_rows_on_small_scroll_and_evicts_past_band() {
 }
 
 #[test]
-fn defer_mounting_preserves_estimated_extent_without_constructing_rows() {
-    let renderer = crate::tests::headless_renderer();
-    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
-    let built = Rc::new(Cell::new(0usize));
-    let descriptors: Rc<Vec<Descriptor>> = Rc::new(
-        (0..20u64)
-            .map(|index| Descriptor {
-                key: index + 1,
-                revision: 1,
-                estimate: 100.0,
-                aliases: Rc::from([]),
-                anchor: false,
-                logical: None,
-                descendants: LogicalRanges::default(),
-                space: false,
-            })
-            .collect(),
-    );
-    let stamp = DescriptorStamp {
-        shape: next_revision(),
-        revision: next_revision(),
-        transition: None,
-    };
-    let make = || -> Element<'static, Message> {
-        let built = Rc::clone(&built);
-        observed_retained_shared_column(
-            Rc::clone(&descriptors),
-            stamp,
-            Default::default(),
-            move |_index, revision| {
-                let built = Rc::clone(&built);
-                BuiltRow::Retained {
-                    fingerprint: revision,
-                    build: Box::new(move || {
-                        built.set(built.get() + 1);
-                        widget::Space::new().width(100.0).height(100.0).into()
-                    }),
-                }
-            },
-            || {},
-            None,
-            |_| {},
-        )
-    };
-
-    let mut col = make();
-    let mut tree = Tree::new(&col);
-    let deferred_node = {
-        let _defer = defer_mounting();
-        col.as_widget_mut().layout(&mut tree, &renderer, &limits)
-    };
-    assert_eq!(deferred_node.size().height, 2_000.0);
-    assert_eq!(built.get(), 0, "deferred pass must not construct rows");
-    assert!(tree.state.downcast_ref::<State>().observed.is_none());
-
-    // Once the veil lifts, ordinary layout mounts rows normally.
-    let mut col = make();
-    let ready_node = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    assert_eq!(ready_node.size().height, 2_000.0);
-    assert!(built.get() > 0);
-}
-
-#[test]
 fn nested_vertical_column_inherits_parent_viewport_on_initial_mount() {
     let renderer = crate::tests::headless_renderer();
     let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));

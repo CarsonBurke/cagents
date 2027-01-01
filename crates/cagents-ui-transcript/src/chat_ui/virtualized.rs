@@ -44,10 +44,6 @@ thread_local! {
     static LAYOUT_CHANGE_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Incremented each time any virtualized column runs `Widget::layout`.
     static COLUMN_LAYOUTS: Cell<u64> = const { Cell::new(0) };
-    /// When true, `Column::layout` updates descriptor offsets without mounting
-    /// any rows (used while an enclosing reader is still hidden behind its
-    /// cold-restoration veil and draws nothing from its content).
-    static DEFER_MOUNTING: Cell<bool> = const { Cell::new(false) };
     /// Enclosing vertical column's viewport `(top, height)` relative to the
     /// child row currently being laid out, so newly mounted nested vertical
     /// columns size their initial window to the real clipped band instead of
@@ -56,22 +52,6 @@ thread_local! {
     /// Actual viewport height of the enclosing anchored scrollable, used by an
     /// unobserved top-level vertical column instead of the `800.0` fallback.
     static ANCHORED_VIEWPORT_HEIGHT: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-/// Guard that suppresses row mounting inside nested virtualized columns while
-/// held, leaving estimated `PrefixSums` intact for scrollable sizing.
-pub struct DeferMountingGuard(bool);
-
-impl Drop for DeferMountingGuard {
-    fn drop(&mut self) {
-        DEFER_MOUNTING.with(|flag| flag.set(self.0));
-    }
-}
-
-/// Suppresses row mounting in virtualized columns for the duration of the guard.
-pub fn defer_mounting() -> DeferMountingGuard {
-    let previous = DEFER_MOUNTING.with(|flag| flag.replace(true));
-    DeferMountingGuard(previous)
 }
 
 /// Guard supplying the enclosing scrollable's viewport height to an unobserved
@@ -1624,21 +1604,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             Rows::RetainedPassive(descriptors) => {
                 state.prepare_rows(descriptors, self.stamp, constraint_changed);
             }
-        }
-        if DEFER_MOUNTING.with(Cell::get) {
-            if !state.mounted.is_empty()
-                || !tree.children.is_empty()
-                || state.mounted_elements.is_some()
-            {
-                state.mounted.clear();
-                tree.children.clear();
-                state.mounted_elements = None;
-                state.realized = 0..0;
-                note_layout_change();
-            }
-            state.observed = None;
-            let total = state.offsets.total();
-            return layout::Node::with_children(self.axis.size(total, width), Vec::new());
         }
         let child_max = match self.axis {
             Axis::Vertical => Size::new(limits.max().width, f32::INFINITY),

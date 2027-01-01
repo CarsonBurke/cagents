@@ -3080,9 +3080,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             state.mounted.covers = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
-            // exact selected source is prepared; never retain its old widgets
-            // or spend layout mounting placeholder rows hidden behind the veil.
-            let _defer = state.revealing.then(virtualized::defer_mounting);
+            // exact selected source is prepared; never retain its old widgets.
             return self
                 .content
                 .as_widget_mut()
