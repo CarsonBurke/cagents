@@ -4029,7 +4029,7 @@ fn a_linked_computer_lists_the_sessions_here_until_it_is_forgotten() {
     let client = 71;
     let _delivery = host.lock().unwrap().register_client(client);
     let watch = |refused: Vec<Lineage>, seen| {
-        relay::serve_watch(host, client, RelayWatch { refused, seen })
+        relay::serve_watch(host, client, RelayWatch { refused, seen }, true)
     };
     let unproved = watch(Vec::new(), None).unwrap_err();
     assert_eq!(unproved.code, ProtocolErrorCode::PermissionDenied);
@@ -4094,7 +4094,7 @@ fn a_linked_computer_lists_the_sessions_here_until_it_is_forgotten() {
             refused,
             seen: None,
         };
-        relay::serve_watch(host, another, watch).unwrap()
+        relay::serve_watch(host, another, watch, true).unwrap()
     };
     let news = again(Vec::new());
     assert_eq!(news.mail.len(), 1);
@@ -4125,7 +4125,7 @@ fn a_linked_computer_lists_the_sessions_here_until_it_is_forgotten() {
 fn a_computer_and_a_device_of_different_releases_still_list_the_sessions() {
     use crate::{
         control::ControlClient,
-        device_trust::{LinkKey, Relay, RelayWatch, Request, relay_proof},
+        device_trust::{LinkKey, Relay, RelayDirectory, RelayWatch, Request, relay_proof},
         host::device_trust,
         terminal_ipc::capabilities::Capability,
     };
@@ -4169,8 +4169,10 @@ fn a_computer_and_a_device_of_different_releases_still_list_the_sessions() {
     let rest = both_new.rows[0].rest.expect("the chat rests");
     assert_eq!(rest.context().unwrap().tokens, 42_000);
     let one_older = listed(72, true);
+    // Its digest leaves that out too, so that a change to it alone sends an
+    // older computer nothing.
     both_new.rows[0].rest = None;
-    assert_eq!(one_older, both_new);
+    assert_eq!(one_older, RelayDirectory::of(both_new.rows));
     fixture.actor.close();
 }
 

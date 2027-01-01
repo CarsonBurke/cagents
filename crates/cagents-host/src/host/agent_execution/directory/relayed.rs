@@ -11,10 +11,13 @@ use crate::{
 /// one of its sessions would list with every project, but for the agents of
 /// automations that answer permission prompts, which quote other sessions'
 /// requests. Those that no longer fit are the last of: `peer`'s own agents,
-/// then sessions that wait on somebody or work, then the rest.
+/// then sessions that wait on somebody or work, then the rest. Without `rests`
+/// the rows leave out what waking each costs, so a list for a computer that
+/// can't be told of it doesn't change with it.
 pub(in crate::host::agent_execution) fn relayed(
     host: &SharedHost,
     peer: uuid::Uuid,
+    rests: bool,
 ) -> Result<RelayDirectory, String> {
     let mut listing = list(
         host,
@@ -22,7 +25,7 @@ pub(in crate::host::agent_execution) fn relayed(
         Wanted::Scope(Scope::All),
         false,
         // How long a cache lasts is learned for each account.
-        true,
+        rests,
     )?;
     leave_out_prompt_answerers(host, &mut listing.sessions)?;
     let standings: HashMap<TerminalId, Standing> = standings(host).into_iter().collect();
@@ -43,7 +46,9 @@ pub(in crate::host::agent_execution) fn relayed(
         .map(|mut member| {
             member.standing = standings.get(&member.session.id).copied();
             let name = names.get(&member.session.id).cloned();
-            row(member, name, &theirs)
+            let mut row = row(member, name, &theirs);
+            row.rest = row.rest.filter(|_| rests);
+            row
         })
         .collect();
     rows.sort_by_key(|row| (rank(row), row.session));
@@ -60,8 +65,11 @@ fn row(member: Member, name: Option<String>, theirs: &BTreeMap<Lineage, Lineage>
         state,
         RowState::Working | RowState::Starting | RowState::Stopping
     );
+    // A terminal program that redraws itself is active all the while, so the
+    // list tells no more than the minute.
+    let active_at = member.active_at.map(|at| at - at % 60_000);
     let rest = (!working)
-        .then(|| RowRest::of(member.active_at, member.context, member.cache))
+        .then(|| RowRest::of(active_at, member.context, member.cache))
         .flatten();
     let entry = member.session;
     let owner = match entry
@@ -191,7 +199,7 @@ mod tests {
     fn a_row_tells_what_waking_costs_once_the_session_rests() {
         use crate::agent_execution::directory::{ContextUsage, PromptCache, TtlBasis};
         let mut member = member(None);
-        member.active_at = Some(5);
+        member.active_at = Some(3 * 60_000 + 5);
         member.context = Some(ContextUsage {
             tokens: 90_000,
             budget: Some(200_000),
@@ -207,7 +215,7 @@ mod tests {
 
         member.session.state = ActivityState::Idle;
         let rest = told(&member).unwrap();
-        assert_eq!(rest.active_at, member.active_at);
+        assert_eq!(rest.active_at, Some(3 * 60_000));
         assert_eq!(rest.context(), member.context);
         assert_eq!(rest.cache(), member.cache);
 
