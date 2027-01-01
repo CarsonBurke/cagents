@@ -5531,10 +5531,12 @@ fn a_page_opens_in_the_browser_whichever_computer_has_it() {
         .insert(card, CardRuntime::Repository(Box::new(runtime)));
     drop(app.update(Message::OpenPageInBrowser(card)));
     assert!(app.external_opens.device_file_opens.is_empty());
-    assert_eq!(
-        app.status.as_ref().map(|notice| notice.message.as_str()),
-        Some("Save the file before opening it in the browser")
-    );
+    let said: Vec<_> = app
+        .notices
+        .recent()
+        .map(|entry| entry.notice.message.as_str())
+        .collect();
+    assert_eq!(said, ["Save the file before opening it in the browser"]);
 }
 
 /// The process waits for a copy's read of the device, which can take half an
