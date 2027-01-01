@@ -992,8 +992,8 @@ impl Ceiling {
         // give them ([`Mode::reach`]). Then only its tier counts, as Claude's
         // mode of that tier, which goes to a linked device as well.
         if let (Some(provider), Some(mode)) = (stricter.provider, stricter.mode)
-            && looser.provider != Some(provider)
-            && mode.reach(provider) > mode.tier().max(looser.tier())
+            && mode.reach(provider) > mode.tier()
+            && !looser.admits(provider, mode)
         {
             stricter.provider = Some(Provider::Claude);
             stricter.mode = Mode::strictest(Provider::Claude)

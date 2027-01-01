@@ -3053,7 +3053,41 @@ fn an_opencode_session_under_another_agent_gives_no_more_than_that_one_does() {
         }
         // Where nothing asks the lead, it keeps its own mode.
         assert_eq!(own.clone().within(lead("bypassPermissions")), own);
+
+        // So it does not under an OpenCode agent cagents doesn't know,
+        // whichever of the two started the other, and whoever started both.
+        let unknown = Ceiling::confirmed(Provider::OpenCode, Some("reviewer"));
+        let bypass = lead("bypassPermissions");
+        for held in [
+            own.clone().within(unknown.clone()),
+            unknown.clone().within(own.clone()),
+            own.clone().within(unknown.clone()).within(bypass.clone()),
+            own.clone().within(bypass.clone()).within(unknown.clone()),
+            own.clone().within(bypass).within(lead("default")),
+        ] {
+            assert_eq!(held.tier(), tier, "{held:?}");
+            for requested in [None, Some("plan"), Some("default")] {
+                assert!(
+                    held.child(Provider::OpenCode, requested).is_err(),
+                    "{held:?} {requested:?}"
+                );
+            }
+        }
     }
+    // Between its own modes, the stricter one counts.
+    let build = Ceiling::confirmed(Provider::OpenCode, Some("default"));
+    let plan = Ceiling::confirmed(Provider::OpenCode, Some("plan"));
+    assert_eq!(build.clone().within(plan.clone()), plan);
+    assert_eq!(plan.clone().within(build), plan);
+
+    // Oh My Pi's `write` reaches further than its tier too.
+    let write = Ceiling::confirmed(Provider::Omp, Some("write"));
+    let held = write.clone().within(lead("acceptEdits"));
+    assert_eq!(held.tier(), Tier::AutoEdit);
+    assert!(held.child(Provider::Omp, Some("write")).is_err());
+    assert_eq!(held.child(Provider::Omp, None).as_deref(), Ok("always-ask"));
+    let yolo = Ceiling::confirmed(Provider::Omp, Some("yolo"));
+    assert_eq!(write.clone().within(yolo), write);
 }
 
 #[test]
