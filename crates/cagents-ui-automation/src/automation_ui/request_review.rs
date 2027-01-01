@@ -89,7 +89,9 @@ impl RequestReview {
                 When::External { label } => label
                     .as_deref()
                     .is_some_and(|label| reveal_line(label).is_some()),
-                _ => reveal_line(&when_description(when, calendar)).is_some(),
+                When::Schedule(_) => reveal_line(&when_description(when, calendar)).is_some(),
+                // A command's lines are `hides_text`'s to tell of.
+                _ => false,
             });
         for fact in &mut facts {
             revealed |= fact.write_out();
@@ -315,6 +317,14 @@ mod tests {
             label: Some("Deploy\u{202e}".into()),
         };
         assert!(review(&asked).revealed);
+
+        // That a command has several lines hides nothing.
+        asked.definition.when = When::ShellCommand {
+            command: "make ready\ntest -f ready".into(),
+            interval_seconds: 60,
+            timeout_seconds: 30,
+        };
+        assert!(!review(&asked).revealed);
     }
 
     #[test]
