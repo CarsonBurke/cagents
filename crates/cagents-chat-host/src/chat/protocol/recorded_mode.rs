@@ -33,7 +33,9 @@ pub fn recorded_mode(launch: &Launch, known: u64) -> Option<RecordedMode> {
             codex::recorded_mode(&home, id)?
         }
         Provider::Antigravity => acp::antigravity::recorded_mode(launch, id)?,
-        Provider::Claude | Provider::Muse | Provider::Omp | Provider::OpenCode => return None,
+        Provider::Claude | Provider::Muse | Provider::Omp | Provider::OpenCode | Provider::Vibe => {
+            return None;
+        }
     };
     recorded.at.is_none_or(|at| at > known).then_some(recorded)
 }

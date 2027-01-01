@@ -25,8 +25,8 @@ you have, with your terminals and PRs.
 
 cagents is a free, open-source desktop app for coding agents on Linux and macOS.
 Each account keeps its own usage limit. Claude Code, Codex, Antigravity, Muse,
-Oh My Pi and OpenCode share one native app, across repositories and Git
-worktrees.
+Oh My Pi, OpenCode and Mistral Vibe share one native app, across repositories
+and Git worktrees.
 
 A background service keeps your chats and terminals running. Close or restart
 the window, and your agents keep working.

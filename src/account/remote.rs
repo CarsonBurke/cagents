@@ -336,6 +336,7 @@ pub fn login_recipe_with_path(
                 .into(),
             Provider::Muse => vec!["login".into()],
             Provider::OpenCode => vec!["auth".into(), "login".into()],
+            Provider::Vibe => vec![crate::agent::vibe::SIGN_IN.into()],
             Provider::Omp => {
                 return Err(format!(
                     "{} manages its own sign-in",

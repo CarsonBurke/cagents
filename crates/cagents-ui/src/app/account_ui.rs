@@ -3329,7 +3329,8 @@ fn preview_window_key(provider: Provider, window: &UsageWindow) -> String {
         | Provider::Omp
         | Provider::Antigravity
         | Provider::Muse
-        | Provider::OpenCode => &window.key,
+        | Provider::OpenCode
+        | Provider::Vibe => &window.key,
     };
     format!("window:{key}")
 }

@@ -8629,121 +8629,126 @@ mod tests {
     fn named_operations_withhold_newer_providers_from_older_peers_and_keep_them_for_current_peers()
     {
         use crate::agent::{Activity, ActivityState, Provider};
-        use crate::terminal_ipc::{BACKGROUND_WORK, OPENCODE, PROTOCOL_VERSION};
+        use crate::terminal_ipc::{BACKGROUND_WORK, MISTRAL_VIBE, OPENCODE, PROTOCOL_VERSION};
 
         let proof = HostSessionProof {
             host_session_id: "named-provider".into(),
             boot_id: "boot".into(),
             host_incarnation: "incarnation".into(),
         };
-        let route = ChatAccountRoute {
-            chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
-            provider: Provider::OpenCode,
-            repository: Some("/repo".into()),
-            preferred: "opencode/system".parse().unwrap(),
-            model: None,
-            reasoning_effort: None,
-        };
-        assert!(
-            NamedEnvelope::new(
-                OPENCODE - 1,
+        for (provider, introduced, account, program) in [
+            (Provider::OpenCode, OPENCODE, "opencode/system", "opencode"),
+            (Provider::Vibe, MISTRAL_VIBE, "vibe/system", "vibe"),
+        ] {
+            let route = ChatAccountRoute {
+                chat: TerminalId::from_uuid(uuid::Uuid::from_u128(1)),
+                provider,
+                repository: Some("/repo".into()),
+                preferred: account.parse().unwrap(),
+                model: None,
+                reasoning_effort: None,
+            };
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    1,
+                    proof.clone(),
+                    ChatAccountRoute::CAPABILITY,
+                    &route,
+                )
+                .is_err(),
+                "older peers must not receive {provider:?} in a named operation"
+            );
+            let current = NamedEnvelope::new(
+                PROTOCOL_VERSION,
                 1,
                 proof.clone(),
                 ChatAccountRoute::CAPABILITY,
                 &route,
             )
-            .is_err(),
-            "older peers must not receive Provider::OpenCode in a named operation"
-        );
-        let current = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            1,
-            proof.clone(),
-            ChatAccountRoute::CAPABILITY,
-            &route,
-        )
-        .unwrap();
-        assert_eq!(current.decode_payload::<ChatAccountRoute>().unwrap(), route);
+            .unwrap();
+            assert_eq!(current.decode_payload::<ChatAccountRoute>().unwrap(), route);
 
-        // Fixed-layout `Recorded<T, PROTOCOL>` replies still allow newer
-        // providers for current peers while withholding them from older peers.
-        let recorded = Recorded::<ChatAccountRoute, BACKGROUND_WORK>(route.clone());
-        assert!(
-            NamedEnvelope::new(
-                OPENCODE - 1,
+            // Fixed-layout `Recorded<T, PROTOCOL>` replies still allow newer
+            // providers for current peers while withholding them from older peers.
+            let recorded = Recorded::<ChatAccountRoute, BACKGROUND_WORK>(route.clone());
+            assert!(
+                NamedEnvelope::new(
+                    introduced - 1,
+                    2,
+                    proof.clone(),
+                    SessionListingV2::CAPABILITY,
+                    &recorded,
+                )
+                .is_err()
+            );
+            let current_recorded = NamedEnvelope::new(
+                PROTOCOL_VERSION,
                 2,
                 proof.clone(),
                 SessionListingV2::CAPABILITY,
                 &recorded,
             )
-            .is_err()
-        );
-        let current_recorded = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            2,
-            proof.clone(),
-            SessionListingV2::CAPABILITY,
-            &recorded,
-        )
-        .unwrap();
-        assert_eq!(
-            current_recorded
-                .decode_payload::<Recorded<ChatAccountRoute, BACKGROUND_WORK>>()
-                .unwrap()
-                .0,
-            route
-        );
+            .unwrap();
+            assert_eq!(
+                current_recorded
+                    .decode_payload::<Recorded<ChatAccountRoute, BACKGROUND_WORK>>()
+                    .unwrap()
+                    .0,
+                route
+            );
 
-        // Optional provider-bearing fields marked `absent_where_unknown`
-        // encode as absent for older peers on named operations too.
-        let launch = crate::model::LaunchRecipe {
-            program: "opencode".into(),
-            arguments: Vec::new(),
-            working_directory: "/work".into(),
-            environment: Default::default(),
-            unset_environment: Default::default(),
-        };
-        let mut terminal = super::super::TerminalDescriptor::relaunchable(
-            TerminalId::from_uuid(uuid::Uuid::from_u128(3)),
-            launch,
-            None,
-        );
-        terminal.agent_activity = Some(Activity::new(Provider::OpenCode, ActivityState::Working));
-        let reply = AttachCheckedTerminalReply {
-            terminal: terminal.clone(),
-            worker: uuid::Uuid::from_u128(4),
-        };
-        let older_frame = NamedEnvelope::new(
-            OPENCODE - 1,
-            3,
-            proof.clone(),
-            AttachCheckedTerminal::CAPABILITY,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            older_frame
-                .decode_payload::<AttachCheckedTerminalReply>()
-                .unwrap()
-                .terminal
-                .agent_activity,
-            None
-        );
-        let current_frame = NamedEnvelope::new(
-            PROTOCOL_VERSION,
-            3,
-            proof,
-            AttachCheckedTerminal::CAPABILITY,
-            &reply,
-        )
-        .unwrap();
-        assert_eq!(
-            current_frame
-                .decode_payload::<AttachCheckedTerminalReply>()
-                .unwrap()
-                .terminal
-                .agent_activity,
-            terminal.agent_activity
-        );
+            // Optional provider-bearing fields marked `absent_where_unknown`
+            // encode as absent for older peers on named operations too.
+            let launch = crate::model::LaunchRecipe {
+                program: program.into(),
+                arguments: Vec::new(),
+                working_directory: "/work".into(),
+                environment: Default::default(),
+                unset_environment: Default::default(),
+            };
+            let mut terminal = super::super::TerminalDescriptor::relaunchable(
+                TerminalId::from_uuid(uuid::Uuid::from_u128(3)),
+                launch,
+                None,
+            );
+            terminal.agent_activity = Some(Activity::new(provider, ActivityState::Working));
+            let reply = AttachCheckedTerminalReply {
+                terminal: terminal.clone(),
+                worker: uuid::Uuid::from_u128(4),
+            };
+            let older_frame = NamedEnvelope::new(
+                introduced - 1,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                older_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                None
+            );
+            let current_frame = NamedEnvelope::new(
+                PROTOCOL_VERSION,
+                3,
+                proof.clone(),
+                AttachCheckedTerminal::CAPABILITY,
+                &reply,
+            )
+            .unwrap();
+            assert_eq!(
+                current_frame
+                    .decode_payload::<AttachCheckedTerminalReply>()
+                    .unwrap()
+                    .terminal
+                    .agent_activity,
+                terminal.agent_activity
+            );
+        }
     }
 }

@@ -98,6 +98,28 @@ pub fn start_off(
         Provider::OpenCode => sentences.push(
             "OpenCode can’t leave out what a project brings. Its project config, MCP servers, agents, commands and skills may still run.".into(),
         ),
+        Provider::Vibe => {
+            let brings = vibe::brings(recipe, place);
+            if brings.is_nothing() {
+                return None;
+            }
+            let brought = if brings.found.is_empty() {
+                "Mistral Vibe files".to_owned()
+            } else {
+                enumerated(&brings.found)
+            };
+            const WITHDRAW: &str = "To stop that, take it out of Mistral Vibe’s trusted_folders.toml.";
+            sentences.push(match vibe::trusted(recipe) {
+                Some(false) => format!("This chat started without the project’s {brought}."),
+                Some(true) => format!(
+                    "You trusted this project in Mistral Vibe, so it still uses the project’s {brought}. {WITHDRAW}"
+                ),
+                None => format!(
+                    "If you trusted this project in Mistral Vibe, it still uses the project’s {brought}. {WITHDRAW}"
+                ),
+            });
+            sentences.extend(brings.unread());
+        }
     }
     Some(off(Some(place), settings_unread, sentences))
 }

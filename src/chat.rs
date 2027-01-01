@@ -108,7 +108,7 @@ pub(crate) use session_launch::{
 #[cfg(feature = "host")]
 pub use session_launch::{
     antigravity_account_settings, claude_environment_names_mode, claude_own_default_mode,
-    managed_claude_attribution,
+    managed_claude_attribution, vibe_configured_bypass,
 };
 pub use session_launch::{
     antigravity_bypasses, antigravity_names_permissions, claude_configured_default_mode,

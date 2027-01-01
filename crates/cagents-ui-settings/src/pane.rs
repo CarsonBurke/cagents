@@ -964,6 +964,7 @@ fn default_account_choice<'a>(
         Provider::Codex => "chatgpt openai",
         Provider::Claude => "anthropic",
         Provider::OpenCode => "opencode sst anomaly",
+        Provider::Vibe => "mistral vibe",
         _ => "",
     })
 }
