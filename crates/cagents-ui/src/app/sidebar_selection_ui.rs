@@ -1941,7 +1941,7 @@ impl Cagents {
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
                     .collect::<Vec<_>>();
-                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count, count));
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, worktrees.len()));
             }
         } else {
             let working = dialog
