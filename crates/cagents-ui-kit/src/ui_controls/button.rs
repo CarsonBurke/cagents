@@ -79,10 +79,8 @@ pub fn split<'a, Message: 'a>(
     command: impl Into<Element<'a, Message>>,
     others: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
-    widget::row::with_children(vec![command.into(), others.into()])
-        .spacing(design::BORDER_WIDTH)
-        .align_y(Alignment::Center)
-        .into()
+    // A command that wraps must leave the chevron its full hit target.
+    super::trailing(command, others, design::BORDER_WIDTH)
 }
 
 /// The one action a surface exists to offer. At most one per surface.
@@ -199,6 +197,12 @@ impl<'a, Message> Button<'a, Message> {
     pub fn lines(mut self, lines: usize) -> Self {
         self.lines = lines.max(1);
         self
+    }
+
+    /// Wraps the label over as many lines as it needs. For actions, such as
+    /// accepting a rule, whose last word matters as much as their first.
+    pub fn wrap(self) -> Self {
+        self.lines(usize::MAX)
     }
 
     /// A button without a press message is drawn and announced as disabled.
