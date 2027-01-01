@@ -124,27 +124,64 @@ pub fn scrolling_surface_with_actions<'a, M: 'a>(
     max_width: f32,
     max_height: f32,
 ) -> Element<'a, M> {
-    surface_with_actions(content, actions, max_width, max_height, None)
+    surface_with_actions(None, content, actions, max_width, max_height, None)
 }
 
-/// A [`scrolling_surface_with_actions`] whose surface carries `id`.
+/// A [`scrolling_surface_with_actions`] whose `head` stays above what
+/// scrolls, for a question about more than fits: what is being answered is in
+/// view for as long as the answers are.
+pub fn headed_scrolling_surface_with_actions<'a, M: 'a>(
+    head: impl Into<Element<'a, M>>,
+    content: impl Into<Element<'a, M>>,
+    actions: impl Into<Element<'a, M>>,
+    max_width: f32,
+    max_height: f32,
+) -> Element<'a, M> {
+    surface_with_actions(
+        Some(head.into()),
+        content,
+        actions,
+        max_width,
+        max_height,
+        None,
+    )
+}
+
+/// A [`scrolling_surface_with_actions`], beneath `head` if it has one, whose
+/// surface carries `id`.
 fn surface_with_actions<'a, M: 'a>(
+    head: Option<Element<'a, M>>,
     content: impl Into<Element<'a, M>>,
     actions: impl Into<Element<'a, M>>,
     max_width: f32,
     max_height: f32,
     id: Option<widget::Id>,
 ) -> Element<'a, M> {
-    let surface = widget::container(scrolling_with_actions(
+    let top = space::L - design::BORDER_WIDTH;
+    let body = scrolling_with_actions(
         content,
         actions,
         Padding {
-            top: space::L - design::BORDER_WIDTH,
+            top: if head.is_some() { space::M } else { top },
             bottom: space::M,
             ..Padding::ZERO
         },
         design::dialog_base,
-    ))
+    );
+    let surface = widget::container(match head {
+        Some(head) => widget::column::with_children(vec![
+            widget::container(head)
+                .padding(Padding {
+                    top,
+                    ..Padding::ZERO
+                })
+                .width(Length::Fill)
+                .into(),
+            body,
+        ])
+        .into(),
+        None => body,
+    })
     .class(cosmic::theme::Container::Dialog(true))
     .padding(Padding {
         top: design::BORDER_WIDTH,
@@ -241,6 +278,7 @@ pub fn tall_confirmation_surface<'a, M: 'a>(
     max_height: f32,
 ) -> Element<'a, M> {
     crate::interaction::focus_scope(surface_with_actions(
+        None,
         content,
         actions,
         max_width,

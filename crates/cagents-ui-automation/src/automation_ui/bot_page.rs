@@ -12,6 +12,8 @@ pub(crate) struct Fact {
     pub(crate) name: &'static str,
     value: String,
     detail: String,
+    /// What a change replaces, said before the value.
+    was: Option<String>,
     shape: Shape,
     /// The agent whose icon the value stands beside.
     pub(super) provider: Option<Provider>,
@@ -39,6 +41,7 @@ impl Fact {
             name,
             value: value.into(),
             detail: detail.into(),
+            was: None,
             shape: Shape::Line,
             provider: None,
         }
@@ -57,6 +60,18 @@ impl Fact {
     /// Puts the icon of `provider` before the value.
     pub(crate) fn by(mut self, provider: Provider) -> Self {
         self.provider = Some(provider);
+        self
+    }
+
+    /// Says that it takes the place of `was`: before the value where one line
+    /// has room for both, and beneath the name where not.
+    pub(crate) fn in_place_of(mut self, was: String) -> Self {
+        let short = was.chars().count() + self.value.chars().count() <= CHANGE_ON_A_LINE;
+        if short && self.shape == Shape::Line {
+            self.was = Some(was);
+        } else {
+            self.detail = format!("Was {was}");
+        }
         self
     }
 
@@ -79,7 +94,11 @@ impl Fact {
             Shape::Text => reveal(&self.detail),
             Shape::Line | Shape::Command => reveal_line(&self.detail),
         };
-        let hid = value.is_some() || detail.is_some();
+        let was = self.was.as_deref().and_then(reveal_line);
+        let hid = value.is_some() || detail.is_some() || was.is_some();
+        if was.is_some() {
+            self.was = was;
+        }
         if let Some(value) = value {
             self.value = value;
         }
@@ -96,28 +115,42 @@ impl Fact {
             name,
             value,
             detail,
+            was,
             ..
         } = self;
+        let was = was
+            .as_ref()
+            .map_or_else(String::new, |was| format!("{was} → "));
         if detail.is_empty() {
-            format!("{name}: {value}")
+            format!("{name}: {was}{value}")
         } else {
-            format!("{name}: {value} ({detail})")
+            format!("{name}: {was}{value} ({detail})")
         }
     }
 }
 
+/// The most characters of what was and what is that share a line.
+const CHANGE_ON_A_LINE: usize = 48;
+
 /// `facts` on a card, as Settings has its rows.
 pub(crate) fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
-    let rows = facts.into_iter().map(fact_row).collect();
+    rows_card(facts.into_iter().map(fact_row).collect())
+}
+
+/// `rows` on a card without a title.
+pub(super) fn rows_card<'a, Message: Clone + 'static>(
+    rows: Vec<Setting<'a, Message>>,
+) -> Element<'a, Message> {
     crate::settings_widgets::group("", "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
 }
 
 /// `fact` as a row of a card.
-fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
+pub(super) fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
     row_of(
         fact.name,
+        fact.was.map(Cow::Owned),
         fact.value.into(),
         fact.detail.into(),
         fact.shape,
@@ -129,6 +162,7 @@ fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
 pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_, Message> {
     row_of(
         fact.name,
+        fact.was.as_deref().map(Cow::Borrowed),
         fact.value.as_str().into(),
         fact.detail.as_str().into(),
         fact.shape,
@@ -138,6 +172,7 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
 
 fn row_of<'a, Message: Clone + 'static>(
     name: &'static str,
+    was: Option<Cow<'a, str>>,
     value: Cow<'a, str>,
     detail: Cow<'a, str>,
     shape: Shape,
@@ -158,6 +193,18 @@ fn row_of<'a, Message: Clone + 'static>(
         Some(provider) => beside_provider(provider, value),
         None => value,
     };
+    let value = match was {
+        Some(was) => {
+            let was = crate::design::body(format!("{was} →"))
+                .wrapping(Wrapping::WordOrGlyph)
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text));
+            widget::row::with_children(vec![was.into(), value])
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into()
+        }
+        None => value,
+    };
     let row = field(name, detail, value);
     if shape == Shape::Line {
         row
@@ -171,12 +218,36 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
     let precheck = definition.precheck.as_ref()?;
     Some(
         Fact::new(
-            "First runs",
+            "Before each run",
             command_in_full(&precheck.command),
-            format!("For up to {}", lasting(precheck.timeout_seconds)),
+            format!(
+                "Runs this on your computer, for up to {}.",
+                lasting(precheck.timeout_seconds)
+            ),
         )
         .command(),
     )
+}
+
+/// An agent of `provider` and what it is set to beyond its own defaults, on a
+/// line.
+pub(crate) fn agent_line(
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    models: &Models,
+) -> String {
+    let mut line = provider.label().to_owned();
+    if let Some(model) = model {
+        line.push_str(" · ");
+        line.push_str(&models.label(provider, model));
+    }
+    if let Some(effort) = effort {
+        line.push_str(" · ");
+        line.push_str(&crate::launch_form::effort_label(effort));
+        line.push_str(" effort");
+    }
+    line
 }
 
 /// What the agent of `definition` may do.

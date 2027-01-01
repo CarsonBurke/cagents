@@ -99,7 +99,7 @@ impl TriggerRow {
     }
 
     /// Its row, ending in `controls`.
-    fn with<'a, Message: Clone + 'static>(
+    pub(super) fn with<'a, Message: Clone + 'static>(
         self,
         controls: Vec<Element<'a, Message>>,
     ) -> Setting<'a, Message> {

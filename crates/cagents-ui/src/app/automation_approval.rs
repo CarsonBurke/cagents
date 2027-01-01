@@ -553,18 +553,18 @@ fn failure<'a>(reason: String) -> Element<'a, Message> {
 /// How tall a failure gets before it scrolls: some six lines.
 const FAILURE_HEIGHT: f32 = 120.0;
 
-/// What its runs would be, and where they open, as its card says it.
-fn request_runs(proposal: &crate::automations::Proposal) -> String {
+/// What starts a bot an agent asked for and who runs it, as its card says it.
+fn request_summary(proposal: &crate::automations::Proposal) -> String {
     let agent = &proposal.definition.agent;
-    let mut runs = agent.provider.label().to_owned();
-    if agent.surface == crate::agent_execution::Surface::Terminal {
-        runs.push_str(", in a terminal");
-    }
-    if let Some(opens) = crate::automation_ui::opens_in(proposal) {
-        runs.push_str(" · ");
-        runs.push_str(&opens);
-    }
-    runs
+    let place = match agent.surface {
+        crate::agent_execution::Surface::Terminal => " in a terminal",
+        crate::agent_execution::Surface::Chat => "",
+    };
+    format!(
+        "{} · {}{place}",
+        request_starts(proposal),
+        agent.provider.label()
+    )
 }
 
 /// What approving a request of a saved command does, by the name the person
@@ -618,7 +618,19 @@ fn command_change_summary(
     }
 }
 
-fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
+/// What a command an agent asked to save or change runs on and who runs it,
+/// as its card says it, or that there is none left to change.
+fn command_request_summary(
+    proposal: &crate::commands::Proposal,
+    existing: &[crate::commands::Summary],
+    catalog_ready: bool,
+) -> String {
+    if let crate::commands::Change::Edit { command, .. } = proposal.change
+        && catalog_ready
+        && !existing.iter().any(|row| row.id == command)
+    {
+        return "That command is gone.".to_owned();
+    }
     let mut providers = Vec::new();
     for variant in &proposal.definition.variants {
         let label = variant.provider.label();
@@ -631,10 +643,12 @@ fn command_request_runs(proposal: &crate::commands::Proposal) -> String {
     } else {
         providers.join(", ")
     };
-    format!(
-        "Runs on: {} · {providers}",
-        crate::command_ui::accepts_label(proposal.definition.accepts),
-    )
+    let runs_on = match proposal.definition.accepts {
+        crate::commands::Accepts::Nothing => "the selected project",
+        crate::commands::Accepts::PullRequest => "a pull request",
+        crate::commands::Accepts::Issue => "an issue",
+    };
+    format!("Runs on {runs_on} · {providers}")
 }
 
 /// What the reader must know of a change to a saved command that can't be
@@ -714,8 +728,8 @@ pub(super) struct AutomationRequestProps {
     pub(super) revision: u64,
     pub(super) heading: String,
     pub(super) review_name: String,
-    pub(super) schedule: String,
-    pub(super) runs: String,
+    /// What it would be, on a line.
+    pub(super) summary: String,
     pub(super) can_review: bool,
 }
 
@@ -751,22 +765,32 @@ pub(super) fn automation_request_heads_view<'a>(
 }
 
 fn automation_request_card_view<'a>(props: &AutomationRequestProps) -> Element<'a, Message> {
-    let heading = widget::row::with_children(vec![
+    let asks = widget::row::with_children(vec![
         // The mark the sidebar shows on this conversation while the
         // request waits, so the two read as the same thing.
-        crate::sidebar::attention_mark(
+        widget::container(crate::sidebar::attention_mark(
             crate::sidebar::AttentionState::Approval,
             design::ROW_ICON_SIZE,
-        ),
-        design::heading(props.heading.clone())
-            .live(iced_accessibility::accesskit::Live::Polite)
-            .width(Length::Fill)
-            .into(),
+        ))
+        .center_y(design::line_body())
+        .into(),
+        widget::column::with_children(vec![
+            design::heading(props.heading.clone())
+                .live(iced_accessibility::accesskit::Live::Polite)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+            design::caption(props.summary.clone())
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .into(),
+        ])
+        .width(Length::Fill)
+        .into(),
     ])
-    .spacing(space::S)
-    .align_y(Alignment::Center);
+    .spacing(space::S);
+    // Not the primary button: nothing is decided by it, and a chat has its
+    // own.
     let review =
-        crate::ui_controls::button::primary("Review request")
+        crate::ui_controls::button::secondary("Review request")
             .name(props.review_name.clone())
             .on_press_maybe(props.can_review.then_some(Message::AutomationApproval(
                 Action::Open {
@@ -775,26 +799,23 @@ fn automation_request_card_view<'a>(props: &AutomationRequestProps) -> Element<'
                 },
             )));
     widget::container(
-        widget::column::with_children(vec![
-            heading.into(),
-            design::body(props.schedule.clone()).into(),
-            design::caption(props.runs.clone())
-                .class(cosmic::theme::Text::Custom(design::muted_text))
-                .into(),
-            review.into(),
-        ])
-        .spacing(space::S)
-        .width(Length::Fill),
+        crate::ui_controls::labeled_controls(asks, [review.into()])
+            .min_label(REQUEST_TEXT_LEAST)
+            .label_gap(space::S),
     )
     .class(design::surface(
         Some(design::raised),
         [design::RADIUS_M; 4],
         true,
     ))
-    .padding(space::M)
+    .padding([space::S, space::M])
     .width(Length::Fill)
     .into()
 }
+
+/// The narrowest a request's text gets beside its button before the button
+/// goes beneath it.
+const REQUEST_TEXT_LEAST: f32 = 200.0;
 
 impl Cagents {
     fn approval_repository(&self) -> Option<&Path> {
@@ -1024,8 +1045,7 @@ impl Cagents {
                     "Review the request to turn on {}",
                     automation.definition.name
                 )),
-                schedule: shown_line(request_starts(automation)),
-                runs: shown_line(request_runs(automation)),
+                summary: shown_line(request_summary(automation)),
                 can_review,
             },
             Proposal::Command(command) => AutomationRequestProps {
@@ -1036,12 +1056,11 @@ impl Cagents {
                     "Review the request to save command {}",
                     command.definition.name
                 )),
-                schedule: shown_line(command_change_summary(
+                summary: shown_line(command_request_summary(
                     command,
                     &self.commands.rows,
                     self.commands.catalog == crate::command_ui::Catalog::Read,
                 )),
-                runs: command_request_runs(command),
                 can_review,
             },
         }
@@ -1747,7 +1766,7 @@ impl Cagents {
             || "Asked for by an agent.".to_owned(),
             |title| format!("Asked for by “{title}”."),
         );
-        let (title, said, warnings, cards, instructions, approve_label) = match proposal {
+        let (title, asked, allows, warnings, cards, instructions, approve_label) = match proposal {
             Proposal::Automation(automation) => {
                 let definition = &automation.definition;
                 let calendar = crate::ui_controls::Calendar::now();
@@ -1755,14 +1774,16 @@ impl Cagents {
                     automation, &accounts, models, &calendar,
                 );
                 shown.revealed |= review.revealed;
-                let mut said = vec![asker, "Its runs start without asking you.".to_owned()];
-                said.extend(review.allows.clone());
                 (
                     format!("Turn on “{}”?", definition.name),
-                    said.join(" "),
+                    asker,
+                    review.allows.clone(),
                     Vec::new(),
-                    review.view(),
-                    notice_body(state.prompt.shown(&definition.prompt)),
+                    vec![review.view()],
+                    (
+                        "Instructions",
+                        notice_body(state.prompt.shown(&definition.prompt)),
+                    ),
                     "Turn on",
                 )
             }
@@ -1777,12 +1798,10 @@ impl Cagents {
                     models,
                 );
                 shown.revealed |= review.revealed;
-                let mut said = vec![asker];
-                if command.requested.variants != definition.variants {
-                    said.push(
-                        "Its permissions are limited to what the agent that asked may do.".into(),
-                    );
-                }
+                let asked = match former {
+                    Some(_) => format!("{asker} Anything not shown here stays as it is."),
+                    None => asker,
+                };
                 let mut warnings: Vec<String> = Vec::with_capacity(2);
                 warnings.extend(
                     command_comparison_warning(
@@ -1803,40 +1822,53 @@ impl Cagents {
                 }
                 (
                     command_question(command, former, &self.commands.rows),
-                    said.join(" "),
+                    asked,
+                    None,
                     warnings,
                     review.view(),
                     match &state.prompt.changes {
-                        Some(changes) => prompt_changes_view(changes),
-                        None => notice_body(state.prompt.shown(&definition.prompt)),
+                        Some(changes) => ("Instructions", prompt_changes_view(changes)),
+                        None => (
+                            if former.is_some() {
+                                "Instructions, unchanged"
+                            } else {
+                                "Instructions"
+                            },
+                            notice_body(state.prompt.shown(&definition.prompt)),
+                        ),
                     },
                     "Save",
                 )
             }
         };
-        let mut heading = widget::column::with_capacity(5)
-            .spacing(design::rhythm::TITLE_TO_DESCRIPTION)
-            .width(Length::Fill)
-            .push(
-                design::title(shown.line(title))
-                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-                    .width(Length::Fill),
-            )
-            .push(design::description(shown.line(said)));
+        let head = widget::column::with_children(vec![
+            design::title(shown.line(title))
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                .width(Length::Fill)
+                .into(),
+            design::description(shown.line(asked)).into(),
+        ])
+        .spacing(design::rhythm::TITLE_TO_DESCRIPTION)
+        .width(Length::Fill);
+        let mut content = widget::column::with_capacity(cards.len() + 5).spacing(space::L);
+        // Above everything it is said of.
         for warning in warnings {
-            heading = heading.push(notice_warning(shown.line(warning)));
+            content = content.push(notice_warning(shown.line(warning)));
         }
         if shown.revealed {
-            // Above everything it is said of.
-            heading = heading.push(notice_warning(crate::hidden_text::NOTE));
+            content = content.push(notice_warning(crate::hidden_text::NOTE));
         }
-        let mut content = widget::column::with_capacity(cards.len() + 2)
-            .spacing(space::L)
-            .push(heading)
-            .extend(cards);
+        if let Some(allows) = allows {
+            content = content.push(
+                design::body(shown.line(allows))
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
+                    .width(Length::Fill),
+            );
+        }
         // Last, since they may be long and their lines can read as anything.
-        content = content.push(crate::settings_widgets::titled(
-            "Instructions",
+        let (titled, instructions) = instructions;
+        let content = content.extend(cards).push(crate::settings_widgets::headed(
+            titled,
             crate::settings_widgets::card(vec![instructions]),
         ));
         let decision = |approved| {
@@ -1852,11 +1884,13 @@ impl Cagents {
             revision: proposal.revision(),
             generation: state.generation,
         });
-        let controls = dialog_ui::confirmation_actions(
-            crate::ui_controls::button::secondary("Not now")
-                .id(approval_control_id(state.generation, "dismiss"))
-                .on_press_maybe((!state.deciding).then(|| dismiss.clone())),
-            widget::row::with_children(vec![
+        // Away from the answers: it gives none.
+        let not_now = crate::ui_controls::button::secondary("Not now")
+            .id(approval_control_id(state.generation, "dismiss"))
+            .on_press_maybe((!state.deciding).then(|| dismiss.clone()));
+        let controls = dialog_ui::closing_actions(
+            Some(not_now.into()),
+            [
                 crate::ui_controls::button::secondary("Decline")
                     .id(approval_control_id(state.generation, "decline"))
                     .on_press_maybe((!state.deciding).then(|| decision(false)))
@@ -1865,8 +1899,7 @@ impl Cagents {
                     .id(approval_control_id(state.generation, "approve"))
                     .on_press_maybe((!state.deciding).then(|| decision(true)))
                     .into(),
-            ])
-            .spacing(space::S),
+            ],
         );
         // Why the answer failed stays beside the way to give it again, however
         // far the request is scrolled.
@@ -1881,7 +1914,13 @@ impl Cagents {
         // The request scrolls; the decision stays in reach at any window size
         // and interface scale.
         let overlay = dialog_ui::overlay(
-            dialog_ui::scrolling_surface_with_actions(content, controls, 680.0, 640.0),
+            dialog_ui::headed_scrolling_surface_with_actions(
+                head,
+                content,
+                controls,
+                600.0,
+                dialog_ui::MAX_HEIGHT,
+            ),
             (!state.deciding).then_some(dismiss),
             1.0,
         );
@@ -3520,8 +3559,7 @@ pub(super) mod tests {
             revision: 1,
             heading: "Turn on “Read the issues opened since yesterday”?".into(),
             review_name: "Review the request".into(),
-            schedule: "Weekdays at 08:30 (America/Vancouver)".into(),
-            runs: "Runs with Claude Code in a new chat, in the project's own folder".into(),
+            summary: "Weekdays at 08:30 (America/Vancouver) · Claude Code in a terminal".into(),
             can_review: true,
         };
         let width = 200.0;
@@ -3529,7 +3567,9 @@ pub(super) mod tests {
             automation_request_card_view(&request(1)),
             width - 2.0 * space::S,
         );
-        assert!(card > 180.0, "the text wraps: {card}");
+        let wide = height(automation_request_card_view(&request(1)), 800.0);
+        assert!(wide < 64.0, "with room it is two lines: {wide}");
+        assert!(card > 2.0 * wide, "the text wraps: {card}");
         let alone = height(automation_request_heads_view(&[request(1)]).unwrap(), width);
         assert!(alone >= card, "{alone} cuts off a card of {card}");
         let two = automation_request_heads_view(&[request(1), request(2)]).unwrap();

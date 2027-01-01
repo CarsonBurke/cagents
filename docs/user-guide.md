@@ -2142,7 +2142,7 @@ it says otherwise, the automation works in the folder the agent asked from.
 The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
 chat isn't open, the request has its own row under its project. You get one
-notification, unless you turned those off. **Review request** shows the bot as its
+notification, unless you turned those off. **Review request** shows the bot much as its
 page will: what starts it, its project, where its runs open, agent, account, model
 and permissions, any command it runs first, and its instructions. Hidden characters
 are written out, such as `\u{200b}`. **Turn on** adds the bot,

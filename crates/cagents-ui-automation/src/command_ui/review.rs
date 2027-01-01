@@ -3,12 +3,12 @@
 
 use super::*;
 use crate::{
-    automation_ui::{AUTO, Fact, facts_card},
+    automation_ui::{AUTO, Fact, agent_line, facts_card},
     launch_form::{DEFAULT, effort_label},
 };
 
-/// A command as it would be saved, each row with what it was where a change
-/// replaces that.
+/// A command as it would be saved. Of a change only what it replaces is here,
+/// with what that was, and always who runs it and what they may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandReview {
     setup: Vec<Fact>,
@@ -37,7 +37,7 @@ impl CommandReview {
             named.push(replacing("Name", &definition.name, was, renamed));
         }
         let described = former.is_some_and(|former| former.description != definition.description);
-        if described || !definition.description.is_empty() {
+        if described || (former.is_none() && !definition.description.is_empty()) {
             let said = |definition: &Definition| match definition.description.as_str() {
                 "" => "None".to_owned(),
                 description => description.to_owned(),
@@ -70,6 +70,9 @@ impl CommandReview {
         // Values that read alike can still differ, as two accounts this window
         // doesn't list do, so the settings themselves are compared.
         let mut row = |name, say: &dyn Fn(&Definition) -> String, changed: bool| {
+            if former.is_some() && !changed {
+                return;
+            }
             let was = former.map(say);
             setup.push(replacing(name, say(definition), was.as_deref(), changed));
         };
@@ -95,18 +98,11 @@ impl CommandReview {
             &|definition| session_label(definition.session).to_owned(),
             former.is_some_and(|former| former.session != definition.session),
         );
-        let moved = former.is_some_and(|former| former.accounts != definition.accounts);
         row(
             "Accounts",
             &|definition| accounts_label(&definition.accounts, accounts),
-            moved,
+            former.is_some_and(|former| former.accounts != definition.accounts),
         );
-        if definition.accounts == Accounts::Auto
-            && !moved
-            && let Some(auto) = setup.last_mut()
-        {
-            auto.explain("Each run uses whichever allowed account has the most usage to spare.");
-        }
 
         let was = former.map_or(&[][..], |former| &former.variants);
         let mut choices = Vec::new();
@@ -140,7 +136,7 @@ impl CommandReview {
 
     pub fn view<'a, Message: Clone + 'static>(self) -> Vec<Element<'a, Message>> {
         let choices = self.choices.into_iter().map(|(title, facts)| {
-            crate::settings_widgets::titled(title, facts_card::<Message>(facts))
+            crate::settings_widgets::headed(title, facts_card::<Message>(facts))
         });
         std::iter::once(facts_card(self.setup))
             .chain(choices)
@@ -157,7 +153,7 @@ impl CommandReview {
     }
 }
 
-/// `value` under `name`, with what it was beneath if it `changed` from that.
+/// `value` under `name`, with what it was if it `changed` from that.
 fn replacing(
     name: &'static str,
     value: impl Into<String>,
@@ -165,12 +161,13 @@ fn replacing(
     changed: bool,
 ) -> Fact {
     let value = value.into();
-    let detail = match former.filter(|_| changed) {
-        Some(former) if former != value => format!("Was {former}"),
-        Some(_) => "Changed".to_owned(),
-        None => String::new(),
-    };
-    Fact::new(name, value, detail)
+    match former.filter(|_| changed) {
+        Some(former) if former != value => {
+            Fact::new(name, value, "").in_place_of(former.to_owned())
+        }
+        Some(_) => Fact::new(name, value, "Changed"),
+        None => Fact::new(name, value, ""),
+    }
 }
 
 /// Which of several agents the one at `index` is: a run takes the first that
@@ -184,57 +181,60 @@ fn place(index: usize) -> String {
     }
 }
 
-/// One agent a command can run on.
+/// One agent a command can run on: who that is on a line, apart from what a
+/// change gives it, then what it may do.
 fn variant_facts(variant: &Variant, former: Option<&Variant>, models: &Models) -> Vec<Fact> {
+    let model = |variant: &Variant| {
+        variant.model.as_deref().map_or_else(
+            || DEFAULT.to_owned(),
+            |model| models.label(variant.provider, model).into_owned(),
+        )
+    };
+    let effort = |variant: &Variant| {
+        variant.reasoning_effort.as_deref().map_or_else(
+            || DEFAULT.to_owned(),
+            |effort| effort_label(effort).into_owned(),
+        )
+    };
+    let permissions = |variant: &Variant| {
+        permission_label(variant.provider, variant.permission_mode.as_deref()).to_owned()
+    };
+    // Two agents can give one model, or one mode, different names.
+    let remodelled = former
+        .is_some_and(|former| former.model != variant.model || model(former) != model(variant));
+    let paced = former.is_some_and(|former| former.reasoning_effort != variant.reasoning_effort);
     let mut facts = vec![
         replacing(
             "Agent",
-            variant.provider.label(),
+            agent_line(
+                variant.provider,
+                variant.model.as_deref().filter(|_| !remodelled),
+                variant.reasoning_effort.as_deref().filter(|_| !paced),
+                models,
+            ),
             former.map(|former| former.provider.label()),
             former.is_some_and(|former| former.provider != variant.provider),
         )
         .by(variant.provider),
     ];
-    let mut choice = |name, of: &dyn Fn(&Variant) -> Option<String>, changed: bool| {
-        let said = |variant: &Variant| of(variant).unwrap_or_else(|| DEFAULT.to_owned());
-        let was = former.map(said);
-        // Two agents can give one model different names.
-        let changed = changed || was.as_ref().is_some_and(|was| *was != said(variant));
-        // An agent's own default goes without saying, unless it is a change.
-        if changed || of(variant).is_some() {
-            facts.push(replacing(name, said(variant), was.as_deref(), changed));
-        }
+    let mut row = |name, of: &dyn Fn(&Variant) -> String, changed: bool| {
+        let was = former.map(of);
+        facts.push(replacing(name, of(variant), was.as_deref(), changed));
     };
-    choice(
-        "Model",
-        &|variant| {
-            let model = variant.model.as_deref()?;
-            Some(models.label(variant.provider, model).into_owned())
-        },
-        former.is_some_and(|former| former.model != variant.model),
-    );
-    choice(
-        "Effort",
-        &|variant| {
-            let effort = variant.reasoning_effort.as_deref()?;
-            Some(effort_label(effort).into_owned())
-        },
-        former.is_some_and(|former| former.reasoning_effort != variant.reasoning_effort),
-    );
-    let permissions = |variant: &Variant| {
-        permission_label(variant.provider, variant.permission_mode.as_deref()).to_owned()
-    };
-    let was = former.map(permissions);
-    facts.push(replacing(
+    if remodelled {
+        row("Model", &model, true);
+    }
+    if paced {
+        row("Effort", &effort, true);
+    }
+    row(
         "Permissions",
-        permissions(variant),
-        was.as_deref(),
-        // Two agents can give one mode different names.
+        &permissions,
         former.is_some_and(|former| {
             former.permission_mode != variant.permission_mode
                 || permissions(former) != permissions(variant)
         }),
-    ));
+    );
     facts
 }
 
@@ -252,8 +252,8 @@ fn accounts_label(accounts: &Accounts, known: &[AccountChoice]) -> String {
 
 const fn session_label(session: Session) -> &'static str {
     match session {
-        Session::Foreground => "Opens as a pane in its project",
-        Session::Background => "Runs in the background and notifies when done",
+        Session::Foreground => "In a pane",
+        Session::Background => "In the background",
     }
 }
 
@@ -315,11 +315,9 @@ mod tests {
                 "Description: Verify the release before tagging",
                 "Runs on: A pull request",
                 "Asks for: Focus area",
-                "How it runs: Runs in the background and notifies when done",
+                "How it runs: In the background",
                 "Accounts: Work Codex, another Claude Code account",
-                "Agent: Codex",
-                "Model: offline",
-                "Effort: Extra high",
+                "Agent: Codex · offline · Extra high effort",
                 &format!(
                     "Permissions: {}",
                     permission_label(Provider::Codex, Some("full-access"))
@@ -332,7 +330,14 @@ mod tests {
     #[test]
     fn a_change_shows_what_it_replaces() {
         let former = definition();
-        assert_eq!(lines(&former, Some(&former)), lines(&former, None));
+        assert_eq!(
+            lines(&former, Some(&former)),
+            format!(
+                "Agent: Codex · offline · Extra high effort\nPermissions: {}",
+                permission_label(Provider::Codex, Some("full-access"))
+            ),
+            "only who runs it and what they may do"
+        );
 
         let mut changed = definition();
         changed.name = "Ship it".into();
@@ -341,10 +346,10 @@ mod tests {
         changed.variants.push(variant(Provider::Claude));
         let said = lines(&changed, Some(&former));
         for expected in [
-            "Name: Ship it (Was Ship checklist)\n",
-            "Asks for: Version (Was Nothing)\n",
-            "First choice\nAgent: Codex\nModel: Default (Was offline)\n",
-            "Second choice (new)\nAgent: Claude Code\n",
+            "Name: Ship checklist → Ship it\n",
+            "Asks for: Nothing → Version\n",
+            "First choice\nAgent: Codex · Extra high effort\nModel: offline → Default\n",
+            "Second choice (new)\nAgent: Claude Code · offline · Extra high effort\n",
         ] {
             assert!(said.contains(expected), "{expected} in {said}");
         }
@@ -367,7 +372,7 @@ mod tests {
 
         // The other way round, what goes is said too.
         let said = lines(&former, Some(&changed));
-        assert!(said.contains("Asks for: Nothing (Was Version)"), "{said}");
+        assert!(said.contains("Asks for: Version → Nothing"), "{said}");
         assert!(
             said.contains("Second choice (removed)\nAgent: Claude Code"),
             "{said}"
@@ -403,7 +408,7 @@ mod tests {
         };
         let said = lines(&with(Provider::Muse), Some(&with(Provider::Claude)));
         assert!(
-            said.ends_with("Permissions: Ask on request (Was Auto)"),
+            said.ends_with("Permissions: Auto → Ask on request"),
             "{said}"
         );
     }
@@ -429,14 +434,18 @@ mod tests {
         };
         let (former, mut asked) = (definition(), definition());
         let review = CommandReview::new(&asked.name, &asked, None, &[], &models);
-        assert!(review.lines().contains(&"Model: GPT-6 Luna".to_owned()));
+        assert!(
+            review
+                .lines()
+                .contains(&"Agent: Codex · GPT-6 Luna · Extra high effort".to_owned())
+        );
         // One ID under two agents is two models when they name it apart.
         asked.variants = vec![variant(Provider::Claude)];
         let review = CommandReview::new(&former.name, &asked, Some(&former), &[], &models);
         assert!(
             review
                 .lines()
-                .contains(&"Model: Opus (Was GPT-6 Luna)".to_owned()),
+                .contains(&"Model: GPT-6 Luna → Opus".to_owned()),
             "{:?}",
             review.lines()
         );

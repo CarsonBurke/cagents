@@ -1,13 +1,17 @@
 //! A bot an agent asked for, as the person reviews it before it is added: its
-//! triggers and what it does, on the cards its page will have.
+//! triggers and what it does, on one card.
 //!
-//! An agent wrote all of it, so nothing is left out that a run would use, and
-//! what doesn't show is written out.
+//! An agent wrote all of it, so what doesn't show is written out, and nothing
+//! is left out that a run would use but what every bot does unless it is told
+//! otherwise: a new chat for each run, in a channel of its own.
 
 use super::{
-    bot_page::{Fact, agent_facts, facts_card, first_runs_fact, hides_text, place_fact},
+    bot_page::{
+        Fact, agent_line, fact_row, first_runs_fact, hides_text, permissions_fact, place_fact,
+        rows_card,
+    },
     formatting::{Meanwhile, folder_name, permission_effect},
-    triggers::{TriggerRow, allows, kind, starts, trigger_rows, triggers_card},
+    triggers::{TriggerRow, allows, kind, starts, trigger_rows},
     *,
 };
 use crate::{
@@ -47,19 +51,29 @@ impl RequestReview {
             facts.push(Fact::new("Runs in", folder, ""));
         }
         facts.extend(opens_in(proposal).map(|place| Fact::new("Opens in", place, "")));
-        let mut runs_on = agent.provider.label().to_owned();
+        let mut runs_on = agent_line(
+            agent.provider,
+            agent.model.as_deref(),
+            agent.reasoning_effort.as_deref(),
+            models,
+        );
         if agent.surface == Surface::Terminal {
-            runs_on.push_str(", in a terminal");
+            runs_on.push_str(" · in a terminal");
         }
         facts.push(Fact::new("Agent", runs_on, "").by(agent.provider));
-        facts.extend(agent_facts(definition, accounts, models).into_iter().map(
-            // The row above has its icon.
-            |mut fact| {
-                fact.provider = None;
-                fact
-            },
-        ));
-        facts.push(Fact::new("Each run", definition.each_run(), ""));
+        let account = agent.account.as_ref().map_or(AUTO, |saved| {
+            accounts
+                .iter()
+                .find(|account| account.id == *saved)
+                .map_or("Saved account is unavailable", |account| {
+                    account.label.as_str()
+                })
+        });
+        facts.push(Fact::new("Account", account, ""));
+        if definition.session_mode == SessionMode::Reuse {
+            facts.push(Fact::new("Each run", definition.each_run(), ""));
+        }
+        facts.push(permissions_fact(definition));
         facts.extend(first_runs_fact(definition));
         if let Some(command) = &definition.command {
             let input = command.input.as_ref();
@@ -99,7 +113,8 @@ impl RequestReview {
         let allows = allows(
             definition.all_triggers(),
             &folder_name(checkout),
-            definition.precheck.is_some(),
+            // Its row says so, with the command.
+            false,
             &definition.prompt,
             None,
         )
@@ -112,12 +127,15 @@ impl RequestReview {
         }
     }
 
-    /// The cards, in the order its page has them.
-    pub fn view<'a, Message: Clone + 'static>(self) -> Vec<Element<'a, Message>> {
-        vec![
-            triggers_card("Triggers", self.triggers, |_| Vec::new(), None),
-            facts_card(self.facts),
-        ]
+    /// All of it on a card, what starts it first.
+    pub fn view<'a, Message: Clone + 'static>(self) -> Element<'a, Message> {
+        let triggers = self.triggers.into_iter();
+        let triggers = triggers.map(|trigger| trigger.with(Vec::new()));
+        rows_card(
+            triggers
+                .chain(self.facts.into_iter().map(fact_row))
+                .collect(),
+        )
     }
 
     /// Each of its facts, as a line of text.
@@ -141,8 +159,9 @@ pub fn starts_by(definition: &Definition, calendar: &Calendar) -> String {
     }
 }
 
-/// Where the runs of a bot an agent asked for show, unless it has no project.
-pub fn opens_in(proposal: &Proposal) -> Option<String> {
+/// Where the runs of a bot an agent asked for show, unless that is a channel of
+/// their own or it has no project.
+fn opens_in(proposal: &Proposal) -> Option<String> {
     let definition = &proposal.definition;
     Some(match &definition.agent.target.placement {
         // The project's row has the folder.
@@ -156,8 +175,7 @@ pub fn opens_in(proposal: &Proposal) -> Option<String> {
             Some(title) => format!("Channel “{title}”"),
             None => "A channel that is there already".to_owned(),
         },
-        None if definition.bot.project_agnostic => return None,
-        None => "A new channel".to_owned(),
+        None => return None,
     })
 }
 
@@ -250,12 +268,8 @@ mod tests {
             others,
             [
                 "Project: ~/projects/acme-api",
-                "Opens in: A new channel",
-                "Agent: Codex",
+                "Agent: Codex · offline · Extra high effort",
                 "Account: Work account",
-                "Model: offline",
-                "Effort: Extra high",
-                "Each run: Starts a new chat",
             ]
         );
         assert!(
@@ -282,16 +296,19 @@ mod tests {
         });
         let said = review(&asked);
         assert!(said.revealed);
-        assert!(said.allows.as_ref().unwrap().contains("Runs a command"));
+        assert_eq!(said.allows, None, "its row says so");
         let lines = said.lines().join("\n");
         for expected in [
             "Project: acme-api (/elsewhere)",
-            "Agent: Codex, in a terminal",
+            "Agent: Codex · offline · Extra high effort · in a terminal",
             "Account: Auto",
-            "First runs: make\\u{a0}ready",
+            "Before each run: make\\u{a0}ready (Runs this on your computer, for up to 1 minute.)",
         ] {
             assert!(lines.contains(expected), "{expected} in {lines}");
         }
+        asked.definition.session_mode = SessionMode::Reuse;
+        let lines = review(&asked).lines();
+        assert!(lines.contains(&"Each run: Continues the same chat".to_owned()));
         // One that isn't for a project still works in the folder it names.
         asked.definition.bot.project_agnostic = true;
         let lines = review(&asked).lines();
@@ -330,7 +347,7 @@ mod tests {
     #[test]
     fn a_request_says_where_its_runs_open() {
         let mut asked = proposal();
-        assert_eq!(opens_in(&asked).unwrap(), "A new channel");
+        assert_eq!(opens_in(&asked), None, "a channel of its own goes unsaid");
         asked.definition.agent.target.placement =
             Some(Placement::Channel(crate::model::ChannelId::new()));
         asked.channel_title = Some("Review queue".into());

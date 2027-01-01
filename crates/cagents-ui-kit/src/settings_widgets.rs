@@ -559,6 +559,20 @@ pub fn titled<'a, Message: 'a>(
     .into()
 }
 
+/// [`titled`] within something that has a title of its own, such as a dialog.
+pub fn headed<'a, Message: 'a>(
+    heading: impl Into<Cow<'a, str>> + 'a,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    widget::column::with_children([
+        design::heading(heading).width(Length::Fill).into(),
+        content.into(),
+    ])
+    .spacing(space::S)
+    .width(Length::Fill)
+    .into()
+}
+
 /// The raised, bordered surface a card is.
 fn surface<'a, Message: 'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
     widget::container(content)
