@@ -120,7 +120,6 @@ pub(in crate::app) fn sidebar_route(action: &SidebarAction) -> Option<SidebarRou
         | SidebarAction::SelectChanges { .. }
         | SidebarAction::ClearPickedChanges { .. }
         | SidebarAction::ChangePicked { .. }
-        | SidebarAction::ChangePage { .. }
         | SidebarAction::OpenCommit { .. }
         | SidebarAction::CommitCommand { .. }
         | SidebarAction::CloseCommit { .. }

@@ -252,6 +252,20 @@ fn forget_home() -> Opened {
     }
 }
 
+fn delete_own_settings() -> Opened {
+    let mut app = tests::context_inspector_test_app(false);
+    let (account, opening) = account_ui::table_tests::own_settings_kept(&mut app);
+    Opened {
+        view: account_ui::table_tests::asking_menu,
+        ..opened(
+            app,
+            opening,
+            account_ui::own_settings_cancel_id(&account),
+            account_ui::own_settings_confirm_id(&account),
+        )
+    }
+}
+
 fn end_close_holders() -> Opened {
     let mut app = tests::context_inspector_test_app(false);
     let (card, refusal) = chat_ui::tests::refusing_close(&mut app);
@@ -641,6 +655,7 @@ fn open(question: Question) -> Opened {
         Question::PasteMultipleLines => paste_multiple_lines(),
         Question::RemoveAutomation => automation_question(crate::automation_ui::Action::Remove),
         Question::ForgetHome => forget_home(),
+        Question::DeleteOwnSettings => delete_own_settings(),
         Question::EndCloseHolders => end_close_holders(),
         // Asked from the open review, where its Discard pending review…
         // control stands.
@@ -840,13 +855,17 @@ fn escape_on_an_inline_question_returns_focus_to_what_asked_it() {
                 task,
                 crate::automation_ui::remove_opener_id(),
             ),
-            Question::ForgetHome => {
+            Question::ForgetHome | Question::DeleteOwnSettings => {
                 let account =
                     account_ui::table_tests::menu_account(&app).expect("the menu stays open");
                 focused_in(
                     account_ui::table_tests::open_menu(&app),
                     task,
-                    account_ui::forget_item_id(&account),
+                    if question == Question::ForgetHome {
+                        account_ui::forget_item_id(&account)
+                    } else {
+                        account_ui::own_settings_item_id(&account)
+                    },
                 )
             }
             Question::DiscardPendingReview | Question::SubmitReview => {
@@ -892,8 +911,7 @@ fn escape_on_an_inline_question_returns_focus_to_what_asked_it() {
 
 /// An inline question doesn't hold the keyboard, so Escape a focused
 /// control captured, such as a composer interrupting its agent, was that
-/// control's alone and leaves the question asked. Forget home's account
-/// menu is a popup, which takes Escape however it arrives; the question
+/// control's alone and leaves the question asked. An account menu is a popup, which takes Escape however it arrives; the question
 /// answers it there, back to the menu.
 #[test]
 fn a_captured_escape_answers_no_inline_question_outside_a_popup() {
@@ -909,7 +927,7 @@ fn a_captured_escape_answers_no_inline_question_outside_a_popup() {
         if question.placement() != Placement::Inline {
             continue;
         }
-        let in_popup = question == Question::ForgetHome;
+        let in_popup = matches!(question, Question::ForgetHome | Question::DeleteOwnSettings);
         let Opened {
             mut app,
             view,

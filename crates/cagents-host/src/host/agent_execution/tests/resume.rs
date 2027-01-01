@@ -1896,6 +1896,8 @@ fn a_history_reader_is_listed_and_upgraded_to_a_provider() {
             .handle()
             .same_attachment(&reader)
     );
+    // The daemon ends only once nothing holds the reader that it replaces.
+    drop(reader);
 
     std::fs::create_dir(&cwd).unwrap();
     opt_in(true);
@@ -2845,6 +2847,8 @@ fn a_crashed_headless_agent_stays_listed_and_resumes_while_live_agents_do_not() 
         crashed_handle.is_completed() && crashed_handle.failure().is_some()
     });
     assert!(crashed_handle.owns_work());
+    // The daemon ends only once nothing holds the chat that resuming replaces.
+    drop(crashed_handle);
     assert!(
         !host.lock().unwrap().chats[&crashed_session].provider_running(),
         "the crashed provider must no longer be running"

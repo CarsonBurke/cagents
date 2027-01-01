@@ -2271,6 +2271,31 @@ pub fn popover_item<'a, Message: Clone + 'a>(
         .on_press(on_press)
 }
 
+/// A one-line [`popover_item`] that ends in a muted `note`: a word for what
+/// pressing it does first, or for what is going on with it.
+pub fn popover_item_noted<'a, Message: Clone + 'a>(
+    icon: impl Into<widget::icon::Handle>,
+    title: impl Into<Cow<'a, str>>,
+    note: impl Into<Cow<'a, str>>,
+    on_press: Message,
+) -> widget::button::Button<'a, Message> {
+    let (title, note) = (title.into(), note.into());
+    widget::button::custom(
+        widget::row::with_children(vec![
+            item_body(icon.into(), title.clone(), Cow::Borrowed("")),
+            design::caption(note.clone()).into(),
+        ])
+        .spacing(space::S)
+        .align_y(iced::Alignment::Center),
+    )
+    .name(title)
+    .description(note)
+    .class(crate::sidebar::menu_row_style())
+    .padding(item_padding(""))
+    .width(Length::Fill)
+    .on_press(on_press)
+}
+
 /// A [`popover_item`] that can't be pressed now, with the `reason` in place of
 /// its description. The keyboard still stops on it, so a reader who steps
 /// through the menu hears what it holds and why this one waits. It takes the

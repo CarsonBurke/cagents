@@ -300,15 +300,14 @@ impl Cagents {
     }
 
     /// Does what the person chose on the page. A run that couldn't be read is
-    /// read again where it was opened; anything else leaves it.
+    /// tried again where it was opened; anything else leaves it.
     pub(super) fn act_on_bots_page(&mut self, action: Action) -> Task<Message> {
         if !action.background() {
             let unread = self.unread_run_here();
             self.bot_places.unread_run = None;
-            if let Some((run, bot)) = unread
-                && matches!(action, Action::Refresh)
-            {
-                return self.open_bot_run(run, Some(bot));
+            if let Action::InspectRun(run) = action {
+                let bot = unread.filter(|&(unread, _)| unread == run);
+                return self.open_bot_run(run, bot.map(|(_, bot)| bot));
             }
         }
         self.update_automation_ui(action)

@@ -57,6 +57,7 @@ pub mod project_trust;
 #[cfg(feature = "ui")]
 pub mod shared_read;
 pub mod stored_image;
+pub mod worktree_cleanup;
 pub mod worktree_removal;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Operation {
@@ -201,6 +202,47 @@ pub enum Operation {
     },
     /// A repository pane's save, sent on one connection. Appended wire tag.
     RepositorySave(editor_save::Request),
+}
+
+impl Operation {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home => "Home",
+            Self::RemoveMergedWorktree { .. } => "RemoveMergedWorktree",
+            Self::ProjectNavigation { .. } => "ProjectNavigation",
+            Self::AccountsRead => "AccountsRead",
+            Self::AccountLifecycle { .. } => "AccountLifecycle",
+            Self::AccountsCache { .. } => "AccountsCache",
+            Self::Skills { .. } => "Skills",
+            Self::AccountsUpdate { .. } => "AccountsUpdate",
+            Self::AccountLogin { .. } => "AccountLogin",
+            Self::AccountProbe { .. } => "AccountProbe",
+            Self::Discover { .. } => "Discover",
+            Self::List { .. } => "List",
+            Self::Read { .. } => "Read",
+            Self::Write { .. } => "Write",
+            Self::Git { .. } => "Git",
+            Self::AccountDefault { .. } => "AccountDefault",
+            Self::ReadImage { .. } => "ReadImage",
+            Self::ReadImageAsset { .. } => "ReadImageAsset",
+            Self::AccountReset { .. } => "AccountReset",
+            Self::AccountProbeAfterLogin { .. } => "AccountProbeAfterLogin",
+            Self::Repository(_) => "Repository",
+            Self::CloseSessions(_) => "CloseSessions",
+            Self::AccountsRefresh => "AccountsRefresh",
+            Self::StageImagePart(_) => "StageImagePart",
+            Self::CloseTerminalProof(_) => "CloseTerminalProof",
+            Self::CloseTerminalRetained(_) => "CloseTerminalRetained",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::StageFilePart(_) => "StageFilePart",
+            Self::ReadFilePart(_) => "ReadFilePart",
+            Self::ListPage { .. } => "ListPage",
+            Self::ImageStamps { .. } => "ImageStamps",
+            Self::RepositorySave(_) => "RepositorySave",
+        }
+    }
 }
 
 /// The most entries one [`Operation::ListPage`] answers with. Names are at
@@ -500,6 +542,43 @@ pub enum Reply {
     ImageStamps(Vec<Option<FileStamp>>),
     /// The save's metadata or part was accepted. Finish returns Repository.
     RepositorySavePending,
+}
+
+impl Reply {
+    /// Variant name for diagnostic logs without file contents or secrets.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Home { .. } => "Home",
+            Self::Accounts(_) => "Accounts",
+            Self::Skills(_) => "Skills",
+            Self::AccountProbe(_) => "AccountProbe",
+            Self::AccountRegistry(_) => "AccountRegistry",
+            Self::AccountLifecycle(_) => "AccountLifecycle",
+            Self::Login(_) => "Login",
+            Self::Project { .. } => "Project",
+            Self::Directory { .. } => "Directory",
+            Self::Text(_) => "Text",
+            Self::Saved => "Saved",
+            Self::MergedWorktreeRemoved(_) => "MergedWorktreeRemoved",
+            Self::ProjectNavigation(_) => "ProjectNavigation",
+            Self::SavedUnconfirmed { .. } => "SavedUnconfirmed",
+            Self::Image(_) => "Image",
+            Self::AccountReset(_) => "AccountReset",
+            Self::Repository(_) => "Repository",
+            Self::SessionsClosed(_) => "SessionsClosed",
+            Self::WorktreeCreated { .. } => "WorktreeCreated",
+            Self::ImageStaging { .. } => "ImageStaging",
+            Self::TerminalCloseProof(_) => "TerminalCloseProof",
+            Self::TerminalRetainedClosed => "TerminalRetainedClosed",
+            Self::ImageAssetSizes(_) => "ImageAssetSizes",
+            Self::ConversationHistory(_) => "ConversationHistory",
+            Self::FileStaging { .. } => "FileStaging",
+            Self::FilePart(_) => "FilePart",
+            Self::DirectoryPage { .. } => "DirectoryPage",
+            Self::ImageStamps(_) => "ImageStamps",
+            Self::RepositorySavePending => "RepositorySavePending",
+        }
+    }
 }
 
 /// The most paths one [`Operation::ImageStamps`] asks about.
@@ -2504,6 +2583,22 @@ pub fn refresh_routing_usage(
     serde_json::from_str(&outcome).map_err(|error| error.to_string())
 }
 
+/// Reads or changes whether a Codex account on the selected device has
+/// settings of its own. `Ok(None)` from a device that can't say.
+#[cfg(feature = "ui")]
+pub fn account_own_settings(
+    request: crate::terminal_ipc::named::AccountOwnSettings,
+) -> Result<Option<crate::account::home::OwnSettings>, String> {
+    let mut client = connect_described(
+        crate::agent_execution::Authority::from_environment(),
+        crate::control::daemon_autostart_disabled(),
+        || crate::terminal::ipc::daemon_socket_path().map_err(|error| error.to_string()),
+        ready_client,
+        reader_message,
+    )?;
+    client.account_own_settings(request).map_err(reader_message)
+}
+
 /// Checks `account` on the selected device. A daemon that predates saying
 /// whether a sign-in finished is told only that the login may have changed,
 /// and leaves a disagreement about whose login it is standing.
@@ -2606,6 +2701,12 @@ pub fn request_editor_read(root: PathBuf, path: PathBuf) -> Result<editor::Loade
 }
 
 #[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_READ_REPLY: &str = "Couldn't read the file because the other computer sent an unreadable reply. Try again, or update cagents there.";
+
+#[cfg(feature = "ui")]
+const UNEXPECTED_EDITOR_SAVE_REPLY: &str = "Couldn't confirm whether the file was saved because the other computer sent an unreadable reply. Reload the file to check, or update cagents there.";
+
+#[cfg(feature = "ui")]
 fn editor_read_on(
     client: &mut crate::control::ControlClient,
     root: PathBuf,
@@ -2619,7 +2720,10 @@ fn editor_read_on(
         .map_err(reader_message)?;
     match reply {
         Some(editor::Reply::Read(loaded)) => Ok(loaded),
-        Some(editor::Reply::Saved(_)) => Err("Unexpected device editor reply".into()),
+        Some(editor::Reply::Saved(_)) => {
+            tracing::warn!("unexpected device editor reply: received Saved for Read");
+            Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+        }
         None => match client
             .device_operation(Operation::Read { root, path })
             .map_err(reader_message)?
@@ -2628,7 +2732,13 @@ fn editor_read_on(
                 text,
                 revision: None,
             }),
-            _ => Err("Unexpected device editor reply".into()),
+            other => {
+                tracing::warn!(
+                    reply = other.kind_name(),
+                    "unexpected device reply for editor read"
+                );
+                Err(UNEXPECTED_EDITOR_READ_REPLY.into())
+            }
         },
     }
 }
@@ -2755,10 +2865,13 @@ pub fn request_editor_write(request: editor::Request) -> Result<editor::Saved, F
         Ok(None) => Err(unasked(
             "This device does not support versioned file saves.".into(),
         )),
-        Ok(Some(_)) => Err(FileSaveFailure {
-            message: "Unexpected device editor reply".into(),
-            outcome_unknown: true,
-        }),
+        Ok(Some(_)) => {
+            tracing::warn!("unexpected device editor reply: received Read for Write");
+            Err(FileSaveFailure {
+                message: UNEXPECTED_EDITOR_SAVE_REPLY.into(),
+                outcome_unknown: true,
+            })
+        }
         Err(error) => Err(editor_save_failure(error)),
     }
 }
@@ -2837,7 +2950,7 @@ fn connect_unless_at<'token, E: From<String>>(
         let (mut client, hang_up) =
             crate::control::ControlClient::connect_unless(&socket()?, cancel)
                 .map_err(&mut describe)?;
-        client.authenticate(authority).map_err(&mut describe)?;
+        authenticate_if_scoped(&mut client, authority).map_err(&mut describe)?;
         (client, hang_up)
     } else {
         let mut client =
@@ -3119,9 +3232,7 @@ fn request_for_reader_typed_with(
             ReadyError::Other(message) => ReaderError::Other(message),
         })?
     };
-    client
-        .authenticate(authority)
-        .map_err(ReaderError::from_control)?;
+    authenticate_if_scoped(&mut client, authority).map_err(ReaderError::from_control)?;
     client
         .device_operation(operation)
         .map_err(ReaderError::from_control)
@@ -3180,7 +3291,7 @@ fn request_read_on_socket_until(
     deadline: std::time::Instant,
 ) -> Result<Reply, crate::control::ControlError> {
     let mut client = connect_read_socket_until(socket, deadline)?;
-    client.authenticate_for_device_read(authority, deadline)?;
+    authenticate_if_scoped_for_device_read(&mut client, authority, deadline)?;
     client.device_read_until(operation, deadline)
 }
 
@@ -3248,7 +3359,7 @@ fn terminal_close_operation(operation: Operation) -> Result<Reply, String> {
     let socket = crate::terminal::existing_daemon_socket_path()
         .map_err(|error| proof_failure_text(device.as_deref(), &error.to_string()))?;
     let mut client = crate::control::ControlClient::connect(&socket).map_err(failed)?;
-    client.authenticate(authority).map_err(failed)?;
+    authenticate_if_scoped(&mut client, authority).map_err(failed)?;
     client.device_operation(operation).map_err(failed)
 }
 
@@ -3421,8 +3532,7 @@ impl ReadConnection {
     ) -> Result<Self, ReadFailure> {
         let client = connect_read_socket_until(socket, deadline).map_err(read_failure)?;
         let mut read = Self::after_handshake(client, since, outdated, Some(deadline))?;
-        read.client
-            .authenticate_for_device_read(authority, deadline)
+        authenticate_if_scoped_for_device_read(&mut read.client, authority, deadline)
             .map_err(read_failure)?;
         Ok(read)
     }
@@ -3527,6 +3637,51 @@ pub fn request_named<R: crate::terminal_ipc::named::Operation>(
             ..
         }) => Err(Unanswered::Refused(message)),
         Err(error) => Err(Unanswered::Unreached(read_failure(error).to_string())),
+    }
+}
+
+/// Asks a specific saved device's running daemon for a named operation without
+/// starting a stopped daemon. `cancel` closes the connection.
+#[cfg(feature = "ui")]
+#[doc(hidden)]
+pub fn request_named_endpoint<R: crate::terminal_ipc::named::Operation>(
+    endpoint: crate::device::DeviceEndpoint,
+    device_name: &str,
+    request: R,
+    within: std::time::Duration,
+    cancel: &crate::process::CancellationToken,
+    cannot: &str,
+) -> Result<R::Reply, Unanswered> {
+    let describe = |error| read_failure_from(Some(device_name), || None, error).to_string();
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    let socket = endpoint
+        .existing_socket_path()
+        .map_err(|error| Unanswered::Unreached(error.to_string()))?;
+    let (mut client, _hang_up) = crate::control::ControlClient::connect_unless(&socket, cancel)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    let authority = crate::agent_execution::Authority::from_environment();
+    client
+        .authenticate(authority)
+        .map_err(|error| Unanswered::Unreached(describe(error)))?;
+    if cancel.is_cancelled() {
+        return Err(Unanswered::Unreached(describe(cancelled_connect())));
+    }
+    match client.request_named_unless(request, std::time::Instant::now() + within, cancel) {
+        Ok(Some(reply)) => Ok(reply),
+        Ok(None) => Err(Unanswered::Outdated(device_outdated(
+            Some(device_name),
+            cannot,
+        ))),
+        Err(crate::control::ControlError::Remote {
+            code:
+                crate::terminal_ipc::ProtocolErrorCode::InvalidRequest
+                | crate::terminal_ipc::ProtocolErrorCode::PermissionDenied,
+            message,
+            ..
+        }) => Err(Unanswered::Refused(message)),
+        Err(error) => Err(Unanswered::Unreached(describe(error))),
     }
 }
 
@@ -3700,8 +3855,38 @@ pub fn draft_commands(
     .map_err(reader_message)
 }
 
-/// An authenticated connection to the selected daemon, for a caller that
-/// sends it several device operations in turn.
+/// Binds a session's authority to `client` when the caller carries one.
+/// A fresh daemon connection already acts for the user, and the daemon enforces
+/// hosted-peer session authority on every non-open request, so an ordinary User
+/// request skips the `Authenticate` round trip. Any present capability —
+/// including an empty or invalid one — still authenticates before any
+/// operation.
+fn authenticate_if_scoped(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+) -> Result<(), crate::control::ControlError> {
+    if authority.token().is_some() {
+        client.authenticate(authority)?;
+    }
+    Ok(())
+}
+
+/// [`authenticate_if_scoped`] using `deadline` for a bounded device read.
+#[cfg(feature = "ui")]
+fn authenticate_if_scoped_for_device_read(
+    client: &mut crate::control::ControlClient,
+    authority: crate::agent_execution::Authority,
+    deadline: std::time::Instant,
+) -> Result<(), crate::control::ControlError> {
+    if authority.token().is_some() {
+        client.authenticate_for_device_read(authority, deadline)?;
+    }
+    Ok(())
+}
+
+/// A connection to the selected daemon, authenticated when the caller carries a
+/// session authority, for a caller that sends it several device operations in
+/// turn.
 fn connect_described<E: From<String>>(
     authority: crate::agent_execution::Authority,
     no_start: bool,
@@ -3722,7 +3907,7 @@ fn connect_described<E: From<String>>(
             ReadyError::Transport(message) | ReadyError::Other(message) => E::from(message),
         })?
     };
-    client.authenticate(authority).map_err(describe)?;
+    authenticate_if_scoped(&mut client, authority).map_err(describe)?;
     Ok(client)
 }
 
@@ -3767,7 +3952,7 @@ fn connect_described_with_socket<E: From<String>>(
         })?;
         (ready.socket, ready.client)
     };
-    client.authenticate(authority).map_err(describe)?;
+    authenticate_if_scoped(&mut client, authority).map_err(describe)?;
     Ok((socket, client))
 }
 

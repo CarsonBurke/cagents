@@ -52,6 +52,7 @@ pub(in crate::app::chat_ui) fn install_provider_label(provider: Provider) -> &'s
         Provider::Omp => "Install Oh My Pi",
         Provider::Antigravity => "Install Antigravity",
         Provider::Muse => "Install Muse",
+        Provider::OpenCode => "Install OpenCode",
     }
 }
 
@@ -192,21 +193,38 @@ impl Cagents {
         let Some(runtime) = self.chat_runtime_mut(target) else {
             return;
         };
-        if runtime.after_stop != AfterStop::Asked || !runtime.snapshot.exited {
+        // A reply already on its way belongs to the old connection. The
+        // reader can have sent a fresh message while waiting for the next.
+        if !runtime.connected()
+            || runtime.after_stop != AfterStop::Asked
+            || !runtime.snapshot.exited
+        {
             return;
         }
         runtime.after_stop = resumes.map_or(AfterStop::Unasked, AfterStop::Known);
         if runtime.resumes_after_stop() {
-            // The turn this names ended with its provider.
-            runtime.followups_go = None;
-            runtime.followups_stopped = !runtime.followups.is_empty();
+            runtime.hold_after_stop();
             // The daemon waits only for what goes by itself.
             let _ = runtime.present();
         }
     }
 }
 
+/// Said of a chat this window asked to join and was refused.
+pub(super) const JOIN_REFUSED: &str =
+    "This window couldn't join the chat. It may still be running.";
+
 impl Runtime {
+    /// The turn these messages waited for ended with its provider. Even a
+    /// follow-up waiting for a connection now waits for the reader.
+    pub(super) fn hold_after_stop(&mut self) {
+        self.followups_go = None;
+        self.followups_stopped = !self.followups.is_empty();
+        for followup in &mut self.followups {
+            followup.until_connected = false;
+        }
+    }
+
     /// Whether the provider stopped by itself and its daemon can start it
     /// again in this chat.
     pub(super) fn resumes_after_stop(&self) -> bool {
@@ -292,6 +310,57 @@ impl Runtime {
             && self.attachment_inserts.count() == 0
     }
 
+    fn reopen_wait(&self, live_only: bool) -> Option<(u64, &'static str)> {
+        let pending = if live_only {
+            self.commands.live_pending_change()?
+        } else {
+            self.commands.pending_change()?
+        };
+        let why = if pending.sent.is_some() || !pending.sent_attachments.is_empty() {
+            "Wait for confirmation that your message went through, then try again."
+        } else if pending.choice.is_some() {
+            "Wait for confirmation of your settings change, then try again."
+        } else {
+            "Wait for the previous action to finish, then try again."
+        };
+        Some((pending.id, why))
+    }
+
+    /// Even when the button is already disabled, show what will unlock it.
+    pub(super) fn reopen_wait_note(&self, fresh_available: bool) -> Option<&'static str> {
+        let elsewhere = self.files_elsewhere.is_some() || crate::device::selected().is_some();
+        self.start_blocked
+            .filter(|reopen| reopen.reopens_from(elsewhere))?;
+        if self.closed_elsewhere
+            || self.is_draft()
+            || self.agent_may_still_run()
+            || self.comes_back_on_send(fresh_available)
+            || self.after_stop == AfterStop::Asked
+            || self.view_refused.is_some()
+            || self.capacity_refused()
+            || self.identity_refused()
+            || self.missing_cli_provider().is_some()
+        {
+            return None;
+        }
+        self.reopen_wait(false).map(|(_, why)| why)
+    }
+
+    /// A press can race the redraw that disables the button, or the pane
+    /// can acquire work while its new identity is being published.
+    pub(super) fn command_holds_reopen(&mut self, fresh_available: bool, live_only: bool) -> bool {
+        let Some((id, why)) = self.reopen_wait(live_only) else {
+            return false;
+        };
+        // A blocked pane already explains the wait, independently of any
+        // dismissible note. A deferred resume or hidden control can lack that
+        // caption, so give it its own transient explanation.
+        if self.reopen_wait_note(fresh_available).is_none() {
+            self.note_while(composer_note::Cause::Reopening(id), why);
+        }
+        true
+    }
+
     /// Whether nothing is said of this chat's agent not being here: it is on
     /// its way back, or a message brings it back. The chat then looks as it
     /// does while its agent runs. `fresh_available`: the card offers Start a
@@ -300,13 +369,16 @@ impl Runtime {
         if self.reconnects_quietly() {
             return true;
         }
-        if fresh_available || self.agent_may_still_run() {
+        // Why it couldn't be joined has to be read, also by who sends.
+        if fresh_available || self.agent_may_still_run() || self.join_was_refused() {
             return false;
         }
         if self.disconnected {
             self.reconnects_on_send()
                 && self.connect != saved_view::Connect::Failed
                 && !self.lost_at_work()
+                // It is asked for again because it may be running.
+                && !(self.never_attached() && self.rejoin.is_refused())
         } else {
             (self.resumes_on_send() && !self.resume_failed) || self.resumes_saved_on_send()
         }
@@ -363,7 +435,9 @@ impl Runtime {
         let enabled = self.offer_enabled(transitioning);
         if let Some(reopen) = self.start_blocked {
             let guidance = if self.agent_may_still_run() {
-                blocked_recovery::unproven_guidance("Send again", unresumable, &self.computer())
+                let again =
+                    (reopen == blocked_recovery::Reopen::RecheckOwner).then_some("Send again");
+                blocked_recovery::unproven_guidance(again, unresumable, &self.computer())
             } else {
                 reopen.guidance(
                     unresumable,
@@ -400,10 +474,17 @@ impl Runtime {
                     secondary: None,
                 };
             }
-            if reopen.reopens() && !self.is_draft() {
+            if reopen
+                .reopens_from(self.files_elsewhere.is_some() || crate::device::selected().is_some())
+                && !self.is_draft()
+            {
                 return Stopped {
                     guidance,
-                    primary: Some((reopen.reopen_label(), Press::Reopen, enabled)),
+                    primary: Some((
+                        reopen.reopen_label(),
+                        Press::Reopen,
+                        self.reconnect_enabled(transitioning),
+                    )),
                     secondary: Some(("Close", Press::Close, !transitioning)),
                 };
             }
@@ -577,7 +658,10 @@ impl Runtime {
                 ),
                 Some(("Start cagents", Press::Reconnect, enabled)),
             ),
-            reattach::Rejoin::Quiet | reattach::Rejoin::Lingering | reattach::Rejoin::Left => (
+            reattach::Rejoin::Quiet
+            | reattach::Rejoin::Lingering
+            | reattach::Rejoin::Settled
+            | reattach::Rejoin::Left => (
                 // One this window never reached lost nothing here.
                 if self.handle().is_some() {
                     format!("Lost the connection to this chat. {provider} may still be working.")
@@ -616,7 +700,7 @@ impl Runtime {
         }
         if let Some(reopen) = self
             .start_blocked
-            .filter(|reopen| self.is_draft() || !reopen.reopens_on_send())
+            .filter(|reopen| self.is_draft() || !self.reopens_on_send(*reopen))
         {
             // Send is the pane's Send again once the update restore lets go
             // (see `Cagents::handle_chat_action`). Otherwise as the empty
@@ -733,10 +817,7 @@ impl Runtime {
     /// [`Self::sends_by_reconnecting`], whatever is under way at the moment.
     fn reconnects_on_send(&self) -> bool {
         self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering | reattach::Rejoin::Quiet
-            )
+            && (self.rejoin.is_for_the_reader() || self.rejoin == reattach::Rejoin::Quiet)
             && !self.terminal_handoff_stopped
             && missing_folder(&self.snapshot).is_none()
             && self.session.launch.session_id.is_some()
@@ -765,17 +846,25 @@ impl Runtime {
             && self.auth_error().is_none()
     }
 
+    fn reopens_on_send(&self, reopen: blocked_recovery::Reopen) -> bool {
+        reopen.reopens_on_send_from(
+            self.files_elsewhere.is_some() || crate::device::selected().is_some(),
+        )
+    }
+
     /// Whether this chat's start was refused for a reason that sending can't
     /// answer.
     pub(super) fn start_refused(&self) -> bool {
         self.start_blocked
-            .is_some_and(|reopen| !reopen.reopens_on_send())
+            .is_some_and(|reopen| !self.reopens_on_send(reopen))
     }
 
     /// Whether this chat wasn't started again because its last agent may still
     /// run, which its card at the message box says. Sending looks again.
     pub(super) fn agent_may_still_run(&self) -> bool {
-        self.start_blocked == Some(blocked_recovery::Reopen::AfterRestart) && !self.is_draft()
+        self.start_blocked
+            .is_some_and(blocked_recovery::Reopen::agent_may_still_run)
+            && !self.is_draft()
     }
 
     /// What an empty message box says stands in a message's way, where this
@@ -785,7 +874,10 @@ impl Runtime {
         fresh_available: bool,
     ) -> Option<blocked_recovery::Unsendable> {
         self.start_blocked
-            .filter(|_| !self.comes_back_on_send(fresh_available) && !self.agent_may_still_run())
+            .filter(|&reopen| {
+                !self.comes_back_on_send(fresh_available)
+                    && !(self.agent_may_still_run() && self.reopens_on_send(reopen))
+            })
             .map(|reopen| reopen.unsendable(fresh_available))
     }
 
@@ -799,11 +891,7 @@ impl Runtime {
     /// Its pane speaks for the reason, or a message answers it, so the
     /// transcript doesn't repeat it.
     pub(super) fn connection_offer_stands(&self) -> bool {
-        self.only_misses_its_connection()
-            && matches!(
-                self.rejoin,
-                reattach::Rejoin::Left | reattach::Rejoin::Lingering
-            )
+        self.only_misses_its_connection() && self.rejoin.is_for_the_reader()
     }
 
     /// Whether this chat has lost its connection, and nothing else stands
@@ -816,6 +904,12 @@ impl Runtime {
             && !self.capacity_refused()
             && !self.missing_cli_failed()
             && self.auth_error().is_none()
+    }
+
+    /// Whether the daemon wouldn't let this window join the chat, which it
+    /// gives its own reason for under Details.
+    fn join_was_refused(&self) -> bool {
+        self.start_blocked == Some(blocked_recovery::Reopen::NotAttached)
     }
 
     /// Whether that line says instead that the attempt the reader asked for
@@ -936,7 +1030,7 @@ impl Runtime {
         if self.agent_may_still_run() {
             return self.still_running_card(shown(stopped));
         }
-        if self.disconnected && self.shows_failed_connection() {
+        if self.disconnected && (self.shows_failed_connection() || self.join_was_refused()) {
             return self.connection_failed_card(shown(stopped));
         }
         self.stopped_notice(shown(stopped))
@@ -954,6 +1048,9 @@ impl Runtime {
     /// The card for a chat its reader asked to connect, and that didn't.
     fn connection_failed_card(&self, stopped: Stopped) -> Element<'static, Message> {
         let mut said = self.connection_cause();
+        if said.is_empty() && self.join_was_refused() {
+            said = JOIN_REFUSED.to_owned();
+        }
         if self.composer_has_draft() {
             if !said.is_empty() {
                 said.push(' ');
@@ -963,7 +1060,11 @@ impl Runtime {
         let body = (!said.is_empty()).then(|| failure::card_text(said));
         let again = stopped.primary.map(|(_, pressed, enabled)| {
             crate::ui_controls::button::primary("Retry")
-                .description("Connects this chat again, and sends what couldn't be sent")
+                .description(if pressed == Press::Retry {
+                    "Connects this chat again, and sends what couldn't be sent"
+                } else {
+                    "Connects this chat again"
+                })
                 .on_press_maybe(enabled.then(|| pressed.message(self.target)))
                 .into()
         });

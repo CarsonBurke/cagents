@@ -201,6 +201,15 @@ pub(super) fn resumes_ended(handle: &Handle) -> bool {
         && handle.confirmed_session_id().is_some()
 }
 
+/// Whether `handle` is a helper that kept a chat after its agent ended. It
+/// answers for the chat's final state, and no longer for a live attachment.
+pub(super) fn keeps_ended(handle: &Handle) -> bool {
+    handle.actor_identity().is_some()
+        && handle.is_completed()
+        && !handle.is_close_only()
+        && !handle.lost_helper()
+}
+
 /// Snapshot the identities of running actors, paging readers and pending transitions.
 pub(super) fn hosted_transcript_sessions(
     host: &SharedHost,
@@ -541,11 +550,7 @@ impl TerminalHandoff {
 
     fn require_attached(&self, client: ClientId) -> Result<(), ProtocolError> {
         if !self.subscribers.contains_key(&client) {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                "Client is not attached to this chat",
-                false,
-            ));
+            return Err(not_attached());
         }
         Ok(())
     }
@@ -766,6 +771,14 @@ fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
     .map_err(launch_account_error)
 }
 
+fn not_attached() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::PermissionDenied,
+        chat::failure::NOT_ATTACHED,
+        false,
+    )
+}
+
 fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Record, ProtocolError> {
     let record = state
         .chats
@@ -777,11 +790,7 @@ fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Reco
         ));
     }
     if !record.has_subscriber(client) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "Client is not attached to this chat",
-            false,
-        ));
+        return Err(not_attached());
     }
     Ok(record)
 }
@@ -800,11 +809,7 @@ fn attached_mut(
         ));
     }
     if !record.has_subscriber(client) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "Client is not attached to this chat",
-            false,
-        ));
+        return Err(not_attached());
     }
     Ok(record)
 }

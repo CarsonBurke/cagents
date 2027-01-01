@@ -389,7 +389,8 @@ impl Mirror {
                                     && matches!(chat.launch.provider,
                                         crate::agent::Provider::Codex
                                             | crate::agent::Provider::Antigravity
-                                            | crate::agent::Provider::Muse))
+                                            | crate::agent::Provider::Muse
+                                            | crate::agent::Provider::OpenCode))
                     }) {
                         return None;
                     }

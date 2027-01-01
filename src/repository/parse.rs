@@ -106,37 +106,206 @@ pub fn parse_worktree_list(output: &[u8]) -> Result<Vec<WorktreeRecord>, GitPars
     Ok(records)
 }
 
-pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
-    let fields = nul_fields(output, "git status")?;
-    let mut oid: Option<String> = None;
-    let mut branch: Option<String> = None;
-    let mut saw_oid = false;
-    let mut saw_head = false;
-    let mut upstream: Option<String> = None;
-    let mut ahead_behind: Option<(u64, u64)> = None;
-    let mut dirty = DirtyState::default();
-    let mut entries = Vec::new();
-    let mut index = 0;
+/// Maximum untracked overflow bytes streamed past [`MAX_UNTRACKED_ENTRIES`]
+/// before stopping `git status` early and reporting a lower bound (`N+ more`).
+pub(super) const MAX_UNTRACKED_OVERFLOW_BYTES: usize = 16 * 1024 * 1024;
 
-    while index < fields.len() {
-        let field = fields[index];
+/// Hard upper bound on total bytes streamed from one `git status` invocation
+/// (never buffered in memory).
+pub(super) const MAX_STREAMED_STATUS_BYTES: usize = 64 * 1024 * 1024;
+
+struct PendingRename {
+    xy: [u8; 2],
+    submodule: bool,
+    index_oid: Option<String>,
+    modes: [Vec<u8>; 3],
+    path: Vec<u8>,
+}
+
+/// Incremental streaming parser for `git status --porcelain=v2 --branch -z`.
+///
+/// Keeps every header and tracked change (`1`, `2`, `u`), caps materialized
+/// untracked entries (`?`) at `untracked_cap` (default [`MAX_UNTRACKED_ENTRIES`])
+/// in Git's deterministic reporting order, counts excess untracked entries
+/// without allocating paths, and stops the child stream once overflow bytes
+/// reach `overflow_byte_limit` (`untracked_overflow_at_least = true`).
+pub struct StatusStreamParser {
+    untracked_cap: usize,
+    overflow_byte_limit: usize,
+    pending: Vec<u8>,
+    expecting_rename_source: Option<(PendingRename, usize)>,
+    field_index: usize,
+    oid: Option<String>,
+    branch: Option<String>,
+    saw_oid: bool,
+    saw_head: bool,
+    upstream: Option<String>,
+    ahead_behind: Option<(u64, u64)>,
+    dirty: DirtyState,
+    entries: Vec<ChangedPath>,
+    untracked_kept: usize,
+    untracked_overflow: bool,
+    untracked_overflow_count: u64,
+    untracked_overflow_at_least: bool,
+    overflow_bytes: usize,
+    hasher: sha2::Sha256,
+    error: Option<GitParseError>,
+}
+
+impl Default for StatusStreamParser {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StatusStreamParser {
+    pub fn new() -> Self {
+        Self::with_limits(MAX_UNTRACKED_ENTRIES, MAX_UNTRACKED_OVERFLOW_BYTES)
+    }
+
+    pub fn with_limits(untracked_cap: usize, overflow_byte_limit: usize) -> Self {
+        use sha2::Digest as _;
+        Self {
+            untracked_cap,
+            overflow_byte_limit,
+            pending: Vec::new(),
+            expecting_rename_source: None,
+            field_index: 0,
+            oid: None,
+            branch: None,
+            saw_oid: false,
+            saw_head: false,
+            upstream: None,
+            ahead_behind: None,
+            dirty: DirtyState::default(),
+            entries: Vec::new(),
+            untracked_kept: 0,
+            untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
+            overflow_bytes: 0,
+            hasher: sha2::Sha256::new(),
+            error: None,
+        }
+    }
+
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub fn push_chunk(&mut self, chunk: &[u8]) -> StreamControl {
+        const MAX_PENDING_FIELD_BYTES: usize = 1024 * 1024;
+        if self.error.is_some() || self.untracked_overflow_at_least {
+            return StreamControl::Stop;
+        }
+        let mut rest = chunk;
+        while let Some(nul) = rest.iter().position(|&byte| byte == 0) {
+            let segment = &rest[..nul];
+            rest = &rest[nul + 1..];
+            if self.pending.len().saturating_add(segment.len()) > MAX_PENDING_FIELD_BYTES {
+                self.error = Some(malformed(
+                    "git status",
+                    self.field_index,
+                    "record exceeds maximum length",
+                ));
+                return StreamControl::Stop;
+            }
+            let control = if self.pending.is_empty() {
+                self.parse_field(segment)
+            } else {
+                self.pending.extend_from_slice(segment);
+                let field = std::mem::take(&mut self.pending);
+                let control = self.parse_field(&field);
+                self.pending = field;
+                self.pending.clear();
+                control
+            };
+            if control == StreamControl::Stop {
+                return StreamControl::Stop;
+            }
+        }
+        if !rest.is_empty() {
+            if self.pending.len().saturating_add(rest.len()) > MAX_PENDING_FIELD_BYTES {
+                self.error = Some(malformed(
+                    "git status",
+                    self.field_index,
+                    "record exceeds maximum length",
+                ));
+                return StreamControl::Stop;
+            }
+            self.pending.extend_from_slice(rest);
+        }
+        StreamControl::Continue
+    }
+
+    fn parse_field(&mut self, field: &[u8]) -> StreamControl {
+        use sha2::Digest as _;
+        self.hasher.update(field);
+        self.hasher.update([0]);
+        let index = self.field_index;
+        self.field_index += 1;
+        if let Some((rename, record_index)) = self.expecting_rename_source.take() {
+            if field.is_empty() {
+                self.error = Some(malformed(
+                    "git status",
+                    index,
+                    "rename source path is empty",
+                ));
+                return StreamControl::Stop;
+            }
+            let source = match repo_path_field(field, "git status", index) {
+                Ok(source) => source,
+                Err(error) => {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
+                }
+            };
+            let record = ChangedRecord {
+                xy: &rename.xy,
+                submodule: rename.submodule,
+                index_oid: rename.index_oid,
+                modes: [
+                    rename.modes[0].as_slice(),
+                    rename.modes[1].as_slice(),
+                    rename.modes[2].as_slice(),
+                ],
+                path: rename.path.as_slice(),
+            };
+            if let Err(error) = push_changed_entries(
+                &mut self.entries,
+                &mut self.dirty,
+                &record,
+                Some(source),
+                record_index,
+            ) {
+                self.error = Some(error);
+                return StreamControl::Stop;
+            }
+            return StreamControl::Continue;
+        }
         if field.is_empty() {
-            index += 1;
-            continue;
+            return StreamControl::Continue;
         }
         if let Some(header) = field.strip_prefix(b"# ") {
             if let Some(value) = header.strip_prefix(b"branch.oid ") {
-                saw_oid = true;
-                let value = utf8(value, "git status", index, "branch.oid")?;
+                self.saw_oid = true;
+                let value = match utf8(value, "git status", index, "branch.oid") {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
                 if value == "(initial)" {
-                    oid = None;
+                    self.oid = None;
                 } else if is_hex_oid(value) {
-                    oid = Some(value.into());
+                    self.oid = Some(value.into());
                 } else {
-                    return Err(malformed("git status", index, "invalid branch.oid"));
+                    self.error = Some(malformed("git status", index, "invalid branch.oid"));
+                    return StreamControl::Stop;
                 }
             } else if let Some(value) = header.strip_prefix(b"branch.head ") {
-                saw_head = true;
+                self.saw_head = true;
                 // A ref name is an arbitrary NUL- and LF-free byte string, not
                 // UTF-8, and `git checkout -b` accepts one that no encoding
                 // decodes. These two labels are display data — the branch is
@@ -157,64 +326,108 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                 // That check is load-bearing, not incidental, and
                 // `a_lossy_branch_label_cannot_act_on_the_branch_it_names`
                 // pins it.
-                branch = Some(String::from_utf8_lossy(value).into_owned());
+                self.branch = Some(String::from_utf8_lossy(value).into_owned());
             } else if let Some(value) = header.strip_prefix(b"branch.upstream ") {
-                upstream = Some(String::from_utf8_lossy(value).into_owned());
+                self.upstream = Some(String::from_utf8_lossy(value).into_owned());
             } else if let Some(value) = header.strip_prefix(b"branch.ab ") {
                 // `--no-ahead-behind` says only that the branch and its
                 // upstream differ, which leaves the counts unknown.
                 if value != b"+? -?" {
-                    ahead_behind = Some(parse_ahead_behind(value, index)?);
+                    match parse_ahead_behind(value, index) {
+                        Ok(ab) => self.ahead_behind = Some(ab),
+                        Err(error) => {
+                            self.error = Some(error);
+                            return StreamControl::Stop;
+                        }
+                    }
                 }
             }
-            index += 1;
-            continue;
+            return StreamControl::Continue;
         }
 
         match field[0] {
             b'1' => {
-                let record = parse_changed_record(field, index, 9)?;
-                push_changed_entries(&mut entries, &mut dirty, &record, None, index)?;
+                let record = match parse_changed_record(field, index, 9) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
+                if let Err(error) =
+                    push_changed_entries(&mut self.entries, &mut self.dirty, &record, None, index)
+                {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
+                }
             }
             b'2' => {
-                let record = parse_changed_record(field, index, 10)?;
-                // The rename or copy source is its own NUL-delimited field
-                // immediately after the record.
-                index += 1;
-                let source = fields.get(index).copied().ok_or_else(|| {
-                    malformed("git status", index, "rename source path is missing")
-                })?;
-                if source.is_empty() {
-                    return Err(malformed(
-                        "git status",
-                        index,
-                        "rename source path is empty",
-                    ));
-                }
-                let source = repo_path_field(source, "git status", index)?;
-                push_changed_entries(&mut entries, &mut dirty, &record, Some(source), index)?;
+                let record = match parse_changed_record(field, index, 10) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
+                let rename = PendingRename {
+                    xy: [record.xy[0], record.xy[1]],
+                    submodule: record.submodule,
+                    index_oid: record.index_oid,
+                    modes: [
+                        record.modes[0].to_vec(),
+                        record.modes[1].to_vec(),
+                        record.modes[2].to_vec(),
+                    ],
+                    path: record.path.to_vec(),
+                };
+                self.expecting_rename_source = Some((rename, index));
             }
             b'u' => {
-                let record = fixed_fields(field, index, 11)?;
+                let record = match fixed_fields(field, index, 11) {
+                    Ok(record) => record,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
                 let xy = record[1];
                 if xy.len() != 2 {
-                    return Err(malformed(
+                    self.error = Some(malformed(
                         "git status",
                         index,
                         "XY status must contain two bytes",
                     ));
+                    return StreamControl::Stop;
                 }
-                increment(&mut dirty.conflicted)?;
+                if let Err(error) = increment(&mut self.dirty.conflicted) {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
+                }
                 let submodule = record[2].first() == Some(&b'S');
-                if submodule {
-                    increment(&mut dirty.submodule)?;
+                if submodule && let Err(error) = increment(&mut self.dirty.submodule) {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
                 }
-                entries.push(ChangedPath {
-                    path: repo_path_field(record[10], "git status", index)?,
+                let path = match repo_path_field(record[10], "git status", index) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
+                let conflict = match parse_conflict_kind(xy, index) {
+                    Ok(conflict) => conflict,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
+                self.entries.push(ChangedPath {
+                    path,
                     old_path: None,
                     area: ChangeArea::Conflict,
                     kind: ChangeKind::Unmerged,
-                    conflict: Some(parse_conflict_kind(xy, index)?),
+                    conflict: Some(conflict),
                     submodule,
                     added_lines: None,
                     removed_lines: None,
@@ -224,73 +437,135 @@ pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
                 });
             }
             b'?' => {
-                let path = path_record(field, index)?;
-                increment(&mut dirty.untracked)?;
-                entries.push(ChangedPath {
-                    path: repo_path_field(path, "git status", index)?,
-                    old_path: None,
-                    area: ChangeArea::Untracked,
-                    kind: ChangeKind::Untracked,
-                    conflict: None,
-                    // Every untracked file is listed by name, so a folder is
-                    // another repository, which Git lists but doesn't enter.
-                    submodule: path.ends_with(b"/"),
-                    added_lines: None,
-                    removed_lines: None,
-                    index_oid: None,
-                    // Git reports no mode for an untracked path; measuring
-                    // it reads the file's own type.
-                    link: None,
-                });
+                let path = match path_record(field, index) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        self.error = Some(error);
+                        return StreamControl::Stop;
+                    }
+                };
+                if let Err(error) = increment(&mut self.dirty.untracked) {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
+                }
+                if self.untracked_kept < self.untracked_cap {
+                    let repo_path = match repo_path_field(path, "git status", index) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            self.error = Some(error);
+                            return StreamControl::Stop;
+                        }
+                    };
+                    self.untracked_kept += 1;
+                    self.entries.push(ChangedPath {
+                        path: repo_path,
+                        old_path: None,
+                        area: ChangeArea::Untracked,
+                        kind: ChangeKind::Untracked,
+                        conflict: None,
+                        // Every untracked file is listed by name, so a folder is
+                        // another repository, which Git lists but doesn't enter.
+                        submodule: path.ends_with(b"/"),
+                        added_lines: None,
+                        removed_lines: None,
+                        index_oid: None,
+                        // Git reports no mode for an untracked path; measuring
+                        // it reads the file's own type.
+                        link: None,
+                    });
+                } else {
+                    self.untracked_overflow = true;
+                    self.untracked_overflow_count = self.untracked_overflow_count.saturating_add(1);
+                    self.overflow_bytes = self.overflow_bytes.saturating_add(field.len() + 1);
+                    if self.overflow_bytes >= self.overflow_byte_limit {
+                        self.untracked_overflow_at_least = true;
+                        return StreamControl::Stop;
+                    }
+                }
             }
             // Only reported with `--ignored`, which this service never passes;
             // tolerated so a caller that adds it does not fail parsing.
             b'!' => {
-                path_record(field, index)?;
+                if let Err(error) = path_record(field, index) {
+                    self.error = Some(error);
+                    return StreamControl::Stop;
+                }
             }
-            _ => return Err(malformed("git status", index, "unknown record type")),
+            _ => {
+                self.error = Some(malformed("git status", index, "unknown record type"));
+                return StreamControl::Stop;
+            }
         }
-        index += 1;
+        StreamControl::Continue
     }
 
-    if !saw_oid || !saw_head {
-        return Err(malformed(
-            "git status",
-            fields.len(),
-            "branch.oid and branch.head headers are required",
-        ));
-    }
+    pub fn finish(self, stopped_early: bool) -> Result<(StatusSnapshot, [u8; 32]), GitParseError> {
+        use sha2::Digest as _;
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if !stopped_early {
+            if let Some((_, index)) = self.expecting_rename_source {
+                return Err(malformed(
+                    "git status",
+                    index + 1,
+                    "rename source path is missing",
+                ));
+            }
+            if !self.pending.is_empty() {
+                return Err(GitParseError::Truncated {
+                    format: "git status",
+                });
+            }
+        }
+        if !self.saw_oid || !self.saw_head {
+            return Err(malformed(
+                "git status",
+                self.field_index,
+                "branch.oid and branch.head headers are required",
+            ));
+        }
 
-    let head = if let Some(oid) = oid {
-        match branch.as_deref() {
-            Some("(detached)") | None => HeadState::Detached { oid },
-            Some(name) => HeadState::Branch {
-                name: name.into(),
-                oid,
+        let head = if let Some(oid) = self.oid {
+            match self.branch.as_deref() {
+                Some("(detached)") | None => HeadState::Detached { oid },
+                Some(name) => HeadState::Branch {
+                    name: name.into(),
+                    oid,
+                },
+            }
+        } else {
+            HeadState::Unborn {
+                branch: self.branch.filter(|name| name != "(detached)"),
+            }
+        };
+        let tracking = match (self.upstream, self.ahead_behind) {
+            (None, None) => TrackingState::NoUpstream,
+            (Some(upstream), Some((ahead, behind))) => TrackingState::Compared {
+                upstream,
+                ahead,
+                behind,
             },
-        }
-    } else {
-        HeadState::Unborn {
-            branch: branch.filter(|name| name != "(detached)"),
-        }
-    };
-    let tracking = match (upstream, ahead_behind) {
-        (None, None) => TrackingState::NoUpstream,
-        (Some(upstream), Some((ahead, behind))) => TrackingState::Compared {
-            upstream,
-            ahead,
-            behind,
-        },
-        (upstream, _) => TrackingState::Unknown { upstream },
-    };
-    Ok(StatusSnapshot {
-        untracked_omitted: false,
-        untracked_overflow: false,
-        head,
-        tracking,
-        dirty,
-        entries,
-    })
+            (upstream, _) => TrackingState::Unknown { upstream },
+        };
+        let status = StatusSnapshot {
+            untracked_omitted: false,
+            untracked_overflow: self.untracked_overflow,
+            untracked_overflow_count: self.untracked_overflow_count,
+            untracked_overflow_at_least: self.untracked_overflow_at_least,
+            head,
+            tracking,
+            dirty: self.dirty,
+            entries: self.entries,
+        };
+        Ok((status, self.hasher.finalize().into()))
+    }
+}
+
+pub fn parse_status(output: &[u8]) -> Result<StatusSnapshot, GitParseError> {
+    let mut parser = StatusStreamParser::new();
+    let stopped_early = parser.push_chunk(output) == StreamControl::Stop;
+    parser.finish(stopped_early).map(|(status, _)| status)
 }
 
 /// The fields of a porcelain-v2 `1` or `2` record that this service uses.
@@ -1024,9 +1299,14 @@ pub(super) fn snapshot_digest(
             u8::from(options.untracked_changes),
             u8::from(options.untracked_files),
             u8::from(listing.status.untracked_overflow),
+            u8::from(listing.status.untracked_overflow_at_least),
         ],
     );
-    part(&mut hasher, &listing.status_output);
+    part(
+        &mut hasher,
+        &listing.status.untracked_overflow_count.to_le_bytes(),
+    );
+    part(&mut hasher, &listing.status_hash);
     part(&mut hasher, &listing.files.stdout);
     part(
         &mut hasher,

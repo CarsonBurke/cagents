@@ -650,6 +650,8 @@ mod tests {
         StatusSnapshot {
             untracked_omitted: false,
             untracked_overflow: false,
+            untracked_overflow_count: 0,
+            untracked_overflow_at_least: false,
             head: HeadState::Branch {
                 name: branch.into(),
                 oid: oid.into(),

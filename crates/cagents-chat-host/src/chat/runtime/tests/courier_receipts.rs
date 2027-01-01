@@ -520,8 +520,9 @@ fn exit_with_pending_receipts(writes_remain_locked: bool) -> LocalHandle {
 #[test]
 fn exit_repairs_more_than_one_batch_of_pending_receipts() {
     let handle = exit_with_pending_receipts(false);
-    let store = handle.0.store.lock().unwrap();
-    assert_eq!(store.reader().receipt_reads.load(Ordering::Relaxed), 2);
+    let mut store = handle.0.store.lock().unwrap();
+    let reader = store.reader().unwrap();
+    assert_eq!(reader.receipt_reads.load(Ordering::Relaxed), 2);
     for index in 0..EXIT_ITEMS {
         let id = echo_id(index);
         assert!(store.recognized_receipt_content(&id).is_some(), "{id}");
@@ -531,7 +532,8 @@ fn exit_repairs_more_than_one_batch_of_pending_receipts() {
 #[test]
 fn exit_tries_only_one_batch_when_receipts_remain_locked() {
     let handle = exit_with_pending_receipts(true);
-    let store = handle.0.store.lock().unwrap();
-    assert_eq!(store.reader().receipt_reads.load(Ordering::Relaxed), 1);
+    let mut store = handle.0.store.lock().unwrap();
+    let reader = store.reader().unwrap();
+    assert_eq!(reader.receipt_reads.load(Ordering::Relaxed), 1);
     assert!(store.recognized_receipt_content(ITEM).is_none());
 }

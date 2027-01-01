@@ -21,7 +21,10 @@ use cagents::{
     agent_execution::{Authority, directory},
     control::{ControlClient, ControlError},
     model::{HostSessionProof, TerminalId},
-    terminal::ipc::{MobileWatch, named::AgentStanding},
+    terminal::ipc::{
+        MobileWatch,
+        named::{AgentStanding, LimitWaitView, LimitWaits},
+    },
     workspace_model::WorkspaceModel,
 };
 
@@ -211,6 +214,7 @@ fn sessions(
             .get(&member.session.id)
             .and_then(|agent| Standing::named(&agent.standing));
     }
+    let waits = read_limit_waits(control, &members)?;
     // The daemon announces a sessions change for every model edit, so
     // a renamed, reordered or new channel reaches the phone too. The
     // sidebar's arrangement refines the list: without it the phone
@@ -232,7 +236,7 @@ fn sessions(
             let asks = doing
                 .get(&member.session.id)
                 .and_then(|agent| agent.saved_request.as_deref());
-            translate::session(member, asks, &mut name)
+            translate::session(member, asks, waits.get(&member.session.id), &mut name)
         })
         .collect();
     let projects = model.map(|model| translate::projects(model, &mut name));
@@ -272,6 +276,43 @@ fn read_doing(control: &mut ControlClient) -> Result<Vec<AgentStanding>, Control
             Ok(Vec::new())
         }
         read => read,
+    }
+}
+
+/// How each limited session waits for usage. An older daemon, or one that
+/// refuses the read, leaves every limited session as not going on by itself.
+fn read_limit_waits(
+    control: &mut ControlClient,
+    members: &[directory::Member],
+) -> Result<HashMap<TerminalId, LimitWaitView>, ControlError> {
+    if !control.tells_limit_waits() {
+        return Ok(HashMap::new());
+    }
+    let chats: Vec<_> = members
+        .iter()
+        .filter(|member| {
+            !member.exited && (member.standing == Some(Standing::Limited) || member.limit.is_some())
+        })
+        .map(|member| member.session.id)
+        .collect();
+    if chats.is_empty() {
+        return Ok(HashMap::new());
+    }
+    match control.limit_waits(LimitWaits {
+        chats,
+        change: None,
+    }) {
+        Ok(Some(reply)) => Ok(reply
+            .waits
+            .into_iter()
+            .map(|wait| (wait.chat, wait))
+            .collect()),
+        Ok(None) => Ok(HashMap::new()),
+        Err(error @ ControlError::Remote { .. }) => {
+            tracing::debug!(%error, "cannot read usage-limit waits");
+            Ok(HashMap::new())
+        }
+        Err(error) => Err(error),
     }
 }
 

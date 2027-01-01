@@ -49,7 +49,6 @@ pub(super) fn sidebar_reach(action: &SidebarAction) -> Reach {
         | A::SelectChanges { key, .. }
         | A::ClearPickedChanges { key }
         | A::ChangePicked { key, .. }
-        | A::ChangePage { key, .. }
         | A::OpenCommit { key, .. }
         | A::CommitCommand { key, .. }
         | A::CloseCommit { key }

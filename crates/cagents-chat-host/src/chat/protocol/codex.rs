@@ -410,6 +410,32 @@ pub fn thread_writer_lock(launch: &Launch, thread: &str) -> Option<PathBuf> {
     )
 }
 
+fn saved_rollout(launch: &Launch, id: &str) -> Result<PathBuf, super::SetupError> {
+    let home = launch
+        .provider
+        .session_root(&launch.recipe)
+        .ok_or("Cannot locate the Codex conversation's saved history")?;
+    crate::agent::codex_rollout(&home, id)
+        .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
+        .map_err(super::SetupError::Unavailable)
+}
+
+pub(super) fn saved_transcript(
+    launch: &Launch,
+) -> Result<super::SavedTranscript, super::SetupError> {
+    let id = launch
+        .session_id
+        .as_deref()
+        .ok_or("The Codex conversation has no confirmed thread ID")?;
+    match saved_rollout(launch, id) {
+        Ok(path) => Ok(super::SavedTranscript::At(path)),
+        Err(error) if error.to_string() == crate::agent::CODEX_ROLLOUT_MISSING => {
+            Ok(super::SavedTranscript::Missing)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Reads the conversation's rollout, without starting or connecting to an
 /// app-server. `reason` says why it is read-only.
 pub(super) fn create_history_for_start(
@@ -467,13 +493,7 @@ pub(super) fn create_history_for_start(
         .session_id
         .as_deref()
         .ok_or("The Codex conversation has no confirmed thread ID")?;
-    let home = launch
-        .provider
-        .session_root(&launch.recipe)
-        .ok_or("Cannot locate the Codex conversation's saved history")?;
-    let path = crate::agent::codex_rollout(&home, id)
-        .or_else(|error| crate::agent::codex_archived_rollout(&home, id).map_err(|_| error))
-        .map_err(super::SetupError::Unavailable)?;
+    let path = saved_rollout(launch, id)?;
     let pages = rollout::Pages::open(&path).map_err(super::SetupError::Unavailable)?;
     let mut events = Vec::new();
     // The first page need not reach the prompt that names the conversation.
@@ -820,6 +840,7 @@ fn create_inner(
             ahead: None,
             given: Vec::new(),
             next_mode_told: None,
+            access_told: None,
             left_told: String::new(),
             unarchives: false,
             awaited_mode: None,
@@ -1809,6 +1830,8 @@ struct Codex {
     given: Vec<mode_ahead::Given>,
     /// What [`Event::NextPermissionMode`] last said.
     next_mode_told: Option<String>,
+    /// What the reader was last told about work still holding a grant.
+    access_told: Option<chat::permission_mode::GrantedAccess>,
     /// What [`Event::LeftToDo`] last said, here or in the process before.
     left_told: String,
     /// Whether this is a fork that the process which made it can have left
@@ -2261,13 +2284,10 @@ fn provider_error_notice(text: String) -> Event {
 }
 
 /// What failed `turn`, where the conversation shows it: after the message it
-/// was answering and the work it had done.
+/// was answering and the work it had done. Its history names the same item, so
+/// reading that again adds no second one.
 fn turn_failure(turn: &str, text: String) -> Event {
-    let mut notice = provider_error_notice(text);
-    if let Event::Item(item) = &mut notice {
-        item.id = format!("codex-error:{turn}");
-    }
-    notice
+    Event::Item(failed_marker(turn, text))
 }
 
 impl Codex {

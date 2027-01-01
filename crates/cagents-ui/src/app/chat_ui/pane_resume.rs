@@ -132,6 +132,7 @@ impl Cagents {
                 {
                     continue;
                 }
+                let fresh_available = self.chat_offers_fresh_conversation(card);
                 let Some(runtime) = self.chat_runtime_mut(resume.target) else {
                     continue;
                 };
@@ -141,7 +142,11 @@ impl Cagents {
                     runtime.note_attempt(refusal);
                     continue;
                 }
-                if resume.intent != chat::Intent::Resume && !runtime.commands.only_reads_history() {
+                // Resume can bring back an actor with commands put off until
+                // it returns. It must still wait for a live request that
+                // reached the actor while we published its identity.
+                let live_only = resume.intent == chat::Intent::Resume;
+                if runtime.command_holds_reopen(fresh_available, live_only) {
                     continue;
                 }
                 tasks.push(self.start_chat(card, resume.session, resume.intent, None, false));

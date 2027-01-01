@@ -352,7 +352,7 @@ impl LocalHandle {
         let draining = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
         let provider_policy = Arc::new(Mutex::new(ProviderPolicy::of(adapter.as_ref(), &spec)));
-        let cache_reader = store.reader();
+        let cache = store.shared();
         let mut receipt_retries = ReceiptRetries::default();
         receipt_retries.defer(std::mem::take(&mut store.startup_receipt_retries));
         let store = Arc::new(Mutex::new(store));
@@ -428,7 +428,7 @@ impl LocalHandle {
             failure: failure.clone(),
             worker: Mutex::default(),
             store: store.clone(),
-            cache_reader,
+            cache,
             notify: notify.clone(),
             execution_environment: crate::terminal_ipc::ChatExecutionEnvironment(
                 spec.environment.clone(),
@@ -782,8 +782,17 @@ impl LocalHandle {
                     let unsupported = scoped_antigravity
                         && (crate::agent::antigravity::rejects_home_option(&stderr)
                             || crate::agent::antigravity::rejects_home_option(&error));
+                    let muse_wrapper =
+                        if actor.adapter.provider() == Some(crate::agent::Provider::Muse) {
+                            crate::agent::muse::wrapper_diagnostic(&stderr)
+                                .or_else(|| crate::agent::muse::wrapper_diagnostic(&error))
+                        } else {
+                            None
+                        };
                     let error = if unsupported {
                         crate::agent::antigravity::ACCOUNT_HOME_UNSUPPORTED.to_owned()
+                    } else if let Some(diagnostic) = muse_wrapper {
+                        diagnostic.to_owned()
                     } else {
                         error
                     };
@@ -968,6 +977,14 @@ impl LocalHandle {
                     && let Err(error) = actor.record_note(notice)
                 {
                     tracing::warn!(%error, "a settings change lost at exit could not be noted");
+                }
+                if let Err(error) = actor
+                    .store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .stop_gathering()
+                {
+                    tracing::warn!(%error, "the end of the transcript could not be written");
                 }
                 actor.apply(Event::Exited {
                     code: exit.and_then(|status| status.code()),
@@ -1748,7 +1765,7 @@ impl LocalHandle {
             .map_err(|_| unacknowledged_command())?
     }
 
-    pub(super) fn wake(&self) {
+    pub(in crate::chat::runtime) fn wake(&self) {
         let _ = self
             .0
             .wake
@@ -1809,11 +1826,14 @@ impl LocalHandle {
         state.generation = state.generation.max(generation).saturating_add(1);
         store.presented_generation = None;
     }
+    fn cache_reader(&self) -> Result<store::CacheReader, String> {
+        self.0.cache.reader(&self.0.store).map_err(String::from)
+    }
     pub(crate) fn file_query(
         &self,
         command: &Command,
     ) -> Result<Option<super::super::FileChangeReply>, String> {
-        self.0.cache_reader.file_query(command)
+        self.cache_reader()?.file_query(command)
     }
     /// Whether the actor still gives earlier messages: from its provider, or
     /// from the saved conversation it reads.
@@ -1829,12 +1849,12 @@ impl LocalHandle {
     ) -> Result<crate::chat::find::Found, String> {
         use crate::chat::find::{Earlier, Side, Start};
         let store = || self.0.store.lock().unwrap_or_else(|p| p.into_inner());
-        let had_earlier = {
+        let (had_earlier, reader) = {
             let mut store = store();
             store.flush_pending()?;
-            store.has_provider_earlier()
+            (store.has_provider_earlier(), store.reader()?)
         };
-        let mut found = self.0.cache_reader.find(request)?;
+        let mut found = reader.find(request)?;
         let later = match request.message {
             Some(side) => side == Side::Later,
             None => matches!(request.from, Start::After(_)),
@@ -1855,13 +1875,11 @@ impl LocalHandle {
     /// the actor and its store.
     pub(crate) fn asked(&self, since: u64) -> Result<crate::chat::asked::Asked, String> {
         // Read first: a page that arrives meanwhile only makes this say less.
-        let earlier = self
-            .0
-            .store
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .has_provider_earlier();
-        let mut asked = self.0.cache_reader.asked(since)?;
+        let (earlier, reader) = {
+            let mut store = self.0.store.lock().unwrap_or_else(|p| p.into_inner());
+            (store.has_provider_earlier(), store.reader()?)
+        };
+        let mut asked = reader.asked(since)?;
         asked.opening &= !earlier;
         Ok(asked)
     }
@@ -1873,9 +1891,10 @@ impl LocalHandle {
         offset: u64,
     ) -> Option<Result<super::super::TextCopyPage, String>> {
         match &source.scope {
-            super::super::TextCopyScope::Conversation => {
-                Some(self.0.cache_reader.text_copy(source, offset))
-            }
+            super::super::TextCopyScope::Conversation => Some(
+                self.cache_reader()
+                    .and_then(|reader| reader.text_copy(source, offset)),
+            ),
             super::super::TextCopyScope::Subagent { id } => {
                 let state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
                 if diagnostic_copy_item(&state, id, source).is_some() {

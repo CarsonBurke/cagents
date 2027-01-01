@@ -18,8 +18,17 @@ fun outOfUsage(until: Long?, clock: LocalClock): String = when {
     else -> "Out of usage until ${clock.moment(until)}"
 }
 
+/** "Waiting for usage until 18:00", or without the time while it isn't known, for a chat that goes on by itself. */
+fun waitingForUsage(until: Long?, clock: LocalClock): String = when {
+    until == null -> "Waiting for usage"
+    clock.passed(until) -> "Usage is due back"
+    else -> "Waiting for usage until ${clock.moment(until)}"
+}
+
 /** What stopped [session]'s agent, when a usage limit did, in place of the provider's own words. */
-fun limitHeadline(session: Session, clock: LocalClock): String? = session.limit?.let { outOfUsage(it.resetsAt, clock) }
+fun limitHeadline(session: Session, clock: LocalClock): String? = session.limit?.let {
+    if (it.goesOn) waitingForUsage(it.resetsAt, clock) else outOfUsage(it.resetsAt, clock)
+}
 
 /** The problem [session] reports, in a line: when its usage is back, else what its provider said. */
 fun problemText(session: Session, clock: LocalClock): String? =

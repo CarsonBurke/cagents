@@ -665,3 +665,58 @@ fn plain_text_is_selected_on_the_line_that_was_pressed() {
     );
     assert_eq!(marked.into_iter().collect::<Vec<_>>(), [1, 2]);
 }
+
+#[test]
+fn formulas_copy_as_they_were_written() {
+    let source = "Let $a_1$ and \\(b_2\\) be.\n\n$$\nc\n= d\n$$\n\nDone.";
+    let view = crate::code_fence::parse(source);
+    let fences = crate::code_fence::Fences::default();
+    let settings = crate::design::markdown_settings(&cosmic::Theme::dark(), 16.0);
+    assert_eq!(
+        super::structure::copied_whole(crate::code_fence::view(&view, settings, &fences)),
+        source
+    );
+}
+
+#[test]
+fn a_formula_is_selected_whole() {
+    let mut preview = Preview::new("$x^2+y^2+z^2$ then words");
+    let inside = Point::new(30.0, 10.0);
+    preview.press(inside);
+    preview.release(inside);
+    preview.press(inside);
+    preview.release(inside);
+    assert_eq!(preview.copied().as_deref(), Some("$x^2+y^2+z^2$"));
+}
+
+/// The formula is drawn in its box, and its TeX is not.
+#[test]
+fn a_formula_is_drawn_once_it_is_rasterized() {
+    let mut rendered = crate::math::rendered();
+    let mut preview = Preview::new("$\\Psi_{7}+\\Omega$");
+    let empty = Preview::new("").pixels();
+    let mut drawn = preview.pixels();
+    // Each is rasterized on another thread, which says when it has.
+    let waiting = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    for _ in 0..20 {
+        if drawn != empty {
+            break;
+        }
+        let _ = waiting.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), rendered.changed()).await
+        });
+        drawn = preview.pixels();
+    }
+    assert_ne!(drawn, empty);
+    let edge = 480 * 4;
+    let inked = |x: usize| (0..60).any(|y| drawn[y * edge + x * 4 + 3] != 0);
+    let width = preview.blocks()[0].width;
+    assert!(
+        (0..480)
+            .filter(|x| inked(*x))
+            .all(|x| x as f32 <= width + 2.0)
+    );
+}

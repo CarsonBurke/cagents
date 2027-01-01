@@ -70,13 +70,16 @@ fn listed_account(
     home: Option<std::path::PathBuf>,
     noun: &str,
 ) -> Result<crate::account::Account, ProtocolError> {
-    use crate::account::{home::Homes, registry::Store};
+    use crate::account::{
+        home::Homes,
+        registry::{LIST_PATIENCE, Store, patiently},
+    };
 
     let invalid = |message| ProtocolError::new(ProtocolErrorCode::InvalidRequest, message, false);
-    let registry = Store::installation()
-        .ok_or_else(|| invalid("The account registry is unavailable".into()))?
-        .load()
-        .map_err(|error| invalid(error.to_string()))?;
+    let store = Store::installation()
+        .ok_or_else(|| invalid("The account registry is unavailable".into()))?;
+    let registry = patiently(LIST_PATIENCE, || store.try_load())
+        .map_err(|error| crate::host::client::lifecycle_refusal(error.into()))?;
     if registry.is_newer() {
         return Err(invalid(
             "The account registry needs a newer cagents version".into(),
@@ -223,6 +226,93 @@ pub(super) fn models(
     )?;
     let encoded = serde_json::to_string(&listed).map_err(|error| invalid(error.to_string()))?;
     reply::<AccountModels>(frame, proof, encoded, Vec::new())
+}
+
+/// Reads or changes whether a Codex account has settings of its own. Only the
+/// person may, as for adding and removing accounts.
+pub(super) fn own_settings(
+    host: &SharedHost,
+    client_id: ClientId,
+    frame: &NamedEnvelope,
+    proof: &HostSessionProof,
+) -> Result<(NamedEnvelope, Vec<ServerMessage>), ProtocolError> {
+    use crate::{
+        account::{
+            Account,
+            home::Homes,
+            registry::{LIST_PATIENCE, Store},
+        },
+        agent::Provider,
+    };
+
+    let request = payload::<AccountOwnSettings>(frame)?;
+    let gate = control_gate(host);
+    // Held to the end, so that no sign-out or removal starts beside the change.
+    let _shared = gate.shared();
+    admit_shared_request(
+        host,
+        client_id,
+        &ClientRequest::DeviceOperation {
+            operation: device_service::Operation::AccountLifecycle {
+                operation: crate::account::remote::Operation::Abandon {
+                    provider: Provider::Codex,
+                    key: request.key,
+                },
+            },
+        },
+    )?;
+    let invalid = |message: &str| {
+        ProtocolError::new(ProtocolErrorCode::InvalidRequest, message.to_owned(), false)
+    };
+    let homes =
+        Homes::installation().ok_or_else(|| invalid("The device has no account data directory"))?;
+    let store =
+        Store::installation().ok_or_else(|| invalid("The account registry is unavailable"))?;
+    let system = Account::system(Provider::Codex)
+        .resolved_home()
+        .ok_or_else(|| invalid("Codex has no home folder on this device"))?;
+    let settings = own_settings_of(host, &homes, &store, &system, request, LIST_PATIENCE)?;
+    reply::<AccountOwnSettings>(frame, proof, settings, Vec::new())
+}
+
+/// What `request` leaves an account in use with. One that is archived, or that
+/// is being added, signed out or removed, keeps what it has. The caller holds
+/// the daemon's admission, so a held account list is waited for only until
+/// `patience` is over.
+fn own_settings_of(
+    host: &SharedHost,
+    homes: &crate::account::home::Homes,
+    store: &crate::account::registry::Store,
+    system: &std::path::Path,
+    AccountOwnSettings { key, own, discard }: AccountOwnSettings,
+    patience: std::time::Duration,
+) -> Result<crate::account::home::OwnSettings, ProtocolError> {
+    use crate::{account::registry::patiently, agent::Provider, host::client::lifecycle_refusal};
+
+    let deadline = std::time::Instant::now() + patience;
+    let registry = patiently(patience, || store.try_load())
+        .map_err(|error| lifecycle_refusal(error.into()))?;
+    if !registry.contains_managed_home(homes, Provider::Codex, key) || registry.is_archived(key) {
+        return Err(ProtocolError::new(
+            ProtocolErrorCode::InvalidRequest,
+            "This account is no longer on the device",
+            false,
+        ));
+    }
+    crate::host::account_lifecycle::ensure_paths(host, [homes.path(Provider::Codex, key)])?;
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    patiently(left, || {
+        let _changing = own
+            .is_some()
+            .then(|| homes.try_lifecycle_lock())
+            .transpose()?;
+        match own {
+            None => homes.own_settings(key, system),
+            Some(true) => homes.keep_own_settings(key, system),
+            Some(false) => homes.share_settings(key, system, discard),
+        }
+    })
+    .map_err(|error| lifecycle_refusal(error.into()))
 }
 
 /// Non-secret model catalog across configured providers and accounts, admitted
@@ -479,4 +569,106 @@ pub(super) fn route_chat(
         },
     )?;
     reply::<ChatAccountRoute>(frame, proof, routed, Vec::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::{
+        account::{
+            Account,
+            home::{CodexConfig, Homes, OwnSettings},
+            registry::{Registered, Store},
+        },
+        agent::Provider,
+        host::account_lifecycle::Reservation,
+    };
+
+    /// Own settings go on and off for an account in use, and are left alone
+    /// while it is being changed and once it is archived.
+    #[test]
+    fn own_settings_change_only_for_an_account_in_use() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("system");
+        std::fs::create_dir(&system).unwrap();
+        std::fs::write(system.join("config.toml"), "model = \"one\"\n").unwrap();
+        let homes = Homes::at(root.path().join("homes"));
+        let store = Store::at(root.path().join("registry"));
+        let host = Reservation::test_host();
+        let (key, home) = homes
+            .create_with_config(Provider::Codex, Some(&system), CodexConfig::Shared)
+            .unwrap();
+        let ask = |own| {
+            let request = AccountOwnSettings {
+                key,
+                own,
+                discard: false,
+            };
+            own_settings_of(
+                &host,
+                &homes,
+                &store,
+                &system,
+                request,
+                Duration::from_millis(30),
+            )
+        };
+        let refused = |own| ask(own).unwrap_err().message;
+        let state = |own| OwnSettings {
+            own,
+            differs: false,
+        };
+        assert!(refused(None).contains("no longer on the device"));
+
+        store
+            .update(|registry| {
+                let account = Registered {
+                    key,
+                    provider: Provider::Codex,
+                    linked_home: None,
+                    label: None,
+                    email: None,
+                    organization: None,
+                    added_at: 1,
+                };
+                registry.register(account, &[]).unwrap();
+            })
+            .unwrap();
+        assert_eq!(ask(None).unwrap(), state(false));
+        assert_eq!(ask(Some(true)).unwrap(), state(true));
+        assert_eq!(ask(None).unwrap(), state(true));
+        assert_eq!(ask(Some(false)).unwrap(), state(false));
+
+        // Another process that holds the list is waited for only so long.
+        for (held, code) in [
+            (store.lock(), ProtocolErrorCode::AccountRegistryBusy),
+            (
+                homes.lifecycle_lock(),
+                ProtocolErrorCode::AccountLifecycleBusy,
+            ),
+        ] {
+            let _held = held.unwrap();
+            let refusal = ask(Some(true)).unwrap_err();
+            assert_eq!(refusal.code, code);
+            assert!(refusal.message.contains("Try again in a moment"));
+        }
+        assert_eq!(ask(None).unwrap(), state(false));
+
+        let account = Account::managed(Provider::Codex, key, home.clone());
+        let reservation =
+            Reservation::test_install(&host, &[account], store.clone(), &homes).unwrap();
+        assert!(refused(Some(true)).contains("is being changed"));
+        drop(reservation);
+        assert_eq!(ask(None).unwrap(), state(false));
+
+        store
+            .update(|registry| {
+                assert!(registry.archive_duplicate(key, &Account::system(Provider::Codex)));
+            })
+            .unwrap();
+        assert!(refused(Some(true)).contains("no longer on the device"));
+        assert!(home.join("config.toml").is_symlink());
+    }
 }

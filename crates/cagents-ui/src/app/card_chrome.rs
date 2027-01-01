@@ -32,6 +32,7 @@ impl Cagents {
         self.card_index(id)
             .and_then(|index| self.durable.cards.get(index))
             .or_else(|| self.quick_chat.card(id))
+            .or_else(|| self.page_boxes.card(id))
     }
 
     pub(super) fn card_index(&self, id: CardId) -> Option<usize> {
@@ -42,7 +43,10 @@ impl Cagents {
     /// this clones the workspace while the writer thread holds the last snapshot.
     pub(super) fn card_state_mut(&mut self, id: CardId) -> Option<&mut CardState> {
         let Some(index) = self.card_index(id) else {
-            return self.quick_chat.card_mut(id);
+            return self
+                .quick_chat
+                .card_mut(id)
+                .or_else(|| self.page_boxes.card_mut(id));
         };
         Arc::make_mut(&mut self.durable).cards.get_mut(index)
     }
@@ -272,8 +276,6 @@ impl Cagents {
     /// narrower one must agree with.
     pub(super) fn project_workspace(&mut self, reconcile_row_selection: bool) -> Task<Message> {
         self.note_chat_readings();
-        let protections =
-            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("sidebar_selection", self.synchronize_sidebar_selection());
         projection_stage!("sidebar_channels", self.refresh_sidebar_channels());
         projection_stage!("decision_inbox", self.sync_decision_inbox_summary());
@@ -287,6 +289,8 @@ impl Cagents {
         }
         let worktree_owners =
             projection_stage!("worktree_panes", self.refresh_sidebar_worktree_panes());
+        let protections =
+            projection_stage!("worktree_protections", self.sync_worktree_protections());
         projection_stage!("candidates_pane", self.refresh_candidates_pane());
         // Ahead of the rebind, which pins what the inspector drawing source
         // control chose: a pane that has just arrived, closed or taken focus

@@ -643,7 +643,17 @@ fn ask_device<E: From<String>>(
     match send(Operation::Repository(request))? {
         Reply::Repository(encoded) => serde_json::from_str(&encoded)
             .map_err(|error| format!("The device's answer could not be read: {error}").into()),
-        _ => Err("Unexpected device response".to_owned().into()),
+        other => {
+            tracing::warn!(
+                reply = other.kind_name(),
+                "unexpected device reply for repository request"
+            );
+            Err(
+                "Couldn't read the reply from the other computer. Try again, or update cagents if the two computers run different versions."
+                    .to_owned()
+                    .into(),
+            )
+        }
     }
 }
 

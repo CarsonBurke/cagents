@@ -92,9 +92,12 @@ pub fn hairline(theme: &Theme) -> Color {
     mix(
         base(theme),
         theme.current_container().on.into(),
-        0.12 * rule_strength(theme),
+        HAIRLINE * rule_strength(theme),
     )
 }
+
+/// How far a [`hairline`] leans from its surface toward the ink.
+const HAIRLINE: f32 = 0.12;
 
 /// How strongly shell rules paint relative to the theme's own divider. The
 /// theme's divider is tuned for cosmic's boxed widgets; between panes that
@@ -232,17 +235,22 @@ pub fn control_surface_border(theme: &Theme) -> Color {
     })
 }
 
-/// Resting 1px border of a field a person types in.
+/// Resting 1px border of a field a person types in: a [`hairline`] that, as
+/// the field's own fill, stands off whichever surface the field is on.
 pub fn field_edge(theme: &Theme) -> Color {
-    control_edge(theme).unwrap_or_else(|| hairline(theme))
+    control_edge(theme).unwrap_or_else(|| field_edge_disabled(theme))
+}
+
+/// [`field_edge`] of a field that can't be typed in now.
+pub fn field_edge_disabled(theme: &Theme) -> Color {
+    ink_tint(theme, HAIRLINE * rule_strength(theme))
 }
 
 /// [`field_edge`] under the pointer.
 pub fn field_edge_hovered(theme: &Theme) -> Color {
-    let on: Color = theme.current_container().on.into();
     match control_edge(theme) {
-        Some(edge) => mix(edge, on, 0.3),
-        None => mix(base(theme), on, 0.24),
+        Some(edge) => mix(edge, theme.current_container().on.into(), 0.3),
+        None => ink_tint(theme, 0.24),
     }
 }
 
@@ -733,11 +741,14 @@ pub fn activity_color(theme: &Theme) -> Color {
 }
 
 /// Something needs the user before it can go on: an agent waiting for
-/// permission, an answer or input, or stopped by a usage limit; or a caution
-/// the user should weigh. A failure is [`destructive_color`]. Never a count,
-/// routine progress or a durable fact such as uncommitted changes. The stock
-/// themes paint it yellow, an amber on a light theme
+/// permission, an answer or input, or stopped by a usage limit; or a loss
+/// the user should weigh before they confirm. A failure is
+/// [`destructive_color`]. Never a count, routine progress, a budget running
+/// low, a setting that is off or a durable fact such as uncommitted changes.
+/// The stock themes paint it yellow, an amber on a light theme
 /// (`settings::shell_palette`).
+///
+/// It appears once for one thing: on its mark or on its words, not both.
 ///
 /// This is the tone at the strength of a mark: a glyph, a frame or a gauge.
 /// Text in it takes [`warning_text`], which keeps it legible.
@@ -749,6 +760,10 @@ pub fn success_color(theme: &Theme) -> Color {
     theme.cosmic().success.base.into()
 }
 
+/// A failure the user needs to know about, or what a press destroys. Never an
+/// ordinary end, such as a closed pull request, a deleted file or a budget
+/// that is used up; a removed line of a diff has its own [`removed_text`]. Like
+/// [`warning_color`], it is on the mark or on the words, not both.
 pub fn destructive_color(theme: &Theme) -> Color {
     theme.cosmic().destructive.base.into()
 }
@@ -878,7 +893,8 @@ pub fn timeline_text(theme: &Theme) -> text::Style {
     ink(timeline_color(theme))
 }
 
-/// Text that reports a failure the reader is expected to act on.
+/// Text that says what waits for the reader, or what they would lose, where no
+/// mark beside it has [`warning_color`].
 pub fn warning_text(theme: &Theme) -> text::Style {
     ink(tone_text_color(theme, warning_color(theme)))
 }
@@ -978,7 +994,8 @@ fn luminance(color: Color) -> f32 {
     0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
 }
 
-/// Text that reports an error the reader has to correct.
+/// Text that reports a failure, where no mark beside it has
+/// [`destructive_color`].
 pub fn destructive_text(theme: &Theme) -> text::Style {
     ink(destructive_color(theme))
 }
@@ -1053,29 +1070,10 @@ pub fn added_line_wash(theme: &Theme) -> Color {
     }
 }
 
-/// Where a budget stops being a detail and becomes a decision.
-///
-/// Below the first threshold the figure is background. Above the second the
-/// reader has to compact or lose the thread, so detailed budget bars use the
-/// tone the shell uses for everything else that is about to go wrong.
+/// How full a budget is once it is low, and once it is nearly gone. Being low is
+/// ordinary, so it is said in quiet text.
 pub const BUDGET_WARNING: f32 = 0.75;
 pub const BUDGET_CRITICAL: f32 = 0.9;
-
-/// The tone a budget that is `used` full is drawn in.
-///
-/// Detailed usage bars carry this urgency at every level. Compact radial
-/// gauges stay neutral while healthy, so a row of accounts does not become a
-/// row of competing colors, and take the warning or destructive tone only
-/// once their budget is in trouble.
-pub fn budget_tone(used: f32) -> fn(&Theme) -> Color {
-    if used > BUDGET_CRITICAL {
-        destructive_color
-    } else if used > BUDGET_WARNING {
-        warning_color
-    } else {
-        accent_color
-    }
-}
 
 /// Every theme the shell can be given, by name: the desktop's own, those it
 /// makes from its high-contrast ones, and each the settings offer.
@@ -1321,13 +1319,7 @@ mod tests {
     fn a_control_stands_off_every_surface_by_the_same_step() {
         let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
         for (name, theme) in every_theme() {
-            for (place, surface) in [
-                ("the pane", base(&theme)),
-                ("a card", raised(&theme)),
-                ("a component", component_base(&theme)),
-                ("a dialog", dialog_base(&theme)),
-                ("a popover", crate::design::floating_fill(&theme)),
-            ] {
+            for (place, theme, surface) in surfaces(&theme) {
                 let shown = [
                     lift_disabled(&theme),
                     lift(&theme),
@@ -1343,6 +1335,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Each surface a control can stand on, by name, and the theme it is drawn
+    /// with there: the sidebar is a layer of its own.
+    fn surfaces(theme: &Theme) -> [(&'static str, Theme, Color); 7] {
+        let mut sidebar = theme.clone();
+        sidebar.layer = cosmic::cosmic_theme::Layer::Primary;
+        let on_pane = |place, surface| (place, theme.clone(), surface);
+        [
+            on_pane("the pane", base(theme)),
+            on_pane("a card", raised(theme)),
+            on_pane("a sunken surface", sunken(theme)),
+            on_pane("a component", component_base(theme)),
+            on_pane("a dialog", dialog_base(theme)),
+            on_pane("a popover", crate::design::floating_fill(theme)),
+            ("the sidebar", sidebar.clone(), base(&sidebar)),
+        ]
+    }
+
+    /// A field is a shallower well than a control's lift, so its edge shows
+    /// where it is on every surface, and more so under the pointer.
+    #[test]
+    fn a_field_shows_on_every_surface() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let shown = [
+                    crate::ui_controls::field::well(&theme),
+                    field_edge(&theme),
+                    field_edge_hovered(&theme),
+                ]
+                .map(|color| contrast(over(surface, color), surface));
+                let [fill, edge, hovered] = shown;
+                assert!(
+                    1.04 <= fill && fill < edge && edge < hovered,
+                    "{name} on {place}: {shown:?}"
+                );
+            }
+        }
+    }
+
+    /// What a button says reads on its fill in every state, on whichever
+    /// surface it stands, in a theme with as little room as Nord too.
+    #[test]
+    fn a_controls_label_reads_on_its_fill() {
+        let over = |surface: Color, fill: Color| mix(surface, Color { a: 1.0, ..fill }, fill.a);
+        let mut faint = Vec::new();
+        for (name, theme) in every_theme() {
+            for (place, theme, surface) in surfaces(&theme) {
+                let ink: Color = theme.current_container().on.into();
+                for (state, fill) in [
+                    ("at rest", lift(&theme)),
+                    ("under the pointer", lift_hovered(&theme)),
+                    ("held down", lift_pressed(&theme)),
+                ] {
+                    let ratio = contrast(ink, over(surface, fill));
+                    if ratio < TEXT_CONTRAST {
+                        faint.push(format!("{name} on {place} {state}: {ratio:.2}"));
+                    }
+                }
+            }
+        }
+        assert!(faint.is_empty(), "{}", faint.join("\n"));
     }
 
     /// A checkbox's empty tile has no outline, so its fill alone has to show
@@ -1471,23 +1526,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Detailed budget bars share these thresholds, so a budget that has
-    /// crossed one must not still be drawn as background.
-    #[test]
-    fn a_budget_changes_tone_where_it_becomes_a_decision() {
-        // Resolvers are compared by address, because the tone is a function of
-        // the fraction and a theme is not available in a unit test.
-        let tone = |used: f32| budget_tone(used) as *const () as usize;
-        let accent = accent_color as fn(&Theme) -> Color as *const () as usize;
-        let warning = warning_color as fn(&Theme) -> Color as *const () as usize;
-        let destructive = destructive_color as fn(&Theme) -> Color as *const () as usize;
-        assert_eq!(tone(0.0), accent);
-        assert_eq!(tone(BUDGET_WARNING), accent);
-        assert_eq!(tone(BUDGET_WARNING + 0.01), warning);
-        assert_eq!(tone(BUDGET_CRITICAL), warning);
-        assert_eq!(tone(BUDGET_CRITICAL + 0.01), destructive);
-        assert_eq!(tone(1.0), destructive);
     }
 }

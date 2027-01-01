@@ -28,7 +28,7 @@ use crate::{
         state::{ClientId, watchers::SharedWatchers},
     },
     model::{HostSessionProof, TerminalId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode, ServerMessage},
+    terminal_ipc::{ProtocolError, ServerMessage},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -160,11 +160,7 @@ impl ChatStream {
             ));
         }
         if !self.subscribers.contains_key(&client) {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                "Client is not attached to this chat",
-                false,
-            ));
+            return Err(super::not_attached());
         }
         Ok(())
     }

@@ -314,8 +314,16 @@ fn first_loaded<'m, 'a>(message: &str, named: &'m [Named<'a>]) -> Option<&'m Nam
     if message.starts_with(COMMAND_SIGIL) {
         return named.first().filter(|first| first.start == 0).filter(apart);
     }
-    // `!`, and a `$` or `$$` before a space, run a shell command.
-    let escaped = message.starts_with('!')
+    if opens_shell_command(message) {
+        return None;
+    }
+    named.iter().find(apart)
+}
+
+/// Whether oh-my-pi runs `message` as a shell command or as code rather than
+/// reading it: one that opens with `!`, or with `$` or `$$` before a space.
+pub fn opens_shell_command(message: &str) -> bool {
+    message.starts_with('!')
         || message
             .strip_prefix("$$")
             .or_else(|| message.strip_prefix('$'))
@@ -323,11 +331,7 @@ fn first_loaded<'m, 'a>(message: &str, named: &'m [Named<'a>]) -> Option<&'m Nam
                 rest.chars()
                     .next()
                     .is_none_or(|next| matches!(next, ' ' | '\t' | '\n' | '\r'))
-            });
-    if escaped {
-        return None;
-    }
-    named.iter().find(apart)
+            })
 }
 
 /// Whether the conversation has permissions for a client's own controls to

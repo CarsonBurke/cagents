@@ -76,7 +76,10 @@ impl Runtime {
             self.file_suggestions
                 .candidates(&self.session.launch.recipe.working_directory, &token.query)
         } else {
-            completion::candidates(&self.snapshot, &token)
+            self.page_completions(&token.query)
+                .filter(|_| token.sigil == completion::COMMAND_SIGIL)
+                .chain(completion::candidates(&self.snapshot, &token))
+                .collect()
         };
         token.fit(&rows);
         (!rows.is_empty()).then_some((token, rows))
@@ -146,6 +149,7 @@ impl Runtime {
     /// Puts `insertion` over `token` as one edit of the draft, which ends any
     /// history browsing.
     pub(in crate::app) fn apply_completion(&mut self, token: &completion::Token, insertion: &str) {
+        let insertion = self.words_of(insertion);
         let before = self.composer.selection_span();
         let inline = self.inline_references();
         if let Some(change) = completion::apply(&mut self.composer, token, insertion) {
@@ -184,11 +188,7 @@ impl Runtime {
             if !self
                 .attachments
                 .iter()
-                .any(|old| match (&old.reference, &attachment.reference) {
-                    (Some(a), Some(b)) => a.id == b.id && a.device == b.device,
-                    (None, None) => old.path == attachment.path,
-                    _ => false,
-                })
+                .any(|old| old.is_same_file(&attachment))
             {
                 self.attachments.push(attachment);
             }
@@ -990,19 +990,25 @@ impl Runtime {
 
     /// Only a provider-confirmed exit ends the queue. A disconnected owner
     /// can still be running, even while the pane offers to reconnect.
-    pub(in crate::app) fn restore_exited_queue(&mut self) -> bool {
+    pub(super) fn restore_exited_queue(&mut self, returned: &mut ReturnedQueueMessages) -> bool {
         let snapshot = self.latest_snapshot();
         if self.complete_exit_queue
             || !snapshot.exited
+            || snapshot.queued_messages.is_empty()
             || self.session.closes_without_hosted_actor()
         {
             return false;
         }
 
+        let mut session = self.session.clone();
+        if session.launch.session_id.is_none() {
+            session.launch.session_id = snapshot.session_id.clone();
+        }
         self.restore_confirmed_queue(
             &snapshot,
-            &snapshot.queued_messages,
+            &[QueueForDraft::of(&session, &snapshot.queued_messages)],
             RecoveredDelivery::for_provider_exit(self.session.launch.provider),
+            returned,
         )
     }
 
@@ -1011,14 +1017,14 @@ impl Runtime {
     pub(super) fn restore_confirmed_queue(
         &mut self,
         snapshot: &Snapshot,
-        queue: &[chat::QueuedMessage],
+        queues: &[QueueForDraft<'_>],
         delivery: RecoveredDelivery,
+        returned: &mut ReturnedQueueMessages,
     ) -> bool {
-        if queue.is_empty() {
+        if queues.iter().all(|queue| queue.messages.is_empty()) {
             return false;
         }
         let source = self.session.id;
-        let mut restored = Vec::new();
         let mut receipt_changed = false;
         if self
             .restored_queue
@@ -1027,31 +1033,34 @@ impl Runtime {
         {
             self.restored_queue = None;
         }
-        for message in queue {
-            // The conversation also shows a message that may not have gone,
-            // which it can't keep: the draft can.
-            let doubted = chat::may_not_have_gone_id(&message.id);
-            if !self.queue_taken_back(&message.id)
-                && (!queue_message_in_history(snapshot, message)
-                    || snapshot.items.iter().any(|item| item.id == doubted))
-            {
-                restored.push(message.clone());
-            }
-            if !message.editable {
-                continue;
-            }
-            let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
-                source,
-                ids: Vec::new(),
-            });
-            receipt_changed |= receipt.remember(&message.id);
-        }
-        let changed = receipt_changed || !restored.is_empty();
-        if let Some((text, attachments, notice)) = RestoredWaiting::collect(&restored, delivery) {
+        let restored = RestoredWaiting::collect_queues(
+            queues,
+            delivery,
+            Some((self.target.card, returned)),
+            |message| {
+                // The conversation also shows a message that may not have gone,
+                // which it can't keep: the draft can.
+                let doubted = chat::may_not_have_gone_id(&message.id);
+                let wanted = !self.queue_taken_back(&message.id)
+                    && (!queue_message_in_history(snapshot, message)
+                        || snapshot.items.iter().any(|item| item.id == doubted));
+                if message.editable {
+                    let receipt = self.restored_queue.get_or_insert_with(|| RestoredQueue {
+                        source,
+                        ids: Vec::new(),
+                    });
+                    receipt_changed |= receipt.remember(&message.id);
+                }
+                wanted
+            },
+        );
+        if let Some((text, attachments, notice)) = restored {
             self.insert_recovered_queue(&text, attachments);
             self.restored_waiting = Some(notice.including(self.restored_waiting.take()));
+            true
+        } else {
+            receipt_changed
         }
-        changed
     }
 
     /// Puts away what the composer says of a stopped chat's queue. A message
@@ -1150,10 +1159,21 @@ impl Runtime {
     /// Returns to the composer the messages a provider that did not come back
     /// was holding. They are never sent from here: the provider may have
     /// started on any of them before it went, so the reader decides.
-    pub(in crate::app) fn restore_waiting(&mut self, messages: Vec<chat::QueuedMessage>) {
-        if let Some((text, attachments, notice)) =
-            RestoredWaiting::collect(&messages, RecoveredDelivery::Uncertain)
-        {
+    pub(super) fn restore_waiting(
+        &mut self,
+        messages: Vec<chat::QueuedMessage>,
+        returned: &mut ReturnedQueueMessages,
+    ) {
+        let mut source = self.session.clone();
+        if source.launch.session_id.is_none() {
+            source.launch.session_id = self.snapshot.session_id.clone();
+        }
+        if let Some((text, attachments, notice)) = RestoredWaiting::collect_queues(
+            &[QueueForDraft::of(&source, &messages)],
+            RecoveredDelivery::Uncertain,
+            Some((self.target.card, returned)),
+            |_| true,
+        ) {
             if !text.is_empty() || !attachments.is_empty() {
                 self.prepend_to_draft_with_selection(&text, attachments, true);
             }
@@ -1213,6 +1233,22 @@ impl Runtime {
         followup.until_connected = until_connected;
         followup.sent = until_connected
             .then(|| prompt::LocalPrompt::new(followup.text.clone(), followup.attachments.clone()));
+        // A fresh send on the way to another client's replacement must
+        // not carry messages held for the previous provider. Keep them in
+        // the box once the newly sent text leaves it. Doubtful deliveries
+        // already wait separately for the reader.
+        if until_connected && self.lost_attachment() && self.followups_stopped {
+            let earlier: Vec<_> = self
+                .followups
+                .extract_if(.., |held| {
+                    held.restored != Some(update_held::Restored::Doubtful)
+                })
+                .collect();
+            if !earlier.is_empty() {
+                let (text, attachments) = combine_followups(earlier.iter());
+                self.take_back(&text, attachments, PromptMode::Queue);
+            }
+        }
         self.followups.push(followup);
         // Written since any stop, it goes, and what waited for the reader
         // goes with it.
@@ -1617,10 +1653,13 @@ impl Runtime {
     /// The messages asked back whose text has not returned, in the order they
     /// waited. What the provider last said comes first: an answer, or that it
     /// ended with its queue, returns the text to the draft here.
-    pub(super) fn unanswered_take_backs(&mut self) -> Vec<chat::QueuedMessage> {
+    pub(super) fn unanswered_take_backs(
+        &mut self,
+        returned: &mut ReturnedQueueMessages,
+    ) -> Vec<chat::QueuedMessage> {
         let last = self.latest_snapshot();
         self.settle_recalls(&last);
-        self.restore_exited_queue();
+        self.restore_exited_queue(returned);
         let mut unanswered: Vec<_> = self
             .recalling
             .iter()
@@ -2587,6 +2626,7 @@ impl Runtime {
             attachments: Vec::new(),
             detached_attachments: Vec::new(),
             pictures_above: false,
+            page_commands: &[],
             reference_counts: None,
             composer_undo: draft_images::History::new(),
             caret_reference: None,
@@ -3521,7 +3561,7 @@ impl Runtime {
         query: &str,
         blank: bool,
     ) -> Vec<completion::Candidate<'_>> {
-        completion::candidates(
+        let named = completion::candidates(
             &self.snapshot,
             &completion::Token {
                 line: 0,
@@ -3532,10 +3572,26 @@ impl Runtime {
                 tail: String::new(),
                 leading: blank,
             },
-        )
-        .into_iter()
-        .filter(|row| !(row.kind == completion::Kind::Command && row.name == COMPACT_COMMAND))
-        .collect()
+        );
+        self.page_completions(query)
+            .chain(named.into_iter().filter(|row| {
+                !(row.kind == completion::Kind::Command && row.name == COMPACT_COMMAND)
+            }))
+            .collect()
+    }
+
+    /// The commands of the page that `query` finds. They write words in the
+    /// message, so they are offered wherever the caret is.
+    fn page_completions<'a>(
+        &'a self,
+        query: &str,
+    ) -> impl Iterator<Item = completion::Candidate<'a>> + use<'a> {
+        page_box::completions(self.page_commands, query)
+    }
+
+    /// What choosing `insertion` puts in this draft.
+    fn words_of<'a>(&self, insertion: &'a str) -> &'a str {
+        page_box::written(self.page_commands, insertion)
     }
 
     /// The `+` menu in the order it lists its entries, narrowed by its
@@ -3654,6 +3710,7 @@ impl Runtime {
     /// loads only a skill the message opens with. The caret stays with the
     /// words it was among.
     pub(in crate::app) fn name_in_draft(&mut self, insertion: &str, kind: completion::Kind) {
+        let insertion = self.words_of(insertion);
         let caret = self.composer.cursor().position;
         let at_caret = self.spaced_name(caret, insertion);
         // A message that opens with a command or a shell escape is read as
@@ -4157,6 +4214,9 @@ impl Runtime {
                 .is_some_and(|page| page.needs_viewport(self.scroll_memory.edge(None)))
             // A newly settled layout can put a held reader back at the end.
             || (self.window_held && self.sought.is_none())
+            // A hidden short pane whose requested page hasn't arrived still
+            // needs its deadline watch started once it becomes visible again.
+            || self.needs_history_space_watch()
     }
 
     pub(in crate::app) fn defer_history_hold(&mut self) {

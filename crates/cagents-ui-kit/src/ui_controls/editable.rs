@@ -30,6 +30,7 @@ pub struct TextInput<'a, Message> {
     on_focus: Option<Message>,
     combobox: Option<Combobox>,
     fresh_enter: bool,
+    keeps_lines: bool,
 }
 
 /// What a field that keeps focus while its keys move a highlight says of
@@ -98,7 +99,24 @@ impl<'a, Message: Clone + 'static> TextInput<'a, Message> {
             on_focus: None,
             combobox: None,
             fresh_enter: false,
+            keeps_lines: false,
         }
+    }
+    /// For a value that may be of several lines, such as a script, though one
+    /// shows: pasting keeps its line breaks and tabs, which it leaves out
+    /// otherwise.
+    pub fn keeps_lines(mut self) -> Self {
+        self.inner = self.inner.keeps_lines();
+        self.keeps_lines = true;
+        self
+    }
+    /// What of `value` goes in for a screen reader.
+    fn given(&self, value: &str) -> String {
+        let line = |ch| self.keeps_lines && matches!(ch, '\n' | '\t');
+        value
+            .chars()
+            .filter(|ch| !ch.is_control() || line(*ch))
+            .collect()
     }
     /// The search field of a picker that keeps keyboard focus while its
     /// keys move a highlight through the results in `listbox`: it reads as
@@ -566,14 +584,14 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                         }
                         (Action::SetValue, Some(ActionData::Value(value))) => {
                             state.select_all();
-                            let result = state.paste_text(&single_line(value));
+                            let result = state.paste_text(&self.given(value));
                             shell.publish(callback(result));
                             shell.invalidate_layout();
                         }
                         (Action::ReplaceSelectedText, Some(ActionData::Value(value)))
                             if !self.private =>
                         {
-                            let result = state.paste_text(&single_line(value));
+                            let result = state.paste_text(&self.given(value));
                             shell.publish(callback(result));
                             shell.invalidate_layout();
                         }
@@ -616,9 +634,6 @@ impl<Message: Clone + 'static> Widget<Message, Theme, Renderer> for TextInput<'_
                 .is_focused(),
         );
     }
-}
-fn single_line(value: &str) -> String {
-    value.chars().filter(|ch| !ch.is_control()).collect()
 }
 impl<'a, Message: Clone + 'static> From<TextInput<'a, Message>> for Element<'a, Message> {
     fn from(input: TextInput<'a, Message>) -> Self {
@@ -760,6 +775,194 @@ mod tests {
         );
         clipboard.reply("stale");
         assert!(send(&mut field, &mut tree, &mut clipboard, redraw()).is_empty());
+    }
+
+    /// A script pasted, typed over by a screen reader or added to by one is
+    /// the same script afterwards. Enter in a field of one line adds nothing.
+    #[test]
+    fn a_field_that_keeps_lines_takes_a_script_as_it_is() {
+        use cosmic::iced::keyboard::{self, Key, key::Named};
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let script = "if true; then\r\n\techo hi\u{1b}\r\nfi";
+        for (keeps, given) in [
+            (true, "if true; then\n\techo hi\nfi"),
+            (false, "if true; thenecho hifi"),
+        ] {
+            let make = || {
+                let field = TextInput::new("Command", "").on_input(|value| value);
+                if keeps { field.keeps_lines() } else { field }
+            };
+            for action in [Action::SetValue, Action::ReplaceSelectedText] {
+                let mut field = make();
+                let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+                let node = field.layout(
+                    &mut tree,
+                    &renderer,
+                    &layout::Limits::new(Size::ZERO, FIELD),
+                );
+                let data = Some(ActionData::Value(script.into()));
+                let layout = Layout::new(&node);
+                let sent = dispatch(&mut field, &mut tree, &renderer, layout, action, data);
+                assert_eq!(sent, [given]);
+            }
+
+            let mut field = make();
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let node = field.layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, FIELD),
+            );
+            let layout = Layout::new(&node);
+            dispatch(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                Action::Focus,
+                None,
+            );
+            let press = |key: Key, code, modifiers, text: Option<&str>| {
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    modified_key: key.clone(),
+                    key,
+                    physical_key: keyboard::key::Physical::Code(code),
+                    location: keyboard::Location::Standard,
+                    modifiers,
+                    text: text.map(Into::into),
+                    repeat: false,
+                })
+            };
+            let mut clipboard = DeferredClipboard::default();
+            let enter = press(
+                Key::Named(Named::Enter),
+                keyboard::key::Code::Enter,
+                keyboard::Modifiers::empty(),
+                Some("\r"),
+            );
+            assert!(point(&mut field, &mut tree, &mut clipboard, 1.0, enter).is_empty());
+            let paste = press(
+                Key::Character("v".into()),
+                keyboard::key::Code::KeyV,
+                keyboard::Modifiers::COMMAND,
+                None,
+            );
+            assert!(point(&mut field, &mut tree, &mut clipboard, 1.0, paste).is_empty());
+            clipboard.reply(script);
+            let sent = point(&mut field, &mut tree, &mut clipboard, 1.0, redraw());
+            assert_eq!(sent, [given]);
+
+            // One line copied whole is still one line.
+            let mut field = make();
+            tree.diff(&mut field as &mut dyn Widget<String, Theme, Renderer>);
+            let paste = press(
+                Key::Character("v".into()),
+                keyboard::key::Code::KeyV,
+                keyboard::Modifiers::COMMAND,
+                None,
+            );
+            assert!(point(&mut field, &mut tree, &mut clipboard, 1.0, paste).is_empty());
+            clipboard.reply("cat inbox\r\n");
+            let sent = point(&mut field, &mut tree, &mut clipboard, 1.0, redraw());
+            assert_eq!(sent, ["cat inbox"]);
+        }
+    }
+
+    /// Only the first of several lines shows. What is typed after a paste goes in
+    /// at the end of the last, so the caret isn't at the start of the field.
+    #[test]
+    fn the_caret_is_past_the_first_line_when_it_is_on_a_later_one() {
+        use cosmic::iced::core::InputMethod;
+
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let caret = |value: &'static str| {
+            let mut field = TextInput::new("Command", value)
+                .on_input(|value| value)
+                .keeps_lines();
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            tree.diff(&mut field as &mut dyn Widget<String, Theme, Renderer>);
+            let limits = layout::Limits::new(Size::ZERO, FIELD);
+            let node = field.layout(&mut tree, &renderer, &limits);
+            let layout = Layout::new(&node);
+            dispatch(
+                &mut field,
+                &mut tree,
+                &renderer,
+                layout,
+                Action::Focus,
+                None,
+            );
+            tree.children[0]
+                .state
+                .downcast_mut::<widget::text_input::State>()
+                .move_cursor_to_end();
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            field.update(
+                &mut tree,
+                &redraw(),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut clipboard::Null,
+                &mut shell,
+                &layout.bounds(),
+            );
+            let InputMethod::Enabled { cursor, .. } = shell.input_method() else {
+                panic!("the field has the keyboard");
+            };
+            cursor.x
+        };
+        assert!(caret("set -eu") > caret(""));
+        for later in ["set -eu\ncat inbox", "set -eu\r\ncat inbox"] {
+            assert_eq!(caret(later), caret("set -eu"));
+        }
+    }
+
+    /// Typing at the end of the line that shows stays on that line, though a
+    /// line break follows it.
+    #[test]
+    fn typing_before_a_line_break_stays_there() {
+        let mut value = "cd x\n".to_owned();
+        let mut tree = typed_tree(&value);
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        for (typed, wanted) in [("", "cd x\n"), ("y", "cd xy\n"), ("z", "cd xyz\n")] {
+            let mut field = TextInput::new("Name", value.clone())
+                .on_input(|value| value)
+                .keeps_lines();
+            tree.diff(&mut field as &mut dyn Widget<String, Theme, Renderer>);
+            if typed.is_empty() {
+                let limits = layout::Limits::new(Size::ZERO, FIELD);
+                let node = field.layout(&mut tree, &renderer, &limits);
+                let layout = Layout::new(&node);
+                let focus = Action::Focus;
+                dispatch(&mut field, &mut tree, &renderer, layout, focus, None);
+                tree.children[0]
+                    .state
+                    .downcast_mut::<widget::text_input::State>()
+                    .move_cursor_to("cd x".len());
+                continue;
+            }
+            let press = type_event(typed);
+            let sent = point(&mut field, &mut tree, &mut clipboard::Null, 1.0, press);
+            assert_eq!(sent, [wanted]);
+            value = wanted.to_owned();
+        }
+    }
+
+    fn type_event(text: &str) -> Event {
+        use cosmic::iced::keyboard::{self, Key};
+
+        Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character(text.into()),
+            modified_key: Key::Character(text.into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyY),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: Some(text.into()),
+            repeat: false,
+        })
     }
 
     /// The desktop's primary selection, answered at once.
@@ -1103,36 +1306,41 @@ mod tests {
             rectangles.into_rectangles()
         };
 
-        let mut field = TextInput::new("Name", "find").on_input(|value| value);
-        let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
-        let rectangles = destinations(&mut field, &mut tree);
-        let [destination] = &rectangles[..] else {
-            panic!("one field is one destination");
-        };
-        // The other application deletes what it drags once it is moved.
-        assert_eq!(destination.actions, DndAction::Copy);
-        assert_eq!(destination.preferred, DndAction::Copy);
-        let mime_type = "text/plain;charset=utf-8".to_owned();
-        let sent: Vec<_> = [
-            OfferEvent::Enter {
-                x: destination.rectangle.x + 1.0,
-                y: destination.rectangle.y + 1.0,
-                mime_types: vec![mime_type.clone()],
-                surface: DndSurface(std::sync::Arc::new(NoWindow)),
-            },
-            OfferEvent::Drop,
-            OfferEvent::Data {
-                data: b"re\nsult ".to_vec(),
-                mime_type,
-            },
-        ]
-        .into_iter()
-        .flat_map(|event| {
-            let event = Event::Dnd(DndEvent::Offer(Some(destination.id), event));
-            point(&mut field, &mut tree, &mut clipboard::Null, 1.0, event)
-        })
-        .collect();
-        assert_eq!(sent, ["result find"]);
+        for (keeps, dropped) in [(false, "result find"), (true, "re\nsult find")] {
+            let mut field = TextInput::new("Name", "find").on_input(|value| value);
+            if keeps {
+                field = field.keeps_lines();
+            }
+            let mut tree = Tree::new(&field as &dyn Widget<String, Theme, Renderer>);
+            let rectangles = destinations(&mut field, &mut tree);
+            let [destination] = &rectangles[..] else {
+                panic!("one field is one destination");
+            };
+            // The other application deletes what it drags once it is moved.
+            assert_eq!(destination.actions, DndAction::Copy);
+            assert_eq!(destination.preferred, DndAction::Copy);
+            let mime_type = "text/plain;charset=utf-8".to_owned();
+            let sent: Vec<_> = [
+                OfferEvent::Enter {
+                    x: destination.rectangle.x + 1.0,
+                    y: destination.rectangle.y + 1.0,
+                    mime_types: vec![mime_type.clone()],
+                    surface: DndSurface(std::sync::Arc::new(NoWindow)),
+                },
+                OfferEvent::Drop,
+                OfferEvent::Data {
+                    data: b"re\nsult ".to_vec(),
+                    mime_type,
+                },
+            ]
+            .into_iter()
+            .flat_map(|event| {
+                let event = Event::Dnd(DndEvent::Offer(Some(destination.id), event));
+                point(&mut field, &mut tree, &mut clipboard::Null, 1.0, event)
+            })
+            .collect();
+            assert_eq!(sent, [dropped]);
+        }
 
         let mut disabled: TextInput<'_, String> = TextInput::new("Name", "find");
         let mut tree = Tree::new(&disabled as &dyn Widget<String, Theme, Renderer>);

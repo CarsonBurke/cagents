@@ -40,6 +40,18 @@ pub enum Run {
     Inline { advance: u32, minimum: u32 },
 }
 
+impl Run {
+    /// A formula `advance` em wide. A table can scroll as display math does,
+    /// so even one in its line shrinks no further than that.
+    pub fn formula(advance: f32) -> Self {
+        let advance = advance * 100.0;
+        Self::Inline {
+            advance: advance.ceil() as u32,
+            minimum: (advance * crate::math::DISPLAY_MIN_SCALE).ceil() as u32,
+        }
+    }
+}
+
 /// What a run of a cell's text is set in, as far as its width goes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Face {

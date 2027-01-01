@@ -46,6 +46,11 @@ pub(super) const NOT_ADMITTED_ERROR: u16 = 188;
 /// the daemon's older-client policy).
 pub const ANTIGRAVITY_AND_MUSE: u16 = 191;
 
+/// The first protocol whose `Provider` names OpenCode. A client before it has
+/// no encoding for `Provider::OpenCode`, so messages naming it are refused or
+/// withheld for older peers.
+pub const OPENCODE: u16 = 336;
+
 /// The first protocol whose account usage readings carry reset inventories and
 /// reported plan details. An earlier client is sent the reading without them.
 pub const PLAN_AND_RESET_READINGS: u16 = 184;
@@ -179,6 +184,14 @@ pub const NEXT_PERMISSION_MODE: u16 = 332;
 
 pub fn before_next_permission_mode<T>(_: &T) -> bool {
     encoding_before(NEXT_PERMISSION_MODE)
+}
+
+/// A client before this cannot distinguish a parent turn's grant from one
+/// held by its subagent. It still receives the next mode.
+pub const GRANTED_ACCESS: u16 = 335;
+
+pub fn before_granted_access<T>(_: &T) -> bool {
+    encoding_before(GRANTED_ACCESS)
 }
 
 /// The first protocol whose snapshots distinguish an unreported ACP model's
@@ -402,11 +415,24 @@ pub const TERMINAL_CLIPBOARD_WRITES: u16 = 328;
 pub struct WithoutTrailing<D> {
     inner: D,
     omitted: usize,
+    keep_names: bool,
 }
 
 impl<D> WithoutTrailing<D> {
     pub(crate) fn new(inner: D, omitted: usize) -> Self {
-        Self { inner, omitted }
+        Self {
+            inner,
+            omitted,
+            keep_names: false,
+        }
+    }
+
+    /// Some named capabilities recorded the original struct with field
+    /// names. Keep that shape for the tracer. Postcard reads the same fields
+    /// either way, but earlier capabilities recorded a positional tuple.
+    pub(crate) fn keeping_names(mut self) -> Self {
+        self.keep_names = true;
+        self
     }
 }
 
@@ -415,12 +441,16 @@ impl<'de, D: serde::Deserializer<'de>> serde::Deserializer<'de> for WithoutTrail
 
     fn deserialize_struct<V: serde::de::Visitor<'de>>(
         self,
-        _name: &'static str,
+        name: &'static str,
         fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, Self::Error> {
-        self.inner
-            .deserialize_tuple(fields.len().saturating_sub(self.omitted), visitor)
+        let len = fields.len().saturating_sub(self.omitted);
+        if self.keep_names {
+            self.inner.deserialize_struct(name, &fields[..len], visitor)
+        } else {
+            self.inner.deserialize_tuple(len, visitor)
+        }
     }
 
     fn deserialize_any<V: serde::de::Visitor<'de>>(
@@ -453,6 +483,40 @@ pub fn before_history_extents<T>(_: &T) -> bool {
 thread_local! {
     /// The older protocol this thread is decoding a message from.
     static DECODING_FROM: Cell<Option<u16>> = const { Cell::new(None) };
+    /// The older protocol of the peer this thread is encoding a message for,
+    /// kept separate from fixed-shape `Recorded<T, PROTOCOL>` layout scopes so
+    /// newer `Provider` variants still encode for current peers while remaining
+    /// withheld from peers that predate them.
+    static PEER_PROTOCOL: Cell<Option<u16>> = const { Cell::new(None) };
+}
+
+/// Runs `encode` with this thread encoding for a peer of `protocol`, scoping
+/// peer-capability checks such as [`peer_before`] without changing fixed-shape
+/// capability layouts.
+pub(crate) fn with_peer_protocol<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
+    struct Restore(Option<u16>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PEER_PROTOCOL.set(self.0);
+        }
+    }
+    let older = (protocol < PROTOCOL_VERSION).then_some(protocol);
+    let _restore = Restore(PEER_PROTOCOL.replace(older));
+    encode()
+}
+
+/// Runs `encode` with this thread encoding struct fields in `protocol`'s fixed
+/// layout while preserving the enclosing peer protocol for [`peer_before`].
+pub(crate) fn encoding_layout<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
+    cagents_repository::peer_encoding::encoding_for(
+        (protocol < PROTOCOL_VERSION).then_some(protocol),
+        encode,
+    )
+}
+
+/// Whether the peer being encoded for predates `protocol`.
+pub(crate) fn peer_before(protocol: u16) -> bool {
+    PEER_PROTOCOL.get().is_some_and(|older| older < protocol)
 }
 
 /// Runs `encode` with this thread encoding for a client of `protocol`, so that
@@ -465,10 +529,7 @@ thread_local! {
 /// write to a client must serialize inside this scope (as
 /// `ServerEnvelopeRef::serialize` does).
 pub fn encoding_for<R>(protocol: u16, encode: impl FnOnce() -> R) -> R {
-    cagents_repository::peer_encoding::encoding_for(
-        (protocol < PROTOCOL_VERSION).then_some(protocol),
-        encode,
-    )
+    with_peer_protocol(protocol, || encoding_layout(protocol, encode))
 }
 
 /// Runs `decode` with this thread decoding a message from a peer of
@@ -512,6 +573,21 @@ mod tests {
             host_incarnation: "incarnation".into(),
         };
         let mut cases = vec![
+            (
+                ProtocolError::new(
+                    ProtocolErrorCode::UntraceableChatOwner,
+                    "Diagnostic wording",
+                    false,
+                ),
+                "untraceable_chat_owner",
+                vec![
+                    (CANDIDATE_LINE_PROTOCOL, ProtocolErrorCode::InvalidRequest),
+                    (230, ProtocolErrorCode::InvalidRequest),
+                    (231, ProtocolErrorCode::UnprovenChatOwner),
+                    (332, ProtocolErrorCode::UnprovenChatOwner),
+                    (334, ProtocolErrorCode::UntraceableChatOwner),
+                ],
+            ),
             (
                 ProtocolError::new(ProtocolErrorCode::StoreBusy, "database is locked", true),
                 "store_busy",
@@ -683,6 +759,53 @@ mod tests {
         }
     }
 
+    /// A queued draft comes back on the same response as a refused resume.
+    /// The older client must still be able to read both, without a second call.
+    #[test]
+    fn an_untraceable_owner_is_restated_conservatively_inside_a_queued_resume() {
+        use crate::terminal_ipc::{
+            ExitedQueuePage, ServerEnvelope, ServerEnvelopeRef, ServerResponse, read_frame,
+            write_frame,
+        };
+        let proof = crate::model::HostSessionProof {
+            host_session_id: "queued-resume".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let source = crate::model::TerminalId::new();
+        let queued = ExitedQueuePage {
+            receipt: uuid::Uuid::new_v4(),
+            total: 3,
+            offset: 0,
+            bytes: vec![1, 2, 3],
+        };
+        let reply = |code| ServerMessage::Response {
+            response: ServerResponse::ChatResumePreparedWithQueue {
+                source,
+                queued: Some(queued.clone()),
+                prepared: Err(ProtocolError::new(code, "Diagnostic wording", false)),
+            },
+        };
+        for (version, expected) in [
+            (332, ProtocolErrorCode::UnprovenChatOwner),
+            (334, ProtocolErrorCode::UntraceableChatOwner),
+        ] {
+            let mut frame = Vec::new();
+            write_frame(
+                &mut frame,
+                &ServerEnvelopeRef {
+                    version,
+                    request_id: Some(17),
+                    proof: &proof,
+                    message: &reply(ProtocolErrorCode::UntraceableChatOwner),
+                },
+            )
+            .unwrap();
+            let decoded: ServerEnvelope = read_frame(&mut frame.as_slice()).unwrap().unwrap();
+            assert_eq!(decoded.message, reply(expected), "at protocol {version}");
+        }
+    }
+
     #[test]
     fn an_older_client_reads_usage_without_resets_or_plan_details() {
         use crate::account::{
@@ -781,6 +904,11 @@ mod tests {
             plan_turn: Some(4),
             returned_draft: Some("Then the tests".into()),
             next_permission_mode: Some("readOnly".into()),
+            granted_access: Some(crate::chat::permission_mode::GrantedAccess {
+                holder: crate::chat::permission_mode::GrantHolder::Both,
+                turn_mode: Some("readOnly".into()),
+                workspace_edits: false,
+            }),
             refused_permission_mode: Some("plan".into()),
             left_to_do: Some("{}".into()),
             fork_made: Some(crate::chat::ForkMade {
@@ -839,6 +967,8 @@ mod tests {
             RETURNED_DRAFTS,
             NEXT_PERMISSION_MODE - 1,
             NEXT_PERMISSION_MODE,
+            GRANTED_ACCESS - 1,
+            GRANTED_ACCESS,
         ] {
             let bytes = encoding_for(protocol, || {
                 postcard::to_stdvec(&(&snapshot, 42_u8)).unwrap()
@@ -870,6 +1000,9 @@ mod tests {
             }
             if protocol < RETURNED_DRAFTS {
                 expected.returned_draft = None;
+            }
+            if protocol < GRANTED_ACCESS {
+                expected.granted_access = None;
             }
             if protocol < NEXT_PERMISSION_MODE {
                 expected.next_permission_mode = None;
@@ -907,6 +1040,7 @@ mod tests {
         json.as_object_mut().unwrap().remove("history");
         json.as_object_mut().unwrap().remove("plan_turn");
         json.as_object_mut().unwrap().remove("returned_draft");
+        json.as_object_mut().unwrap().remove("granted_access");
         json.as_object_mut().unwrap().remove("next_permission_mode");
         json.as_object_mut()
             .unwrap()
@@ -917,6 +1051,7 @@ mod tests {
         assert_eq!(legacy.history, HistoryExtent::default());
         assert_eq!(legacy.plan_turn, None);
         assert_eq!(legacy.returned_draft, None);
+        assert_eq!(legacy.granted_access, None);
         assert_eq!(legacy.next_permission_mode, None);
         assert_eq!(legacy.refused_permission_mode, None);
         assert_eq!(legacy.left_to_do, None);

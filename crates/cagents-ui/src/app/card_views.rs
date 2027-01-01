@@ -680,8 +680,9 @@ impl Cagents {
                 self.command_pane_view()
             }
             Some(CardRuntime::Automations) => self.automation_ui.view().map(Message::AutomationUi),
-            Some(CardRuntime::Work) => self
-                .candidates_ui
+            Some(CardRuntime::Work) => self.page_with_box(
+                &chat_ui::selection_box::Candidates,
+                self.candidates_ui
                 .view(
                     &self.work_ui,
                     crate::candidates_ui::Folders {
@@ -692,6 +693,7 @@ impl Cagents {
                     &self.daemon_health_ui.health,
                 )
                 .map(Message::CandidatesUi),
+            ),
             Some(CardRuntime::Completed) => {
                 self.ended_terminal_placeholder(id, self.ended_terminal(id))
             }
@@ -938,9 +940,11 @@ impl Cagents {
                                     crate::ui_controls::button::secondary(label)
                                 }
                             };
+                            let elsewhere =
+                                self.card_elsewhere(id) || crate::device::selected().is_some();
                             if !waiting_for_chat_start && let Some(blocked) = self
                                 .blocked_failure(id)
-                                .filter(|blocked| blocked.reopen.reopens())
+                                .filter(|blocked| blocked.reopen.reopens_from(elsewhere))
                             {
                                 let label = blocked.reopen.reopen_label();
                                 controls.push(

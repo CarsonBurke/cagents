@@ -18,31 +18,100 @@ use crate::model::{ConfirmedQueueSource, KeptChatDraft, SentAfter, UnconfirmedMe
 /// oldest give way, and the chat closed last always keeps its own.
 const KEPT_ATTACHMENT_BYTES: usize = if cfg!(test) { 1 << 20 } else { 256 << 20 };
 
-/// The conversation a queue was left in: what stays the same when reopening it
-/// gives its chat another ID.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) struct QueueConversation {
-    provider: Provider,
-    session: String,
-    working_directory: PathBuf,
+/// A message taken anywhere in this window stays taken. Only a saved
+/// recipient may make that true of the next window too.
+#[derive(Default)]
+pub(super) struct ReturnedQueueMessages {
+    taken: HashMap<QueueConversation, HashSet<String>>,
+    pub(super) drafts: Arc<HashMap<CardId, DraftedQueue>>,
 }
 
-impl QueueConversation {
-    /// None until the provider has named the conversation.
-    pub(super) fn of(session: &chat::Session) -> Option<Self> {
-        Self::named(session, session.launch.session_id.as_deref())
+impl ReturnedQueueMessages {
+    pub(super) fn restore(&mut self, card: CardId, receipt: DraftedQueue) {
+        self.taken
+            .entry(receipt.conversation.clone())
+            .or_default()
+            .extend(receipt.ids.iter().cloned());
+        Arc::make_mut(&mut self.drafts).insert(card, receipt);
     }
 
-    fn confirmed(proof: &ConfirmedQueueSource) -> Option<Self> {
-        Self::named(&proof.source, proof.confirmed_session.as_deref())
+    pub(super) fn take(
+        &mut self,
+        card: CardId,
+        conversation: &QueueConversation,
+        id: &str,
+    ) -> bool {
+        if !conversation.follows_account_moves() || !DraftedQueue::valid_id(id) {
+            return true;
+        }
+        if !self
+            .taken
+            .entry(conversation.clone())
+            .or_default()
+            .insert(id.to_owned())
+        {
+            return false;
+        }
+        let receipt = Arc::make_mut(&mut self.drafts)
+            .entry(card)
+            .or_insert_with(|| DraftedQueue::new(conversation.clone()));
+        if &receipt.conversation != conversation {
+            *receipt = DraftedQueue::new(conversation.clone());
+        }
+        receipt.remember(id.to_owned());
+        true
     }
 
-    fn named(session: &chat::Session, name: Option<&str>) -> Option<Self> {
-        Some(Self {
-            provider: session.launch.provider,
-            session: name?.to_owned(),
-            working_directory: session.launch.recipe.working_directory.clone(),
-        })
+    fn move_draft(&mut self, from: CardId, to: CardId) {
+        if from == to || !self.drafts.contains_key(&from) {
+            return;
+        }
+        let receipts = Arc::make_mut(&mut self.drafts);
+        let moved = receipts.remove(&from).expect("the draft's receipt");
+        if let Some(current) = receipts.get_mut(&to)
+            && current.conversation == moved.conversation
+        {
+            for id in moved.ids {
+                current.remember(id);
+            }
+        } else {
+            receipts.insert(to, moved);
+        }
+    }
+
+    /// Drop the durable association once the reader has emptied the composer.
+    /// An in-progress reopen keeps its draft until it has a saved recipient.
+    pub(super) fn checkpoint(
+        &mut self,
+        state: &mut Arc<WorkspaceState>,
+        pending: &HashSet<CardId>,
+    ) {
+        let kept = |card: &CardId| {
+            pending.contains(card)
+                || state.chat_drafts.contains_key(card)
+                || state.chat_draft_attachments.contains_key(card)
+                || state
+                    .kept_chat_drafts
+                    .get(card)
+                    .is_some_and(|draft| !draft.text.is_empty() || !draft.attachments.is_empty())
+        };
+        if self.drafts.keys().any(|card| !kept(card)) {
+            Arc::make_mut(&mut self.drafts).retain(|card, _| kept(card));
+        }
+        if !Arc::ptr_eq(&state.drafted_chat_queues, &self.drafts)
+            && !(state.drafted_chat_queues.is_empty() && self.drafts.is_empty())
+        {
+            Arc::make_mut(state).drafted_chat_queues = Arc::clone(&self.drafts);
+        }
+    }
+}
+
+impl Cagents {
+    /// The files a device didn't receive and the messages the draft did
+    /// receive both follow the text, even when its pane changes.
+    pub(super) fn move_draft_recovery(&mut self, from: CardId, to: CardId) {
+        self.chat_ui.returned_queue_messages.move_draft(from, to);
+        self.carried.move_unread_attachments(from, to);
     }
 }
 
@@ -429,7 +498,7 @@ impl Cagents {
             .attachments_left_unsent(from)
             .or_else(|| self.chat_ui.kept_attachments.get(&origin).cloned());
         draft.unsent_attachments = unsent.is_some();
-        self.carried.move_unread_attachments(from, origin);
+        self.move_draft_recovery(from, origin);
         self.forget_archived_work(from);
         if self.durable.returned_chat_queues.contains_key(&origin)
             && let Some(queues) = Arc::make_mut(&mut self.durable)
@@ -543,7 +612,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.kept_attachments.remove(&from) {
             self.chat_ui.kept_attachments.insert(to, unsent);
         }
-        self.carried.move_unread_attachments(from, to);
+        self.move_draft_recovery(from, to);
     }
 
     /// Key the draft separately from the pane, whose saved descriptor is
@@ -575,7 +644,7 @@ impl Cagents {
         {
             return KeptWork::Nothing;
         }
-        self.carried.move_unread_attachments(card, origin);
+        self.move_draft_recovery(card, origin);
         self.record_kept_draft(origin, draft, unsent)
     }
 
@@ -1007,30 +1076,6 @@ impl Cagents {
         returned
     }
 
-    /// What of `source`'s receipt `messages` no draft has taken yet, now taken.
-    /// A move to another account keeps together what the conversation left
-    /// before and since, under its new ID, also where a draft already took the
-    /// earlier ones and the service had yet to hear of it. Like
-    /// [`Self::settle_queue_under_other_ids`], this goes by message ID only
-    /// within one conversation.
-    pub(super) fn take_unreturned_messages(
-        &mut self,
-        source: &chat::Session,
-        mut messages: Vec<chat::QueuedMessage>,
-    ) -> Vec<chat::QueuedMessage> {
-        if matches!(source.launch.provider, Provider::Claude | Provider::Codex)
-            && let Some(conversation) = QueueConversation::of(source)
-        {
-            let returned = self
-                .chat_ui
-                .returned_queue_messages
-                .entry(conversation)
-                .or_default();
-            messages.retain(|message| returned.insert(message.id.clone()));
-        }
-        messages
-    }
-
     pub(super) fn checkpoint_returned_chat_queue(
         &mut self,
         origin: CardId,
@@ -1101,14 +1146,20 @@ impl Cagents {
             _ => self.chat_ui.parked.get_mut(&winner),
         };
         let delivery = RecoveredDelivery::for_provider_exit(destination.launch.provider);
+        let returned = [QueueForDraft::of(destination, &messages)];
         if let Some(runtime) = runtime {
             if runtime.session.id != destination.id {
                 return false;
             }
             let snapshot = runtime.latest_snapshot();
-            runtime.restore_confirmed_queue(&snapshot, &messages, delivery);
+            runtime.restore_confirmed_queue(
+                &snapshot,
+                &returned,
+                delivery,
+                &mut self.chat_ui.returned_queue_messages,
+            );
         } else {
-            self.restore_saved_exit_queue(winner, destination.id, &messages, delivery);
+            self.restore_saved_exit_queue(winner, destination.id, &returned, delivery);
         }
 
         if let Some(key) = key {
@@ -1272,7 +1323,7 @@ impl Cagents {
             if let Some(unsent) = unsent {
                 self.put_kept_attachments(card, unsent);
             }
-            self.carried.move_unread_attachments(*origin, card);
+            self.move_draft_recovery(*origin, card);
         }
         self.recently_closed
             .retain(|(closed, _)| !origins.iter().any(|(_, origin)| *origin == closed.id));
@@ -1581,7 +1632,10 @@ impl Cagents {
             self.restore_saved_exit_queue(
                 closed,
                 proof.source.id,
-                &draft.waiting,
+                &[QueueForDraft {
+                    messages: &draft.waiting,
+                    conversation: QueueConversation::confirmed(&proof),
+                }],
                 RecoveredDelivery::for_provider_exit(proof.source.launch.provider),
             );
             checkpoint.restored_queue = self.chat_ui.restored_queues.remove(&closed);
@@ -1663,7 +1717,7 @@ impl Cagents {
         if let Some(unsent) = self.chat_ui.unsent_attachments.remove(&source) {
             self.chat_ui.unsent_attachments.insert(card, unsent);
         }
-        self.carried.move_unread_attachments(source, card);
+        self.move_draft_recovery(source, card);
         if let Some(held) = self.chat_ui.held_for_update.remove(&source) {
             self.chat_ui
                 .held_for_update
@@ -2377,12 +2431,16 @@ pub(in crate::app) mod tests {
             snapshot.queued_messages = vec![cut.clone()];
             snapshot.exited = true;
         });
-        app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .restore_exited_queue(&mut Default::default());
         assert_eq!(app.draft_to_keep(card, None).waiting, [cut]);
 
         drop(app.handle_chat_ui(Action::DismissRestoredWaiting(target)));
         assert!(app.draft_to_keep(card, None).waiting.is_empty());
-        app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+        app.chat_runtime_mut(target)
+            .unwrap()
+            .restore_exited_queue(&mut Default::default());
         assert_eq!(chat_runtime(&app, card).restored_waiting, None);
     }
 
@@ -2424,7 +2482,9 @@ pub(in crate::app) mod tests {
                 snapshot.exited = true;
             });
             if told {
-                app.chat_runtime_mut(target).unwrap().restore_exited_queue();
+                app.chat_runtime_mut(target)
+                    .unwrap()
+                    .restore_exited_queue(&mut Default::default());
             }
             if pane_first {
                 retire(&mut app, channel, card);
@@ -2722,11 +2782,8 @@ pub(in crate::app) mod tests {
             start,
             Err(chat::StartFailure::retry("The connection was lost.")),
         );
-        assert!(matches!(
-            app.cards.get(&reopened),
-            Some(CardRuntime::Failed(_))
-        ));
-        drop(app.update(Message::RetryCard(reopened)));
+        let target = chat_runtime(&app, reopened).target;
+        drop(app.update(Message::ChatUi(Action::Reconnect(target))));
         assert!(app.chat_ui.attempt(reopened).is_some());
 
         drop(app.update(Message::EndCard(reopened)));

@@ -93,21 +93,24 @@ impl PortablePermission {
     pub fn resolve(self, provider: Provider) -> Result<&'static str, String> {
         match (self, provider) {
             (Self::ReadOnly, Provider::Claude) => Ok(READ_ONLY),
-            (Self::ReadOnly, Provider::Antigravity) => Ok("plan"),
+            (Self::ReadOnly, Provider::Antigravity | Provider::OpenCode) => Ok("plan"),
             (Self::ReadOnly, Provider::Codex) => Ok("untrusted/read-only"),
-            (Self::ReadOnly, Provider::Muse | Provider::Omp) => Err(format!(
+            (Self::ReadOnly, Provider::Muse) => Ok(crate::agent::muse::READ_ONLY),
+            (Self::ReadOnly, Provider::Omp) => Err(format!(
                 "{} has no read-only permission mode; choose {}",
                 provider.label(),
                 provider.permission_mode_choices()
             )),
-            (Self::Ask, Provider::Claude | Provider::Antigravity) => Ok("default"),
+            (Self::Ask, Provider::Claude | Provider::Antigravity | Provider::OpenCode) => {
+                Ok("default")
+            }
             (Self::Ask, Provider::Codex) => Ok("untrusted/workspace-write"),
             (Self::Ask, Provider::Muse) => Ok("manual"),
             (Self::Ask, Provider::Omp) => Ok("always-ask"),
             (Self::Edit, Provider::Claude | Provider::Antigravity) => Ok("acceptEdits"),
             (Self::Edit, Provider::Codex) => Ok("on-request/workspace-write"),
             (Self::Edit, Provider::Omp) => Ok("write"),
-            (Self::Edit, Provider::Muse) => Err(format!(
+            (Self::Edit, Provider::Muse | Provider::OpenCode) => Err(format!(
                 "{} has no edit-only permission mode; choose {}",
                 provider.label(),
                 provider.permission_mode_choices()
@@ -117,6 +120,11 @@ impl PortablePermission {
             }
             (Self::Full, Provider::Codex) => Ok("never/danger-full-access"),
             (Self::Full, Provider::Omp) => Ok("yolo"),
+            (Self::Full, Provider::OpenCode) => Err(format!(
+                "{} has no full-access permission mode; choose {}",
+                provider.label(),
+                provider.permission_mode_choices()
+            )),
         }
     }
 }
@@ -311,6 +319,11 @@ impl Mode {
             Provider::Antigravity if value == BYPASS => {
                 Some(Self::Acp(Claude::BypassPermissions, BYPASS))
             }
+            // Muse's read-only mode pairs `denyUnmatched` with tool-withholding
+            // server switches (`--disable-write --disable-shell`).
+            Provider::Muse if value == crate::agent::muse::READ_ONLY => {
+                Some(Self::Acp(Claude::ReadOnly, crate::agent::muse::READ_ONLY))
+            }
             // A terminal alias, such as Muse's `untrusted`, names its meaning.
             provider if provider.is_acp() => {
                 let meaning = provider.acp()?.mode_meaning(value);
@@ -327,6 +340,9 @@ impl Mode {
     /// The mode of `provider` that [`Self::name`] calls `name`.
     fn named(provider: Provider, name: &str) -> Option<Self> {
         match provider {
+            Provider::Muse if name == crate::agent::muse::READ_ONLY => {
+                Some(Self::Acp(Claude::ReadOnly, crate::agent::muse::READ_ONLY))
+            }
             // By meaning only, so an agent's own alias of one meaning cannot
             // be read as another. Antigravity's bypass switch is named by its
             // meaning too.
@@ -372,7 +388,7 @@ impl Mode {
             // These deny what they would otherwise ask about.
             Self::Codex(Approval::Never, _)
             | Self::Claude(Claude::ReadOnly | Claude::DontAsk)
-            | Self::Acp(Claude::DontAsk, _) => false,
+            | Self::Acp(Claude::ReadOnly | Claude::DontAsk, _) => false,
             mode => mode.tier() < Tier::Full,
         }
     }
@@ -1010,7 +1026,11 @@ impl Ceiling {
             (_, Some(Mode::Codex(_, sandbox @ (Sandbox::ReadOnly | Sandbox::WorkspaceWrite)))) => {
                 Some(format!("inside Codex's {} sandbox", sandbox.name()))
             }
-            (_, Some(_)) | (Some(Provider::Claude | Provider::Omp | Provider::Muse), None) => None,
+            (_, Some(_))
+            | (
+                Some(Provider::Claude | Provider::Omp | Provider::Muse | Provider::OpenCode),
+                None,
+            ) => None,
             (Some(provider), None) => Some(format!(
                 "in a {} mode cagents can't confirm, which may keep it in a sandbox",
                 provider.label()
@@ -1776,6 +1796,10 @@ fn launched_mode(
             }
             let acp = provider.acp()?;
             let named = last(&[acp.mode_option]).flatten();
+            // Only the options cagents launches Muse with make it read-only.
+            if provider == Provider::Muse && named == Some(crate::agent::muse::READ_ONLY) {
+                return None;
+            }
             let meaning = acp.mode_meaning(named.unwrap_or(acp.default_mode));
             // Its bypass is the switch above, never a value of its mode
             // option.
@@ -1959,6 +1983,10 @@ fn terminal_options(provider: Provider, arguments: &[String]) -> Option<Vec<(&st
             "--echo-delay-ms" | "--image" => Some(Value),
             // Its optional value reads as a prompt.
             "--worktree" | "-w" => Some(Switch),
+            _ => None,
+        },
+        Provider::OpenCode => match flag {
+            "--version" | "-v" | "--help" | "-h" => Some(Switch),
             _ => None,
         },
     })?;

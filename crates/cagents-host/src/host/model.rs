@@ -121,6 +121,7 @@ mod terminal_conversations;
 pub(in crate::host) use terminal_conversations::TerminalAccount;
 mod terminal_owners;
 mod terminal_retention;
+pub(in crate::host) use terminal_retention::initial_window_pin;
 pub(in crate::host) mod terminal_sources;
 #[cfg(test)]
 mod view_cost_bench;
@@ -452,6 +453,12 @@ impl ReadonlySnapshot<'_> {
 
     pub(in crate::host) fn conversations_ran(&self) -> Result<Vec<usage::Ran>, String> {
         usage::conversations_ran(self.db)
+    }
+
+    pub(in crate::host) fn automation_names(
+        &self,
+    ) -> Result<std::collections::HashMap<uuid::Uuid, String>, String> {
+        usage::automation_names(self.db)
     }
 
     pub(in crate::host) fn names_directory(&self, directories: &[&Path]) -> Result<bool, String> {

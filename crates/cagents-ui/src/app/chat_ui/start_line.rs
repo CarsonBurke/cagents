@@ -202,20 +202,39 @@ impl Phase {
 
     /// Whether the window can close or update over this, as the next one puts
     /// the chat back just the same. One whose card already names what its
-    /// conversation became can't be left before that has answered.
+    /// conversation became, or that carries recovery or a user-initiated
+    /// transition, can't be left before that has answered.
     pub(super) fn can_be_left(&self) -> bool {
-        self.waits_in_line()
-            && !matches!(self, Self::Starting(attempt) if attempt.shared_attachment.is_some())
+        match self {
+            Self::Starting(attempt) => {
+                matches!(
+                    attempt.intent,
+                    chat::Intent::Restore
+                        | chat::Intent::RestoreExisting
+                        | chat::Intent::OpenHistory
+                ) && attempt.recovery.is_none()
+                    && attempt.shared_attachment.is_none()
+                    && !attempt.upgrade_committed
+                    && !attempt.upgrade_unsaved
+                    && !attempt.resume_committed
+            }
+            Self::SavingDraft { .. }
+            | Self::SavingHistoryResume(_)
+            | Self::Returning { .. }
+            | Self::Closing { .. } => false,
+        }
     }
 }
 
 impl State {
-    /// Whether a chat is changing hands. One that only stands in the line
-    /// isn't: the window can close or update, and the next one starts it.
+    /// Whether a chat is changing hands. One that only reconnects to what its
+    /// card already names isn't: the window can close or update, and the next
+    /// one puts it back just the same.
     pub(in crate::app) fn transition_pending(&self) -> bool {
         self.phases.values().any(|phase| !phase.can_be_left())
             || !self.abandoned.is_empty()
             || !self.retiring.is_empty()
+            || !self.rebinding.is_empty()
     }
 
     /// Gives up the starts of `cards` that have yet to begin, before what
@@ -274,6 +293,7 @@ impl Cagents {
         self.workspace.visibility(card).is_some()
             || self.chrome_ui.workspace_switcher_preview == Some(card)
             || self.quick_chat.shown_card() == Some(card)
+            || self.page_box_on_screen(card)
     }
 
     /// Whether a chat the reader looks at has yet to connect. One that waits
@@ -666,6 +686,51 @@ mod tests {
                 panic!("it must not connect");
             };
             assert_eq!(failure.message, GIVEN_UP);
+        }
+    }
+
+    /// Reconnecting a visible chat to its saved conversation (as happens right
+    /// after the background service is replaced) must not block updating or
+    /// version takeover, whereas user-initiated starts and handoffs still do.
+    #[test]
+    fn a_visible_chat_reconnecting_after_service_replacement_does_not_block_update() {
+        let (mut app, _, session) = window_with_a_hidden_chat();
+        let shown = app.workspace.focused().unwrap();
+        app.card_state_mut(shown).unwrap().kind = CardKind::Chat(session.clone());
+
+        for intent in [
+            chat::Intent::Restore,
+            chat::Intent::RestoreExisting,
+            chat::Intent::OpenHistory,
+        ] {
+            let _start = app.start_chat(shown, session.clone(), intent, None, false);
+            assert!(
+                app.chat_ui.phases.contains_key(&shown),
+                "{intent:?} is in flight"
+            );
+            assert_eq!(stands(&app, shown), None, "visible chat starts at once");
+            assert!(
+                !app.chat_ui.transition_pending(),
+                "{intent:?} must not falsely block update"
+            );
+            assert!(!app.chat_ui.holds_window_close());
+            assert_eq!(app.window_update_blocker(), None);
+            app.chat_ui.phases.remove(&shown);
+        }
+
+        for intent in [
+            chat::Intent::Start,
+            chat::Intent::RetryStart,
+            chat::Intent::Resume,
+        ] {
+            let _start = app.start_chat(shown, session.clone(), intent, None, false);
+            assert!(
+                app.chat_ui.transition_pending(),
+                "{intent:?} must still block update"
+            );
+            assert!(app.chat_ui.holds_window_close());
+            assert!(app.window_update_blocker().is_some());
+            app.chat_ui.phases.remove(&shown);
         }
     }
 }

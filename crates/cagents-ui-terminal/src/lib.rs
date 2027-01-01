@@ -6,7 +6,7 @@ mod widget;
 
 pub use widget::{
     ClipboardPaste, ReviewInputBarrier, SnapshotPreview, TerminalWidget, TerminalWidgetCommand,
-    drop_faces_without_advances, monospace_font,
+    monospace_font,
 };
 
 cagents::test_binary_setup!();

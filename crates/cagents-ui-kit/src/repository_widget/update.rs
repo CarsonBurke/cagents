@@ -6,6 +6,20 @@ const MAX_DOCUMENT_DISCARDS: u8 = 3;
 
 impl RepositoryRuntime {
     pub fn update(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
+        self.apply_action(action)
+    }
+
+    /// A buffer that stopped being Markdown, as a reload or a chosen language
+    /// can make it, has no preview to stay in.
+    fn leave_absent_preview(&mut self) {
+        if self.markdown_mode == MarkdownMode::Preview
+            && matches!(&self.document, DocumentState::Editable(document) if !document.has_preview())
+        {
+            self.set_surface_mode(self.source_surface, MarkdownMode::Edit);
+        }
+    }
+
+    fn apply_action(&mut self, action: RepositoryAction) -> Task<RepositoryAction> {
         self.clear_resolved_operation_recovery();
         if let Some(authority) = action
             .recovery_authority()
@@ -42,6 +56,7 @@ impl RepositoryRuntime {
         );
         let over_diff = self.find_open && self.diff_text_visible();
         let task = self.update_inner(action);
+        self.leave_absent_preview();
         if opens_comparison {
             // One that was refused leaves nowhere to start for a later one.
             self.opens_at = None;
@@ -86,8 +101,6 @@ impl RepositoryRuntime {
         if self.preview_find.sync(
             document.preview_generation,
             &document.markdown_items,
-            &document.preview_text,
-            document.markdown,
             style,
             &self.find_query,
             self.find_options,

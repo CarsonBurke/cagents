@@ -104,15 +104,33 @@ enum Answers {
     While(Cause),
 }
 
+/// Visual tone of a note shown above the composer so routine progress and
+/// calm informational states don't flash yellow warning chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::app::chat_ui) enum NoteTone {
+    /// Work currently under way (starting a forked/edited chat, loading
+    /// earlier messages).
+    Progress,
+    /// Calm informational state (already stopping, returning to composer,
+    /// new-chat defaults).
+    Info,
+    /// Genuine refusal, missing tool, or condition the reader should watch.
+    Warning,
+}
+
 /// What a note that answers no draft describes, while it lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Cause {
     /// The first stop is on its way.
     Stopping,
+    /// A waiting message is already on its way back to the composer.
+    Returning,
     /// A waiting message is leaving the queue.
     Recalling,
     /// The held follow-up with this id is being sent.
     Sending(u64),
+    /// An earlier command must settle before the chat can reconnect.
+    Reopening(u64),
     /// The provider isn't running.
     ProviderStopped,
     /// Earlier messages are being loaded to find the reader's own in.
@@ -121,6 +139,18 @@ pub(super) enum Cause {
     StartingEdited,
     /// Another chat is being started from this one, edited or not.
     StartingAnother,
+}
+
+impl Cause {
+    fn tone(self) -> NoteTone {
+        match self {
+            Self::FindingOwnMessage | Self::StartingEdited | Self::StartingAnother => {
+                NoteTone::Progress
+            }
+            Self::Stopping | Self::Returning => NoteTone::Info,
+            Self::Recalling | Self::Sending(_) | Self::ProviderStopped => NoteTone::Warning,
+        }
+    }
 }
 
 /// A state of the pane the composer tells of until it ends.
@@ -169,6 +199,28 @@ impl Standing {
 
     fn same_kind(&self, other: &Self) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    fn tone(&self) -> NoteTone {
+        match self {
+            Self::Replaced(replaced) => {
+                if replaced.iter().any(|item| {
+                    matches!(
+                        item,
+                        crate::new_agents::Replaced::Permission { used: None, .. }
+                    )
+                }) {
+                    NoteTone::Warning
+                } else {
+                    NoteTone::Info
+                }
+            }
+            Self::Unshared
+            | Self::Held(_)
+            | Self::SendAgain
+            | Self::Unattached(_)
+            | Self::Unlisted { .. } => NoteTone::Warning,
+        }
     }
 }
 
@@ -257,8 +309,24 @@ impl Runtime {
         result
     }
 
+    /// The visual tone of what [`Self::composer_note_lines`] currently shows.
+    pub(in crate::app::chat_ui) fn composer_note_tone(&self) -> NoteTone {
+        if let Some((_, answers)) = self.active_attempt() {
+            return match answers {
+                Answers::While(cause) => cause.tone(),
+                Answers::Settling | Answers::Revision(_) | Answers::Waiting => NoteTone::Warning,
+            };
+        }
+        if self.shows_maybe_sent() {
+            return NoteTone::Warning;
+        }
+        self.shown_standing()
+            .next()
+            .map_or(NoteTone::Warning, |(state, _)| state.tone())
+    }
+
     /// The refusal of the last try, while the draft is still as it was tried.
-    fn attempt_note(&self) -> Option<&str> {
+    fn active_attempt(&self) -> Option<(&str, Answers)> {
         self.composer_notes
             .attempt
             .as_ref()
@@ -268,7 +336,12 @@ impl Runtime {
                 Answers::Waiting => true,
                 Answers::While(cause) => self.lasts(*cause),
             })
-            .map(|(note, _)| note.as_str())
+            .map(|(note, answers)| (note.as_str(), *answers))
+    }
+
+    /// The refusal of the last try, while the draft is still as it was tried.
+    fn attempt_note(&self) -> Option<&str> {
+        self.active_attempt().map(|(note, _)| note)
     }
 
     /// Why the draft as it stands was turned away when it was sent, didn't go
@@ -747,8 +820,12 @@ impl Runtime {
                     || self.commands.stopping()
                     || (self.stop_on_return.is_some() && self.reconnects_quietly())
             }
-            Cause::Recalling => self.awaits_recall(),
+            Cause::Returning | Cause::Recalling => self.awaits_recall(),
             Cause::Sending(id) => self.followup_sending(id),
+            Cause::Reopening(id) => self
+                .commands
+                .pending_change()
+                .is_some_and(|pending| pending.id == id),
             Cause::ProviderStopped => self.provider_stopped(),
             Cause::FindingOwnMessage => self.loads_for_own_message(),
             Cause::StartingEdited => self.starting_edited(),

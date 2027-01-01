@@ -879,6 +879,7 @@ fn missing_cli_controls_stay_visible_while_waiting_for_account_home_or_workspace
             Vec::new(),
             None,
             1.0,
+            None,
         )
     };
 
@@ -1032,6 +1033,7 @@ fn missing_cli_error_returns_to_transcript_when_closed_elsewhere() {
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let drawn = texts(&mut element, iced::Size::new(640.0, 800.0));
     assert!(
@@ -2380,8 +2382,7 @@ fn one_back_from_a_subagent_catches_up_with_what_they_missed() {
 
 /// A reply or prompt shorter than its Copy and time keeps those on one line,
 /// as wide as they are drawn alone, rather than wrapping them into the
-/// message's own width over the message (#7686): a prompt's beneath it, at
-/// the end of the row, and a reply's beside it.
+/// message's own width over the message (#7686), both beside it.
 #[test]
 fn a_message_shorter_than_its_actions_keeps_them_on_one_line() {
     use iced::advanced::Layout;
@@ -3223,7 +3224,7 @@ fn a_chat_was_last_active_at_the_newest_time_of_its_last_exchange() {
         item("answer", Assistant, Some(2)),
     ];
     let last = |rest: Vec<Arc<chat::Item>>| {
-        LastActive::of(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
+        chat::turn_outcome::last_active(&first.iter().cloned().chain(rest).collect::<Vec<_>>())
     };
     assert_eq!(last(vec![]), Some(2));
     // A notice is no work of the conversation's.
@@ -6423,6 +6424,40 @@ fn native_task_emits_nothing(task: Task<Message>) -> bool {
     empty
 }
 
+// Acknowledging a parent-history page request starts the history-space deadline
+// watch (`Action::HistorySpaceDue`) without issuing any widget scroll snap.
+fn native_task_emits_only_history_watch(task: Task<Message>, target: Target) -> bool {
+    use iced::futures::StreamExt;
+    let Some(mut stream) = iced::runtime::task::into_stream(task) else {
+        return false;
+    };
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let ok = executor.block_on(async {
+        let mut watches = 0usize;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while let Some(effect) = stream.next().await {
+                match effect {
+                    iced::runtime::Action::Output(cosmic::Action::App(Message::ChatUi(
+                        Action::HistorySpaceDue(watched, _),
+                    ))) if watched == target => {
+                        watches += 1;
+                    }
+                    _ => return false,
+                }
+            }
+            watches == 1
+        })
+        .await
+        .expect("history-space watch stream must settle under paused time")
+    });
+    executor.shutdown_background();
+    ok
+}
+
 #[test]
 fn native_paginated_latest_waits_for_newest_source_after_ack_and_preserves_child_and_failure_readers()
  {
@@ -6869,10 +6904,17 @@ fn native_deferred_latest_fetch_preserves_later_home_and_wheel_across_replacemen
             );
         }
         if expected.is_some() {
-            assert!(
-                native_task_emits_nothing(ack),
-                "resumed fetch cannot issue a new reader snap"
-            );
+            if matches!(case, "failure" | "child") {
+                assert!(
+                    native_task_emits_nothing(ack),
+                    "failed or child-selected fetch cannot issue a new reader snap or watch"
+                );
+            } else {
+                assert!(
+                    native_task_emits_only_history_watch(ack, target),
+                    "resumed fetch cannot issue a new reader snap"
+                );
+            }
         }
         if case == "failure" {
             assert_eq!(reader.frame().read().top, expected.unwrap());
@@ -8839,6 +8881,7 @@ fn lay_out_in_transition(
         Vec::new(),
         None,
         1.0,
+        None,
     );
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(width, 700.0));
     let probe = operated(
@@ -9455,6 +9498,18 @@ fn a_turn_that_edits_is_offered_no_edits() {
     };
     assert!(!offered(&runtime));
     Arc::make_mut(&mut runtime.snapshot).permission_mode = Some("untrusted/read-only".into());
+    assert!(offered(&runtime));
+
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.permission_mode = None;
+    snapshot.granted_access = Some(chat::permission_mode::GrantedAccess {
+        holder: chat::permission_mode::GrantHolder::Subagents,
+        turn_mode: Some("workspaceWrite".into()),
+        workspace_edits: false,
+    });
+    assert!(!offered(&runtime));
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.granted_access.as_mut().unwrap().turn_mode = Some("readOnly".into());
     assert!(offered(&runtime));
 }
 
@@ -15340,7 +15395,7 @@ fn request_texts(description: &str) -> Vec<String> {
         }];
     });
     let renderer = crate::app::tests::headless_renderer();
-    let mut element = runtime.requests_view(true, 960.0, 900.0, None);
+    let mut element = runtime.requests_view(true, true, 960.0, 900.0, None);
     let (mut tree, node) = laid_out(&mut element, &renderer, iced::Size::new(960.0, 900.0));
     operated(
         &mut element,
@@ -18873,6 +18928,200 @@ fn the_context_meter_falls_back_to_the_whole_window() {
             .starts_with("95% left before auto-compact · 14k of 300k tokens · ")
     );
     assert_eq!(ContextMeter::of(&crate::chat::Usage::default(), Left), None);
+}
+
+#[test]
+fn context_meter_tones_warn_and_escalate_in_both_used_and_left_modes() {
+    use crate::settings::AccountUsageDisplay::{Left, Used};
+
+    let at = |tokens| crate::chat::Usage {
+        context_tokens: tokens,
+        context_limit: 100_000,
+        ..Default::default()
+    };
+
+    for display in [Used, Left] {
+        // Healthy context stays neutral (accent ring, no warning tone).
+        let healthy = ContextMeter::of(&at(75_000), display).unwrap();
+        assert_eq!(healthy.tone, ContextTone::Normal, "{display:?} at 75%");
+        assert!(healthy.tone.ring_tone().is_none());
+
+        // Past BUDGET_WARNING (75% used / <25% left) takes the warning tone.
+        let warning = ContextMeter::of(&at(80_000), display).unwrap();
+        assert_eq!(warning.tone, ContextTone::Warning, "{display:?} at 80%");
+        assert!(warning.tone.ring_tone().is_some());
+
+        let edge_warning = ContextMeter::of(&at(90_000), display).unwrap();
+        assert_eq!(
+            edge_warning.tone,
+            ContextTone::Warning,
+            "{display:?} at 90%"
+        );
+
+        // Past BUDGET_CRITICAL (90% used / <10% left) takes the destructive tone.
+        let critical = ContextMeter::of(&at(95_000), display).unwrap();
+        assert_eq!(critical.tone, ContextTone::Critical, "{display:?} at 95%");
+        let theme = cosmic::Theme::dark();
+        assert_eq!(
+            critical.tone.ring_tone().unwrap().resolve(&theme),
+            design::destructive_color(&theme)
+        );
+        assert_eq!(
+            warning.tone.ring_tone().unwrap().resolve(&theme),
+            design::warning_color(&theme)
+        );
+    }
+
+    // Ring fill still matches the displayed label in each mode.
+    let near_full_used = ContextMeter::of(&at(95_000), Used).unwrap();
+    assert_eq!(near_full_used.figure, "95% used");
+    assert!((near_full_used.fraction - 0.95).abs() < 1e-4);
+    let near_full_left = ContextMeter::of(&at(95_000), Left).unwrap();
+    assert_eq!(near_full_left.figure, "5% left");
+    assert!((near_full_left.fraction - 0.05).abs() < 1e-4);
+}
+
+#[test]
+fn fork_chat_popover_bounds_many_branch_points_in_scrollable_menu_rows() {
+    use iced::advanced::{Layout, mouse};
+
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    runtime.session.launch.provider = Provider::Codex;
+    runtime.composer_actions = true;
+    runtime.branch_picker = true;
+    let snapshot = Arc::make_mut(&mut runtime.snapshot);
+    snapshot.ready = true;
+    snapshot.capabilities.branch = true;
+    snapshot.branch_points = (0..128)
+        .map(|i| chat::BranchPoint {
+            id: format!("turn-{i}"),
+            label: format!("Turn {i}: refactor step"),
+        })
+        .collect();
+
+    let (_, popup) = runtime
+        .composer_actions(false, false)
+        .expect("composer actions available");
+    let mut popup = popup.expect("fork picker popup open");
+    let renderer = crate::app::tests::headless_renderer();
+    let viewport = iced::Rectangle::with_size(iced::Size::new(600.0, 900.0));
+    let (mut tree, node) = laid_out(&mut popup, &renderer, viewport.size());
+    // With 128 branch points, the popover stays bounded by COMPOSER_MENU_CEILING
+    // plus its compact header and Back button instead of overflowing off-screen.
+    assert!(
+        node.size().height <= COMPOSER_MENU_CEILING + 180.0,
+        "fork popover must stay bounded with 128 branch points: {:?}",
+        node.size()
+    );
+    let accessible =
+        popup
+            .as_widget()
+            .a11y_nodes(Layout::new(&node), &tree, mouse::Cursor::Unavailable);
+    let back = button_bounds(&accessible, "Back").expect("Back button visible");
+    assert!(
+        back.y1 <= f64::from(node.size().height) + 1.0,
+        "Back button stays visible below the scroll area: {back:?} vs {:?}",
+        node.size()
+    );
+    let first = a11y_nodes(&accessible)
+        .map(iced_accessibility::A11yNode::node)
+        .find(|node| {
+            node.role() == iced_accessibility::accesskit::Role::ListBoxOption
+                && node.label() == Some("Turn 0: refactor step")
+        })
+        .and_then(|node| node.bounds())
+        .expect("first branch point reachable");
+    let mut messages = vec![];
+    click(
+        &mut popup,
+        &mut tree,
+        Layout::new(&node),
+        &renderer,
+        mouse::Cursor::Available(centre(first)),
+        &viewport,
+        &mut messages,
+    );
+    assert!(
+        matches!(
+            messages.as_slice(),
+            [Message::ChatUi(Action::Command(
+                target,
+                Command::Branch { id: Some(id) }
+            ))] if *target == runtime.target && id == "turn-0"
+        ),
+        "clicking a fork row dispatches Command::Branch: {messages:?}"
+    );
+}
+
+#[test]
+fn composer_note_tones_keep_progress_and_info_calm() {
+    let (mut runtime, _handle) = frame_cost::live_runtime(&[]);
+    let renderer = crate::app::tests::headless_renderer();
+    let size = iced::Size::new(520.0, 120.0);
+
+    // Routine progress notes take Progress tone instead of Warning.
+    runtime.copy_is_asked(true);
+    runtime.note_while(
+        composer_note::Cause::StartingEdited,
+        "Starting a new chat from before this message…",
+    );
+    assert_eq!(
+        runtime.composer_note_tone(),
+        composer_note::NoteTone::Progress
+    );
+    let mut progress_view = runtime.composer_note_view(None, true).unwrap();
+    let _ = laid_out(&mut progress_view, &renderer, size);
+    drop(progress_view);
+    runtime.copy_asked = None;
+
+    // Stopping info note takes Info tone instead of Warning.
+    {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = true;
+        snapshot.detail = chat::TURN_STOPPING.into();
+    }
+    runtime.note_while(
+        composer_note::Cause::Stopping,
+        "Claude Code is already stopping this turn.",
+    );
+    assert_eq!(runtime.composer_note_tone(), composer_note::NoteTone::Info);
+    let mut info_view = runtime.composer_note_view(None, true).unwrap();
+    let _ = laid_out(&mut info_view, &renderer, size);
+    drop(info_view);
+    {
+        let snapshot = Arc::make_mut(&mut runtime.snapshot);
+        snapshot.busy = false;
+        snapshot.detail.clear();
+    }
+
+    // New-chat fallback defaults (Standing::Replaced with a fallback) take Info.
+    runtime.clear_composer_notes();
+    runtime.snapshot = Arc::new(Snapshot::default());
+    runtime.connection = Connection::Draft;
+    runtime.note_replaced(vec![crate::new_agents::Replaced::Model {
+        provider: Provider::Codex,
+        chosen: "gpt-5.2".into(),
+        used: Some("GPT-5.5".into()),
+    }]);
+    assert_eq!(runtime.composer_note_tone(), composer_note::NoteTone::Info);
+
+    // A blocking replacement (Permission with used: None) still warns.
+    runtime.note_replaced(vec![crate::new_agents::Replaced::Permission {
+        provider: Provider::Claude,
+        chosen: "bypassPermissions".into(),
+        used: None,
+    }]);
+    assert_eq!(
+        runtime.composer_note_tone(),
+        composer_note::NoteTone::Warning
+    );
+
+    // Genuine attempt refusals stay Warning.
+    runtime.note_attempt("Codex can attach only images");
+    assert_eq!(
+        runtime.composer_note_tone(),
+        composer_note::NoteTone::Warning
+    );
 }
 
 /// A message held for the reader after a stop or a refusal is marked apart

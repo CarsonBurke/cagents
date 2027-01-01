@@ -1215,15 +1215,24 @@ fn the_reset_countdown_names_the_limit_it_is_of() {
         span_secs: Some(30 * 86_400),
         ..window(0.2, Some(now + 12 * 86_400))
     };
-    for (windows, left, tip) in [
-        (vec![session.clone()], "2h 14m", "5-hour: resets in 2h 14m"),
-        (vec![monthly], "12d", "Monthly: resets in 12d"),
+    let moment = |ahead: i64| account::format_local_moment(now + ahead, now);
+    for (limit, text, tip) in [
+        (
+            session,
+            "resets in 2h 14m",
+            format!("5-hour: resets {}", moment(2 * 3_600 + 14 * 60)),
+        ),
+        (
+            monthly,
+            "resets in 12d",
+            format!("Monthly: resets {}", moment(12 * 86_400)),
+        ),
     ] {
         app.account_ui
             .account_mut(&id)
             .unwrap()
             .usage_for_test()
-            .snapshot = Some(snapshot(windows, NOW));
+            .snapshot = Some(snapshot(vec![limit], NOW));
         let choices = app.account_ui.choices(AccountUsageDisplay::Left);
         let choice = choices.0[&Provider::Codex]
             .accounts
@@ -1233,45 +1242,8 @@ fn the_reset_countdown_names_the_limit_it_is_of() {
         let countdown = choice.resets_in.as_ref().unwrap();
         assert_eq!(
             (countdown.text.as_str(), countdown.tip.as_str()),
-            (left, tip)
+            (text, tip.as_str())
         );
-    }
-}
-
-/// Beside "updated yesterday", a bare `2h 14m` would read as part of it, so
-/// the countdown says there what it counts.
-#[test]
-fn a_countdown_after_an_old_figures_age_says_what_it_counts() {
-    let mut app = context_inspector_test_app(false);
-    app.account_ui.now_ms = NOW;
-    let id = app.account_ui.add_managed_fixture(Provider::Codex, 11_550);
-    let resets_at = unix_seconds(NOW) + 2 * 3_600 + 14 * 60;
-    for (observed_at, old, expected) in [
-        (NOW, false, "2h 14m"),
-        (
-            NOW - schedule::DISPLAY_STALE_AFTER - 1,
-            true,
-            "resets in 2h 14m",
-        ),
-    ] {
-        app.account_ui
-            .account_mut(&id)
-            .unwrap()
-            .usage_for_test()
-            .snapshot = Some(snapshot(vec![window(0.43, Some(resets_at))], observed_at));
-        let choices = app.account_ui.choices(AccountUsageDisplay::Left);
-        let choice = choices.0[&Provider::Codex]
-            .accounts
-            .iter()
-            .find(|choice| choice.id == id)
-            .unwrap();
-        assert_eq!(
-            choice.detail.contains(" · updated "),
-            old,
-            "{}",
-            choice.detail
-        );
-        assert_eq!(choice.resets_in.as_ref().unwrap().text, expected);
     }
 }
 
@@ -1693,8 +1665,11 @@ fn every_summary_of_an_account_leads_with_its_main_week() {
         assert_eq!(
             choice.resets_in,
             Some(&ResetCountdown {
-                text: reset.into(),
-                tip: format!("Weekly: resets in {reset}"),
+                text: format!("resets in {reset}"),
+                tip: format!(
+                    "Weekly: resets {}",
+                    account::format_local_moment(now + 5 * 86_400, now)
+                ),
             })
         );
         assert_eq!(
@@ -1834,7 +1809,7 @@ fn three_antigravity_accounts_lead_with_their_gemini_week_and_show_5h_second() {
     }
 
     // Used-up 5-hour with 48% of the week left: ring stays at 48% in Current
-    // color, and 5-hour says "out until …" in destructive ink.
+    // color, and 5-hour says "out until …".
     app.account_ui
         .account_mut(&acc2)
         .unwrap()
@@ -1995,7 +1970,7 @@ fn an_expired_limiting_window_stops_coloring_current_usage_as_exhausted() {
     let mode = AccountUsageDisplay::Left;
     let before = NOW - 1;
     // Before the session resets, the week keeps its own color and figure,
-    // while the spent session warns beside it in destructive ink.
+    // while the spent session says so beside it.
     assert_eq!(chip(account, "Codex", before, mode).text, "80% left");
     assert_eq!(chip(account, "Codex", before, mode).tone, ChipTone::Current);
     let before_shorter = shorter_summary(account, before, mode).unwrap();
@@ -2155,8 +2130,16 @@ fn a_chip_takes_the_warning_or_error_tone_as_its_account_runs_out() {
     assert_eq!(exhausted.tone, ChipTone::Exhausted);
     assert_eq!(exhausted.text, "Out of usage");
     assert_eq!(tone(0.95, UsageStatus::Ok).tone, ChipTone::Exhausted);
-    assert!(ChipTone::Current.color().is_none());
-    assert!(ChipTone::Exhausted.color().is_some());
+    // However little is left, its ring looks like any other current one.
+    for tone in [
+        ChipTone::Current,
+        ChipTone::Low,
+        ChipTone::Exhausted,
+        ChipTone::Attention,
+    ] {
+        assert!(tone.ring_tone().is_none(), "{tone:?}");
+    }
+    assert!(ChipTone::Stale.ring_tone().is_some());
 
     // Old figures stay muted however low they were.
     let mut old = snapshot(

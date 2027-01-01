@@ -116,6 +116,10 @@ const STRANDED_AGENT_GRACE: Duration = Duration::from_secs(120);
 const BACKGROUND_REPORT_GRACE: Duration = Duration::from_secs(2);
 const TRANSCRIPT_WRITE_GRACE: Duration = Duration::from_secs(5);
 const TRANSCRIPT_RETRY_MAX: Duration = Duration::from_secs(300);
+/// Delays between bounded retries of an automatic `get_context_usage` request
+/// when Claude returns a transient error or omits a positive `maxTokens`.
+const CONTEXT_USAGE_RETRY_DELAYS: [Duration; 2] =
+    [Duration::from_secs(10), Duration::from_secs(30)];
 /// How much of each recorded background task's summary a restored history
 /// keeps; a summary quotes a command that has no description.
 const RECORDED_SUMMARY_BYTES: usize = 4 * 1024;
@@ -185,6 +189,20 @@ pub(super) fn create_history_pages(
     ending: Option<u64>,
 ) -> Result<(ProcessSpec, Box<dyn Adapter>), super::SetupError> {
     create_inner(launch, None, true, Reading::Pages(ending))
+}
+
+pub(super) fn saved_transcript(
+    launch: &Launch,
+) -> Result<super::SavedTranscript, super::SetupError> {
+    let id = launch.session_id.as_deref().unwrap_or_default();
+    let (config, cwd) = History::locate(launch, id)?;
+    match History::transcript(&config, &cwd, id) {
+        Ok((path, _)) => Ok(super::SavedTranscript::At(path)),
+        Err(HistoryUnavailable::Missing(_)) => Ok(super::SavedTranscript::Missing),
+        Err(HistoryUnavailable::Unconfirmed(error) | HistoryUnavailable::Unreadable(error)) => {
+            Err(error)
+        }
+    }
 }
 
 pub(super) fn transcript_length(launch: &Launch) -> u64 {
@@ -1202,6 +1220,8 @@ struct Submission {
     /// Claude Code has reported this message as queued. Until then it is
     /// still being admitted, and a request to send it now would find nothing.
     admitted: bool,
+    /// When it did.
+    admitted_at: Option<Instant>,
     /// The courier steered it in from another session. It is not the
     /// person's to edit or remove, so it never joins the visible queue.
     courier: bool,
@@ -1219,6 +1239,13 @@ struct Submission {
     /// having said that it started. It may have run, so it never goes again
     /// by itself.
     missing: bool,
+}
+
+impl Submission {
+    fn admit(&mut self) {
+        self.admitted = true;
+        self.admitted_at.get_or_insert_with(Instant::now);
+    }
 }
 
 /// What becomes of a message being taken out of Claude Code's queue.
@@ -1733,6 +1760,8 @@ struct Claude {
     side_questions: bool,
     /// See [`SPARES_BACKGROUND_SINCE`].
     spares_background: bool,
+    /// See [`waiting_command`].
+    moves_commands: bool,
     /// The CLI's `system/init` advertises `interrupt_send_now_v1`. Any other
     /// CLI reads the same request as a plain interrupt, which would stop the
     /// turn and its background agents.
@@ -1991,7 +2020,11 @@ struct Claude {
     /// is that call's own progress, which its result settles, and never
     /// reaches the model. Moving it to the background makes it a background
     /// task like any other.
-    foreground_tasks: VecDeque<String>,
+    foreground_tasks: VecDeque<ForegroundCommand>,
+    /// The tasks of the commands cagents asked to move during this turn. A
+    /// Stop still ends them with it; once the turn is over they are background
+    /// commands like any other.
+    moved_commands: Vec<String>,
     /// How each background task a call started ended, by that call, oldest
     /// first: its status, the exit status its summary gave, and the summary.
     /// A replayed launch acknowledgement is settled from it.
@@ -2150,6 +2183,8 @@ struct Claude {
     context_model: Option<String>,
     context_result_window: Option<u64>,
     context_usage_stale: bool,
+    context_usage_retry_at: Option<Instant>,
+    context_usage_retries: u8,
     history: Option<History>,
     history_rest: history_rest::HistoryRest,
     /// What the transcript says of a conversation whose saved history could
@@ -3986,11 +4021,16 @@ impl Claude {
                         &mut self.subagent_tasks,
                         frame["owned_by_subagent"].as_bool() == Some(true),
                     );
-                    remember(
-                        &mut self.foreground_tasks,
-                        string(frame, "task_type") == "local_bash"
-                            && frame["is_backgrounded"].as_bool() == Some(false),
-                    );
+                    self.left_foreground(task);
+                    if string(frame, "task_type") == "local_bash"
+                        && frame["is_backgrounded"].as_bool() == Some(false)
+                    {
+                        self.foreground_tasks
+                            .push_back(ForegroundCommand::new(task, frame["tool_use_id"].as_str()));
+                        if self.foreground_tasks.len() > MAX_TOOLS {
+                            self.foreground_tasks.pop_front();
+                        }
+                    }
                 }
                 let command = self.command_tasks.iter().any(|known| known == task);
                 // A subagent's task is work in that subagent's transcript,
@@ -3998,12 +4038,14 @@ impl Claude {
                 // delivered to that subagent rather than to this conversation.
                 let subagent = self.subagent_tasks.iter().any(|known| known == task);
                 // The call that started a task other than an agent, such as a
-                // background command or a Monitor, is already its row.
-                let call = known_tool
-                    .is_none()
-                    .then(|| frame["tool_use_id"].as_str())
-                    .flatten()
-                    .filter(|tool| self.task_call(tool).is_some());
+                // background command or a Monitor, is already its row. A
+                // `task_updated`, as for a command moved to the background,
+                // names only the task.
+                let shown_by_call = known_tool.is_none()
+                    && frame["tool_use_id"]
+                        .as_str()
+                        .or_else(|| self.level_task_call(task))
+                        .is_some_and(|tool| self.task_call(tool).is_some());
                 let id = format!("claude-task:{task}");
                 let key = ScopedId::new(None, &id);
                 let known = self.tools.get(&key).filter(|tool| {
@@ -4044,9 +4086,9 @@ impl Claude {
                     frame
                 };
                 if patch["is_backgrounded"].as_bool() == Some(true) {
-                    self.foreground_tasks.retain(|known| known != task);
+                    self.left_foreground(task);
                 }
-                let foreground = self.foreground_tasks.iter().any(|known| known == task);
+                let foreground = self.in_foreground(task);
                 if string(frame, "subtype") == "task_started"
                     && !self.started_tasks.iter().any(|known| known == task)
                 {
@@ -4096,7 +4138,7 @@ impl Claude {
                 if let Some(status) = ended {
                     self.tasks.retain(|running| running != task);
                     self.task_ended(task, status);
-                    self.foreground_tasks.retain(|known| known != task);
+                    self.left_foreground(task);
                 }
                 let resumed = ended.is_none() && waiting;
                 // A foreground command's summary repeats the command.
@@ -4198,7 +4240,7 @@ impl Claude {
                 // Computed after `update_task_agent` so a pre-clear agent that
                 // just re-entered `represented_agents` never also emits a
                 // duplicate synthetic `claude-task:` row.
-                let represented = call.is_some()
+                let represented = shown_by_call
                     || known_tool
                         .as_deref()
                         .or_else(|| frame["tool_use_id"].as_str())
@@ -4352,7 +4394,7 @@ impl Claude {
                     .is_none_or(str::is_empty)
                 {
                     self.compaction_summary_due = true;
-                    self.context_usage_stale = true;
+                    self.mark_context_usage_stale();
                     // Only the active, root manual command owns this
                     // ordered boundary, never an automatic compaction.
                     if frame["compact_metadata"]["trigger"] == "manual"
@@ -4436,6 +4478,8 @@ mod stop_markers;
 mod streamed_input;
 mod streaming;
 mod tool_bodies;
+mod waiting_command;
+use waiting_command::ForegroundCommand;
 
 #[cfg(test)]
 mod tests;
@@ -4449,6 +4493,8 @@ mod send_now_tests;
 
 #[cfg(test)]
 mod side_question_tests;
+#[cfg(test)]
+mod waiting_command_tests;
 
 #[cfg(test)]
 mod startup_history_retryability_tests {

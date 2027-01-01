@@ -25,9 +25,18 @@ build custom ones where they don't.
 - Use words where there is room, and an icon alone only in a bar, with a tooltip.
 - End a list row in one mark at most, the most pressing, with no words beside it.
   Its tooltip and accessible name say the rest.
-- Keep yellow for what can't go on without the person, and for a loss to weigh
-  before they confirm. Counts, work under way and states that ask nothing are
-  quiet.
+- Color something yellow or red only where that gets the point across, or gets the
+  person's attention in a useful way. Yellow is for what can't go on without the
+  person, and for a loss to weigh before they confirm. Red is for a failure they
+  need to know about, and for a destructive action. This holds for text, icons,
+  dots, borders, rings and meters alike.
+- Everything else is ordinary or muted text that says what it is: a count, work
+  under way, a setting that is off, an allowance running low, a busy processor, a
+  closed pull request, a deleted file, a reason a button is off.
+- Color one thing once: its mark or its words, not both, and not its border too.
+  Where a row could show several, only the most pressing has the color.
+- Red and green in a diff, its line counts, and the colors of code are notation,
+  not a call for attention.
 
 ## Try the whole flow
 

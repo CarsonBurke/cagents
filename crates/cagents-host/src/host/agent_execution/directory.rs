@@ -701,6 +701,10 @@ pub(super) fn list(
                         |(calibration, provider)| {
                             calibration.estimate(
                                 provider,
+                                chat.active_model()
+                                    .1
+                                    .as_ref()
+                                    .map(|model| model.id.as_str()),
                                 account.as_ref(),
                                 activity,
                                 context_tokens,
@@ -1304,7 +1308,7 @@ fn scope(provider: Provider, window: &UsageWindow) -> Option<&str> {
     match provider {
         Provider::Claude => crate::account::claude::window_scope(window),
         Provider::Codex => crate::account::codex::window_scope(window),
-        Provider::Omp | Provider::Antigravity | Provider::Muse => None,
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => None,
     }
 }
 

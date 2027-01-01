@@ -335,6 +335,7 @@ pub fn login_recipe_with_path(
                 .map(str::to_owned)
                 .into(),
             Provider::Muse => vec!["login".into()],
+            Provider::OpenCode => vec!["auth".into(), "login".into()],
             Provider::Omp => {
                 return Err(format!(
                     "{} manages its own sign-in",

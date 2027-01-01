@@ -25,6 +25,7 @@ use crate::persistence::SavedConversation;
 use cagents_conversation_history::{
     catalog::Found,
     scan::Summary,
+    search::Keys,
     wire::{Heard, Messages, Passage},
 };
 use iced::runtime::{UserInterface, user_interface::Cache};
@@ -65,9 +66,10 @@ const BUDGETS: &[Budget] = &[
     Budget::of("an agent in another channel changes", 20.8, 16.9),
     Budget::of("the pointer moves down a sidebar row", 8.8, 4.9),
     Budget::of("scroll a long chat up and down again", 24.3, 9.0),
+    Budget::of("type a letter in the sidebar's search", 17.5, 17.0),
     Budget::of("a chat starts and stops beside scheduled ones", 48.3, 15.6),
-    Budget::of("open the resume picker on 2,000 chats", 320.0, 48.5),
-    Budget::of("type a key in the resume picker", 58.1, 21.9),
+    Budget::of("open the resume picker on 2,000 chats", 117.0, 15.0),
+    Budget::of("type a key in the resume picker", 20.0, 6.8),
     Budget::of("type a key in a new chat", 4.5, 4.2),
     Budget::of("a frame beside an open inspector", 2.5, 2.5),
     Budget::of("a hidden chat works beside an open inspector", 44.2, 13.7),
@@ -796,6 +798,23 @@ fn the_window_stays_within_its_budget() {
         },
     ));
 
+    // Either finds every worktree of the largest project.
+    let find = |window: &mut Window, query: &str| {
+        let query = query.to_owned();
+        window.update(Message::Sidebar(SidebarAction::SearchChanged(query)));
+        window.settle();
+    };
+    results.push(window.scene(
+        "type a letter in the sidebar's search",
+        |window, _| find(window, "w"),
+        |window, _| find(window, "wt"),
+    ));
+    assert!(
+        !window.places("Open worktree feature/wt-").is_empty(),
+        "the search lists worktrees"
+    );
+    find(&mut window, "");
+
     // The provider of every resting chat, and of some no channel holds, will
     // run it again by itself, which the sidebar's rows say. After the scenes
     // above, so that they go without them.
@@ -905,6 +924,19 @@ fn the_window_stays_within_its_budget() {
             updated_at_unix_ms: index as i64,
         })
         .collect::<Vec<_>>();
+    // As the picker's indexer thread builds search keys off the UI thread.
+    let found_keys = found
+        .iter()
+        .map(|found| {
+            Keys::without_place(
+                &found.title,
+                Provider::Claude,
+                "",
+                found.directory(),
+                Some(&found.summary),
+            )
+        })
+        .collect::<Vec<_>>();
     // Of the words searched for, an agent said "build" in each of them.
     let said = saved
         .iter()
@@ -962,13 +994,18 @@ fn the_window_stays_within_its_budget() {
             told(window, Progress::saved(saved.clone(), seeds));
             told(window, Progress::Counted(FOUND));
             let (first, rest) = found.split_at(resume_ui::FIRST_BATCH);
+            let (first_keys, rest_keys) = found_keys.split_at(resume_ui::FIRST_BATCH);
             let mut read = 0;
-            for batch in std::iter::once(first).chain(rest.chunks(resume_ui::BATCH)) {
+            for (batch, keys) in std::iter::once((first, first_keys)).chain(
+                rest.chunks(resume_ui::BATCH)
+                    .zip(rest_keys.chunks(resume_ui::BATCH)),
+            ) {
                 read += batch.len();
                 told(
                     window,
                     Progress::Found {
                         conversations: batch.to_vec(),
+                        keys: keys.to_vec(),
                         titles: Vec::new(),
                         matched: Vec::new(),
                         read,

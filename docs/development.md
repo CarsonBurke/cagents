@@ -3160,7 +3160,8 @@ Additive features leave `PROTOCOL_VERSION`, the numeric snapshots,
 `proven_at` and the update-source lists alone.
 
 Between two releases the newer side speaks the older one's number. A daemon
-serves every client from `OLDEST_PROTOCOL` on in the client's. A daemon that
+serves every client from `OLDEST_PROTOCOL` on in the client's, except for
+withdrawn numbers (see `speaks_protocol`). A daemon that
 refuses a newer greeting says its own number and reads another greeting on the
 same connection, and a client that still speaks that number greets once more in
 it (`Greeting` in `src/terminal/ipc/client_session.rs`) and goes on in it, so
@@ -3173,6 +3174,13 @@ in `src/terminal/ipc/wire_contract.rs`), and a variant added to a nested enum is
 sent to it as one it knows. `every_protocol_in_the_range_is_read_in_both_directions`
 checks this. A named operation's payload is the same in every protocol. Raise
 `OLDEST_PROTOCOL` along with `PROTOCOL_VERSION` only while no release speaks it.
+
+For example, protocol 334 added `UntraceableChatOwner` to distinguish a chat
+that requires a new boot. Protocol 332 clients still receive
+`UnprovenChatOwner`, including inside a reply that returns a queued draft.
+A window talking to a 332 daemon keeps the earlier guidance without guessing
+from the diagnostic. Both sides skip 333, whose incompatible removal plan
+was withdrawn before release. Its historical snapshot stays reserved.
 
 A change to the baseline takes a fresh `PROTOCOL_VERSION`. Run
 `scripts/check-protocol-contract --record`, record the numeric wire format,
@@ -4616,6 +4624,10 @@ removes them too, so copy what you need first.
 - The root must be new, outside a checkout, below `/var/tmp`, `/tmp` or `/dev/shm`, and
   at most 40 bytes long. `init` writes its path to `.rehearse-update` in it, and
   `cleanup` removes nothing without that.
+- `init --runtime-in-memory` puts the private user's `XDG_RUNTIME_DIR` in
+  `/dev/shm/ROOT_NAME-rt` instead of the root, as a real user's is in memory. Each start
+  syncs files there, which can wait long for a busy disk. `scripts/prove-update --install`
+  uses it. `cleanup` removes that directory too.
 - `init` refuses a root with a `.git` in its ancestry, as recovery storage does. A
   sandbox that masks `.git` in its writable roots (Codex's does) leaves an empty
   `/tmp/.git` or `/var/tmp/.git` behind. When the refusal names one, use a `/dev/shm`
@@ -4728,13 +4740,23 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `strace` slows the switch, so no time limit applies, and a traced service takes
   every caller for a sandboxed one.
 - `--steps` keeps how the old service let go and what each part of the new one's start
-  took, by their own account. With `--install`, for releases from 0.2.20 on, it starts
-  the installed service again, as only one that is started here writes `service.log`.
-  For switches that check command waits, `--steps` also records `commands_ms` on
+  took, by their own account. `change_ms` says when, after the old one let go, its
+  process had ended (`ended`), the new one was given its place (`placed`) and wrote its
+  first line (`first_line`), whichever version the old one is. `disk_faults` leaves out
+  waits for pages already being read ahead, so 0 doesn't say that nothing waited.
+  With `--install`, for releases from 0.2.20 on, it starts the installed service
+  again, as only one that is started here writes `service.log`. For switches that check command waits, `--steps` also records `commands_ms` on
   each leg. Each pair is when the command began and ended, in milliseconds from
   the press on Update. Negative times precede the press. The three lists are
   terminal input (`type`), prompts (`send`) and agent listings (`look`). A command
   exceeding the wait limit keeps these timings even without `--steps`.
+- `--cold` drops the next version's `cagentsd` from memory right before the press, so
+  that its start reads the file from the disk, as long after the download. Whether it
+  has to otherwise depends on what else the computer has read since. It can't go back
+  to a version, whose helpers still use its file.
+  Nothing else is dropped. `cold` on the leg counts the file's pages in memory before
+  and after, and how they came back from the press on (`back`). The run fails if more
+  than one in a hundred stays, as they do while a process uses the file. It needs Linux.
 - With `--install` on Linux, both versions take `scripts/prove_update_github.py` for
   github.com. A published service from 0.2.20 on asks GitHub itself, whatever
   `CAGENTS_UPDATE_FEED` says, and the version it updates to asks once more whether it is
@@ -4743,7 +4765,9 @@ scripts/prove-update --install RELEASE_DIR --feed FEED --windows --button --app 
   `github_bytes` says how much they fetched, which a rehearsal of a release requires.
 - `--button` clicks Update in the window. Otherwise `cagents update` asks for the same.
 - `--report REPORT.json` also keeps what the services said, in `REPORT.service.log`, and the
-  pictures of a run with failures, in `REPORT.shots/`.
+  pictures of a run with failures, in `REPORT.shots/`. Its `runtime_filesystem` says where the
+  private user's `XDG_RUNTIME_DIR` was. Don't compare the start times of a run in memory
+  (`tmpfs`) with those of one on a disk, or with a report from before it said so.
 - `--app` goes through what people do with the app once the update is over, in
   `scripts/prove_update_app.py`: it makes, runs and pauses a bot, sends a message
   behind two prompts, which has to go into the running turn before them, deletes a worktree
