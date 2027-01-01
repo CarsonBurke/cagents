@@ -1275,6 +1275,7 @@ fn a_linked_devices_chat_says_its_cache_is_cold() {
             widened: false,
             answerers_left_out: 0,
             elsewhere: &elsewhere,
+            omitted_devices: &[],
         };
         sessions_human(&directory, &BTreeMap::new(), &listing, WIDE, now)
     };
@@ -3716,6 +3717,7 @@ fn attention_filter_surfaces_linked_computer_waiting_and_failed_chats() {
             owner: RowOwner::Person,
             agent: None,
             run: None,
+            rest: None,
         },
         yours: false,
     };
