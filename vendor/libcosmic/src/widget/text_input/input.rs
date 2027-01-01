@@ -2170,7 +2170,8 @@ pub fn update<'a, Message: Clone + 'static>(
                     keyboard::Key::Named(keyboard::key::Named::Delete) => {
                         let word_delete = platform::is_word_delete_modifier(modifiers);
                         let line_delete = platform::is_line_delete_modifier(modifiers);
-                        let plain = held.is_empty();
+                        let plain =
+                            held.is_empty() || (is_secure && held == keyboard::Modifiers::SHIFT);
                         if !plain && !word_delete && !line_delete {
                             return;
                         }
