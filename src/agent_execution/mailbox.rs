@@ -1645,6 +1645,44 @@ pub fn opens_as_frame(text: &str) -> bool {
     text.starts_with(OPENING)
 }
 
+/// Whether `text` begins as a frame's first line does, which is cagents' own
+/// wording. Someone's own words may begin with `[cagents ` too, as in
+/// "[cagents UI] Fix the tabs".
+pub fn opens_with_heading(text: &str) -> bool {
+    text.strip_prefix(OPENING).is_some_and(|heading| {
+        ["message", "reply", "question", "task", PERMISSION]
+            .iter()
+            .filter_map(|kind| heading.strip_prefix(kind))
+            .any(|rest| rest.starts_with(" from "))
+    })
+}
+
+/// What of `prompt` can name the conversation it opens: all of it, or what the
+/// sender wrote in a frame. A permission request names nothing. It asks for
+/// one of the many things its bot is asked about, which goes on to the next.
+pub fn naming_words(prompt: &str) -> &str {
+    if !opens_with_heading(prompt) {
+        return prompt;
+    }
+    if prompt[OPENING.len()..].starts_with(PERMISSION) {
+        return "";
+    }
+    // Something that took the line breaks out may have left the words on it.
+    let line = prompt.lines().next().unwrap_or_default();
+    let heading = if line.trim_end().ends_with(']') {
+        line.len()
+    } else if let Some(end) = line.find("] ") {
+        end + 1
+    } else {
+        return "";
+    };
+    let rest = prompt[heading..].trim_start();
+    match rest.rsplit_once('\n') {
+        Some((words, footer)) if footer.starts_with('[') => words,
+        _ => rest,
+    }
+}
+
 /// Whether `text` opens with the last line of a message cagents itself sent,
 /// which begins as a frame does.
 pub fn opens_as_footer(text: &str) -> bool {

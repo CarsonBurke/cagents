@@ -2395,6 +2395,21 @@ impl Cagents {
             .or_else(|| shared.and_then(|(_, agent)| agent))
     }
 
+    /// What `row` is called where its title is none: as its bot, for a chat
+    /// begun in a bot's own folder.
+    fn unnamed_row_name(&self, row: &Row) -> Option<String> {
+        if !crate::workspace_model::is_unnamed_chat(&row.title, row.provider) {
+            return None;
+        }
+        let bot = (!row.never_started())
+            .then(|| self.folder_bot_name(&row.directory))
+            .flatten();
+        Some(bot.map_or_else(
+            || crate::workspace_model::NEW_CHAT.into(),
+            |name| crate::hidden_text::shown_line(name).into_owned(),
+        ))
+    }
+
     /// What the row of `card` says once its conversation is titled `own`.
     fn resume_shown_title<'a>(&'a self, card: CardId, own: &'a str) -> &'a str {
         self.resume_pane_given_name(card)
@@ -2646,6 +2661,9 @@ impl Cagents {
                         }
                         row.unsent = Some(Box::new(unsent));
                     }
+                    if let Some(name) = self.unnamed_row_name(&row) {
+                        row.title = name;
+                    }
                     row.index();
                     // Each chat never started is its own.
                     row.identity = (!row.never_started()).then_some(identity);
@@ -2759,7 +2777,8 @@ impl Cagents {
                     })
                     .collect::<HashMap<_, _>>();
                 if !matched.is_empty() {
-                    for row in &mut self.resume_ui.rows {
+                    for index in 0..self.resume_ui.rows.len() {
+                        let row = &mut self.resume_ui.rows[index];
                         let Some((found, place)) = matched.get(&row.card) else {
                             continue;
                         };
@@ -2768,7 +2787,11 @@ impl Cagents {
                                 entry.title.clone_from(title);
                             }
                             row.title.clone_from(shown);
+                            if let Some(name) = self.unnamed_row_name(&self.resume_ui.rows[index]) {
+                                self.resume_ui.rows[index].title = name;
+                            }
                         }
+                        let row = &mut self.resume_ui.rows[index];
                         // It may have gone on in a terminal since it was saved.
                         row.written_at_unix_ms = Some(found.updated_at_unix_ms);
                         row.updated_at_unix_ms =
@@ -2822,6 +2845,10 @@ impl Cagents {
                     };
                     row.identity = Some(identity);
                     row.open = open;
+                    if let Some(name) = self.unnamed_row_name(&row) {
+                        row.title = name;
+                        row.index();
+                    }
                     if let Some(index) = listed_rows.remove(&(found_seed, found_id)) {
                         let existing = &self.resume_ui.rows[index];
                         row.card = existing.card;
@@ -3102,6 +3129,10 @@ impl Cagents {
                     }
                     row.title = shown;
                 }
+                if let Some(name) = self.unnamed_row_name(&self.resume_ui.rows[index]) {
+                    self.resume_ui.rows[index].title = name;
+                }
+                let row = &mut self.resume_ui.rows[index];
                 row.updated_at_unix_ms = row
                     .updated_at_unix_ms
                     .max(listed.updated_at_unix_ms.unwrap_or(0));
@@ -3115,6 +3146,12 @@ impl Cagents {
             let card = cards.get(&listed.id).copied().unwrap_or_else(CardId::new);
             let place = self.resume_place(&listed.directory, None);
             let mut row = Row::listed(card, seed, listed, provider, account.clone(), place);
+            if let Some(name) = self.unnamed_row_name(&row)
+                && name != row.title
+            {
+                row.title = name;
+                row.index();
+            }
             row.held = held;
             row.open = self.open_in_terminal(&key, &row.directory);
             rows.push(row);

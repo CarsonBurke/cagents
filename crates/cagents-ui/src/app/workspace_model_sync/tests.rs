@@ -4809,6 +4809,28 @@ fn unloaded_chat_label_fixture() -> (
     (app, agent, pane, destination)
 }
 
+/// An earlier daemon calls an agent asked by a message by the line cagents
+/// heads that with. It is no name, but the agent still has its row.
+#[test]
+fn an_agent_an_earlier_daemon_gives_no_name_has_a_row() {
+    let (mut app, agent, pane, destination) = unloaded_chat_label_fixture();
+    app.workspace = Workspace::default();
+    let _published = intercept_publishes(&mut app);
+    let mut model = std::mem::take(&mut app.workspace_model).into_model();
+    model.agents.clear();
+    drop(app.apply_workspace_model_update(connected(model.clone())));
+
+    model.sequence += 1;
+    model.agents.push(agent.clone());
+    let heading = "[cagents permission request from session c50f9174]".to_owned();
+    drop(app.apply_workspace_model_update(ModelUpdate::AgentLabels(vec![(agent.id, heading)])));
+    drop(app.apply_workspace_model_update(ModelUpdate::Read(model)));
+    let mut channels = app.durable.channels.iter();
+    let row = channels.find(|channel| channel.id == destination).unwrap();
+    assert_eq!(row.cards, [pane.id]);
+    assert_eq!(app.card_state(pane.id).unwrap().title, "Agent");
+}
+
 /// Nothing publishes a pane for an agent started from a shell. Every window
 /// gives it a row in its channel once the daemon lists it, so one that waits
 /// for the person is found from the sidebar.

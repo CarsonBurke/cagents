@@ -315,6 +315,64 @@ fn a_press_held_on_the_start_page_opens_no_chat_that_arrived_meanwhile() {
     assert_eq!(resumed(&app, &[press, release]), [newer]);
 }
 
+/// The list names a bot's chat by its bot where the chat has no name, which a
+/// permission request it opened with isn't.
+#[test]
+fn a_bots_unnamed_chats_are_listed_by_the_bots_name() {
+    let mut app = crate::app::tests::context_inspector_test_app(false);
+    let mut bot = crate::automation_ui::test_support::automation().summary(None);
+    bot.id = uuid::Uuid::new_v4();
+    bot.name = "Permission reviewer".into();
+    let folder = PathBuf::from(format!("/fixture/bots/{}", bot.id));
+    crate::app::bot_place::tests::list(&mut app, std::slice::from_ref(&bot));
+
+    let heading = "[cagents permission request from session c50f9174]";
+    let named = |title: &str, folder: &Path| {
+        let mut entry = saved(folder);
+        entry.title = title.into();
+        entry.session.launch.session_id = Some("fixture-conversation".into());
+        let row = Row::saved(entry, String::new(), String::new());
+        app.unnamed_row_name(&row).unwrap_or(row.title)
+    };
+    assert_eq!(named(heading, &folder), "Permission reviewer");
+    assert_eq!(named("", &folder), "Permission reviewer");
+    assert_eq!(
+        named("Which tests to allow", &folder),
+        "Which tests to allow"
+    );
+    assert_eq!(
+        named(heading, Path::new("/fixture/project")),
+        crate::workspace_model::NEW_CHAT
+    );
+
+    // So is one its agent lists, and a saved one the agent titles so.
+    let seed = antigravity_seed(&folder);
+    let mut kept = saved(&folder);
+    kept.session = seed.clone();
+    kept.session.launch.session_id = Some(KEPT.into());
+    kept.title = "Earlier".into();
+    let generation = reopen(&mut app);
+    let _ = app.update_resume(Action::Indexed(
+        generation,
+        Progress::saved(vec![kept], vec![seed]),
+    ));
+    assert_eq!(listed_titles(&app), [("Earlier", false)]);
+    let listing = vec![
+        conversation(OUTSIDE, &folder, heading, 40),
+        conversation(KEPT, &folder, heading, 20),
+        conversation(ANOTHER, Path::new("/fixture/project"), heading, 10),
+    ];
+    listened(&mut app, Some(listing), &[]);
+    assert_eq!(
+        listed_titles(&app),
+        [
+            ("Permission reviewer", false),
+            ("Permission reviewer", false),
+            (crate::workspace_model::NEW_CHAT, false),
+        ]
+    );
+}
+
 /// A saved conversation the service must prepare: its retained actor
 /// either still runs or has ended.
 fn retained(directory: &Path) -> SavedConversation {
