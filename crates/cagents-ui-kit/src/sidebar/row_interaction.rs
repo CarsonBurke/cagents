@@ -482,12 +482,13 @@ impl<'a> RowInteraction<'a> {
         Element::new(Self::selectable_row(content, row, nav, enabled))
     }
 
-    /// A channel's row, with `content` retained by [`view_pure_row`]. The
-    /// name its button has inside that is private to it, and a list draws a
-    /// channel once, so the same name serves the row in the list.
+    /// A channel's row, whether among its project's or in Working. `content`
+    /// is a [`retained_subtree`] of the same props in both, so a channel that
+    /// goes from one to the other keeps its widgets' state, such as keyboard
+    /// focus.
     ///
-    /// [`view_pure_row`]: crate::retained_subtree::view_pure_row
-    pub(super) fn retained_channel(
+    /// [`retained_subtree`]: crate::retained_subtree
+    pub(super) fn channel(
         content: Element<'a, SidebarAction>,
         channel: &super::SidebarChannel,
         nav: &super::NavigationListState,
@@ -495,7 +496,7 @@ impl<'a> RowInteraction<'a> {
     ) -> Element<'a, SidebarAction> {
         let row = super::SelectionRow::Channel(channel.id);
         Element::new(Self {
-            id: Some(channel.open_id.clone()),
+            id: Some(channel.row_id.clone()),
             ..Self::selectable_row(content, row, nav, enabled)
         })
     }

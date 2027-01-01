@@ -1360,6 +1360,8 @@ pub struct SidebarChannel {
     pub deletion: Option<RowDeletion>,
     navigation_binding: Option<navigation::ChannelBinding>,
     folded_title: Box<str>,
+    /// Names the row, and `open_id` the button in it.
+    row_id: Id,
     open_id: Id,
     delete_id: Id,
     delete_name: Box<str>,
@@ -1568,6 +1570,7 @@ impl SidebarChannel {
             deletion: None,
             navigation_binding: None,
             folded_title: fold(&title),
+            row_id: entity_id("channel.row", id),
             open_id: entity_id("channel.open", id),
             delete_id: entity_id("channel.delete", id),
             delete_name: format!("Delete channel {title}").into_boxed_str(),

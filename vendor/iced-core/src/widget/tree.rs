@@ -472,6 +472,7 @@ impl Tree {
             }
         }
         if self.children.len() == new_children.len()
+            && new_ids.len() == new_children.len()
             && self
                 .children
                 .iter()

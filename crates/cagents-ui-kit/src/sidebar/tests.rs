@@ -6028,11 +6028,11 @@ fn navigation_rows_share_one_content_grid() {
             &renderer,
             &layout::Limits::new(Size::ZERO, Size::new(width, 512.0)),
         );
-        let mut rows = KeptRows::default();
+        let mut kept = KeptRows::default();
         element
             .as_widget_mut()
-            .operate(&mut tree, Layout::new(&node), &renderer, &mut rows);
-        let mut rows = rows.0;
+            .operate(&mut tree, Layout::new(&node), &renderer, &mut kept);
+        let mut rows = kept.0;
         navigation_rows(Layout::new(&node), &mut rows);
         rows.sort_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
         rows
@@ -16879,6 +16879,98 @@ fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
     assert_eq!(focused(&mut element, &mut tree), Some(heading));
 }
 
+/// The control with keyboard focus, and the texts beside it.
+#[derive(Default)]
+struct Shown {
+    focused: Option<Id>,
+    texts: Vec<String>,
+}
+impl cosmic::iced::advanced::widget::operation::Operation for Shown {
+    fn traverse(
+        &mut self,
+        operate: &mut dyn FnMut(&mut dyn cosmic::iced::advanced::widget::operation::Operation),
+    ) {
+        operate(self);
+    }
+    fn focusable(
+        &mut self,
+        id: Option<&Id>,
+        _bounds: Rectangle,
+        state: &mut dyn cosmic::iced::advanced::widget::operation::Focusable,
+    ) {
+        if state.is_focused() {
+            self.focused = id.cloned();
+        }
+    }
+    fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
+        self.texts.push(text.to_owned());
+    }
+}
+
+/// A channel goes between its project's rows and Working as its agent asks
+/// for something and goes on, and its row stays focused.
+#[test]
+fn a_channel_row_keeps_focus_between_its_project_and_working() {
+    use cosmic::iced::advanced::widget::operation;
+    let renderer = headless_renderer();
+    let limits = layout::Limits::new(Size::ZERO, Size::new(280.0, 900.0));
+    let mut state = expanded_worktree_state();
+    state.apply(&SidebarAction::SetFilter(SidebarFilter::Attention));
+    state.nav.in_progress_open = true;
+    let waiting = AttentionSummary {
+        waiting: 1,
+        ..AttentionSummary::default()
+    };
+    let working = AttentionSummary {
+        working: 1,
+        ..AttentionSummary::default()
+    };
+    let model = |attention| {
+        let mut project = display_project();
+        project.channels[0].attention = attention;
+        project.channels[1].attention = waiting;
+        SidebarModel::ready(SidebarMode::Expanded, vec![project])
+    };
+    let focus = selection_row_focus_id(SelectionRow::Channel(display_project().channels[0].id));
+    for compact in [false, true] {
+        for (before, after) in [(working, waiting), (waiting, working)] {
+            let list = |attention: AttentionSummary| {
+                let model = model(attention);
+                assert_eq!(
+                    in_progress_rows(&model, &state, compact).len(),
+                    attention.working,
+                    "the channel is in Working only while it works"
+                );
+                crate::retained_subtree::view_pure(
+                    SidebarProjectsProps::capture(&model, &state, compact, false),
+                    build_project_list,
+                )
+            };
+            let mut element = list(before);
+            let mut tree = Tree::new(&element);
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            element.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &renderer,
+                &mut operation::focusable::focus::<()>(focus.clone()),
+            );
+            let mut element = list(after);
+            tree.diff(element.as_widget_mut());
+            let node = element
+                .as_widget_mut()
+                .layout(&mut tree, &renderer, &limits);
+            let mut shown = Shown::default();
+            element
+                .as_widget_mut()
+                .operate(&mut tree, Layout::new(&node), &renderer, &mut shown);
+            assert_eq!(shown.focused, Some(focus.clone()), "compact: {compact}");
+        }
+    }
+}
+
 /// The list reconciles its own named states when it is rebuilt, so a
 /// focused row stays focused when it moves, as it does when a project
 /// before it is added. It says what it now should, and a row that only moved
@@ -16886,29 +16978,6 @@ fn a_project_read_again_takes_the_keyboard_from_try_again_to_its_heading() {
 #[test]
 fn rebuilt_cached_project_list_keeps_moved_rows() {
     use cosmic::iced::advanced::widget::operation;
-    #[derive(Default)]
-    struct Shown {
-        focused: Option<Id>,
-        texts: Vec<String>,
-    }
-    impl operation::Operation for Shown {
-        fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn operation::Operation)) {
-            operate(self);
-        }
-        fn focusable(
-            &mut self,
-            id: Option<&Id>,
-            _bounds: Rectangle,
-            state: &mut dyn operation::Focusable,
-        ) {
-            if state.is_focused() {
-                self.focused = id.cloned();
-            }
-        }
-        fn text(&mut self, _: Option<&Id>, _: Rectangle, text: &str) {
-            self.texts.push(text.to_owned());
-        }
-    }
     let renderer = headless_renderer();
     let state = expanded_worktree_state();
     let mut other = project();
