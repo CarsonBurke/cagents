@@ -5965,6 +5965,33 @@ fn an_image_a_tool_returns_is_shown_beneath_its_step() {
     shows(&replayed.iter().collect::<Vec<_>>(), "shot");
 }
 
+/// Screenshots too large to keep together don't cost a reopened chat the words
+/// before them: the oldest go instead.
+#[test]
+fn a_tools_images_are_left_out_of_a_replay_before_what_was_said() {
+    let mut replay = history::Replay::default();
+    let said = replay.absorb(Event::TextDelta {
+        id: "first".into(),
+        role: Role::User,
+        thinking: false,
+        delta: "Look at the page".into(),
+    });
+    assert!(said.is_none());
+    for shot in 0..3 {
+        let image = ItemContent::Image {
+            path: format!("data:image/png;base64,{}", "A".repeat(10 * 1024 * 1024)),
+            description: "Tool image".into(),
+            reference: None,
+            steered: false,
+        };
+        let item = tool_item(format!("tool:{shot}/image/0"), image);
+        assert!(replay.absorb(Event::Item(item)).is_none());
+    }
+    let (items, _, _) = replay.finish();
+    let ids: Vec<_> = items.iter().map(|item| item.id.as_str()).collect();
+    assert_eq!(ids, ["first", "tool:1/image/0", "tool:2/image/0"]);
+}
+
 /// A file no agent takes inline, such as a spreadsheet, and an image larger
 /// than the agent takes inline, both go as `resource_link`s to their
 /// absolute paths, and the transcript shows each as the file it is.
