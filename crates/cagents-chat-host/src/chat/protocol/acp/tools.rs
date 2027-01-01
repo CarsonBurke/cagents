@@ -194,7 +194,7 @@ impl Calls {
         else {
             return false;
         };
-        let (_, changes, left_out, unread) = contents(content);
+        let (_, changes, left_out, unread) = contents(content, Emptied::Unknown);
         let changed = |path: &str| {
             let path = folder.join(path);
             changes.iter().any(|change| Path::new(&change.path) == path)
@@ -245,7 +245,7 @@ impl Calls {
             Value::Array(content) => content,
             _ => return false,
         };
-        let (_, changes, left_out, _) = contents(content);
+        let (_, changes, left_out, _) = contents(content, Emptied::Unknown);
         matches!(asked["kind"].as_str(), Some("read" | "edit"))
             && asked["locations"].as_array().is_some_and(|locations| {
                 !locations.is_empty()
@@ -332,7 +332,16 @@ impl Calls {
             self.confirmed_work = self.confirmed_work - before + usize::from(call.working());
         }
         if let Some(content) = update["content"].as_array() {
-            let (output, diffs, left_out, unread) = contents(content);
+            let emptied = if call.kind == "delete" {
+                Emptied::Deleted
+            } else if !update["sessionUpdate"].is_null()
+                && matches!(call.state, CallState::Known(ToolStatus::Succeeded))
+            {
+                Emptied::Done
+            } else {
+                Emptied::Unknown
+            };
+            let (output, diffs, left_out, unread) = contents(content, emptied);
             body.output = Some(output);
             body.diffs = (!diffs.is_empty()).then_some(diffs);
             body.diffs_left_out = left_out;
@@ -926,7 +935,7 @@ fn status(status: &str) -> Option<ToolStatus> {
 /// A patch past the bound is left out and says so, rather than shown in part
 /// as if it were all of the change. Returns as well how many diffs were left
 /// out altogether, and how many blocks hold something other than text.
-fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize, usize) {
+fn contents(blocks: &[Value], emptied: Emptied) -> (String, Vec<FileChange>, usize, usize) {
     let mut output = String::new();
     let mut diffs = Vec::new();
     let mut left_out = 0;
@@ -946,7 +955,7 @@ fn contents(blocks: &[Value]) -> (String, Vec<FileChange>, usize, usize) {
                 }
             }
             Some("diff") if diffs.len() < MAX_DIFFS => {
-                if let Some(mut change) = diff(block) {
+                if let Some(mut change) = diff(block, emptied) {
                     match budget.checked_sub(change.diff.len()) {
                         Some(left) => budget = left,
                         None => {
@@ -976,13 +985,15 @@ pub(super) fn block_text(block: &Value) -> Option<&str> {
     }
 }
 
-fn diff(block: &Value) -> Option<FileChange> {
+fn diff(block: &Value, emptied: Emptied) -> Option<FileChange> {
     let path = block["path"].as_str().filter(|path| !path.is_empty())?;
     let after = block["newText"].as_str()?;
     let before = block["oldText"].as_str();
     let kind = match before {
         None => ChangeKind::Added,
-        Some(before) if after.is_empty() && deletes(Path::new(path), before) => ChangeKind::Deleted,
+        Some(before) if after.is_empty() && deletes(Path::new(path), before, emptied) => {
+            ChangeKind::Deleted
+        }
         Some(_) => ChangeKind::Updated,
     };
     Some(FileChange {
@@ -994,21 +1005,54 @@ fn diff(block: &Value) -> Option<FileChange> {
     })
 }
 
+/// What is known of a call whose diff has no new text, as ACP doesn't say what
+/// becomes of the file.
+#[derive(Clone, Copy)]
+enum Emptied {
+    /// The agent says that the call deletes.
+    Deleted,
+    /// The call may have yet to run, as one that is asked about has.
+    Unknown,
+    /// The call ran and went well.
+    Done,
+}
+
 /// Whether a diff that leaves nothing of `before` deletes the file at `path`.
-/// ACP doesn't say: an agent may send only the lines it takes out of a file, or
-/// empty one that stays. The file tells. Before the call runs it holds exactly
-/// `before`, and afterwards it is gone.
-fn deletes(path: &Path, before: &str) -> bool {
-    if before.is_empty() || !path.is_absolute() {
-        return false;
+/// An agent may send only the lines it takes out of a file, or empty one that
+/// stays. Someone may be asked to allow it, so it counts as a deletion unless
+/// the file shows otherwise: it holds more than `before`, or is still there
+/// after the call. Blank space beside `before` isn't more, as an agent can have
+/// read the file without its last line break.
+fn deletes(path: &Path, before: &str, emptied: Emptied) -> bool {
+    let done = match emptied {
+        Emptied::Deleted => return true,
+        Emptied::Unknown => false,
+        Emptied::Done => true,
+    };
+    if !path.is_absolute() {
+        return true;
     }
-    match std::fs::metadata(path) {
-        Ok(file) => {
-            file.is_file()
-                && file.len() == before.len() as u64
-                && std::fs::read(path).is_ok_and(|held| held == before.as_bytes())
-        }
-        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    let Ok(file) = std::fs::metadata(path) else {
+        return true;
+    };
+    if !file.is_file() {
+        return true;
+    }
+    if file.len() > MAX_COMPARED {
+        return !done;
+    }
+    let Ok(held) = std::fs::read(path) else {
+        return !done;
+    };
+    let held = String::from_utf8_lossy(&held);
+    let blank = |text: &str| {
+        text.chars()
+            .all(|character| character.is_whitespace() || character == '\u{feff}')
+    };
+    match held.split_once(before) {
+        Some((above, below)) if !before.is_empty() => blank(above) && blank(below),
+        // Not the text it has, as where its line breaks were read as others.
+        _ => !done,
     }
 }
 
@@ -1528,24 +1572,63 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("config.rs");
         let path = file.to_str().unwrap();
-        std::fs::write(&file, "one\ntwo\nthree\n").unwrap();
-        let kind = |path: &str, before: &str| {
+        let kind = |path: &str, before: &str, emptied| {
             let block = json!({"type": "diff", "path": path, "oldText": before, "newText": ""});
-            diff(&block).unwrap().kind
+            diff(&block, emptied).unwrap().kind
         };
-        // Lines taken out of a file that stays.
-        assert_eq!(kind(path, "two\n"), ChangeKind::Updated);
-        // All of it, which is asked before it is done.
-        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Deleted);
-        // Emptied, and written with nothing in it.
+        let all = "one\ntwo\nthree\n";
+        std::fs::write(&file, all).unwrap();
+        // Lines taken out of a file that stays, unless the agent says it goes.
+        for (emptied, is) in [
+            (Emptied::Unknown, ChangeKind::Updated),
+            (Emptied::Done, ChangeKind::Updated),
+            (Emptied::Deleted, ChangeKind::Deleted),
+        ] {
+            assert_eq!(kind(path, "two\n", emptied), is);
+        }
+        // All of it, also as an agent reads it that leaves out a byte order
+        // mark and the last line break, or has other line breaks.
+        for held in [all, "\u{feff}one\ntwo\nthree\n", "one\r\ntwo\r\nthree\r\n"] {
+            std::fs::write(&file, held).unwrap();
+            for before in [all, "one\ntwo\nthree"] {
+                assert_eq!(kind(path, before, Emptied::Unknown), ChangeKind::Deleted);
+            }
+        }
+        // Text the file doesn't have: what it does to the file isn't known.
+        assert_eq!(kind(path, "four\n", Emptied::Unknown), ChangeKind::Deleted);
+        // Nothing in it, before the call and after.
         std::fs::write(&file, "").unwrap();
-        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Updated);
-        assert_eq!(kind(path, ""), ChangeKind::Updated);
+        for before in ["", all] {
+            assert_eq!(kind(path, before, Emptied::Unknown), ChangeKind::Deleted);
+            assert_eq!(kind(path, before, Emptied::Done), ChangeKind::Updated);
+        }
         // Gone.
         std::fs::remove_file(&file).unwrap();
-        assert_eq!(kind(path, "one\ntwo\nthree\n"), ChangeKind::Deleted);
+        assert_eq!(kind(path, all, Emptied::Done), ChangeKind::Deleted);
         // Where a path given in part leads isn't known.
-        assert_eq!(kind("config.rs", "two\n"), ChangeKind::Updated);
+        assert_eq!(
+            kind("config.rs", "two\n", Emptied::Done),
+            ChangeKind::Deleted
+        );
+    }
+
+    /// The card that asks says that a file goes wherever it may.
+    #[test]
+    fn a_request_to_take_lines_out_doesnt_ask_to_delete_the_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.rs");
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+        for (kind, before, asks) in [
+            ("edit", "two\n", "Agent wants to edit a file"),
+            ("edit", "one\ntwo\n", "Agent wants to delete a file"),
+            ("delete", "two\n", "Agent wants to delete a file"),
+        ] {
+            let mut calls = Calls::default();
+            let asked = json!({"toolCallId": "call", "kind": kind, "status": "completed",
+                "content": [{"type": "diff", "path": file, "oldText": before, "newText": ""}]});
+            calls.merge(false, &asked, None).unwrap();
+            assert_eq!(calls.subject("call", "Agent", &asked).heading, asks);
+        }
     }
 
     #[test]
