@@ -1690,6 +1690,10 @@ impl State {
                     self.sessions = listed.sessions;
                     if let Some(page) = &mut self.page {
                         page.set_sessions(self.sessions.clone());
+                        let id = page.id();
+                        if let Some(listed) = self.candidates.iter().find(|one| one.id == id) {
+                            page.name_author(listed);
+                        }
                     }
                     self.reread(held);
                 }
@@ -2166,12 +2170,13 @@ impl State {
     }
 
     /// Takes one candidate as the daemon now has it.
-    fn replace(&mut self, candidate: Candidate) {
+    fn replace(&mut self, mut candidate: Candidate) {
         if let Some(index) = self
             .candidates
             .iter()
             .position(|listed| listed.id == candidate.id)
         {
+            keep_author_identity(&mut candidate, &self.candidates[index]);
             self.summaries[index] = summary(&candidate);
             self.candidates[index] = candidate;
         }
@@ -2978,16 +2983,31 @@ fn author<'a>(candidate: &Candidate, sessions: &'a [Session]) -> Option<&'a Sess
         })
 }
 
+/// Only the list says what a candidate's author was called as it filed this, so
+/// another answer about the same candidate takes that from the `earlier` one.
+fn keep_author_identity(candidate: &mut Candidate, earlier: &Candidate) {
+    if let Some(author) = &mut candidate.author
+        && author.identity.is_none()
+    {
+        author.identity = (earlier.author.as_ref()).and_then(|earlier| earlier.identity.clone());
+    }
+}
+
 /// The name a candidate's author goes by: its session's title while the
-/// daemon lists it.
+/// daemon lists it, and what it was called as it filed this after that.
 fn author_name(candidate: &Candidate, sessions: &[Session]) -> Option<String> {
-    author(candidate, sessions).and_then(|session| {
-        session
-            .title
+    let name = |title: &Option<String>, provider: Option<Provider>| {
+        title
             .clone()
             .filter(|title| !title.trim().is_empty())
-            .or_else(|| session.provider.map(|provider| provider.label().to_owned()))
-    })
+            .or_else(|| provider.map(|provider| provider.label().to_owned()))
+    };
+    author(candidate, sessions)
+        .and_then(|session| name(&session.title, session.provider))
+        .or_else(|| {
+            let filed_as = candidate.author.as_ref()?.identity.as_ref()?;
+            name(&filed_as.title, filed_as.provider)
+        })
 }
 
 /// A candidate's state, as a glyph in its tone and the word it reads as.

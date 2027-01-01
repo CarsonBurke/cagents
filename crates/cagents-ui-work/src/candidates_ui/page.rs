@@ -1633,7 +1633,18 @@ impl Page {
         }]
     }
 
-    pub(super) fn set_candidate(&mut self, candidate: Candidate) {
+    /// Takes what the author was called from the list, which is the only one to
+    /// say it.
+    pub(super) fn name_author(&mut self, listed: &Candidate) {
+        if let Some(candidate) = &mut self.candidate {
+            super::keep_author_identity(candidate, listed);
+        }
+    }
+
+    pub(super) fn set_candidate(&mut self, mut candidate: Candidate) {
+        if let Some(known) = &self.candidate {
+            super::keep_author_identity(&mut candidate, known);
+        }
         if self
             .candidate
             .as_ref()

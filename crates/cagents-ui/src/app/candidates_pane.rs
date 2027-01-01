@@ -1071,26 +1071,49 @@ fn list(
     let mut candidates = Vec::new();
     let mut before = None;
     loop {
-        match client.candidates(
-            authority.clone(),
-            Request::List {
-                project: None,
-                before,
-                limit: wire::MAX_LIMIT,
-            },
-        )? {
-            Response::List(page) => {
-                candidates.extend(page.candidates);
-                match page.earlier {
-                    Some(earlier) if candidates.len() < MAX_LISTED => before = Some(earlier),
-                    _ => break,
-                }
-            }
-            response => return Err(unexpected(&response)),
+        let page = list_page(client, &authority, before)?;
+        candidates.extend(page.candidates);
+        match page.earlier {
+            Some(earlier) if candidates.len() < MAX_LISTED => before = Some(earlier),
+            _ => break,
         }
     }
     candidates.truncate(MAX_LISTED);
     Ok(Some(Listed::new(candidates, sessions(client), revision)))
+}
+
+/// A page of the candidates, with what each author was called as it filed one.
+/// An older daemon doesn't say that.
+fn list_page(
+    client: &mut crate::control::ControlClient,
+    authority: &crate::agent_execution::Authority,
+    before: Option<i64>,
+) -> Result<wire::ListPage, crate::control::ControlError> {
+    let all = wire::ListFilter::default();
+    if let Some(page) = client.list_candidates(all, before, wire::MAX_LIMIT)? {
+        return Ok(wire::ListPage {
+            candidates: page.rows.into_iter().map(named).collect(),
+            earlier: page.earlier,
+        });
+    }
+    let request = Request::List {
+        project: None,
+        before,
+        limit: wire::MAX_LIMIT,
+    };
+    match client.candidates(authority.clone(), request)? {
+        Response::List(page) => Ok(page),
+        response => Err(unexpected(&response)),
+    }
+}
+
+/// The candidate of `row`, its author with the name the row gives it.
+fn named(row: wire::ListRow) -> wire::Candidate {
+    let mut candidate = row.candidate;
+    if let Some(author) = &mut candidate.author {
+        author.identity = row.author_identity;
+    }
+    candidate
 }
 
 /// One candidate, its newest events and who is working; `None` when
@@ -1419,6 +1442,31 @@ mod tests {
             worktree_gone: false,
             session_ended: false,
         }
+    }
+
+    /// The record of what an agent filed doesn't name it. The list's row does.
+    #[test]
+    fn a_listed_candidate_keeps_what_its_author_was_called() {
+        let session = crate::model::TerminalId::from_uuid(uuid::Uuid::from_u128(1));
+        let filed_as = wire::AuthorIdentity {
+            title: Some("Cache keys".into()),
+            provider: Some(Provider::Codex),
+        };
+        let row = |author| wire::ListRow {
+            candidate: wire::Candidate { author, ..filed() },
+            author_identity: Some(filed_as.clone()),
+            diff_stat: None,
+            activity: None,
+        };
+        let by_agent = named(row(Some(wire::Author {
+            session,
+            lineage: crate::agent_execution::Lineage(session),
+            channel: None,
+            transcript_item: None,
+            identity: None,
+        })));
+        assert_eq!(by_agent.author.unwrap().identity, Some(filed_as.clone()));
+        assert_eq!(named(row(None)).author, None, "the person filed it");
     }
 
     /// GitHub knows a base by its own name, not as `origin/main`.

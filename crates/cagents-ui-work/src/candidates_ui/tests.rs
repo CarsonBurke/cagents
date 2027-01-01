@@ -15,8 +15,8 @@ use super::{
 use crate::{
     agent_execution::Lineage,
     candidates::{
-        Author, CommentOutcome, Event, EventKind, Feedback, FeedbackDelivery, FeedbackDestination,
-        FeedbackReceipt, StewardMode, TimelinePage,
+        Author, AuthorIdentity, CommentOutcome, Event, EventKind, Feedback, FeedbackDelivery,
+        FeedbackDestination, FeedbackReceipt, StewardMode, TimelinePage,
     },
     model::TerminalId,
     work::{self, Checks, Column, Item, Size},
@@ -1383,6 +1383,55 @@ fn page_on(candidate: Candidate, events: Vec<Event>) -> State {
     let mut state = listed(vec![candidate.clone()]);
     show(&mut state, candidate, events);
     state
+}
+
+/// The list alone says what an agent was called as it filed something, which
+/// its page goes on to say once the agent's session is gone.
+#[test]
+fn a_page_names_an_author_whose_session_is_gone() {
+    let named = |title: Option<&str>| {
+        let mut listed = candidate(1, "Filed", 100);
+        listed.author.as_mut().unwrap().identity = Some(AuthorIdentity {
+            title: title.map(str::to_owned),
+            provider: Some(Provider::Codex),
+        });
+        listed
+    };
+    let plain = candidate(1, "Filed", 100);
+    let on_page = |state: &State| {
+        let candidate = state.page().unwrap().candidate().unwrap();
+        author_name(candidate, &[])
+    };
+    for (title, name) in [(Some("Cache keys"), "Cache keys"), (None, "Codex")] {
+        let mut state = listed(vec![named(title)]);
+        show(&mut state, plain.clone(), Vec::new());
+        assert_eq!(on_page(&state).as_deref(), Some(name));
+        // The row it came from still has the name too.
+        let row = &state.candidates()[0];
+        assert_eq!(author_name(row, &[]).as_deref(), Some(name));
+    }
+
+    // A page opened before the list was read hears it from the list.
+    let mut state = State::default();
+    show(&mut state, plain.clone(), Vec::new());
+    assert_eq!(on_page(&state), None);
+    read(&mut state, Ok(vec![named(Some("Cache keys"))]));
+    assert_eq!(on_page(&state).as_deref(), Some("Cache keys"));
+
+    // What a session still there is called now comes first.
+    let now = Session {
+        id: session(1),
+        lineage: session(1),
+        title: Some("Cache keys, again".into()),
+        provider: Some(Provider::Codex),
+        state: ActivityState::Idle,
+        worktree: None,
+        channel: None,
+    };
+    assert_eq!(
+        author_name(&named(Some("Cache keys")), &[now]).as_deref(),
+        Some("Cache keys, again")
+    );
 }
 
 /// Opens `candidate`'s page in `state` and answers its read.
