@@ -42,7 +42,8 @@ enum Found {
 pub enum TipSide {
     Below,
     Above,
-    /// The control's leading side, level with where the pointer rested.
+    /// The control's leading side, level with where the pointer rested, or
+    /// past the control: see [`SurfaceTip::opens_past`].
     Leading,
 }
 
@@ -83,6 +84,13 @@ impl SurfaceTip {
             bottom.min(window.height).max(top),
         );
         Rectangle::new(Point::new(left, top), Size::new(right - left, bottom - top))
+    }
+
+    /// Whether a [`TipSide::Leading`] tip opens past its control, as it does
+    /// drawn in the window, which has no room for it at the leading side. A
+    /// surface only minds the screen's edge, and would open out of the window.
+    pub fn opens_past(&self) -> bool {
+        self.side == TipSide::Leading && self.anchor.x - self.size.width - TIP_GAP < 0.0
     }
 }
 
@@ -638,5 +646,11 @@ mod tests {
             tip(TipSide::Leading, line).placed_beside(window),
             Rectangle::new(Point::new(0.0, 200.0), Size::new(30.0 + TIP_GAP, 0.0)),
         );
+        // Its own width and the gap are the room it needs to open before.
+        let at = |x| Rectangle::new(Point::new(x, 200.0), Size::new(30.0, 0.0));
+        assert!(tip(TipSide::Leading, line).opens_past());
+        assert!(tip(TipSide::Leading, at(39.0 + TIP_GAP)).opens_past());
+        assert!(!tip(TipSide::Leading, at(40.0 + TIP_GAP)).opens_past());
+        assert!(!tip(TipSide::Below, line).opens_past());
     }
 }

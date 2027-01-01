@@ -1,9 +1,9 @@
 //! The chrome's tooltips over browser pages, as surfaces of their own.
 //!
 //! A tooltip is drawn in the window, and a browser page, a native surface,
-//! draws over everything the window draws: a tip opening from the title bar
-//! or a browser's toolbar over a page was hidden under it. Where the window
-//! system has popups, the tooltips of those two are shown as xdg popups
+//! draws over everything the window draws: a tip opening from the title bar,
+//! a browser's toolbar or the sidebar over a page was hidden under it. Where
+//! the window system has popups, the tooltips of those are shown as xdg popups
 //! instead, over the window and its pages, through the kit's
 //! [`crate::interaction::tip_host`]. The tooltip decides when it opens and
 //! goes, as it does in the window; the popup takes neither the keyboard nor
@@ -37,6 +37,8 @@ use cosmic::iced::runtime::platform_specific::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TipSource {
     TitleBar,
+    /// The sidebar, whose rows' tips open past them over the panes.
+    Sidebar,
     /// Browser pane `0`'s toolbar.
     Toolbar(CardId),
 }
@@ -98,6 +100,7 @@ fn positioner(tip: &SurfaceTip, window: iced::Size, scale: f32) -> SctkPositione
     let (anchor, gravity, constraint_adjustment) = match tip.side {
         TipSide::Below => (Anchor::Bottom, Gravity::Bottom, SLIDE_X | FLIP_Y),
         TipSide::Above => (Anchor::Top, Gravity::Top, SLIDE_X | FLIP_Y),
+        TipSide::Leading if tip.opens_past() => (Anchor::Right, Gravity::Right, SLIDE_Y | FLIP_X),
         TipSide::Leading => (Anchor::Left, Gravity::Left, SLIDE_Y | FLIP_X),
     };
     SctkPositioner {
@@ -280,8 +283,8 @@ impl Cagents {
     /// one shown down once it no longer holds.
     ///
     /// A source must be in the window's view, since a host the view stops
-    /// building tells of none, and a toolbar's page must be in; and no
-    /// dialog or the switcher may be open over the window, which hides the
+    /// building tells of none, and a toolbar's page must be in, or for the
+    /// sidebar, which has tips by the row, any page; and no dialog or the switcher may be open over the window, which hides the
     /// pages. A hosted tip may still be withheld: see
     /// [`Self::chrome_tip_withheld`].
     fn chrome_tip_hosts(&self, source: TipSource) -> bool {
@@ -291,14 +294,18 @@ impl Cagents {
         }
         match source {
             TipSource::TitleBar => true,
-            TipSource::Toolbar(card) => {
-                matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))
-                    && self
-                        .workspace
-                        .visibility(card)
-                        .is_some_and(VisibilityClass::is_mounted)
-            }
+            TipSource::Sidebar => self.cards.keys().any(|card| self.page_is_in(*card)),
+            TipSource::Toolbar(card) => self.page_is_in(card),
         }
+    }
+
+    /// Whether `card` is a browser pane in view, with its page in.
+    fn page_is_in(&self, card: CardId) -> bool {
+        matches!(self.cards.get(&card), Some(CardRuntime::Browser(_)))
+            && self
+                .workspace
+                .visibility(card)
+                .is_some_and(VisibilityClass::is_mounted)
     }
 
     /// Whether another surface is open, or asked for, that a tip's would
@@ -437,6 +444,21 @@ mod tests {
         assert_eq!((placed.anchor_rect.y, placed.anchor_rect.height), (300, 1));
     }
 
+    /// A sidebar row's tip opens past it, as it does in the window: at its
+    /// leading side there is only the window's edge, and the screen beyond.
+    #[test]
+    fn a_sidebar_rows_tip_is_placed_past_the_row() {
+        let row = iced::Rectangle::new(iced::Point::new(8.0, 300.0), iced::Size::new(240.0, 0.0));
+        let window = iced::Size::new(800.0, 600.0);
+        let placed = positioner(&tip(TipSide::Leading, row), window, 1.0);
+        assert_eq!(placed.anchor, Anchor::Right);
+        assert_eq!(placed.gravity, Gravity::Right);
+        assert_eq!(placed.constraint_adjustment, SLIDE_Y | FLIP_X);
+        let gap = crate::design::space::XS as i32;
+        assert_eq!(placed.anchor_rect.x + placed.anchor_rect.width, 248 + gap);
+        assert_eq!((placed.anchor_rect.y, placed.anchor_rect.height), (300, 1));
+    }
+
     fn a_tip() -> SurfaceTip {
         tip(
             TipSide::Below,
@@ -453,6 +475,7 @@ mod tests {
         let (mut app, card) = super::super::browser_menu::tests::app_with_page();
         let toolbar = TipSource::Toolbar(card);
         assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(app.chrome_tip_hosts(TipSource::Sidebar));
         assert!(app.chrome_tip_hosts(toolbar));
 
         let page = app.cards.insert(card, CardRuntime::Loading);
@@ -461,6 +484,10 @@ mod tests {
             "hosted before its page is in"
         );
         assert!(app.chrome_tip_hosts(TipSource::TitleBar));
+        assert!(
+            !app.chrome_tip_hosts(TipSource::Sidebar),
+            "no page is in to cover its tips"
+        );
         app.cards.insert(card, page.unwrap());
 
         drop(app.update_chrome_tip(Action::Shown(toolbar, Some(Box::new(a_tip())))));
