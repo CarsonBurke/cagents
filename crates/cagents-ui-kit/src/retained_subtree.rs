@@ -66,6 +66,26 @@ where
     RetainedSubtree::pure(props, build).into()
 }
 
+/// Like [`view_pure`], for a subtree nested inside an enclosing isolated
+/// [`RetainedSubtree`] (such as an individual row inside the cached project
+/// list).
+///
+/// The child `Tree` is kept non-isolated so the enclosing subtree's
+/// `diff_isolated` can still transfer named widget state (such as keyboard
+/// focus) when a row moves across rebuilds, and the parent receives the cached
+/// `layout::Node` directly so row layout inspection sees the row's content.
+/// Defaults to `(Length::Fill, Length::Shrink)` for vertical lists.
+pub fn view_pure_nested<'a, D, Message>(
+    props: D,
+    build: fn(&D) -> Element<'static, Message>,
+) -> Element<'a, Message>
+where
+    D: PartialEq + 'static,
+    Message: 'static,
+{
+    RetainedSubtree::pure_nested(props, build).into()
+}
+
 /// Like [`view`], for a subtree whose `layout()` may lazily materialize rows
 /// from frame-scoped state `'a` (such as a virtualized transcript column) into
 /// its isolated child `Tree`, while `build_retained` provides the `'static`
@@ -136,6 +156,10 @@ pub(crate) fn content_layout(tree: &Tree) -> &layout::Node {
 pub struct RetainedSubtree<'a, D, Message> {
     source: Source<'a, D, Message>,
     size: Size<Length>,
+    /// Whether the child `Tree` is isolated from enclosing `take_all_named()`
+    /// sweeps and returns a leaf layout node. `false` for rows nested inside
+    /// an already-isolated retained list.
+    isolated: bool,
     /// Child `Tree` constructed during `state()` and handed to `children()`
     /// immediately afterward by `Tree::new`.
     pending: RefCell<Option<Tree>>,
@@ -171,6 +195,7 @@ where
                 build: RefCell::new(Some(Box::new(build))),
             },
             size: Size::new(Length::Fill, Length::Fill),
+            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -182,6 +207,19 @@ where
                 build,
             },
             size: Size::new(Length::Fill, Length::Fill),
+            isolated: true,
+            pending: RefCell::new(None),
+        }
+    }
+
+    pub fn pure_nested(props: D, build: fn(&D) -> Element<'static, Message>) -> Self {
+        Self {
+            source: Source::RetainedPure {
+                props: RefCell::new(Some(props)),
+                build,
+            },
+            size: Size::new(Length::Fill, Length::Shrink),
+            isolated: false,
             pending: RefCell::new(None),
         }
     }
@@ -202,6 +240,7 @@ where
                 build_layout: Box::new(build_layout),
             },
             size: Size::new(Length::Fill, Length::Fill),
+            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -211,6 +250,7 @@ where
         Self {
             source: Source::Live(element),
             size,
+            isolated: true,
             pending: RefCell::new(None),
         }
     }
@@ -250,8 +290,18 @@ where
                     .borrow_mut()
                     .take()
                     .expect("retained subtree props consumed once");
-                let element = build(&props);
-                let child = Tree::new_isolated(&element);
+                let mut element = build(&props);
+                let child = if self.isolated {
+                    Tree::new_isolated(&element)
+                } else {
+                    // When nested inside an enclosing `diff_isolated` pass,
+                    // `take_all_named()` has already harvested moved widgets'
+                    // states (such as keyboard focus); reconciling once restores
+                    // them into a freshly mounted row slot.
+                    let mut child = Tree::new(&element);
+                    child.diff(element.as_widget_mut());
+                    child
+                };
                 (
                     State {
                         retained: Some((props, element)),
@@ -402,8 +452,22 @@ impl<D, Message> State<D, Message> {
 
     /// Reconciles a rebuilt retained element with the isolated child `Tree`,
     /// moving named states only among this subtree's own widgets.
-    fn rebuild(&mut self, child: &mut Tree, dependency: D, mut element: Element<'static, Message>) {
-        child.diff_isolated(element.as_widget_mut());
+    fn rebuild(&mut self, child: &mut Tree, dependency: D, element: Element<'static, Message>) {
+        self.rebuild_with(child, dependency, element, true);
+    }
+
+    fn rebuild_with(
+        &mut self,
+        child: &mut Tree,
+        dependency: D,
+        mut element: Element<'static, Message>,
+        isolated: bool,
+    ) {
+        if isolated {
+            child.diff_isolated(element.as_widget_mut());
+        } else {
+            child.diff(element.as_widget_mut());
+        }
         self.retained = Some((dependency, element));
         self.layout = None;
         self.typography = crate::design::typography_epoch();
@@ -525,7 +589,7 @@ where
                             .take()
                             .expect("retained subtree props present during diff");
                         let element = build(&props);
-                        state.rebuild(child, props, element);
+                        state.rebuild_with(child, props, element, self.isolated);
                     } else if let Some((kept_props, _)) = &mut state.retained
                         && let Some(fresh_props) = props.borrow_mut().take()
                     {
@@ -583,7 +647,9 @@ where
             Some(kept) if !state.stale && kept.limits == *limits => kept,
             _ => {
                 #[cfg(test)]
-                LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
+                if self.isolated {
+                    LAYOUTS.with(|layouts| layouts.set(layouts.get() + 1));
+                }
                 // Free the stale layout first so the new one can reuse its
                 // memory.
                 state.layout = None;
@@ -612,7 +678,11 @@ where
                 })
             }
         };
-        layout::Node::new(kept.node.size())
+        if self.isolated {
+            layout::Node::new(kept.node.size())
+        } else {
+            kept.node.clone()
+        }
     }
 
     fn operate(

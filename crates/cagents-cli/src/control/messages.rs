@@ -3,6 +3,7 @@ use super::*;
 use cagents::agent_execution::mailbox::{Reach, Sent};
 use cagents::agent_execution::{
     Authority, Operation, Reply,
+    directory::WakeCost,
     mailbox::{
         Delivery, HELD_AT_LIMIT, Handed, Handoff, Inbox, MAX_MESSAGE_BYTES, Message, Outgoing,
         State, To, short,
@@ -15,6 +16,7 @@ use cagents::control::transcript_output::{
 #[cfg(test)]
 use cagents::control::transcript_output::{read_messages, read_sent_line};
 use cagents::model::MessageId;
+use cagents::terminal_ipc::named::{Recorded, SendAskingReply};
 
 /// How often a waiting caller asks the daemon for a reply.
 const REPLY_POLL: Duration = Duration::from_millis(500);
@@ -53,13 +55,22 @@ fn recipient(to: String) -> To {
     }
 }
 
-pub(super) fn send(arguments: SendArgs) -> Result<CommandOutput, AppError> {
+/// The kind of the error `send` ends with where it left nothing, so that its
+/// sender decides first whether waking the recipient is worth it.
+pub(super) const ASKS_FIRST: &str = "asks_first";
+
+pub(super) fn send(arguments: SendCommandArgs) -> Result<CommandOutput, AppError> {
     let mut client = Mailbox::connect()?;
-    let handed = client.send(Outgoing {
-        to: recipient(arguments.to),
-        body: read(arguments.message)?,
+    let outgoing = Outgoing {
+        to: recipient(arguments.send.to),
+        body: read(arguments.send.message)?,
         wait_ms: None,
-    })?;
+    };
+    let handed = if arguments.anyway {
+        client.send(outgoing)?
+    } else {
+        client.send_asking(outgoing)?
+    };
     Ok(CommandOutput {
         command: "send",
         human: delivery_lines(&handed),
@@ -464,6 +475,25 @@ fn recipient_notice(delivery: &Delivery, at_limit: bool) -> Option<String> {
     })
 }
 
+/// Why `send` left nothing for `session`, and what reads it without waking it.
+fn asks_first(session: TerminalId, cost: WakeCost) -> AppError {
+    let transcript = format!("{} transcript {}", format::program(), short(session));
+    AppError {
+        kind: ASKS_FIRST,
+        message: format!(
+            "{}\n{}",
+            super::sessions::asks_first(cost),
+            format::hint(&[(transcript, "reads what it knows without waking it")])
+        ),
+        details: Some(json!({
+            "sent": false,
+            "session": session,
+            "inactive_seconds": cost.inactive_ms / 1000,
+            "context_tokens": cost.context_tokens,
+        })),
+    }
+}
+
 /// That the message woke a recipient whose prompt cache had likely expired,
 /// so its provider reads the conversation's whole context again. It is
 /// judged as the daemon listed the recipient when it took the message, not
@@ -471,12 +501,9 @@ fn recipient_notice(delivery: &Delivery, at_limit: bool) -> Option<String> {
 /// recipient a usage limit stops reads nothing until the limit lifts.
 fn cold_notice(delivery: &Delivery) -> Option<String> {
     let recipient = delivery.recipient.as_ref()?;
-    if recipient.limit.is_some() {
-        return None;
-    }
-    let tokens = recipient.cold_context(delivery.sent.message.created_ms)?;
-    let whose = format!("Session {}'s", short(recipient.session.id));
-    Some(super::sessions::cold_wake(&whose, tokens))
+    let cost = recipient.wake_cost(delivery.sent.message.created_ms)?;
+    let who = format!("Session {}", short(recipient.session.id));
+    Some(super::sessions::cold_wake(&who, cost))
 }
 
 fn sent_line(delivery: &Delivery, agent: Option<&Handoff>) -> String {
@@ -562,6 +589,14 @@ pub(super) fn printable(line: &str) -> String {
     printed
 }
 
+/// Leaves a message once under the ID it is given.
+type SendsOnce = fn(
+    &mut ControlClient,
+    Authority,
+    MessageId,
+    Outgoing,
+) -> Result<Option<SendAskingReply>, ControlError>;
+
 /// One connection's worth of mailbox calls under the caller's authority.
 struct Mailbox {
     authority: Authority,
@@ -578,11 +613,26 @@ impl Mailbox {
     }
 
     fn send(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
+        self.send_as(outgoing, |client, authority, id, outgoing| {
+            let handed = client.send_once(authority, id, outgoing)?;
+            Ok(handed.map(|handed| SendAskingReply::Handed(Box::new(Recorded(handed)))))
+        })
+    }
+
+    /// [`Self::send`], but for a message that would wake its recipient at a
+    /// cost worth asking about, which is an error and leaves nothing. A
+    /// daemon that predates asking sends it.
+    fn send_asking(&mut self, outgoing: Outgoing) -> Result<Handed, AppError> {
+        self.send_as(outgoing, ControlClient::send_asking)
+    }
+
+    fn send_as(&mut self, outgoing: Outgoing, once: SendsOnce) -> Result<Handed, AppError> {
         outgoing
             .validate()
             .map_err(|e| AppError::new("message", e))?;
-        let mut handed = match self.send_once(&outgoing)? {
-            Some(handed) => handed,
+        let mut handed = match self.send_once(&outgoing, once)? {
+            Some(SendAskingReply::Handed(handed)) => handed.0,
+            Some(SendAskingReply::Asks { session, cost }) => return Err(asks_first(session, cost)),
             None => self.send_to_older(outgoing)?,
         };
         if let Some(
@@ -600,13 +650,17 @@ impl Mailbox {
     /// it answers, the one that takes over can be asked again and leaves
     /// nothing twice. `None` where the daemon predates such sends and was
     /// asked nothing.
-    fn send_once(&mut self, outgoing: &Outgoing) -> Result<Option<Handed>, AppError> {
+    fn send_once(
+        &mut self,
+        outgoing: &Outgoing,
+        once: SendsOnce,
+    ) -> Result<Option<SendAskingReply>, AppError> {
         let id = MessageId::new();
         let authority = &self.authority;
         // Whether a daemon was asked and may have left the message unheard.
         let mut lost = false;
         let sent = super::patience::repeating(&mut self.client, |client| {
-            let sent = client.send_once(authority.clone(), id, outgoing.clone());
+            let sent = once(client, authority.clone(), id, outgoing.clone());
             lost |= sent
                 .as_ref()
                 .is_err_and(ControlError::may_have_been_carried_out);
@@ -714,6 +768,63 @@ mod tests {
         assert!(new_messages(&[], false).data.get("outcome").is_none());
     }
 
+    /// A message that was not sent says what it would cost and what sends it,
+    /// and scripts tell it from a failure.
+    #[test]
+    fn a_message_not_sent_says_what_waking_its_recipient_costs() {
+        let session: TerminalId = "d7f07b0d-0000-4000-8000-000000000000".parse().unwrap();
+        let error = asks_first(
+            session,
+            WakeCost {
+                inactive_ms: 14 * 3600 * 1000 + 59 * 60 * 1000,
+                context_tokens: 160_000,
+            },
+        );
+        assert_eq!(
+            error.message.lines().next(),
+            Some(
+                "Not sent: the chat has been inactive for 14 hours, so waking it rereads 160k tokens. Send with --anyway if it's worth it."
+            )
+        );
+        assert!(
+            error
+                .message
+                .contains("transcript d7f07b0d` reads what it knows without waking it"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.kind, ASKS_FIRST);
+        assert_eq!(
+            error.details,
+            Some(json!({
+                "sent": false,
+                "session": session,
+                "inactive_seconds": 53_940,
+                "context_tokens": 160_000,
+            }))
+        );
+        let after = |inactive_ms| {
+            super::super::sessions::cold_wake(
+                "It",
+                WakeCost {
+                    inactive_ms,
+                    context_tokens: 200_000,
+                },
+            )
+        };
+        for (inactive_ms, said) in [
+            (61 * 60 * 1000, "1 hour"),
+            (5 * 60 * 1000, "5 minutes"),
+            (26 * 3600 * 1000, "1 day"),
+            (72 * 3600 * 1000, "3 days"),
+        ] {
+            assert_eq!(
+                after(inactive_ms),
+                format!("It had been inactive for {said}, so waking it rereads 200k tokens.")
+            );
+        }
+    }
+
     #[test]
     fn messages_name_their_recipient_and_wait_within_bounds() {
         assert!(parse(&["send", "parent", "-q is not a flag"]).is_err());
@@ -724,13 +835,21 @@ mod tests {
         else {
             panic!("send")
         };
-        assert_eq!(recipient(send.to), To::Parent);
-        assert_eq!(send.message.text.as_deref(), Some("-q is not a flag"));
+        assert_eq!(recipient(send.send.to), To::Parent);
+        assert_eq!(send.send.message.text.as_deref(), Some("-q is not a flag"));
+        assert!(!send.anyway);
         let TopCommand::Send(send) = parse(&["send", "reviewer", "Check the result"]).unwrap()
         else {
             panic!("send by name")
         };
-        assert_eq!(recipient(send.to), To::Session("reviewer".into()));
+        assert_eq!(recipient(send.send.to), To::Session("reviewer".into()));
+        let TopCommand::Send(send) = parse(&["send", "reviewer", "Hi", "--anyway"]).unwrap() else {
+            panic!("send anyway")
+        };
+        assert!(send.anyway);
+        for command in ["ask", "reply"] {
+            assert!(parse(&[command, "reviewer", "Hi", "--anyway"]).is_err());
+        }
         let TopCommand::Ask(ask) = parse(&["ask", "1a2b", "Which branch?"]).unwrap() else {
             panic!("ask")
         };
@@ -1133,7 +1252,7 @@ mod tests {
         assert_eq!(
             cold_notice(&delivery),
             Some(format!(
-                "Session {}'s prompt cache had likely expired, so its provider reads all 1.2M tokens of its context again.",
+                "Session {} had been inactive for 1 minute, so waking it rereads 1.2M tokens.",
                 short(id)
             ))
         );
