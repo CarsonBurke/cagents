@@ -179,6 +179,8 @@ mod tests {
     /// A chat on screen whose agent runs as its footer says.
     fn ran(provider: Provider) -> (Cagents, CardId, Target, Arc<ClientHandle>) {
         let (mut app, card, target, handle) = history_app_for(provider);
+        // Wide enough for the footer to say the figure beside its ring.
+        drop(app.workspace.resize_viewport(1600.0));
         publish(&mut app, target, &handle, |snapshot| {
             snapshot.ready = true;
             snapshot.capabilities.model_selection = true;
