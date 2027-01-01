@@ -1601,8 +1601,12 @@ checkout of the repository inside COMMAND builds in that slot as well, and so
 does a nested `exec --hold`: a second slot would leave the first idle while it
 waited. For another repository or remote build host the held slot cannot serve,
 so the gate refuses at once and says what to do; a build sent to this host with
-`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. Once the hold's lease has ended, a
-Cargo command leases a slot of its own. Anything slow
+`CAGENTS_BUILD_REMOTE=local` needs no slot there and builds as usual. The hold's lease
+can end before COMMAND does, when the connection is lost or after
+`CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS` (two hours, unless you set it). The gate
+says which it was. From then on each Cargo command waits for a slot of its own, and so
+does one that met the end of the hold before Cargo ran. One whose Cargo was running fails with
+status 255. Anything slow
 between its builds would keep the slot leased while it ran, so leave `--hold`
 off for such a script. A Cargo
 reached any other way inside COMMAND, by path, through `$CARGO`, `rustup run`
@@ -1656,7 +1660,8 @@ the line only once the connection to it closes. A build that already has its
 slot ends with its caller. If that is because the connection was lost, its place
 in line is kept in the same way, for 15 minutes from when the build host last
 heard from the caller or noticed the loss. The next build inside the same
-`exec --hold` takes it at once. The slot itself is free for another build only
+`exec --hold` takes it at once, but only that one. A hold that reached its time limit
+leaves no place. The slot itself is free for another build only
 once the lost command has ended there.
 
 A build that fails before any test ran, because something doesn't compile,

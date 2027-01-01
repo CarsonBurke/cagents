@@ -4042,9 +4042,15 @@ class Offload:
             self.held_operation = str(time.monotonic_ns())
             try:
                 begun = self.transfer(self.remote("begin", slot, *self.generation_arguments()))
-                if begun.returncode:
-                    return 128 + self.cancelled if self.cancelled else begun.returncode
-                return self.build(slot, top, workspace, cwd, metadata)
+                status = begun.returncode or self.build(slot, top, workspace, cwd, metadata)
+                if self.cancelled:
+                    return 128 + self.cancelled
+                # The hold may have ended since it was looked at, and then no
+                # more is done in its slot. Before Cargo was asked for
+                # anything, the build can still go elsewhere.
+                if status and self.command is None and self.hold_ended(base):
+                    return None
+                return status
             except Refusal as refusal:
                 if self.cancelled:
                     return 128 + self.cancelled
@@ -4054,6 +4060,16 @@ class Offload:
                 self.slot_generation = None
                 self.held_operation = None
                 self.held_builds_fd = None
+
+    def hold_ended(self, base):
+        """Whether the enclosing hold has ended. Its holder learns of that only
+        as its lease does, a moment after the build that failed for it."""
+        deadline = time.monotonic() + LEASE_FOLLOWS
+        while self.held(base) is not None:
+            if self.cancelled or time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
+        return True
 
     def tests_there(self):
         """Whether the command runs tests on the build host."""
@@ -5046,15 +5062,21 @@ class Hold(Offload):
                 descriptor = os.open(lock, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
                 fcntl.flock(descriptor, fcntl.LOCK_EX)
 
+                finished = threading.Event()
+
                 def watch(lease=self.lease):
-                    # A lease that ends early, with its connection, frees the
-                    # slot there; the builds still to come lease their own.
-                    lease.wait()
+                    # A lease that ends early, with its connection or at its
+                    # limit, frees the slot there; the builds still to come
+                    # lease their own.
+                    status = lease.wait()
+                    if not finished.is_set() and not self.cancelled:
+                        self.say_ended(status)
                     try:
                         fcntl.flock(descriptor, fcntl.LOCK_UN)
                     except OSError:
                         pass
-                threading.Thread(target=watch, daemon=True).start()
+                watcher = threading.Thread(target=watch, daemon=True)
+                watcher.start()
                 environment = dict(self.environment)
                 environment[HELD] = json.dumps({"host": self.host, "base": base, "top": top,
                                                 "slot": slot, "marker": self.marker,
@@ -5062,14 +5084,30 @@ class Hold(Offload):
                                                 "since": self.since,
                                                 "lock": lock, "control": self.control})
                 status = self.execute(environment)
+                if status == 255:
+                    # Its last build may have failed because the lease was
+                    # ending, as in `build_leased`: say so before this ends.
+                    watcher.join(LEASE_FOLLOWS)
                 # A script may pass Cargo's failure on as its own.
                 self.failed = status in (LANE_WARNED, CARGO_FAILED)
                 return status
             finally:
+                finished.set()
                 self.end_lease()
                 shutil.rmtree(directory, ignore_errors=True)
         finally:
             self.close_connection()
+
+    def say_ended(self, status):
+        """Says that the hold is over while its command goes on, whose builds
+        say only that they wait for a slot, or that a transfer failed."""
+        if status == EXPIRED:
+            say(self.limit_reached(f"the hold of a build slot on {self.host} ended")
+                + "; what this command still builds waits for a slot each time")
+        else:
+            say(f"lost the connection to {self.host}, and with it the build slot this command held; its next "
+                f"build within {format_duration(PLACE_KEPT)} takes the hold's place in line, and each one after "
+                "that waits for a slot of its own")
 
     def execute(self, environment):
         try:

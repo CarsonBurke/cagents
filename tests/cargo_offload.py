@@ -1891,6 +1891,7 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 7, result.stderr)
         self.assertEqual(self.leases(log), 1, log.read_text())
         self.assertNotIn("waiting", result.stderr)
+        self.assertNotIn("this command", result.stderr)  # as when a hold ended early
         self.assertTrue((self.crate / "target/debug/probe").is_file())
         self.assertTrue((self.crate / "target/release/probe").is_file())
         slots = self.host_home / ".cache/cagents-offload/crate"
@@ -1908,9 +1909,16 @@ fn bounded_allocation() {
     def test_a_hold_frees_its_slot_once_its_limit_is_up_while_its_command_goes_on(self):
         lock = self.host_home / ".cache/cagents-offload/crate/slot-0/lock"
         env = self.remote_env() | {"CAGENTS_BUILD_REMOTE_COMMAND_TIMEOUT_SECONDS": "3"}
-        result = self.gate_run("exec", "--hold", "sh", "-c",
-                               'flock "$1" true && echo freed', "sh", str(lock), env=env)
+        wait = ("import fcntl, json, os, sys\n"
+                # Free there, and then known to be here.
+                "for lock in sys.argv[1], json.loads(os.environ['CAGENTS_BUILD_OFFLOAD_HELD'])['lock']:\n"
+                "    fcntl.flock(open(lock, 'a'), fcntl.LOCK_EX)\n"
+                "print('freed')")
+        result = self.gate_run("exec", "--hold", "python3", "-c", wait, str(lock), env=env)
         self.assertEqual((result.returncode, result.stdout), (0, "freed\n"), result.stderr)
+        self.assertEqual(result.stderr.count("the hold of a build slot on stand-in ended after 3 seconds"), 1,
+                         result.stderr)
+        self.assertNotIn("lost the connection", result.stderr)
 
     def test_a_waiting_build_shows_it_is_there_and_lines_up_again_if_it_could_not(self):
         script = self.gate.parent / "cargo-offload"
@@ -2049,6 +2057,53 @@ fn bounded_allocation() {
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual([json.loads(line)["returned"] for line in log.read_text().splitlines()], [False, True],
                          result.stderr)
+        self.assertEqual(result.stderr.count("lost the connection to stand-in, and with it the build slot"), 1,
+                         result.stderr)
+
+    def test_a_hold_whose_last_build_lost_the_connection_says_so(self):
+        drop = self.losing_ssh()
+        result = self.gate_run("exec", "--hold", "sh", "-c", f"cargo check && touch {drop} && exit 255",
+                               env=self.remote_env())
+        self.assertEqual(result.returncode, 255, result.stderr)
+        self.assertIn("lost the connection to stand-in, and with it the build slot", result.stderr)
+
+    def test_a_build_whose_hold_ends_before_cargo_ran_leases_its_own_slot(self):
+        lock = self.root / "lock"
+        held = json.dumps({"host": "stand-in", "base": "base", "lock": str(lock), "since": 5,
+                           "slot": "/home/someone/slot-1", "generation": "1"})
+        for fails, asked, ends, status in (
+                ("begin", False, True, None), ("sync", False, True, None),
+                # Cargo was asked to run, or the hold goes on.
+                ("sync", True, True, 255), ("begin", False, False, 255)):
+            with self.subTest(fails=fails, asked=asked, ends=ends), open(lock, "w") as holder:
+                lock.with_name("lock.reclaimed").unlink(missing_ok=True)
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                build = offload.Offload("stand-in", offload.parse(["test"]), {offload.HELD: held}, loopback=True)
+                build.cancel_reader, writer = os.pipe()
+                self.addCleanup(os.close, build.cancel_reader)
+                self.addCleanup(os.close, writer)
+
+                # As its holder does, a moment after the build noticed.
+                end = threading.Timer(0.3, fcntl.flock, (holder, fcntl.LOCK_UN))
+
+                def fail():
+                    if asked:
+                        build.command = "asked"
+                    if ends:
+                        end.start()
+                    return 255
+
+                def transfer(*_, **__):
+                    return subprocess.CompletedProcess([], fail() if fails == "begin" else 0)
+
+                with patch.object(build, "transfer", transfer), \
+                        patch.object(build, "build", lambda *_: fail()), \
+                        patch.object(offload, "LEASE_FOLLOWS", 1 if not ends else HANG_GUARD):
+                    self.assertEqual(build.build_held(build.held("base"), "base", "top", "workspace", "cwd", {}),
+                                     status)
+                if ends:
+                    end.join()
+                self.assertEqual(build.since, 5 if status is None else None)
 
     def build_under_hold(self, held, *changed):
         """A gated build inside a hold whose lock is `held` and whose record
