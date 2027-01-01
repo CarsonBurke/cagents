@@ -638,7 +638,7 @@ impl Cagents {
             }
             Message::ExternalUrlOpened(result) => {
                 match result {
-                    Ok(opened) => self.note_system_open(opened),
+                    Ok(opened) => self.note_system_open(opened, None),
                     Err(error) => {
                         self.status = Some(TransientNotice::failure(
                             Raised::Asked,
@@ -652,13 +652,10 @@ impl Cagents {
             #[cfg(target_os = "linux")]
             Message::BrowserFallbackOpened { result, reason } => {
                 match result {
-                    // The page opened, as from any other link. A browser that
-                    // fails its check is reported when it does, and not again
-                    // with each page.
-                    Ok(opened) => {
-                        tracing::info!(%reason, "a page for a browser pane went to the system browser");
-                        self.note_system_open(opened);
-                    }
+                    // The page opened, as from any other link, so nothing is
+                    // wrong to warn of: why it isn't in a pane is in the
+                    // notice's details.
+                    Ok(opened) => self.note_system_open(opened, Some(reason.to_string())),
                     Err(error) => {
                         self.status = Some(
                             TransientNotice::error(
@@ -4062,9 +4059,14 @@ impl Cagents {
         Task::batch([settled, task])
     }
 
-    /// Says what the system did with a page it was handed.
-    pub(super) fn note_system_open(&mut self, opened: file_manager::Opened) {
-        self.status = Some(match opened {
+    /// Says what the system did with a page it was handed, with any `details`
+    /// of why it was.
+    pub(super) fn note_system_open(
+        &mut self,
+        opened: file_manager::Opened,
+        details: Option<String>,
+    ) {
+        let notice = match opened {
             file_manager::Opened::WithApplication => {
                 TransientNotice::success(Raised::Asked, "Opened in the system browser")
             }
@@ -4073,6 +4075,10 @@ impl Cagents {
             }
             // The person closed the desktop's chooser: nothing to report.
             file_manager::Opened::Dismissed => return,
+        };
+        self.status = Some(match details {
+            Some(details) => notice.with_details(details),
+            None => notice,
         });
     }
 

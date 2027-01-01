@@ -2409,8 +2409,7 @@ impl Cagents {
         // fill runs to the window edge and the controls stay out of the
         // resize border.
         let inset = if window_controls {
-            self.trailing_edge_inset()
-                .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
+            self.header_trailing_inset()
         } else {
             0.0
         };
@@ -2426,6 +2425,13 @@ impl Cagents {
             .width(Length::Fill)
             .class(cosmic::theme::Container::Background)
             .into()
+    }
+
+    /// What the header holding the window controls leaves free at its end:
+    /// the resize border, or the window controls drawn over it.
+    fn header_trailing_inset(&self) -> f32 {
+        self.trailing_edge_inset()
+            .max(self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing))
     }
 
     fn workspace_base_header_width(&self) -> f32 {
@@ -2589,7 +2595,7 @@ impl Cagents {
             self.workspace.viewport_width()
                 - self.workspace_header_width()
                 - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-                - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing)
+                - self.header_trailing_inset()
         })
     }
 
@@ -2748,7 +2754,7 @@ impl Cagents {
             - notice
             - self.workflow_tools_width()
             - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Leading)
-            - self.window_controls_reach(crate::sidebar::WindowControlsEdge::Trailing);
+            - self.header_trailing_inset();
         width > 0.0 && strip < crate::tab_strip::narrowest_strip(READABLE_TABS)
     }
 

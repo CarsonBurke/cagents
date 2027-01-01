@@ -1505,7 +1505,7 @@ mod action_tests {
         let task = app.add_browser(page.clone());
         settle(&mut app, task).await;
         assert_eq!(*opened.lock().unwrap(), vec![page]);
-        // No dead-end pane, and the page opening is no warning.
+        // No dead-end pane, and why is in a notice that doesn't warn.
         assert_eq!(app.durable.cards.len(), cards);
         assert_eq!(app.workspace.focused(), focused);
         let notice = &app
@@ -1516,6 +1516,10 @@ mod action_tests {
             .expect("a notice saying where the page went")
             .notice;
         assert_eq!(notice.severity, NoticeSeverity::Success);
+        assert_eq!(
+            notice.details.as_deref(),
+            Some(BrowserUnavailable::NotWayland.to_string().as_str())
+        );
         // A settled reason no check can change starts no new one.
         assert_eq!(
             app.browser_unavailable_reason(),

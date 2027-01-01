@@ -1822,7 +1822,7 @@ fn narrow_workspace_compacts_add_slot_control_while_preserving_its_accessible_na
     }
 
     // Where the tabs need the room, it folds into the overflow menu.
-    app.workspace.resize_viewport(500.0);
+    app.workspace.resize_viewport(400.0);
     assert!(app.titlebar_overflow_folded());
     assert!(
         buttons(&app)

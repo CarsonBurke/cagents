@@ -371,7 +371,7 @@ impl Cagents {
             return;
         }
         match opened {
-            Ok(opened) => self.note_system_open(opened),
+            Ok(opened) => self.note_system_open(opened, None),
             Err(()) => {
                 self.status = Some(TransientNotice::error(
                     Raised::Asked,

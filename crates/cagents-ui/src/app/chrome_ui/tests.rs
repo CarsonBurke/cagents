@@ -248,7 +248,7 @@ fn a_tabs_close_button_takes_the_press_from_the_title_beneath_it() {
 
 #[test]
 fn narrow_header_mounts_readable_complete_tabs() {
-    for (width, expected) in [(640.0, 3), (900.0, 4)] {
+    for (width, expected) in [(640.0, 2), (900.0, 4)] {
         let app = tab_fixture(30, width);
         let (bounds, viewport) = mounted_header(&app, width);
         let visible = app
@@ -4303,7 +4303,7 @@ fn arrow_keys_step_focus_in_list_popups() {
 
 #[test]
 fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
-    let mut app = tab_fixture(4, 500.0);
+    let mut app = tab_fixture(4, 400.0);
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
     assert_eq!(app.chrome_ui.popup, Some(Popup::TitleBarOverflow));
@@ -4325,7 +4325,7 @@ fn overflow_popup_reconciles_when_widening_and_rejects_toggle_when_wide() {
     // Narrowing again allows opening the overflow menu and running an action.
     drop(app.update(Message::Viewport {
         generation,
-        event: WorkspaceViewportEvent::Resized(500.0),
+        event: WorkspaceViewportEvent::Resized(400.0),
     }));
     assert!(app.titlebar_overflow_folded());
     let _ = app.update_chrome(Action::ToggleOverflow);
@@ -4349,20 +4349,30 @@ fn title_bar_tools_show_wherever_two_tabs_can_be_read_beside_them() {
     }
     assert!(!shown(&tab_fixture(1, 400.0)));
 
-    // At every width, tools that show leave room to read two tabs, and a
-    // notice neither folds them nor brings them back.
-    let mut app = tab_fixture(4, 400.0);
-    for width in (400..1_200).step_by(10) {
-        app.workspace.resize_viewport(width as f32);
+    // At every width, tools that show leave two whole tabs beside them and a
+    // notice, which neither folds them nor brings them back.
+    let mut folded = 0;
+    for width in (400..1_000).step_by(20) {
+        let width = width as f32;
+        let mut app = tab_fixture(4, width);
+        // The header draws the window controls only for a window it knows.
+        app.core
+            .set_main_window_id(Some(cosmic::iced::window::Id::RESERVED));
         let before = shown(&app);
-        if before {
-            assert!(
-                app.last_tab_strip_width() >= crate::tab_strip::narrowest_strip(2),
-                "{width} px"
-            );
-        }
         app.notices
             .record(TransientNotice::warning(Raised::Background, "Something"));
         assert_eq!(shown(&app), before, "{width} px");
+        if !before {
+            folded += 1;
+            continue;
+        }
+        let (bounds, strip) = mounted_header(&app, width);
+        let second = app.workspace.order().nth(1).expect("a second tab");
+        let tab = bounds[&card_control_id(second, "tab").to_string()];
+        assert!(
+            tab.x + tab.width <= strip.x + strip.width + 0.1,
+            "{width} px cuts the second tab: {tab:?} in {strip:?}"
+        );
     }
+    assert!(folded > 0, "the narrowest windows fold the tools");
 }
