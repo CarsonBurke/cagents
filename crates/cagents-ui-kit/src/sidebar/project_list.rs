@@ -1846,8 +1846,8 @@ pub(super) fn project_header_row<'a>(
 
 /// What a folded project holds, as its tooltip and accessible name say it:
 /// `channels` channels, `others` of `noun` (worktrees or panes) and `bots`
-/// bots. The row itself draws no count: beside marks that say something needs the user, a
-/// number that never does is only in the way.
+/// bots. The row itself draws no count: beside marks that say something needs
+/// the user, a number that never does is only in the way.
 pub(super) fn folded_contents(channels: usize, others: usize, noun: &str, bots: usize) -> String {
     let counted = |count: usize, noun: &str| match count {
         1 => format!("1 {noun}"),
@@ -2343,9 +2343,8 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
 /// because a `git worktree add` this application is running is still running,
 /// and its cancel is the only way to stop it. So are its bots, which the daemon
 /// runs and tells of whether or not the project can be read. A project with
-/// channels or open
-/// panes is not drawn here: [`project_view`] lists them under the same reason
-/// and actions.
+/// channels or open panes is not drawn here: [`project_view`] lists them under
+/// the same reason and actions.
 ///
 /// A project waiting on its device has nothing listed yet. Its row says,
 /// quietly and as the window's chats and terminals do, that it loads once
@@ -3363,7 +3362,7 @@ pub(super) fn project_view<'a>(
             nav.project_bots(project_id).len(),
         )
     });
-    let folded_bots = if expanded { &[][..] } else { &project.bots };
+    let folded_bots: &[&SidebarBot] = if expanded { &[] } else { &project.bots };
     let bots_need = bots::folded_need(folded_bots);
     let heading_folds = navigation::heading_folds(entity, listed);
     let project_identity = project_identity_row(
