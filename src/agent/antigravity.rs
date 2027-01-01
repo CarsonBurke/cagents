@@ -509,8 +509,8 @@ pub fn spelled<'a>(
 /// sandboxed session with additional rules still caps at asking (#7872). Strict
 /// review counts only where the settings decide approvals, `reviewed`, as they
 /// don't once its bypass switch approves everything. Antigravity takes the names
-/// in any case, and the last of several, so whatever any spelling restricts
-/// counts.
+/// of rule lists in any case, and may take the others so, so whatever any
+/// spelling restricts counts.
 #[cfg(any(feature = "ui", feature = "host", test))]
 pub fn restrictions(
     arguments: &[String],
