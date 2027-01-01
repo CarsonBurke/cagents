@@ -407,6 +407,33 @@ impl Operation for RemoveAgentName {
     type Reply = RemoveAgentNameReply;
 }
 
+/// Gives a project the person's name for it, which every window shows. Its
+/// folder keeps its name, and opening the project again changes neither. Only
+/// the person may send it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProject {
+    /// The open project's key in the registry.
+    pub repository: std::path::PathBuf,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameProjectReply {
+    /// What the project is called now.
+    pub name: String,
+    /// The model sequence that includes the name.
+    pub sequence: u64,
+}
+
+impl Operation for RenameProject {
+    const CAPABILITY: Capability = Capability::RenameProject;
+    type Reply = RenameProjectReply;
+
+    fn asked(&self) -> Asked {
+        Asked::Again
+    }
+}
+
 /// Arranges the shared workspace as a window's drag would: a pane's place or
 /// width in its strip, a channel's place in its project's sidebar list, or a
 /// project's place among the projects. An agent arranges what it could
@@ -3134,6 +3161,51 @@ mod tests {
             panic!("a waiting reply");
         };
         assert_eq!(read.prompts, [waits]);
+    }
+
+    #[test]
+    fn rename_project_frames_match_the_recording() {
+        // Recorded with CAGENTS_RECORD_WIRE_FORMAT=1; the payload never
+        // changes shape afterwards.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/wire-formats/capabilities/workspace.project.rename.v1.json");
+        let proof = HostSessionProof {
+            host_session_id: "session".into(),
+            boot_id: "boot".into(),
+            host_incarnation: "incarnation".into(),
+        };
+        let feature = RenameProject::CAPABILITY;
+        let asked = RenameProject {
+            repository: "/project".into(),
+            name: "Field notes".into(),
+        };
+        let answered = RenameProjectReply {
+            name: "Field notes".into(),
+            sequence: 9,
+        };
+        let request = NamedEnvelope::new(336, 45, proof.clone(), feature, &asked).unwrap();
+        assert_eq!(request.decode_payload::<RenameProject>().unwrap(), asked);
+        let response = NamedEnvelope::new(336, 45, proof, feature, &answered).unwrap();
+        assert_eq!(
+            response.decode_payload::<RenameProjectReply>().unwrap(),
+            answered
+        );
+        let mut frames = serde_json::Map::new();
+        frames.insert("feature".into(), feature.name().into());
+        for (name, envelope) in [("request", request), ("response", response)] {
+            let mut bytes = Vec::new();
+            write_frame(&mut bytes, &envelope.wire()).unwrap();
+            frames.insert(name.into(), hex(&bytes).into());
+        }
+        let current = serde_json::Value::Object(frames);
+        if std::env::var_os("CAGENTS_RECORD_WIRE_FORMAT").is_some() {
+            let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
+            std::fs::write(&path, text).unwrap();
+            return;
+        }
+        let recorded: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(current, recorded);
     }
 
     #[test]

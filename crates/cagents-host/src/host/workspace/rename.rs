@@ -9,12 +9,18 @@ use super::{
     super::agent_execution::terminals::{self, Mover, PaneAct},
     commit_then_guarded, edit_then_guarded,
     pane_move::shows,
-    snapshot,
+    snapshot, unavailable, writer,
 };
 use crate::{
-    host::state::{ClientId, SharedHost},
+    host::{
+        model::EditError,
+        state::{ClientId, SharedHost},
+    },
     model::{CardId, ChannelId},
-    terminal_ipc::{ProtocolError, ProtocolErrorCode, named::RemoveAgentName},
+    terminal_ipc::{
+        ProtocolError, ProtocolErrorCode,
+        named::{RemoveAgentName, RenameProject, RenameProjectReply},
+    },
     workspace_model::{
         ModelEdit, RenameTarget, Renamed, WorkspaceModel,
         views::{Change, Pane, Scope, View},
@@ -95,6 +101,39 @@ pub(in crate::host) fn remove_agent_name(
         removed,
         person,
         sequence,
+    })
+}
+
+/// The person names an open project. Every window, whichever release it is,
+/// hears that the project opened under the name it now has.
+pub(in crate::host) fn rename_project(
+    host: &SharedHost,
+    origin: ClientId,
+    request: RenameProject,
+) -> Result<RenameProjectReply, ProtocolError> {
+    let name = crate::names::normalize_card_name(&request.name)
+        .ok_or_else(|| refused("That name has nothing that shows"))?;
+    let writer = writer(host)?;
+    let mut registry = writer.lock().unwrap_or_else(|p| p.into_inner());
+    let (edit, applied) = registry
+        .rename_project(&request.repository, &name)
+        .map_err(|error| match error {
+            EditError::ChangeRefused(why) => refused(why),
+            error => unavailable(error.to_string()),
+        })?;
+    if applied.changed {
+        host.announce_model_edit(
+            origin,
+            applied.receipt.sequence,
+            &edit,
+            &applied.receipt.effects,
+        );
+    }
+    let name =
+        (applied.receipt.effects.projects.into_iter().next()).map_or(name, |project| project.name);
+    Ok(RenameProjectReply {
+        name,
+        sequence: applied.receipt.sequence,
     })
 }
 

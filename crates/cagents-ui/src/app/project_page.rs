@@ -620,6 +620,7 @@ impl Cagents {
         };
         let message = match command {
             Command::NewChannel => of_project(ProjectCommand::NewChannel),
+            Command::Rename => of_project(ProjectCommand::Rename),
             Command::ShowFolder => of_project(ProjectCommand::Reveal),
             Command::OpenRepository => of_project(ProjectCommand::RepositoryUrl),
             Command::Remove => of_project(ProjectCommand::Remove),
