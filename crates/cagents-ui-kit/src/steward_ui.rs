@@ -33,7 +33,7 @@ pub enum Command {
     OpenAgent(AgentId),
     /// Stop the run that has an item.
     StopRun { automation: Uuid, firing: Uuid },
-    /// Go to the built-in PR merger, to turn it on.
+    /// Go to the built-in PR merger, to turn it on or have it take more.
     OpenPrMerger,
 }
 
@@ -147,8 +147,8 @@ pub fn choices(queue: &Queue, item: &ItemRef) -> Vec<Choice> {
     let mut choices = Vec::with_capacity(5);
     if entry.automation.is_none() {
         choices.push(Choice {
-            label: "Turn on PR merger",
-            detail: "No automation that is on takes the queue",
+            label: "Set up PR merger",
+            detail: "No automation that is on takes this",
             icon: Icon::MergedPullRequest,
             command: Some(Command::OpenPrMerger),
             divided: false,
@@ -697,12 +697,12 @@ mod tests {
         waits.automation = None;
         assert_eq!(
             tip(&waits, None).plain(),
-            "Steward and merge\nNo automation that is on takes the queue. PR merger does once you turn it on"
+            "Steward and merge\nNo automation that is on takes it. PR merger can once you set it up"
         );
         waits.queued_by = Some(Uuid::nil().into());
         assert_eq!(
             tip(&waits, None).plain(),
-            "Steward and merge\nNo automation that is on takes the queue. PR merger does once you turn it on\nAn agent put it in the queue"
+            "Steward and merge\nNo automation that is on takes it. PR merger can once you set it up\nAn agent put it in the queue"
         );
         let mut failed = entry(branch("two"), State::Failed);
         failed.note = Some("Its worktree is gone".into());
@@ -730,7 +730,7 @@ mod tests {
         assert_eq!(
             divided,
             [
-                ("Turn on PR merger", false),
+                ("Set up PR merger", false),
                 ("Take next", true),
                 ("Move to the end", false),
                 ("Steward and merge", true),

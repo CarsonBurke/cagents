@@ -973,5 +973,23 @@ fn a_merged_worktree_check_someone_made_their_own_stays() {
             [check.id.to_string()],
         )
         .unwrap();
-    stays();
+    start_over(stays());
+
+    // On until cagents turned it off, as when its project closed.
+    let on = turned(&add_check(&host, |_| {}), true);
+    database
+        .execute(
+            "UPDATE automations SET enabled = 0, next_due_ms = NULL,
+                 record = json_set(record, '$.enabled', json('false'), '$.next', NULL)
+             WHERE id = ?1",
+            [on.id.to_string()],
+        )
+        .unwrap();
+    start_over(stays());
+
+    // The person tried it without a merge, and turned it off again.
+    let on = turned(&add_check(&host, |_| {}), true);
+    turned(&on, false);
+    assert!(seed_from(&host, None));
+    assert_eq!(built_in(&host, builtin::MERGED_WORKTREES), None);
 }

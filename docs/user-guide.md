@@ -2290,9 +2290,9 @@ request's page, in a worktree's menu in the sidebar, or with
 **Steward**, which leaves merging to you, or **Steward and merge**. The phone app
 has **Steward** on the page of a branch or pull request. Marking
 starts nothing by itself: an automation does. Turn on the built-in
-[PR merger](#built-in-automations), which while nothing takes the queue is also in
-the menu of an item that waits. Or write one of your own: choose **The steward
-queue has items** as its **Trigger** and turn it on.
+[PR merger](#built-in-automations), which the menu of an item that nothing takes also
+leads to. Or write one of your own: choose **The steward queue has items** as its
+**Trigger** and turn it on.
 
 If several are on, one for the item's own project takes it before one for every
 project, and otherwise the one you have had the longest. Hovering over an item that
@@ -2372,9 +2372,11 @@ Codex, which has to be installed and signed in.
   then leaves merging to you. Mark it **Steward and merge** and it also merges it. It's
   told to touch nothing you didn't mark, to land changes the way the repository's own
   instructions say, such as those in `AGENTS.md` or `CLAUDE.md`, to never force its way
-  past a check or a review, and to stop and say why when it needs you. It runs with full
-  access, since it pushes, merges and runs the project's scripts, on the model and
-  reasoning effort Codex is set to use; edit it to choose others.
+  past a check, a review or a reviewer's objection, and to stop and say why when it
+  needs you. Such a run may say **Finished**, so hover over it or open its chat to see
+  how it ended. It runs with full access, since it pushes, merges and runs the
+  project's scripts, on the model and reasoning effort Codex is set to use; edit it to
+  choose others.
 
 A built-in you haven't edited is improved by later versions of cagents, also with
 another account, reuse time or place to show its runs. So is one with other triggers,
@@ -2388,7 +2390,7 @@ reviewer answers in one chat until that has been idle for 30 minutes, then start
 new one; change that under **Keep the same chat for**.
 
 Earlier versions also came with a **Merged worktree check**. An update removes it if it
-is off and you never used or changed it. Otherwise it goes on as it was. **Tell me when
+is off, never ran and you didn't change it. Otherwise it goes on as it was. **Tell me when
 a merged worktree still has my files** in Settings does its work without an agent.
 
 ## Saved commands

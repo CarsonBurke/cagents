@@ -3279,10 +3279,25 @@ impl Registry {
                     |row| row.get(0),
                 )
                 .map_err(|error| error.to_string())?;
+            // What the person last chose, where cagents turned it off since.
+            let chosen: Option<String> = tx
+                .query_row(
+                    "SELECT cause FROM (
+                         SELECT sequence, CASE WHEN json_valid(record)
+                             THEN json_extract(record, '$.cause') END AS cause
+                         FROM automation_lifecycle WHERE automation=?1)
+                     WHERE cause IN ('enabled', 'disabled') ORDER BY sequence DESC LIMIT 1",
+                    [id.to_string()],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|error| error.to_string())?;
+            let left_on = chosen.as_deref() == Some("enabled");
             // One that can't be read isn't known to be as it came.
             if let Ok(automation) = read_automation(&tx, id)
                 && !ran
                 && !automation.enabled
+                && !left_on
                 && builtin::untouched(&automation.definition)
             {
                 remove_in(&tx, &self.validated_schema_cookie, automation, now_ms)?;
@@ -3710,7 +3725,6 @@ fn remove_in(
         now_ms,
         crate::automations::HISTORY_RETAINED_ROWS,
     )
-    .map(drop)
 }
 
 fn read_automation(db: &Connection, id: Uuid) -> Result<Automation, String> {

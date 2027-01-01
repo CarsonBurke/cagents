@@ -420,10 +420,9 @@ pub fn notes(entry: &Entry, landing: Option<Landing>) -> Vec<String> {
             Some(format!("“{name}” takes it once it can"))
         }
         (State::Queued, Some(name)) => Some(format!("“{name}” takes it when its turn comes")),
-        (State::Queued, None) => Some(
-            "No automation that is on takes the queue. PR merger does once you turn it on"
-                .to_owned(),
-        ),
+        (State::Queued, None) => {
+            Some("No automation that is on takes it. PR merger can once you set it up".to_owned())
+        }
         (State::Running, Some(name)) if entry.agent.is_none() => Some(format!(
             "“{name}” has taken it. Its agent hasn’t started yet"
         )),

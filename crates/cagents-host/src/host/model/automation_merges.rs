@@ -105,9 +105,13 @@ pub(super) fn downgrade(tx: &Transaction<'_>) -> Result<(), String> {
             never = super::automations::NEVER,
         ));
     }
-    batch.push_str(&super::automations::forget_builtin(
+    // A release that adds the check again leaves one to look for.
+    for key in [
         builtin::MERGED_WORKTREES,
-    ));
+        &builtin::retirement(builtin::MERGED_WORKTREES),
+    ] {
+        batch.push_str(&super::automations::forget_builtin(key));
+    }
     tx.execute_batch(&batch).map_err(|error| error.to_string())
 }
 

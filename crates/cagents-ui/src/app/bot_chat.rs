@@ -443,6 +443,12 @@ mod tests {
         assert_eq!(app.automation_ui.page_bot(), Some(merger.id));
         assert!(app.utility_card(&CardKind::Automations).is_some());
 
+        // Not known yet: every bot, and not the one last shown.
+        let mut app = crate::app::tests::context_inspector_test_app(false);
+        drop(app.open_automation(other.id));
+        drop(app.open_pr_merger());
+        assert_eq!(app.automation_ui.page_bot(), None);
+
         // Removed: the form to add it, or the bots where there is no project.
         let mut app = crate::app::tests::context_inspector_test_app(false);
         list(&mut app, vec![other.summary(None)]);
