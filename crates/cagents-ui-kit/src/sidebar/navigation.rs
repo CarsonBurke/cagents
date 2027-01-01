@@ -92,6 +92,8 @@ pub struct Listed {
     pub checkouts: bool,
     /// An open pane has a row: its own, or its checkout's.
     pub panes: bool,
+    /// It has a bot with a row.
+    pub bots: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +122,7 @@ impl ProjectPrimary {
         // where folding would show only once the search ends.
         let empty = !channels
             && !panes
+            && !listed.bots
             && project.operations.is_empty()
             && (!listed.checkouts || project.linked_worktrees() == 0);
         if !empty && !listed.search {
@@ -218,6 +221,8 @@ impl<'a> Current<'a> {
                 .iter()
                 .find_map(|project| Self::in_project(project, row))
                 .or_else(|| Self::in_other_folders(model, row)),
+            // Opening it is an action of the bot's, not of a project.
+            SelectionRow::Bot(_) => None,
         }
     }
 

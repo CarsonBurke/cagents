@@ -1403,7 +1403,7 @@ fn command_detail_shows_human_model_and_effort_labels() {
     assert!(
         shown
             .iter()
-            .any(|text| text == "1. Codex · GPT-6 Luna · Extra high effort"),
+            .any(|text| text == "Codex · GPT-6 Luna · Extra high effort"),
         "{shown:?}"
     );
     assert!(

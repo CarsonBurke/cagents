@@ -156,6 +156,7 @@ pub fn selection_row_focus_id(row: SelectionRow) -> Id {
         SelectionRow::Worktree(project, id) => worktree_row_id("worktree.open", project, id),
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
+        SelectionRow::Bot(id) => bot_row_focus_id(id),
     }
 }
 
@@ -311,10 +312,15 @@ pub struct BotWarning {
     pub failed: bool,
 }
 
-/// One bot presented in the sidebar's Bots section or in Bot Mode.
+/// One bot presented in the sidebar: under its project, in the Bots section or
+/// in Bot Mode.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SidebarBot {
     pub id: uuid::Uuid,
+    /// The listed project it works in, which its row is under. The Bots section
+    /// has those that work in none or in every one, and those whose project
+    /// isn't listed.
+    pub project: Option<ProjectId>,
     pub revision: u64,
     pub name: String,
     pub pinned: bool,
@@ -442,8 +448,9 @@ pub struct SidebarModel {
     /// Whether the daemon keeps a steward queue, which a worktree's menu then
     /// offers to put its work on.
     pub steward_queue: bool,
-    /// Daemon-owned bots shown in the Bots section above Projects (pinned)
-    /// and in full when the sidebar switches to Bot Mode.
+    /// Daemon-owned bots, shown in full when the sidebar switches to Bot Mode.
+    /// Otherwise each is under its project, which
+    /// [`SidebarState::set_project_bots`] has, or in the Bots section.
     pub bots: SharedRevisioned<Vec<SidebarBot>>,
     pub bot_list: BotList,
     /// Revisioned and `Arc`-backed so the navigation list can snapshot and
@@ -4150,6 +4157,9 @@ struct NavigationListState {
     /// The requests of each project that wait for the user's approval with no
     /// open pane to show them, oldest first.
     project_requests: BTreeMap<ProjectId, Vec<ProjectRequest>>,
+    /// The bots of each listed project that has any, in the order their rows
+    /// take.
+    project_bots: Arc<BTreeMap<ProjectId, Vec<SidebarBot>>>,
     /// Clean display maps from the latest [`AttentionProjection`]; `None`
     /// while no clean projection is available.
     projected_attention: Option<ProjectedAttention>,
@@ -4285,6 +4295,7 @@ impl NavigationListState {
                         || (project.kind == ProjectKind::Git
                             && checkouts
                             && !project.worktrees.is_empty()),
+                    bots: !self.project_bots(project.id).is_empty(),
                 }
             }
             // It names the channels and panes that need the person, and keeps
@@ -4297,6 +4308,10 @@ impl NavigationListState {
                     .any(|channel| self.lists_channel(channel)),
                 checkouts: false,
                 panes: project.panes.iter().any(|card| self.lists_card(card)),
+                bots: self
+                    .project_bots(project.id)
+                    .iter()
+                    .any(|bot| self.lists_bot(bot)),
             },
         }
     }
@@ -4564,6 +4579,15 @@ impl NavigationListState {
         )
     }
 
+    /// Whether the Attention list names `bot` under its project.
+    fn lists_bot(&self, bot: &SidebarBot) -> bool {
+        self.held_in_list(
+            SelectionRow::Bot(bot.id),
+            bot.needs_attention(),
+            bot.end == Some(crate::bot::End::WaitsForInput),
+        )
+    }
+
     /// Whether the Attention list's main section lists `channel`.
     fn lists_channel(&self, channel: &SidebarChannel) -> bool {
         let row = SelectionRow::Channel(channel.id);
@@ -4678,6 +4702,14 @@ impl NavigationListState {
     /// header whether or not the project is folded.
     fn project_requests(&self, project: ProjectId) -> &[ProjectRequest] {
         self.project_requests
+            .get(&project)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The bots that work in `project`.
+    fn project_bots(&self, project: ProjectId) -> &[SidebarBot] {
+        self.project_bots
             .get(&project)
             .map(Vec::as_slice)
             .unwrap_or_default()
@@ -5120,7 +5152,10 @@ pub enum SidebarAction {
     BotSearchChanged(String),
     Bots(BotsAction),
     /// Starts creating a new bot.
-    NewBot,
+    NewBot {
+        /// The one it is to work in, chosen in its form otherwise.
+        project: Option<ProjectId>,
+    },
     /// Adds a built-in bot template by key.
     AddBuiltinBot(&'static str),
     /// Shows or hides the search controls. Hiding them returns the keyboard
@@ -5680,7 +5715,7 @@ pub fn hand_on_from_rows<T: Send + 'static>(
                     SelectionRow::Worktree(project, id) => {
                         Some(worktree_row_id("worktree.delete", project, id))
                     }
-                    SelectionRow::Project(_) | SelectionRow::Card(_) => None,
+                    SelectionRow::Project(_) | SelectionRow::Card(_) | SelectionRow::Bot(_) => None,
                 };
                 std::iter::once(selection_row_focus_id(row)).chain(delete)
             })
