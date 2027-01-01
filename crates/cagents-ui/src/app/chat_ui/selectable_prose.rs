@@ -2192,11 +2192,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Selectable {
         if state.stops.is_empty() {
             return;
         }
-        let mut skip = virtualized::SkipsFocusable(false);
-        operation.custom(None, Rectangle::default(), &mut skip);
-        if skip.0 {
-            return;
-        }
         state.stop_lines();
         let origin = layout.position() - Point::ORIGIN;
         let State {

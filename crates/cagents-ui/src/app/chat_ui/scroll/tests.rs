@@ -1819,52 +1819,6 @@ fn cold_reader_restore_ignores_empty_and_same_item_placeholder_layouts() {
     );
 }
 
-/// Rows are chosen anew only once something moved them. A scroll command moves
-/// them outside any event the reader sees, so the next event has to notice.
-#[test]
-fn a_transcript_moved_by_an_operation_mounts_its_rows_at_the_next_event() {
-    let renderer = crate::app::tests::headless_renderer();
-    let limits = layout::Limits::new(Size::ZERO, Size::new(720.0, 400.0));
-    let mut reader = history_reader(
-        Target {
-            card: CardId::new(),
-            generation: 0,
-        },
-        Observations::default(),
-        Memory::default(),
-        (0..60u64)
-            .map(|row| (row + 1, &*format!("row-{row}").leak(), 100.0))
-            .collect(),
-        true,
-        None,
-    );
-    let mut tree = Tree::new(&reader);
-    let mut node = reader.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    // Whether a passing pointer asks for another layout.
-    let pointer = |reader: &mut Element<'static, Message>, tree: &mut Tree, node: &layout::Node| {
-        let mut messages = Vec::new();
-        let mut shell = Shell::new(&mut messages);
-        reader.as_widget_mut().update(
-            tree,
-            &Event::Mouse(mouse::Event::CursorMoved {
-                position: iced::Point::new(100.0, 100.0),
-            }),
-            Layout::new(node),
-            mouse::Cursor::Available(iced::Point::new(100.0, 100.0)),
-            &renderer,
-            &mut iced::advanced::clipboard::Null,
-            &mut shell,
-            &Rectangle::with_size(limits.max()),
-        );
-        shell.is_layout_invalid()
-    };
-    assert!(!pointer(&mut reader, &mut tree, &node));
-    operated(&mut reader, &mut tree, &node, &renderer, SetBottom(3_000.0));
-    assert!(pointer(&mut reader, &mut tree, &node));
-    node = reader.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    assert!(!pointer(&mut reader, &mut tree, &node));
-}
-
 #[test]
 fn actual_native_wheel_survives_tree_drop_before_the_next_layout() {
     let renderer = crate::app::tests::headless_renderer();

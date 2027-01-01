@@ -116,26 +116,6 @@ struct ReaderState {
     says_loading: bool,
     a11y_id: Id,
     ticks: std::cell::RefCell<ticks::Drawn>,
-    mounted: Mounted,
-}
-
-/// What the mounted rows were last chosen for.
-#[derive(Default)]
-struct Mounted {
-    /// The viewport they still cover: its size, and how far the transcript
-    /// was moved in it.
-    covers: Option<(Size, Vector)>,
-    /// Whether a row holds a virtualized column that scrolls by itself.
-    moves_within: bool,
-}
-
-impl From<virtualized::UpdateViewport> for Mounted {
-    fn from(viewport: virtualized::UpdateViewport) -> Self {
-        Self {
-            covers: viewport.outer.filter(|_| !viewport.changed),
-            moves_within: viewport.moves_within,
-        }
-    }
 }
 
 /// How long a conversation being prepared stays blank before it says so. It
@@ -1641,10 +1621,6 @@ impl Operation for ItemBounds<'_> {
         self.in_placeholders = false;
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if let Some(skip) = state.downcast_mut::<virtualized::SkipsFocusable>() {
-            skip.0 = true;
-            return;
-        }
         if let Some(policy) = state.downcast_mut::<virtualized::PlaceholderPolicy>() {
             policy.visit = true;
             self.in_placeholders = true;
@@ -2841,10 +2817,9 @@ impl Operation for ReadTop {
 ///
 /// `.0` is the current logical top, `.1` is the active wheel-animation target
 /// top (equal to `.0` when idle), and `.2` is whether a wheel animation is
-/// currently active. `.3` is the viewport's size and how far its content was
-/// moved, as [`virtualized::UpdateViewport::outer`] has them.
+/// currently active.
 #[derive(Default)]
-struct ReadAnchorTop(Option<f32>, Option<f32>, bool, Option<(Size, Vector)>);
+struct ReadAnchorTop(Option<f32>, Option<f32>, bool);
 
 impl Operation for ReadAnchorTop {
     fn traverse(&mut self, _: &mut dyn FnMut(&mut dyn Operation)) {}
@@ -2869,7 +2844,6 @@ impl Operation for ReadAnchorTop {
                 .map_or(translation.y, |offset| (travel - offset.y).max(0.0)),
         );
         self.2 = state.is_wheel_animating();
-        self.3 = Some((bounds.size(), translation));
     }
 }
 
@@ -3028,7 +3002,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
             says_loading: false,
             a11y_id: Id::unique(),
             ticks: Default::default(),
-            mounted: Mounted::default(),
         })
     }
 
@@ -3077,7 +3050,6 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if (state.restore || switching) && self.restoration_pending {
             state.restore = true;
             state.steady = None;
-            state.mounted.covers = None;
             // An empty hydrated-body wait or a cold source placeholder is not
             // new reader geometry. Keep only the saved IDs/offsets until that
             // exact selected source is prepared; never retain its old widgets.
@@ -3303,9 +3275,7 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                     renderer,
                     &mut viewport,
                 );
-                let changed = viewport.changed;
-                state.mounted = viewport.into();
-                if !changed {
+                if !viewport.changed {
                     break;
                 }
                 let _relayout_part = layout_part("anchored relayout");
@@ -3385,10 +3355,8 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 renderer,
                 &mut virtual_viewport,
             );
-            let changed = virtual_viewport.changed;
-            state.mounted = virtual_viewport.into();
             drop(viewport_part);
-            if !changed {
+            if !virtual_viewport.changed {
                 if estimated {
                     // Moving there mounts nothing more, so these rows are as
                     // measured as this layout gets: settle on them.
@@ -3699,30 +3667,15 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
                 viewport,
             );
         }
-        let mut after = ReadAnchorTop::default();
-        if self.target.is_some() {
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut after,
-            );
-        }
-        let mounted = &tree.state.downcast_ref::<ReaderState>().mounted;
-        // Rows are chosen anew only once something moved them in the
-        // viewport; most events, such as a passing pointer, don't.
-        if after.3.is_none() || mounted.covers != after.3 || mounted.moves_within {
-            let mut virtual_viewport = virtualized::UpdateViewport::default();
-            self.content.as_widget_mut().operate(
-                &mut tree.children[0],
-                layout,
-                renderer,
-                &mut virtual_viewport,
-            );
-            if virtual_viewport.changed && (!revealing || !self.restoration_pending) {
-                shell.invalidate_layout();
-            }
-            tree.state.downcast_mut::<ReaderState>().mounted = virtual_viewport.into();
+        let mut virtual_viewport = virtualized::UpdateViewport::default();
+        self.content.as_widget_mut().operate(
+            &mut tree.children[0],
+            layout,
+            renderer,
+            &mut virtual_viewport,
+        );
+        if virtual_viewport.changed && (!revealing || !self.restoration_pending) {
+            shell.invalidate_layout();
         }
         if tree.state.downcast_ref::<ReaderState>().needs_layout {
             shell.invalidate_layout();
@@ -3731,6 +3684,10 @@ impl Widget<Message, cosmic::Theme, cosmic::Renderer> for Anchored<'_> {
         if self.target.is_none() {
             return;
         }
+        let mut after = ReadAnchorTop::default();
+        self.content
+            .as_widget_mut()
+            .operate(&mut tree.children[0], layout, renderer, &mut after);
         if let Some(top) = after.0 {
             let geometry = Geometry {
                 viewport: layout.bounds().size(),

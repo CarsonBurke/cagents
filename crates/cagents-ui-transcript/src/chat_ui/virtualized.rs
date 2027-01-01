@@ -23,9 +23,9 @@ use std::{
 };
 
 const OVERSCAN: f32 = 600.0;
-/// Extra retention band beyond [`OVERSCAN`] before evicting already-mounted
-/// rows. Small back-and-forth scrolls near an overscan boundary keep those
-/// rows mounted instead of repeatedly tearing down and re-shaping them.
+/// How much farther than [`OVERSCAN`] a mounted row may go before it is
+/// dropped, so that scrolling a little back and forth doesn't shape the text
+/// of the same rows again.
 const EVICT_HYSTERESIS: f32 = 300.0;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static CONSTRUCTED: Cell<usize> = const { Cell::new(0) }; }
@@ -45,12 +45,6 @@ thread_local! {
     /// Incremented each time any virtualized column runs `Widget::layout`.
     static COLUMN_LAYOUTS: Cell<u64> = const { Cell::new(0) };
 }
-
-/// Probe handed to `Operation::custom` by widgets that would otherwise do
-/// expensive focusable-only geometry work (such as laying out link bounds).
-/// Operations that never visit `Operation::focusable` (like [`UpdateViewport`]
-/// or bounds scans) set `.0 = true`.
-pub struct SkipsFocusable(pub bool);
 
 pub(super) fn note_layout_change() {
     LAYOUT_CHANGE_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
@@ -1390,9 +1384,8 @@ fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize
     visible_with_margin(offsets, top, height, OVERSCAN)
 }
 
-/// Rows required within [`OVERSCAN`] of the viewport, while keeping already-
-/// mounted rows that still lie within `OVERSCAN + EVICT_HYSTERESIS` so small
-/// back-and-forth scrolls do not immediately evict and re-mount boundary rows.
+/// The rows within [`OVERSCAN`] of the viewport, and those of `current`, the
+/// mounted ones, that are within [`EVICT_HYSTERESIS`] of that.
 fn retained_range(
     offsets: &PrefixSums,
     top: f32,
@@ -2550,26 +2543,14 @@ pub fn anchor_points(
 pub struct UpdateViewport {
     translation: Vector,
     clip: Option<Rectangle>,
-    pending: Option<(Rectangle, Vector, (bool, bool))>,
+    pending: Option<(Rectangle, Vector)>,
     pub changed: bool,
-    /// The outermost scrollable's size and how far its content was moved.
-    pub outer: Option<(Size, Vector)>,
-    /// The axes along which a scrollable inside the outermost one, around
-    /// what is visited now, can move.
-    within: (bool, bool),
-    /// Whether a column lies in an inner scrollable that can move its rows
-    /// while the outermost one stands still.
-    pub moves_within: bool,
 }
 impl Operation for UpdateViewport {
     fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
         let previous = self.translation;
         let clip = self.clip;
-        let within = self.within;
-        if let Some((bounds, translation, moves)) = self.pending.take() {
-            if clip.is_some() {
-                self.within = (within.0 || moves.0, within.1 || moves.1);
-            }
+        if let Some((bounds, translation)) = self.pending.take() {
             let bounds = Rectangle {
                 x: bounds.x - self.translation.x,
                 y: bounds.y - self.translation.y,
@@ -2586,36 +2567,23 @@ impl Operation for UpdateViewport {
         visit(self);
         self.translation = previous;
         self.clip = clip;
-        self.within = within;
     }
     fn scrollable(
         &mut self,
         _: Option<&Id>,
         bounds: Rectangle,
-        content: Rectangle,
+        _: Rectangle,
         translation: Vector,
         _: &mut dyn operation::Scrollable,
     ) {
-        if self.clip.is_none() && self.outer.is_none() {
-            self.outer = Some((bounds.size(), translation));
-        }
-        let moves = (content.width > bounds.width, content.height > bounds.height);
-        self.pending = Some((bounds, translation, moves));
+        self.pending = Some((bounds, translation));
     }
     fn custom(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
-        if let Some(skip) = state.downcast_mut::<SkipsFocusable>() {
-            skip.0 = true;
-            return;
-        }
         if let Some(policy) = state.downcast_mut::<PlaceholderPolicy>() {
             policy.visit = false;
             return;
         }
         if let (Some(state), Some(viewport)) = (state.downcast_mut::<State>(), self.clip) {
-            self.moves_within |= match state.axis {
-                Axis::Vertical => self.within.1,
-                Axis::Horizontal => self.within.0,
-            };
             let (top, height) = match state.axis {
                 Axis::Vertical => (
                     (viewport.y + self.translation.y - bounds.y).max(0.0),
