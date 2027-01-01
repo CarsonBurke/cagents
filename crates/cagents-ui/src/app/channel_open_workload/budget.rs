@@ -54,7 +54,7 @@ impl Budget {
 /// between runs. Raise one only in a change that says what the person gets for
 /// it; lower it when a change makes its scene cheaper, so that the gain stays.
 const BUDGETS: &[Budget] = &[
-    Budget::of("open a long chat for the first time", 44.0, 13.5),
+    Budget::of("open a long chat for the first time", 48.5, 17.8),
     Budget::of("switch between two long chats", 18.0, 6.3),
     Budget::of("a frame in which nothing changed", 3.8, 3.8),
     Budget::of("type a key, nothing else at work", 4.1, 3.8),

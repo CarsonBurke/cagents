@@ -44,46 +44,6 @@ thread_local! {
     static LAYOUT_CHANGE_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Incremented each time any virtualized column runs `Widget::layout`.
     static COLUMN_LAYOUTS: Cell<u64> = const { Cell::new(0) };
-    /// Enclosing vertical column's viewport `(top, height)` relative to the
-    /// child row currently being laid out, so newly mounted nested vertical
-    /// columns size their initial window to the real clipped band instead of
-    /// mounting every block with a default `800px` bottom viewport.
-    static ACTIVE_VERTICAL_VIEWPORT: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
-    /// Actual viewport height of the enclosing anchored scrollable, used by an
-    /// unobserved top-level vertical column instead of the `800.0` fallback.
-    static ANCHORED_VIEWPORT_HEIGHT: Cell<Option<f32>> = const { Cell::new(None) };
-}
-
-/// Guard supplying the enclosing scrollable's viewport height to an unobserved
-/// top-level vertical column during layout.
-pub struct ViewportHeightGuard(Option<f32>);
-
-impl Drop for ViewportHeightGuard {
-    fn drop(&mut self) {
-        ANCHORED_VIEWPORT_HEIGHT.with(|slot| slot.set(self.0));
-    }
-}
-
-/// Supplies `height` as the initial viewport height for unobserved top-level
-/// vertical columns for the duration of the guard.
-pub fn with_viewport_height(height: f32) -> ViewportHeightGuard {
-    let previous = ANCHORED_VIEWPORT_HEIGHT.with(|slot| slot.replace(Some(height)));
-    ViewportHeightGuard(previous)
-}
-
-struct VerticalViewportGuard(Option<(f32, f32)>);
-
-impl VerticalViewportGuard {
-    fn enter(top: f32, height: f32) -> Self {
-        let previous = ACTIVE_VERTICAL_VIEWPORT.with(|slot| slot.replace(Some((top, height))));
-        Self(previous)
-    }
-}
-
-impl Drop for VerticalViewportGuard {
-    fn drop(&mut self) {
-        ACTIVE_VERTICAL_VIEWPORT.with(|slot| slot.set(self.0));
-    }
 }
 
 /// Probe handed to `Operation::custom` by widgets that would otherwise do
@@ -700,28 +660,6 @@ pub fn lines<'a, Message: 'static>(
         cross_estimate: 0.0,
         redraw: None,
     })
-}
-
-/// What a column no viewport has reached yet takes its own to be: its part of
-/// the enclosing column's, or else the end of the transcript.
-fn unobserved_viewport(axis: Axis) -> Viewport {
-    match (axis, ACTIVE_VERTICAL_VIEWPORT.with(Cell::get)) {
-        (Axis::Vertical, Some((top, height))) => Viewport {
-            top,
-            height,
-            bottom: false,
-        },
-        (Axis::Vertical, None) => Viewport {
-            top: 0.0,
-            height: ANCHORED_VIEWPORT_HEIGHT.with(Cell::get).unwrap_or(800.0),
-            bottom: true,
-        },
-        (Axis::Horizontal, _) => Viewport {
-            top: 0.0,
-            height: 800.0,
-            bottom: false,
-        },
-    }
 }
 
 #[derive(Clone)]
@@ -1633,10 +1571,11 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
             let mut element_scratch: HashMap<u64, Element<'static, Message>> = HashMap::new();
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state
-                    .observed
-                    .or(self.window.get())
-                    .unwrap_or_else(|| unobserved_viewport(self.axis));
+                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
+                    top: 0.0,
+                    height: 800.0,
+                    bottom: self.axis == Axis::Vertical,
+                });
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
@@ -1661,12 +1600,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 let mut changed = false;
                 if same_mounted {
                     for (slot, index) in range.enumerate() {
-                        let _vp = (self.axis == Axis::Vertical).then(|| {
-                            VerticalViewportGuard::enter(
-                                (top - state.offsets.prefix(index)).max(0.0),
-                                viewport.height,
-                            )
-                        });
                         let desc = &shared.descriptors[index];
                         let key = desc.key;
                         let revision = desc.revision;
@@ -1750,12 +1683,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                         );
                     }
                     for index in range {
-                        let _vp = (self.axis == Axis::Vertical).then(|| {
-                            VerticalViewportGuard::enter(
-                                (top - state.offsets.prefix(index)).max(0.0),
-                                viewport.height,
-                            )
-                        });
                         let desc = &shared.descriptors[index];
                         let key = desc.key;
                         let revision = desc.revision;
@@ -1872,10 +1799,11 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
         } else {
             for _ in 0..3 {
                 let total = state.offsets.total();
-                let viewport = state
-                    .observed
-                    .or(self.window.get())
-                    .unwrap_or_else(|| unobserved_viewport(self.axis));
+                let viewport = state.observed.or(self.window.get()).unwrap_or(Viewport {
+                    top: 0.0,
+                    height: 800.0,
+                    bottom: self.axis == Axis::Vertical,
+                });
                 let top = if viewport.bottom {
                     (total - viewport.height).max(0.0)
                 } else {
@@ -1905,12 +1833,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 let mut changed = false;
                 if same_mounted {
                     for (slot, index) in range.enumerate() {
-                        let _vp = (self.axis == Axis::Vertical).then(|| {
-                            VerticalViewportGuard::enter(
-                                (top - state.offsets.prefix(index)).max(0.0),
-                                viewport.height,
-                            )
-                        });
                         let row = &mut self.rows[index];
                         let key = row.key;
                         let revision = row.revision;
@@ -1944,12 +1866,6 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                             .map(|((_, key), child)| (key, child)),
                     );
                     for index in range {
-                        let _vp = (self.axis == Axis::Vertical).then(|| {
-                            VerticalViewportGuard::enter(
-                                (top - state.offsets.prefix(index)).max(0.0),
-                                viewport.height,
-                            )
-                        });
                         let row = &mut self.rows[index];
                         let key = row.key;
                         let revision = row.revision;

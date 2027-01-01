@@ -1,9 +1,5 @@
 use super::*;
-use std::{
-    cell::{Cell, RefCell},
-    rc::Rc,
-    sync::Arc,
-};
+use std::{cell::Cell, rc::Rc, sync::Arc};
 
 type Message = ();
 
@@ -1464,51 +1460,6 @@ fn hysteresis_retains_boundary_rows_on_small_scroll_and_evicts_past_band() {
     let _ = col.as_widget_mut().layout(&mut tree, &renderer, &limits);
     let range_far = tree.state.downcast_ref::<State>().realized.clone();
     assert!(range_far.start > range_up.end);
-}
-
-#[test]
-fn nested_vertical_column_inherits_parent_viewport_on_initial_mount() {
-    let renderer = crate::tests::headless_renderer();
-    let limits = layout::Limits::new(Size::ZERO, Size::new(600.0, f32::INFINITY));
-    let outer_window = Window::default();
-    // Outer viewport shows y=2000..2400; row 0 occupies y=0..2000 (entirely
-    // above viewport, only its bottom 600px within OVERSCAN).
-    outer_window.set(Some(Viewport {
-        top: 2_000.0,
-        height: 400.0,
-        bottom: false,
-    }));
-    let inner_mounted = Rc::new(RefCell::new(Vec::<usize>::new()));
-    let inner_mounted_ref = Rc::clone(&inner_mounted);
-    let outer_rows: Vec<Row<'static, Message>> = vec![
-        Row::new(1, 1, 2_000.0, None, move || {
-            let inner_rows: Vec<Row<'static, Message>> = (0..20usize)
-                .map(|block| {
-                    let inner_mounted = Rc::clone(&inner_mounted_ref);
-                    Row::new((block + 1) as u64, 1, 100.0, None, move || {
-                        inner_mounted.borrow_mut().push(block);
-                        widget::Space::new().width(100.0).height(100.0).into()
-                    })
-                })
-                .collect();
-            column(inner_rows, Default::default())
-        }),
-        Row::new(2, 1, 600.0, None, || {
-            widget::Space::new().width(100.0).height(600.0).into()
-        }),
-    ];
-    let mut outer = column(outer_rows, outer_window);
-    let mut tree = Tree::new(&outer);
-    let _ = outer.as_widget_mut().layout(&mut tree, &renderer, &limits);
-    let built = inner_mounted.borrow();
-    assert!(
-        !built.contains(&0),
-        "upper offscreen blocks of row 0 must not mount on initial layout, got: {built:?}"
-    );
-    assert!(
-        built.contains(&19),
-        "lower blocks within outer overscan must still mount, got: {built:?}"
-    );
 }
 
 /// A reader that leaves rows as they are while the transcript stands still has

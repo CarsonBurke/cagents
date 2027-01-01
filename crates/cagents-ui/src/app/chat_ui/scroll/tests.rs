@@ -433,24 +433,29 @@ fn following_a_long_answer_remembers_only_the_rows_near_the_reader() {
 
 #[test]
 fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
-    // Rows are estimated far taller than they measure, so each pass brings
-    // only a few more of them into the window.
-    fn overestimated(
-        draws: &Rc<std::cell::RefCell<Vec<&'static str>>>,
-        clicks: &Rc<Cell<usize>>,
+    fn nested(
+        depth: u64,
+        draws: Rc<std::cell::RefCell<Vec<&'static str>>>,
+        clicks: Rc<Cell<usize>>,
     ) -> Element<'static, Message> {
-        let rows = (0..100)
-            .map(|key| {
-                let (draws, clicks) = (draws.clone(), clicks.clone());
-                let mut row = virtualized::Row::new(key, 0, 12_000.0, None, move || match key {
-                    0 => presentation_probe("restored beginning", 400.0, &draws, &clicks),
-                    _ => presentation_probe("provisional row", 20.0, &draws, &clicks),
-                });
-                row.anchor = key == 0;
-                row
-            })
-            .collect();
-        virtualized::column(rows, Default::default())
+        if depth == 0 {
+            return presentation_probe("restored beginning", 400.0, &draws, &clicks);
+        }
+        let nested_draws = draws.clone();
+        let nested_clicks = clicks.clone();
+        let mut first = virtualized::Row::new(depth * 2, 0, 12_000.0, None, move || {
+            nested(depth - 1, nested_draws.clone(), nested_clicks.clone())
+        });
+        first.anchor = true;
+        virtualized::column(
+            vec![
+                first,
+                virtualized::Row::new(depth * 2 + 1, 0, 6_000.0, None, move || {
+                    presentation_probe("provisional end", 6_000.0, &draws, &clicks)
+                }),
+            ],
+            Default::default(),
+        )
     }
     let mut renderer = crate::app::tests::headless_renderer();
     let target = Target {
@@ -465,7 +470,7 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
         memory,
         ..Observed::new(target)
     }
-    .view(overestimated(&draws, &clicks));
+    .view(nested(10, draws.clone(), clicks.clone()));
     let mut tree = Tree::new(&element);
     let viewport = Rectangle::with_size(Size::new(720.0, 400.0));
     let limits = layout::Limits::new(Size::ZERO, viewport.size());
@@ -475,7 +480,7 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
     assert!(tree.state.downcast_ref::<ReaderState>().revealing);
     assert!(
         tree.state.downcast_ref::<ReaderState>().needs_layout,
-        "the rows in view take more passes to measure than one layout makes"
+        "real nested windows exceed the unchanged four-pass layout bound"
     );
     for _ in 0..8 {
         element.as_widget().draw(
@@ -562,7 +567,7 @@ fn cold_reader_draw_waits_for_more_than_four_actual_virtual_viewport_passes() {
     }
     assert!(
         !tree.state.downcast_ref::<ReaderState>().revealing,
-        "the rows in view must eventually all be measured"
+        "actual nested windows must eventually converge"
     );
     assert!(!tree.state.downcast_ref::<ReaderState>().needs_layout);
     let top = operated(
