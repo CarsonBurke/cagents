@@ -209,31 +209,57 @@ fn closing_other_panes_ends_the_chats_that_wait() {
 }
 
 /// A chat this window isn't attached to waits when the daemon says so, or
-/// said so before the connection was lost, as Next decision counts it.
+/// said so before the connection was lost, as Next decision counts it. One it
+/// gave up getting back says so in its pane, so closing it asks nothing.
 #[test]
 fn a_chat_last_heard_to_wait_ends_when_closed() {
     use crate::chat::client::Wake;
-    for lost in [false, true] {
+    #[derive(Debug, PartialEq)]
+    enum Attachment {
+        NotYet,
+        Retrying,
+        GivenUp,
+    }
+    for attachment in [
+        Attachment::NotYet,
+        Attachment::Retrying,
+        Attachment::GivenUp,
+    ] {
         let mut app = context_inspector_test_app(false);
         let card = working_chat(&mut app, "asking");
         let other = live_chat(&mut app, Some("other"));
         in_channels(&mut app, &[card, other], &[]);
         hold_up(&mut app, card, Some(crate::chat::RequestKind::Question));
-        if lost {
-            let target = chat_runtime_mut(&mut app, card).target;
-            drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
+        let target = chat_runtime_mut(&mut app, card).target;
+        match attachment {
+            Attachment::NotYet => {
+                app.cards.insert(card, CardRuntime::Loading);
+            }
+            Attachment::Retrying => drop(app.update(Message::ChatUi(chat_ui::Action::Wake(
                 target,
                 Wake::Disconnected("fixture: the daemon went away".into()),
-            ))));
-            assert_eq!(app.sidebar_state.card_activity(card), None);
-        } else {
-            app.cards.insert(card, CardRuntime::Loading);
+            )))),
+            Attachment::GivenUp => {
+                let CardKind::Chat(session) = &app.card_state(card).unwrap().kind else {
+                    panic!("the card holds a chat");
+                };
+                let session = session.id;
+                app.decision_inbox
+                    .note_disconnected(session, Some(ActivityState::Question));
+                app.sidebar_state.clear_agent_activity(card);
+                chat_runtime_mut(&mut app, card).set_disconnected_for_test(true);
+            }
         }
-        assert_eq!(awaited(&app), 1, "lost: {lost}");
+        assert_eq!(awaited(&app), 1, "{attachment:?}");
 
         drop(app.update(Message::CloseCard(card)));
-        assert!(!app.is_put_away(card), "lost: {lost}");
-        assert!(app.chat_close_asked(card), "lost: {lost}");
+        assert!(app.put_away.cards.is_empty(), "{attachment:?}");
+        if attachment != Attachment::GivenUp {
+            assert!(app.chat_close_asked(card), "{attachment:?}");
+            drop(app.update(Message::ConfirmChatClose));
+        }
+        assert!(!is_open(&app, card), "{attachment:?}");
+        assert_eq!(awaited(&app), 0, "{attachment:?}");
     }
 }
 
