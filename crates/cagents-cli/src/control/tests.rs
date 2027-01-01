@@ -134,6 +134,23 @@ pub(super) fn on_a_named_device(check: impl FnOnce()) {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
 }
 
+/// Run as printed without the device, it would stop this computer's service.
+#[test]
+fn a_refused_stop_names_the_device_whose_service_it_is() {
+    on_a_named_device(|| {
+        let refused =
+            shutdown_outcome_message(&ShutdownOutcome::ConfirmationRequired { current_count: 2 });
+        assert!(
+            refused.contains("re-run with `cagents --device local daemon stop --confirm`"),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("\"$(cagents --device local daemon preflight)\""),
+            "{refused}"
+        );
+    });
+}
+
 #[test]
 fn a_daemon_refusal_reaches_a_person_as_its_own_sentence() {
     let refusal = ControlError::Remote {

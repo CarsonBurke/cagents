@@ -2965,7 +2965,8 @@ fn stop_daemon_at_with_report_delay(
                     AppError::new(
                         "invalid_capability",
                         format!(
-                            "--confirm value is not a capability from `cagents daemon preflight`: {error}"
+                            "--confirm value is not a capability from `{} daemon preflight`: {error}",
+                            format::program()
                         ),
                     )
                 })?;
@@ -2976,7 +2977,10 @@ fn stop_daemon_at_with_report_delay(
             if !io::stdin().is_terminal() {
                 return Err(AppError::new(
                     "confirmation_required",
-                    "interactive confirmation requires a terminal; pass a capability from `cagents daemon preflight` to --confirm, or use --require-empty",
+                    format!(
+                        "interactive confirmation requires a terminal; pass a capability from `{} daemon preflight` to --confirm, or use --require-empty",
+                        format::program()
+                    ),
                 ));
             }
             let preflight = patience::until_taken_up(timeout, || client.shutdown_preflight())
@@ -3090,8 +3094,9 @@ fn finish_daemon_stop(
             return Err(AppError {
                 kind: "shutdown_timeout",
                 message: format!(
-                    "Shutdown was accepted, but the background service did not exit within {} seconds{detail}; it may still be draining. Check `cagents daemon status` before restarting.",
-                    timeout.as_secs()
+                    "Shutdown was accepted, but the background service did not exit within {} seconds{detail}; it may still be draining. Check `{} daemon status` before restarting.",
+                    timeout.as_secs(),
+                    format::program()
                 ),
                 details: Some(output.data),
             });
@@ -3196,8 +3201,9 @@ pub fn shutdown_outcome_message(outcome: &ShutdownOutcome) -> String {
         ),
         ShutdownOutcome::ConfirmationRequired { current_count } => format!(
             "Shutdown rejected: confirmation_required, current_count={current_count}, termination_requested=false; \
-             chats or terminals are still open — re-run with `cagents daemon stop --confirm`, or \
-             `cagents daemon stop --confirm \"$(cagents daemon preflight)\"` when no terminal is attached"
+             chats or terminals are still open — re-run with `{program} daemon stop --confirm`, or \
+             `{program} daemon stop --confirm \"$({program} daemon preflight)\"` when no terminal is attached",
+            program = format::program()
         ),
         ShutdownOutcome::Expired => {
             "Shutdown confirmation expired; refresh confirmation (termination_requested=false)"
