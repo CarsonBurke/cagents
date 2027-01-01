@@ -23,6 +23,10 @@ use std::{
 };
 
 const OVERSCAN: f32 = 600.0;
+/// How much farther than [`OVERSCAN`] a mounted row may go before it is
+/// dropped, so that scrolling a little back and forth doesn't shape the text
+/// of the same rows again.
+const EVICT_HYSTERESIS: f32 = 300.0;
 #[cfg(any(test, feature = "test-support"))]
 thread_local! { static CONSTRUCTED: Cell<usize> = const { Cell::new(0) }; }
 /// How many rows this thread has built, without the gaps between them, which
@@ -1160,6 +1164,7 @@ impl State {
                     })
                     .collect(),
             );
+            self.realized = 0..0;
             self.descriptors = stamp.revision;
             self.shape_revision = stamp.shape;
         }
@@ -1196,6 +1201,7 @@ impl State {
             self.aliases.clear();
             self.aliased.clear();
             self.logical.take();
+            self.realized = 0..0;
             return;
         }
 
@@ -1357,16 +1363,48 @@ impl PrefixSums {
     }
 }
 
-fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize> {
+fn visible_with_margin(
+    offsets: &PrefixSums,
+    top: f32,
+    height: f32,
+    margin: f32,
+) -> std::ops::Range<usize> {
     let count = offsets.len();
     let first = offsets
-        .partition_point(|offset| offset < top - OVERSCAN)
+        .partition_point(|offset| offset < top - margin)
         .saturating_sub(1)
         .min(count);
     let end = offsets
-        .partition_point(|offset| offset <= top + height + OVERSCAN)
+        .partition_point(|offset| offset <= top + height + margin)
         .min(count);
     first..end.max(first)
+}
+
+fn visible(offsets: &PrefixSums, top: f32, height: f32) -> std::ops::Range<usize> {
+    visible_with_margin(offsets, top, height, OVERSCAN)
+}
+
+/// The rows within [`OVERSCAN`] of the viewport, and those of `current`, the
+/// mounted ones, that are within [`EVICT_HYSTERESIS`] of that.
+fn retained_range(
+    offsets: &PrefixSums,
+    top: f32,
+    height: f32,
+    current: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    let must = visible(offsets, top, height);
+    let count = offsets.len();
+    let current = current.start.min(count)..current.end.min(count);
+    if current.is_empty() {
+        return must;
+    }
+    let keep = visible_with_margin(offsets, top, height, OVERSCAN + EVICT_HYSTERESIS);
+    if current.end <= keep.start || current.start >= keep.end {
+        return must;
+    }
+    let retained_start = current.start.max(keep.start);
+    let retained_end = current.end.min(keep.end);
+    must.start.min(retained_start)..must.end.max(retained_end)
 }
 
 fn record_height(
@@ -1536,7 +1574,8 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 } else {
                     viewport.top
                 };
-                let range = visible(&state.offsets, top, viewport.height);
+                let range =
+                    retained_range(&state.offsets, top, viewport.height, state.realized.clone());
                 if range.is_empty() && !nodes.is_empty() {
                     break;
                 }
@@ -1763,7 +1802,8 @@ impl<'a, Message: 'static> Widget<Message, cosmic::Theme, cosmic::Renderer>
                 } else {
                     viewport.top
                 };
-                let range = visible(&state.offsets, top, viewport.height);
+                let range =
+                    retained_range(&state.offsets, top, viewport.height, state.realized.clone());
                 // A measurement in this layout can shrink the mounted source
                 // below the old observed viewport. Keep this pass's native owners
                 // until the parent refreshes that viewport; dropping them here can
@@ -2554,7 +2594,7 @@ impl Operation for UpdateViewport {
                     viewport.width,
                 ),
             };
-            let wanted = visible(&state.offsets, top, height);
+            let wanted = retained_range(&state.offsets, top, height, state.realized.clone());
             if wanted != state.realized {
                 self.changed = true;
                 operation::invalidate_layout();

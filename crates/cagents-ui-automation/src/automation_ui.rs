@@ -39,6 +39,7 @@ mod formatting;
 pub mod import_review;
 mod more_menu;
 mod page;
+mod request_review;
 mod rows;
 mod run_page;
 mod run_result;
@@ -53,6 +54,7 @@ pub use bot_action::{
     runs_as_agreed,
 };
 use bot_action::{Agreement, Asked, OnPage, ReadFirst};
+pub(crate) use bot_page::{Fact, agent_line, facts_card};
 pub use cagents_ui_kit::bot::BotAction;
 use cagents_ui_kit::bot::{held_reason, interrupted};
 pub use devices_row::DevicesRead;
@@ -64,6 +66,7 @@ pub use formatting::{
     open_run_agent_id, permission_allows, permission_label, remove_opener_id, retry_run_button_id,
     run_button_id, schedule_description, when_description,
 };
+pub use request_review::{RequestReview, starts_by};
 use rows::{Derived, Tracked};
 pub use run_work::{NamedIssue, RunWork, WorkItem};
 pub use shown::{Returning, Shown};
@@ -2432,6 +2435,9 @@ pub struct State {
     unlisted_accounts: BTreeSet<AccountId>,
     /// Providers turned off in the settings, which the editor does not offer.
     turned_off: BTreeSet<Provider>,
+    /// The bots whose rows are under their projects; see
+    /// [`State::set_listed_in_projects`].
+    listed_in_projects: BTreeSet<Uuid>,
     /// The main checkouts that their project's key doesn't name, by that key.
     main_checkouts: HashMap<std::path::PathBuf, std::path::PathBuf>,
     /// The automation the user last opened, until the
@@ -2924,11 +2930,21 @@ impl State {
         self.notice = None;
         true
     }
-    /// Opens a draft preconfigured as a persistent, pinned bot without a project.
-    pub fn start_new_bot_draft(&mut self) {
+    /// Opens a draft preconfigured as a persistent, pinned bot that works in
+    /// the main checkout of the project at `repository`, or without a project.
+    pub fn start_new_bot_draft(&mut self, repository: Option<&std::path::Path>) {
         self.notice = None;
         let mut draft = Draft::new(&self.targets, &self.accounts, None);
-        draft.project_agnostic = true;
+        // A project's main checkout comes before its worktrees.
+        let target = repository.and_then(|repository| {
+            self.targets
+                .iter()
+                .position(|entry| entry.target.repository == repository)
+        });
+        draft.project_agnostic = target.is_none();
+        if target.is_some() {
+            draft.target = target;
+        }
         draft.pinned = true;
         draft.reuse = true;
         if let Some(index) = AUTOMATION_PROVIDERS
@@ -3227,6 +3243,12 @@ impl State {
     /// offers for an automation that does not already run on one.
     pub fn set_turned_off(&mut self, turned_off: BTreeSet<Provider>) {
         self.turned_off = turned_off;
+    }
+
+    /// The bots the sidebar lists under their projects, where it lists every
+    /// one, so that there is nothing to pin.
+    pub fn set_listed_in_projects(&mut self, bots: BTreeSet<Uuid>) {
+        self.listed_in_projects = bots;
     }
 
     /// The main checkouts kept apart from the Git directory that keys their
@@ -6777,6 +6799,15 @@ impl State {
     /// What a draft opened now could run in.
     pub fn targets_for_test(&self) -> &[TargetChoice] {
         &self.targets
+    }
+
+    /// The project an open draft is to run in, by its repository.
+    pub fn draft_project_for_test(&self) -> Option<&std::path::Path> {
+        let draft = self.draft.as_ref()?;
+        match draft.place()? {
+            Place::Project(index) => Some(&draft.targets[index].target.repository),
+            Place::OwnFolder | Place::KeptCheckout => None,
+        }
     }
 
     /// What an open draft can choose its model from.

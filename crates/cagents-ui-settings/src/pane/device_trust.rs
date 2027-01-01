@@ -55,20 +55,40 @@ fn device_settings<'a>(
     answers: &DeviceAnswers<'a>,
     trusted_projects: &'a ui_controls::MultiSelectState<String>,
 ) -> Vec<Setting<'a, Action>> {
+    if let DeviceAnswers::Known {
+        automatic,
+        projects,
+        saving,
+        automatic_error,
+        projects_error,
+    } = answers
+    {
+        return switches(device, *automatic, projects, !saving, trusted_projects)
+            .into_iter()
+            .zip([*automatic_error, *projects_error])
+            .map(|(setting, error)| setting.error(error))
+            .collect();
+    }
+    let label = SettingsField::TrustProjectsInChats.label();
+    unknown(device, answers)
+        .map(|lines| {
+            setting_field(label, device_detail(device), lines)
+                .stacked()
+                .keywords(KEYWORDS)
+                .keywords("trusted projects project_trust")
+        })
+        .into_iter()
+        .collect()
+}
+
+/// What stands in for the switches until the answers are known, if they
+/// aren't.
+pub(super) fn unknown<'a>(
+    device: &str,
+    answers: &DeviceAnswers<'a>,
+) -> Option<Element<'a, Action>> {
     let (line, elsewhere, again) = match answers {
-        DeviceAnswers::Known {
-            automatic,
-            projects,
-            saving,
-            automatic_error,
-            projects_error,
-        } => {
-            return switches(device, *automatic, projects, !saving, trusted_projects)
-                .into_iter()
-                .zip([*automatic_error, *projects_error])
-                .map(|(setting, error)| setting.error(error))
-                .collect();
-        }
+        DeviceAnswers::Known { .. } => return None,
         DeviceAnswers::Reading => (format!("Reading from {device}…"), false, false),
         DeviceAnswers::Unreached { again: true } => {
             (format!("Couldn’t reach {device}."), true, true)
@@ -106,14 +126,11 @@ fn device_settings<'a>(
                 .into(),
         );
     }
-    let label = SettingsField::TrustProjectsInChats.label();
-    let lines = widget::column::with_children(lines).spacing(space::S);
-    vec![
-        setting_field(label, device_detail(device), lines.into())
-            .stacked()
-            .keywords(KEYWORDS)
-            .keywords("trusted projects project_trust"),
-    ]
+    Some(
+        widget::column::with_children(lines)
+            .spacing(space::S)
+            .into(),
+    )
 }
 
 pub(super) const KEYWORDS: &str =

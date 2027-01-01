@@ -377,7 +377,11 @@ fn apply_with(
                 adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
             }
             let Decision::RecordUnread(record) = &decision else {
-                return Ok(None);
+                let held_back = project_trust::held_back(provider, &launch.recipe, &place);
+                return Ok(held_back.map(|held| held.left_out(&format!(
+                    "To have them, run {} in a terminal in this folder and trust it there. A new chat then has them.",
+                    provider.label()
+                ))));
             };
             return Ok(project_trust::brings(provider, &launch.recipe, &place)
                 .record_unread(provider, record));
@@ -388,12 +392,15 @@ fn apply_with(
                     project_trust::trust_claude(&mut spec.arguments, &launch.recipe, &place);
                 }
                 Provider::Muse => spec.arguments.push(TRUST_WORKSPACE.into()),
-                _ => {
+                Provider::Codex => {
                     let trust = project_trust::codex_trust(&launch.recipe, &place, true);
                     tell_codex(trust, &place, spec, adapter);
                     keep_asking(&launch.recipe, Some(&place), true, spec, adapter);
                     adapter.fall_back_without_project(CodexFallback::new(&launch.recipe, &place));
                 }
+                // Providers whose ACP server takes no CLI trust flag (such as
+                // Mistral Vibe's `vibe-acp`) manage trust themselves.
+                _ => {}
             }
             return Ok(project_trust::brings(provider, &launch.recipe, &place).trusted_unread());
         }

@@ -1,14 +1,15 @@
-//! The name being typed for a pane or a channel, as the window's next process
+//! The name being typed for a pane, channel or project, as the window's next process
 //! shows it again.
 
 use super::*;
-use crate::model::ChannelId;
+use crate::model::{ChannelId, ProjectId};
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(in crate::app) struct KeptRename {
     pane: Option<CardId>,
     channel: Option<ChannelId>,
+    project: Option<ProjectId>,
     name: String,
 }
 
@@ -16,15 +17,16 @@ impl Cagents {
     /// The open rename, for the window's next process.
     pub(in crate::app) fn kept_rename(&self) -> Option<KeptRename> {
         let (target, name) = self.chrome_ui.rename.as_ref()?;
-        let (pane, channel) = match *target {
-            RenameTarget::Pane(card) => (Some(card), None),
-            RenameTarget::Channel(channel) => (None, Some(channel)),
-        };
-        Some(KeptRename {
-            pane,
-            channel,
+        let mut kept = KeptRename {
             name: name.clone(),
-        })
+            ..KeptRename::default()
+        };
+        match *target {
+            RenameTarget::Pane(card) => kept.pane = Some(card),
+            RenameTarget::Channel(channel) => kept.channel = Some(channel),
+            RenameTarget::Project(project) => kept.project = Some(project),
+        }
+        Some(kept)
     }
 
     pub(in crate::app) fn hash_kept_rename(&self, state: &mut impl std::hash::Hasher) {
@@ -42,6 +44,10 @@ impl Cagents {
             RenameTarget::Channel(channel) => {
                 1u8.hash(state);
                 channel.hash(state);
+            }
+            RenameTarget::Project(project) => {
+                2u8.hash(state);
+                project.hash(state);
             }
         }
         name.hash(state);
@@ -65,7 +71,10 @@ impl Cagents {
                 channels.any(|channel| channel.id == *id)
             })
             .map(RenameTarget::Channel);
-        let Some(target) = pane.or(channel) else {
+        let project = (kept.project)
+            .filter(|id| self.sidebar_model.project(*id).is_some())
+            .map(RenameTarget::Project);
+        let Some(target) = pane.or(channel).or(project) else {
             return Task::none();
         };
         self.chrome_ui.rename = Some((target, kept.name));

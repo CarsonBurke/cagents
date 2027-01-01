@@ -30,6 +30,7 @@ pub(super) enum Activity {
     ControlBrowser,
     /// Removing the name an agent gave a pane or channel.
     RemoveAgentNames,
+    RenameProject,
     /// Continuing a chat its account stopped on another account.
     MoveChat,
     /// Ending a Codex in its terminal, for its chat to open here.
@@ -97,6 +98,7 @@ impl Activity {
             Self::ChangeStewardQueue => "change the steward queue",
             Self::ControlBrowser => "control agents' browser pages",
             Self::RemoveAgentNames => "remove the agent's name",
+            Self::RenameProject => "rename this project",
             Self::MoveChat => "continue this chat on another account",
             Self::SwitchToChat => "switch this terminal to chat",
             Self::ViewCommands => "view saved commands",

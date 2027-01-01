@@ -31,7 +31,8 @@ pub fn forbids_mode(recipe: &LaunchRecipe, provider: Provider, mode: &str) -> bo
         | Provider::Antigravity
         | Provider::Muse
         | Provider::Omp
-        | Provider::OpenCode => false,
+        | Provider::OpenCode
+        | Provider::Vibe => false,
     }
 }
 

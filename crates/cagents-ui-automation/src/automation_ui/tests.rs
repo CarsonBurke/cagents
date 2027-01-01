@@ -11711,7 +11711,7 @@ fn a_form_belongs_to_the_bot_it_changes_and_a_new_one_to_none() {
     assert!(!state.edit_automation(bot.clone()), "it has changes");
 
     state.draft = None;
-    state.start_new_bot_draft();
+    state.start_new_bot_draft(None);
     assert_eq!(state.page_bot(), None);
 }
 
@@ -11733,7 +11733,7 @@ fn a_bot_without_a_project_does_not_name_its_folder() {
 fn a_form_is_left_while_the_page_beneath_it_is_read() {
     let mut state = State::default();
     assert!(state.update(Action::Select(Uuid::new_v4())).is_some());
-    state.start_new_bot_draft();
+    state.start_new_bot_draft(None);
     state.update(Action::CancelEdit);
     assert!(!state.has_draft());
     assert!(state.pending.is_some());

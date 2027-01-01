@@ -122,6 +122,7 @@ table pane_chat_prepared_resumes pane_chat_prepared_resumes dd2f28d53113a0fc
 table pane_chat_starts pane_chat_starts 242c19cd532b99f8
 table panes panes 9a9284a3cdd9c571
 table project_close_sequences project_close_sequences 792456d70c787ed1
+table project_names project_names 65fddb3612acabed
 table project_order project_order 3686fd44f0d4daf7
 table projects projects 68e75940d15c381c
 table retired_panes retired_panes 7612f7cd9aae3e99

@@ -13,6 +13,7 @@ fn provider_marker(provider: Provider) -> (&'static str, &'static str) {
         Provider::Antigravity => ("provider-error:antigravity", "Antigravity"),
         Provider::Muse => ("provider-error:muse", "Muse"),
         Provider::OpenCode => ("provider-error:opencode", "OpenCode"),
+        Provider::Vibe => ("provider-error:vibe", "Mistral Vibe"),
     }
 }
 
@@ -1043,6 +1044,7 @@ impl<'a> Failure<'a> {
             Provider::Antigravity => "Antigravity",
             Provider::Muse => "Muse",
             Provider::OpenCode => "OpenCode",
+            Provider::Vibe => "Mistral Vibe",
         };
         // What stopped is the provider's program, named as the stopped
         // chat's controls name it, rather than its service.

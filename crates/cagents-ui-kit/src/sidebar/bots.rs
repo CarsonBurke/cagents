@@ -1,6 +1,8 @@
-//! The sidebar's Bots section (above Projects) and in-place Bot Mode view.
+//! The rows of bots, the sidebar's Bots section (above Projects) and the
+//! in-place Bot Mode view.
 //!
-//! Pinned bots appear as crisp `ROW_HEIGHT` rows in the main sidebar with
+//! A bot that works in one project is a row of that project. The section has
+//! the others. Its pinned bots appear as crisp `ROW_HEIGHT` rows in the main sidebar with
 //! circular identity chips to distinguish persistent teammates from square
 //! project repositories. Clicking "More bots" (or the Bots heading) switches
 //! the sidebar itself into Bot Mode rather than opening an inner sidebar.
@@ -91,7 +93,7 @@ pub fn bot_chip<'a, Message: 'a>(name: &str, size: f32, muted: bool) -> Element<
 
 /// Whether a search finds a bot by its name, where it runs, what starts it or
 /// how it stands.
-fn bot_matches(bot: &SidebarBot, query: &Query) -> bool {
+pub(super) fn bot_matches(bot: &SidebarBot, query: &Query) -> bool {
     query.finds(
         [&*bot.name, &*bot.trigger_summary, &*bot.facts],
         bot.states.iter().map(String::as_str),
@@ -248,15 +250,47 @@ pub(super) fn bot_rail_badges(bot: &SidebarBot) -> rail::Badges {
     rail::Badges { news, activity }
 }
 
+/// How much `news` asks of the person beside other news. An agent's states
+/// keep their order. A problem with the row itself yields only to an agent
+/// that waits, and what goes on by itself yields to any news.
+fn urgency(news: rail::News) -> u8 {
+    match news {
+        rail::News::Agent(state) => match state {
+            AttentionState::Approval
+            | AttentionState::Plan
+            | AttentionState::Question
+            | AttentionState::Waiting => 5,
+            AttentionState::Failed | AttentionState::Limited => 3,
+            AttentionState::Unconfirmed => 2,
+            AttentionState::Unread => 1,
+            AttentionState::Working | AttentionState::UsageWait | AttentionState::Background => 0,
+        },
+        rail::News::Warning => 4,
+        rail::News::Unread => 1,
+        rail::News::Count(_) => 0,
+    }
+}
+
 /// The one mark for all of `bots`: the most pressing of their own.
 fn most_pressing<'a>(bots: impl Iterator<Item = &'a SidebarBot>) -> Option<rail::News> {
     bots.filter_map(|bot| bot_rail_badges(bot).news)
-        .max_by_key(|news| match news {
-            rail::News::Agent(AttentionState::Waiting) => 3,
-            rail::News::Warning => 2,
-            rail::News::Agent(_) => 1,
-            rail::News::Unread | rail::News::Count(_) => 0,
-        })
+        .max_by_key(|news| urgency(*news))
+}
+
+/// What the rows of a folded project's `bots` are marked for, if that is more
+/// pressing than what else the project `shows`.
+pub(super) fn folded_news(bots: &[&SidebarBot], shows: rail::Badges) -> Option<rail::News> {
+    most_pressing(bots.iter().copied())
+        .filter(|news| shows.news.is_none_or(|own| urgency(*news) > urgency(own)))
+}
+
+/// How many of a folded project's `bots` are marked, for its tip and its name.
+pub(super) fn folded_need(bots: &[&SidebarBot]) -> Option<String> {
+    match marked(bots.iter().copied()) {
+        0 => None,
+        1 => Some("1 bot needs a look".to_owned()),
+        count => Some(format!("{count} bots need a look")),
+    }
 }
 
 /// How many of `bots` have a mark of their own.
@@ -286,7 +320,7 @@ pub(super) fn heading_news(
     noticed: usize,
 ) -> Option<rail::News> {
     let news = if folded {
-        most_pressing(bots.iter())
+        most_pressing(bots.iter().filter(|bot| bot.project.is_none()))
     } else if listed.len() > LISTED_AT_ONCE {
         most_pressing(listed.iter().copied())
     } else {
@@ -296,7 +330,7 @@ pub(super) fn heading_news(
 }
 
 /// `news` as the expanded sidebar draws it.
-fn news_mark(news: rail::News) -> Element<'static, SidebarAction> {
+pub(super) fn news_mark(news: rail::News) -> Element<'static, SidebarAction> {
     match news {
         rail::News::Warning => widget::icon(Icon::Warning.handle())
             .size(design::ROW_ICON_SIZE)
@@ -379,22 +413,26 @@ impl widget::menu::Action for BotMenuAction {
 }
 
 /// What a right-click on a bot's row offers.
+///
+/// Pinning is for the Bots section. A project's bot always has its row.
 pub(super) fn bot_menu(bot: &SidebarBot) -> Vec<Item<BotMenuAction, &'static str>> {
     let (id, pinned) = (bot.id, bot.pinned);
     let mut entries = Vec::with_capacity(8);
     for (action, offered) in bot.offers.listed() {
         match action {
-            BotAction::Duplicate => entries.extend([
-                Item::Divider,
-                Item::Button(
-                    pin_label(pinned),
-                    Some(Icon::Pin.handle()),
-                    BotMenuAction::TogglePin {
-                        id,
-                        pinned: !pinned,
-                    },
-                ),
-            ]),
+            BotAction::Duplicate => {
+                entries.push(Item::Divider);
+                if bot.project.is_none() {
+                    entries.push(Item::Button(
+                        pin_label(pinned),
+                        Some(Icon::Pin.handle()),
+                        BotMenuAction::TogglePin {
+                            id,
+                            pinned: !pinned,
+                        },
+                    ));
+                }
+            }
             BotAction::Remove => entries.push(Item::Divider),
             _ => {}
         }
@@ -428,7 +466,8 @@ fn with_bot_context_menu(
     crate::interaction::context_menu_lazy(content, move || items(&HashMap::new(), bot_menu(&bot)))
 }
 
-/// The row of `bot`, which shows its pin on hover and focus unless `compact`.
+/// A bot's row, which is the same under its project and among the bots. Unless
+/// `compact`, it shows its pin on hover and focus where a bot can be pinned.
 pub(super) fn bot_row(
     bot: &SidebarBot,
     query: &str,
@@ -491,20 +530,23 @@ pub(super) fn bot_row(
         .name(tip.clone())
         .on_press_maybe(gated(SidebarAction::OpenBot(bot.id), modal_open))
         .acts_on_press(true);
-    let row = mount(beyond_name(
+    let mut row = mount(beyond_name(
         control,
         shown,
         bot.name.clone(),
         bot_tooltip(bot, bot.end.and_then(End::off_label)),
         String::new(),
     ));
-    // What the row says at its end is why a person looks at it, and turns the
-    // bot on: the pin stands before that.
-    let controls = vec![pin(bot, modal_open)];
-    let row = match bot_end_room(bot) {
-        Some(room) => with_controls_before_end(row, controls, grid, bot.selected, room),
-        None => with_end_controls(row, controls, grid, bot.selected, false, 0.0),
-    };
+    // One with its row under a project is always listed there.
+    if bot.project.is_none() {
+        // What the row says at its end is why a person looks at it, and turns
+        // the bot on: the pin stands before that.
+        let controls = vec![pin(bot, modal_open)];
+        row = match bot_end_room(bot) {
+            Some(room) => with_controls_before_end(row, controls, grid, bot.selected, room),
+            None => with_end_controls(row, controls, grid, bot.selected, false, 0.0),
+        };
+    }
     with_bot_context_menu(row, bot, modal_open)
 }
 
@@ -518,8 +560,14 @@ pub fn bots_more_focus_id() -> Id {
     stable_id("bots.more")
 }
 
-/// Whether a bot has a row over the projects: a pinned one, and the one the
-/// person is with, so that where they are is always marked.
+/// Whether the person pinned a bot to the section. The pin of one that has its
+/// row under a project says nothing.
+fn pinned_over_projects(bot: &SidebarBot) -> bool {
+    bot.pinned && bot.project.is_none()
+}
+
+/// Whether a bot of the section has a row over the projects: a pinned one, and
+/// the one the person is with, so that where they are is always marked.
 fn stands_over_projects(bot: &SidebarBot) -> bool {
     bot.pinned || bot.selected
 }
@@ -537,8 +585,9 @@ pub(super) fn section(
     let searching = !compact && nav.controls_expanded && !nav.query.trim().is_empty();
     let search_query = Query::new(if searching { &nav.query } else { "" });
 
-    let listed: Vec<&SidebarBot> = bots
-        .iter()
+    // Those of a project have their rows there.
+    let own = || bots.iter().filter(|bot| bot.project.is_none());
+    let listed: Vec<&SidebarBot> = own()
         .filter(|bot| {
             if searching {
                 bot_matches(bot, &search_query) && (!attention_mode || bot.needs_attention())
@@ -550,7 +599,7 @@ pub(super) fn section(
         })
         .collect();
 
-    let unlisted = || bots.iter().filter(|bot| !stands_over_projects(bot));
+    let unlisted = || own().filter(|bot| !stands_over_projects(bot));
     let unlisted_count = unlisted().count();
     let unlisted_news = most_pressing(unlisted());
     let only_noticed = told_by_no_row(bots, automation_attention);
@@ -564,8 +613,15 @@ pub(super) fn section(
     let collapsed = nav.bots_collapsed && !attention_mode && !searching;
     // Where the person is is marked on the bot's row; without one in view, or
     // on what concerns every bot, it is marked on what the rows are under.
-    let here =
-        nav.among_bots && ((collapsed && !compact) || listed.iter().all(|bot| !bot.selected));
+    // One under its project is marked there.
+    let here = nav.among_bots
+        && match bots.iter().find(|bot| bot.selected) {
+            Some(bot) => {
+                bot.project.is_none()
+                    && ((collapsed && !compact) || listed.iter().all(|bot| !bot.selected))
+            }
+            None => true,
+        };
 
     if compact {
         let mut cells: Vec<Element<'static, SidebarAction>> = Vec::with_capacity(listed.len() + 1);
@@ -607,7 +663,7 @@ pub(super) fn section(
         ));
     }
 
-    let heading_name = bots_heading_label(marked(bots.iter()) + only_noticed);
+    let heading_name = bots_heading_label(marked(own()) + only_noticed);
     let mut heading_parts: Vec<Element<'static, SidebarAction>> =
         vec![design::heading("Bots").into()];
     if let Some(news) = heading_news(bots, &listed, collapsed, automation_attention) {
@@ -640,10 +696,10 @@ pub(super) fn section(
         header_row.push(icon_action(
             Icon::Plus,
             "New bot",
-            gated(SidebarAction::NewBot, modal_open),
+            gated(SidebarAction::NewBot { project: None }, modal_open),
             stable_id("bots.new"),
         ));
-        if !bots.is_empty() && !searching {
+        if own().next().is_some() && !searching {
             header_row.push(icon_action(
                 if collapsed {
                     Icon::ChevronRight
@@ -692,7 +748,7 @@ pub(super) fn section(
         } else {
             col = col.push(rows);
         }
-        if !attention_mode && !searching && !bots.is_empty() {
+        if !attention_mode && !searching && own().next().is_some() {
             let label_text = if unlisted_count > 0 {
                 format!(
                     "{unlisted_count} more {}",
@@ -829,7 +885,7 @@ pub(super) fn bot_mode_header(
     let new = icon_action(
         Icon::Plus,
         "New bot",
-        gated(SidebarAction::NewBot, modal_open),
+        gated(SidebarAction::NewBot { project: None }, modal_open),
         stable_id("bots.new"),
     );
     if compact {
@@ -924,8 +980,11 @@ pub(super) fn bot_mode_search<'a>(
             .map(|request| SidebarAction::Bots(BotsAction::Review(request.id)))
             .or_else(|| {
                 bots.iter()
-                    .filter(|b| b.pinned && bot_matches(b, &query))
-                    .chain(bots.iter().filter(|b| !b.pinned && bot_matches(b, &query)))
+                    .filter(|bot| pinned_over_projects(bot) && bot_matches(bot, &query))
+                    .chain(
+                        bots.iter()
+                            .filter(|bot| !pinned_over_projects(bot) && bot_matches(bot, &query)),
+                    )
                     .next()
                     .map(|bot| SidebarAction::OpenBot(bot.id))
             })
@@ -1215,8 +1274,10 @@ pub(super) fn bot_mode_list(
         .into();
     }
 
-    let pinned: Vec<&SidebarBot> = matching.iter().copied().filter(|b| b.pinned).collect();
-    let more: Vec<&SidebarBot> = matching.iter().copied().filter(|b| !b.pinned).collect();
+    let (pinned, more): (Vec<&SidebarBot>, Vec<&SidebarBot>) = matching
+        .iter()
+        .copied()
+        .partition(|bot| pinned_over_projects(bot));
     let existing_builtins: HashSet<&str> = bots
         .iter()
         .filter_map(|bot| bot.builtin_key.as_deref())

@@ -313,7 +313,9 @@ fn interactive_recipe(launch: &LaunchRecipe, selector: Selector) -> Option<Launc
             {
                 return None;
             }
-            arguments.extend([flag.to_owned(), value.to_owned()]);
+            if selector == Selector::Fresh || !provider.is_new_conversation_option(flag) {
+                arguments.extend([flag.to_owned(), value.to_owned()]);
+            }
         } else if provider.is_switch(flag) && inline.is_none() {
             arguments.push(flag.to_owned());
         } else {

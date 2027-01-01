@@ -223,7 +223,8 @@ impl Cagents {
         }
         let visible = (self.settings_ui.category == SettingsCategory::Projects
             || !self.settings_ui.search.trim().is_empty())
-            && self.settings_visible();
+            && self.settings_visible()
+            || self.project_page.project().is_some() && self.settings_pane_visible();
         let out_of_reach = self.daemon_out_of_reach();
         match &mut self.settings_ui.device_trust {
             Some(state) => state.settle(visible, out_of_reach),

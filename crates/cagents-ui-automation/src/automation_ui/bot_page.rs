@@ -8,13 +8,15 @@ use cosmic::iced::widget::text::Wrapping;
 
 /// Something to know of a bot: a row of its card.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Fact {
-    pub(super) name: &'static str,
+pub(crate) struct Fact {
+    pub(crate) name: &'static str,
     value: String,
     detail: String,
+    /// What a change replaces, said before the value.
+    was: Option<String>,
     shape: Shape,
     /// The agent whose icon the value stands beside.
-    provider: Option<Provider>,
+    pub(super) provider: Option<Provider>,
 }
 
 /// How the value of a [`Fact`] is set.
@@ -30,7 +32,7 @@ enum Shape {
 }
 
 impl Fact {
-    pub(super) fn new(
+    pub(crate) fn new(
         name: &'static str,
         value: impl Into<String>,
         detail: impl Into<String>,
@@ -39,12 +41,13 @@ impl Fact {
             name,
             value: value.into(),
             detail: detail.into(),
+            was: None,
             shape: Shape::Line,
             provider: None,
         }
     }
 
-    pub(super) fn written(mut self) -> Self {
+    pub(crate) fn written(mut self) -> Self {
         self.shape = Shape::Text;
         self
     }
@@ -55,24 +58,125 @@ impl Fact {
     }
 
     /// Puts the icon of `provider` before the value.
-    pub(super) fn by(mut self, provider: Provider) -> Self {
+    pub(crate) fn by(mut self, provider: Provider) -> Self {
         self.provider = Some(provider);
         self
+    }
+
+    /// Says that it takes the place of `was`. [`Self::write_out`] decides where.
+    pub(crate) fn in_place_of(mut self, was: String) -> Self {
+        self.was = Some(was);
+        self
+    }
+
+    /// Says `detail` beneath its name, after how it changed where that is
+    /// there.
+    pub(crate) fn explain(&mut self, detail: impl Into<String>) {
+        let said = std::mem::take(&mut self.detail);
+        self.detail = one_after_another(said, detail.into());
+    }
+
+    /// Writes out what doesn't show in its lines, and returns whether anything
+    /// didn't. A command is made with that written out. As written, what it
+    /// replaces stays before the value where one line has room for both, and
+    /// goes beneath the name where not, so that neither squeezes the other.
+    pub(crate) fn write_out(&mut self) -> bool {
+        use crate::hidden_text::{reveal, reveal_line};
+        let value = match self.shape {
+            Shape::Line => reveal_line(&self.value),
+            Shape::Text => reveal(&self.value),
+            Shape::Command => None,
+        };
+        // What an explanation says of several lines can have as many.
+        let detail = match self.shape {
+            Shape::Text => reveal(&self.detail),
+            Shape::Line | Shape::Command => reveal_line(&self.detail),
+        };
+        let was = self.was.as_deref().and_then(|was| match self.shape {
+            Shape::Text => reveal(was),
+            Shape::Line | Shape::Command => reveal_line(was),
+        });
+        let hid = value.is_some() || detail.is_some() || was.is_some();
+        if was.is_some() {
+            self.was = was;
+        }
+        if let Some(value) = value {
+            self.value = value;
+        }
+        if let Some(detail) = detail {
+            self.detail = detail;
+        }
+        if let Some(was) = self.was.take() {
+            if self.shape == Shape::Line && columns(&was) + columns(&self.value) <= CHANGE_ON_A_LINE
+            {
+                self.was = Some(was);
+            } else {
+                let said = std::mem::take(&mut self.detail);
+                self.detail = one_after_another(format!("Was {was}"), said);
+            }
+        }
+        hid
+    }
+
+    /// All it says, as a line of text.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn line(&self) -> String {
+        let Self {
+            name,
+            value,
+            detail,
+            was,
+            ..
+        } = self;
+        let was = was
+            .as_ref()
+            .map_or_else(String::new, |was| format!("{was} → "));
+        if detail.is_empty() {
+            format!("{name}: {was}{value}")
+        } else {
+            format!("{name}: {was}{value} ({detail})")
+        }
+    }
+}
+
+/// The most columns of what was and what is that share a line.
+const CHANGE_ON_A_LINE: usize = 48;
+
+/// How many columns `text` takes at most, where a Latin letter takes one.
+fn columns(text: &str) -> usize {
+    text.chars()
+        .map(|character| if character.is_ascii() { 1 } else { 2 })
+        .sum()
+}
+
+/// `first`, then `second` as a sentence of its own, where both say anything.
+fn one_after_another(first: String, second: String) -> String {
+    match (first.is_empty(), second.is_empty()) {
+        (true, _) => second,
+        (_, true) => first,
+        _ => format!("{first}. {second}"),
     }
 }
 
 /// `facts` on a card, as Settings has its rows.
-fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
-    let rows = facts.into_iter().map(fact_row).collect();
+pub(crate) fn facts_card<'a, Message: Clone + 'static>(facts: Vec<Fact>) -> Element<'a, Message> {
+    rows_card(facts.into_iter().map(fact_row).collect())
+}
+
+/// `rows` on a card without a title.
+pub(super) fn rows_card<'a, Message: Clone + 'static>(
+    rows: Vec<Setting<'a, Message>>,
+) -> Element<'a, Message> {
     crate::settings_widgets::group("", "", rows)
         .view("", "")
         .unwrap_or_else(|| widget::Space::new().into())
 }
 
 /// `fact` as a row of a card.
-fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
+pub(super) fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
     row_of(
         fact.name,
+        fact.was.map(Cow::Owned),
         fact.value.into(),
         fact.detail.into(),
         fact.shape,
@@ -84,6 +188,7 @@ fn fact_row<'a, Message: Clone + 'static>(fact: Fact) -> Setting<'a, Message> {
 pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_, Message> {
     row_of(
         fact.name,
+        fact.was.as_deref().map(Cow::Borrowed),
         fact.value.as_str().into(),
         fact.detail.as_str().into(),
         fact.shape,
@@ -91,26 +196,47 @@ pub(super) fn kept_fact_row<Message: Clone + 'static>(fact: &Fact) -> Setting<'_
     )
 }
 
+/// A command as it runs, to read or to copy and look into. It can go on without
+/// a place to break, and nothing of it may run past the edge.
+pub(super) fn command_text<'a, Message: Clone + 'static>(
+    command: Cow<'a, str>,
+) -> Element<'a, Message> {
+    widget::selectable_text(command)
+        .size(crate::design::text_body())
+        .font(cosmic::iced::Font::MONOSPACE)
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Length::Fill)
+        .into()
+}
+
 fn row_of<'a, Message: Clone + 'static>(
     name: &'static str,
+    was: Option<Cow<'a, str>>,
     value: Cow<'a, str>,
     detail: Cow<'a, str>,
     shape: Shape,
     provider: Option<Provider>,
 ) -> Setting<'a, Message> {
-    // A command can go on without a place to break, and nothing of it may run
-    // past the edge.
-    let value = crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
+    let written = |value| crate::design::body(value).wrapping(Wrapping::WordOrGlyph);
     let value: Element<'a, Message> = match shape {
-        Shape::Line => value.into(),
-        Shape::Text => value.width(Length::Fill).into(),
-        Shape::Command => value
-            .font(cosmic::iced::Font::MONOSPACE)
-            .width(Length::Fill)
-            .into(),
+        Shape::Line => written(value).into(),
+        Shape::Text => written(value).width(Length::Fill).into(),
+        Shape::Command => command_text(value),
     };
     let value = match provider {
         Some(provider) => beside_provider(provider, value),
+        None => value,
+    };
+    let value = match was {
+        Some(was) => {
+            let was = crate::design::body(format!("{was} →"))
+                .wrapping(Wrapping::WordOrGlyph)
+                .class(cosmic::theme::Text::Custom(crate::design::muted_text));
+            widget::row::with_children(vec![was.into(), value])
+                .spacing(space::XS)
+                .align_y(Alignment::Center)
+                .into()
+        }
         None => value,
     };
     let row = field(name, detail, value);
@@ -126,12 +252,36 @@ pub(super) fn first_runs_fact(definition: &Definition) -> Option<Fact> {
     let precheck = definition.precheck.as_ref()?;
     Some(
         Fact::new(
-            "First runs",
+            "Before each run",
             command_in_full(&precheck.command),
-            format!("For up to {}", lasting(precheck.timeout_seconds)),
+            format!(
+                "Runs this on your computer, for up to {}.",
+                lasting(precheck.timeout_seconds)
+            ),
         )
         .command(),
     )
+}
+
+/// An agent of `provider` and what it is set to beyond its own defaults, on a
+/// line.
+pub(crate) fn agent_line(
+    provider: Provider,
+    model: Option<&str>,
+    effort: Option<&str>,
+    models: &Models,
+) -> String {
+    let mut line = provider.label().to_owned();
+    if let Some(model) = model {
+        line.push_str(" · ");
+        line.push_str(&models.label(provider, model));
+    }
+    if let Some(effort) = effort {
+        line.push_str(" · ");
+        line.push_str(&crate::launch_form::effort_label(effort));
+        line.push_str(" effort");
+    }
+    line
 }
 
 /// What the agent of `definition` may do.
@@ -139,6 +289,66 @@ pub(super) fn permissions_fact(definition: &Definition) -> Fact {
     let agent = &definition.agent;
     let label = permission_label(agent.provider, agent.permission_mode.as_deref());
     Fact::new("Permissions", crate::hidden_text::shown_line(label), "")
+}
+
+/// Where the runs of `definition` work, in the project whose main checkout is
+/// `checkout`. Whose events start them is said of each trigger.
+pub(super) fn place_fact(definition: &Definition, checkout: &std::path::Path) -> Option<Fact> {
+    let target = &definition.agent.target;
+    let directory = crate::ui_controls::display_path(&target.directory);
+    let placed = !target.directory.as_os_str().is_empty();
+    let everywhere = definition.answers_everywhere();
+    // The folder of one without a project says nothing: it is its own.
+    if definition.bot.project_agnostic {
+        let project = if everywhere {
+            "Every project"
+        } else {
+            "No project"
+        };
+        return Some(Fact::new("Project", project, ""));
+    }
+    if everywhere {
+        return placed.then(|| Fact::new("Runs in", directory, ""));
+    }
+    Some(if checkout == target.directory {
+        // The path alone names it.
+        Fact::new("Project", directory, "")
+    } else {
+        Fact::new("Project", folder_name(checkout), directory)
+    })
+}
+
+/// Who the runs of `definition` are, named as `accounts` and `models` have it.
+pub(super) fn agent_facts<'a>(
+    definition: &Definition,
+    accounts: impl IntoIterator<Item = &'a AccountChoice>,
+    models: &Models,
+) -> Vec<Fact> {
+    let agent = &definition.agent;
+    let account = agent.account.as_ref().map_or(AUTO, |saved| {
+        accounts
+            .into_iter()
+            .find(|account| account.id == *saved)
+            .map_or("Saved account is unavailable", |account| {
+                account.label.as_str()
+            })
+    });
+    let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
+    // Its own defaults go without saying.
+    facts.extend(
+        agent
+            .model
+            .as_deref()
+            .map(|model| Fact::new("Model", models.label(agent.provider, model), "")),
+    );
+    facts.extend(
+        agent
+            .reasoning_effort
+            .as_deref()
+            .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
+    );
+    facts.push(permissions_fact(definition));
+    facts
 }
 
 /// The zone the times of `when` are in, if it is a schedule.
@@ -170,8 +380,10 @@ impl State {
     pub(super) fn facts(&self, automation: &Automation) -> Vec<Fact> {
         let definition = &automation.definition;
         let mut facts = Vec::with_capacity(8);
-        facts.extend(self.place_fact(definition));
-        facts.extend(self.agent_facts(definition));
+        let checkout = self.main_checkout(&definition.agent.target.repository);
+        facts.extend(place_fact(definition, checkout));
+        let accounts = self.accounts.iter().chain(&self.archived_accounts);
+        facts.extend(agent_facts(definition, accounts, &self.models));
         if definition.session_mode == SessionMode::Reuse {
             facts.push(Fact::new(
                 "Chat",
@@ -204,62 +416,6 @@ impl State {
         if hides_text(definition) {
             facts.push(Fact::new("Note", crate::hidden_text::NOTE, "").written());
         }
-        facts
-    }
-
-    /// Where its runs work. Whose events start them is said of each trigger.
-    fn place_fact(&self, definition: &Definition) -> Option<Fact> {
-        let target = &definition.agent.target;
-        let checkout = self.main_checkout(&target.repository);
-        let directory = crate::ui_controls::display_path(&target.directory);
-        let placed = !target.directory.as_os_str().is_empty();
-        let everywhere = definition.answers_everywhere();
-        // The folder of one without a project says nothing: it is its own.
-        if definition.bot.project_agnostic {
-            let project = if everywhere {
-                "Every project"
-            } else {
-                "No project"
-            };
-            return Some(Fact::new("Project", project, ""));
-        }
-        if everywhere {
-            return placed.then(|| Fact::new("Runs in", directory, ""));
-        }
-        Some(if checkout == target.directory {
-            // The path alone names it.
-            Fact::new("Project", directory, "")
-        } else {
-            Fact::new("Project", folder_name(checkout), directory)
-        })
-    }
-
-    fn agent_facts(&self, definition: &Definition) -> Vec<Fact> {
-        let agent = &definition.agent;
-        let account = agent.account.as_ref().map_or(AUTO, |saved| {
-            self.accounts
-                .iter()
-                .chain(&self.archived_accounts)
-                .find(|account| account.id == *saved)
-                .map_or("Saved account is unavailable", |account| {
-                    account.label.as_str()
-                })
-        });
-        let mut facts = vec![Fact::new("Account", account, "").by(agent.provider)];
-        // Its own defaults go without saying.
-        facts.extend(
-            agent
-                .model
-                .as_deref()
-                .map(|model| Fact::new("Model", self.models.label(agent.provider, model), "")),
-        );
-        facts.extend(
-            agent
-                .reasoning_effort
-                .as_deref()
-                .map(|effort| Fact::new("Effort", crate::launch_form::effort_label(effort), "")),
-        );
-        facts.push(permissions_fact(definition));
         facts
     }
 

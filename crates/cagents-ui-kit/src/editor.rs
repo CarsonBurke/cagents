@@ -1493,6 +1493,15 @@ pub fn rename_directory(
 /// folders above it that don't exist yet, never replacing an existing entry
 /// or following a symlink.
 pub fn create_file(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
+    create_file_holding(worktree, path, &[])
+}
+
+/// [`create_file`], with `contents` in it.
+pub fn create_file_holding(
+    worktree: &Path,
+    path: &Path,
+    contents: &[u8],
+) -> Result<(), FileIoError> {
     let _protection = crate::worktree_cleanup::protect(worktree).map_err(io_error)?;
     validate_repo_path(path)?;
     let root = worktree_root(worktree)?;
@@ -1501,7 +1510,7 @@ pub fn create_file(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
     let raw = std::ffi::CString::new(name.as_encoded_bytes())
         .map_err(|_| FileIoError::InvalidRepositoryPath)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    let file = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0o666)
+    let mut file = crate::descriptor::openat(parent.descriptor(), &raw, flags, 0o666)
         .map(File::from)
         .map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
@@ -1510,6 +1519,7 @@ pub fn create_file(worktree: &Path, path: &Path) -> Result<(), FileIoError> {
                 io_error(error)
             }
         })?;
+    file.write_all(contents).map_err(io_error)?;
     file.sync_all().map_err(io_error)?;
     sync_published_directory(&parent);
     Ok(())

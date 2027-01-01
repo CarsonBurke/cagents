@@ -3,6 +3,7 @@ use super::*;
 use crate::automation_ui::{Effect, test_support::automation};
 use crate::automations::{FiringState, Response, Summary};
 use crate::model::{ProjectChannel, WorkspaceDestination};
+use crate::sidebar::SelectionRow;
 
 fn bot(name: &str) -> Summary {
     let mut row = automation().summary(None);
@@ -677,7 +678,7 @@ fn closing_the_only_page_returns_to_where_the_person_was() {
         SidebarAction::OpenBot(one.id),
         SidebarAction::Bots(BotsAction::Open(BotsPage::History)),
         SidebarAction::Bots(BotsAction::Open(BotsPage::Commands)),
-        SidebarAction::NewBot,
+        SidebarAction::NewBot { project: None },
     ];
     for open in pages {
         drop(app.update(Message::Sidebar(open.clone())));
@@ -701,7 +702,7 @@ fn closing_the_only_page_returns_to_where_the_person_was() {
     assert_eq!(app.durable.active_channel, Some(channel));
 
     // So does a new bot given up, but not where they were among the bots.
-    drop(app.update(Message::Sidebar(SidebarAction::NewBot)));
+    drop(app.update(Message::Sidebar(SidebarAction::NewBot { project: None })));
     act(&mut app, Action::CancelEdit);
     assert_eq!(app.durable.active_channel, Some(channel));
     drop(
@@ -709,7 +710,7 @@ fn closing_the_only_page_returns_to_where_the_person_was() {
             BotsPage::History,
         )))),
     );
-    drop(app.update(Message::Sidebar(SidebarAction::NewBot)));
+    drop(app.update(Message::Sidebar(SidebarAction::NewBot { project: None })));
     act(&mut app, Action::CancelEdit);
     assert_eq!(app.shown_bot_place(), Some(BotPlace::Shared));
 }
@@ -1091,5 +1092,89 @@ fn a_run_of_a_removed_bot_is_shown_until_it_is_closed() {
         settle(&mut app);
         assert_eq!(app.bot_place_holds_panes(bot), chat_left);
         assert_eq!(app.shown_bot_place() == Some(BotPlace::Bot(bot)), chat_left);
+    }
+}
+
+/// [`bot`] that works in `app`'s project.
+fn project_bot(app: &Cagents, name: &str) -> Summary {
+    let project = &app.sidebar_model.projects[0];
+    Summary {
+        project_agnostic: false,
+        directory: project.worktrees[0].path.clone(),
+        repository: Some(project.repository.clone()),
+        ..bot(name)
+    }
+}
+
+fn projects(app: &Cagents) -> Vec<Option<ProjectId>> {
+    let bots = app.sidebar_model.bots.iter();
+    bots.map(|bot| bot.project).collect()
+}
+
+#[test]
+fn a_bot_is_listed_under_the_project_it_works_in_while_that_is_listed() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, ..) = on_a_channel(root.path());
+    let alpha = app.sidebar_model.projects[0].id;
+    let ours = project_bot(&app, "1 ours");
+    let untold = Summary {
+        repository: None,
+        ..project_bot(&app, "2 from a daemon that names no repository")
+    };
+    // Its project isn't open, though its folder is in one that is.
+    let within = app.sidebar_model.projects[0].repository.join("other");
+    let elsewhere = Summary {
+        directory: within.clone(),
+        repository: Some(within),
+        ..project_bot(&app, "3 in a project that isn't open")
+    };
+    let general = bot("4 in none");
+    list(&mut app, &[ours.clone(), untold, elsewhere, general]);
+    assert_eq!(projects(&app), [Some(alpha), Some(alpha), None, None]);
+
+    // Closing the project leaves the bot, which goes on running.
+    let closed = std::mem::take(&mut *app.sidebar_model.projects);
+    app.refresh_sidebar_channels();
+    assert_eq!(projects(&app), [None; 4]);
+    *app.sidebar_model.projects = closed;
+    app.refresh_sidebar_channels();
+    assert_eq!(projects(&app), [Some(alpha), Some(alpha), None, None]);
+}
+
+#[test]
+fn the_keyboard_opens_a_projects_bot_and_its_panes_lead_back_to_its_row() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, ..) = on_a_channel(root.path());
+    let alpha = app.sidebar_model.projects[0].id;
+    let ours = project_bot(&app, "Ours");
+    list(&mut app, std::slice::from_ref(&ours));
+    let pane = add_pane(&mut app, ours.id);
+    let row = SelectionRow::Bot(ours.id);
+    assert!(app.visible_sidebar_rows().contains(&row));
+
+    drop(app.update(Message::Sidebar(SidebarAction::NavigateRow {
+        row,
+        key: cosmic::iced::keyboard::key::Named::Enter,
+    })));
+    assert_eq!(app.shown_bot_place(), Some(BotPlace::Bot(ours.id)));
+    assert_eq!(marked(&app), [ours.id]);
+
+    drop(app.update(Message::Sidebar(SidebarAction::ToggleProject(alpha))));
+    assert!(!app.visible_sidebar_rows().contains(&row));
+    assert_eq!(app.reveal_card_row(pane), Some(row));
+    assert!(app.visible_sidebar_rows().contains(&row));
+}
+
+#[test]
+fn a_projects_menu_starts_a_bot_that_works_in_it() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut app, ..) = on_a_channel(root.path());
+    let project = &app.sidebar_model.projects[0];
+    let (id, repository) = (project.id, project.repository.clone());
+    for (from, place) in [(Some(id), Some(&*repository)), (None, None)] {
+        drop(app.update(Message::Sidebar(SidebarAction::NewBot { project: from })));
+        assert!(app.automation_ui.has_draft());
+        assert_eq!(app.automation_ui.draft_project_for_test(), place);
+        app.automation_ui.discard_draft_before_close();
     }
 }
