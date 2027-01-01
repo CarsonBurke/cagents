@@ -3710,15 +3710,7 @@ impl Actor {
             Event::Reset { .. } => state.session_id.is_some() || state.opening_title.is_some(),
             _ => false,
         };
-        match &event {
-            Event::Models { models, .. } if !models.is_empty() => {
-                self.catalog_bytes.models = None;
-            }
-            Event::Commands(_) => self.catalog_bytes.commands = None,
-            Event::Skills(_) => self.catalog_bytes.skills = None,
-            Event::Reset { .. } => self.catalog_bytes = CatalogBytes::default(),
-            _ => {}
-        }
+        self.catalog_bytes.forget(&event);
         match &event {
             Event::TurnStarted => {
                 state.scheduled_turn = std::mem::take(&mut self.pending_scheduled_turn);
@@ -4049,7 +4041,7 @@ fn step_becomes_busy_after(events: &[Event]) -> bool {
 const TRIMMED_STATE: usize = STATE_LIMIT - 64 * 1024;
 
 /// Whether `event` only adds text to an item a listed subagent already has,
-/// as nearly every event of a working subagent does. [`presentation_bytes`]
+/// as nearly every event of a working subagent does. [`presentation_bytes_cached`]
 /// leaves items out, so beyond the digits of a length its count can't grow,
 /// and counting means writing out everything else the chat keeps. One that
 /// lists a subagent or an item is counted.
@@ -4068,20 +4060,31 @@ fn lengthens_child_item(state: &Snapshot, event: &Event) -> bool {
 
 /// Whether `event` only names the conversation the chat already has, as Claude
 /// does before the content of every frame, and so for every word it streams.
-/// It leaves what [`presentation_bytes`] counts as it was.
+/// It leaves what [`presentation_bytes_cached`] counts as it was.
 fn repeats_identity(state: &Snapshot, event: &Event) -> bool {
     matches!(event, Event::Session { id, title: None }
         if state.session_id.as_deref() == Some(id.as_str()))
 }
 
-/// Cached JSON byte lengths for the large, rarely-changing catalog arrays on
-/// [`Snapshot`]. Invalidated whenever [`Event::Models`], [`Event::Commands`],
-/// [`Event::Skills`], or [`Event::Reset`] is projected.
+/// The lengths, as JSON, of the large lists a chat keeps that seldom change.
 #[derive(Default)]
 pub(super) struct CatalogBytes {
     pub(super) models: Option<usize>,
     pub(super) commands: Option<usize>,
     pub(super) skills: Option<usize>,
+}
+
+impl CatalogBytes {
+    /// Forgets the lengths of the lists that applying `event` replaces.
+    fn forget(&mut self, event: &Event) {
+        match event {
+            Event::Models { .. } => self.models = None,
+            Event::Commands(_) => self.commands = None,
+            Event::Skills(_) => self.skills = None,
+            Event::Reset { .. } => *self = Self::default(),
+            _ => {}
+        }
+    }
 }
 
 fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
@@ -4092,9 +4095,8 @@ fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
 
 /// How much a chat keeps in memory besides its transcript, which is on disk.
 ///
-/// Exact equivalent of [`presentation_bytes`] that reuses cached JSON lengths
-/// for `models`, `commands`, and `skills` (each replaced by `[]`, 2 bytes,
-/// while measuring the rest of the snapshot).
+/// Counts the lists in `cache` once: each is left out as `[]` while the rest
+/// is written out.
 fn presentation_bytes_cached(state: &mut Snapshot, cache: &mut CatalogBytes) -> usize {
     const EMPTY_ARRAY_BYTES: usize = 2;
     let items = std::mem::take(&mut state.items);
@@ -4126,7 +4128,7 @@ fn presentation_bytes_cached(state: &mut Snapshot, cache: &mut CatalogBytes) -> 
         .saturating_add(skills_bytes.saturating_sub(EMPTY_ARRAY_BYTES))
 }
 
-/// How much a chat keeps in memory besides its transcript, which is on disk.
+/// What [`presentation_bytes_cached`] comes to, with nothing cached.
 #[cfg(test)]
 fn presentation_bytes(state: &mut Snapshot) -> usize {
     let items = std::mem::take(&mut state.items);
@@ -4344,69 +4346,67 @@ mod trim_tests {
     }
 
     #[test]
-    fn catalog_bytes_cache_matches_full_presentation_bytes_across_updates() {
+    fn a_chat_is_counted_right_after_any_of_its_lists_is_replaced() {
         let mut state = Snapshot::default();
         let mut cache = CatalogBytes::default();
-        assert_eq!(
-            presentation_bytes_cached(&mut state, &mut cache),
-            presentation_bytes(&mut state)
-        );
-
-        state.models = (0..24)
-            .map(|index| crate::chat::Model {
-                id: format!("model-{index}"),
-                label: format!("Model {index} with detailed description"),
-                reasoning: vec!["low".into(), "medium".into(), "high".into()],
-            })
-            .collect();
-        state.commands = (0..60)
-            .map(|index| crate::chat::SlashCommand {
-                name: format!("cmd-{index}"),
-                description: format!("Slash command {index} description text for benchmarking"),
-            })
-            .collect();
-        state.skills = (0..80)
-            .map(|index| crate::chat::Skill {
-                name: format!("skill-{index}"),
-                description: format!(
-                    "Detailed skill {index} description explaining triggers and usage"
-                ),
-                invocation: format!("/skill-{index}"),
-            })
-            .collect();
-        cache = CatalogBytes::default();
-        assert_eq!(
-            presentation_bytes_cached(&mut state, &mut cache),
-            presentation_bytes(&mut state)
-        );
-
-        // A change beside the catalogs is counted through the cached lengths.
-        for step in 0..3 {
-            state.detail = format!("Working step {step}");
+        let models = |count: usize| Event::Models {
+            models: (0..count)
+                .map(|index| crate::chat::Model {
+                    id: format!("model-{index}"),
+                    label: format!("Model {index}"),
+                    reasoning: vec!["low".into(), "high".into()],
+                })
+                .collect(),
+            selected: None,
+            reasoning: None,
+            acp_reasoning_observed: None,
+        };
+        let commands = |count: usize| {
+            Event::Commands(
+                (0..count)
+                    .map(|index| crate::chat::SlashCommand {
+                        name: format!("command-{index}"),
+                        description: format!("What command {index} does"),
+                    })
+                    .collect(),
+            )
+        };
+        let skills = |count: usize| {
+            Event::Skills(
+                (0..count)
+                    .map(|index| crate::chat::Skill {
+                        name: format!("skill-{index}"),
+                        description: format!("What skill {index} is for"),
+                        invocation: format!("/skill-{index}"),
+                    })
+                    .collect(),
+            )
+        };
+        let status = || Event::Status {
+            busy: true,
+            detail: "Working".into(),
+        };
+        for event in [
+            models(24),
+            commands(60),
+            skills(80),
+            status(),
+            models(3),
+            models(0),
+            commands(0),
+            skills(5),
+            status(),
+            Event::Reset {
+                reason: "A new conversation".into(),
+            },
+            status(),
+        ] {
+            cache.forget(&event);
+            apply_event(&mut state, &mut BTreeMap::new(), event);
             assert_eq!(
                 presentation_bytes_cached(&mut state, &mut cache),
                 presentation_bytes(&mut state)
             );
         }
-
-        // Mutating each catalog and invalidating its slot stays bit-exact.
-        state.models.truncate(3);
-        cache.models = None;
-        assert_eq!(
-            presentation_bytes_cached(&mut state, &mut cache),
-            presentation_bytes(&mut state)
-        );
-        state.commands.clear();
-        cache.commands = None;
-        assert_eq!(
-            presentation_bytes_cached(&mut state, &mut cache),
-            presentation_bytes(&mut state)
-        );
-        state.skills.truncate(5);
-        cache.skills = None;
-        assert_eq!(
-            presentation_bytes_cached(&mut state, &mut cache),
-            presentation_bytes(&mut state)
-        );
     }
 }

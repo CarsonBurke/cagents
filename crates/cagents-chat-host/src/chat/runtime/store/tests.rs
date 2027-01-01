@@ -1494,6 +1494,7 @@ fn rejected_window_preserves_residents_after_an_unchanged_item() {
             [vec![0xff_u8]],
         )
         .unwrap();
+    store.changed("older");
     assert!(store.window_reusing(&mut previous).is_err());
     assert_eq!(retained.len(), previous.len());
     for (before, after) in retained.iter().zip(&previous) {
@@ -5182,6 +5183,63 @@ fn window_reusing_skips_redundant_decodes_and_preserves_multipart_changes() {
         assert_eq!(reused.as_ref(), fresh.as_ref());
     }
     assert_eq!(reused_projection, store.copy_projection);
+}
+
+#[test]
+fn a_reused_window_is_what_a_new_one_would_be_after_any_change() {
+    let mut store = Store::at(std::env::temp_dir()).unwrap();
+    let paragraphs = |count: usize| "A paragraph of some words.\n\n".repeat(count);
+    let command = |output: &str| {
+        let mut item = history_item("command", "");
+        item.content = ItemContent::Command {
+            command: "cargo test".into(),
+            label: "Run tests".into(),
+            working_directory: "/project".into(),
+            action: crate::chat::CommandAction::Run,
+            status: crate::chat::ToolStatus::Running,
+            exit_code: None,
+            duration_ms: None,
+            output: output.into(),
+        };
+        item
+    };
+    let long = PART_BYTES / 10;
+    let output = "a line of output\n".repeat(PART_BYTES / 4);
+    let mut presented = Vec::new();
+    for event in [
+        Event::Item(history_item("first", "First.")),
+        Event::Item(history_item("parts", &paragraphs(long))),
+        Event::Item(command("")),
+        Event::Item(history_item("last", "Last.")),
+        // Grows past what a row shows of it.
+        Event::OutputDelta {
+            id: "command".into(),
+            offset: 0,
+            delta: output.clone(),
+        },
+        Event::OutputDelta {
+            id: "command".into(),
+            offset: output.len(),
+            delta: output.clone(),
+        },
+        // Comes to more parts, then to fewer.
+        Event::Item(history_item("parts", &paragraphs(3 * long))),
+        Event::Item(history_item("parts", &paragraphs(1))),
+        Event::Item(command("done")),
+        Event::TextDelta {
+            id: "last".into(),
+            role: Role::Assistant,
+            thinking: false,
+            delta: " More.".into(),
+        },
+    ] {
+        store.apply(event).unwrap();
+        presented = store.window_reusing(&mut presented).unwrap().items;
+        let copies = store.copy_projection.clone();
+        let new = store.window().unwrap();
+        assert_eq!(presented, new.items);
+        assert_eq!(copies, store.copy_projection);
+    }
 }
 
 /// Wall time of what a working chat asks of its store, best of several rounds.

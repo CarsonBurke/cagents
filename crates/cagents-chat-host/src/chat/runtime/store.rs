@@ -2032,7 +2032,6 @@ impl Store {
         self.window_rank = HistoryRank::default();
         self.edits.all();
         self.provider_rank = HistoryRank::default();
-        self.presented_cursors.clear();
         for (id, _) in rows {
             self.changed(&id);
         }
@@ -2332,15 +2331,29 @@ impl Store {
         match event {
             Event::OutputDelta { id, offset, delta } => {
                 let now = observed_at();
-                if let Some(Pending::Append(pending)) = &mut self.pending
-                    && pending.id == id
-                    && let AppendKind::Output { offset: base, .. } = pending.kind
-                    && base + pending.body.len() == offset
-                    && pending.body.len() + delta.len() <= APPEND_BATCH_BYTES
-                {
-                    pending.body.push_str(&delta);
-                    pending.at = now;
-                    self.dirty = true;
+                // What follows the output that waits belongs to its field.
+                // Other output names a step whose row says where it goes.
+                let waiting = match &self.pending {
+                    Some(Pending::Append(PendingAppend {
+                        id: waiting,
+                        kind:
+                            AppendKind::Output {
+                                field,
+                                offset: base,
+                            },
+                        body,
+                        ..
+                    })) if *waiting == id && base + body.len() == offset => Some(*field),
+                    _ => None,
+                };
+                if let Some(field) = waiting {
+                    self.buffer_append(PendingAppend {
+                        id,
+                        kind: AppendKind::Output { field, offset },
+                        body: delta,
+                        began: now,
+                        at: now,
+                    })?;
                     return Ok(out);
                 }
                 self.flush_pending()?;
@@ -2368,19 +2381,13 @@ impl Store {
                 if length != offset {
                     return Err("Output delta does not follow the cached output".into());
                 }
-                let next = PendingAppend {
+                self.buffer_append(PendingAppend {
                     id,
                     kind: AppendKind::Output { field, offset },
                     body: delta,
                     began: now,
                     at: now,
-                };
-                if next.body.len() > APPEND_BATCH_BYTES {
-                    self.append_output(&next, field, offset)?;
-                } else {
-                    self.pending = Some(Pending::Append(next));
-                }
-                self.dirty = true;
+                })?;
                 return Ok(out);
             }
             Event::Item(item) => {
