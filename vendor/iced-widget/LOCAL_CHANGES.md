@@ -207,6 +207,22 @@ it does read, so the check for a text that nests too deep sees what it will.
 
 Remove this when upstream lets a `Text` be built from its spans.
 
+## Math in Markdown, drawn by the application (cagents #12237)
+
+`parse_with_raw_code` and `parse_with_raw_code_and_ranges` take a `ReadMath`,
+which makes the `Run` that shows each piece of math between dollar signs. The
+parser reads math only when it is given one, so `parse` and `OPTIONS` are as
+they were. A `Run` can now be `Drawn`: its text is laid out as one clear
+`Span::inline_box` of a given width and line height, and the application draws
+over it. `Text::drawn` lists those runs with their span's index. What is drawn
+stays opaque here, so this crate knows nothing of TeX.
+
+Why: upstream has no math at all, and a file's preview showed the TeX of every
+formula. crates/cagents-ui-kit/src/code_fence/math.rs reads the formulas and
+`text_selection::Rich` draws them. Coverage: `code_fence::math::tests` there.
+
+Remove this when upstream lets an application read and draw math itself.
+
 ## Smooth mouse-wheel notch animation (cagents #3501)
 
 `Scrollable` animates discrete mouse-wheel notches (`ScrollDelta::Lines`)
@@ -291,3 +307,20 @@ Measuring parses an image the renderer doesn't hold, and iced_wgpu lets go of
 those it didn't draw, so the icons of controls that only show under the pointer
 were parsed again at every layout. Coverage: `ui_controls::icon::tests` in
 `crates/cagents-ui-kit`. Remove this when upstream skips it.
+
+## Native word and line deletion in `TextEditor` and `TextInput` fixes
+
+`text_editor::Binding` gains `DeleteWordBackward`, `DeleteWordForward`,
+`DeleteLineBackward`, `DeleteLineForward`, and `Binding::is_edit()`.
+`Binding::from_key_press` binds the platform's word/line deletion chords
+(`Ctrl+Backspace`/`Ctrl+Delete` on Linux/Windows; `Option`/`Command` on macOS)
+and requires exact modifiers for Enter, Backspace, Delete, Escape, and alternate
+clipboard chords so every `TextEditor` gets consistent editing without custom
+per-field wiring. `apply_binding` checks live `content.selection()` and uses
+logical `Motion::PreviousWord`/`NextWord` so RTL lines and batched events behave
+correctly.
+
+`text_input` uses the event's live modifiers, only deletes on `Ctrl+X` when text
+is selected, guards text insertion against control/command chords while
+preserving multi-character compose/emoji text, and shares the same word-boundary
+rule as `cosmic-text`.

@@ -666,6 +666,8 @@ impl State {
         cached.dirty = status.dirty.clone();
         cached.untracked_omitted = false;
         cached.untracked_overflow = status.untracked_overflow;
+        cached.untracked_overflow_count = status.untracked_overflow_count;
+        cached.untracked_overflow_at_least = status.untracked_overflow_at_least;
         if entry.cancellation.is_some() {
             entry.source_status_pending.insert(worktree);
         }
@@ -1532,6 +1534,10 @@ impl Cagents {
                                     incoming.dirty = noted.dirty.clone();
                                     incoming.untracked_omitted = noted.untracked_omitted;
                                     incoming.untracked_overflow = noted.untracked_overflow;
+                                    incoming.untracked_overflow_count =
+                                        noted.untracked_overflow_count;
+                                    incoming.untracked_overflow_at_least =
+                                        noted.untracked_overflow_at_least;
                                 }
                             }
                         }

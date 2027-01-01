@@ -190,7 +190,14 @@ impl Highlighted {
             font: self.font,
             align_x: core_text::Alignment::Default,
             align_y: alignment::Vertical::Top,
-            shaping: Shaping::Advanced,
+            // Pure-ASCII spans need no complex script shaping or bidi;
+            // non-ASCII text (RTL, combining marks, fallback glyphs) keeps
+            // full shaping.
+            shaping: if self.content.is_ascii() {
+                Shaping::Basic
+            } else {
+                Shaping::Advanced
+            },
             wrapping: Wrapping::None,
             ellipsize: core_text::Ellipsize::None,
         }
@@ -633,5 +640,21 @@ mod tests {
             .filter(|(_, mark)| mark.is_some())
             .count();
         assert_eq!(highlighted, 2);
+    }
+
+    #[test]
+    fn ascii_highlighted_lines_shape_basic_and_preserve_marks() {
+        let line = "Check the build 123";
+        let (tree, node) = laid_out(
+            fade_text(line)
+                .highlight(&[10..17], cosmic::theme::Text::Accent)
+                .into(),
+            400.0,
+        );
+        let state = tree.state.downcast_ref::<State>();
+        assert_eq!(state.marks.len(), 1);
+        assert!(state.marks[0].0.start > 0.0 && state.marks[0].0.end > state.marks[0].0.start);
+        let (_, plain) = laid_out(fade_text(line).into(), 400.0);
+        assert_eq!(node.size().height, plain.size().height);
     }
 }

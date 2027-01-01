@@ -23,6 +23,10 @@ pub(super) struct Dialogs {
     pub(super) pull_request_generation: u64,
     /// The latest read of the open draft's branch.
     pub(super) pull_request_reads: u64,
+    /// Branches loaded for the open pull request dialog's Head/Base pickers.
+    pub(super) pull_request_refs: Option<(u64, Box<crate::repository::WorktreeRefs>)>,
+    /// Which branch field in the open pull request dialog is offering suggestions.
+    pub(super) pull_request_branch_field: Option<PullRequestBranchField>,
     pub(super) dirty_repository_close: Option<DirtyRepositoryClose>,
     pub(super) chat_close_confirm: Option<chat_close::ChatCloseConfirm>,
     pub(super) transient_work_close: Option<window::Id>,
@@ -440,6 +444,8 @@ impl Cagents {
             ModalLayer::PullRequest => {
                 let saved = self.pull_request_dictation_keep_heard();
                 self.dialogs.pull_request = None;
+                self.dialogs.pull_request_refs = None;
+                self.dialogs.pull_request_branch_field = None;
                 self.pull_request_dictation_forget();
                 self.dialogs.pull_request_generation =
                     self.dialogs.pull_request_generation.wrapping_add(1);
@@ -1106,6 +1112,44 @@ impl Cagents {
         ))
     }
 
+    fn pull_request_branch_suggestions(
+        &self,
+        field: PullRequestBranchField,
+        typed: &str,
+    ) -> Option<Element<'_, Message>> {
+        if self.dialogs.pull_request_branch_field != Some(field) {
+            return None;
+        }
+        let (_, refs) = self
+            .dialogs
+            .pull_request_refs
+            .as_ref()
+            .filter(|(generation, _)| *generation == self.dialogs.pull_request_generation)?;
+        let names = refs.pull_request_branches_like(typed, 4);
+        if names.is_empty() {
+            return None;
+        }
+        let prefix = match field {
+            PullRequestBranchField::Head => "head",
+            PullRequestBranchField::Base => "base",
+        };
+        let rows = names.into_iter().enumerate().map(|(index, name)| {
+            crate::ui_controls::list_row(Some(crate::ui_controls::Icon::Branch), name.clone())
+                .id(widget::Id::from(format!(
+                    "dialog.pull-request.{prefix}.suggestion.{index}"
+                )))
+                .dense()
+                .on_press(Message::PickPullRequestBranch(field, name))
+                .into()
+        });
+        Some(
+            widget::column::with_capacity(5)
+                .push(design::caption("Existing branches"))
+                .extend(rows)
+                .into(),
+        )
+    }
+
     fn pull_request_dialog_view(&self) -> Option<Element<'_, Message>> {
         let dialog = self.dialogs.pull_request.as_ref()?;
         let head = dialog.head.trim();
@@ -1143,34 +1187,52 @@ impl Cagents {
             ])
             .spacing(space::XS)
             .into(),
-            widget::column::with_children(vec![
-                design::caption("Head branch").into(),
-                crate::ui_controls::field::text("Head branch", &dialog.head)
-                    .id(widget::Id::new("dialog.pull-request.head"))
-                    .on_input(Message::PullRequestHeadChanged)
-                    .on_submit_maybe(
-                        self.pull_request_submission_allowed()
-                            .then_some(|_| Message::SubmitPullRequest),
-                    )
-                    .submit_on_fresh_enter()
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
-            widget::column::with_children(vec![
-                design::caption("Base branch").into(),
-                crate::ui_controls::field::text("Base branch", &dialog.base)
-                    .id(widget::Id::new("dialog.pull-request.base"))
-                    .on_input(Message::PullRequestBaseChanged)
-                    .on_submit_maybe(
-                        self.pull_request_submission_allowed()
-                            .then_some(|_| Message::SubmitPullRequest),
-                    )
-                    .submit_on_fresh_enter()
-                    .into(),
-            ])
-            .spacing(space::XS)
-            .into(),
+            {
+                let mut head = vec![
+                    design::caption("Head branch").into(),
+                    crate::ui_controls::field::text("Head branch", &dialog.head)
+                        .id(widget::Id::new("dialog.pull-request.head"))
+                        .on_input(Message::PullRequestHeadChanged)
+                        .on_submit_maybe(
+                            self.pull_request_submission_allowed()
+                                .then_some(|_| Message::SubmitPullRequest),
+                        )
+                        .submit_on_fresh_enter()
+                        .into(),
+                ];
+                head.extend(
+                    self.pull_request_branch_suggestions(
+                        PullRequestBranchField::Head,
+                        &dialog.head,
+                    ),
+                );
+                widget::column::with_children(head)
+                    .spacing(space::XS)
+                    .into()
+            },
+            {
+                let mut base = vec![
+                    design::caption("Base branch").into(),
+                    crate::ui_controls::field::text("Base branch", &dialog.base)
+                        .id(widget::Id::new("dialog.pull-request.base"))
+                        .on_input(Message::PullRequestBaseChanged)
+                        .on_submit_maybe(
+                            self.pull_request_submission_allowed()
+                                .then_some(|_| Message::SubmitPullRequest),
+                        )
+                        .submit_on_fresh_enter()
+                        .into(),
+                ];
+                base.extend(
+                    self.pull_request_branch_suggestions(
+                        PullRequestBranchField::Base,
+                        &dialog.base,
+                    ),
+                );
+                widget::column::with_children(base)
+                    .spacing(space::XS)
+                    .into()
+            },
             {
                 let mut description_header: Vec<Element<'_, Message>> = vec![
                     design::caption("Description").into(),

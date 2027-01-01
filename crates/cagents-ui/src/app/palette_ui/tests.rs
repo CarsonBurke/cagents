@@ -604,15 +604,20 @@ fn a_press_beyond_the_palette_only_closes_it() {
 }
 
 #[test]
-fn a_dismissal_cancels_a_shortcut_being_recorded() {
+fn opening_the_palette_ends_a_shortcut_being_recorded() {
     let mut app = super::super::tests::context_inspector_test_app(true);
     let before = app.settings.keyboard_shortcuts.clone();
-    drop(app.update(Message::Palette(Action::Record(
-        SettingsField::ShortcutCommandPalette,
-    ))));
-    assert!(app.palette.is_open() && app.palette_records_keys());
+    drop(
+        app.update(Message::Palette(Action::Record(Recording::another(
+            SettingsField::ShortcutCommandPalette,
+        )))),
+    );
+    assert!(app.palette_records_keys());
+    assert!(!app.palette.is_open(), "the settings draw it");
+    drop(app.update(Message::Palette(Action::Open)));
+    assert!(app.palette.is_open() && !app.palette_records_keys());
     drop(app.update(Message::Palette(Action::Dismiss)));
-    assert!(!app.palette.is_open() && !app.palette_records_keys());
+    assert!(!app.palette.is_open());
     assert_eq!(app.settings.keyboard_shortcuts, before);
     // Nothing open, a stray dismissal changes nothing.
     drop(app.update(Message::Palette(Action::Dismiss)));
@@ -1063,27 +1068,6 @@ fn captured_new_tab_shortcut_creates_a_thread_once_and_respects_modals() {
     }
 }
 
-#[test]
-fn closing_shortcut_recording_dismisses_the_modal_and_preserves_the_binding() {
-    let mut app = super::super::tests::context_inspector_test_app(true);
-    let before = app
-        .settings_ui
-        .draft
-        .shortcut_value(Command::CommandPalette)
-        .unwrap()
-        .to_owned();
-    let _ = app.update_palette(Action::Record(SettingsField::ShortcutCommandPalette));
-    assert!(app.palette.is_open());
-    let _ = app.update_palette(Action::Close);
-    assert!(!app.palette.is_open());
-    assert_eq!(
-        app.settings_ui
-            .draft
-            .shortcut_value(Command::CommandPalette)
-            .unwrap(),
-        before
-    );
-}
 /// An application page has no inspector, so the palette offers no
 /// command to toggle one there.
 #[test]
@@ -3383,5 +3367,110 @@ fn deleting_slash_on_large_workspace_virtualizes_results_without_rebuilding_cand
         buttons,
         built.len(),
         "only the virtualized viewport window of rows should mount"
+    );
+}
+
+#[test]
+fn palette_offers_rename_and_delete_for_active_channel_only() {
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let has_label = |app: &Cagents, label: &str| {
+        app.palette_entries()
+            .into_iter()
+            .any(|(entry_label, _, _)| entry_label == label)
+    };
+    assert!(!has_label(&app, "Rename channel"));
+    assert!(!has_label(&app, "Delete channel"));
+
+    let project_id = ProjectId::new();
+    let channel_id = crate::model::ChannelId::new();
+    app.sidebar_model
+        .projects
+        .push(sidebar::SidebarProject::new(
+            project_id,
+            crate::repository::RepositoryId::new(),
+            "Acme".into(),
+            "/tmp/acme".into(),
+            Vec::new(),
+            Vec::new(),
+        ));
+    Arc::make_mut(&mut app.durable)
+        .channels
+        .push(crate::model::ProjectChannel {
+            id: channel_id,
+            project_id,
+            title: "Release".into(),
+            title_source: crate::model::ChannelTitleSource::Manual,
+            ordinal: 0,
+            shared: false,
+            checkout: None,
+            cards: Vec::new(),
+            focused: None,
+        });
+    Arc::make_mut(&mut app.durable).active_channel = Some(channel_id);
+
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Rename channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::RenameChannel(id)) if *id == channel_id
+                )
+        }),
+        "Rename channel should be offered for the active channel"
+    );
+    assert!(
+        entries.iter().any(|(label, detail, message)| {
+            label == "Delete channel"
+                && detail == "Release"
+                && matches!(
+                    message,
+                    Message::Sidebar(SidebarAction::DeleteChannel { channel_id: id })
+                        if *id == channel_id
+                )
+        }),
+        "Delete channel should be offered for the active channel"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn palette_gates_import_browser_logins_and_relabels_new_browser_when_unavailable() {
+    use crate::capability::{BrowserUnavailable, MissingWaylandProtocols};
+
+    let mut app = super::super::tests::context_inspector_test_app(false);
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "New browser" && matches!(message, Message::NewBrowser)
+        }),
+        "integrated Linux build should offer New browser when available"
+    );
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Import browser logins"
+                && matches!(
+                    message,
+                    Message::BrowserImport(browser_import_ui::Action::Open)
+                )
+        }),
+        "integrated Linux build should offer Import browser logins when available"
+    );
+
+    let missing = MissingWaylandProtocols::from_advertised([]);
+    drop(app.browser_factory_unavailable(BrowserUnavailable::MissingProtocols(missing)));
+    let entries = app.palette_entries();
+    assert!(
+        entries.iter().any(|(label, _, message)| {
+            label == "Open in system browser" && matches!(message, Message::NewBrowser)
+        }),
+        "unavailable Linux browser should relabel New browser to Open in system browser"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(label, _, _)| label == "New browser" || label == "Import browser logins"),
+        "unavailable Linux browser must hide New browser and Import browser logins"
     );
 }

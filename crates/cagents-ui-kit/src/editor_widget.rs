@@ -3242,6 +3242,30 @@ where
                             Binding::Delete => {
                                 publish(Action::Edit(Edit::Delete));
                             }
+                            Binding::DeleteWordBackward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::PreviousWord));
+                                }
+                                publish(Action::Edit(Edit::Backspace));
+                            }
+                            Binding::DeleteWordForward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::NextWord));
+                                }
+                                publish(Action::Edit(Edit::Delete));
+                            }
+                            Binding::DeleteLineBackward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::Home));
+                                }
+                                publish(Action::Edit(Edit::Backspace));
+                            }
+                            Binding::DeleteLineForward => {
+                                if content.selection().is_none() {
+                                    publish(Action::Select(Motion::End));
+                                }
+                                publish(Action::Edit(Edit::Delete));
+                            }
                             Binding::Sequence(sequence) => {
                                 for binding in sequence {
                                     apply_binding(

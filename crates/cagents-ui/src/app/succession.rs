@@ -25,7 +25,7 @@ use cagents::{
 
 use super::*;
 use crate::{
-    take_over::{self, Hold, Succession, Words},
+    take_over::{self, Hold, Succession, TakeoverReveal, Words},
     window_host::{self, OwnHost},
 };
 use follow::Following;
@@ -43,6 +43,10 @@ const LATE: Duration = Duration::from_secs(30);
 const TYPES: Duration = Duration::from_secs(1);
 /// For the program before to end, whose browser this one can't share.
 const BEFORE_ENDS: Duration = Duration::from_secs(10);
+/// How long a takeover window stays withheld while waiting for visible panes
+/// to show their content before revealing anyway. Well under the host's 5 s
+/// show deadline so a slow or unreachable provider never cancels takeover.
+const TAKEOVER_CONTENT_WAIT: Duration = Duration::from_millis(1500);
 /// How many times in a row a failed or slow save puts off a change for the
 /// same run of the service before giving up on that run.
 const MAX_SAVE_PUT_OFFS: u32 = 4;
@@ -76,6 +80,8 @@ pub enum Event {
     Left(Left),
     /// The person did something in the window while it stands still.
     Touched,
+    /// The bounded wait for visible takeover panes to populate expired.
+    RevealDeadline,
     /// This window presented its first frame and has been made visible.
     Presented,
     /// The program before has ended, or the wait for it timed out.
@@ -150,6 +156,13 @@ pub(super) struct State {
     /// this window should enter full screen once it has presented its first
     /// frame (and is visible) and `before` has exited.
     enter_fullscreen_after_takeover: bool,
+    /// Whether this takeover window opened in the background on macOS and
+    /// should activate once its first frame presents because the previous
+    /// window was focused.
+    activate_on_macos_after_takeover: bool,
+    /// Deferred reveal of a takeover window held until visible panes have
+    /// content or [`TAKEOVER_CONTENT_WAIT`] expires.
+    pending_reveal: Option<TakeoverReveal>,
     /// Whether this window has presented its first frame and been made visible.
     window_presented: bool,
     /// Whether the previous process has exited.
@@ -186,6 +199,8 @@ impl Default for State {
             watcher: None,
             before: None,
             enter_fullscreen_after_takeover: false,
+            activate_on_macos_after_takeover: false,
+            pending_reveal: None,
             window_presented: false,
             before_exited: false,
             closes: false,
@@ -214,6 +229,11 @@ impl State {
             &with.facts,
             state.before.is_some(),
         );
+        state.activate_on_macos_after_takeover = with
+            .reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.activate_on_macos);
+        state.pending_reveal = with.reveal;
         state.hold = Some(with.hold);
         state.opening = with.opening;
         state.me = with.me;
@@ -388,6 +408,30 @@ impl State {
         } else {
             false
         }
+    }
+
+    /// Whether this window is actively queuing, starting, or handing over to
+    /// a replacement version's program.
+    pub(super) fn is_replacing(&self) -> bool {
+        matches!(
+            self.stage,
+            Stage::Queued | Stage::Asked(_) | Stage::Leaving { .. }
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_replacing_for_test(&mut self, replacing: bool) {
+        self.stage = if replacing {
+            Stage::Queued
+        } else {
+            Stage::Settled
+        };
+    }
+
+    /// Whether a takeover window is still withheld waiting for visible panes
+    /// to show content.
+    pub(super) fn has_pending_reveal(&self) -> bool {
+        self.pending_reveal.is_some()
     }
 
     /// Whether the program before, and with it its browser, may still run.
@@ -613,23 +657,36 @@ impl Cagents {
                 tracing::warn!(%error, "this window stays with its version");
             }
         }
-        let Some(before) = succession.before else {
-            return Task::none();
-        };
-        cosmic::task::future(async move {
-            let still_running = tokio::task::spawn_blocking(move || {
-                PinnedProcess::open(before)
-                    .is_ok_and(|before| matches!(before.wait_for_exit(BEFORE_ENDS), Ok(false)))
-            })
-            .await
-            .unwrap_or(false);
-            if still_running {
-                tracing::warn!(before, "the program before still runs");
+        let reveal = if self.succession.has_pending_reveal() {
+            let now = self.maybe_reveal_takeover();
+            if self.succession.has_pending_reveal() {
+                Task::batch([now, later(TAKEOVER_CONTENT_WAIT, Event::RevealDeadline)])
+            } else {
+                now
             }
-            Message::Succession(Event::Alone {
-                before_exited: !still_running,
-            })
-        })
+        } else {
+            Task::none()
+        };
+        let Some(before) = self.succession.before else {
+            return reveal;
+        };
+        Task::batch([
+            reveal,
+            cosmic::task::future(async move {
+                let still_running = tokio::task::spawn_blocking(move || {
+                    PinnedProcess::open(before)
+                        .is_ok_and(|before| matches!(before.wait_for_exit(BEFORE_ENDS), Ok(false)))
+                })
+                .await
+                .unwrap_or(false);
+                if still_running {
+                    tracing::warn!(before, "the program before still runs");
+                }
+                Message::Succession(Event::Alone {
+                    before_exited: !still_running,
+                })
+            }),
+        ])
     }
 
     /// Whether this window is actively changing to another version's program on
@@ -742,9 +799,21 @@ impl Cagents {
             Event::Said(Speaks::Watcher, Some(_), _) => {}
             Event::Left(left) => return self.left(left),
             Event::Touched => self.succession.withdraws(),
+            Event::RevealDeadline => return self.reveal_takeover_now(),
             Event::Presented => {
+                let mut tasks = Vec::new();
+                #[cfg(target_os = "macos")]
+                if std::mem::take(&mut self.succession.activate_on_macos_after_takeover)
+                    && self.window_exit.exit.is_none()
+                    && let Some(window) = self.core.main_window_id()
+                {
+                    tasks.push(macos_window::present(window));
+                }
                 if self.succession.note_window_presented() {
-                    return self.enter_takeover_fullscreen();
+                    tasks.push(self.enter_takeover_fullscreen());
+                }
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
             Event::Alone { before_exited } => {
@@ -761,6 +830,49 @@ impl Cagents {
             }
         }
         Task::none()
+    }
+
+    /// Reveals a withheld takeover window once every visible pane has content
+    /// (or has settled on an error). Called at startup and after each update
+    /// while a reveal is pending.
+    pub(super) fn maybe_reveal_takeover(&mut self) -> Task<Message> {
+        if !self.succession.has_pending_reveal() || self.visible_panes_opening() {
+            return Task::none();
+        }
+        self.reveal_takeover_now()
+    }
+
+    /// Reveals the withheld takeover window immediately, announcing
+    /// [`Word::Show`] and releasing held store writes once its first visible
+    /// frame actually presents.
+    fn reveal_takeover_now(&mut self) -> Task<Message> {
+        let Some(reveal) = self.succession.pending_reveal.take() else {
+            return Task::none();
+        };
+        let TakeoverReveal {
+            window,
+            mode,
+            host,
+            release_writes,
+            ..
+        } = reveal;
+        let (presented_tx, presented_rx) = tokio::sync::oneshot::channel();
+        iced::runtime::frame::after_next(window, move || {
+            let _ = host.say(Word::Show);
+            if let Some(release) = release_writes {
+                release.release();
+            }
+            let _ = presented_tx.send(());
+        });
+        let show = iced::window::set_mode(window, mode);
+        let presented = iced::Task::future(presented_rx).then(|presented| {
+            if presented.is_ok() {
+                iced::Task::done(cosmic::Action::App(window_presented()))
+            } else {
+                iced::Task::none()
+            }
+        });
+        Task::batch([show, presented])
     }
 
     fn enter_takeover_fullscreen(&self) -> Task<Message> {
@@ -1064,12 +1176,12 @@ impl Cagents {
                 since.chain(if withdrawn && no_crash {
                     // It may yet stay open.
                     self.succession.following.calls_off();
-                    self.follow_later()
+                    Task::batch([self.follow_later(), self.resume_workspace_reattach()])
                 } else if how == How::PutOff && no_crash {
-                    self.put_off_save()
+                    Task::batch([self.put_off_save(), self.resume_workspace_reattach()])
                 } else {
                     self.successor_failed();
-                    self.follow()
+                    Task::batch([self.follow(), self.resume_workspace_reattach()])
                 })
             }
             How::Replaced => {
@@ -1774,6 +1886,138 @@ mod tests {
         assert_eq!(
             app.succession.following.wanted().map(|wanted| wanted.run),
             Some(20)
+        );
+    }
+
+    fn pending_reveal_pair(window: window::Id) -> (TakeoverReveal, Listener) {
+        let (mine, host_end) = window_words::pair().unwrap();
+        let (host, _) = window_words::on(mine).unwrap();
+        let (_, listener) = window_words::on(host_end).unwrap();
+        (
+            TakeoverReveal {
+                window,
+                mode: window::Mode::Windowed,
+                host,
+                release_writes: None,
+                activate_on_macos: false,
+            },
+            listener,
+        )
+    }
+
+    #[test]
+    fn takeover_reveal_waits_for_opening_panes_and_respects_deadline() {
+        use iced::runtime::{Action, window::Action as WindowAction};
+
+        // 1. When a visible pane is still loading, takeover stays withheld until
+        //    it finishes, then reveals immediately on the first settled update.
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let main = window::Id::unique();
+        app.core.set_main_window_id(Some(main));
+        let card = app.workspace.focused().unwrap();
+        let _ = app.workspace.resize_viewport(1200.0);
+        app.cards.insert(card, CardRuntime::Loading);
+        assert!(app.visible_panes_opening());
+
+        let (reveal, mut host) = pending_reveal_pair(main);
+        app.succession.pending_reveal = Some(reveal);
+        let held = app.maybe_reveal_takeover();
+        assert_eq!(held.units(), 0);
+        assert!(app.succession.has_pending_reveal());
+        assert_eq!(word(&mut host), None);
+
+        // Once the pane has settled, reveal runs at once and requests set_mode.
+        app.cards
+            .insert(card, CardRuntime::Failed("settled".into()));
+        assert!(!app.visible_panes_opening());
+        let reveal_task = app.maybe_reveal_takeover();
+        assert!(!app.succession.has_pending_reveal());
+        let mut stream = iced::runtime::task::into_stream(reveal_task).expect("reveal task");
+        let first = iced::futures::executor::block_on(stream.next());
+        assert!(matches!(
+            first,
+            Some(Action::Window(WindowAction::SetMode(id, window::Mode::Windowed)))
+                if id == main
+        ));
+
+        // Presenting that frame emits Word::Show to the host.
+        iced::runtime::frame::presented(main);
+        assert_eq!(word(&mut host), Some(Word::Show));
+
+        // A late deadline after reveal is a no-op.
+        let late = app.update_succession(Event::RevealDeadline);
+        assert_eq!(late.units(), 0);
+
+        // 2. If a visible pane stays loading past the deadline, RevealDeadline
+        //    reveals anyway so takeover can never hang.
+        let mut app = crate::app::tests::context_inspector_test_app(true);
+        let main = window::Id::unique();
+        app.core.set_main_window_id(Some(main));
+        let card = app.workspace.focused().unwrap();
+        let _ = app.workspace.resize_viewport(1200.0);
+        app.cards.insert(card, CardRuntime::Loading);
+        assert!(app.visible_panes_opening());
+
+        let (reveal, mut host) = pending_reveal_pair(main);
+        app.succession.pending_reveal = Some(reveal);
+        let deadline_task = app.update_succession(Event::RevealDeadline);
+        assert!(!app.succession.has_pending_reveal());
+        let mut stream = iced::runtime::task::into_stream(deadline_task).expect("deadline task");
+        let first = iced::futures::executor::block_on(stream.next());
+        assert!(matches!(
+            first,
+            Some(Action::Window(WindowAction::SetMode(id, window::Mode::Windowed)))
+                if id == main
+        ));
+        iced::runtime::frame::presented(main);
+        assert_eq!(word(&mut host), Some(Word::Show));
+    }
+
+    #[test]
+    fn early_window_message_captures_compositor_and_lifecycle_events_during_preparing() {
+        let id = window::Id::unique();
+        assert!(matches!(
+            early_window_message(
+                &iced::Event::Window(window::Event::Opened {
+                    position: Some(iced::Point::new(10.0, 20.0)),
+                    size: iced::Size::new(1280.0, 800.0),
+                }),
+                id
+            ),
+            Some(Message::WindowOpened { window, .. }) if window == id
+        ));
+        assert!(matches!(
+            early_window_message(
+                &iced::Event::Window(window::Event::Resized(iced::Size::new(1600.0, 900.0))),
+                id
+            ),
+            Some(Message::WindowResized { window, .. }) if window == id
+        ));
+        assert!(matches!(
+            early_window_message(&iced::Event::Window(window::Event::Rescaled(1.5)), id),
+            Some(Message::WindowScaleFactorChanged(window, scale))
+                if window == id && (scale - 1.5).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            early_window_message(&iced::Event::Window(window::Event::Focused), id),
+            Some(Message::RefreshUi(refresh_ui::Action::Focused(window, true))) if window == id
+        ));
+        assert!(matches!(
+            early_window_message(&iced::Event::Window(window::Event::Occluded(true)), id),
+            Some(Message::RefreshUi(refresh_ui::Action::Occluded(window, true))) if window == id
+        ));
+        assert!(matches!(
+            early_window_message(&iced::Event::Window(window::Event::CloseRequested), id),
+            Some(Message::WindowCloseRequested(window)) if window == id
+        ));
+        assert!(
+            early_window_message(
+                &iced::Event::Mouse(iced::mouse::Event::CursorMoved {
+                    position: iced::Point::ORIGIN,
+                }),
+                id
+            )
+            .is_none()
         );
     }
 }

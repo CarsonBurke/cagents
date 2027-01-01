@@ -4243,11 +4243,14 @@ impl Cagents {
         let directory = &runtime.session.launch.recipe.working_directory;
         Place {
             scope: self.new_chat_scope(runtime),
-            fitted: self.quick_chat.card(card).is_some(),
-            works_in: self
-                .card_chrome
-                .get(&card)
-                .and_then(|chrome| chrome.works_in.clone()),
+            fitted: self.is_boxed_draft(card),
+            works_in: if self.page_boxes.card(card).is_some() {
+                self.page_box_works_in(card)
+            } else {
+                self.card_chrome
+                    .get(&card)
+                    .and_then(|chrome| chrome.works_in.clone())
+            },
             branch: self
                 .settings
                 .composer_status_bar
@@ -4331,6 +4334,8 @@ impl Cagents {
         if self.quick_chat.card(card).is_some() {
             return self.quick_chat_width();
         }
+        // A page's box is as wide as the page.
+        let card = self.hosting_pane(card);
         self.workspace
             .presentation_geometry()
             .card(card)
@@ -4339,7 +4344,7 @@ impl Cagents {
     }
 
     pub(in crate::app) fn chat_view(&self, card: CardId) -> Element<'_, Message> {
-        let in_box = self.quick_chat.card(card).is_some();
+        let in_box = self.is_boxed_draft(card);
         // The conversation starts clear of the inspector toggle, and scrolls
         // beneath it and the split-view controls, so its messages keep to the
         // composer's edge. The bars over it (Find bar, Image viewer toolbar)
@@ -4438,7 +4443,9 @@ impl Cagents {
                     self.settings.composer_status_bar,
                     &self.settings.keyboard_shortcuts,
                     self.chat_width(card),
-                    if in_box {
+                    if self.page_boxes.card(card).is_some() {
+                        self.page_box_height()
+                    } else if in_box {
                         self.quick_chat_height()
                     } else {
                         self.body_height()
@@ -4467,6 +4474,7 @@ impl Cagents {
                         self.window_geometry.scale_factor,
                         self.settings.ui_scale,
                     ),
+                    self.message_about(card),
                 );
                 match self
                     .account_recovery_controls(card)
@@ -5323,6 +5331,37 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
     }
 }
 
+/// Visual urgency of the conversation's context ring. Healthy context stays
+/// in the neutral accent shared by every gauge; warning and critical tones
+/// match [`design::BUDGET_WARNING`] and [`design::BUDGET_CRITICAL`] so the
+/// context ring speaks the same visual language as the account ring beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTone {
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl ContextTone {
+    fn of_used(used: f32) -> Self {
+        if used > design::BUDGET_CRITICAL {
+            Self::Critical
+        } else if used > design::BUDGET_WARNING {
+            Self::Warning
+        } else {
+            Self::Normal
+        }
+    }
+
+    fn ring_tone(self) -> Option<design::Tone> {
+        match self {
+            Self::Normal => None,
+            Self::Warning => Some(design::Tone::Themed(design::warning_color)),
+            Self::Critical => Some(design::Tone::Themed(design::destructive_color)),
+        }
+    }
+}
+
 /// What a conversation's context ring says, measured against the point where
 /// the provider compacts it on its own: 262k tokens of a 1M window that
 /// compacts at 300k is 87% of the way there, not 26%. Where it does not
@@ -5335,6 +5374,9 @@ fn fast_mode_tooltip(mode: &crate::chat::FastMode) -> String {
 struct ContextMeter {
     /// The ring's fill.
     fraction: f32,
+    /// The ring's semantic urgency, based on how full the context budget is
+    /// regardless of whether the label shows used or left.
+    tone: ContextTone,
     /// The caption beside the ring: `13% left` or `87% used`.
     figure: String,
     /// The tooltip: the figure in words, the counts behind it, and the
@@ -5367,6 +5409,7 @@ impl ContextMeter {
             AccountUsageDisplay::Left => (100 - used_percent, 1.0 - used as f32, "left"),
             AccountUsageDisplay::Used => (used_percent, used as f32, "used"),
         };
+        let tone = ContextTone::of_used(used as f32);
         let figure = format!("{percent}% {suffix}");
         let counts = format!(
             "{} of {} tokens",
@@ -5392,6 +5435,7 @@ impl ContextMeter {
         };
         Some(Self {
             fraction,
+            tone,
             figure,
             detail: format!(
                 "{headline} · {} in · {} out",

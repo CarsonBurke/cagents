@@ -31,6 +31,7 @@ object DesktopMark {
     val Waiting: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_waiting)
     val Error: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_error)
     val UsageLimit: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_usage_limit)
+    val UsageWait: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_usage_wait)
     val Background: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_background)
     val Channel: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_channel)
     val Folder: ImageVector @Composable get() = ImageVector.vectorResource(R.drawable.ic_mark_folder)
@@ -85,13 +86,14 @@ fun rowStateLabel(state: RowState): String = when (state) {
     RowState.Failed -> "Failed"
     RowState.Limited -> "Out of usage"
     RowState.Working -> "Working"
+    RowState.UsageWait -> "Waiting for usage"
     RowState.Background -> "Running something in the background"
 }
 
 /**
  * A row's state by the desktop's mark: what a waiting agent asks by its
- * kind's glyph, a failure, a usage limit and what goes on in the background
- * by their own, and work by a spinner.
+ * kind's glyph, a failure, a usage limit, a quiet usage wait and what goes
+ * on in the background by their own, and work by a spinner.
  */
 @Composable
 fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.dp) {
@@ -104,6 +106,7 @@ fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.d
         RowState.Failed -> DesktopMark.Error
         RowState.Limited -> DesktopMark.UsageLimit
         RowState.Working -> null
+        RowState.UsageWait -> DesktopMark.UsageWait
         RowState.Background -> DesktopMark.Background
     }
     Box(modifier.size(size), contentAlignment = Alignment.Center) {
@@ -116,6 +119,7 @@ fun RowStateMark(state: RowState, modifier: Modifier = Modifier, size: Dp = 20.d
                 tint = when (state) {
                     RowState.Failed -> MaterialTheme.colorScheme.error
                     RowState.Background -> status.working
+                    RowState.UsageWait -> MaterialTheme.colorScheme.onSurfaceVariant
                     else -> status.attention
                 },
             )

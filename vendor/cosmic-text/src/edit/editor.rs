@@ -519,6 +519,12 @@ impl<'buffer> Edit<'buffer> for Editor<'buffer> {
         // Reset selection to None
         self.selection = Selection::None;
 
+        // cagents: a word or line selection on an empty line holds nothing,
+        // so Backspace and Delete take the character beside the cursor.
+        if (start.line, start.index) == (end.line, end.index) {
+            return false;
+        }
+
         // Delete from start to end of selection
         self.delete_range(start, end);
 

@@ -199,6 +199,7 @@ impl Runtime {
             self.follow_agents_hold();
             return TranscriptPass::Skipped;
         }
+        self.observe_requested_page(&snapshot);
         let snapshot = self.logical_prose.project(snapshot);
         self.prose_layout = self.logical_prose.layout();
         // A publication installed again projects to the one already shown,
@@ -364,7 +365,7 @@ impl Runtime {
             stamp.outcome = stamp.outcome.since(&snapshot);
         }
         let last_active = (snapshot.finished_at.is_none() && !snapshot.busy)
-            .then(|| LastActive::of(&snapshot.items))
+            .then(|| chat::turn_outcome::last_active(&snapshot.items))
             .flatten();
         if self.last_active.as_ref().map(|active| active.at) != last_active {
             self.last_active = last_active.and_then(|at| {

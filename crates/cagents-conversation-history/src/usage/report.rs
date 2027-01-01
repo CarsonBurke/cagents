@@ -26,6 +26,9 @@ pub struct Known {
     /// Every account set up here, by its cache key.
     pub accounts: HashMap<String, AccountId>,
     pub projects: Vec<PathBuf>,
+    /// The human names of bots, by automation ID, so `<data_dir>/bots/<uuid>`
+    /// folders are shown by bot name instead of raw UUID.
+    pub bots: HashMap<uuid::Uuid, String>,
     /// The names of the conversations it ran, by session.
     pub titles: HashMap<(Provider, String), String>,
     /// When those of them that began in the period did, in Unix milliseconds.
@@ -140,7 +143,7 @@ pub fn report(
     for row in &watched_rows {
         locator.locate(row.directory);
     }
-    let names = Names(cagents::folder_names::told_apart(locator.projects_found()));
+    let names = build_names(locator.projects_found(), &known.bots);
 
     let weeks = |key: &str| {
         week(
@@ -264,10 +267,13 @@ pub fn report(
     };
     for ((provider, _), ran_ms) in &ran {
         let reason = match *provider {
-            provider if provider.is_acp() => MissingReason::NotKept,
-            Provider::Claude | Provider::Codex | Provider::Omp if looked(*ran_ms) => {
+            Provider::Claude | Provider::Codex | Provider::Omp | Provider::Muse => {
+                if !looked(*ran_ms) {
+                    continue;
+                }
                 MissingReason::NoRecord
             }
+            provider if provider.is_acp() => MissingReason::NotKept,
             _ => continue,
         };
         *missing.entry((*provider, reason)).or_default() += 1;
@@ -283,13 +289,22 @@ pub fn report(
             let located = locator.found(most(&talk.directories)?);
             let mut models: Vec<_> = talk.models.iter().collect();
             models.sort_by(|(_, left), (_, right)| right.total_cmp(left));
+            let title = known
+                .titles
+                .get(&(conversation.provider, conversation.session.clone()))
+                .cloned()
+                .or_else(|| {
+                    let bot_id = cagents::automations::folder_bot(&located.project)?;
+                    known
+                        .bots
+                        .get(&bot_id)
+                        .filter(|name| !name.is_empty())
+                        .cloned()
+                });
             Some(wire::Conversation {
                 provider: conversation.provider,
                 session: conversation.session.clone(),
-                title: known
-                    .titles
-                    .get(&(conversation.provider, conversation.session.clone()))
-                    .cloned(),
+                title,
                 hosted: conversation.hosted,
                 project: names.project(&located.project),
                 worktree: located.worktree.clone(),
@@ -519,6 +534,54 @@ fn most<'a>(weights: &HashMap<&'a Path, f64>) -> Option<&'a Path> {
 }
 
 struct Names<'a>(HashMap<&'a Path, String>);
+
+/// Gives each project directory a concise name, resolving `<data_dir>/bots/<uuid>`
+/// folders through `bots` so built-in and user bots display their human name
+/// rather than a raw UUID.
+fn build_names<'a>(
+    projects: impl IntoIterator<Item = &'a Path>,
+    bots: &HashMap<uuid::Uuid, String>,
+) -> Names<'a> {
+    let mut unique: Vec<&'a Path> = Vec::new();
+    let mut seen: HashSet<&'a Path> = HashSet::new();
+    for path in projects {
+        if seen.insert(path) {
+            unique.push(path);
+        }
+    }
+    let mut resolved_bots: Vec<(&'a Path, uuid::Uuid, &str)> = Vec::new();
+    let mut non_bots: Vec<&'a Path> = Vec::new();
+    for &path in &unique {
+        if let Some(bot_id) = cagents::automations::folder_bot(path)
+            && let Some(name) = bots
+                .get(&bot_id)
+                .map(String::as_str)
+                .filter(|name| !name.is_empty())
+        {
+            resolved_bots.push((path, bot_id, name));
+        } else {
+            non_bots.push(path);
+        }
+    }
+    let mut names = cagents::folder_names::told_apart(non_bots);
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for name in names.values() {
+        *counts.entry(name.clone()).or_default() += 1;
+    }
+    for &(_, _, name) in &resolved_bots {
+        *counts.entry(name.to_owned()).or_default() += 1;
+    }
+    for (path, bot_id, name) in resolved_bots {
+        let display = if counts.get(name).copied().unwrap_or(0) > 1 {
+            let id = bot_id.to_string();
+            format!("{name} ({})", &id[..8])
+        } else {
+            name.to_owned()
+        };
+        names.insert(path, display);
+    }
+    Names(names)
+}
 
 impl Names<'_> {
     fn project(&self, directory: &Path) -> String {

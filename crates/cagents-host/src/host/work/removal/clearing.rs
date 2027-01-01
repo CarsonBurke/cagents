@@ -87,7 +87,7 @@ impl std::fmt::Display for Stays {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
             Self::Passing(reason) | Self::Lasting(reason) => reason,
-            Self::Until(_) => "something in it changed within the last day",
+            Self::Until(_) => "something in it changed too recently",
         })
     }
 }

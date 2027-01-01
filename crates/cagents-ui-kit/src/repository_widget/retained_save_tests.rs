@@ -1302,9 +1302,10 @@ async fn saving_from_the_preview_stays_there_unless_the_save_needs_the_editor() 
         return;
     }
     let directory = Checkout::new();
-    let file = directory.path().join("file.txt");
+    let file = directory.path().join("file.md");
     std::fs::write(&file, "baseline").unwrap();
-    let (mut runtime, card, _custody) = loaded(directory.path()).await;
+    let custody = crate::operation_recovery::Shared::default();
+    let (mut runtime, card) = loaded_file(directory.path(), "file.md", &custody).await;
     insert(&mut runtime, card, '!');
     drop(runtime.update(RepositoryAction::ApplyMarkdownMode {
         card,

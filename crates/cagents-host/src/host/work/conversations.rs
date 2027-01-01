@@ -3748,7 +3748,9 @@ fn locate(
             }
             Err(_) => Location::Missed,
         },
-        Provider::Omp | Provider::Antigravity | Provider::Muse => Location::Unchanged,
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode => {
+            Location::Unchanged
+        }
     }
 }
 
@@ -3817,7 +3819,7 @@ enum RecordRead {
 pub(super) fn recorded_provider(provider: Provider) -> bool {
     matches!(
         provider,
-        Provider::Omp | Provider::Antigravity | Provider::Muse
+        Provider::Omp | Provider::Antigravity | Provider::Muse | Provider::OpenCode
     )
 }
 

@@ -582,41 +582,40 @@ pub(in crate::app) mod tests {
         assert!(!app.modal_is_open(), "no per-member confirmation");
     }
 
-    /// Skipping the group question deletes the group at once, except where it
-    /// has something to say, and never for files on disk.
+    /// Deleting several channels, projects, or worktrees at once always asks
+    /// and never offers "Don't ask again", and worktree reviews move focus to
+    /// Cancel when a finding turns up.
     #[test]
-    fn a_skipped_group_goes_at_once_unless_blocked_or_worktrees() {
-        let skip = settings::Confirmation::DeleteSidebarSelection;
-        for blocked in [false, true] {
-            let (mut app, project, _) = fixture();
-            app.settings.set_asks(skip, false);
-            let other = ProjectId::new();
-            app.sidebar_model.projects.push(SidebarProject::new(
-                other,
-                RepositoryId::new(),
-                "Other project".into(),
-                "/other-project".into(),
-                Vec::new(),
-                Vec::new(),
-            ));
-            if blocked {
-                app.project_ui
-                    .removing
-                    .insert("/selection-project".into(), Vec::new());
-            }
-            for id in [project, other] {
-                app.select_sidebar_rows(SelectionRow::Project(id), SelectionIntent::Toggle);
-            }
-            drop(app.begin_sidebar_group_delete());
-            assert_eq!(app.sidebar_selection_ui.dialog.is_some(), blocked);
-            assert_eq!(
-                app.project_ui
-                    .removing
-                    .contains_key(Path::new("/other-project")),
-                !blocked
-            );
-            assert_eq!(app.sidebar_selection_focus(), blocked.then(close_focus_id));
-        }
+    fn group_deletion_always_confirms_without_dont_ask_again() {
+        assert_eq!(
+            dialog_ui::Question::DeleteSidebarSelection.consequence(),
+            crate::question::Consequence::Requested
+        );
+        assert_eq!(
+            dialog_ui::Question::DeleteSidebarSelection.skippable(),
+            None
+        );
+
+        let (mut app, _, ids) = fixture();
+        select(&mut app, &ids[..2]);
+        drop(app.begin_sidebar_group_delete());
+        assert!(app.sidebar_selection_ui.dialog.is_some());
+        let mut dialog = app
+            .sidebar_selection_dialog()
+            .expect("sidebar selection confirmation dialog");
+        let renderer = crate::ui_controls::accessibility_probe::headless_renderer();
+        let nodes = super::super::tests::accessible_nodes(
+            &mut dialog,
+            &renderer,
+            iced::Size::new(900.0, 700.0),
+        );
+        assert!(
+            !nodes
+                .iter()
+                .any(|node| node.node().label() == Some("Don't ask again")),
+            "irreversible group deletion must not offer Don't ask again"
+        );
+
         use crate::worktree_deletion::SessionKind;
         let clean = worktree_deletion::Answer::clean;
         for (answer, focus) in [
@@ -631,7 +630,6 @@ pub(in crate::app) mod tests {
             ),
         ] {
             let (mut app, _directory) = select_worktrees();
-            app.settings.set_asks(skip, false);
             drop(app.begin_sidebar_group_delete());
             assert!(app.sidebar_selection_ui.dialog.is_some());
             // Delete waits for the reviews with the keyboard.
@@ -648,26 +646,6 @@ pub(in crate::app) mod tests {
             app.project_ui.answer_deletion_check(*second, answer);
             assert_eq!(app.sidebar_selection_focus(), Some(focus));
         }
-    }
-
-    /// A tick counts once the group goes, and not when it was held back.
-    #[test]
-    fn a_group_tick_is_remembered_only_when_the_group_goes() {
-        let kind = settings::Confirmation::DeleteSidebarSelection;
-        let (mut app, _, ids) = fixture();
-        select(&mut app, &ids[..2]);
-        drop(app.begin_sidebar_group_delete());
-        drop(app.update(Message::DontAskAgain(kind, true)));
-        app.set_workspace_reopening(Some(shared_views::WorkspaceReopening::Unverified));
-        drop(app.update_sidebar_selection(Action::Confirm));
-        app.set_workspace_reopening(None);
-        assert!(app.sidebar_selection_ui.dialog.is_some(), "still asked");
-        assert!(app.settings.asks(kind));
-
-        drop(app.update(Message::DontAskAgain(kind, true)));
-        drop(app.update_sidebar_selection(Action::Confirm));
-        assert!(app.sidebar_selection_ui.dialog.is_none());
-        assert!(!app.settings.asks(kind));
     }
 
     /// One answer covers every project in the group, whether or not removing
@@ -1941,7 +1919,7 @@ impl Cagents {
                     .worktrees()
                     .map(|(_, worktree, path)| (worktree, path))
                     .collect::<Vec<_>>();
-                rows.extend(self.listed_worktree_deletion_rows(&worktrees, count, count));
+                rows.extend(self.listed_worktree_deletion_rows(&worktrees, worktrees.len()));
             }
         } else {
             let working = dialog

@@ -107,9 +107,13 @@ impl RemoteActor {
                 after,
                 ..ask.clone()
             };
+            // The helper can end between two attempts to ask it.
             self.read_by("own_window", deadline, |deadline| {
-                self.own_window_until(&ask, deadline)
-            })
+                Ok(match self.own_window_ended(&ask) {
+                    Some(ended) => Ok(ended),
+                    None => self.own_window_until(&ask, deadline)?.map(Ok),
+                })
+            })?
         })
     }
     /// A transcript read as a reader is shown it.
@@ -253,6 +257,9 @@ impl RemoteActor {
         &self,
         request: &crate::chat::find::Request,
     ) -> Result<Option<crate::chat::find::Found>, ReadFailure> {
+        if let Some(found) = self.find_saved(request) {
+            return found.map(Some);
+        }
         self.read_by("find", Instant::now() + READ_WAIT, |deadline| {
             Ok(
                 match self.answer_until::<crate::chat::find::Found>(
@@ -347,13 +354,26 @@ impl RemoteActor {
     }
     /// See [`Handle::show_end`](crate::chat::runtime::Handle::show_end).
     pub(in crate::chat::runtime) fn show_end(&self) {
-        let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(newest) = self.final_newest() {
+        let awaited = {
+            let _publication = self.0.publication.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut newest) = self.final_newest() else {
+                return;
+            };
+            // A page on its way would move the window off the end again.
+            self.0.saved.moved_on();
+            // Who has another page stays at it, as that isn't sent anew. Only
+            // who waits for the page that won't come now is told.
+            let awaited = std::mem::take(&mut newest.history_loading);
+            newest.generation += u64::from(awaited);
             *self
                 .0
                 .final_snapshot
                 .lock()
                 .unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(newest));
+            awaited
+        };
+        if awaited {
+            (self.0.notify)(Update::Presentation);
         }
     }
     /// Make a read-only request until it is answered or `deadline` passes.
@@ -391,6 +411,46 @@ impl RemoteActor {
             });
         }
     }
+    /// The window `ask` wants of a chat whose helper ended, or `None` while
+    /// there is one to ask.
+    fn own_window_ended(
+        &self,
+        ask: &Ask,
+    ) -> Option<Result<(Scope, PreparedResponse), ReadFailure>> {
+        let last = self
+            .0
+            .final_snapshot
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()?;
+        let present = |scope, snapshot: &Snapshot| {
+            Some(
+                self.final_presentation(snapshot, ask.chat, None)
+                    .map(|response| (scope, response))
+                    .map_err(ReadFailure::from),
+            )
+        };
+        let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
+        // The end the helper left opens it, and the rest is read from what
+        // the provider saved.
+        if ask.opening() && !snapshot.has_later && !self.0.saved.outgrown() {
+            if snapshot.has_earlier && self.reads_saved() {
+                let scope = Scope::Own {
+                    full: false,
+                    earlier: crate::chat::find::Earlier::None,
+                    rows: 0,
+                };
+                return present(scope, &snapshot);
+            }
+        } else {
+            match self.own_window_saved(ask) {
+                Some(Ok((scope, snapshot))) => return present(scope, &snapshot),
+                Some(Err(failure)) if failure.transient => return Some(Err(failure)),
+                Some(Err(_)) | None => {}
+            }
+        }
+        present(Scope::Ended, &snapshot)
+    }
     /// One read of the window `ask` wants, as [`Self::presentation_until`]
     /// reads the one readers share.
     fn own_window_until(
@@ -398,18 +458,6 @@ impl RemoteActor {
         ask: &Ask,
         deadline: Instant,
     ) -> Result<Result<(Scope, PreparedResponse), String>, String> {
-        let last = self
-            .0
-            .final_snapshot
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(last) = last {
-            let snapshot = self.final_newest().unwrap_or_else(|| last.as_ref().clone());
-            return Ok(self
-                .final_presentation(&snapshot, ask.chat, None)
-                .map(|response| (Scope::Ended, response)));
-        }
         let codec = if let Some(codec) = self.0.own_window_codec.get() {
             *codec
         } else {

@@ -82,6 +82,7 @@ pub enum Capability {
     ChatUnfinished,
     MobileSessionsV2,
     SessionListingV2,
+    FindInTranscript,
     ChatLatest,
     DeviceAccountModels,
     AccountCheck,
@@ -119,6 +120,7 @@ pub enum Capability {
     SearchFiles,
     ChatWaitingWork,
     SendOnce,
+    SendAsking,
     ChatTaskStop,
     ProjectTrust,
     ChatReopens,
@@ -153,6 +155,7 @@ pub enum Capability {
     PromptDevices,
     DeviceDraftCommands,
     DeviceAnswerers,
+    WorktreeCleanup,
 }
 
 impl Capability {
@@ -207,6 +210,7 @@ impl Capability {
         Self::ChatUnfinished,
         Self::MobileSessionsV2,
         Self::SessionListingV2,
+        Self::FindInTranscript,
         Self::ChatLatest,
         Self::DeviceAccountModels,
         Self::AccountCheck,
@@ -244,6 +248,7 @@ impl Capability {
         Self::SearchFiles,
         Self::ChatWaitingWork,
         Self::SendOnce,
+        Self::SendAsking,
         Self::ChatTaskStop,
         Self::ProjectTrust,
         Self::ChatReopens,
@@ -271,6 +276,7 @@ impl Capability {
         Self::PromptDevices,
         Self::DeviceDraftCommands,
         Self::DeviceAnswerers,
+        Self::WorktreeCleanup,
     ];
 
     pub(crate) fn name(self) -> &'static str {
@@ -325,6 +331,7 @@ impl Capability {
             Self::ChatUnfinished => "chat.unfinished.v1",
             Self::MobileSessionsV2 => "mobile.sessions.v2",
             Self::SessionListingV2 => "agent.session_listing.v2",
+            Self::FindInTranscript => "agent.transcript_find.v1",
             Self::ChatLatest => "chat.latest.v1",
             Self::DeviceAccountModels => "device.accounts.models.v1",
             Self::AccountCheck => "device.accounts.check.v1",
@@ -364,6 +371,7 @@ impl Capability {
             Self::SearchFiles => "device.files.search.v1",
             Self::ChatWaitingWork => "chat.waiting_work.v1",
             Self::SendOnce => "agent.send_once.v1",
+            Self::SendAsking => "agent.send_asking.v1",
             Self::ChatTaskStop => "chat.stop_task.v1",
             Self::ProjectTrust => "project.trust.v1",
             Self::ChatReopens => "chat.reopens.v1",
@@ -393,6 +401,7 @@ impl Capability {
             Self::PromptDevices => "automation.prompt_devices.v1",
             Self::DeviceDraftCommands => "device.draft_commands.v2",
             Self::DeviceAnswerers => "device.answerers.v1",
+            Self::WorktreeCleanup => "worktree.cleanup.v1",
         }
     }
 

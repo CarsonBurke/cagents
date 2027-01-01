@@ -1555,6 +1555,7 @@ impl State {
     }
 
     /// Whether what is shown of the open pull request is being read again.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn review_is_refreshing(&self) -> bool {
         self.refreshing
     }
@@ -1634,16 +1635,6 @@ impl State {
 
     pub fn range(&self) -> Option<&PullRequestRange> {
         self.range.as_ref()
-    }
-
-    /// The pull request on show, the commit whose changes are and when GitHub
-    /// was asked for them. A cached review, which can be older than what
-    /// the person was told of, has none until it does.
-    pub fn shown_commit(&self) -> Option<(&PullRequest, &str, u64)> {
-        let pull_request = &self.target.as_ref()?.pull_request;
-        let range = self.range.as_ref()?;
-        let as_of = self.shown_as_of_ms?;
-        (self.load == LoadState::Ready).then_some((pull_request, range.head.as_str(), as_of))
     }
 
     pub fn selected(&self) -> Option<&RepoPath> {
@@ -2507,8 +2498,12 @@ impl State {
             Action::Steward(command) => {
                 self.notice = None;
                 self.steward_asked = Some(command.clone());
-                // Its chat takes the keyboard.
-                let leaves = matches!(command, crate::steward_ui::Command::OpenAgent(..));
+                // What it opens takes the keyboard.
+                let leaves = matches!(
+                    command,
+                    crate::steward_ui::Command::OpenAgent(..)
+                        | crate::steward_ui::Command::OpenPrMerger
+                );
                 self.effects.push(Effect::Steward(command));
                 let back = self.leave_more_menu();
                 if leaves { ActionTask::none() } else { back }

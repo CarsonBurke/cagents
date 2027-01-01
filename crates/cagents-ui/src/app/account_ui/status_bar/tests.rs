@@ -644,10 +644,10 @@ fn a_choice_of_rows_never_hides_that_the_account_is_nearly_out() {
     assert!(out[0].starts_with("Out of usage until "), "{out:?}");
 }
 
-/// The list goes by whether an account can take work, not by how much it has
-/// left: those that can come first, in their usual order, under their agent.
+/// The list goes by name, whatever each account has left and whether it can
+/// take work, under its agent.
 #[test]
-fn the_popup_lists_accounts_that_take_no_work_last() {
+fn the_popup_lists_accounts_by_name() {
     let mut app = app();
     let out = weekly_account(&mut app, Provider::Claude, 1, 1.0, 0.2);
     let signed_out = weekly_account(&mut app, Provider::Claude, 2, 0.1, 0.1);
@@ -660,32 +660,45 @@ fn the_popup_lists_accounts_that_take_no_work_last() {
     let low = weekly_account(&mut app, Provider::Claude, 4, 0.95, 0.2);
     let fine = weekly_account(&mut app, Provider::Claude, 5, 0.41, 0.2);
     let codex = weekly_account(&mut app, Provider::Codex, 6, 1.0, 0.2);
+    for (id, name) in [
+        (&out, "Cedar"),
+        (&signed_out, "birch 10"),
+        (&session_out, "Birch 2"),
+        (&low, "alder"),
+        (&fine, "Dogwood"),
+        (&codex, "Alder"),
+    ] {
+        let account = app.account_ui.account(id).unwrap().account.clone();
+        app.choose_accounts_for_test(|registry| registry.set_label(&account, Some(name.into())));
+    }
     chat_on(&mut app, &fine);
-    let row = |id: &AccountId| {
-        format!(
-            "{}, ",
-            app.account_ui
-                .short_name(app.account_ui.account(id).unwrap())
-        )
-    };
-    let labels = controls(app.account_popover_content(), 420.0);
-    let order = [&low, &fine, &out, &signed_out, &session_out, &codex];
-    let at: Vec<usize> = order
-        .iter()
-        .map(|id| {
-            let found: Vec<_> = (0..labels.len())
-                .filter(|index| labels[*index].starts_with(&row(id)))
-                .collect();
-            assert_eq!(found.len(), 1, "{id:?}: {labels:?}");
-            found[0]
-        })
+    let rows: Vec<String> = controls(app.account_popover_content(), 420.0)
+        .into_iter()
+        .filter(|label| label.contains(", "))
+        .filter(|label| !label.starts_with("New chats"))
         .collect();
-    assert!(at.is_sorted(), "{labels:?}");
-    assert!(labels[at[0]].contains("5% left"), "{labels:?}");
-    assert!(labels[at[1]].contains("this chat"), "{labels:?}");
-    assert!(labels[at[2]].contains("Out of usage until "), "{labels:?}");
-    assert!(labels[at[3]].contains("Signed out"), "{labels:?}");
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row.split_once(", ").unwrap().0)
+        .collect();
+    assert_eq!(
+        names,
+        ["alder", "Birch 2", "birch 10", "Cedar", "Dogwood", "Alder"]
+    );
+    assert!(rows[0].contains("5% left"), "{rows:?}");
+    assert!(rows[2].contains("Signed out"), "{rows:?}");
+    assert!(rows[3].contains("Out of usage until "), "{rows:?}");
+    let labels = controls(app.account_popover_content(), 420.0);
     assert!(labels.contains(&"Manage accounts".to_owned()), "{labels:?}");
+    // Its week has plenty left, so the row says which limit is out.
+    let said = crate::app::chat_ui::tests::texts(
+        app.account_popover_content(),
+        iced::Size::new(420.0, 900.0),
+    );
+    assert!(
+        said.contains(&"5-hour limit is out · Weekly: 70% left".to_owned()),
+        "{said:?}"
+    );
 
     let now = app.account_ui.now_ms;
     let stopped = |id: &AccountId| {
@@ -704,47 +717,51 @@ fn the_popup_lists_accounts_that_take_no_work_last() {
     );
 }
 
-/// Of two rows with one login, the one the chat in front runs on still takes
-/// its work; cagents starts nothing on the other.
+/// Where cagents picks each new chat's account, the bar speaks for the one
+/// with the most to spare, not the one the registry holds as the default,
+/// which it doesn't warn of either.
 #[test]
-fn an_account_in_use_keeps_its_place_though_it_shares_its_login() {
+fn the_bar_previews_the_account_with_the_most_to_spare_where_cagents_picks() {
     let mut app = app();
-    let shared = weekly_account(&mut app, Provider::Codex, 1, 0.4, 0.2);
-    let fine = weekly_account(&mut app, Provider::Codex, 2, 0.4, 0.2);
-    let login = account::Identity {
-        email: Some(format!("{}@example.com", uuid::Uuid::from_u128(1))),
-        organization: None,
-        plan: None,
-        disputed_by: None,
-    };
-    let snapshot = app
-        .account_ui
-        .account(&shared)
-        .unwrap()
-        .usage()
-        .snapshot
-        .clone();
-    for id in [&shared, &Account::system(Provider::Codex).id()] {
-        let usage = app.account_ui.account_mut(id).unwrap().usage_for_test();
-        usage.present = true;
-        usage.identity = Some(login.clone());
-        usage.snapshot = snapshot.clone();
+    let first = weekly_account(&mut app, Provider::Claude, 1, 0.97, 0.2);
+    // Behind its week's pace too, with 20% left and two of seven days to go:
+    // not worth recommending, but where the next chat starts.
+    let spare = weekly_account(&mut app, Provider::Claude, 2, 0.80, 0.1);
+    let account = app.account_ui.account(&first).unwrap().account.clone();
+    app.choose_accounts_for_test(|registry| {
+        registry.set_default(&account);
+        registry.set_automatic(Provider::Claude);
+    });
+    app.account_ui.leads = forecast::leads(&app.forecast_inputs(), NOW);
+    assert_eq!(named(&app), (vec![spare], Vec::new()));
+
+    // One the reader chose is where new chats start, however little is left.
+    app.choose_accounts_for_test(|registry| registry.set_default(&account));
+    assert_eq!(named(&app), (vec![first], Vec::new()));
+}
+
+/// Every choice of where new chats start takes effect from the open popup,
+/// which holds the window's input.
+#[test]
+fn the_open_popup_chooses_where_new_chats_start() {
+    let mut app = app();
+    let first = weekly_account(&mut app, Provider::Claude, 1, 0.2, 0.2);
+    weekly_account(&mut app, Provider::Claude, 2, 0.4, 0.1);
+    drop(app.update(Message::AccountUi(Action::Popover(Some(first.clone())))));
+    assert!(app.accounts_popup_is_open());
+    for (action, automatic) in [
+        (Action::SetAutomatic(Provider::Claude), true),
+        (Action::SetDefault(first), false),
+        (Action::SetAutomatic(Provider::Claude), true),
+    ] {
+        let message = Message::AccountUi(action);
+        assert!(app.chrome_popup_answers(&message));
+        drop(app.update(message));
+        assert_eq!(
+            app.account_ui.registry.automatic(Provider::Claude),
+            automatic
+        );
     }
-    chat_on(&mut app, &shared);
-    let fine = format!(
-        "{}, ",
-        app.account_ui
-            .short_name(app.account_ui.account(&fine).unwrap())
-    );
-    let labels = controls(app.account_popover_content(), 420.0);
-    let rows: Vec<_> = labels
-        .iter()
-        .filter(|label| label.contains(", Same login") || label.starts_with(&fine))
-        .collect();
-    assert_eq!(rows.len(), 3, "{labels:?}");
-    assert!(rows[0].contains("Same login, this chat"), "{labels:?}");
-    assert!(rows[1].starts_with(&fine), "{labels:?}");
-    assert!(!rows[2].contains("this chat"), "{labels:?}");
 }
 
 /// "Running low" and the status bar go by the week of the main models only
@@ -1157,10 +1174,10 @@ fn popup_and_details_stay_clear_about_names_5h_labels_tags_and_bar_pinning() {
     assert_eq!(
         list_labels
             .iter()
-            .filter(|l| l.contains(", New chats"))
+            .filter(|l| **l == "New chats start on, Claude Code")
             .count(),
         1,
-        "only the single account next chats use carries New chats: {list_labels:?}"
+        "each agent says once where its new chats start: {list_labels:?}"
     );
 
     // Account details: collapsed by default (no per-meter checkboxes), reveals
@@ -1962,4 +1979,94 @@ fn the_bar_takes_color_only_when_the_chat_in_front_cannot_go_on() {
         inks(&app).iter().all(|ink| *ink == muted),
         "another account takes over"
     );
+}
+
+/// What ends at the popover's edges is as far from one side as from the
+/// other, its scrollbar's room included, and the heading's icon and the
+/// choice of new chats' account end where the rows do.
+#[test]
+fn the_popover_is_even_on_both_sides() {
+    let mut app = app();
+    let id = account(&mut app, Provider::Claude, 1, 0.85);
+    let name = app
+        .account_ui
+        .display_name(app.account_ui.account(&id).unwrap());
+    account(&mut app, Provider::Claude, 2, 0.25);
+    drop(app.update(Message::AccountUi(Action::AccountList(
+        PopupScope::Provider(Provider::Claude),
+    ))));
+    let placed = crate::ui_controls::accessibility_probe::control_bounds(
+        app.account_popover_content(),
+        700.0,
+    );
+    let find = |start: &str| {
+        placed
+            .iter()
+            .find(|(label, _)| label.starts_with(start))
+            .map(|(_, at)| (at.x, at.x + at.width))
+            .unwrap_or_else(|| panic!("{start}: {placed:?}"))
+    };
+    let choice = find("New chats start on");
+    let (manage_from, manage_to) = find("Manage accounts");
+    let row = find(&name);
+    let width = super::super::account_popover_width();
+    assert!((row.0 - (width - row.1)).abs() < 0.5, "{placed:?}");
+    assert!((choice.1 - row.1).abs() < 0.5, "{placed:?}");
+    let glyph_end = f32::midpoint(manage_from, manage_to) + f32::from(design::ROW_ICON_SIZE) / 2.0;
+    assert!(
+        (glyph_end - (row.1 - design::list::INSET)).abs() < 0.5,
+        "{placed:?}"
+    );
+}
+
+/// Escape in the open menu of where new chats start closes that menu, and
+/// only the next one the popover behind it.
+#[test]
+fn escape_closes_the_new_chats_menu_before_the_popover() {
+    use crate::app::dialog_ui::tests::key_press;
+    use iced::advanced::{clipboard, mouse, widget::operation};
+    use iced::keyboard::key::Named;
+    use iced::runtime::{UserInterface, user_interface::Cache};
+
+    let mut app = app();
+    account(&mut app, Provider::Claude, 1, 0.85);
+    account(&mut app, Provider::Claude, 2, 0.25);
+    drop(app.update(Message::AccountUi(Action::AccountList(
+        PopupScope::Provider(Provider::Claude),
+    ))));
+    let mut renderer = crate::app::tests::headless_renderer();
+    let messages = {
+        let mut ui = UserInterface::build(
+            app.account_popover_content(),
+            iced::Size::new(700.0, 900.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(
+            &renderer,
+            &mut operation::focusable::focus(new_chats_id(Provider::Claude)),
+        );
+        let mut messages = Vec::new();
+        for key in [Named::Enter, Named::Escape] {
+            let (_, statuses) = ui.update(
+                &[iced::Event::Keyboard(key_press(key))],
+                mouse::Cursor::Unavailable,
+                &mut renderer,
+                &mut clipboard::Null,
+                &mut messages,
+            );
+            assert_eq!(statuses, [iced::event::Status::Captured], "{key:?}");
+        }
+        messages
+    };
+    for message in messages {
+        drop(app.update(message));
+    }
+    for (captured, stays) in [(true, true), (false, false)] {
+        drop(app.update(Message::KeyEvent {
+            event: key_press(Named::Escape),
+            captured,
+        }));
+        assert_eq!(app.accounts_popup_is_open(), stays);
+    }
 }

@@ -97,9 +97,9 @@ use project_list::{
     channel_view, checkouts_toggle_tooltip, compact_project_identity, context_controls, empty,
     end_controls_width, error, file_commands, focused_row_probe, folded_contents, header,
     header_selection, in_progress_section, names_alike_at_the_start, project_channel_command_label,
-    project_header_row, project_heading_action, project_identity_row, project_menu_commands,
-    project_scroll, project_view, rail_deletion_badges, row_open, search, search_toggle_lit,
-    titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
+    project_grip, project_header_row, project_heading_action, project_identity_row,
+    project_menu_commands, project_scroll, project_view, rail_deletion_badges, row_open, search,
+    search_toggle_lit, titled_label, undrawn_attention, utilities, view_inner, with_new_slot_hint,
     worktree_accessible_name, worktree_glyph_tone, worktree_group_row, worktree_indicator,
     worktree_status, worktree_tooltip, worktree_view,
 };
@@ -135,9 +135,9 @@ use worktree_panel::{
 };
 #[cfg(test)]
 use worktree_panel::{
-    change_row_mark, change_row_page, file_row_page, group_commands, history_notice,
-    history_section, push_label, row_commands, source_control_header, source_control_header_parts,
-    tree_git_mark, upload_control, visible_change_rows, visible_file_rows,
+    change_row_mark, file_row_page, group_commands, history_notice, history_section, push_label,
+    row_commands, source_control_header, source_control_header_parts, tree_git_mark,
+    upload_control, visible_change_rows, visible_file_rows,
 };
 pub use worktree_panel::{is_folded, toggle_folded};
 
@@ -157,6 +157,11 @@ pub fn selection_row_focus_id(row: SelectionRow) -> Id {
         SelectionRow::Channel(id) => entity_id("channel.open", id),
         SelectionRow::Card(id) => card_open_id(id),
     }
+}
+
+/// The grip a project's row is dragged by, and moved by from the keyboard.
+pub fn project_grip_id(project: ProjectId) -> Id {
+    entity_id("project.grip", project)
 }
 
 /// Two projects can list one worktree: Git keeps the record of a directory that
@@ -211,11 +216,9 @@ const _: () = assert!(ROW_ICON_WIDTH + ROW_GUTTER == design::list::TEXT_INDENT);
 /// earlier without moving anything else in the row.
 const ROW_STATUS_WIDTH: f32 = design::ROW_ICON_SIZE as f32;
 const _: () = assert!(ROW_STATUS_WIDTH >= crate::ui_controls::COUNT_BADGE_HEIGHT);
-/// The project header's hover-revealed commands: disclose, new channel, new
-/// worktree. Reserved inside the header row so a long project name fades
-/// instead of running under them, and read by `row_interaction::header_at` so
-/// the same three controls stay out of the group's drag region.
-const HEADER_ACTION_WIDTH: f32 = 3.0 * ICON_CONTROL_SIZE;
+/// The trailing edge of a channel's or worktree's row, where its controls are
+/// pressed rather than the row dragged; see `row_interaction::member_at`.
+const MEMBER_ACTION_WIDTH: f32 = 3.0 * ICON_CONTROL_SIZE;
 
 /// The glyph for "a worktree on a branch": [`Icon::Worktree`], wherever a
 /// worktree is shown, so the same idea is not drawn two ways.
@@ -233,10 +236,6 @@ const PANEL_ROW_HEIGHT: f32 = design::DENSE_ROW_HEIGHT;
 /// is explicit - the section says how many rows it withheld and the quick
 /// filter narrows to them - rather than a silent truncation.
 pub(crate) const MAX_VISIBLE_FILE_ROWS: usize = 400;
-/// How many change rows one `Changes` group renders at once, bounded for the
-/// same reason as the file tree. "Stage all" and "Unstage all" act on exactly
-/// the rows that are visible, so the bound is never a hidden side effect.
-const MAX_VISIBLE_CHANGE_ROWS: usize = 200;
 /// How many open pull requests one listing asks `gh` for.
 ///
 /// Defined here, beside the only surfaces that render a number out of the
@@ -364,7 +363,7 @@ pub struct BotList {
 
 impl BotList {
     /// Whether every bot is loaded, so that one not listed isn't there.
-    fn complete(&self) -> bool {
+    pub fn complete(&self) -> bool {
         self.loaded && !self.more
     }
 }
@@ -1354,6 +1353,8 @@ pub struct SidebarChannel {
     /// as cheap as comparing their other fields.
     pub members: ChannelMembers,
     pub chats: usize,
+    /// The chats that go on in the channel without a tab, beyond `chats`.
+    pub without_a_tab: usize,
     pub has_panes: bool,
     /// The creation rank the shared registry assigned. Carried on the row
     /// because the row is what gets ordered, and the registry's rank is the
@@ -1362,6 +1363,8 @@ pub struct SidebarChannel {
     pub deletion: Option<RowDeletion>,
     navigation_binding: Option<navigation::ChannelBinding>,
     folded_title: Box<str>,
+    /// Names the row, and `open_id` the button in it.
+    row_id: Id,
     open_id: Id,
     delete_id: Id,
     delete_name: Box<str>,
@@ -1444,13 +1447,22 @@ impl SidebarChannel {
         self
     }
 
+    /// How many chats go on here without a tab; see [`Self::without_a_tab`].
+    pub fn with_chats_without_a_tab(mut self, count: usize) -> Self {
+        self.without_a_tab = count;
+        self.describe();
+        self
+    }
+
     /// What the row's tooltip and accessible name say, rebuilt from the row's
     /// own fields whenever one of them is set, so no builder's text depends
     /// on which ran first.
     ///
     /// A channel with someone in it is described by who is there, the
     /// members its mark's badge counts, followed by any other chats (#3593).
-    /// A channel with nobody in it says how many chats it holds.
+    /// A channel with nobody in it says how many chats it holds, if any.
+    /// Either says how many chats go on without a tab, which neither the mark
+    /// nor the badge shows.
     fn describe(&mut self) {
         let chats = |count: usize| match count {
             1 => "1 chat".to_owned(),
@@ -1458,12 +1470,16 @@ impl SidebarChannel {
         };
         let mut tooltip = self.title.clone();
         let mut name = format!("Open channel {}", self.title);
+        let without_a_tab = (self.without_a_tab != 0)
+            .then(|| format!("{} without a tab", chats(self.without_a_tab)));
         let members = if self.members.is_empty() {
-            let contents = chats(self.chats);
-            tooltip.push_str(" · ");
-            tooltip.push_str(&contents);
-            name.push_str(", ");
-            name.push_str(&contents);
+            let shown = (self.chats != 0).then(|| chats(self.chats));
+            for contents in shown.iter().chain(&without_a_tab) {
+                tooltip.push_str(" · ");
+                tooltip.push_str(contents);
+                name.push_str(", ");
+                name.push_str(contents);
+            }
             String::new()
         } else {
             let mut members = self.members.description();
@@ -1472,6 +1488,10 @@ impl SidebarChannel {
                 0 => {}
                 1 => members.push_str("; 1 other chat"),
                 count => members.push_str(&format!("; {count} other chats")),
+            }
+            if let Some(without_a_tab) = &without_a_tab {
+                members.push_str("; ");
+                members.push_str(without_a_tab);
             }
             members
         };
@@ -1547,11 +1567,13 @@ impl SidebarChannel {
             branch: None,
             members: ChannelMembers::default(),
             chats,
+            without_a_tab: 0,
             has_panes,
             ordinal,
             deletion: None,
             navigation_binding: None,
             folded_title: fold(&title),
+            row_id: entity_id("channel.row", id),
             open_id: entity_id("channel.open", id),
             delete_id: entity_id("channel.delete", id),
             delete_name: format!("Delete channel {title}").into_boxed_str(),
@@ -1664,16 +1686,27 @@ impl SidebarCard {
     /// How well the row matches a search: by its title, or by the checkout
     /// it runs in, as that checkout's own row would, or by its folder.
     fn search_rank(&self, project: Option<&SidebarProject>, query: &str) -> Option<usize> {
-        search_score(&self.folded_title, query)
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(project, query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        project: Option<&SidebarProject>,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        prepared
+            .score(&self.folded_title)
             .into_iter()
             .chain(
                 project
                     .and_then(|project| self.checkout_row(project))
-                    .and_then(|checkout| checkout.search_rank(query)),
+                    .and_then(|checkout| checkout.search_rank_prepared(query, prepared)),
             )
             .chain(
                 self.folder_path()
-                    .and_then(|path| search_score(&fold(&path), query)),
+                    .and_then(|path| prepared.score(&fold(&path))),
             )
             .min()
     }
@@ -2202,7 +2235,16 @@ impl SidebarProject {
     }
 
     fn search_rank(&self, query: &str) -> Option<usize> {
-        search_score(&self.chrome.folded_name, query).or_else(|| {
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        prepared.score(&self.chrome.folded_name).or_else(|| {
             query
                 .contains('/')
                 .then(|| self.chrome.folded_repository.find(query))
@@ -2244,7 +2286,6 @@ struct ProjectChrome {
     folded_repository: Box<str>,
     open_id: Id,
     toggle_id: Id,
-    new_worktree_id: Id,
     new_channel_id: Id,
     retry_id: Id,
     close_panes_id: Id,
@@ -2255,7 +2296,6 @@ struct ProjectChrome {
     heading_name: Box<str>,
     collapse_name: Box<str>,
     expand_name: Box<str>,
-    new_worktree_name: Box<str>,
     new_channel_name: Box<str>,
 }
 
@@ -2266,7 +2306,6 @@ impl ProjectChrome {
             folded_repository: fold(&repository.to_string_lossy()),
             open_id: entity_id("project.open", id),
             toggle_id: entity_id("project.toggle", id),
-            new_worktree_id: entity_id("project.new_worktree", id),
             new_channel_id: entity_id("project.new_channel", id),
             retry_id: entity_id("project.retry", id),
             close_panes_id: entity_id("project.close_panes", id),
@@ -2274,7 +2313,6 @@ impl ProjectChrome {
             heading_name: format!("Project {name}").into_boxed_str(),
             collapse_name: format!("Collapse {name} project").into_boxed_str(),
             expand_name: format!("Expand {name} project").into_boxed_str(),
-            new_worktree_name: format!("New worktree for {name}").into_boxed_str(),
             new_channel_name: format!("New channel for {name}").into_boxed_str(),
         }
     }
@@ -2588,6 +2626,7 @@ impl SidebarWorktree {
     }
 
     /// Whether a folded query finds this row.
+    #[cfg(test)]
     pub(crate) fn matches(&self, folded_query: &str) -> bool {
         self.search_rank(folded_query).is_some()
     }
@@ -2595,19 +2634,31 @@ impl SidebarWorktree {
     /// How well a folded query finds this row, lower first; `None` when it
     /// does not.
     pub fn search_rank(&self, query: &str) -> Option<usize> {
-        search_score(&self.chrome.folded_label, query)
+        let prepared = crate::search_match::PreparedQuery::new(query);
+        self.search_rank_prepared(query, &prepared)
+    }
+
+    pub(super) fn search_rank_prepared(
+        &self,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+    ) -> Option<usize> {
+        let label = self.chrome.folded_label.as_ref();
+        prepared
+            .score(label)
             .into_iter()
             .chain(
                 self.chrome
                     .folded_branch
                     .as_deref()
-                    .and_then(|branch| search_score(branch, query)),
+                    .filter(|branch| *branch != label)
+                    .and_then(|branch| prepared.score(branch)),
             )
             .chain(
                 self.chrome
                     .folded_pr_title
                     .as_deref()
-                    .and_then(|title| search_score(title, query)),
+                    .and_then(|title| prepared.score(title)),
             )
             .min()
             .or_else(|| {
@@ -3300,12 +3351,24 @@ impl PullRequestTone {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RowCount {
     value: usize,
+    at_least: bool,
 }
 
 impl RowCount {
     /// A count of rows this application holds all of.
     const fn exact(value: usize) -> Self {
-        Self { value }
+        Self {
+            value,
+            at_least: false,
+        }
+    }
+
+    /// A lower-bound count when streaming stopped at an output cap (`N+`).
+    const fn at_least(value: usize) -> Self {
+        Self {
+            value,
+            at_least: true,
+        }
     }
 }
 
@@ -3317,7 +3380,11 @@ impl From<usize> for RowCount {
 
 impl std::fmt::Display for RowCount {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}", self.value)
+        if self.at_least {
+            write!(formatter, "{}+", self.value)
+        } else {
+            write!(formatter, "{}", self.value)
+        }
     }
 }
 
@@ -3331,6 +3398,33 @@ pub struct ActiveWorktreeKey {
     pub project_id: ProjectId,
     pub worktree_id: WorktreeId,
     pub canonical_path: PathBuf,
+}
+
+impl ActiveWorktreeKey {
+    /// The project no folder outside Projects has.
+    const NO_PROJECT: ProjectId = ProjectId::from_uuid(uuid::Uuid::nil());
+
+    /// What names `folder`, which Projects doesn't list, so that its files
+    /// are read and shown as a folder project's are. It is this run's alone:
+    /// never save it.
+    pub fn outside_projects(folder: PathBuf) -> Self {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // Rows are told apart by their worktree's id, so two such folders
+        // open at once need one each.
+        let mut hasher = DefaultHasher::new();
+        folder.hash(&mut hasher);
+        Self {
+            project_id: Self::NO_PROJECT,
+            worktree_id: WorktreeId::from_uuid(uuid::Uuid::from_u64_pair(0, hasher.finish())),
+            canonical_path: folder,
+        }
+    }
+
+    /// Whether this names a folder Projects doesn't list; see
+    /// [`Self::outside_projects`].
+    pub fn is_outside_projects(&self) -> bool {
+        self.project_id == Self::NO_PROJECT
+    }
 }
 
 /// The application's focused card, reduced to what selecting a worktree needs.
@@ -4263,28 +4357,29 @@ impl NavigationListState {
         project: &'a SidebarProject,
         compact: bool,
     ) -> Vec<&'a SidebarWorktree> {
+        let query = project_filter_query(self, compact);
+        if !query.is_empty() {
+            let prepared = crate::search_match::PreparedQuery::new(&query);
+            let whole = project.search_rank_prepared(&query, &prepared).is_some();
+            return self
+                .drawn_worktrees_ranked(project, &query, &prepared, whole)
+                .into_iter()
+                .map(|(worktree, _)| worktree)
+                .collect();
+        }
+        self.drawn_unfiltered_worktrees(project)
+    }
+
+    fn drawn_unfiltered_worktrees<'a>(
+        &self,
+        project: &'a SidebarProject,
+    ) -> Vec<&'a SidebarWorktree> {
         use crate::settings::SidebarWorktrees;
-        // The Attention list names panes instead.
         if self.filter != SidebarFilter::All
             || !self.shows_checkouts(project.id)
             || project.stand_in().is_some()
+            || !self.project_expanded(project.id)
         {
-            return Vec::new();
-        }
-        let selected = self.selected_worktree(project);
-        let query = project_filter_query(self, compact);
-        if !query.is_empty() {
-            // What a search finds shows even in a folded project.
-            let whole = project.matches(&query);
-            return project
-                .worktrees
-                .iter()
-                .filter(|worktree| {
-                    whole || selected == Some(worktree.id) || worktree.matches(&query)
-                })
-                .collect();
-        }
-        if !self.project_expanded(project.id) {
             return Vec::new();
         }
         if self.worktree_display(project.id) == SidebarWorktrees::Expanded
@@ -4293,13 +4388,43 @@ impl NavigationListState {
             return project.worktrees.iter().collect();
         }
         let primary = project.primary_row();
-        let selected = selected
+        let selected = self
+            .selected_worktree(project)
             .and_then(|id| project.worktrees.iter().position(|row| row.id == id))
             .filter(|selected| primary != Some(*selected));
         [primary, selected]
             .into_iter()
             .flatten()
             .map(|row| &project.worktrees[row])
+            .collect()
+    }
+
+    fn drawn_worktrees_ranked<'a>(
+        &self,
+        project: &'a SidebarProject,
+        query: &str,
+        prepared: &crate::search_match::PreparedQuery<'_>,
+        project_matches: bool,
+    ) -> Vec<(&'a SidebarWorktree, usize)> {
+        if self.filter != SidebarFilter::All
+            || !self.shows_checkouts(project.id)
+            || project.stand_in().is_some()
+        {
+            return Vec::new();
+        }
+        let selected = self.selected_worktree(project);
+        // What a search finds shows even in a folded project.
+        project
+            .worktrees
+            .iter()
+            .filter_map(|worktree| {
+                let rank = worktree.search_rank_prepared(query, prepared);
+                if project_matches || selected == Some(worktree.id) || rank.is_some() {
+                    Some((worktree, rank.unwrap_or(usize::MAX)))
+                } else {
+                    None
+                }
+            })
             .collect()
     }
 
@@ -4683,7 +4808,6 @@ struct WorktreeView {
     changes_tab_chosen: bool,
     /// Change review starts open; only folders the user folded are stored.
     collapsed_change_directories: BTreeMap<ChangeTreeScope, BTreeSet<RepoPath>>,
-    change_pages: BTreeMap<ChangeTreeScope, usize>,
     panel_selection: Option<PanelSelection>,
 }
 
@@ -4792,6 +4916,8 @@ pub struct SidebarState {
     /// What each worktree's stash held when it was last read. A worktree
     /// without an entry offers no stashing: its device may not know how.
     stashes: HashMap<ActiveWorktreeKey, Vec<Stash>>,
+    /// The stash currently expanded in each worktree's panel, with its files.
+    expanded_stash: HashMap<ActiveWorktreeKey, StashFiles>,
     git_confirmation: Option<GitConfirmation>,
     /// The changed files picked for one command on them all; read through
     /// [`Self::picked_changes`].
@@ -4865,11 +4991,6 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         command: ChangeGroupCommand,
     },
-    ChangePage {
-        key: ActiveWorktreeKey,
-        scope: ChangeTreeScope,
-        page: usize,
-    },
     ActivateRow(navigation::Activation),
     ActivatePaletteWorkspace(navigation::Activation),
     NavigateRow {
@@ -4878,11 +4999,15 @@ pub enum SidebarAction {
     },
     OpenFirstSearchResult,
     FocusFirstSearchResult,
+    /// Gives a project's grip the keyboard, where its row is now.
+    FocusProjectGrip(ProjectId),
     ScrollProjects(f32),
     ToggleProjects,
     /// Folds the pane to its rail or unfolds it, as dragging its edge does.
     SetProjectsCollapsed(bool),
     RenameChannel(ChannelId),
+    NewChannelChat(ChannelId),
+    NewChannelTerminal(ChannelId),
     MarkChannelRead(ChannelId),
     /// Puts back the tabs of the channel's chats that go on without one.
     ReopenTabs(ChannelId),
@@ -5245,6 +5370,25 @@ pub enum SidebarAction {
         key: ActiveWorktreeKey,
         stashes: Option<Vec<Stash>>,
     },
+    /// Expands or collapses a stash row to inspect its files.
+    ToggleStash {
+        key: ActiveWorktreeKey,
+        stash: Stash,
+    },
+    /// Loaded file list for an expanded stash row.
+    StashFilesRead {
+        key: ActiveWorktreeKey,
+        oid: Oid,
+        result: Result<Vec<StashFileEntry>, String>,
+    },
+    /// Opens a file diff from an expanded stash row.
+    OpenStashFile {
+        key: ActiveWorktreeKey,
+        path: RepoPath,
+        old_path: Option<RepoPath>,
+        oid: Oid,
+        parent: Option<Oid>,
+    },
     /// Puts every change of the worktree aside.
     Stash {
         key: ActiveWorktreeKey,
@@ -5398,7 +5542,10 @@ impl SidebarAction {
     pub fn is_report(&self) -> bool {
         matches!(
             self,
-            Self::ListHover(_) | Self::AmendedMessageRead { .. } | Self::StashesRead { .. }
+            Self::ListHover(_)
+                | Self::AmendedMessageRead { .. }
+                | Self::StashesRead { .. }
+                | Self::StashFilesRead { .. }
         )
     }
 
@@ -5419,6 +5566,21 @@ impl SidebarAction {
                 | Self::CancelGitConfirmation
         )
     }
+}
+
+/// One file inside an expanded stash, with the commit pair needed to diff it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashFileEntry {
+    pub entry: crate::repository::DiffEntry,
+    pub basis_oid: Oid,
+    pub basis_parent: Option<Oid>,
+}
+
+/// The currently expanded stash in a worktree's Source Control panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StashFiles {
+    pub oid: Oid,
+    pub result: Option<Result<Vec<StashFileEntry>, String>>,
 }
 
 /// One position in a row or column that may be empty.

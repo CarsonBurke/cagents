@@ -28,16 +28,17 @@ mod parse;
 #[cfg(target_os = "macos")]
 use parse::split_once_space;
 use parse::{
-    BatchObject, SYMLINK_MODE, SubmoduleCheck, classify_bytes, file_inventory_digest,
-    measure_untracked, merge_diff_numstat, nul_fields, parse_batch_blobs, parse_index_paths,
-    push_may_have_sent, push_never_connected, push_refused_everywhere, push_refused_for_submodules,
-    read_worktree_side, remote_records, repo_path_field, snapshot_digest,
+    BatchObject, MAX_STREAMED_STATUS_BYTES, SYMLINK_MODE, SubmoduleCheck, classify_bytes,
+    file_inventory_digest, measure_untracked, merge_diff_numstat, nul_fields, parse_batch_blobs,
+    parse_index_paths, push_may_have_sent, push_never_connected, push_refused_everywhere,
+    push_refused_for_submodules, read_worktree_side, remote_records, repo_path_field,
+    snapshot_digest,
 };
 pub use parse::{
-    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, TreeEntry, line_change_counts,
-    merge_numstat, nul_terminated_lines, parse_ahead_behind_counts, parse_history,
-    parse_index_entries, parse_name_status, parse_numstat, parse_path_list, parse_refs,
-    parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
+    GITLINK_MODE, IndexEntry, IndexTag, NumstatRecord, StatusStreamParser, TreeEntry,
+    line_change_counts, merge_numstat, nul_terminated_lines, parse_ahead_behind_counts,
+    parse_history, parse_index_entries, parse_name_status, parse_numstat, parse_path_list,
+    parse_refs, parse_remote_config, parse_status, parse_tagged_index_paths, parse_tree_entries,
     parse_working_files, parse_worktree_list, physical_worktree,
 };
 #[cfg(test)]
@@ -172,8 +173,14 @@ pub use crate::process::{
 };
 pub use crate::process::{
     CancellationToken, CommandSpec, FAILURE_DETAIL_LIMIT, ProcessExecutor, ProcessFailure,
-    ProcessFailureKind, ProcessOutput, SystemProcessExecutor,
+    ProcessFailureKind, ProcessOutput, StreamControl, StreamedProcessOutput, SystemProcessExecutor,
 };
+
+/// Maximum untracked entries materialized from a single `git status` stream.
+/// Beyond this cap, remaining untracked entries are counted without allocating
+/// paths so huge untracked trees never hide tracked changes or fail on stdout
+/// limits (#1118).
+pub const MAX_UNTRACKED_ENTRIES: usize = 10_000;
 
 const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
 
@@ -963,9 +970,20 @@ pub struct StatusSnapshot {
     /// This read deliberately skipped untracked files; zero is not authoritative.
     #[serde(default)]
     pub untracked_omitted: bool,
-    /// They were asked for, and there are too many to list.
+    /// They were asked for, and there are more than [`MAX_UNTRACKED_ENTRIES`]
+    /// (or the listing exceeded its output limit).
     #[serde(default)]
     pub untracked_overflow: bool,
+    /// Number of untracked entries omitted beyond [`MAX_UNTRACKED_ENTRIES`].
+    /// Zero when all untracked entries were listed or when untracked files
+    /// were skipped altogether (`untracked_omitted == true`).
+    #[serde(default)]
+    pub untracked_overflow_count: u64,
+    /// True when the untracked stream stopped early at its byte cap before
+    /// reaching EOF, so [`Self::untracked_overflow_count`] is a lower bound
+    /// (`N+ more`).
+    #[serde(default)]
+    pub untracked_overflow_at_least: bool,
     pub head: HeadState,
     pub tracking: TrackingState,
     pub dirty: DirtyState,
@@ -1346,7 +1364,7 @@ pub const SNAPSHOT_RACY_WINDOW: Duration = Duration::from_secs(2);
 /// The reads [`RepositoryService::snapshot_if_changed`] decides on.
 struct SnapshotListing {
     status: StatusSnapshot,
-    status_output: Vec<u8>,
+    status_hash: [u8; 32],
     files: ProcessOutput,
     remotes_command: CommandSpec,
     remotes: ProcessOutput,

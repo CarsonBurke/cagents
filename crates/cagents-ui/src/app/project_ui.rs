@@ -23,6 +23,8 @@ const AVATAR_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Captured before the effect; an old path result cannot acquire new editor owners.
 #[derive(Debug, Clone)]
 pub struct WorktreeRemovalCapture {
+    /// A late answer from a given-up deletion cannot settle its retry.
+    attempt: Option<worktree_deletion::Start>,
     lsp: crate::lsp::LspWorktreeRemoval,
     cards: Vec<RemovalCard>,
     inventory: Option<u64>,
@@ -153,10 +155,7 @@ pub struct State {
     pub(super) held_repository_publications: HashMap<ProjectId, (uuid::Uuid, PathBuf)>,
     /// Deletions the user has confirmed, by worktree, until each resolves. A
     /// failed one stays so its row can say why and offer to run it again.
-    deletions: HashMap<WorktreeId, Deletion>,
-    /// The last deletion to fail with its row in Candidates in view, and what
-    /// a notice would have said of it.
-    said_by_row: Option<(WorktreeId, String)>,
+    deletions: BTreeMap<WorktreeId, Deletion>,
     held_worktree_deletions: HashMap<WorktreeId, HeldDeletion>,
     pub(super) acknowledged_merged_worktree_notices: BTreeMap<WorktreeId, String>,
     /// What the daemon says deleting each worktree would lose.
@@ -209,6 +208,10 @@ struct Deletion {
     cause: Cause,
     /// Why the last attempt failed; `None` while one is running.
     failure: Option<Failure>,
+    /// What a screen reader hears when the row takes the place of a notice.
+    row_report: Option<String>,
+    /// Editors detached before waiting for a deletion turn.
+    closed_editors: Vec<CardId>,
     /// Whether the daemon was asked for it. One given up before that never is.
     start: worktree_deletion::Start,
 }
@@ -385,6 +388,8 @@ impl State {
         self.deletions.insert(
             worktree,
             Deletion {
+                row_report: None,
+                closed_editors: Vec::new(),
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent: Consent::Device(None),
@@ -426,6 +431,8 @@ impl State {
         self.deletions.insert(
             worktree,
             Deletion {
+                row_report: None,
+                closed_editors: Vec::new(),
                 target: Target {
                     project,
                     worktree: Some(worktree),
@@ -470,12 +477,20 @@ impl State {
             })
     }
 
-    /// What a screen reader is told of the deletion that last failed with its
-    /// row in Candidates saying so, until it is tried again or dismissed.
-    pub(super) fn failure_said(&self) -> Option<String> {
-        let (id, words) = self.said_by_row.as_ref()?;
-        self.deletions.get(id)?.failure.as_ref()?;
-        Some(words.clone())
+    /// Each refusal has its own live region, so two arriving between frames
+    /// don't replace each other. A batch has just its one report.
+    pub(super) fn deletion_announcements(&self) -> Element<'static, Message> {
+        let reports = self.deletions.iter().filter_map(|(id, deletion)| {
+            let words = deletion.failure.as_ref().and(deletion.row_report.as_ref());
+            if words.is_none() && (deletion.failure.is_some() || self.batch.holds(Some(*id))) {
+                return None;
+            }
+            Some(crate::interaction::said(
+                widget::Id::new(format!("worktree.deletion.said.{id}")),
+                words.cloned(),
+            ))
+        });
+        widget::column::with_children(reports).into()
     }
 
     /// What the daemon said deleting `worktree` would lose.
@@ -522,12 +537,17 @@ impl State {
         }
     }
 
-    /// The window stays after all, but not for deletions that hadn't
-    /// [begun](worktree_deletion::Start::keep).
-    pub(super) fn keep_deletions(&mut self, leaving: LeavingBy) {
-        for deletion in self.deletions.values() {
-            deletion.start.keep(leaving);
-        }
+    /// An earlier attempt might be returning after the window stayed and
+    /// the person confirmed a new deletion of the same worktree.
+    fn superseded(&self, target: &Target, capture: &WorktreeRemovalCapture) -> bool {
+        capture.attempt.as_ref().is_some_and(|attempt| {
+            target
+                .worktree
+                .and_then(|id| self.deletions.get(&id))
+                .is_none_or(|deletion| {
+                    deletion.failure.is_some() || !attempt.same_attempt(&deletion.start)
+                })
+        })
     }
 }
 
@@ -735,6 +755,7 @@ impl Cagents {
             })
             .collect();
         WorktreeRemovalCapture {
+            attempt: None,
             lsp: self.lsp_ui.manager.capture_worktree_removal(&target.path),
             cards,
             inventory: self
@@ -1881,6 +1902,9 @@ impl Cagents {
                 }
             }
             Action::AwaitSessions(target, capture) => {
+                if self.project_ui.superseded(&target, &capture) {
+                    return Task::none();
+                }
                 let capture = *capture;
                 let running = target
                     .worktree
@@ -1900,14 +1924,7 @@ impl Cagents {
                     let stopped =
                         (given_up.map(Failure::reconfirm)).or_else(|| stopped.map(Failure::retry));
                     if let Some(failure) = stopped {
-                        self.say_deletion_stopped(&target, &failure);
-                        self.project_ui.batch.finish(&target, Err(&failure));
-                        if let Some(id) = target.worktree
-                            && let Some(deletion) = self.project_ui.deletions.get_mut(&id)
-                        {
-                            deletion.failure = Some(failure);
-                        }
-                        self.sync_worktree_operation_rows();
+                        self.worktree_deletion_failed(&target, failure);
                         return self.settle_worktree_batch();
                     }
                     return self.run_worktree_deletion(target, capture);
@@ -2496,12 +2513,8 @@ impl Cagents {
                     return self.ask_worktree_deletion(target, cause);
                 }
                 if let Some(blocker) = self.worktree_deletion_blocker(&target) {
-                    let failure = Failure::retry(blocker);
-                    self.say_deletion_stopped(&target, &failure);
-                    if let Some(deletion) = self.project_ui.deletions.get_mut(&id) {
-                        deletion.failure = Some(failure);
-                    }
-                    self.sync_worktree_operation_rows();
+                    self.project_ui.batch.retried(id);
+                    self.worktree_deletion_failed(&target, Failure::retry(blocker));
                     return Task::none();
                 }
                 return self.start_worktree_deletion(target, consent, cause);
@@ -2511,11 +2524,23 @@ impl Cagents {
                 capture,
                 result,
             } => {
+                if self.project_ui.superseded(&target, &capture) {
+                    return Task::none();
+                }
                 let capture = *capture;
                 // The one report on all of those tells what became of it.
                 let batched = self.project_ui.batch.holds(target.worktree);
                 match result {
                     Err(failure) => {
+                        // A check before asking the daemon may have failed
+                        // after the person gave up this deletion. Even if it
+                        // answers before the close is cancelled, a retry must
+                        // ask again. Keep the daemon's own answer once begun.
+                        let failure = capture
+                            .attempt
+                            .as_ref()
+                            .and_then(worktree_deletion::Start::refusal)
+                            .map_or(failure, Failure::reconfirm);
                         // What changed since the confirmation needs a new one,
                         // even if a blocker also appeared meanwhile.
                         let failure = match self.worktree_deletion_blocker(&target) {
@@ -2527,18 +2552,7 @@ impl Cagents {
                             _ => failure,
                         };
                         let reconfirm = failure.reconfirm;
-                        self.project_ui.batch.finish(&target, Err(&failure));
-                        // Where its work went is told whatever else is.
-                        if !batched || failure.reason.contains(SNAPSHOT_REFS) {
-                            self.say_deletion_stopped(&target, &failure);
-                        }
-                        if let Some(deletion) = target
-                            .worktree
-                            .and_then(|id| self.project_ui.deletions.get_mut(&id))
-                        {
-                            deletion.failure = Some(failure);
-                        }
-                        self.sync_worktree_operation_rows();
+                        self.worktree_deletion_failed(&target, failure);
                         // The worktree stays, so the cards the sweep held back
                         // while it was going can mount again, and the agents
                         // whose rows waited on it can be attached. Refresh the
@@ -2915,6 +2929,11 @@ impl Cagents {
         cause: Cause,
     ) -> Option<WorktreeRemovalCapture> {
         let id = target.worktree?;
+        // A pending dismissal can have started deleting the same worktree
+        // since the sidebar asked. Its result still owns the row.
+        if self.project_ui.is_deleting(id) {
+            return None;
+        }
         // Git here would remove this computer's checkout at that path; every
         // route to a deletion, a selection's included, meets this.
         if self.refuse_project_elsewhere(target.project) {
@@ -2922,7 +2941,9 @@ impl Cagents {
         }
         self.resolve_notice(NoticeKey::WorktreeDelete(id));
         self.project_ui.batch.retried(id);
-        let capture = self.capture_worktree_removal(target);
+        let start = worktree_deletion::Start::default();
+        let mut capture = self.capture_worktree_removal(target);
+        capture.attempt = Some(start.clone());
         if !self.project_ui.deletion_running() {
             self.project_ui.deleted.clear();
             self.project_ui.saved_work.clear();
@@ -2930,11 +2951,13 @@ impl Cagents {
         self.project_ui.deletions.insert(
             id,
             Deletion {
+                row_report: None,
+                closed_editors: Vec::new(),
                 target: target.clone(),
                 started_at: Instant::now(),
                 consent,
                 cause,
-                start: Default::default(),
+                start,
                 failure: None,
             },
         );
@@ -3074,7 +3097,13 @@ impl Cagents {
                 .lsp_ui
                 .manager
                 .remove_captured_worktree(capture.lsp.clone());
-            self.clear_removed_lsp_documents(&closed);
+            let editors = self.clear_removed_lsp_documents(&closed);
+            if let Some(deletion) = target
+                .worktree
+                .and_then(|id| self.project_ui.deletions.get_mut(&id))
+            {
+                deletion.closed_editors = editors;
+            }
         }
         let store = self.session.as_ref().map(SessionRuntime::operation_store);
         cosmic::task::future(async move {
@@ -3109,6 +3138,43 @@ impl Cagents {
                 result,
             })
         })
+    }
+
+    /// Leaving was called off. A deletion that lost the race to begin can
+    /// never run, even if its turn comes before we see the cancellation.
+    /// Settle it now, without waiting for the workspace or a free turn.
+    pub(super) fn keep_worktree_deletions(&mut self, leaving: LeavingBy) -> Task<Message> {
+        let mut editors = Vec::new();
+        let mut kept = Vec::new();
+        for (&id, deletion) in &mut self.project_ui.deletions {
+            if let Some(reason) = deletion.start.keep(leaving)
+                && deletion.failure.is_none()
+            {
+                kept.push((id, deletion.target.clone(), reason));
+                editors.append(&mut deletion.closed_editors);
+            }
+        }
+        if kept.is_empty() {
+            return Task::none();
+        }
+        for (id, target, reason) in kept {
+            self.project_ui.held_worktree_deletions.remove(&id);
+            self.record_deletion_failure(&target, Failure::reconfirm(reason));
+        }
+        self.sync_worktree_operation_rows();
+        let mut tasks = vec![
+            self.lifecycle_sweep(),
+            self.attach_next_restored_agent(),
+            self.settle_worktree_batch(),
+        ];
+        // A failed device switch can have its own refusal in this update.
+        self.report_status_notice();
+        for card in editors {
+            if self.lsp_document(card).is_none() {
+                tasks.push(self.resync_lsp_document(card));
+            }
+        }
+        Task::batch(tasks)
     }
 
     pub(super) fn resume_workspace_worktree_deletions(&mut self) -> Task<Message> {
@@ -3153,11 +3219,7 @@ impl Cagents {
                     })
             };
             if let Some(failure) = refusal {
-                self.say_deletion_stopped(&held.target, &failure);
-                (self.project_ui.batch).finish(&held.target, Err(&failure));
-                let deletion = self.project_ui.deletions.get_mut(&id).unwrap();
-                deletion.failure = Some(failure);
-                self.sync_worktree_operation_rows();
+                self.worktree_deletion_failed(&held.target, failure);
                 tasks.push(self.settle_worktree_batch());
                 continue;
             }
@@ -3551,24 +3613,60 @@ impl Cagents {
         }
     }
 
-    /// Tells the person that deleting `target` stopped on `failure`, unless
-    /// its row in Candidates, which says so, is before them. Where unsaved
-    /// work went is always told here too, for the row forgets it.
-    fn say_deletion_stopped(&mut self, target: &Target, failure: &Failure) {
+    fn deletion_row_in_view(&self, target: &Target) -> bool {
+        self.candidates_watched() && self.candidates_ui.shows_failed_deletion(&target.path)
+    }
+
+    /// Report every refusal through the same path, even one that refused a
+    /// retry before it began. A batch speaks once at the end. The location
+    /// of saved work always gets a notice, for the row can forget it.
+    fn worktree_deletion_failed(&mut self, target: &Target, failure: Failure) {
+        self.record_deletion_failure(target, failure);
+        self.sync_worktree_operation_rows();
+    }
+
+    fn record_deletion_failure(&mut self, target: &Target, failure: Failure) {
+        let batched = self.project_ui.batch.holds(target.worktree);
+        self.project_ui.batch.finish(target, Err(&failure));
         let saved = failure.reason.contains(SNAPSHOT_REFS);
-        let row_says_so = self.refresh_ui.watching()
-            && self.work_pane_visible()
-            && self.candidates_ui.shows_failed_deletion(&target.path);
-        let notice = deletion_notice(target, failure);
-        self.project_ui.said_by_row = None;
-        if row_says_so && !saved {
-            self.project_ui.said_by_row = target.worktree.map(|id| (id, notice.message));
-            return;
+        let by_row = !batched && !saved && self.deletion_row_in_view(target);
+        if by_row && let Some(id) = target.worktree {
+            self.resolve_notice(NoticeKey::WorktreeDelete(id));
+        } else if !batched || saved {
+            let mut notice = worktree_deletion::with_retrieval(
+                deletion_notice(target, &failure),
+                &worktree_restore::saved(&self.project_ui.saved_work),
+            );
+            // An immediate sidebar retry can fail with the exact same words
+            // in one update. Vary the message so the status live region still
+            // announces the new refusal.
+            if !failure.reconfirm
+                && self
+                    .status
+                    .as_ref()
+                    .is_some_and(|prior| prior.message == notice.message)
+            {
+                notice.message = format!("Tried again. {}", notice.message);
+            }
+            self.report_status_notice();
+            self.status = Some(notice);
         }
-        self.status = Some(worktree_deletion::with_retrieval(
-            notice,
-            &worktree_restore::saved(&self.project_ui.saved_work),
-        ));
+        if let Some(deletion) = target
+            .worktree
+            .and_then(|id| self.project_ui.deletions.get_mut(&id))
+        {
+            deletion.row_report = by_row.then(|| {
+                let words = deletion_notice(target, &failure).message;
+                // A retry can fail in the same update that withdrew the old
+                // reason. Give the live region different words each time.
+                if !failure.reconfirm && deletion.row_report.as_ref() == Some(&words) {
+                    format!("Tried again. {words}")
+                } else {
+                    words
+                }
+            });
+            deletion.failure = Some(failure);
+        }
     }
 
     fn worktree_deletion_blocker(&self, target: &Target) -> Option<String> {
@@ -3726,24 +3824,24 @@ impl Cagents {
         Self::cost_rows(self.worktree_deletion_costs(&[worktree], telling))
     }
 
-    /// [`Self::worktree_deletion_costs`], beneath a list of `listed` rows that
-    /// says of each worktree what its review found and whether its terminals
-    /// close, all of it in the first `telling` rows. The totals add to that
-    /// only where someone has to scroll to read it. What is lost is totalled
-    /// for every list that scrolls: a row that says so can come in above those
-    /// in view, once its worktree may go after all.
+    /// [`Self::worktree_deletion_costs`], beneath a list that says of each
+    /// worktree to delete what its review found and whether its terminals
+    /// close, with those that lose or close something in the first `telling`
+    /// rows. Totals add to that only when more worktrees are being deleted
+    /// than fit without scrolling (`worktrees.len() > LISTED_WHOLE`), so a
+    /// single deleted worktree's row warnings are never repeated verbatim
+    /// beneath the list even when staying worktrees make the list longer.
     pub(super) fn listed_worktree_deletion_rows(
         &self,
         worktrees: &[(WorktreeId, &Path)],
-        listed: usize,
         telling: usize,
     ) -> Vec<Element<'_, Message>> {
         let mut costs = self.worktree_deletion_costs(worktrees, worktree_deletion::Telling::Listed);
         if let Some(costs) = &mut costs {
-            if listed <= LISTED_WHOLE {
+            if worktrees.len() <= LISTED_WHOLE {
                 costs.reviewed.lost.clear();
             }
-            if telling <= LISTED_WHOLE {
+            if worktrees.len() <= LISTED_WHOLE || telling <= LISTED_WHOLE {
                 costs.reviewed.kept.clear();
                 costs.closed = None;
             }

@@ -1657,10 +1657,30 @@ pub struct StartAccount {
     /// It needs signing in again on the computer before it can work.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub signed_out: bool,
+    /// Why no allowance is shown, when the account is neither limited nor
+    /// signed out. Absent when an allowance is shown, when the account is
+    /// limited or signed out, or from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_state: Option<UsageState>,
     /// What an agent on it can start with. Absent when that is the same as
     /// the provider's own [`StartProvider::offer`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offer: Option<StartOffer>,
+}
+
+/// Why a [`StartAccount`] has no allowance figure to show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageState {
+    /// The computer hasn't read its usage yet.
+    Unread,
+    /// The computer couldn't read its usage.
+    Unavailable,
+    /// Its provider doesn't report usage limits.
+    Unreported,
+    /// A state from a newer server.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The limit an account is closest to.
@@ -2103,7 +2123,7 @@ pub struct ConversationState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
     /// As [`Session::standing`], of what the conversation itself shows:
-    /// `starting`, `stopping`, or what goes on in the background.
+    /// `starting`, `stopping`, `failed`, or what goes on in the background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standing: Option<Standing>,
     /// A turn is running.
@@ -2168,6 +2188,10 @@ pub struct ConversationState {
     /// [`Feature::StepTitles`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished: Option<TurnEnd>,
+    /// Last work in the newest exchange, in Unix milliseconds, when the chat
+    /// is at rest but nobody saw a turn end. Absent on older computers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_active: Option<u64>,
 }
 
 /// How a settled conversation's last turn ended, as
@@ -2227,7 +2251,7 @@ pub enum SendNow {
     Delivering,
     /// The turn couldn't take them in, so it stopped and they start the next.
     Stopped,
-    /// Nothing was waiting that could go early; they go when the turn ends.
+    /// No message could go early. The queue keeps its original timing.
     Declined,
     #[serde(other)]
     Unknown,
@@ -2308,6 +2332,22 @@ pub struct QueuedMessage {
     /// step: it can no longer be removed, and Send now does not count it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub with_agent: bool,
+    /// Absent on older computers. This says when a message goes. Only
+    /// `with_agent` says whether the computer has already handed it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<QueueTiming>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueTiming {
+    NextStep,
+    NextTurn,
+    AfterCompaction,
+    /// A stop or refusal left the message waiting for the person to send it.
+    Held,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

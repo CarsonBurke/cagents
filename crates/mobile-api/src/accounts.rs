@@ -127,6 +127,9 @@ pub struct SessionLimit {
     /// can't tell the moment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset: Option<String>,
+    /// Whether the conversation goes on by itself once there is usage again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub goes_on: bool,
 }
 
 /// How a conversation that ran out of usage goes on.

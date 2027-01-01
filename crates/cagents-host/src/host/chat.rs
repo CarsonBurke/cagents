@@ -550,11 +550,7 @@ impl TerminalHandoff {
 
     fn require_attached(&self, client: ClientId) -> Result<(), ProtocolError> {
         if !self.subscribers.contains_key(&client) {
-            return Err(ProtocolError::new(
-                ProtocolErrorCode::PermissionDenied,
-                "Client is not attached to this chat",
-                false,
-            ));
+            return Err(not_attached());
         }
         Ok(())
     }
@@ -775,6 +771,14 @@ fn check_launch_account(launch: &chat::Launch) -> Result<(), ProtocolError> {
     .map_err(launch_account_error)
 }
 
+fn not_attached() -> ProtocolError {
+    ProtocolError::new(
+        ProtocolErrorCode::PermissionDenied,
+        chat::failure::NOT_ATTACHED,
+        false,
+    )
+}
+
 fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Record, ProtocolError> {
     let record = state
         .chats
@@ -786,11 +790,7 @@ fn attached(state: &HostState, client: ClientId, id: TerminalId) -> Result<&Reco
         ));
     }
     if !record.has_subscriber(client) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "Client is not attached to this chat",
-            false,
-        ));
+        return Err(not_attached());
     }
     Ok(record)
 }
@@ -809,11 +809,7 @@ fn attached_mut(
         ));
     }
     if !record.has_subscriber(client) {
-        return Err(ProtocolError::new(
-            ProtocolErrorCode::PermissionDenied,
-            "Client is not attached to this chat",
-            false,
-        ));
+        return Err(not_attached());
     }
     Ok(record)
 }

@@ -203,6 +203,12 @@ impl PartialEq for PullRequestDescription {
 }
 impl Eq for PullRequestDescription {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullRequestBranchField {
+    Head,
+    Base,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullRequestDialog {
     pub(super) repository: GitHubRepoKey,

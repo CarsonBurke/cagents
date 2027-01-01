@@ -196,6 +196,19 @@ impl WorktreeRefs {
         like(typed, self.local_names().chain(remote).chain(tags), limit)
     }
 
+    /// Up to `limit` local or remote branch names (without remote prefix) that
+    /// `typed` could mean, keeping branches checked out in worktrees and
+    /// excluding tags — suited to pull request Head and Base pickers.
+    pub fn pull_request_branches_like(&self, typed: &str, limit: usize) -> Vec<String> {
+        let mut names: HashSet<&str> = self.local_names().collect();
+        for reference in &self.refs.remote {
+            if let Some((_, name)) = configured_remote_branch(reference, &self.remotes) {
+                names.insert(name);
+            }
+        }
+        like(typed, names.into_iter(), limit)
+    }
+
     /// Whether `name` resolves to a local tag (not shadowed by a local branch).
     pub fn is_tag(&self, name: &str) -> bool {
         let name = name.trim();
@@ -675,5 +688,34 @@ mod tests {
         value.as_object_mut().unwrap().remove("tags");
         let legacy: WorktreeRefs = serde_json::from_value(value).unwrap();
         assert!(!legacy.is_tag("v1.2.0"));
+    }
+
+    #[test]
+    fn pull_request_branches_like_keeps_checked_out_and_excludes_tags() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = clone(root.path());
+        git(&repo, &["tag", "feat-tag"]);
+        let mut refs = service()
+            .worktree_refs(&repo, &CancellationToken::default())
+            .unwrap();
+        refs.in_use.insert("mine".into());
+        let found = refs.pull_request_branches_like("mi", 10);
+        assert!(found.contains(&"mine".to_owned()), "{found:?}");
+        let remote_found = refs.pull_request_branches_like("thei", 10);
+        assert!(
+            remote_found.contains(&"theirs".to_owned()),
+            "{remote_found:?}"
+        );
+        assert!(
+            !remote_found.iter().any(|name| name.starts_with("origin/")),
+            "{remote_found:?}"
+        );
+        let tag_found = refs.pull_request_branches_like("feat-t", 10);
+        assert!(!tag_found.contains(&"feat-tag".to_owned()), "{tag_found:?}");
+        assert!(
+            !refs
+                .pull_request_branches_like("main", 10)
+                .contains(&"main".to_owned())
+        );
     }
 }

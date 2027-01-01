@@ -21,6 +21,8 @@ pub(super) use types::{MENU_CONTROL_ID, POPOVER_WIDTH, SidebarRoute, sidebar_rou
 const FILE_LIST_SCROLL: &str = "device.files.scroll";
 /// Shown until the open file is edited again.
 const SAVED_ON_DEVICE: &str = "Saved on device";
+/// Shown when the other computer answers an operation with a mismatched reply.
+const UNEXPECTED_DEVICE_REPLY: &str = "Couldn't read the reply from that computer. Try again, or update cagents if the two computers run different versions.";
 /// Why a device isn't asked for something else.
 const WAIT_FOR_OPERATION: &str = "Wait for the current device operation to finish, then try again.";
 /// Over unsaved edits a window that is gone left, for as long as the file is
@@ -212,7 +214,7 @@ pub(super) struct State {
     /// The device chosen for this window while leaving loses changes. The
     /// banner asks about them before anything connects.
     asked_switch: Option<String>,
-    ready_switch: Option<OpenedSwitch>,
+    pub(super) ready_switch: Option<OpenedSwitch>,
     /// Keeps the notice in `ready_switch`'s window that this one is still open.
     held_report: Option<std::sync::Arc<crate::instance::HeldWindowReport>>,
     /// Why the last switch or opening asked for didn't go ahead.
@@ -2512,9 +2514,10 @@ impl Cagents {
         source_token: Option<String>,
     ) -> Task<Message> {
         self.device_ui.ready_switch = Some(opened);
+        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
         let back = self.return_to_switch_source(source_token);
         let Some((slot, held)) = self.held_window(reason) else {
-            return back;
+            return Task::batch([kept, back]);
         };
         let report = cosmic::task::future(async move {
             let destination = slot.clone();
@@ -2530,7 +2533,7 @@ impl Cagents {
             .map(std::sync::Arc::new);
             Message::Device(Action::HeldWindowReported { slot, report })
         });
-        Task::batch([back, report])
+        Task::batch([kept, back, report])
     }
 
     /// What the window that a switch opened is told while this one waits for
@@ -2691,8 +2694,10 @@ impl Cagents {
             format!("{} is no longer in the device list.", device_label(asked)),
         ));
         self.device_ui.asked_switch = None;
-        self.keep_unsent_changes(LeavingBy::SwitchDevice);
-        self.leave_device_banner()
+        Task::batch([
+            self.keep_unsent_changes(LeavingBy::SwitchDevice),
+            self.leave_device_banner(),
+        ])
     }
 
     pub(super) fn update_device(&mut self, action: Action) -> Task<Message> {
@@ -2910,13 +2915,18 @@ impl Cagents {
             }
             Action::StayOnDevice => {
                 self.device_ui.asked_switch = None;
-                return self.leave_device_banner();
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice),
+                    self.leave_device_banner(),
+                ]);
             }
             Action::KeepBothWindows => {
                 self.device_ui.ready_switch = None;
                 self.withdraw_switch_refusal();
-                self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                return self.leave_device_banner();
+                return Task::batch([
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice),
+                    self.leave_device_banner(),
+                ]);
             }
             Action::SwitchDestinationChecked {
                 slot,
@@ -2931,12 +2941,12 @@ impl Cagents {
                     return Task::none();
                 };
                 self.device_ui.busy = false;
-                match result {
+                let kept = match result {
                     Ok(true) => {
                         return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(false) => {
-                        self.keep_unsent_changes(LeavingBy::SwitchDevice);
+                        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
@@ -2947,9 +2957,11 @@ impl Cagents {
                             ),
                             SwitchRefusal::Failed,
                         );
+                        kept
                     }
                     Err(error) => {
                         self.device_ui.ready_switch = Some(opened);
+                        let kept = self.keep_unsent_changes(LeavingBy::SwitchDevice);
                         self.report_switch_refusal(
                             TransientNotice::warning(
                                 Raised::Asked,
@@ -2958,9 +2970,10 @@ impl Cagents {
                             .with_details(error),
                             SwitchRefusal::Failed,
                         );
+                        kept
                     }
-                }
-                return self.open_chrome_popup(chrome_ui::Popup::Notices);
+                };
+                return Task::batch([kept, self.open_chrome_popup(chrome_ui::Popup::Notices)]);
             }
             Action::Configure => {
                 self.device_ui.connecting_for = None;
@@ -3065,21 +3078,26 @@ impl Cagents {
                 if result.is_ok() {
                     self.device_window_opened(&device);
                 }
-                if replace && !matches!(result, Ok(Some(_))) {
-                    self.keep_unsent_changes(LeavingBy::SwitchDevice);
-                }
+                let kept = if replace && !matches!(result, Ok(Some(_))) {
+                    self.keep_unsent_changes(LeavingBy::SwitchDevice)
+                } else {
+                    Task::none()
+                };
                 match result {
                     Ok(Some(opened)) => {
                         return self.leave_for_opened_window(opened, source_token);
                     }
                     Ok(None) => {}
                     Err(OpenFailure::Needs { need, blocked }) => {
-                        return self.update_device_update(device_update_ui::Action::Offer {
-                            device,
-                            need,
-                            blocked,
-                            replace,
-                        });
+                        return Task::batch([
+                            kept,
+                            self.update_device_update(device_update_ui::Action::Offer {
+                                device,
+                                need,
+                                blocked,
+                                replace,
+                            }),
+                        ]);
                     }
                     Err(OpenFailure::Other(error)) => {
                         self.report_switch_refusal(
@@ -3091,7 +3109,7 @@ impl Cagents {
                         self.open_chrome_popup_by_itself(chrome_ui::Popup::Notices);
                     }
                 }
-                return Task::none();
+                return kept;
             }
             Action::Device(index) | Action::OpenDeviceWindow(index) => {
                 let replace = matches!(action, Action::Device(_));
@@ -3873,7 +3891,12 @@ impl Cagents {
                     }
                     Ok(reply @ (Reply::Saved | Reply::SavedUnconfirmed { .. })) => {
                         let Some(Operation::Write { content, .. }) = pending else {
-                            self.device_ui.notice = Some("Unexpected device response".into());
+                            tracing::warn!(
+                                pending = pending.as_ref().map(Operation::kind_name),
+                                reply = reply.kind_name(),
+                                "unexpected device save reply without a pending write"
+                            );
+                            self.device_ui.notice = Some(UNEXPECTED_DEVICE_REPLY.into());
                             return Task::none();
                         };
                         self.device_ui.unconfirmed_save = None;
@@ -3949,7 +3972,14 @@ impl Cagents {
                             kind,
                         });
                     }
-                    Ok(_) => self.device_ui.notice = Some("Unexpected device response".into()),
+                    Ok(other) => {
+                        tracing::warn!(
+                            pending = pending.as_ref().map(Operation::kind_name),
+                            reply = other.kind_name(),
+                            "unexpected device operation reply"
+                        );
+                        self.device_ui.notice = Some(UNEXPECTED_DEVICE_REPLY.into());
+                    }
                 }
                 return Task::none();
             }

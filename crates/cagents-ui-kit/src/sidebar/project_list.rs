@@ -177,8 +177,50 @@ pub(super) struct SidebarProjectsProps {
     /// See [`names_alike_at_the_start`]. Kept rather than the pane's width,
     /// so dragging the pane's edge rebuilds the list only as a name changes
     /// how it is shortened.
-    names_alike: BTreeSet<ProjectId>,
+    names_alike: NamesAlike,
     projects: ProjectsProp,
+}
+
+#[derive(Debug, Clone)]
+struct NamesAlike(std::sync::Arc<BTreeSet<ProjectId>>);
+
+impl PartialEq for NamesAlike {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+    }
+}
+
+impl Eq for NamesAlike {}
+
+impl NamesAlike {
+    fn empty() -> Self {
+        Self(std::sync::Arc::new(BTreeSet::new()))
+    }
+
+    fn contains(&self, id: &ProjectId) -> bool {
+        self.0.contains(id)
+    }
+
+    fn cached(projects: &SharedRevisioned<Vec<SidebarProject>>, width: f32) -> Self {
+        let shown = names_shown_width(width);
+        let revision = SharedRevisioned::revision(projects);
+        thread_local! {
+            static CACHE: std::cell::RefCell<Option<(u64, usize, std::sync::Arc<BTreeSet<ProjectId>>)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some((cached_rev, cached_shown, set)) = slot.as_ref()
+                && *cached_rev == revision
+                && *cached_shown == shown
+            {
+                return Self(std::sync::Arc::clone(set));
+            }
+            let set = std::sync::Arc::new(names_alike_at_the_start(projects, width));
+            *slot = Some((revision, shown, std::sync::Arc::clone(&set)));
+            Self(set)
+        })
+    }
 }
 
 impl SidebarProjectsProps {
@@ -206,7 +248,7 @@ impl SidebarProjectsProps {
             other_folders: FastEq(model.other_folders.clone()),
             project_ranks: FastEq(model.project_ranks.clone()),
             external_editors: FastEq(model.external_editors.clone()),
-            names_alike: BTreeSet::new(),
+            names_alike: NamesAlike::empty(),
             projects: ProjectsProp {
                 projects: model.projects.clone(),
                 checkout_status: compact || state.nav.default_worktree_display().shows_checkouts(),
@@ -218,7 +260,7 @@ impl SidebarProjectsProps {
     /// read apart. The rail draws no names.
     fn with_width(mut self, width: f32) -> Self {
         if !self.compact {
-            self.names_alike = names_alike_at_the_start(&self.projects.projects, width);
+            self.names_alike = NamesAlike::cached(&self.projects.projects, width);
         }
         self
     }
@@ -1220,14 +1262,17 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         }
     }
     let query = project_filter_query(nav, compact);
+    let prepared = (!query.is_empty()).then(|| crate::search_match::PreparedQuery::new(&query));
     let unavailable = props
         .unavailable_projects
         .iter()
         .filter(|project| {
-            query.is_empty()
-                || search_score(&fold(&project.name), query.as_ref()).is_some()
-                || search_score(&fold(&project.repository.to_string_lossy()), query.as_ref())
-                    .is_some()
+            prepared.as_ref().is_none_or(|prepared| {
+                prepared.score(&fold(&project.name)).is_some()
+                    || prepared
+                        .score(&fold(&project.repository.to_string_lossy()))
+                        .is_some()
+            })
         })
         .collect::<Vec<_>>();
     let other_folders = other_folder_rows(&props.other_folders, nav, compact);
@@ -1237,6 +1282,7 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         in_progress_section(
             &in_progress,
             nav,
+            &props.names_alike.0,
             props.drawn_followed_card,
             compact,
             modal_open,
@@ -1246,6 +1292,12 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
     // Search results are revealed while their input is available, including
     // the compact popover. Otherwise preserve explicit project collapses.
     let searching = (!compact || nav.controls_expanded) && !nav.query.trim().is_empty();
+    // A search lists projects by how well they match, which no move changes.
+    let reorderable = !compact && !searching;
+    let movable = reorderable && projects.len() > 1;
+    for project in &mut projects {
+        project.movable = movable;
+    }
     // A search or a filter with no match has its own way back, which how the
     // first project stands must not take the place of.
     let whole_list = !searching && nav.filter == SidebarFilter::All;
@@ -1354,10 +1406,17 @@ pub(super) fn build_project_list(props: &SidebarProjectsProps) -> Element<'stati
         // filter or a search leaves no such gap: it found these panes.
         whole_list.then(without_projects)
     } else {
+        let all = &props.projects.projects;
+        let beyond = projects
+            .last()
+            .and_then(|last| all.iter().position(|entry| entry.id == last.project.id))
+            .and_then(|last| all.get(last + 1))
+            .map(|entry| entry.id);
         Some(RowInteraction::projects(
             column.into(),
             ids,
-            !modal_open && !compact,
+            beyond,
+            !modal_open && reorderable,
             sticky_viewport.clone(),
         ))
     };
@@ -1818,8 +1877,20 @@ pub(super) fn project_header_row<'a>(
     commands: Vec<Element<'a, SidebarAction>>,
     disclosure: Element<'a, SidebarAction>,
 ) -> Element<'a, SidebarAction> {
+    widget::row::with_children(vec![revealed_commands(identity, commands), disclosure])
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .into()
+}
+
+/// A project's `identity` row, whose `commands` show over its trailing edge
+/// while the pointer or the keyboard is on it.
+fn revealed_commands<'a>(
+    identity: Element<'a, SidebarAction>,
+    commands: Vec<Element<'a, SidebarAction>>,
+) -> Element<'a, SidebarAction> {
     let reserve = commands.len() as f32 * ICON_CONTROL_SIZE;
-    let identity = RowInteraction::actions(
+    RowInteraction::actions(
         identity,
         widget::container(
             widget::row::with_children(commands)
@@ -1829,11 +1900,32 @@ pub(super) fn project_header_row<'a>(
         .align_right(Length::Fill)
         .into(),
         reserve,
-    );
-    widget::row::with_children(vec![identity, disclosure])
-        .align_y(Alignment::Center)
-        .width(Length::Fill)
-        .into()
+    )
+}
+
+/// What a project is moved by, as an inspector's section is by its own: a
+/// drag, or Alt with an arrow key.
+pub(super) fn project_grip(
+    project: &SidebarProject,
+    modal_open: bool,
+) -> Element<'static, SidebarAction> {
+    let button = crate::ui_controls::icon_button(
+        Icon::Grip,
+        // Not a shortcut the reader can rebind, so it is described rather
+        // than shown.
+        crate::interaction::RichTip::new(format!("Move {}", project.name))
+            .note("Drag to reorder, or press Alt with an arrow key."),
+    )
+    .id(project_grip_id(project.id))
+    .name(format!(
+        "Move {} project, Alt with an arrow key",
+        project.name
+    ))
+    .on_press_maybe(gated(
+        SidebarAction::FocusProjectGrip(project.id),
+        modal_open,
+    ));
+    crate::section_reorder::grip(button, project.id)
 }
 
 /// What a folded project holds, as its tooltip and accessible name say it:
@@ -1871,6 +1963,9 @@ pub(super) struct ProjectIdentityDetails<'a> {
     background: Option<&'a str>,
     /// Where its name gives way when it does not fit.
     name_edge: crate::ui_controls::FadeEdge,
+    /// How much of the header what follows its name takes up while the pointer
+    /// or the keyboard is on it.
+    rest: f32,
 }
 
 /// A project header's identity row: its icon and its name, across the whole
@@ -1952,7 +2047,11 @@ pub(super) fn project_identity_row(
         tip.push('\n');
         tip.push_str(line);
     }
-    grid.mount(crate::interaction::tooltip_beside(control, tip))
+    grid.mount(crate::interaction::tooltip_beside_row(
+        control,
+        tip,
+        details.rest,
+    ))
 }
 
 /// A project's heading `row`, saying whether the project is open where
@@ -2022,15 +2121,19 @@ fn name_label(
 /// An estimate, since the names are not laid out yet. It errs towards
 /// keeping the end, as names alike at their start differ at it, and a name
 /// that fits is drawn whole either way.
-pub(super) fn names_alike_at_the_start(
-    projects: &[SidebarProject],
-    width: f32,
-) -> BTreeSet<ProjectId> {
+fn names_shown_width(width: f32) -> usize {
     /// What a header draws beside its name, with the stretch that fades.
     const BESIDE: f32 = 104.0;
     /// A character of a name, on average, in the usual interface fonts.
     const CHARACTER: f32 = 7.2;
-    let shown = ((width - BESIDE) / CHARACTER).max(1.0) as usize;
+    ((width - BESIDE) / CHARACTER).max(1.0) as usize
+}
+
+pub(super) fn names_alike_at_the_start(
+    projects: &[SidebarProject],
+    width: f32,
+) -> BTreeSet<ProjectId> {
+    let shown = names_shown_width(width);
     let mut names: Vec<_> = projects
         .iter()
         .filter(|project| project.name.chars().nth(shown).is_some())
@@ -2182,7 +2285,7 @@ fn request_rows(
             )
         };
         let description = format!(
-            "Review the request to schedule {}. {}",
+            "Review the request to create bot {}. {}",
             request.name, request.origin
         );
         let control = grid
@@ -2312,6 +2415,7 @@ fn operation_accessible_name(operation: &WorktreeOperationRow) -> String {
 /// already names the outage, and a read now could only fail the same way.
 fn unreachable_project<'a>(
     project: &'a SidebarProject,
+    movable: bool,
     nav: &NavigationListState,
     stand_in: StandIn<'a>,
     compact: bool,
@@ -2347,6 +2451,7 @@ fn unreachable_project<'a>(
             open_id: Some(chrome.open_id.clone()),
             retry_id: Some(chrome.retry_id.clone()),
             selection: Some(SelectionRow::Project(project.id)),
+            grip: movable.then(|| project_grip(project, modal_open)),
             operations: {
                 let requests = request_rows(nav.project_requests(project.id), compact, modal_open);
                 if compact {
@@ -2402,6 +2507,7 @@ fn unavailable_project(
             open_id: None,
             retry_id: None,
             selection: None,
+            grip: None,
             operations: Vec::new(),
         },
         nav,
@@ -2434,6 +2540,8 @@ struct StandInRow<'a> {
     open_id: Option<Id>,
     retry_id: Option<Id>,
     selection: Option<SelectionRow>,
+    /// What moves the project, while it can move.
+    grip: Option<Element<'static, SidebarAction>>,
     /// The project's worktree operations, already laid out for the mode.
     operations: Vec<Element<'static, SidebarAction>>,
 }
@@ -2496,10 +2604,15 @@ fn stand_in_row(
     if let Some(id) = row.open_id {
         control = control.id(id);
     }
-    let control = grid.mount(crate::interaction::tooltip_beside(
+    let control = grid.mount(crate::interaction::tooltip_beside_row(
         control,
         description.clone(),
+        row.grip.as_ref().map_or(0.0, |_| ICON_CONTROL_SIZE),
     ));
+    let control = match row.grip {
+        Some(grip) => revealed_commands(control, vec![grip]),
+        None => control,
+    };
     let control = stand_in_menu(control, retry.clone(), close_panes.clone(), remove.clone());
     let header = match row.selection {
         Some(selection) => RowInteraction::selectable(control, selection, nav, !modal_open),
@@ -2545,9 +2658,9 @@ fn stand_in_row(
         details = details.push(operation);
     }
     // Grouped like every other project row, because the enclosing list
-    // hit-tests each row's header through `sticky_header_bounds` whether the
-    // row pins its header or not, and an ungrouped row would put the drag
-    // origin over the reason and the retry once it scrolled past the top.
+    // places what is dropped by each row's `sticky_header_bounds` whether the
+    // row pins its header or not, and an ungrouped row would put its place
+    // over the reason and the retry once it scrolled past the top.
     RowInteraction::group(header, details.into(), sticky_viewport)
 }
 
@@ -2889,8 +3002,7 @@ pub(super) fn ordered_members<T>(
     }
     if nav.worktree_display(project.id) != crate::settings::SidebarWorktrees::Expanded {
         // Stable partition preserves the relative channel and worktree orders.
-        let primary = primary_worktree_id(project);
-        members.sort_by_key(|entry| member_is_grouped(primary, row(entry)));
+        super::chrome::stable_partition_grouped(members, project, row);
     }
 }
 
@@ -2904,24 +3016,53 @@ enum Member {
 }
 
 impl Member {
+    /// Where `item` is in the slice it was borrowed from.
+    fn place<T>(items: &[T], item: &T) -> usize {
+        let offset = std::ptr::from_ref(item).addr() - items.as_ptr().addr();
+        let place = offset / size_of::<T>();
+        debug_assert!(std::ptr::eq(&items[place], item));
+        place
+    }
+
     /// The rows `listed` has, one kind after another.
     fn all(listed: &FilteredProject<'_>) -> Vec<Self> {
-        /// Where `item` is in the slice it was borrowed from.
-        fn place<T>(items: &[T], item: &T) -> usize {
-            let offset = std::ptr::from_ref(item).addr() - items.as_ptr().addr();
-            let place = offset / size_of::<T>();
-            debug_assert!(std::ptr::eq(&items[place], item));
-            place
-        }
         let project = listed.project;
         let channels = listed.channels.iter();
         let worktrees = listed.worktrees.iter();
         let cards = listed.cards.iter();
         channels
-            .map(|channel| Self::Channel(place(&project.channels, channel)))
-            .chain(worktrees.map(|row| Self::Worktree(place(&project.worktrees, row))))
-            .chain(cards.map(|card| Self::Card(place(&project.panes, card))))
+            .map(|channel| Self::Channel(Self::place(&project.channels, channel)))
+            .chain(worktrees.map(|row| Self::Worktree(Self::place(&project.worktrees, row))))
+            .chain(cards.map(|card| Self::Card(Self::place(&project.panes, card))))
             .collect()
+    }
+
+    /// The rows `listed` has while a search is active, merged from their
+    /// already-ranked lists in O(N) without rescoring or sorting.
+    fn all_ranked(listed: &FilteredProject<'_>) -> Vec<Self> {
+        let project = listed.project;
+        super::chrome::merge_ranked_members(
+            listed
+                .channels
+                .iter()
+                .zip(&listed.channel_ranks)
+                .map(|(channel, &rank)| {
+                    (Self::Channel(Self::place(&project.channels, channel)), rank)
+                }),
+            listed
+                .worktrees
+                .iter()
+                .zip(&listed.worktree_ranks)
+                .map(|(row, &rank)| (Self::Worktree(Self::place(&project.worktrees, row)), rank)),
+            listed
+                .cards
+                .iter()
+                .zip(&listed.card_ranks)
+                .map(|(card, &rank)| (Self::Card(Self::place(&project.panes, card)), rank)),
+            project,
+            listed.nav,
+            |member| member.row(project),
+        )
     }
 
     fn row(self, project: &SidebarProject) -> SelectionRow {
@@ -2929,6 +3070,16 @@ impl Member {
             Self::Channel(at) => SelectionRow::Channel(project.channels[at].id),
             Self::Worktree(at) => SelectionRow::Worktree(project.id, project.worktrees[at].id),
             Self::Card(at) => SelectionRow::Card(project.panes[at].id),
+        }
+    }
+
+    fn focus_id(self, project: &SidebarProject) -> Id {
+        match self {
+            Self::Channel(at) => project.channels[at].open_id.clone(),
+            Self::Worktree(at) => {
+                worktree_row_id("worktree.open", project.id, project.worktrees[at].id)
+            }
+            Self::Card(at) => project.panes[at].open_id.clone(),
         }
     }
 }
@@ -2960,7 +3111,7 @@ impl MemberViews<'_> {
         let (content, deletion) = match member {
             Member::Channel(at) => {
                 let channel = &project.channels[at];
-                let content = channel_view(
+                let content = retained_channel_view(
                     project,
                     channel,
                     nav.channel_listing(channel),
@@ -2968,10 +3119,11 @@ impl MemberViews<'_> {
                     modal_open,
                     false,
                     selected,
-                    &nav.query,
+                    Arc::from(nav.query.as_str()),
                     nav.channel_offers(channel.id),
                 );
-                (content, &channel.deletion)
+                let enabled = !modal_open && channel.deletion != Some(RowDeletion::Deleting);
+                return RowInteraction::channel(content, channel, nav, enabled);
             }
             Member::Worktree(at) => {
                 let worktree = &project.worktrees[at];
@@ -3017,12 +3169,31 @@ pub(super) struct FoundIn<'a> {
     top: f32,
 }
 
+fn selection_row_culled_key(row: SelectionRow) -> u64 {
+    const fn mix(mut x: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let fold_uuid = |uuid: uuid::Uuid| -> u64 {
+        let bits = uuid.as_u128();
+        mix(bits as u64 ^ (bits >> 64) as u64)
+    };
+    match row {
+        SelectionRow::Project(id) => mix(1 ^ fold_uuid(id.as_uuid())),
+        SelectionRow::Channel(id) => mix(2 ^ fold_uuid(id.as_uuid())),
+        SelectionRow::Worktree(project, id) => {
+            mix(3 ^ fold_uuid(project.as_uuid()).rotate_left(17) ^ fold_uuid(id.as_uuid()))
+        }
+        SelectionRow::Card(id) => mix(4 ^ fold_uuid(id.as_uuid())),
+    }
+}
+
 fn found_rows(
     members: Vec<Member>,
     views: &MemberViews<'_>,
     list: FoundIn<'_>,
 ) -> Element<'static, SidebarAction> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
     let MemberViews {
         project,
         selection,
@@ -3030,12 +3201,10 @@ fn found_rows(
         ..
     } = *views;
     let selected_undeletable = views.menus.selected_undeletable;
-    let rows: Vec<_> = members.iter().map(|member| member.row(project)).collect();
-    let keys = rows.iter().map(|row| {
-        let mut hasher = DefaultHasher::new();
-        row.hash(&mut hasher);
-        hasher.finish()
-    });
+    let keys: Vec<u64> = members
+        .iter()
+        .map(|member| selection_row_culled_key(member.row(project)))
+        .collect();
     let props = Rc::clone(list.props);
     let project = props
         .projects
@@ -3043,19 +3212,22 @@ fn found_rows(
         .iter()
         .position(|listed| listed.id == project.id)
         .expect("the project is one of the list's");
-    let column = crate::ui_controls::culled_column(keys.collect(), move |at| {
+    let members = Rc::new(members);
+    let build_props = Rc::clone(&props);
+    let build_members = Rc::clone(&members);
+    let column = crate::ui_controls::culled_column(keys, move |at| {
         MemberViews {
-            project: &props.projects.projects[project],
-            nav: &props.nav,
+            project: &build_props.projects.projects[project],
+            nav: &build_props.nav,
             menus: ProjectMenus {
                 selected_undeletable,
-                ..props.project_menus()
+                ..build_props.project_menus()
             },
             selection,
-            drawn_followed_card: props.drawn_followed_card,
+            drawn_followed_card: build_props.drawn_followed_card,
             modal_open,
         }
-        .view(members[at])
+        .view(build_members[at])
     })
     .estimate(WORKTREE_ROW_HEIGHT)
     .section(list.top + PROJECT_HEADER_HEIGHT);
@@ -3064,7 +3236,7 @@ fn found_rows(
         column.into()
     } else {
         column
-            .controls(move |at| selection_row_focus_id(rows[at]))
+            .controls(move |at| members[at].focus_id(&props.projects.projects[project]))
             .into()
     }
 }
@@ -3165,7 +3337,15 @@ pub(super) fn project_view<'a>(
     let chrome = &entity.chrome;
     let project_id = entity.id;
     if let Some(stand_in) = entity.stand_in() {
-        return unreachable_project(entity, nav, stand_in, compact, modal_open, sticky_viewport);
+        return unreachable_project(
+            entity,
+            project.movable,
+            nav,
+            stand_in,
+            compact,
+            modal_open,
+            sticky_viewport,
+        );
     }
     let selection = header_selection(entity, nav, project.drawn_followed_card, selection);
     if compact {
@@ -3225,23 +3405,6 @@ pub(super) fn project_view<'a>(
         folded_contents(entity.channels.len(), others, noun)
     });
     let heading_folds = navigation::heading_folds(entity, listed);
-    let project_identity = project_identity_row(
-        entity,
-        selection == Some(SidebarSelection::Project(project_id)),
-        modal_open,
-        false,
-        &nav.query,
-        ProjectIdentityDetails {
-            contents: contents.as_deref(),
-            listed,
-            scheduled,
-            attention: header_attention,
-            unfinished,
-            background,
-            name_edge: project.name_edge,
-        },
-    );
-    let project_identity = folding_heading(project_identity, heading_folds, expanded);
 
     // A search shows what it finds whether or not the project is folded, so
     // folding would do nothing but surprise the person once it ends. Where
@@ -3269,28 +3432,12 @@ pub(super) fn project_view<'a>(
             .height(Length::Fixed(ICON_CONTROL_SIZE))
             .into()
     };
-    let add_worktree = icon_action(
-        Icon::WorktreeAdd,
-        chrome.new_worktree_name.to_string(),
-        gated(
-            SidebarAction::NewWorktree {
-                project_id,
-                repository: entity.repository.clone(),
-            },
-            modal_open,
-        ),
-        chrome.new_worktree_id.clone(),
-    );
     let add_channel = icon_action(
         Icon::ChannelAdd,
         chrome.new_channel_name.to_string(),
         gated(SidebarAction::NewChannel { project_id }, modal_open),
         chrome.new_channel_id.clone(),
     );
-    let mut identity = widget::row::with_children(vec![project_identity])
-        .spacing(space::XS)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
     // The indicator sits beside the header's control rather than in it, and
     // its name already says it, so assistive technology hears it once, as
     // part of the control it describes. The adjacent identity's tooltip shows
@@ -3315,26 +3462,49 @@ pub(super) fn project_view<'a>(
     } else {
         folded_project_indicator(header_attention)
     };
-    if let Some(indicator) = indicator.or_else(|| {
+    let indicator = indicator.or_else(|| {
         scheduled.map(|scheduled| {
             crate::interaction::tooltip(scheduled_status().element, scheduled_line(scheduled))
         })
-    }) {
+    });
+    let failure = entity.read_failure();
+    let commands = project
+        .movable
+        .then(|| project_grip(entity, modal_open))
+        .into_iter()
+        // A new channel needs the folder that could not be read.
+        .chain(failure.is_none().then_some(add_channel))
+        .collect::<Vec<_>>();
+    let controls = commands.len() + 1;
+    let project_identity = project_identity_row(
+        entity,
+        selection == Some(SidebarSelection::Project(project_id)),
+        modal_open,
+        false,
+        &nav.query,
+        ProjectIdentityDetails {
+            contents: contents.as_deref(),
+            listed,
+            scheduled,
+            attention: header_attention,
+            unfinished,
+            background,
+            name_edge: project.name_edge,
+            rest: controls as f32 * ICON_CONTROL_SIZE
+                + indicator
+                    .as_ref()
+                    .map_or(0.0, |_| space::XS + ROW_STATUS_WIDTH),
+        },
+    );
+    let project_identity = folding_heading(project_identity, heading_folds, expanded);
+    let mut identity = widget::row::with_children(vec![project_identity])
+        .spacing(space::XS)
+        .align_y(Alignment::Center)
+        .width(Length::Fill);
+    if let Some(indicator) = indicator {
         identity = identity.push(crate::ui_controls::decorative(indicator));
     }
-    let failure = entity.read_failure();
-    let header = project_header_row(
-        identity.into(),
-        // A new channel or worktree needs the folder that could not be read.
-        if failure.is_some() {
-            Vec::new()
-        } else if entity.kind == ProjectKind::Git {
-            vec![add_channel, add_worktree]
-        } else {
-            vec![add_channel]
-        },
-        disclosure,
-    );
+    let header = project_header_row(identity.into(), commands, disclosure);
     let header = project_menu(header, project, modal_open);
     let header =
         RowInteraction::selectable(header, SelectionRow::Project(project_id), nav, !modal_open);
@@ -3392,10 +3562,15 @@ pub(super) fn project_view<'a>(
             drawn_followed_card: project.drawn_followed_card,
             modal_open,
         };
-        let mut members = Member::all(project);
-        ordered_members(&mut members, entity, nav, false, |member| {
-            member.row(entity)
-        });
+        let members = if !project_filter_query(nav, false).is_empty() {
+            Member::all_ranked(project)
+        } else {
+            let mut members = Member::all(project);
+            ordered_members(&mut members, entity, nav, false, |member| {
+                member.row(entity)
+            });
+            members
+        };
         if let Some(found) = found {
             column = column.push(found_rows(members, &views, found));
         } else if has_worktree_group(entity, nav) {
@@ -3646,42 +3821,52 @@ fn compact_project<'a>(
     {
         column = column.push(row);
     }
-    let mut members = Vec::new();
-    let drawn_channels: Vec<&SidebarChannel> = project
+    let searching_compact = !project_filter_query(nav, true).is_empty();
+    let drawn_channels: Vec<(&SidebarChannel, usize)> = project
         .channels
         .iter()
-        .copied()
-        .filter(|channel| expanded && compact_rail_shows_channel(nav, channel))
+        .enumerate()
+        .filter(|(_, channel)| expanded && compact_rail_shows_channel(nav, channel))
+        .map(|(index, &channel)| {
+            (
+                channel,
+                project
+                    .channel_ranks
+                    .get(index)
+                    .copied()
+                    .unwrap_or(usize::MAX),
+            )
+        })
         .collect();
-    for channel in &drawn_channels {
-        members.push((
-            SelectionRow::Channel(channel.id),
-            RowInteraction::selectable(
-                channel_view(
-                    entity,
-                    channel,
-                    nav.channel_listing(channel),
-                    nav.shown_attention(channel.attention),
-                    modal_open,
-                    true,
-                    nav.rows.group_size(SelectionRow::Channel(channel.id)),
-                    &nav.query,
-                    nav.channel_offers(channel.id),
-                ),
-                SelectionRow::Channel(channel.id),
-                nav,
-                !modal_open && channel.deletion != Some(RowDeletion::Deleting),
+    let query: Arc<str> = Arc::from(nav.query.as_str());
+    let channel_elements = drawn_channels.iter().map(|&(channel, rank)| {
+        let row = SelectionRow::Channel(channel.id);
+        let element = RowInteraction::channel(
+            retained_channel_view(
+                entity,
+                channel,
+                nav.channel_listing(channel),
+                nav.shown_attention(channel.attention),
+                modal_open,
+                true,
+                nav.rows.group_size(row),
+                Arc::clone(&query),
+                nav.channel_offers(channel.id),
             ),
-        ));
-    }
-    for &worktree in project
+            channel,
+            nav,
+            !modal_open && channel.deletion != Some(RowDeletion::Deleting),
+        );
+        ((row, element), rank)
+    });
+    let worktree_elements = project
         .worktrees
         .iter()
-        .filter(|worktree| expanded && compact_rail_shows_worktree(nav, entity.id, worktree))
-    {
-        members.push((
-            SelectionRow::Worktree(entity.id, worktree.id),
-            RowInteraction::selectable(
+        .enumerate()
+        .filter(|(_, worktree)| expanded && compact_rail_shows_worktree(nav, entity.id, worktree))
+        .map(|(index, &worktree)| {
+            let row = SelectionRow::Worktree(entity.id, worktree.id);
+            let element = RowInteraction::selectable(
                 worktree_view(
                     entity,
                     worktree,
@@ -3692,31 +3877,62 @@ fn compact_project<'a>(
                     project.menus,
                     nav.worktree_row_state(entity.id, worktree.id),
                     true,
-                    nav.rows
-                        .group_size(SelectionRow::Worktree(entity.id, worktree.id)),
+                    nav.rows.group_size(row),
                     &nav.query,
                     !nav.hide_worktree_changes_icons,
                 ),
-                SelectionRow::Worktree(entity.id, worktree.id),
+                row,
                 nav,
                 !modal_open && worktree.deletion != Some(RowDeletion::Deleting),
-            ),
-        ));
-    }
-    for card in project.cards.iter().filter(|_| expanded) {
-        members.push((
-            SelectionRow::Card(card.id),
-            card_view(
-                Some(entity),
-                card,
-                nav,
-                project.drawn_followed_card,
-                modal_open,
-                true,
-            ),
-        ));
-    }
-    ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
+            );
+            let rank = project
+                .worktree_ranks
+                .get(index)
+                .copied()
+                .unwrap_or(usize::MAX);
+            ((row, element), rank)
+        });
+    let card_elements =
+        project
+            .cards
+            .iter()
+            .enumerate()
+            .filter(|_| expanded)
+            .map(|(index, &card)| {
+                let row = SelectionRow::Card(card.id);
+                let element = card_view(
+                    Some(entity),
+                    card,
+                    nav,
+                    project.drawn_followed_card,
+                    modal_open,
+                    true,
+                );
+                let rank = project.card_ranks.get(index).copied().unwrap_or(usize::MAX);
+                ((row, element), rank)
+            });
+    let members = if searching_compact {
+        super::chrome::merge_ranked_members(
+            channel_elements,
+            worktree_elements,
+            card_elements,
+            entity,
+            nav,
+            |(row, _)| *row,
+        )
+    } else {
+        let mut members: Vec<_> = channel_elements
+            .chain(worktree_elements)
+            .chain(card_elements)
+            .map(|(entry, _)| entry)
+            .collect();
+        ordered_members(&mut members, entity, nav, true, |(row, _)| *row);
+        members
+    };
+    let drawn_channels: Vec<&SidebarChannel> = drawn_channels
+        .into_iter()
+        .map(|(channel, _)| channel)
+        .collect();
     let has_children = !members.is_empty() || !entity.operations.is_empty() || !requests.is_empty();
     // Drawn children carry their own badges, so only an empty group needs
     // the full project aggregate. In All, a Folder root has no row of its
@@ -4597,9 +4813,88 @@ fn with_deletion_name(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct ChannelRowProps {
+    open: navigation::Activation,
+    channel: SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: Arc<str>,
+    offers: ChannelOffers,
+}
+
+fn build_retained_channel_row(props: &ChannelRowProps) -> Element<'static, SidebarAction> {
+    channel_view_with_open(
+        props.open.clone(),
+        &props.channel,
+        props.listing,
+        props.attention,
+        props.modal_open,
+        props.compact,
+        props.selection_count,
+        &props.query,
+        props.offers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn retained_channel_view(
+    project: &SidebarProject,
+    channel: &SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: Arc<str>,
+    offers: ChannelOffers,
+) -> Element<'static, SidebarAction> {
+    let props = ChannelRowProps {
+        open: navigation::Activation::open(navigation::Current::Channel(project, channel)),
+        channel: channel.clone(),
+        listing,
+        attention,
+        modal_open,
+        compact,
+        selection_count,
+        query,
+        offers,
+    };
+    crate::retained_subtree::view_pure_row(props, build_retained_channel_row)
+}
+
 /// `attention` is the news the row draws; see [`SidebarState::shown_attention`].
+#[cfg(test)]
 pub(super) fn channel_view(
     project: &SidebarProject,
+    channel: &SidebarChannel,
+    listing: Listing,
+    attention: AttentionSummary,
+    modal_open: bool,
+    compact: bool,
+    selection_count: Option<usize>,
+    query: &str,
+    offers: ChannelOffers,
+) -> Element<'static, SidebarAction> {
+    channel_view_with_open(
+        navigation::Activation::open(navigation::Current::Channel(project, channel)),
+        channel,
+        listing,
+        attention,
+        modal_open,
+        compact,
+        selection_count,
+        query,
+        offers,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn channel_view_with_open(
+    open: navigation::Activation,
     channel: &SidebarChannel,
     listing: Listing,
     attention: AttentionSummary,
@@ -4690,10 +4985,7 @@ pub(super) fn channel_view(
             &channel.title,
             deletion,
         ))
-        .on_press_maybe(gated(
-            row_open(navigation::Current::Channel(project, channel)),
-            inert,
-        ))
+        .on_press_maybe(gated(SidebarAction::ActivateRow(open), inert))
         .acts_on_press(true);
     let controls = failed_deletion_controls(
         deletion,
@@ -4751,6 +5043,7 @@ pub(super) fn channel_view(
             channel.id,
             inert,
             selection_count,
+            attention.unread != 0,
             channel.unfinished.as_ref().is_some_and(|left| left.settles),
             offers,
         )),
@@ -5117,10 +5410,12 @@ fn other_folders_section(
 /// The Attention list's last section, Working: channels and panes whose agents are
 /// working and need nothing from the user yet. They are worth knowing about
 /// but not acting on, so they sit below everything that is, folded under one
-/// header until the user opens it, whose spinner says work goes on.
+/// header until the user opens it, whose spinner says work goes on. Open, the
+/// rows stand under the name of their project, as the list's own do.
 pub(super) fn in_progress_section(
     rows: &[InProgressRow<'_>],
     nav: &NavigationListState,
+    names_alike: &BTreeSet<ProjectId>,
     drawn_followed_card: Option<CardId>,
     compact: bool,
     modal_open: bool,
@@ -5156,25 +5451,23 @@ pub(super) fn in_progress_section(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        // Folded, the spinner says the hidden rows are still at work. Open,
-        // each has its own, and the header's stands still.
-        let mark: Element<'static, SidebarAction> = if collapsed {
-            crate::ui_controls::activity_spinner(
-                f32::from(CHILD_ROW_ICON_SIZE),
-                design::activity_color,
+        // Folded, the spinner says the hidden rows are still at work, before
+        // the chevron as the Worktrees header's status is. Open, each row has
+        // its own.
+        let mark = collapsed.then(|| {
+            crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
+        });
+        widget::row::with_capacity(3)
+            .align_y(Alignment::Center)
+            .height(Length::Fill)
+            .spacing(grid.gutter())
+            .push(label)
+            .push(mark.map(in_slot))
+            .push(
+                widget::container(glyph)
+                    .center_x(Length::Fixed(ROW_ICON_WIDTH))
+                    .center_y(Length::Fill),
             )
-        } else {
-            Icon::AgentWorking
-                .handle()
-                .icon()
-                .size(CHILD_ROW_ICON_SIZE)
-                .into()
-        };
-        grid.content(mark, Some(label.into()), None).push(
-            widget::container(glyph)
-                .center_x(Length::Fixed(ROW_ICON_WIDTH))
-                .center_y(Length::Fill),
-        )
     };
     let tip = format!("{} {name}", if collapsed { "Expand" } else { "Collapse" });
     let header = grid
@@ -5190,7 +5483,15 @@ pub(super) fn in_progress_section(
             compact,
         )));
     if !collapsed {
+        let mut above = None;
         for row in rows {
+            // What starts working while the pointer holds the list comes
+            // last, so a project can be named again there until it settles.
+            let project = row.project.map(|project| project.id);
+            if !compact && above != Some(project) {
+                column = column.push(in_progress_heading(row.project, names_alike));
+            }
+            above = Some(project);
             column = column.push(in_progress_row(
                 *row,
                 nav,
@@ -5207,10 +5508,32 @@ pub(super) fn in_progress_section(
     }
 }
 
+/// The project whose Working rows follow, or that they are in none. It only
+/// names them: the project's own row is what opens and folds it.
+fn in_progress_heading(
+    project: Option<&SidebarProject>,
+    names_alike: &BTreeSet<ProjectId>,
+) -> Element<'static, SidebarAction> {
+    let (name, edge) = match project {
+        Some(project) if names_alike.contains(&project.id) => {
+            (project.name.clone(), crate::ui_controls::FadeEdge::Start)
+        }
+        Some(project) => (project.name.clone(), crate::ui_controls::FadeEdge::End),
+        None => (OTHER_FOLDERS.to_owned(), crate::ui_controls::FadeEdge::End),
+    };
+    widget::container(
+        crate::ui_controls::FadeText::section_heading(name)
+            .edge(edge)
+            .width(Length::Fill),
+    )
+    .padding([space::XS, ROW_GUTTER])
+    .into()
+}
+
 /// A "Working" row, drawn like the row it stands for: its kind, its
-/// title and where it is, and its work in the indicator slot. The section
-/// gathers rows from every project, so the place names the project, and for
-/// a pane also its checkout: "Claude Code · cagents › fix-sidebar".
+/// title and, for a pane, its checkout, and its work in the indicator slot.
+/// The heading above names its project, which its accessible name says too, as
+/// does its tooltip where the row is cut: "Claude Code · cagents › fix-sidebar".
 fn in_progress_row(
     row: InProgressRow<'_>,
     nav: &NavigationListState,
@@ -5220,6 +5543,7 @@ fn in_progress_row(
 ) -> Element<'static, SidebarAction> {
     let grid = RowGrid::child(compact);
     let place = row.place();
+    let within = row.within();
     let shown = if compact {
         NameShown::none()
     } else {
@@ -5294,7 +5618,7 @@ fn in_progress_row(
             glyph,
             Some(titled_label(
                 title,
-                Some(&place),
+                within,
                 &nav.query,
                 RowInk::Full,
                 TitleWeight::Row,
@@ -5327,25 +5651,36 @@ fn in_progress_row(
         tip,
         String::new(),
     ));
-    let control = match row.item {
-        InProgressItem::Channel(channel) => channel_context_controls(
-            control,
-            channel.id,
-            modal_open,
-            nav.rows.group_size(SelectionRow::Channel(channel.id)),
-            channel.unfinished.as_ref().is_some_and(|left| left.settles),
-            nav.channel_offers(channel.id),
-        ),
-        InProgressItem::Card(card) => card_context_controls(
-            control,
-            card.id,
-            modal_open,
-            nav.row_unfinished(ChatRow::Card(card.id))
-                .is_some_and(|left| left.settles),
-            nav.opens_in_new_slot(SelectionRow::Card(card.id)),
-        ),
-    };
-    RowInteraction::selectable(control, row.row(), nav, !modal_open)
+    match row.item {
+        InProgressItem::Channel(channel) => {
+            let control = channel_context_controls(
+                control,
+                channel.id,
+                modal_open,
+                nav.rows.group_size(SelectionRow::Channel(channel.id)),
+                channel.attention.unread != 0,
+                channel.unfinished.as_ref().is_some_and(|left| left.settles),
+                nav.channel_offers(channel.id),
+            );
+            RowInteraction::channel(
+                crate::retained_subtree::live::<ChannelRowProps, _>(control),
+                channel,
+                nav,
+                !modal_open,
+            )
+        }
+        InProgressItem::Card(card) => {
+            let control = card_context_controls(
+                control,
+                card.id,
+                modal_open,
+                nav.row_unfinished(ChatRow::Card(card.id))
+                    .is_some_and(|left| left.settles),
+                nav.opens_in_new_slot(SelectionRow::Card(card.id)),
+            );
+            RowInteraction::selectable(control, row.row(), nav, !modal_open)
+        }
+    }
 }
 
 /// One quick action at the end of a row; see [`with_end_controls`].
@@ -5470,19 +5805,68 @@ pub(super) struct ChannelOffers {
 
 /// The commands a channel row offers on right-click.
 ///
-/// Deleting a channel closes what it holds, so the application asks first,
-/// unless the person chose not to be asked.
+/// Deleting a channel closes what it holds, so the application asks first.
 fn channel_context_controls(
     content: impl Into<Element<'static, SidebarAction>>,
     channel_id: ChannelId,
     modal_open: bool,
     selection_count: Option<usize>,
+    unread: bool,
     unfinished: bool,
     offers: ChannelOffers,
 ) -> Element<'static, SidebarAction> {
     use widget::menu::{Item, items};
     let Some(menu) = (!modal_open && selection_count.is_some()).then(|| {
-        let mut entries = vec![Item::Button(
+        let mut entries = Vec::new();
+        if selection_count == Some(1) {
+            if offers.new_slot {
+                entries.push(Item::Button(
+                    NEW_SLOT_LABEL.into(),
+                    Some(Icon::Grid.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
+                ));
+                entries.push(Item::Divider);
+            }
+            entries.push(Item::Button(
+                "New chat".into(),
+                Some(Icon::Chat.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewChat),
+            ));
+            entries.push(Item::Button(
+                "New terminal".into(),
+                Some(Icon::Terminal.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::NewTerminal),
+            ));
+            entries.push(Item::Divider);
+            entries.push(Item::Button(
+                "Rename channel".into(),
+                Some(Icon::Rename.handle()),
+                ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
+            ));
+            if unread {
+                entries.push(Item::Button(
+                    MARK_READ_LABEL.into(),
+                    Some(Icon::Check.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
+                ));
+            }
+            if unfinished {
+                entries.push(Item::Button(
+                    MARK_DONE_LABEL.into(),
+                    Some(Icon::CompletedIssue.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
+                ));
+            }
+            if offers.closed_tabs {
+                entries.push(Item::Button(
+                    REOPEN_TABS_LABEL.into(),
+                    Some(Icon::Undo.handle()),
+                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
+                ));
+            }
+            entries.push(Item::Divider);
+        }
+        entries.push(Item::Button(
             match selection_count {
                 Some(count) if count > 1 => SelectionRow::Channel(channel_id).deletion_label(count),
                 _ => "Delete channel".to_owned(),
@@ -5493,59 +5877,7 @@ fn channel_context_controls(
                 selection_count.unwrap_or(1) > 1,
                 ChannelMenuCommand::Delete,
             ),
-        )];
-        if selection_count == Some(1) {
-            entries.insert(
-                0,
-                Item::Button(
-                    "Rename channel".into(),
-                    Some(Icon::Rename.handle()),
-                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::Rename),
-                ),
-            );
-            entries.insert(
-                1,
-                Item::Button(
-                    MARK_READ_LABEL.into(),
-                    Some(Icon::Check.handle()),
-                    ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkRead),
-                ),
-            );
-        }
-        if selection_count == Some(1) {
-            entries.insert(2, Item::Divider);
-            if offers.closed_tabs {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        REOPEN_TABS_LABEL.into(),
-                        Some(Icon::Undo.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::ReopenTabs),
-                    ),
-                );
-            }
-            if unfinished {
-                entries.insert(
-                    2,
-                    Item::Button(
-                        MARK_DONE_LABEL.into(),
-                        Some(Icon::CompletedIssue.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::MarkDone),
-                    ),
-                );
-            }
-            if offers.new_slot {
-                entries.insert(0, Item::Divider);
-                entries.insert(
-                    0,
-                    Item::Button(
-                        NEW_SLOT_LABEL.into(),
-                        Some(Icon::Grid.handle()),
-                        ChannelContextCommand(channel_id, false, ChannelMenuCommand::OpenInNewSlot),
-                    ),
-                );
-            }
-        }
+        ));
         items(&std::collections::HashMap::new(), entries)
     }) else {
         return content.into();
@@ -5643,6 +5975,8 @@ impl widget::menu::Action for CardContextCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ChannelMenuCommand {
     OpenInNewSlot,
+    NewChat,
+    NewTerminal,
     Delete,
     Rename,
     MarkRead,
@@ -5655,6 +5989,8 @@ impl widget::menu::Action for ChannelContextCommand {
 
     fn message(&self) -> SidebarAction {
         match self.2 {
+            ChannelMenuCommand::NewChat => return SidebarAction::NewChannelChat(self.0),
+            ChannelMenuCommand::NewTerminal => return SidebarAction::NewChannelTerminal(self.0),
             ChannelMenuCommand::Rename => return SidebarAction::RenameChannel(self.0),
             ChannelMenuCommand::MarkRead => return SidebarAction::MarkChannelRead(self.0),
             ChannelMenuCommand::ReopenTabs => return SidebarAction::ReopenTabs(self.0),

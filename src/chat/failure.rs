@@ -12,6 +12,7 @@ fn provider_marker(provider: Provider) -> (&'static str, &'static str) {
         Provider::Omp => ("provider-error:omp", "Oh My Pi"),
         Provider::Antigravity => ("provider-error:antigravity", "Antigravity"),
         Provider::Muse => ("provider-error:muse", "Muse"),
+        Provider::OpenCode => ("provider-error:opencode", "OpenCode"),
     }
 }
 
@@ -399,6 +400,9 @@ pub fn omp_prompt_returned(reason: &str) -> bool {
 /// The daemon's answer about a chat that it no longer holds, as once a bot's
 /// run ended. A connection attached to that chat gets nothing else.
 pub const NOT_HOSTED: &str = "Exact native chat is not hosted; explicit recovery is required";
+
+/// The daemon still has this chat ID, but this connection has no subscription.
+pub const NOT_ATTACHED: &str = "Client is not attached to this chat";
 
 /// Daemon refusals for cache reads when the requester's chat view changes.
 pub mod cache_read {
@@ -1039,15 +1043,7 @@ impl<'a> Failure<'a> {
             "turn was interrupted",
         ]) {
             FailureKind::Interrupted
-        } else if contains(&[
-            // Codex passes this on as "stream disconnected before completion:
-            // Request blocked.", though the connection was fine.
-            "request blocked",
-            "request was blocked",
-            "blocked by our safety systems",
-            // Codex names the risk: cybersecurity or biological.
-            "flagged for possible",
-        ]) {
+        } else if contains(BLOCKED_PATTERNS) {
             FailureKind::Blocked
         } else if runtime_report.starts_with(PROVIDER_EXITED) {
             // Last: the output it carries often names a more specific cause.
@@ -1064,6 +1060,7 @@ impl<'a> Failure<'a> {
             Provider::Omp => "Oh My Pi",
             Provider::Antigravity => "Antigravity",
             Provider::Muse => "Muse",
+            Provider::OpenCode => "OpenCode",
         };
         // What stopped is the provider's program, named as the stopped
         // chat's controls name it, rather than its service.
@@ -1190,13 +1187,23 @@ impl<'a> Failure<'a> {
                     super::no_allowance_reason(provider, text.trim_start()).map(Cow::Borrowed)
                 }
                 FailureKind::Blocked => {
-                    // One that also ended the program is in what it said last.
-                    let said = if runtime_report.starts_with(PROVIDER_EXITED) {
-                        last_words.last().map_or("", String::as_str)
+                    // One that also ended the program is in the last blocked line
+                    // it said that carries a reason beyond the refusal itself.
+                    if runtime_report.starts_with(PROVIDER_EXITED) {
+                        last_words
+                            .iter()
+                            .rev()
+                            .filter(|line| {
+                                let lower = line.to_ascii_lowercase();
+                                BLOCKED_PATTERNS
+                                    .iter()
+                                    .any(|pattern| lower.contains(pattern))
+                            })
+                            .find_map(|line| refusal_reason(line))
+                            .map(|reason| Cow::Owned(reason.to_owned()))
                     } else {
-                        &signal
-                    };
-                    refusal_reason(said).map(|reason| Cow::Owned(reason.to_owned()))
+                        refusal_reason(&signal).map(|reason| Cow::Owned(reason.to_owned()))
+                    }
                 }
                 _ => None,
             }
@@ -1627,9 +1634,20 @@ fn classification_signal(prefix: &str) -> Option<(Option<FailureKind>, Cow<'_, s
     Some((kind, Cow::Owned(message.unwrap_or_default().to_owned())))
 }
 
+const BLOCKED_PATTERNS: &[&str] = &[
+    // Codex passes this on as "stream disconnected before completion:
+    // Request blocked.", though the connection was fine.
+    "request blocked",
+    "request was blocked",
+    "blocked by our safety systems",
+    // Codex names the risk: cybersecurity or biological.
+    "flagged for possible",
+];
+
 /// What a service's refusal of a request says beyond that it refused it,
 /// without what the provider's program put before its words.
 fn refusal_reason(signal: &str) -> Option<&str> {
+    let signal = without_mode_notice(signal).unwrap_or(signal);
     let words = signal.trim();
     let words = words
         .strip_prefix("stream disconnected before completion:")
@@ -1639,7 +1657,12 @@ fn refusal_reason(signal: &str) -> Option<&str> {
         })
         .unwrap_or(words)
         .trim();
-    let bare = words.trim_end_matches('.').to_ascii_lowercase();
+    let first_line = words
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let bare = first_line.trim_end_matches('.').to_ascii_lowercase();
     (!matches!(
         bare.strip_prefix("your ").unwrap_or(&bare),
         "" | "request blocked" | "request was blocked"
@@ -1904,13 +1927,18 @@ pub const HISTORY_NOT_KEPT: &str =
 pub const HISTORY_NOT_KEPT_PAUSED: &str =
     "This part of the chat can't be shown while the chat is paused. Send a message to resume it.";
 
-/// Whether a reader was refused with `reason` only because no agent is there
-/// to read those messages: they were not kept as it stopped, or it died and
-/// its helper serves nothing more. Asking again can't help until one runs.
+/// Said when a reader goes to messages of a chat that has ended, and what its
+/// provider saved of it is gone. No agent can bring them back either.
+pub const HISTORY_NOT_SAVED: &str = "These messages are no longer saved.";
+
+/// Whether a reader was refused with `reason` only because nothing there can
+/// read those messages: they were not kept as the agent stopped, it died and
+/// its helper serves nothing more, or what its provider saved is gone. Asking
+/// again can't help, at least until an agent runs.
 pub fn history_not_kept(reason: &str) -> bool {
     matches!(
         reason,
-        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | delivery::CLOSING_INPUT
+        HISTORY_NOT_KEPT | HISTORY_NOT_KEPT_PAUSED | HISTORY_NOT_SAVED | delivery::CLOSING_INPUT
     )
 }
 
@@ -3077,6 +3105,11 @@ mod tests {
         let flagged = "This request has been flagged for possible cybersecurity risk.";
         let biology = "This request has been flagged for possible biological risk.";
         let safety = "Your request was blocked by our safety systems.";
+        let bare_with_mode =
+            format!("stream disconnected before completion: Request blocked.\n{FORK_WITH_LESS}");
+        let flagged_with_mode = format!("{flagged}\n{FORK_WITH_LESS}");
+        let exited_blocked =
+            format!("{PROVIDER_EXITED}exit status: 1{PRINTED_ERRORS}{flagged}\ntraceback footer");
         for (provider, said, summary, reason) in [
             (
                 Provider::Codex,
@@ -3103,6 +3136,25 @@ mod tests {
                 r#"API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your request was blocked by our safety systems."}}"#,
                 claude,
                 Some(safety),
+            ),
+            (Provider::Codex, bare_with_mode.as_str(), codex, None),
+            (
+                Provider::Claude,
+                "API Error: 400 Your request was blocked.\n\nRequest ID: req_123",
+                claude,
+                None,
+            ),
+            (
+                Provider::Codex,
+                flagged_with_mode.as_str(),
+                codex,
+                Some(flagged),
+            ),
+            (
+                Provider::Codex,
+                exited_blocked.as_str(),
+                codex,
+                Some(flagged),
             ),
         ] {
             let failure = Failure::parse(provider, said).unwrap();

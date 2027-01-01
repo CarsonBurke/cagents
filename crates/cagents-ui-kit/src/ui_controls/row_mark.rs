@@ -1,11 +1,11 @@
-//! A list row's own mark, which is also the checkbox that selects the row.
+//! The checkbox that selects a list row, at the row's leading edge.
 //!
-//! At rest a row shows what it is: a branch, a pull request, a project's
-//! picture. The checkbox's [`tile`] takes that place while the pointer is over
-//! the row, while the keyboard is on the mark, and for as long as the row, or
-//! some of its group, is checked. So a long list isn't a column of empty
-//! boxes, and nothing moves as they come and go. Assistive technology always
-//! finds a checkbox there.
+//! Its [`tile`] shows while the pointer is over the row, while the keyboard is
+//! on the mark, for as long as the row, or some of its group, is checked, and
+//! wherever the list says. So a long list isn't a column of empty boxes. What
+//! the row is, such as its branch's icon, stays above the tile, and nothing
+//! moves as the tile comes and goes. Assistive technology always finds a
+//! checkbox there.
 //!
 //! What a press has to hit is not the tile but the row's leading edge, from
 //! its top to its bottom. Held, the press goes on down the list and reaches
@@ -41,27 +41,27 @@ use super::{
 };
 use crate::design;
 
-/// A row's leading mark: `glyph` at rest, and the checkbox `name` in `state`
-/// where the module says. It fills its row's height, so the row needs one.
+/// The checkbox `name` in `state`, shown where the module says. It fills its
+/// row's height, so the row needs one.
 ///
 /// `name` says what is selected, such as "Select <title>", and stays the same
 /// whether or not it is: the state is announced beside it.
-pub fn row_mark<'a, Message>(
-    glyph: impl Into<Element<'a, Message>>,
+pub fn row_mark<'a, Message: 'a>(
     state: impl Into<CheckState>,
     name: impl Into<Cow<'a, str>>,
 ) -> RowMark<'a, Message> {
     RowMark {
         id: Id::unique(),
         stop: false,
-        glyph: glyph.into(),
+        glyph: cosmic::widget::Space::new().into(),
+        glyph_center: None,
         state: state.into(),
         name: name.into(),
         on_press: None,
         region: None,
         sweep: None,
-        line_center: None,
-        always_shown: false,
+        tile_center: None,
+        shown: false,
         width: design::PRIMARY_CONTROL_SIZE,
     }
 }
@@ -71,37 +71,44 @@ pub struct RowMark<'a, Message> {
     /// Whether the keyboard stops on it.
     stop: bool,
     glyph: Element<'a, Message>,
+    glyph_center: Option<f32>,
     state: CheckState,
     name: Cow<'a, str>,
     on_press: Option<Message>,
     region: Option<Region>,
     sweep: Option<(MarkSweep, Message)>,
-    line_center: Option<f32>,
-    always_shown: bool,
+    tile_center: Option<f32>,
+    shown: bool,
     width: f32,
 }
 
-impl<Message> RowMark<'_, Message> {
+impl<'a, Message> RowMark<'a, Message> {
     /// Shows the tile while the pointer is anywhere over the row wrapped in
-    /// `region`. Without one, as for a group's header, only pointing at the
-    /// mark itself does.
+    /// `region`. Without one, only pointing at the mark itself does.
     pub fn region(mut self, region: &Region) -> Self {
         self.region = Some(region.clone());
         self
     }
 
-    /// How far below the row's top the glyph and the tile are centred, for a
-    /// row of several lines whose mark belongs to the first. Without it they
-    /// are in the middle of the row.
-    pub fn line_center(mut self, y: f32) -> Self {
-        self.line_center = Some(y);
+    /// Puts the tile beneath `glyph`, which says what the row is, in a row of
+    /// two lines: how far below the row's top each is centred. Without a glyph
+    /// the tile is in the middle of the row.
+    pub fn beneath(
+        mut self,
+        glyph: impl Into<Element<'a, Message>>,
+        glyph_center: f32,
+        tile_center: f32,
+    ) -> Self {
+        self.glyph = glyph.into();
+        self.glyph_center = Some(glyph_center);
+        self.tile_center = Some(tile_center);
         self
     }
 
-    /// Shows the tile wherever the pointer is, for a group that is there to be
-    /// selected whole.
-    pub fn always_shown(mut self) -> Self {
-        self.always_shown = true;
+    /// Shows the tile wherever the pointer is: while rows are being selected,
+    /// or for a group that is there to be selected whole.
+    pub fn shown(mut self, shown: bool) -> Self {
+        self.shown = shown;
         self
     }
 
@@ -117,8 +124,8 @@ impl<Message> RowMark<'_, Message> {
         self.on_press_maybe(Some(message))
     }
 
-    /// [`Self::on_press`], or for `None` a mark that can't be pressed: its
-    /// glyph, or a disabled tile if it is checked.
+    /// [`Self::on_press`], or for `None` a mark that can't be pressed, whose
+    /// tile is disabled where it shows at all.
     pub fn on_press_maybe(mut self, message: Option<Message>) -> Self {
         self.on_press = message;
         self
@@ -152,14 +159,14 @@ impl<Message> RowMark<'_, Message> {
         }
     }
 
-    /// The tile it shows, or `None` for its glyph.
+    /// The tile it shows, if any.
     fn look(&self, state: &State, bounds: Rectangle, cursor: mouse::Cursor) -> Option<Look> {
         let access = self.access();
         let points = access == Access::Ready && (state.tapped || !state.touched);
         let over = points && cursor.is_over(bounds);
         let hovered = points && self.region.as_ref().is_some_and(Region::hovered);
         let checked = self.state != CheckState::Unchecked;
-        let shown = self.always_shown || over || hovered || checked || state.focus.held();
+        let shown = self.shown || over || hovered || checked || state.focus.held();
         shown.then_some(Look {
             state: self.state,
             access,
@@ -313,17 +320,18 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowMark<'_, Message> {
         let tile = layout::Node::new(Size::new(tile::SIZE, tile::SIZE));
         let own = Size::new(self.width, glyph.size().height.max(tile::SIZE));
         let size = limits.resolve(self.width, Length::Fill, own);
-        // Both are centred on one point, so neither moves as they trade
-        // places.
-        let center = Point::new(
-            size.width / 2.0,
-            self.line_center.unwrap_or(size.height / 2.0),
-        );
-        let centered = |node: layout::Node| {
+        let centered = |node: layout::Node, y: Option<f32>| {
             let Size { width, height } = node.size();
+            let center = Point::new(size.width / 2.0, y.unwrap_or(size.height / 2.0));
             node.move_to(center - Vector::new(width / 2.0, height / 2.0))
         };
-        layout::Node::with_children(size, vec![centered(glyph), centered(tile)])
+        layout::Node::with_children(
+            size,
+            vec![
+                centered(glyph, self.glyph_center),
+                centered(tile, self.tile_center),
+            ],
+        )
     }
 
     fn operate(
@@ -406,16 +414,16 @@ impl<Message: Clone> Widget<Message, Theme, Renderer> for RowMark<'_, Message> {
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_ref::<State>();
+        self.glyph.as_widget().draw(
+            &tree.children[GLYPH],
+            renderer,
+            theme,
+            style,
+            nth(layout, GLYPH),
+            mouse::Cursor::Unavailable,
+            viewport,
+        );
         let Some(look) = self.look(state, layout.bounds(), cursor) else {
-            self.glyph.as_widget().draw(
-                &tree.children[GLYPH],
-                renderer,
-                theme,
-                style,
-                nth(layout, GLYPH),
-                mouse::Cursor::Unavailable,
-                viewport,
-            );
             return;
         };
         tile::draw(

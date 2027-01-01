@@ -307,7 +307,15 @@ fn finished_worktrees_are_deleted_only_when_the_file_says_so() {
     assert!(read("delete_finished_worktrees = \"yes\"\n").is_err());
     assert!(read("delete_finished_worktrees = true\nbroken").is_err());
     let on = "delete_finished_worktrees = true\n";
+    assert!(super::finished_worktrees_policy(&path).is_err());
     assert_eq!(read(on), Ok(Some(".worktrees/".into())));
+    assert_eq!(
+        super::finished_worktrees_policy(&path),
+        Ok(Some(super::FinishedWorktreesPolicy {
+            managed_directory: ".worktrees/".into(),
+            after_hours: super::DEFAULT_DELETE_FINISHED_WORKTREES_AFTER_HOURS,
+        }))
+    );
     assert_eq!(
         read(&format!("{on}managed_worktree_directory = \"../trees\"\n")),
         Ok(Some("../trees".into()))
@@ -315,16 +323,54 @@ fn finished_worktrees_are_deleted_only_when_the_file_says_so() {
     for directory in ["\"\"", "3"] {
         assert!(read(&format!("{on}managed_worktree_directory = {directory}\n")).is_err());
     }
+    for valid_hours in [3_u16, 6, 24, 168, 720] {
+        fs::write(
+            &path,
+            format!("{on}delete_finished_worktrees_after_hours = {valid_hours}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            super::finished_worktrees_policy(&path),
+            Ok(Some(super::FinishedWorktreesPolicy {
+                managed_directory: ".worktrees/".into(),
+                after_hours: valid_hours,
+            }))
+        );
+    }
+    // Malformed or out-of-range wait durations fail closed instead of falling
+    // back to a shorter wait.
+    for bad_hours in ["0", "2", "721", "-1", "\"7d\"", "24.5"] {
+        fs::write(
+            &path,
+            format!("{on}delete_finished_worktrees_after_hours = {bad_hours}\n"),
+        )
+        .unwrap();
+        assert!(
+            super::finished_worktrees_policy(&path).is_err(),
+            "expected error for {bad_hours}"
+        );
+        let read_back = super::read_file(&path);
+        assert!(
+            read_back
+                .problem
+                .as_ref()
+                .is_some_and(super::FileProblem::hides_worktree_cleanup),
+            "expected hides_worktree_cleanup for {bad_hours}"
+        );
+    }
     // What the window saves is what the daemon reads.
     let saved = super::AppSettings {
         delete_finished_worktrees: true,
+        delete_finished_worktrees_after_hours: 72,
         ..Default::default()
     };
     super::save(&path, &saved).unwrap();
-    assert!(
-        super::finished_worktrees_deleted_in(&path)
-            .unwrap()
-            .is_some()
+    assert_eq!(
+        super::finished_worktrees_policy(&path).unwrap(),
+        Some(super::FinishedWorktreesPolicy {
+            managed_directory: ".worktrees/".into(),
+            after_hours: 72,
+        })
     );
 }
 

@@ -374,18 +374,14 @@ impl Acp {
         }
         self.next_permission += 1;
         let id = format!("acp-permission:{}", self.next_permission);
-        let actions = options
+        let mut actions: Vec<_> = options
             .iter()
             .map(|(option, name, kind)| Choice {
                 id: option.clone(),
                 label: option_label(name, kind)
                     .map(str::to_owned)
                     .unwrap_or_else(|| {
-                        if name.is_empty() {
-                            option.clone()
-                        } else {
-                            name.clone()
-                        }
+                        option_line(if name.trim().is_empty() { option } else { name })
                     }),
                 description: match kind.as_str() {
                     "allow_once" => chat::ACP_ALLOW_ONCE_DESCRIPTION.into(),
@@ -405,6 +401,7 @@ impl Acp {
                 },
             })
             .collect();
+        distinguish_options(&options, &mut actions);
         let calls = self.subagents.calls(&call_id).unwrap_or(&self.calls);
         // A subagent's request says which subagent asks: the agent's own
         // says only what it asks to do.
@@ -791,39 +788,68 @@ impl Acp {
                 } else {
                     Role::Assistant
                 };
-                // The reader's own message is shown when it is sent; an agent
-                // that echoes it during the turn would show it twice.
-                if role == Role::User && live {
-                    return;
-                }
-                if live {
-                    self.went_on();
-                    self.at_work(&mut events);
-                    // The first words of a model response: one that began
-                    // after a steer has read it. Words of the response last
-                    // written go on with it and read nothing: a steer joins
-                    // the transcript between responses, never inside one.
-                    let message = update["messageId"].as_str();
-                    let goes_on = message.is_some() && message == self.response_message.as_deref();
-                    if !self.responding && !goes_on {
-                        self.read_steered(&mut events);
-                    }
-                    self.responding = true;
-                    self.response_message = message.map(str::to_owned);
-                    self.generating = true;
-                }
-                let voice = match kind {
-                    "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
-                    "agent_thought_chunk" => Voice::Reasoning,
-                    _ => Voice::Message,
-                };
-                self.chunk(role, voice, update, &mut events);
-                if live
-                    && events
-                        .iter()
-                        .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
+                if role == Role::User
+                    && self.profile.provider == crate::agent::Provider::Muse
+                    && let Some(delivery) = self.muse_subagent_result(update, live, &mut events)
                 {
-                    self.observe_prompt_work(&mut step.events);
+                    self.segment = None;
+                    let id = self.item_id();
+                    events.push(Event::Item(Item {
+                        started_at: None,
+                        id,
+                        role: Role::User,
+                        content: delivery,
+                        at: None,
+                    }));
+                } else {
+                    // The reader's own message is shown when it is sent; an agent
+                    // that echoes it during the turn would show it twice.
+                    if role == Role::User && live {
+                        return;
+                    }
+                    if live {
+                        self.went_on();
+                        self.at_work(&mut events);
+                        // The first words of a model response: one that began
+                        // after a steer has read it. Words of the response last
+                        // written go on with it and read nothing: a steer joins
+                        // the transcript between responses, never inside one.
+                        let message = update["messageId"].as_str();
+                        let goes_on =
+                            message.is_some() && message == self.response_message.as_deref();
+                        if !self.responding && !goes_on {
+                            self.read_steered(&mut events);
+                        }
+                        self.responding = true;
+                        self.response_message = message.map(str::to_owned);
+                        self.generating = true;
+                    }
+                    let voice = match kind {
+                        "agent_thought_chunk" if self.profile.thoughts_narrate => Voice::Narration,
+                        "agent_thought_chunk" => Voice::Reasoning,
+                        _ => Voice::Message,
+                    };
+                    self.chunk(role, voice, update, &mut events);
+                    if live
+                        && events
+                            .iter()
+                            .any(|event| matches!(event, Event::Item(_) | Event::TextDelta { .. }))
+                    {
+                        self.observe_prompt_work(&mut step.events);
+                    }
+                }
+            }
+            "subagent_result" if self.profile.provider == crate::agent::Provider::Muse => {
+                if let Some(delivery) = self.muse_subagent_result(update, live, &mut events) {
+                    self.segment = None;
+                    let id = self.item_id();
+                    events.push(Event::Item(Item {
+                        started_at: None,
+                        id,
+                        role: Role::User,
+                        content: delivery,
+                        at: None,
+                    }));
                 }
             }
             "tool_call" | "tool_call_update" => {
@@ -1193,6 +1219,41 @@ impl Acp {
             })
         });
     }
+
+    /// Recognizes a pushed Muse `subagent_result` event or `<subagent_result>`
+    /// envelope, correlates its sender with any tracked subagent row, and
+    /// settles that subagent when delivered live.
+    fn muse_subagent_result(
+        &mut self,
+        update: &Value,
+        live: bool,
+        events: &mut Vec<Event>,
+    ) -> Option<ItemContent> {
+        let text = update["content"]["text"]
+            .as_str()
+            .or_else(|| update["result"].as_str())
+            .or_else(|| update["text"].as_str())
+            .unwrap_or_default();
+        let meta = if update["_meta"].is_object() {
+            Some(&update["_meta"])
+        } else if update["source"].is_string() || update["sessionUpdate"] == "subagent_result" {
+            Some(update)
+        } else {
+            None
+        };
+        let mut delivery = crate::agent::muse::subagent_result_delivery(text, meta)?;
+        if self.profile.subagents
+            && let ItemContent::Delivery { sender, .. } = &mut delivery
+            && !sender.is_empty()
+        {
+            let (listed, settled) = self.subagents.report_delivered(sender, live);
+            if let Some(listed) = listed {
+                *sender = listed;
+            }
+            events.extend(settled);
+        }
+        Some(delivery)
+    }
 }
 
 /// What a permission request carries that the protocol doesn't name, as lines
@@ -1276,12 +1337,13 @@ fn unknown_fields(params: &Value) -> String {
     }
 }
 
+const OPTION_KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
+
 /// The option of `kind` that answers this request and nothing more, out of
 /// each option's ID, name and kind. An agent may offer several of a kind,
 /// apart only by their names: then it is the one plainly named, since the
 /// others may cover more. One named as another kind of answer is none.
 fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String> {
-    const KINDS: [&str; 4] = ["allow_once", "reject_once", "allow_always", "reject_always"];
     let mut of_kind = options.iter().filter(|(_, _, of)| of == kind);
     let named = |(_, name, _): &&(String, String, String)| option_label(name, kind).is_some();
     let one = match of_kind.clone().find(named) {
@@ -1289,11 +1351,69 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
         None => of_kind.next().filter(|_| of_kind.next().is_none())?,
     };
     let (id, name, _) = one;
-    let otherwise = !name.trim().is_empty()
-        && KINDS
+    // Joining lines may reveal a contrary name, but must never promote
+    // an option over another of the same kind.
+    let name = option_line(name);
+    let otherwise = !name.is_empty()
+        && OPTION_KINDS
             .iter()
-            .any(|other| *other != kind && option_label(name, other).is_some());
+            .any(|other| *other != kind && option_label(&name, other).is_some());
     (!otherwise).then(|| id.clone())
+}
+
+/// Let the card wrap an agent's label to the space it has. Keep spaces
+/// inside a line, which can be part of a quoted command. The original name
+/// and ID still decide whether two offers are the same and which is plain.
+fn option_line(name: &str) -> String {
+    name.split(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}'])
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Joining lines or naming a plain answer can leave two buttons saying the
+/// same thing. Say what each does, keeping any scope the agent named. The
+/// original options still decide which ID is offered and which one leads.
+fn distinguish_options(options: &[(String, String, String)], actions: &mut [Choice]) {
+    let names: Vec<_> = actions
+        .iter()
+        .map(|choice| option_words(&choice.label))
+        .collect();
+    for (index, (_, _, kind)) in options.iter().enumerate() {
+        let (earlier, rest) = actions.split_at_mut(index);
+        let label = &mut rest[0].label;
+        if names
+            .iter()
+            .filter(|name| **name == names[index])
+            .nth(1)
+            .is_some()
+            && let Some(does) = option_label("", kind)
+        {
+            *label = if OPTION_KINDS
+                .iter()
+                .any(|kind| option_label(label, kind).is_some())
+            {
+                does.into()
+            } else {
+                format!("{does} · {label}")
+            };
+        }
+        // Two IDs of the same kind can still carry the same name.
+        if earlier.iter().any(|choice| choice.label == *label) {
+            let original = std::mem::take(label);
+            for number in 2.. {
+                *label = format!("{original} ({number})");
+                if earlier.iter().all(|choice| choice.label != *label) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn option_words(name: &str) -> String {
+    name.trim().trim_end_matches(['.', '!']).to_lowercase()
 }
 
 /// What an option is called when its own name says no more than its kind
@@ -1301,7 +1421,7 @@ fn narrowest(options: &[(String, String, String)], kind: &str) -> Option<String>
 /// Decline or No; it reads the same whoever asks. A name that says more,
 /// such as what a lasting answer covers, is the agent's to keep.
 fn option_label(name: &str, kind: &str) -> Option<&'static str> {
-    let name = name.trim().trim_end_matches(['.', '!']).to_lowercase();
+    let name = option_words(name);
     let (label, bare): (_, &[&str]) = match kind {
         "allow_once" => (
             "Allow once",
@@ -1375,6 +1495,14 @@ mod option_tests {
         assert_eq!(option_label("Allow", "unknown"), None);
     }
 
+    #[test]
+    fn the_end_of_an_agents_option_stays_on_its_label() {
+        assert_eq!(
+            option_line("Always\r\n  allow\n\n “git  status”\u{2028}except\u{2029}here"),
+            "Always allow “git  status” except here"
+        );
+    }
+
     /// The narrowest yes is what the card leads with, so it is never one
     /// whose name says no, or says that it lasts.
     #[test]
@@ -1388,13 +1516,16 @@ mod option_tests {
         };
         assert_eq!(of(&[("a", "Allow", "allow_once")]).as_deref(), Some("a"));
         assert_eq!(of(&[("a", "Run it", "allow_once")]).as_deref(), Some("a"));
-        for contrary in ["Reject", "Always allow", "Never"] {
+        for contrary in ["Reject", "Always allow", "Never", "Always\nallow"] {
             assert_eq!(of(&[("a", contrary, "allow_once")]), None, "{contrary}");
         }
+        let no = [("refuse".into(), "Allow\nonce".into(), "reject_once".into())];
+        assert_eq!(narrowest(&no, "reject_once"), None);
         // Of several, the plainly named one; of several others, none.
         let wide = ("wide", "Yes, and allow all edits", "allow_once");
         let plain = ("plain", "Yes", "allow_once");
         assert_eq!(of(&[wide, plain]).as_deref(), Some("plain"));
+        assert_eq!(of(&[wide, ("b", "Allow\nonce", "allow_once")]), None);
         assert_eq!(of(&[wide, ("b", "Yes, in /tmp", "allow_once")]), None);
     }
 }
