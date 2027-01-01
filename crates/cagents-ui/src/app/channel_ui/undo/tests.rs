@@ -226,6 +226,27 @@ fn a_deletion_that_ends_something_for_good_offers_no_undo() {
     }
 }
 
+/// Its confirmation doesn't promise Undo either.
+#[test]
+fn a_channel_whose_worktree_is_gone_cannot_be_undone() {
+    let Fixture {
+        mut app,
+        _directory,
+        channel,
+        ..
+    } = fixture();
+    let listed = app.sidebar_model.projects[0].worktrees[0].path.clone();
+    for (checkout, comes_back) in [(listed.join("gone"), false), (listed, true)] {
+        Arc::make_mut(&mut app.durable)
+            .channels
+            .iter_mut()
+            .find(|row| row.id == channel)
+            .unwrap()
+            .checkout = Some(checkout);
+        assert_eq!(app.deletion_can_be_undone(channel), comes_back);
+    }
+}
+
 /// Several channels chosen together say that they can't be brought back.
 #[test]
 fn a_channel_deleted_with_others_offers_no_undo() {

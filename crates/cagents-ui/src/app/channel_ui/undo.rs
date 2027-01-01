@@ -54,7 +54,8 @@ impl Cagents {
     /// Its idle chats can be resumed and its files opened again. A terminal, a
     /// page, a turn under way and what a chat left running can't, nor can an
     /// agent that another session works with, and a bot that loses its channel
-    /// makes another for itself.
+    /// makes another for itself. Nor does a channel come back to a worktree that
+    /// is gone.
     pub(super) fn deletion_can_be_undone(&self, id: ChannelId) -> bool {
         let Some(channel) = self
             .durable
@@ -64,6 +65,13 @@ impl Cagents {
         else {
             return false;
         };
+        if !channel
+            .checkout
+            .as_deref()
+            .is_none_or(|checkout| self.checkout_is_listed(channel.project_id, checkout))
+        {
+            return false;
+        }
         let holds_agent = self.workspace_model.agents.iter().any(|agent| {
             !agent.closed
                 && (agent.channel() == Some(id)
