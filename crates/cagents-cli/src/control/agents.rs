@@ -19,7 +19,7 @@ use cagents::{
 mod console;
 
 /// The providers an agent can be spawned with: those with native chat.
-const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse or omp";
+const CHOOSE_PROVIDER: &str = "Choose --provider claude, codex, agy, muse, opencode or omp";
 
 /// Resolves `--model` on `agent spawn` against the daemon's cached model
 /// catalog, inferring the provider when unambiguous. Falls back cleanly when
