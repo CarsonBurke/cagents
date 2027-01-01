@@ -280,6 +280,19 @@ impl TreeIndex {
     }
 }
 
+/// Custom operation probe and stand-in marker emitter for virtualized trees
+/// whose rows are targeted by a custom marker (such as `FileRowMarker`)
+/// rather than [`RowMark`].
+pub struct CustomTarget<'a> {
+    /// Probes `operation` and returns the target row index if `operation` is
+    /// searching for a specific row in this tree.
+    pub find: Box<dyn Fn(&mut dyn Operation) -> Option<usize> + 'a>,
+    /// Emits a custom stand-in marker before an unmounted row's focusable.
+    pub enter: Box<dyn Fn(usize, Rectangle, &mut dyn Operation) + 'a>,
+    /// Emits a custom stand-in marker after an unmounted row's focusable.
+    pub exit: Box<dyn Fn(usize, Rectangle, &mut dyn Operation) + 'a>,
+}
+
 /// Virtualized fixed-height sticky tree.
 ///
 /// Builds and lays out only the rows within an overscan of the visible
@@ -295,6 +308,25 @@ pub fn culled_rows<'a, Message: 'a>(
         index,
         row_height,
         mark: mark.map(|f| Box::new(f) as Box<dyn Fn(usize) -> RowMark + 'a>),
+        custom_target: None,
+        build: Box::new(build),
+        mounted: Vec::new(),
+    })
+}
+
+/// Virtualized fixed-height sticky tree with a [`CustomTarget`] stand-in hook
+/// for operations that identify rows with a custom marker.
+pub fn culled_rows_with_custom_target<'a, Message: 'a>(
+    index: Cow<'a, TreeIndex>,
+    row_height: f32,
+    custom_target: CustomTarget<'a>,
+    build: impl Fn(usize) -> Element<'a, Message> + 'a,
+) -> Element<'a, Message> {
+    Element::new(CulledTree {
+        index,
+        row_height,
+        mark: None,
+        custom_target: Some(custom_target),
         build: Box::new(build),
         mounted: Vec::new(),
     })
@@ -304,6 +336,7 @@ struct CulledTree<'a, Message> {
     index: Cow<'a, TreeIndex>,
     row_height: f32,
     mark: Option<Box<dyn Fn(usize) -> RowMark + 'a>>,
+    custom_target: Option<CustomTarget<'a>>,
     build: Box<dyn Fn(usize) -> Element<'a, Message> + 'a>,
     mounted: Vec<(usize, Element<'a, Message>)>,
 }
@@ -985,6 +1018,15 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledTree<'_, Message> {
                     stand_ins.push(idx);
                 }
             }
+            if let Some(custom) = &self.custom_target
+                && let Some(idx) = (custom.find)(operation)
+                && idx < n
+            {
+                let state = tree.state.downcast_ref::<CulledState>();
+                if !state.has_mounted_index(idx) && !stand_ins.contains(&idx) {
+                    stand_ins.push(idx);
+                }
+            }
             let state = tree.state.downcast_ref::<CulledState>();
             if let Some((hint, key)) = state.awaited {
                 let at = if self.index.key(hint) == Some(key) {
@@ -1009,6 +1051,7 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledTree<'_, Message> {
         let index = &self.index;
         let row_height = self.row_height;
         let mark = &self.mark;
+        let custom_target = &self.custom_target;
         let mounted = &mut self.mounted;
 
         let emit_stand_in = |idx: usize,
@@ -1028,22 +1071,33 @@ impl<Message> Widget<Message, Theme, Renderer> for CulledTree<'_, Message> {
                     &mut RevealInset::Enter(depth as f32 * row_height),
                 );
             }
-            if list_step {
-                operation.custom(
-                    None,
-                    row_bounds - layout.virtual_offset(),
-                    &mut ListRowMarker { entry: false },
-                );
-            } else if let Some(mark_fn) = mark {
-                let mut mark = mark_fn(idx);
-                operation.custom(None, row_bounds, &mut mark);
+            if !list_step && let Some(custom) = custom_target {
+                (custom.enter)(idx, row_bounds, operation);
+                let mut stand_in = StandIn {
+                    index: idx,
+                    key: index.keys[idx],
+                    awaited,
+                };
+                operation.focusable(None, row_bounds, &mut stand_in);
+                (custom.exit)(idx, row_bounds, operation);
+            } else {
+                if list_step {
+                    operation.custom(
+                        None,
+                        row_bounds - layout.virtual_offset(),
+                        &mut ListRowMarker { entry: false },
+                    );
+                } else if let Some(mark_fn) = mark {
+                    let mut mark = mark_fn(idx);
+                    operation.custom(None, row_bounds, &mut mark);
+                }
+                let mut stand_in = StandIn {
+                    index: idx,
+                    key: index.keys[idx],
+                    awaited,
+                };
+                operation.focusable(None, row_bounds, &mut stand_in);
             }
-            let mut stand_in = StandIn {
-                index: idx,
-                key: index.keys[idx],
-                awaited,
-            };
-            operation.focusable(None, row_bounds, &mut stand_in);
             if depth > 0 {
                 operation.custom(None, bounds, &mut RevealInset::Exit);
             }

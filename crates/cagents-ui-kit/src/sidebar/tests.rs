@@ -24359,26 +24359,177 @@ fn an_inspector_panel_keeps_a_failed_push_apart_from_its_rows() {
 
 /// More files than a page puts the page controls after the rows they turn,
 /// inside the Files section: the card stacks other sections, and controls
-/// pinned beneath all of them would sit under whichever was on screen.
+/// The virtualized Files tree mounts only rows near the viewport and shows no
+/// pager even when hundreds or thousands of rows are visible.
 #[test]
-fn the_inspector_files_pager_follows_its_rows() {
+fn the_inspector_files_tree_virtualizes_without_a_pager() {
     let renderer = headless_renderer();
     let mut model = panel_model();
-    let paths: Vec<_> = (0..450)
-        .map(|index| repo_path(&format!("file-{index:03}.txt")))
+    let paths: Vec<_> = (0..1_200)
+        .map(|index| repo_path(&format!("src/file-{index:04}.txt")))
         .collect();
     model.source_control.as_mut().unwrap().files = file_rows(&paths);
-    let state = panel_state(&model);
+    let mut state = panel_state(&model);
+    state
+        .worktree_view
+        .expanded_directories
+        .insert(repo_path("src"));
     let files = files_inspector_panel(&model, &state, false);
     let body = accessible_names(&renderer, files.body);
-    let at = |wanted: &str| body.iter().position(|name| name == wanted);
-    let next = at("Next page").expect("the pager");
-    assert!(at("Previous page").is_some(), "{body:?}");
-    let last_row = body
+    assert!(
+        !body
+            .iter()
+            .any(|name| name == "Next page" || name == "Previous page"),
+        "virtualized files tree must not render a pager: {body:?}"
+    );
+    let row_count = body
         .iter()
-        .rposition(|name| name.starts_with("Open file "))
-        .expect("file rows");
-    assert!(last_row < next, "{body:?}");
+        .filter(|name| name.starts_with("Open file ") || name.starts_with("Folder "))
+        .count();
+    assert!(
+        row_count > 10 && row_count < 150,
+        "expected only rows near the viewport to mount for 1,200 files, got {row_count}"
+    );
+}
+
+/// Focusing an unmounted row deep inside a virtualized Files tree scrolls it
+/// into view, mounts it on the next layout, and hands native focus to its row.
+#[test]
+fn focus_and_reveal_file_row_reaches_unmounted_virtualized_row() {
+    use crate::repository_widget::RepositoryFile;
+    use cosmic::iced::{
+        Rectangle, Vector,
+        advanced::widget::{
+            Operation,
+            operation::{Focusable, Outcome, Scrollable},
+        },
+        futures::{FutureExt, StreamExt},
+    };
+
+    let renderer = headless_renderer();
+    let key = main_key();
+    let files: Vec<RepositoryFile> = (0..1_000)
+        .map(|index| RepositoryFile {
+            path: PathBuf::from(format!("file_{index:04}.rs")),
+            ..RepositoryFile::default()
+        })
+        .collect();
+    let source = SourceControlModel::directory_listing(
+        key.clone(),
+        Arc::new(FolderListing {
+            files,
+            ..FolderListing::default()
+        }),
+    );
+    let mut model = panel_model();
+    model.file_management = true;
+    model.source_control = Some(source);
+    let state = panel_state(&model);
+
+    let mut element = file_panel(&model, &state, design::NAVIGATION_DEFAULT_WIDTH, false);
+    let mut tree = Tree::new(&element);
+    let viewport = Rectangle::with_size(Size::new(design::NAVIGATION_DEFAULT_WIDTH, 220.0));
+    let mut node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    // Row 850 is far beyond the initial culled mount window (~60 rows).
+    let target = repo_path("file_0850.rs");
+    let task: cosmic::iced::Task<()> = focus_and_reveal_file_row(
+        &key,
+        target.clone(),
+        Some(new_entry_control_id(&key, false)),
+    );
+    let mut stream = cosmic::iced::runtime::task::into_stream(task).unwrap();
+    let action = stream.next().now_or_never().unwrap().unwrap();
+    let cosmic::iced::runtime::Action::Widget(mut operation) = action else {
+        panic!("expected widget operation");
+    };
+    let mut passes = 0usize;
+    loop {
+        passes += 1;
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            operation.as_mut(),
+        );
+        match operation.finish() {
+            Outcome::Chain(next) => operation = next,
+            _ => break,
+        }
+    }
+    assert_eq!(passes, 2, "focus pass chains into scroll reveal pass");
+
+    // Re-layout so the virtualized tree mounts the awaited row and transfers
+    // native focus to its button.
+    node = element.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport.size()),
+    );
+
+    #[derive(Default)]
+    struct Inspect {
+        worktree_id: Option<WorktreeId>,
+        current: Option<RepoPath>,
+        focused_rows: Vec<RepoPath>,
+        scroll_y: Option<f32>,
+        scroll_id: Option<Id>,
+    }
+    impl Operation<()> for Inspect {
+        fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation<()>)) {
+            visit(self);
+        }
+        fn custom(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn std::any::Any) {
+            match state.downcast_ref::<worktree_panel::FileRowMarker>() {
+                Some(worktree_panel::FileRowMarker::Enter { worktree_id, path })
+                    if Some(*worktree_id) == self.worktree_id =>
+                {
+                    self.current = Some(path.clone());
+                }
+                Some(worktree_panel::FileRowMarker::Exit) => {
+                    self.current = None;
+                }
+                _ => {}
+            }
+        }
+        fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn Focusable) {
+            if state.is_focused()
+                && let Some(path) = &self.current
+            {
+                self.focused_rows.push(path.clone());
+            }
+        }
+        fn scrollable(
+            &mut self,
+            id: Option<&Id>,
+            _: Rectangle,
+            _: Rectangle,
+            translation: Vector,
+            _: &mut dyn Scrollable,
+        ) {
+            if id == self.scroll_id.as_ref() {
+                self.scroll_y = Some(translation.y);
+            }
+        }
+    }
+    let mut inspect = Inspect {
+        worktree_id: Some(key.worktree_id),
+        scroll_id: Some(files_scroll_id(&key)),
+        ..Inspect::default()
+    };
+    element
+        .as_widget_mut()
+        .operate(&mut tree, Layout::new(&node), &renderer, &mut inspect);
+    assert_eq!(inspect.focused_rows, vec![target]);
+    assert!(
+        inspect.scroll_y.is_some_and(|y| y > 20_000.0),
+        "focusing row 850 must scroll deep into the 1,000-row Files tree: {:?}",
+        inspect.scroll_y
+    );
 }
 
 /// The commit box comes with the Uncommitted view while there is something
