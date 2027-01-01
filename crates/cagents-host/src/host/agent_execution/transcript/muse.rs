@@ -133,19 +133,21 @@ impl Decoder {
             Some("tool_result_batch_committed") => {
                 self.remember_results(run, event, at);
             }
-            Some("context_compaction_installed") => items.push(Item {
-                started_at: at,
-                id: format!("muse:compacted:{offset}:{child}"),
-                role: Role::System,
-                content: ItemContent::Delivery {
-                    kind: DeliveryKind::Notice,
-                    from: String::new(),
-                    sender: String::new(),
-                    summary: COMPACTED_NOTICE.into(),
-                    body: String::new(),
-                },
-                at,
-            }),
+            Some("context_compaction_installed" | "context_compaction_fallback") => {
+                items.push(Item {
+                    started_at: at,
+                    id: format!("muse:compacted:{offset}:{child}"),
+                    role: Role::System,
+                    content: ItemContent::Delivery {
+                        kind: DeliveryKind::Notice,
+                        from: String::new(),
+                        sender: String::new(),
+                        summary: COMPACTED_NOTICE.into(),
+                        body: String::new(),
+                    },
+                    at,
+                })
+            }
             _ => {}
         }
     }

@@ -482,8 +482,9 @@ fn last_instructions(
     told: &Told,
 ) -> Result<(Instructions, Option<String>), String> {
     let (mut items, mut earlier) = history.newest()?;
+    let mut answered = false;
     for _ in 0..MAX_PAGES {
-        if let Some((found, item)) = last_given(&items, told) {
+        if let Some((found, item)) = last_given(&items, told, &mut answered) {
             let same = found == Instructions::Same;
             return Ok((found, same.then(|| item.id.clone())));
         }
@@ -498,8 +499,17 @@ fn last_instructions(
 /// What the last of `items` that says anything of instructions says of them.
 /// Only the last that were given count, as an automation that was changed and
 /// changed back says something else in between.
-fn last_given<'a>(items: &'a [Item], told: &Told) -> Option<(Instructions, &'a Item)> {
+///
+/// `answered` is whether the agent did something after `items`, and then
+/// whether it did in them: a provider can take back a message whose turn was
+/// stopped before that.
+fn last_given<'a>(
+    items: &'a [Item],
+    told: &Told,
+    answered: &mut bool,
+) -> Option<(Instructions, &'a Item)> {
     items.iter().rev().find_map(|item| {
+        *answered |= item.role == Role::Assistant;
         if chat::is_compacted_notice(&item.content) || item.is_unread() {
             return Some((Instructions::Unclear, item));
         }
@@ -511,7 +521,8 @@ fn last_given<'a>(items: &'a [Item], told: &Told) -> Option<(Instructions, &'a I
         }
         let given = Given::of(text);
         let found = match told.holds(given.prompt) {
-            Some(Holds::Same) => Instructions::Same,
+            Some(Holds::Same) if *answered => Instructions::Same,
+            Some(Holds::Same) => Instructions::Unclear,
             Some(Holds::Others) => Instructions::Others,
             // It says itself that it holds instructions.
             None if given.replaces => Instructions::Others,
@@ -1418,7 +1429,8 @@ impl Source {
                 .since_turns_were_taken_back()
                 .map_err(|error| error.to_string())?
                 .is_none_or(|items| {
-                    last_given(&items, told).is_some_and(|(found, _)| found == Instructions::Same)
+                    last_given(&items, told, &mut false)
+                        .is_some_and(|(found, _)| found == Instructions::Same)
                 }),
             (Instructions::Same, Provider::Claude) => {
                 let record = message.as_deref().and_then(|id| id.split(':').next());
@@ -2461,8 +2473,10 @@ mod tests {
         for (messages, has) in [
             (vec![], Instructions::Missing),
             (vec![user("Hello")], Instructions::Missing),
-            (vec![user(RULES)], Instructions::Same),
-            (vec![user(&again)], Instructions::Same),
+            (vec![user(RULES), said.clone()], Instructions::Same),
+            // One that it was stopped on before it did anything may be taken back.
+            (vec![user(RULES)], Instructions::Unclear),
+            (vec![user(&again), said.clone()], Instructions::Same),
             (
                 vec![user(RULES), said.clone(), user(&short), user("And?")],
                 Instructions::Same,
@@ -2473,7 +2487,7 @@ mod tests {
             (vec![user(&short)], Instructions::Missing),
             (vec![user(RULES), compacted.clone()], Instructions::Unclear),
             (
-                vec![user(RULES), compacted, user(RULES)],
+                vec![user(RULES), compacted, user(RULES), said.clone()],
                 Instructions::Same,
             ),
             (vec![user(RULES), user("Only report")], Instructions::Others),
@@ -2482,7 +2496,7 @@ mod tests {
                 Instructions::Others,
             ),
             (
-                vec![user("Only report"), user(&replaced)],
+                vec![user("Only report"), user(&replaced), said.clone()],
                 Instructions::Same,
             ),
             (vec![user(RULES), user(&others)], Instructions::Others),
@@ -2507,18 +2521,18 @@ mod tests {
         aside["isSidechain"] = true.into();
         for (messages, has) in [
             (
-                vec![user(RULES), after(None, hello())],
+                vec![user(RULES), said.clone(), after(None, hello())],
                 Instructions::Unclear,
             ),
             (
-                vec![hello(), user(RULES), after(Some(1), hello()), hello()],
+                vec![hello(), user(RULES), said.clone(), after(Some(1), hello())],
                 Instructions::Unclear,
             ),
             (
-                vec![user(RULES), hello(), after(Some(1), hello())],
+                vec![user(RULES), said.clone(), hello(), after(Some(2), hello())],
                 Instructions::Same,
             ),
-            (vec![user(RULES), aside], Instructions::Same),
+            (vec![user(RULES), said.clone(), aside], Instructions::Same),
         ] {
             let root = tempfile::tempdir().unwrap();
             let source = saved_claude(root.path(), &messages);
