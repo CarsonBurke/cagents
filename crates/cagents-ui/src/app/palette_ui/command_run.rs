@@ -1578,6 +1578,7 @@ impl Cagents {
             tracing::warn!(request = %key, reason, "a command was already sent, but its run can't be read");
         }
         let accounts = &self.automation_account_choices();
+        let models = self.automation_models();
         let current = self
             .palette
             .command_run
@@ -1629,7 +1630,7 @@ impl Cagents {
             Ok(Response::Run(outcome)) => {
                 let routing = run_of(outcome).routing.as_ref().map(|routing| {
                     let account = account_label(accounts, &routing.account);
-                    routing_line(routing, &account)
+                    routing_line(routing, &account, &models)
                 });
                 Stage::Done(outcome.clone(), routing)
             }

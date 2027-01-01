@@ -2143,7 +2143,7 @@ The request appears in the chat that asked, above its message box, or above the
 terminal for an agent in one. The sidebar marks that chat as waiting for you. If the
 chat isn't open, the request has its own row under its project. You get one
 notification, unless you turned those off. **Review request** opens **Approve
-scheduled work?** with the prompt, schedule, directory, channel, account, model,
+bot?** with the prompt, what starts it, directory, channel, account, model,
 permissions and any command it runs first. It also says when runs won't show in
 the window by themselves. Hidden characters are written out, such as `\u{200b}`.
 **Approve and turn on** creates the automation; **Decline** creates nothing. The agent
