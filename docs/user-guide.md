@@ -1781,14 +1781,19 @@ page too. What you open there stays with the bot, and the channel you came from 
 as you left it. Choose the bot again to go to its latest chat.
 
 To make one, right-click its project and choose **New bot**, or choose **+** above
-the **Bots** list. Say what the agent should do, when, and in which project or
-worktree, then choose **Save and turn on**, or **Save** to leave it off. With
-**None** as its **Project**, its runs share a folder of their own, and it goes on
-with no project open. It can
-start every hour, day, weekday or week, or on a cron expression. A time can be
-typed as `9`, `9:30`, `21:30` or `9:30 pm`. The timezone starts as the system's,
-and typing a city or region searches the known ones. The form shows when the
-schedule as entered runs next, in its timezone and, if that differs, in yours.
+the **Bots** list. Say what the agent should do, when, and in which project, then
+choose **Save and turn on**, or **Save** to leave it off. With **None** as its
+**Project**, its runs share a folder of their own, and it goes on with no project
+open. It can start every hour, day, weekday or week, or on a cron expression. A time
+can be typed as `9`, `9:30`, `21:30` or `9:30 pm`, in this computer's timezone. The
+form shows when the schedule as entered runs next.
+
+Runs work in the project's main checkout itself, uncommitted changes included. Some
+bots work in another worktree, such as one an agent asked for from there, or go by
+another timezone, such as one you imported or made before you traveled. Each keeps
+its own when you save it. Its form then has a **Worktree** or **Timezone** menu, to
+move it to the main checkout or to this computer's timezone. For any other, use
+`cagents bot edit`.
 
 Under **Instructions** you can choose a [saved command](#saved-commands) instead
 of writing them. Each run then follows the command as it is when the run starts,
