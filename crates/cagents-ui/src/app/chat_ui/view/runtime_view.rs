@@ -4641,9 +4641,16 @@ impl Runtime {
         let mut cost_shown = false;
         // Until the provider reports a context window there is no proportion
         // to draw, and the raw counts alone are nothing a reader acts on.
-        if status_bar.context
-            && let Some(meter) = ContextMeter::of(usage, context_display)
-        {
+        let meter = status_bar
+            .context
+            .then(|| {
+                ContextMeter::of(usage, context_display).or_else(|| {
+                    let last = self.last_run()?.usage();
+                    ContextMeter::of(&last, context_display).map(ContextMeter::from_last_run)
+                })
+            })
+            .flatten();
+        if let Some(meter) = meter {
             // A context budget is a quantity a reader acts on - compact now,
             // or lose the thread - so it is drawn as a ring with its figure
             // beside it. The linear capsule this replaces spent the width of a
@@ -4671,9 +4678,15 @@ impl Runtime {
             spend.push(crate::interaction::tooltip_above(
                 widget::row::with_children(std::iter::once(ring).chain(
                     (fit != FooterFit::Tight).then(|| {
-                        design::caption(meter.figure)
-                            .wrapping(iced::widget::text::Wrapping::None)
-                            .into()
+                        let figure = design::caption(meter.figure)
+                            .wrapping(iced::widget::text::Wrapping::None);
+                        if meter.past {
+                            figure
+                                .class(cosmic::theme::Text::Custom(design::muted_text))
+                                .into()
+                        } else {
+                            figure.into()
+                        }
                     }),
                 ))
                 .spacing(step::GAP_XS)

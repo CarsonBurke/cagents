@@ -2672,6 +2672,7 @@ impl Runtime {
             disconnected: false,
             saved_view: None,
             saved_shown: None,
+            last_run: None,
             connect: saved_view::Connect::default(),
             page_wait: None,
             rejoin: reattach::Rejoin::Left,

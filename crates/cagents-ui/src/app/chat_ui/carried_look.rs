@@ -1027,6 +1027,44 @@ mod tests {
         assert_eq!(on_disk(&app), [vec![], vec![], vec![]]);
     }
 
+    /// What a chat ran with is there for the window's next process, for while
+    /// the chat's agent doesn't run, and goes when the chat is closed.
+    #[test]
+    fn a_killed_windows_chat_still_says_what_it_ran_with() {
+        let (_directory, database) = database();
+        let (mut app, card) = window(Provider::Claude, &database);
+        let runtime = chat_runtime(&app, card);
+        let (target, handle) = (runtime.target, runtime.handle().unwrap().clone());
+        publish(&mut app, target, &handle, |snapshot| {
+            snapshot.capabilities.permission_modes = vec!["plan".into()];
+            snapshot.permission_mode = Some("plan".into());
+        });
+        let ran = chat_runtime(&app, card).known_run();
+        assert!(ran.is_some());
+
+        let session = killed(&mut app, card, &database);
+        opened(&mut app, card, session, |snapshot| {
+            page(snapshot);
+            snapshot.ready = false;
+            snapshot.exited = true;
+        });
+        settle(&mut app);
+        assert_eq!(chat_runtime(&app, card).known_run(), ran);
+
+        let on_disk = |app: &Cagents| {
+            assert!(app.carried.flush());
+            let state = CarriedState::read(&database).unwrap();
+            state.cards("chat.last_run")
+        };
+        assert_eq!(on_disk(&app), [card]);
+        app.teardown_removed_card(card);
+        Arc::make_mut(&mut app.durable)
+            .cards
+            .retain(|pane| pane.id != card);
+        settle(&mut app);
+        assert!(on_disk(&app).is_empty());
+    }
+
     fn long_id(index: u32) -> String {
         format!("turn-{}/item-{index}", index / 4)
     }

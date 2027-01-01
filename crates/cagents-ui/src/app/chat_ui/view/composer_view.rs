@@ -1251,6 +1251,8 @@ impl Runtime {
             } else {
                 self.model_picker(label, offers, default_footer, shortcuts, fit)
             });
+        } else if status_bar.model {
+            controls.model = self.last_model(fit);
         }
         if (status_bar.permissions || self.permission_picker)
             && !snapshot.capabilities.permission_modes.is_empty()
@@ -1350,6 +1352,8 @@ impl Runtime {
                 }
                 crate::interaction::menu_tooltip_above(anchor, tooltip, open)
             });
+        } else if status_bar.permissions {
+            controls.permissions = self.last_permissions(fit);
         }
         controls
     }
