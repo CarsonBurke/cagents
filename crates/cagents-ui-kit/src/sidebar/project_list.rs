@@ -5265,8 +5265,9 @@ pub(super) fn in_progress_section(
         .spacing(space::XS)
         .align_y(Alignment::Center)
         .width(Length::Fill);
-        // Folded, the spinner says the hidden rows are still at work, in the
-        // column of their own. Open, each has its own.
+        // Folded, the spinner says the hidden rows are still at work, before
+        // the chevron as the Worktrees header's status is. Open, each row has
+        // its own.
         let mark = collapsed.then(|| {
             crate::ui_controls::activity_spinner(f32::from(ROW_ICON_SIZE), design::activity_color)
         });
@@ -5345,8 +5346,8 @@ fn in_progress_heading(
 
 /// A "Working" row, drawn like the row it stands for: its kind, its
 /// title and, for a pane, its checkout, and its work in the indicator slot.
-/// The heading above names its project, which the row's own name and tooltip
-/// say too: "Claude Code · cagents › fix-sidebar".
+/// The heading above names its project, which its accessible name says too, as
+/// does its tooltip where the row is cut: "Claude Code · cagents › fix-sidebar".
 fn in_progress_row(
     row: InProgressRow<'_>,
     nav: &NavigationListState,
